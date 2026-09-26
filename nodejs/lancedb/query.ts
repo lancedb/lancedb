@@ -397,6 +397,10 @@ function parseJsonValue(value: unknown, field: JsonFieldLike): unknown {
     return value;
   }
 
+  if (!containsJsonField(field)) {
+    return value;
+  }
+
   if (isJsonField(field)) {
     if (typeof value !== "string") {
       return value;
@@ -475,6 +479,7 @@ function parseJsonValue(value: unknown, field: JsonFieldLike): unknown {
     return value.map((item) => parseJsonValue(item, childField));
   }
 
+  if (DataType.isStruct(field.type as DataType) && isObject(value)) {
   if (DataType.isStruct(field.type as DataType) && isObject(value)) {
     const children = new Map(
       field.type.children.map((child) => [child.name, child]),
