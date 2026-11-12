@@ -1339,11 +1339,12 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
             }
             let source = match response_text {
                 Some(response_text) => HttpErrorSource::new(
+                    status,
                     format!("{}: {}", status, response_text),
                     Some(&response_text),
                     metadata,
                 ),
-                None => HttpErrorSource::new(status.to_string(), None, metadata),
+                None => HttpErrorSource::new(status, status.to_string(), None, metadata),
             };
             Err(Error::Http {
                 source: Box::new(source),

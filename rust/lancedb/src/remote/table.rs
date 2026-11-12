@@ -1562,7 +1562,12 @@ impl<S: HttpSend> RemoteTable<S> {
             let metadata = RemoteErrorMetadata::from_headers(response.headers());
             let body = response.text().await.ok().unwrap_or_default();
             let request_error = Error::Http {
-                source: Box::new(HttpErrorSource::new(body.clone(), Some(&body), metadata)),
+                source: Box::new(HttpErrorSource::new(
+                    status,
+                    body.clone(),
+                    Some(&body),
+                    metadata,
+                )),
                 request_id: request_id.into(),
                 status_code: Some(status),
             };

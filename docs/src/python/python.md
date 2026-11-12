@@ -1438,6 +1438,11 @@ except (HttpError, SqlError) as error:
 errors are `TableNotFoundError` for HTTP and `SqlTableNotFoundError` for SQL;
 both remain compatible with `lance_namespace.errors.TableNotFoundError`.
 
+A remote request that the server rejects as invalid input (HTTP 400 with Lance
+Namespace error code 13) raises `InvalidInputError`. It is a `ValueError`, like
+the error a local table raises for the same mistake, and an `HttpError` that
+keeps `request_id` and `status_code`. Its message is the server's error text.
+
 A background SQL job still raises `JobFailedError`. Its `__cause__` is the typed
 `SqlError` when available, and both carry the current `request_id` and original
 worker `job_request_id`. The outer job ID can differ from `sql_job_id`. These
@@ -1451,6 +1456,8 @@ generic HTTP/SQL exceptions with their transport status and current request ID.
 ::: lancedb.remote.errors.ReferenceNotFoundError
 
 ::: lancedb.remote.errors.SchemaMismatchError
+
+::: lancedb.remote.errors.InvalidInputError
 
 ::: lancedb.remote.errors.SqlError
 
