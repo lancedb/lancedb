@@ -186,6 +186,8 @@
 - [OpenTableOptions](interfaces/OpenTableOptions.md)
 - [OptimizeIndicesOptions](interfaces/OptimizeIndicesOptions.md)
 - [OptimizeOptions](interfaces/OptimizeOptions.md)
+- [OptimizePlan](interfaces/OptimizePlan.md)
+- [OptimizeResolvedOptions](interfaces/OptimizeResolvedOptions.md)
 - [OptimizeResult](interfaces/OptimizeResult.md)
 - [OptimizeStats](interfaces/OptimizeStats.md)
 - [PrewarmDataOptions](interfaces/PrewarmDataOptions.md)
