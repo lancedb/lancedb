@@ -6,6 +6,7 @@ mod cleanup;
 pub mod insert;
 mod ipc_stream;
 mod optimize;
+mod preview;
 mod prewarm;
 #[cfg(test)]
 mod profile_tests;
@@ -770,6 +771,36 @@ impl<S: HttpSend> std::fmt::Debug for RemoteTable<S> {
 }
 
 impl<S: HttpSend> RemoteTable<S> {
+    async fn execute_optimize_preview(
+        &self,
+        options: &crate::table::OptimizeOverrides,
+    ) -> Result<Vec<arrow_array::RecordBatch>> {
+        self.check_mutable().await?;
+        let statement = format!(
+            "EXPLAIN (FORMAT JSON) {}",
+            optimize::statement(&self.name, self.branch.as_deref(), options)?
+        );
+        let client = self.sql_client.as_ref().ok_or_else(|| Error::NotSupported {
+            message: "Optimize previews require a Flight SQL endpoint supporting EXPLAIN (FORMAT JSON) OPTIMIZE".into(),
+        })?;
+        let map_error = optimize::map_explain_error;
+        let query = client
+            .execute(crate::database::ExecuteQueryRequest {
+                query: statement,
+                default_namespace_path: self.namespace.clone(),
+                parameters: None,
+                options: Default::default(),
+            })
+            .await
+            .map_err(map_error)?;
+        let mut reader = query.reader().await.map_err(map_error)?;
+        let mut batches = Vec::new();
+        while let Some(batch) = reader.try_next().await.map_err(map_error)? {
+            batches.push(batch);
+        }
+        Ok(batches)
+    }
+
     fn table_overrides_query(&self) -> Vec<(&str, &str)> {
         let mut query = Vec::with_capacity(3 + self.namespace.len());
         query.push(("db", self.db_name.as_str()));
@@ -4664,6 +4695,14 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             })
             .await;
         JobReceipt::Compact.accept(submission, &self.client).await
+    }
+
+    async fn explain_optimize(
+        &self,
+        options: crate::table::OptimizeOverrides,
+    ) -> Result<crate::table::OptimizePlan> {
+        let batches = self.execute_optimize_preview(&options).await?;
+        optimize::plan(&batches)
     }
 
     async fn add_columns(
