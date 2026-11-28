@@ -646,6 +646,7 @@
             "group": "Rerankers",
             "pages": [
               "integrations/reranking/answerdotai",
+              "integrations/reranking/assetfeed",
               "integrations/reranking/cohere",
               "integrations/reranking/colbert",
               "integrations/reranking/jina",
