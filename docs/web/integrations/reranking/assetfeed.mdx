@@ -1,7 +1,7 @@
 ---
 title: AssetFeed Reranker
 sidebarTitle: "AssetFeed"
-description: Rerank vector, FTS and hybrid search results with the AssetFeed rerank API.
+description: Rerank LanceDB vector, FTS and hybrid search results with the AssetFeed rerank API.
 ---
 
 This reranker uses the [AssetFeed rerank API](https://assetfeed.com/models/reranker)
@@ -11,11 +11,14 @@ to rerank search results. Pass `AssetFeedReranker()` to the `rerank()` method. S
 
 > **Note:** Supported query types: Hybrid, Vector, and FTS.
 
-```bash
+<CodeGroup>
+```bash Bash icon="terminal"
 pip install requests
 ```
+</CodeGroup>
 
-```python
+<CodeGroup>
+```python Python icon="python"
 import lancedb
 from lancedb.rerankers import AssetFeedReranker
 
@@ -30,10 +33,10 @@ results = (
     .to_pandas()
 )
 ```
+</CodeGroup>
 
 The API reranks up to 100 documents per request, and each document is truncated at
-4096 tokens. The reranker raises an error when a search returns more than 100 rows,
-so keep the search `limit` at 100 or lower.
+4096 tokens. The reranker raises an error when it receives more than 100 rows. Keep the search `limit` at 100 or lower for vector and FTS search, and at 50 or lower for hybrid search, which merges both result sets.
 
 ## Accepted Arguments {#accepted-arguments}
 | Argument | Type | Default | Description |
@@ -50,7 +53,7 @@ so keep the search `limit` at 100 or lower.
 |`return_score`| Status | Description |
 | --- | --- | --- |
 | `relevance` | ✅ Supported | Results only have the `_relevance_score` column |
-| `all` | ❌ Not Supported | Results have vector(`_distance`) and FTS(`score`) along with Hybrid Search score(`_relevance_score`) |
+| `all` | ✅ Supported | Results have vector(`_distance`) and FTS(`_score`) along with Hybrid Search score(`_relevance_score`) |
 
 ### Vector Search {#vector-search}
 |`return_score`| Status | Description |
@@ -62,4 +65,4 @@ so keep the search `limit` at 100 or lower.
 |`return_score`| Status | Description |
 | --- | --- | --- |
 | `relevance` | ✅ Supported | Results only have the `_relevance_score` column |
-| `all` | ✅ Supported | Results have FTS(`score`) along with the `_relevance_score` |
+| `all` | ✅ Supported | Results have FTS(`_score`) along with the `_relevance_score` |

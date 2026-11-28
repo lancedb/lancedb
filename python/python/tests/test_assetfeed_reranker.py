@@ -166,3 +166,16 @@ def test_missing_api_key(monkeypatch):
     monkeypatch.delenv("ASSETFEED_API_KEY", raising=False)
     with pytest.raises(ValueError, match="ASSETFEED_API_KEY"):
         AssetFeedReranker()._client
+
+
+def test_rerank_hybrid_return_score_all(api):
+    vector = vector_results().append_column("_rowid", pa.array([0, 1, 2]))
+    fts = pa.table(
+        {
+            "text": ["a", "b"],
+            "_score": pa.array([2, 1], type=pa.float32()),
+            "_rowid": pa.array([0, 1]),
+        }
+    )
+    result = AssetFeedReranker(return_score="all").rerank_hybrid("query", vector, fts)
+    assert {"_distance", "_score", "_relevance_score"} <= set(result.column_names)
