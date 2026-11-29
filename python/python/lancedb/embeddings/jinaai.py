@@ -48,6 +48,17 @@ class JinaEmbeddings(EmbeddingFunction):
         The api key to access Jina API. If you pass None, you can set JINA_API_KEY
         environment variable
 
+    Notes
+    -----
+    ``ndims()`` knows the default width of these models and raises
+    ``ValueError`` for any other name: jina-clip-v1, jina-clip-v2,
+    jina-embeddings-v2-small-en, jina-embeddings-v2-base-en,
+    jina-embeddings-v2-base-code, jina-embeddings-v2-base-de,
+    jina-embeddings-v2-base-zh, jina-embeddings-v2-base-es,
+    jina-embeddings-v3 and jina-embeddings-v4.
+
+    Appending to a table whose vector column is a fixed-size list does not call
+    ``ndims()``: generated vectors are checked against the stored width.
     """
 
     name: str = "jina-clip-v1"
