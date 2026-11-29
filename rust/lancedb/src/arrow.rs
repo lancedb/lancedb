@@ -338,12 +338,16 @@ where
 /// A trait for collecting the result of a LanceDB query into a `Vec` of
 /// serde-deserializable records.
 ///
-/// Columns are matched to struct fields by name. Columns the struct does not
-/// declare, such as `_distance` from a vector search, are ignored.
+/// Columns are matched to struct fields by name. `serde_arrow` must be able to
+/// read every selected column, and the target type's Serde rules then apply: a
+/// derived `Deserialize` impl ignores extra readable columns such as
+/// `_distance`, whereas `#[serde(deny_unknown_fields)]` rejects them, and an
+/// unsupported Arrow column type fails before Serde can skip it. Use
+/// [`QueryBase::select`] to project only the columns you need.
 ///
 /// ```
 /// use lancedb::arrow::IntoStructs;
-/// use lancedb::query::{ExecutableQuery, QueryBase};
+/// use lancedb::query::{ExecutableQuery, QueryBase, Select};
 /// use serde::Deserialize;
 ///
 /// #[derive(Deserialize)]
@@ -356,6 +360,7 @@ where
 /// let hits: Vec<Hit> = table
 ///     .query()
 ///     .nearest_to(&[0.1f32, 0.2])?
+///     .select(Select::columns(&["id"]))
 ///     .execute()
 ///     .await?
 ///     .into_structs()
@@ -363,6 +368,8 @@ where
 /// # Ok(())
 /// # }
 /// ```
+///
+/// [`QueryBase::select`]: crate::query::QueryBase::select
 #[cfg(feature = "serde")]
 pub trait IntoStructs {
     fn into_structs<T>(self) -> impl std::future::Future<Output = Result<Vec<T>>> + Send
@@ -388,11 +395,14 @@ impl IntoStructs for SendableRecordBatchStream {
 mod serde_tests {
     use std::sync::Arc;
 
-    use arrow_schema::{DataType, Field, Schema, SchemaRef};
+    use arrow_array::{
+        FixedSizeListArray, Int64Array, RecordBatch, TimestampMicrosecondArray, types::Float32Type,
+    };
+    use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
     use serde::{Deserialize, Serialize};
 
     use super::{IntoStructs, from_structs, from_structs_with_schema};
-    use crate::query::{ExecutableQuery, QueryBase};
+    use crate::query::{ExecutableQuery, QueryBase, Select};
 
     #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
     struct Location {
@@ -579,6 +589,132 @@ mod serde_tests {
             .into_structs::<Missing>()
             .await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_into_structs_select_projection() {
+        #[derive(Deserialize, Debug, PartialEq)]
+        struct Id {
+            id: i64,
+        }
+
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(deny_unknown_fields)]
+        struct StrictId {
+            id: i64,
+        }
+
+        #[derive(Deserialize)]
+        struct Hit {
+            id: i64,
+            _distance: f32,
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(
+                "created_at",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("Asia/Shanghai".into())),
+                false,
+            ),
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
+                false,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![
+                        1_700_000_000_000_000,
+                        1_700_000_001_000_000,
+                    ])
+                    .with_timezone("Asia/Shanghai"),
+                ),
+                Arc::new(
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                        [
+                            Some(vec![Some(1.0), Some(0.0)]),
+                            Some(vec![Some(0.0), Some(1.0)]),
+                        ],
+                        2,
+                    ),
+                ),
+            ],
+        )
+        .unwrap();
+
+        let db = crate::connect("memory://").execute().await.unwrap();
+        let table = db.create_table("t", batch).execute().await.unwrap();
+
+        // serde_arrow validates every selected column before Serde can skip unused fields.
+        let unprojected_err = table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .into_structs::<Id>()
+            .await
+            .unwrap_err();
+        assert!(
+            unprojected_err.to_string().contains("Asia/Shanghai"),
+            "{unprojected_err}"
+        );
+
+        let mut ids: Vec<Id> = table
+            .query()
+            .select(Select::columns(&["id"]))
+            .execute()
+            .await
+            .unwrap()
+            .into_structs()
+            .await
+            .unwrap();
+        ids.sort_by_key(|row| row.id);
+        assert_eq!(ids, vec![Id { id: 1 }, Id { id: 2 }]);
+
+        // Once serde_arrow can read all selected columns, target Serde rules apply.
+        let deny_err = table
+            .query()
+            .select(Select::columns(&["id", "vector"]))
+            .execute()
+            .await
+            .unwrap()
+            .into_structs::<StrictId>()
+            .await
+            .unwrap_err();
+        assert!(deny_err.to_string().contains("vector"), "{deny_err}");
+
+        let mut strict_ids: Vec<StrictId> = table
+            .query()
+            .select(Select::columns(&["id"]))
+            .execute()
+            .await
+            .unwrap()
+            .into_structs()
+            .await
+            .unwrap();
+        strict_ids.sort_by_key(|row| row.id);
+        assert_eq!(strict_ids, vec![StrictId { id: 1 }, StrictId { id: 2 }]);
+
+        let hits: Vec<Hit> = table
+            .query()
+            .nearest_to(&[0.0f32, 1.0])
+            .unwrap()
+            .select(Select::columns(&["id"]))
+            .limit(1)
+            .execute()
+            .await
+            .unwrap()
+            .into_structs()
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, 2);
+        assert_eq!(hits[0]._distance, 0.0);
     }
 }
 
