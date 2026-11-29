@@ -845,8 +845,9 @@ def _check_struct_children(array: pa.Array, data_type: pa.DataType) -> None:
     ):
         _check_struct_children(array.flatten(), data_type.value_type)
     elif pa.types.is_map(data_type):
+        # Cast with the array's own (relaxed) fields; null items are filtered below.
         entries = array.cast(
-            pa.list_(pa.struct([data_type.key_field, data_type.item_field]))
+            pa.list_(pa.struct([array.type.key_field, array.type.item_field]))
         )
         _check_struct_children(entries.flatten().field(1), data_type.item_type)
 

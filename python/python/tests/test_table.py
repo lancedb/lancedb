@@ -655,6 +655,28 @@ def test_create_table_enforces_non_nullable_child_only_under_present_parent(tmp_
         )
 
 
+def test_create_table_ignores_null_map_items_when_checking_children(tmp_path):
+    country = pa.struct([pa.field("country", pa.string(), nullable=False)])
+    schema = pa.schema([pa.field("profile", pa.map_(pa.string(), country))])
+    inferred = pa.struct([pa.field("country", pa.string())])
+    rows = [[("a", {"country": "CN"})], [("b", None)]]
+    # A Parquet round trip leaves a null child slot beneath the null map item.
+    buffer = pa.BufferOutputStream()
+    column = pa.array(rows, type=pa.map_(pa.string(), inferred))
+    pq.write_table(pa.table({"profile": column}), buffer)
+    data = pq.read_table(pa.BufferReader(buffer.getvalue()))
+
+    db = lancedb.connect(tmp_path)
+    db.create_table("test", data=data, schema=schema)
+    reopened = lancedb.connect(tmp_path).open_table("test")
+    assert reopened.to_arrow().to_pylist() == data.to_pylist()
+    assert not reopened.schema.field("profile").type.item_type.field(0).nullable
+
+    column = pa.array([[("a", {"country": None})]], type=pa.map_(pa.string(), inferred))
+    with pytest.raises(RuntimeError, match="'country' is non-nullable"):
+        db.create_table("bad", data=pa.table({"profile": column}), schema=schema)
+
+
 def test_add_dictionary(mem_db: DBConnection):
     schema = pa.schema(
         [
