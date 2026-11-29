@@ -1,0 +1,33 @@
+name: C15 exact installed SDK wheel
+on:
+  push:
+    branches: [yang/ci-c15-exact-sdk-wheel]
+permissions:
+  contents: read
+jobs:
+  wheel:
+    runs-on: ubuntu-2404-8x-x64
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 8d6fc5e87a1dfb613ab11ad8095e88239a67b6db
+          fetch-depth: 0
+      - uses: ./.github/workflows/build_linux_wheel
+        with:
+          python-minor-version: 12
+          manylinux: "2_28"
+          args: "--locked --release --strip --features fp16kernels"
+      - name: Record source and wheel hashes
+        run: |
+          git rev-parse HEAD > target/wheels/source.sha
+          cd target/wheels
+          sha256sum *.whl > wheel.sha256
+      - uses: actions/upload-artifact@v7
+        with:
+          name: c15-sdk-linux-x86_64
+          path: |
+            target/wheels/*.whl
+            target/wheels/source.sha
+            target/wheels/wheel.sha256
+          if-no-files-found: error
