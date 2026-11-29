@@ -1083,8 +1083,20 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
     pub async fn send_with_retry(
         &self,
         req_builder: RequestBuilder,
+        make_body: Option<Box<dyn FnMut() -> Result<Body> + Send + 'static>>,
+        retry_5xx: bool,
+    ) -> Result<(String, Response)> {
+        self.send_with_retry_accepting(req_builder, make_body, retry_5xx, |_| false)
+            .await
+    }
+
+    /// Return protocol-specific responses to the caller before status-based retries.
+    pub(crate) async fn send_with_retry_accepting(
+        &self,
+        req_builder: RequestBuilder,
         mut make_body: Option<Box<dyn FnMut() -> Result<Body> + Send + 'static>>,
         retry_5xx: bool,
+        accept_response: fn(&Response) -> bool,
     ) -> Result<(String, Response)> {
         let retry_config = &self.retry_config;
         let non_5xx_statuses = retry_config
@@ -1130,7 +1142,7 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
             let response = self.sender.send(&c, request).await.map(|r| (r.status(), r));
 
             match response {
-                Ok((status, response)) if status.is_success() => {
+                Ok((status, response)) if status.is_success() || accept_response(&response) => {
                     debug!(
                         "Received response for request_id={}: {:?}",
                         retry_counter.request_id, response

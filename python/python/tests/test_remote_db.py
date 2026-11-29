@@ -5191,6 +5191,8 @@ def test_query_sync_hybrid():
         ("missing-ack", 1, 2),
         ("old-parser", 1, 2),
         ("unsupported", 1, 2),
+        ("retry-leg", 1, 3),
+        ("acknowledged-retry", 2, 0),
         ("error", 1, 0),
         ("custom", 0, 2),
         ("rank", 0, 2),
@@ -5211,6 +5213,15 @@ async def test_remote_experimental_hybrid_negotiation(
     header = "x-lancedb-unstable-hybrid"
     requests = []
     plan_requests = []
+    retry_config = {"retries": 0}
+    if case in ("unsupported", "old-parser", "retry-leg", "acknowledged-retry"):
+        retry_config = {
+            "retries": 2,
+            "statuses": [422, 501],
+            "backoff_factor": 0,
+            "backoff_jitter": 0,
+        }
+    retry_vector = case == "retry-leg"
     # An explicitly named vector field lets both SDKs construct the regular
     # query without fetching embeddings or requiring a vector field lookup.
     schema = {
@@ -5231,6 +5242,7 @@ async def test_remote_experimental_hybrid_negotiation(
     }
 
     def handler(request):
+        nonlocal retry_vector
         if request.path.endswith("/describe/"):
             request.send_response(200)
             request.send_header("Content-Type", "application/json")
@@ -5256,9 +5268,23 @@ async def test_remote_experimental_hybrid_negotiation(
         assert route == "query"
         method = request.headers.get(header)
         requests.append((method, body))
-        if method and case in ("old-parser", "unsupported", "error"):
-            status = {"old-parser": 422, "unsupported": 501, "error": 500}[case]
-            send_json(request, {"error": "fixture failure"}, status)
+        fused_errors = {
+            "old-parser": 422,
+            "unsupported": 501,
+            "retry-leg": 501,
+            "error": 500,
+        }
+        if method and case in fused_errors:
+            send_json(request, {"error": "fixture failure"}, fused_errors[case])
+            return
+        if method and case == "acknowledged-retry" and len(requests) == 1:
+            request.send_response(422)
+            request.send_header(header, "v1")
+            request.end_headers()
+            return
+        if not method and body["vector"] and retry_vector:
+            retry_vector = False
+            send_json(request, {"error": "retry the vector request"}, 501)
             return
         data = {"text": ["dog"], "_rowid": pa.array([7], pa.uint64())}
         if method and case != "missing-ack":
@@ -5320,7 +5346,7 @@ async def test_remote_experimental_hybrid_negotiation(
     )
     with ctx:
         if sync:
-            with mock_lancedb_connection(handler, retry_config={"retries": 0}) as db:
+            with mock_lancedb_connection(handler, retry_config=retry_config) as db:
                 table = db.open_table("test")
                 query = table.search(query_type="hybrid", vector_column_name="vector")
                 query = configure(query.vector([1, 2, 3]).text("dog"))
@@ -5329,7 +5355,7 @@ async def test_remote_experimental_hybrid_negotiation(
                 await check_diagnostics(query)
         else:
             async with mock_lancedb_connection_async(
-                handler, retry_config={"retries": 0}
+                handler, retry_config=retry_config
             ) as db:
                 table = await db.open_table("test")
                 query = (
@@ -5359,7 +5385,11 @@ async def test_remote_experimental_hybrid_negotiation(
         assert body["vector"] == [1, 2, 3] and body["full_text_query"]
         assert body["columns"] == ["text"] and body["filter"] == "text IS NOT NULL"
     if legs:
-        assert sorted(bool(body["vector"]) for body in legs) == [False, True]
+        vector_attempts = 2 if case == "retry-leg" else 1
+        assert (
+            sorted(bool(body["vector"]) for body in legs)
+            == [False] + [True] * vector_attempts
+        )
 
 
 def test_create_client():

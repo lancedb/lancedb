@@ -140,6 +140,22 @@ const SCHEMA_CACHE_TTL: Duration = Duration::from_secs(30);
 const SCHEMA_CACHE_REFRESH_WINDOW: Duration = Duration::from_secs(5);
 const SCHEMA_SELECTOR_CHANGED: &str = "table selector changed while fetching schema";
 
+// Describe and query can reach different nodes during a rolling upgrade.
+fn hybrid_requires_client_fusion(response: &Response) -> bool {
+    let status = response.status();
+    let acknowledged = response
+        .headers()
+        .get("x-lancedb-unstable-hybrid")
+        .is_some_and(|v| v == "v1");
+    status == StatusCode::NOT_IMPLEMENTED
+        || (!acknowledged
+            && (status.is_success()
+                || matches!(
+                    status,
+                    StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+                )))
+}
+
 fn fts_query_requires_document_granularity_support(query: &FtsQuery) -> bool {
     match query {
         // Combined-fields queries do not expose a document granularity option.
@@ -4365,23 +4381,20 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             .header("x-lancedb-unstable-hybrid", method)
             .json(&body);
         let (id, response) = self
-            .send_with_freshness(request, true, snapshot.freshness)
+            .client
+            .send_with_retry_accepting(
+                snapshot.freshness.apply(request),
+                None,
+                true,
+                hybrid_requires_client_fusion,
+            )
             .await?;
-        let status = response.status();
-        let acknowledged = response
-            .headers()
-            .get("x-lancedb-unstable-hybrid")
-            .is_some_and(|v| v == "v1");
-        // During a rolling upgrade describe and query may reach different nodes.
-        // Older parsers may reject the combined request or execute only one leg.
-        if status == StatusCode::NOT_IMPLEMENTED
-            || (!acknowledged
-                && (status.is_success()
-                    || matches!(
-                        status,
-                        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
-                    )))
-        {
+        if response.status().is_success() {
+            snapshot
+                .freshness
+                .observe_headers(&self.freshness, response.headers());
+        }
+        if hybrid_requires_client_fusion(&response) {
             return Ok(None);
         }
         Ok(Some(DatasetRecordBatchStream::new(
