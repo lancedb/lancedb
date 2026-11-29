@@ -17,6 +17,10 @@ pip install requests
 ```
 </CodeGroup>
 
+The example opens a `documents` table that has an embedding function on its vector column, as in the
+[AssetFeed embedding example](/integrations/embedding/assetfeed), and an [FTS index](/indexing/fts-index)
+on the text column, which hybrid search needs. See [hybrid search](/search/hybrid-search) for the full setup.
+
 <CodeGroup>
 ```python Python icon="python"
 import lancedb
