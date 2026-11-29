@@ -97,13 +97,14 @@ def _top_level_alias_keys(alias: Any) -> set[str]:
 
 
 def _single_component_alias(alias: Any) -> str | None:
-    # AliasChoices validates against the first matching source, so only use
-    # its first option as a field-name fallback.
-    option = alias.choices[0] if isinstance(alias, pydantic.AliasChoices) else alias
-    if isinstance(option, pydantic.AliasPath) and len(option.path) != 1:
-        # A nested path needs a structured payload; do not infer one here.
-        return None
-    return _top_level_alias_key(option)
+    options = alias.choices if isinstance(alias, pydantic.AliasChoices) else (alias,)
+    for option in options:
+        if isinstance(option, pydantic.AliasPath) and len(option.path) != 1:
+            # A nested path needs a structured payload; do not infer one here.
+            continue
+        if (key := _top_level_alias_key(option)) is not None:
+            return key
+    return None
 
 
 def _rows_to_models(model: type[T], rows: List[dict]) -> List[T]:

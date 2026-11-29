@@ -814,8 +814,9 @@ def test_aliased_lance_model_reads_back_its_own_table(mem_db):
     [
         pydantic.AliasChoices("userId"),
         pydantic.AliasPath("userId"),
+        pydantic.AliasChoices(pydantic.AliasPath("profile", "userId"), "userId"),
     ],
-    ids=["alias-choices", "alias-path"],
+    ids=["alias-choices", "alias-path", "nested-alias-with-flat-choice"],
 )
 def test_aliased_lance_model_with_complex_validation_alias_reads_back_its_own_table(
     mem_db, validation_alias
@@ -986,8 +987,9 @@ async def test_aliased_lance_model_reads_back_its_own_table_async(mem_db_async):
     [
         pydantic.AliasChoices("userId"),
         pydantic.AliasPath("userId"),
+        pydantic.AliasChoices(pydantic.AliasPath("profile", "userId"), "userId"),
     ],
-    ids=["alias-choices", "alias-path"],
+    ids=["alias-choices", "alias-path", "nested-alias-with-flat-choice"],
 )
 async def test_aliased_lance_model_with_complex_validation_alias_reads_back_async(
     mem_db_async, validation_alias
