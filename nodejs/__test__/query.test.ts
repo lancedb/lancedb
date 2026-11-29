@@ -78,6 +78,20 @@ describe("Query outputSchema", () => {
     expect(schema.fields[1].type.toString()).toBe("Float32");
   });
 
+  it.each([false, true])(
+    "reports a rejected vector when outputSchema is called later (with filters: %s)",
+    async (withFilters) => {
+      const failure = new Error("vector preparation failed");
+      const query = table.query().nearestTo(Promise.reject(failure));
+      if (withFilters) {
+        query.where("a > 1").limit(1);
+      }
+
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await expect(query.outputSchema()).rejects.toBe(failure);
+    },
+  );
+
   it("should return schema for FTS search", async () => {
     await table.createIndex("text", { config: Index.fts() });
 
