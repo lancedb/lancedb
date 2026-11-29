@@ -462,7 +462,10 @@ export class QueryBase<
           sources.push([name, value.inner.columnName() ?? sql]);
         } else if (typeof value === "string") {
           columnTuples.push([name, value]);
-          sources.push([name, value]);
+          // The Lance SQL dialect quotes identifiers with backticks.
+          const quotedColumn = /^\s*`((?:[^`]|``)*)`\s*$/.exec(value);
+          const source = quotedColumn?.[1].replaceAll("``", "`") ?? value;
+          sources.push([name, source]);
         } else {
           throw new TypeError(
             `select() values must be SQL strings or Expr objects, got ${typeof value} for "${name}"`,

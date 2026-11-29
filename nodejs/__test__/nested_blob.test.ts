@@ -210,6 +210,27 @@ describe('nested blobs with blobMode "bytes"', () => {
     },
   );
 
+  it("reads quoted SQL column references as blob bytes", async () => {
+    const query = table.query().where("id = 1").select({
+      coverBytes: "`cover`",
+      imageBytes: "info.image",
+      details: "`info`",
+      literal: '"cover"',
+      caption: "info.caption",
+    });
+    const [description] = await query.toArray({ blobMode: "descriptions" });
+    expect(Number(description.coverBytes.size)).toBe(5);
+    expect(Number(description.imageBytes.size)).toBe(5);
+
+    const [row] = await query.toArray({ blobMode: "bytes" });
+    expect(row.coverBytes).toBeInstanceOf(Uint8Array);
+    expect(Buffer.from(row.coverBytes).toString()).toBe("cover");
+    expect(Buffer.from(row.imageBytes).toString()).toBe("hello");
+    expect(Buffer.from(row.details.image).toString()).toBe("hello");
+    expect(row.caption).toBe("first");
+    expect(row.literal).toBe("cover");
+  });
+
   it("materializes dotted aliases independently of nested fields", async () => {
     const [row] = await table
       .query()
