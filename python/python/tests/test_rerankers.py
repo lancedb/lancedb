@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import json
 import os
 from unittest.mock import MagicMock
 import random
@@ -332,6 +333,35 @@ def test_rrf_reranker(tmp_path):
     _run_test_hybrid_reranker(reranker, tmp_path)
 
 
+def test_openai_reranker_aligns_scores_with_result_row_indices():
+    response = {
+        "documents": [
+            {"index": 1, "content": "Same content.", "relevance_score": 0.9},
+            {"index": 0, "content": "Same content.", "relevance_score": 0.2},
+        ]
+    }
+    client = MagicMock()
+    create = client.chat.completions.create
+    create.return_value.choices[0].message.content = json.dumps(response)
+    rows = pa.table(
+        {
+            "id": [10, 20],
+            "text": ["Same content.", "Same content."],
+            "_distance": [0.1, 0.2],
+        }
+    )
+    reranker = OpenaiReranker()
+    reranker.__dict__["_client"] = client
+    result = reranker.rerank_vector("question", rows)
+    assert result["id"].to_pylist() == [20, 10]
+    assert result["_relevance_score"].to_pylist() == pytest.approx([0.9, 0.2])
+    submitted = json.loads(create.call_args.kwargs["messages"][1]["content"])
+    assert submitted["documents"] == [
+        {"index": 0, "content": "Same content."},
+        {"index": 1, "content": "Same content."},
+    ]
+
+
 def test_mrr_reranker(tmp_path):
     reranker = MRRReranker()
     _run_test_hybrid_reranker(reranker, tmp_path)
@@ -600,7 +630,7 @@ def test_openai_reranker_does_not_send_temperature():
     create.return_value.choices = [
         MagicMock(
             message=MagicMock(
-                content='{"documents": [{"content": "a", "relevance_score": 0.5}]}'
+                content='{"documents": [{"index": 0, "relevance_score": 0.5}]}'
             )
         )
     ]
