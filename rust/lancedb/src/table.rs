@@ -803,6 +803,8 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
 
     /// Experimental Python built-in fusion. Backends without the negotiated
     /// capability return `None` so the Python SDK runs its ordinary legs.
+    /// Diagnostic calls check the same eligibility without executing a query.
+    /// An eligible negotiated route currently has no fused diagnostic endpoint.
     #[doc(hidden)]
     async fn try_python_hybrid(
         &self,
@@ -811,6 +813,7 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
         _limit: usize,
         _offset: usize,
         _method: &str,
+        _diagnostic: bool,
     ) -> Result<Option<DatasetRecordBatchStream>> {
         Ok(None)
     }

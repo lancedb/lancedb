@@ -5195,6 +5195,7 @@ def test_query_sync_hybrid():
         ("custom", 0, 2),
         ("rank", 0, 2),
         ("all-scores", 0, 2),
+        ("large-window", 0, 2),
         ("off", 0, 2),
     ],
 )
@@ -5209,6 +5210,7 @@ async def test_remote_experimental_hybrid_negotiation(
     monkeypatch.setenv("LANCEDB_UNSTABLE_SERVER_HYBRID", "0" if case == "off" else "1")
     header = "x-lancedb-unstable-hybrid"
     requests = []
+    plan_requests = []
     # An explicitly named vector field lets both SDKs construct the regular
     # query without fetching embeddings or requiring a vector field lookup.
     schema = {
@@ -5237,8 +5239,21 @@ async def test_remote_experimental_hybrid_negotiation(
             request.end_headers()
             request.wfile.write(json.dumps({"version": 7, "schema": schema}).encode())
             return
-        assert request.path.endswith("/query/")
         body = json.loads(request.rfile.read(int(request.headers["Content-Length"])))
+        route = request.path.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+        if route in ("explain_plan", "analyze_plan"):
+            payload = body["query"] if route == "explain_plan" else body
+            leg = "vector" if payload["vector"] else "fts"
+            plan_requests.append((route, leg))
+            assert payload["with_row_id"] is True
+            assert request.headers.get(header) is None
+            if route == "explain_plan":
+                assert body["verbose"] is True
+            else:
+                assert "distributed_metrics=full" in request.path
+            send_json(request, f"{leg} plan")
+            return
+        assert route == "query"
         method = request.headers.get(header)
         requests.append((method, body))
         if method and case in ("old-parser", "unsupported", "error"):
@@ -5263,6 +5278,8 @@ async def test_remote_experimental_hybrid_negotiation(
 
     def configure(query):
         query = query.select(["text"]).where("text IS NOT NULL").limit(1)
+        if case == "large-window":
+            return query.limit(8193)
         if case == "custom":
             return query.rerank(reranker=CustomRRF())
         if case == "rank":
@@ -5272,6 +5289,29 @@ async def test_remote_experimental_hybrid_negotiation(
         if case == "linear":
             return query.rerank(reranker=LinearCombinationReranker())
         return query
+
+    async def check_diagnostics(query):
+        # An advertised route still requires a fresh acknowledgement per query.
+        # A previous missing acknowledgement must not commit a later diagnostic
+        # to two legs during a rolling upgrade.
+        for op, option in (("explain_plan", True), ("analyze_plan", "full")):
+            before = len(requests)
+            before_plans = len(plan_requests)
+            ctx = (
+                pytest.raises(
+                    NotImplementedError, match="negotiates server-side hybrid fusion"
+                )
+                if expected_fused
+                else contextlib.nullcontext()
+            )
+            with ctx:
+                result = getattr(query, op)(option)
+                if not sync:
+                    result = await result
+                assert "vector plan" in result and "fts plan" in result
+            assert len(requests) == before
+            expected = [] if expected_fused else [(op, "vector"), (op, "fts")]
+            assert plan_requests[before_plans:] == expected
 
     ctx = (
         pytest.raises((HttpError, RetryError))
@@ -5283,7 +5323,10 @@ async def test_remote_experimental_hybrid_negotiation(
             with mock_lancedb_connection(handler, retry_config={"retries": 0}) as db:
                 table = db.open_table("test")
                 query = table.search(query_type="hybrid", vector_column_name="vector")
-                result = configure(query.vector([1, 2, 3]).text("dog")).to_arrow()
+                query = configure(query.vector([1, 2, 3]).text("dog"))
+                await check_diagnostics(query)
+                result = query.to_arrow()
+                await check_diagnostics(query)
         else:
             async with mock_lancedb_connection_async(
                 handler, retry_config={"retries": 0}
@@ -5295,7 +5338,10 @@ async def test_remote_experimental_hybrid_negotiation(
                     .column("vector")
                     .nearest_to_text("dog")
                 )
-                result = await configure(query).to_arrow()
+                query = configure(query)
+                await check_diagnostics(query)
+                result = await query.to_arrow()
+                await check_diagnostics(query)
         assert result["text"].to_pylist() == ["dog"]
         assert result["_relevance_score"].to_pylist()[0] == pytest.approx(
             1.0 if case == "linear" else 2 / 61

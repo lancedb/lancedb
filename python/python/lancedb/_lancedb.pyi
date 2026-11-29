@@ -1160,7 +1160,7 @@ class VectorQuery:
         self, max_batch_length: Optional[int], timeout: Optional[timedelta]
     ) -> pa.RecordBatchReader: ...
     async def try_python_hybrid(
-        self, fts: FTSQuery, limit: int, offset: int, method: str
+        self, fts: FTSQuery, limit: int, offset: int, method: str, diagnostic: bool
     ) -> Optional[RecordBatchStream]: ...
     def execute_to_reader_sync(
         self, max_batch_length: Optional[int], timeout: Optional[timedelta]

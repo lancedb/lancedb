@@ -1140,12 +1140,13 @@ impl VectorQuery {
         limit: usize,
         offset: usize,
         method: String,
+        diagnostic: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let vector = self_.inner.clone();
         let fts = fts.inner.clone().full_text_search(fts.fts_query.clone());
         future_into_py(self_.py(), async move {
             let stream = vector
-                .try_python_hybrid(&fts, limit, offset, &method)
+                .try_python_hybrid(&fts, limit, offset, &method, diagnostic)
                 .await
                 .infer_error()?;
             Ok(stream.map(RecordBatchStream::new))

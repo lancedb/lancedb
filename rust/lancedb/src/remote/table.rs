@@ -4299,6 +4299,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         limit: usize,
         offset: usize,
         method: &str,
+        diagnostic: bool,
     ) -> Result<Option<DatasetRecordBatchStream>> {
         if !self.hybrid_supported.load(AtomicOrdering::Relaxed)
             || !matches!(method, "linear" | "rrf")
@@ -4346,6 +4347,17 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         body["k"] = limit.into();
         body["offset"] = offset.into();
         body["with_row_id"] = true.into();
+        if diagnostic {
+            // Only /query/ negotiates the fused plan. The diagnostic endpoints
+            // accept individual legs, and analyze_plan would execute them.
+            return Err(Error::NotSupported {
+                message: concat!(
+                    "Enterprise negotiates server-side hybrid fusion on each query. ",
+                    "Plan diagnostics are unavailable for this negotiated route."
+                )
+                .into(),
+            });
+        }
         let request = self
             .client
             .post(&format!("/v1/table/{}/query/", self.identifier))

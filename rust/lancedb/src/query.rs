@@ -1609,13 +1609,21 @@ impl VectorQuery {
         limit: usize,
         offset: usize,
         method: &str,
+        diagnostic: bool,
     ) -> Result<Option<SendableRecordBatchStream>> {
         if !Arc::ptr_eq(&self.parent, &fts.parent) {
             return Ok(None);
         }
         Ok(self
             .parent
-            .try_python_hybrid(&self.request, &fts.request, limit, offset, method)
+            .try_python_hybrid(
+                &self.request,
+                &fts.request,
+                limit,
+                offset,
+                method,
+                diagnostic,
+            )
             .await?
             .map(Into::into))
     }

@@ -3235,8 +3235,10 @@ def _server_hybrid_method(reranker, normalize, timeout, pk_fusion):
     return None
 
 
-async def _try_server_hybrid(vector, fts, limit, offset, method):
-    stream = await vector._inner.try_python_hybrid(fts._inner, limit, offset, method)
+async def _try_server_hybrid(vector, fts, limit, offset, method, *, diagnostic=False):
+    stream = await vector._inner.try_python_hybrid(
+        fts._inner, limit, offset, method, diagnostic
+    )
     if stream is None:
         return None
     reader = AsyncRecordBatchReader(stream)
@@ -3392,36 +3394,16 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         blob_sources: dict[str, str],
         schema: Optional[pa.Schema],
     ) -> pa.Table:
-        self._create_query_builders()
+        self._create_query_builders(for_fusion=True)
         fts_query, vector_query = self._fts_query, self._vector_query
-        # WAL-PK-FUSION: without the fallback, both legs always ask for row ids.
-        if self._pk_fusion is None:
-            fts_query = fts_query.with_row_id(True)
-            vector_query = vector_query.with_row_id(True)
-        method = _server_hybrid_method(
-            self._reranker, self._norm, timeout, self._pk_fusion
-        )
-        if method and not blob_sources:
-            from .remote.table import RemoteTable
-
-            if isinstance(self._table, RemoteTable):
-                table = self._table._table
-                result = LOOP.run(
-                    _try_server_hybrid(
-                        table._sync_query_to_async(vector_query.to_query_object()),
-                        table._sync_query_to_async(fts_query.to_query_object()),
-                        self._limit or DEFAULT_HYBRID_LIMIT,
-                        self._offset or 0,
-                        method,
-                    )
-                )
-                if result is not None:
-                    return self._finish_hybrid_results(
-                        result,
-                        blob_mode=blob_mode,
-                        blob_sources=blob_sources,
-                        schema=schema,
-                    )
+        result = self._try_server_fusion(timeout=timeout, blob_sources=blob_sources)
+        if result is not None:
+            return self._finish_hybrid_results(
+                result,
+                blob_mode=blob_mode,
+                blob_sources=blob_sources,
+                schema=schema,
+            )
         with ThreadPoolExecutor() as executor:
             fts_future = executor.submit(fts_query.to_arrow, timeout=timeout)
             vector_future = executor.submit(vector_query.to_arrow, timeout=timeout)
@@ -3448,6 +3430,32 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             blob_mode=blob_mode,
             blob_sources=blob_sources,
             schema=schema,
+        )
+
+    def _try_server_fusion(self, *, diagnostic=False, timeout=None, blob_sources=None):
+        method = _server_hybrid_method(
+            self._reranker, self._norm, timeout, self._pk_fusion
+        )
+        if not method:
+            return None
+        from .remote.table import RemoteTable
+
+        if not isinstance(self._table, RemoteTable):
+            return None
+        if blob_sources is None:
+            blob_sources, _ = self._prepare_blob_execution("lazy")
+        if blob_sources:
+            return None
+        table = self._table._table
+        return LOOP.run(
+            _try_server_hybrid(
+                table._sync_query_to_async(self._vector_query.to_query_object()),
+                table._sync_query_to_async(self._fts_query.to_query_object()),
+                self._limit or DEFAULT_HYBRID_LIMIT,
+                self._offset or 0,
+                method,
+                diagnostic=diagnostic,
+            )
         )
 
     def _finish_hybrid_results(
@@ -3950,11 +3958,18 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         verbose : bool, default False
             Use a verbose output format.
 
+        Raises
+        ------
+        NotImplementedError
+            Enterprise negotiates the experimental fusion route during execution
+            and does not expose a diagnostic plan for that route.
+
         Returns
         -------
         plan : str
         """  # noqa: E501
-        self._create_query_builders()
+        self._create_query_builders(for_fusion=True)
+        self._try_server_fusion(diagnostic=True)
 
         reranker_label = str(self._reranker) if self._reranker else "No reranker"
         vector_plan = self._table._explain_plan(
@@ -3979,11 +3994,18 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             Defaults to "aggregate".
             How distributed worker metrics are displayed for remote query plans.
 
+        Raises
+        ------
+        NotImplementedError
+            Enterprise negotiates the experimental fusion route during execution
+            and does not expose a diagnostic plan for that route.
+
         Returns
         -------
         plan : str
         """
-        self._create_query_builders()
+        self._create_query_builders(for_fusion=True)
+        self._try_server_fusion(diagnostic=True)
 
         results = ["Vector Search Plan:"]
         results.append(
@@ -4005,7 +4027,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         self._create_query_builders()
         return self._vector_query.output_schema()
 
-    def _create_query_builders(self):
+    def _create_query_builders(self, *, for_fusion: bool = False):
         """Set up and configure the vector and FTS query builders."""
         self._ensure_fragment_constraints_supported("this hybrid query")
         vector_query, fts_query = self._validate_query(
@@ -4048,8 +4070,8 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         if isinstance(self._where, Expr) or self._where:
             self._vector_query.where(self._where, not self._postfilter)
             self._fts_query.where(self._where, not self._postfilter)
-        # WAL-PK-FUSION: without the fallback, `if self._with_row_id:`.
-        if self._with_row_id and self._pk_fusion is None:
+        # Fusion joins the candidate lists on row ID or the WAL primary key.
+        if (for_fusion or self._with_row_id) and self._pk_fusion is None:
             self._vector_query.with_row_id(True)
             self._fts_query.with_row_id(True)
         if self._use_rte is not None:
@@ -5914,15 +5936,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
             caller_requested_row_id=self._user_requested_row_id(),
         )
 
-    async def _run_hybrid(
-        self,
-        *,
-        max_batch_length: Optional[int] = None,
-        timeout: Optional[timedelta] = None,
-        blob_sources: Optional[dict[str, str]] = None,
-    ) -> AsyncRecordBatchReader:
-        fts_query, vec_query, limit, offset = await self._create_child_queries()
-
+    async def _prepare_hybrid_blobs(self, fts_query, blob_sources):
         req = fts_query._inner.to_query_request()
         blob_auto_row_id = bool(blob_sources)
         blob_paths: tuple[str, ...] = ()
@@ -5939,17 +5953,49 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         self._blob_auto_row_id = blob_auto_row_id
         self._blob_paths = blob_paths
 
+        return blob_auto_row_id
+
+    async def _try_server_fusion(
+        self,
+        fts_query,
+        vec_query,
+        limit,
+        offset,
+        blob_auto_row_id=None,
+        *,
+        diagnostic=False,
+        timeout=None,
+    ):
         method = _server_hybrid_method(
             self._reranker, self._norm, timeout, self._pk_fusion
         )
-        if method and not blob_auto_row_id:
-            result = await _try_server_hybrid(
-                vec_query, fts_query, limit, offset, method
-            )
-            if result is not None:
-                if not self._user_requested_row_id():
-                    result = result.drop(["_rowid"])
-                return AsyncRecordBatchReader(result, max_batch_length=max_batch_length)
+        if not method:
+            return None
+        if blob_auto_row_id is None:
+            blob_auto_row_id = await self._prepare_hybrid_blobs(fts_query, None)
+        if blob_auto_row_id:
+            return None
+        return await _try_server_hybrid(
+            vec_query, fts_query, limit, offset, method, diagnostic=diagnostic
+        )
+
+    async def _run_hybrid(
+        self,
+        *,
+        max_batch_length: Optional[int] = None,
+        timeout: Optional[timedelta] = None,
+        blob_sources: Optional[dict[str, str]] = None,
+    ) -> AsyncRecordBatchReader:
+        fts_query, vec_query, limit, offset = await self._create_child_queries()
+
+        blob_auto_row_id = await self._prepare_hybrid_blobs(fts_query, blob_sources)
+        result = await self._try_server_fusion(
+            fts_query, vec_query, limit, offset, blob_auto_row_id, timeout=timeout
+        )
+        if result is not None:
+            if not self._user_requested_row_id():
+                result = result.drop(["_rowid"])
+            return AsyncRecordBatchReader(result, max_batch_length=max_batch_length)
 
         fts_results, vector_results = await asyncio.gather(
             fts_query.to_arrow(timeout=timeout),
@@ -5985,7 +6031,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
     async def explain_plan(self, verbose: Optional[bool] = False):
         """Return the execution plan for this query.
 
-        The output includes both the vector and FTS search plans.
+        Client-side fusion includes both the vector and FTS search plans.
 
         Examples
         --------
@@ -6017,12 +6063,21 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         verbose : bool, default False
             Use a verbose output format.
 
+        Raises
+        ------
+        NotImplementedError
+            Enterprise negotiates the experimental fusion route during execution
+            and does not expose a diagnostic plan for that route.
+
         Returns
         -------
         plan : str
         """  # noqa: E501
 
-        fts_query, vec_query, _, _ = await self._create_child_queries()
+        fts_query, vec_query, limit, offset = await self._create_child_queries()
+        await self._try_server_fusion(
+            fts_query, vec_query, limit, offset, diagnostic=True
+        )
         vector_plan = await vec_query.explain_plan(verbose)
         fts_plan = await fts_query.explain_plan(verbose)
         # Indent sub-plans under the reranker
@@ -6036,7 +6091,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         """
         Execute the query and return the physical execution plan with runtime metrics.
 
-        This runs both the vector and FTS (full-text search) queries and returns
+        Client-side fusion runs both vector and FTS queries and returns
         detailed metrics for each step of execution—such as rows processed,
         elapsed time, I/O stats, and more. It’s useful for debugging and
         performance analysis.
@@ -6047,11 +6102,20 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
             Defaults to "aggregate".
             How distributed worker metrics are displayed for remote query plans.
 
+        Raises
+        ------
+        NotImplementedError
+            Enterprise negotiates the experimental fusion route during execution
+            and does not expose a diagnostic plan for that route.
+
         Returns
         -------
         plan : str
         """
-        fts_query, vec_query, _, _ = await self._create_child_queries()
+        fts_query, vec_query, limit, offset = await self._create_child_queries()
+        await self._try_server_fusion(
+            fts_query, vec_query, limit, offset, diagnostic=True
+        )
 
         results = ["Vector Search Query:"]
         results.append(await vec_query.analyze_plan(distributed_metrics))
