@@ -69,7 +69,7 @@ class OpenaiReranker(Reranker):
                 },
                 {
                     "role": "user",
-                    "content": json.dumps({"query": query, "documents": docs}),
+                    "content": json.dumps({"query": str(query), "documents": docs}),
                 },
             ],
         )
