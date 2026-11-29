@@ -231,6 +231,23 @@ describe('nested blobs with blobMode "bytes"', () => {
     expect(row.literal).toBe("cover");
   });
 
+  it.each(["info.`image`", "`info`.image", "`info`.`image`"])(
+    "reads a nested Blob projected with %s",
+    async (source) => {
+      const query = table
+        .query()
+        .where("id = 1")
+        .select({ "payload.image": source, literal: '"info.image"' });
+      const [description] = await query.toArray({ blobMode: "descriptions" });
+      expect(Number(description["payload.image"].size)).toBe(5);
+
+      const [row] = await query.toArray({ blobMode: "bytes" });
+      expect(row["payload.image"]).toBeInstanceOf(Uint8Array);
+      expect(Buffer.from(row["payload.image"])).toEqual(Buffer.from("hello"));
+      expect(row.literal).toBe("info.image");
+    },
+  );
+
   it("materializes dotted aliases independently of nested fields", async () => {
     const [row] = await table
       .query()
