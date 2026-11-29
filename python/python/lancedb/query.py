@@ -3073,6 +3073,16 @@ class LanceFtsQueryBuilder(LanceQueryBuilder):
 
 
 class LanceEmptyQueryBuilder(LanceQueryBuilder):
+    def limit(self, limit: Union[int, None]) -> Self:
+        """Set the maximum rows for a plain scan. Zero returns no rows.
+
+        Pass ``None`` to scan without a limit.
+        """
+        if limit == 0:
+            self._limit = 0
+            return self
+        return super().limit(limit)
+
     def to_arrow(
         self,
         *,
