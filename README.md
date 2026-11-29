@@ -93,3 +93,11 @@ If you have any suggestions or feature requests, please feel free to open an iss
 [![LinkedIn](https://img.shields.io/badge/-LinkedIn-100000?style=for-the-badge&logo=linkedin&logoColor=white&labelColor=645cfb&color=645cfb)](https://www.linkedin.com/company/lancedb/)
 
 </div>
+
+
+## Usage Example
+
+`python
+# Quick example of how to use this project
+# See the documentation below for more details
+`
