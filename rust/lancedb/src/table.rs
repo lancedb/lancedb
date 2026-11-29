@@ -801,6 +801,20 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
         })
     }
 
+    /// Experimental Python built-in fusion. Backends without the negotiated
+    /// capability return `None` so the Python SDK runs its ordinary legs.
+    #[doc(hidden)]
+    async fn try_python_hybrid(
+        &self,
+        _vector: &crate::query::VectorQueryRequest,
+        _fts: &crate::query::QueryRequest,
+        _limit: usize,
+        _offset: usize,
+        _method: &str,
+    ) -> Result<Option<DatasetRecordBatchStream>> {
+        Ok(None)
+    }
+
     /// Whether a hybrid query on this table has already been told it cannot
     /// join its legs on `_rowid`.
     ///

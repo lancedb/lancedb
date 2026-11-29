@@ -703,6 +703,7 @@ pub struct RemoteTable<S: HttpSend = Sender> {
     blob_ranges_supported: Arc<AtomicBool>,
     // Only a successful describe can opt into presigned direct Blob reads.
     blob_locations_supported: Arc<AtomicBool>,
+    hybrid_supported: Arc<AtomicBool>,
     // WAL-PK-FUSION: delete, with its initializers below.
     wal_pk_fusion: PkFusionMemory,
     freshness: Arc<Mutex<FreshnessState>>,
@@ -1009,6 +1010,7 @@ impl<S: HttpSend> RemoteTable<S> {
             schema_cache: BackgroundCache::new(SCHEMA_CACHE_TTL, SCHEMA_CACHE_REFRESH_WINDOW),
             blob_ranges_supported: Arc::new(AtomicBool::new(false)),
             blob_locations_supported: Arc::new(AtomicBool::new(false)),
+            hybrid_supported: Arc::new(AtomicBool::new(false)),
             wal_pk_fusion: PkFusionMemory::default(),
             freshness: Arc::new(Mutex::new(FreshnessState::default())),
             branch: None,
@@ -1034,7 +1036,13 @@ impl<S: HttpSend> RemoteTable<S> {
         );
     }
 
-    fn seed_blob_capabilities(&self, headers: &http::HeaderMap) {
+    pub(super) fn seed_table_capabilities(&self, headers: &http::HeaderMap) {
+        self.hybrid_supported.store(
+            headers
+                .get("x-lancedb-unstable-hybrid")
+                .is_some_and(|v| v == "v1"),
+            AtomicOrdering::Relaxed,
+        );
         self.seed_blob_ranges_capability(headers);
         self.seed_blob_locations_capability(headers);
     }
@@ -1071,6 +1079,7 @@ impl<S: HttpSend> RemoteTable<S> {
             schema_cache: BackgroundCache::new(SCHEMA_CACHE_TTL, SCHEMA_CACHE_REFRESH_WINDOW),
             blob_ranges_supported: self.blob_ranges_supported.clone(),
             blob_locations_supported: self.blob_locations_supported.clone(),
+            hybrid_supported: self.hybrid_supported.clone(),
             wal_pk_fusion: PkFusionMemory::default(),
             freshness: Arc::new(Mutex::new(FreshnessState::default())),
             branch,
@@ -1316,7 +1325,7 @@ impl<S: HttpSend> RemoteTable<S> {
         };
 
         let response = self.check_table_response(&request_id, response).await?;
-        self.seed_blob_capabilities(response.headers());
+        self.seed_table_capabilities(response.headers());
         let batch_function_declaration = response
             .headers()
             .get("x-lancedb-batch-function-declaration")
@@ -2224,6 +2233,7 @@ async fn fetch_schema<S: HttpSend>(
     freshness: Arc<Mutex<FreshnessState>>,
     blob_ranges_supported: Arc<AtomicBool>,
     blob_locations_supported: Arc<AtomicBool>,
+    hybrid_supported: Arc<AtomicBool>,
 ) -> Result<SchemaRef> {
     let mut body = serde_json::json!({ "version": read_snapshot.version });
     if let Some(branch) = &branch {
@@ -2241,6 +2251,13 @@ async fn fetch_schema<S: HttpSend>(
 
     let response = client.check_response(&request_id, response).await?;
     freshness_headers.observe_headers(&freshness, response.headers());
+    hybrid_supported.store(
+        response
+            .headers()
+            .get("x-lancedb-unstable-hybrid")
+            .is_some_and(|v| v == "v1"),
+        AtomicOrdering::Relaxed,
+    );
     blob_ranges_supported.store(
         response
             .headers()
@@ -2314,6 +2331,7 @@ mod test_utils {
                 schema_cache: BackgroundCache::new(SCHEMA_CACHE_TTL, SCHEMA_CACHE_REFRESH_WINDOW),
                 blob_ranges_supported: Arc::new(AtomicBool::new(false)),
                 blob_locations_supported: Arc::new(AtomicBool::new(false)),
+                hybrid_supported: Arc::new(AtomicBool::new(false)),
                 wal_pk_fusion: PkFusionMemory::default(),
                 freshness: Arc::new(Mutex::new(FreshnessState::default())),
                 branch: None,
@@ -2344,6 +2362,7 @@ mod test_utils {
                 schema_cache: BackgroundCache::new(SCHEMA_CACHE_TTL, SCHEMA_CACHE_REFRESH_WINDOW),
                 blob_ranges_supported: Arc::new(AtomicBool::new(false)),
                 blob_locations_supported: Arc::new(AtomicBool::new(false)),
+                hybrid_supported: Arc::new(AtomicBool::new(false)),
                 wal_pk_fusion: PkFusionMemory::default(),
                 freshness: Arc::new(Mutex::new(FreshnessState::default())),
                 branch: None,
@@ -2383,6 +2402,7 @@ mod test_utils {
                 schema_cache: BackgroundCache::new(SCHEMA_CACHE_TTL, SCHEMA_CACHE_REFRESH_WINDOW),
                 blob_ranges_supported: Arc::new(AtomicBool::new(false)),
                 blob_locations_supported: Arc::new(AtomicBool::new(false)),
+                hybrid_supported: Arc::new(AtomicBool::new(false)),
                 wal_pk_fusion: PkFusionMemory::default(),
                 freshness: Arc::new(Mutex::new(FreshnessState::default())),
                 branch: None,
@@ -3240,6 +3260,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             let freshness = self.freshness.clone();
             let blob_ranges_supported = self.blob_ranges_supported.clone();
             let blob_locations_supported = self.blob_locations_supported.clone();
+            let hybrid_supported = self.hybrid_supported.clone();
 
             match self
                 .schema_cache
@@ -3253,6 +3274,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
                         freshness,
                         blob_ranges_supported,
                         blob_locations_supported,
+                        hybrid_supported,
                     )
                     .await
                 })
@@ -4268,6 +4290,91 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         let (request_id, response) = self.send(request, true).await?;
         let response = self.client.check_response(&request_id, response).await?;
         response.json().await.err_to_http(request_id)
+    }
+
+    async fn try_python_hybrid(
+        &self,
+        vector: &VectorQueryRequest,
+        fts: &QueryRequest,
+        limit: usize,
+        offset: usize,
+        method: &str,
+    ) -> Result<Option<DatasetRecordBatchStream>> {
+        if !self.hybrid_supported.load(AtomicOrdering::Relaxed)
+            || !matches!(method, "linear" | "rrf")
+            || vector.query_vector.len() != 1
+            || !matches!(vector.base.select, Select::Columns(_))
+            || vector.base.order_by.is_some()
+            || fts
+                .full_text_search
+                .as_ref()
+                .is_none_or(|q| fts_query_requires_document_granularity_support(&q.query))
+            || vector.base.use_rte == Some(true)
+            || limit == 0
+            || limit.saturating_add(offset) > 8192
+        {
+            return Ok(None);
+        }
+
+        let snapshot = self.snapshot_read_state().await;
+        let [mut body]: [_; 1] = self
+            .prepare_query_bodies(&AnyQuery::VectorQuery(vector.clone()), snapshot.version)?
+            .try_into()
+            .map_err(|_| Error::Runtime {
+                message: "expected one vector".into(),
+            })?;
+        let fts_body = self
+            .prepare_query_bodies(&AnyQuery::Query(fts.clone()), snapshot.version)?
+            .pop()
+            .expect("one plain query body");
+        // The two builders may be configured independently before they are
+        // combined. Every common option must describe the same candidate set.
+        for name in [
+            "filter",
+            "columns",
+            "prefilter",
+            "fast_search",
+            "order_by",
+            "use_rte",
+            "with_row_id",
+        ] {
+            if body.get(name) != fts_body.get(name) {
+                return Ok(None);
+            }
+        }
+        body["full_text_query"] = fts_body["full_text_query"].clone();
+        body["k"] = limit.into();
+        body["offset"] = offset.into();
+        body["with_row_id"] = true.into();
+        let request = self
+            .client
+            .post(&format!("/v1/table/{}/query/", self.identifier))
+            .header(ACCEPT, QUERY_ACCEPT)
+            .header("x-lancedb-unstable-hybrid", method)
+            .json(&body);
+        let (id, response) = self
+            .send_with_freshness(request, true, snapshot.freshness)
+            .await?;
+        let status = response.status();
+        let acknowledged = response
+            .headers()
+            .get("x-lancedb-unstable-hybrid")
+            .is_some_and(|v| v == "v1");
+        // During a rolling upgrade describe and query may reach different nodes.
+        // Older parsers may reject the combined request or execute only one leg.
+        if status == StatusCode::NOT_IMPLEMENTED
+            || (!acknowledged
+                && (status.is_success()
+                    || matches!(
+                        status,
+                        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+                    )))
+        {
+            return Ok(None);
+        }
+        Ok(Some(DatasetRecordBatchStream::new(
+            self.read_arrow_response(&id, response).await?,
+        )))
     }
 
     // WAL-PK-FUSION: delete both.

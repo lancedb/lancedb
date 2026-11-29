@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
@@ -3210,6 +3211,38 @@ class LanceEmptyQueryBuilder(LanceQueryBuilder):
         raise NotImplementedError("Reranking is not yet supported.")
 
 
+def _server_hybrid_method(reranker, normalize, timeout, pk_fusion):
+    if (
+        os.environ.get("LANCEDB_UNSTABLE_SERVER_HYBRID") != "1"
+        or timeout is not None
+        or pk_fusion is not None
+        or normalize not in (None, "score")
+        or reranker is None
+        or getattr(reranker, "score", None) != "relevance"
+    ):
+        return None
+    from .rerankers.linear_combination import LinearCombinationReranker
+
+    # Subclasses can override fusion and consume arbitrary projected values.
+    if type(reranker) is RRFReranker and reranker.K == 60:
+        return "rrf"
+    if (
+        type(reranker) is LinearCombinationReranker
+        and reranker.weight == 0.7
+        and reranker.fill == 1.0
+    ):
+        return "linear"
+    return None
+
+
+async def _try_server_hybrid(vector, fts, limit, offset, method):
+    stream = await vector._inner.try_python_hybrid(fts._inner, limit, offset, method)
+    if stream is None:
+        return None
+    reader = AsyncRecordBatchReader(stream)
+    return pa.Table.from_batches(await reader.read_all(), schema=reader.schema)
+
+
 class LanceHybridQueryBuilder(LanceQueryBuilder):
     """
     A query builder that performs hybrid vector and full text search.
@@ -3365,6 +3398,30 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         if self._pk_fusion is None:
             fts_query = fts_query.with_row_id(True)
             vector_query = vector_query.with_row_id(True)
+        method = _server_hybrid_method(
+            self._reranker, self._norm, timeout, self._pk_fusion
+        )
+        if method and not blob_sources:
+            from .remote.table import RemoteTable
+
+            if isinstance(self._table, RemoteTable):
+                table = self._table._table
+                result = LOOP.run(
+                    _try_server_hybrid(
+                        table._sync_query_to_async(vector_query.to_query_object()),
+                        table._sync_query_to_async(fts_query.to_query_object()),
+                        self._limit or DEFAULT_HYBRID_LIMIT,
+                        self._offset or 0,
+                        method,
+                    )
+                )
+                if result is not None:
+                    return self._finish_hybrid_results(
+                        result,
+                        blob_mode=blob_mode,
+                        blob_sources=blob_sources,
+                        schema=schema,
+                    )
         with ThreadPoolExecutor() as executor:
             fts_future = executor.submit(fts_query.to_arrow, timeout=timeout)
             vector_future = executor.submit(vector_query.to_arrow, timeout=timeout)
@@ -5881,6 +5938,18 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
                 )
         self._blob_auto_row_id = blob_auto_row_id
         self._blob_paths = blob_paths
+
+        method = _server_hybrid_method(
+            self._reranker, self._norm, timeout, self._pk_fusion
+        )
+        if method and not blob_auto_row_id:
+            result = await _try_server_hybrid(
+                vec_query, fts_query, limit, offset, method
+            )
+            if result is not None:
+                if not self._user_requested_row_id():
+                    result = result.drop(["_rowid"])
+                return AsyncRecordBatchReader(result, max_batch_length=max_batch_length)
 
         fts_results, vector_results = await asyncio.gather(
             fts_query.to_arrow(timeout=timeout),

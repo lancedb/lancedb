@@ -1601,6 +1601,25 @@ impl VectorQuery {
         self
     }
 
+    /// Experimental bridge for the Python SDK's built-in rerankers.
+    #[doc(hidden)]
+    pub async fn try_python_hybrid(
+        &self,
+        fts: &Query,
+        limit: usize,
+        offset: usize,
+        method: &str,
+    ) -> Result<Option<SendableRecordBatchStream>> {
+        if !Arc::ptr_eq(&self.parent, &fts.parent) {
+            return Ok(None);
+        }
+        Ok(self
+            .parent
+            .try_python_hybrid(&self.request, &fts.request, limit, offset, method)
+            .await?
+            .map(Into::into))
+    }
+
     pub async fn execute_hybrid(
         &self,
         options: QueryExecutionOptions,

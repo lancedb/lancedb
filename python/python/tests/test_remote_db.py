@@ -5180,6 +5180,142 @@ def test_query_sync_hybrid():
         (table.search("puppy", query_type="hybrid").limit(42).to_list())
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+@pytest.mark.parametrize(
+    "case,expected_fused,expected_legs",
+    [
+        ("enabled", 1, 0),
+        ("linear", 1, 0),
+        ("no-advertisement", 0, 2),
+        ("missing-ack", 1, 2),
+        ("old-parser", 1, 2),
+        ("unsupported", 1, 2),
+        ("error", 1, 0),
+        ("custom", 0, 2),
+        ("rank", 0, 2),
+        ("all-scores", 0, 2),
+        ("off", 0, 2),
+    ],
+)
+async def test_remote_experimental_hybrid_negotiation(
+    monkeypatch, sync, case, expected_fused, expected_legs
+):
+    from lancedb.rerankers import LinearCombinationReranker, RRFReranker
+
+    class CustomRRF(RRFReranker):
+        pass
+
+    monkeypatch.setenv("LANCEDB_UNSTABLE_SERVER_HYBRID", "0" if case == "off" else "1")
+    header = "x-lancedb-unstable-hybrid"
+    requests = []
+    # An explicitly named vector field lets both SDKs construct the regular
+    # query without fetching embeddings or requiring a vector field lookup.
+    schema = {
+        "fields": [
+            {"name": "text", "type": {"type": "string"}, "nullable": True},
+            {
+                "name": "vector",
+                "type": {
+                    "type": "fixed_size_list",
+                    "length": 3,
+                    "fields": [
+                        {"name": "item", "type": {"type": "float"}, "nullable": True},
+                    ],
+                },
+                "nullable": True,
+            },
+        ]
+    }
+
+    def handler(request):
+        if request.path.endswith("/describe/"):
+            request.send_response(200)
+            request.send_header("Content-Type", "application/json")
+            if case != "no-advertisement":
+                request.send_header(header, "v1")
+            request.end_headers()
+            request.wfile.write(json.dumps({"version": 7, "schema": schema}).encode())
+            return
+        assert request.path.endswith("/query/")
+        body = json.loads(request.rfile.read(int(request.headers["Content-Length"])))
+        method = request.headers.get(header)
+        requests.append((method, body))
+        if method and case in ("old-parser", "unsupported", "error"):
+            status = {"old-parser": 422, "unsupported": 501, "error": 500}[case]
+            send_json(request, {"error": "fixture failure"}, status)
+            return
+        data = {"text": ["dog"], "_rowid": pa.array([7], pa.uint64())}
+        if method and case != "missing-ack":
+            data["_relevance_score"] = pa.array(
+                [1.0 if case == "linear" else 2 / 61], pa.float32()
+            )
+        elif body["vector"]:
+            data["_distance"] = pa.array([0.0], pa.float32())
+        else:
+            data["_score"] = pa.array([1.0], pa.float32())
+        request.send_response(200)
+        request.send_header("Content-Type", "application/vnd.apache.arrow.stream")
+        if method and case != "missing-ack":
+            request.send_header(header, "v1")
+        request.end_headers()
+        request.wfile.write(_arrow_stream([pa.record_batch(data)]))
+
+    def configure(query):
+        query = query.select(["text"]).where("text IS NOT NULL").limit(1)
+        if case == "custom":
+            return query.rerank(reranker=CustomRRF())
+        if case == "rank":
+            return query.rerank(normalize="rank", reranker=RRFReranker())
+        if case == "all-scores":
+            return query.rerank(reranker=RRFReranker(return_score="all"))
+        if case == "linear":
+            return query.rerank(reranker=LinearCombinationReranker())
+        return query
+
+    ctx = (
+        pytest.raises((HttpError, RetryError))
+        if case == "error"
+        else contextlib.nullcontext()
+    )
+    with ctx:
+        if sync:
+            with mock_lancedb_connection(handler, retry_config={"retries": 0}) as db:
+                table = db.open_table("test")
+                query = table.search(query_type="hybrid", vector_column_name="vector")
+                result = configure(query.vector([1, 2, 3]).text("dog")).to_arrow()
+        else:
+            async with mock_lancedb_connection_async(
+                handler, retry_config={"retries": 0}
+            ) as db:
+                table = await db.open_table("test")
+                query = (
+                    table.query()
+                    .nearest_to([1, 2, 3])
+                    .column("vector")
+                    .nearest_to_text("dog")
+                )
+                result = await configure(query).to_arrow()
+        assert result["text"].to_pylist() == ["dog"]
+        assert result["_relevance_score"].to_pylist()[0] == pytest.approx(
+            1.0 if case == "linear" else 2 / 61
+        )
+        assert ("_rowid" in result.column_names) == (sync and case == "all-scores")
+
+    fused = [(method, body) for method, body in requests if method]
+    legs = [body for method, body in requests if not method]
+    assert len(fused) == expected_fused
+    assert len(legs) == expected_legs
+    if fused:
+        method, body = fused[0]
+        assert method == ("linear" if case == "linear" else "rrf")
+        assert body["k"] == 1 and body["offset"] == 0
+        assert body["vector"] == [1, 2, 3] and body["full_text_query"]
+        assert body["columns"] == ["text"] and body["filter"] == "text IS NOT NULL"
+    if legs:
+        assert sorted(bool(body["vector"]) for body in legs) == [False, True]
+
+
 def test_create_client():
     mandatory_args = {
         "uri": "db://dev",

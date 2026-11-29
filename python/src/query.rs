@@ -1134,6 +1134,24 @@ impl VectorQuery {
         self.inner = self.inner.clone().only_if_expr(expr.0);
     }
 
+    pub fn try_python_hybrid<'py>(
+        self_: PyRef<'py, Self>,
+        fts: PyRef<'_, FTSQuery>,
+        limit: usize,
+        offset: usize,
+        method: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let vector = self_.inner.clone();
+        let fts = fts.inner.clone().full_text_search(fts.fts_query.clone());
+        future_into_py(self_.py(), async move {
+            let stream = vector
+                .try_python_hybrid(&fts, limit, offset, &method)
+                .await
+                .infer_error()?;
+            Ok(stream.map(RecordBatchStream::new))
+        })
+    }
+
     pub fn add_query_vector(&mut self, vector: Bound<'_, PyAny>) -> PyResult<()> {
         let data: ArrayData = ArrayData::from_pyarrow_bound(&vector)?;
         let array = make_array(data);
