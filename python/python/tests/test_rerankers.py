@@ -443,6 +443,26 @@ def test_rrf_multivector_ranks_each_result_list():
 
 
 @pytest.mark.parametrize("reranker_cls", [RRFReranker, MRRReranker])
+def test_rank_fusion_multivector_can_keep_duplicate_rows(reranker_cls):
+    first = pa.table({"_rowid": [10, 20], "_distance": [0.125, 0.25]})
+    second = pa.table({"_rowid": [20, 30], "_distance": [0.0625, 0.5]})
+    reranker = reranker_cls(return_score="all")
+
+    default = reranker.rerank_multivector([first, second])
+    assert default["_rowid"].to_pylist() == [20, 10, 30]
+    assert default["_distance"].to_pylist()[0] == 0.25
+
+    duplicates = reranker.rerank_multivector([first, second], deduplicate=False)
+    assert duplicates["_rowid"].to_pylist() == [20, 20, 10, 30]
+    assert sorted(duplicates["_distance"].to_pylist()[:2]) == [0.0625, 0.25]
+    default_scores = default["_relevance_score"].to_pylist()
+    assert duplicates["_relevance_score"].to_pylist() == [
+        default_scores[0],
+        *default_scores,
+    ]
+
+
+@pytest.mark.parametrize("reranker_cls", [RRFReranker, MRRReranker])
 def test_rank_fusion_return_score_all_keeps_both_scores(reranker_cls):
     # A row found by both searches must keep its vector `_distance` and its FTS
     # `_score` when the reranker is asked to return all scores.
