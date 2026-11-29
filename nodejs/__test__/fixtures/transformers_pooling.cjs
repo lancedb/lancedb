@@ -2,6 +2,12 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 const assert = require("node:assert/strict");
+const { mkdtempSync, rmSync } = require("node:fs");
+const { tmpdir } = require("node:os");
+const { join } = require("node:path");
+const { Utf8 } = require("apache-arrow");
+const { connect } = require("../../dist");
+const { LanceSchema } = require("../../dist/embedding");
 const {
   TransformersEmbeddingFunction,
 } = require("../../dist/embedding/transformers");
@@ -11,7 +17,6 @@ async function main() {
   transformers.env.allowRemoteModels = false;
   transformers.env.allowLocalModels = false;
 
-  const tokenIds = { short: [1], long: [2, 3] };
   const tokenVectors = [
     [100, 200],
     [1, 5],
@@ -19,30 +24,36 @@ async function main() {
     [6, 10],
   ];
 
-  transformers.AutoTokenizer.from_pretrained = async () => (texts, options) => {
-    assert.equal(options.padding, true);
-    const rows = texts.map((text) => tokenIds[text]);
-    const width = Math.max(...rows.map((row) => row.length));
-    const ids = rows.flatMap((row) => [
-      ...row,
-      ...Array(width - row.length).fill(0),
-    ]);
-    const dims = [rows.length, width];
-    return {
-      // biome-ignore lint/style/useNamingConvention: Transformers tokenizer output.
-      input_ids: new transformers.Tensor(
-        "int64",
-        BigInt64Array.from(ids, BigInt),
-        dims,
-      ),
-      // biome-ignore lint/style/useNamingConvention: Transformers tokenizer output.
-      attention_mask: new transformers.Tensor(
-        "int64",
-        BigInt64Array.from(ids, (id) => (id === 0 ? 0n : 1n)),
-        dims,
-      ),
-    };
-  };
+  const tokenizer = new transformers.PreTrainedTokenizer(
+    {
+      version: "1.0",
+      truncation: null,
+      padding: null,
+      normalizer: null,
+      decoder: null,
+      // biome-ignore lint/style/useNamingConvention: tokenizer JSON schema.
+      added_tokens: [],
+      // biome-ignore lint/style/useNamingConvention: tokenizer JSON schema.
+      pre_tokenizer: { type: "Whitespace" },
+      // biome-ignore lint/style/useNamingConvention: tokenizer JSON schema.
+      post_processor: null,
+      model: {
+        type: "WordLevel",
+        vocab: { "[PAD]": 0, short: 1, long: 2, longer: 3, "[UNK]": 4 },
+        // biome-ignore lint/style/useNamingConvention: tokenizer JSON schema.
+        unk_token: "[UNK]",
+      },
+    },
+    {
+      // biome-ignore lint/style/useNamingConvention: tokenizer configuration schema.
+      tokenizer_class: "PreTrainedTokenizer",
+      // biome-ignore lint/style/useNamingConvention: tokenizer configuration schema.
+      unk_token: "[UNK]",
+      // biome-ignore lint/style/useNamingConvention: tokenizer configuration schema.
+      pad_token: "[PAD]",
+    },
+  );
+  transformers.AutoTokenizer.from_pretrained = async () => tokenizer;
   transformers.AutoModel.from_pretrained = async () => ({
     config: {
       // biome-ignore lint/style/useNamingConvention: Transformers model config.
@@ -68,10 +79,37 @@ async function main() {
   await embedding.init();
   const individual = await embedding.computeQueryEmbeddings("short");
   assert.deepEqual(individual, [1, 5]);
-  assert.deepEqual(await embedding.computeSourceEmbeddings(["short", "long"]), [
-    individual,
-    [4, 8],
+  assert.deepEqual(
+    await embedding.computeSourceEmbeddings(["short", "long longer"]),
+    [individual, [4, 8]],
+  );
+
+  const texts = ["", "long longer"];
+  const attentionMask = tokenizer(texts, { padding: true }).attention_mask;
+  assert.deepEqual(attentionMask.tolist(), [
+    [0n, 0n],
+    [1n, 1n],
   ]);
+
+  const directory = mkdtempSync(join(tmpdir(), "lancedb-embedding-pooling-"));
+  const db = await connect(directory);
+  try {
+    const schema = LanceSchema({
+      text: embedding.sourceField(new Utf8()),
+      vector: embedding.vectorField(),
+    });
+    const table = await db.createEmptyTable("embeddings", schema);
+    const error = /input at index 0 has no valid tokens/;
+    await assert.rejects(embedding.computeSourceEmbeddings(texts), error);
+    await assert.rejects(table.add(texts.map((text) => ({ text }))), error);
+    assert.equal(await table.countRows(), 0);
+    await table.add([{ text: "long longer" }]);
+    const [row] = await table.query().toArray();
+    assert.deepEqual([...row.vector], [4, 8]);
+  } finally {
+    db.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
 }
 
 main().catch((error) => {

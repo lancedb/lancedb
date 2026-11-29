@@ -135,9 +135,22 @@ export class TransformersEmbeddingFunction extends EmbeddingFunction<
     const model = this.#model!;
 
     const inputs = await tokenizer(data, this.#tokenizerOptions);
+    const attentionMask = inputs.attention_mask;
+    const [batchSize, tokenCount] = attentionMask.dims;
+    for (let index = 0; index < batchSize; index++) {
+      const offset = index * tokenCount;
+      if (
+        !attentionMask.data.slice(offset, offset + tokenCount).some(Boolean)
+      ) {
+        throw new Error(
+          `Transformers embedding input at index ${index} has no valid tokens`,
+        );
+      }
+    }
+
     const outputs = await model.forward(inputs);
     const tokens = outputs[Object.keys(outputs)[0]];
-    const pooled = this.#meanPooling!(tokens, inputs.attention_mask);
+    const pooled = this.#meanPooling!(tokens, attentionMask);
     const [nItems] = pooled.dims;
 
     // TODO: support other data types
