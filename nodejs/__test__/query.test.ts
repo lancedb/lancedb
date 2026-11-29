@@ -124,6 +124,49 @@ describe("Query outputSchema", () => {
   });
 });
 
+describe("vectorSearch with promised additional vectors", () => {
+  let tmpDir: tmp.DirResult;
+  let table: Table;
+
+  beforeEach(async () => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connect(tmpDir.name);
+    table = await db.createTable("vectors", [
+      { label: "first", vector: [1, 2] },
+      { label: "second", vector: [3, 4] },
+    ]);
+  });
+
+  afterEach(() => {
+    tmpDir.removeCallback();
+  });
+
+  it("rejects with the original error when the promised vector fails", async () => {
+    const failure = new Error("additional vector rejected");
+    const query = table.vectorSearch([[1, 2], Promise.reject(failure)]);
+
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await expect(query.toArray()).rejects.toBe(failure);
+  });
+
+  it("returns results for both vectors when the promised vector resolves", async () => {
+    const results = await table
+      .vectorSearch([[1, 2], Promise.resolve([3, 4])])
+      .limit(1)
+      .toArray();
+
+    expect(results).toHaveLength(2);
+    expect(
+      results.map(({ query_index, label }) => [query_index, label]),
+    ).toEqual(
+      expect.arrayContaining([
+        [0, "first"],
+        [1, "second"],
+      ]),
+    );
+  });
+});
+
 describe("Query empty results", () => {
   let tmpDir: tmp.DirResult;
   let table: Table;
