@@ -392,6 +392,41 @@ describe.each(arrowVersions)(
       }
     });
 
+    it("reports rejected progress promises without interrupting a completed append", async () => {
+      const error = new Error("write observer failed");
+      let reject!: (reason: Error) => void;
+      const pending = new Promise<void>((_resolve, rejectPromise) => {
+        reject = rejectPromise;
+      });
+      // Prevent Jest from treating the baseline's escaped rejection as
+      // a harness error. The missing warning is the regression assertion.
+      pending.catch(() => undefined);
+      const progress = jest.fn(
+        (snapshot: import("../lancedb").WriteProgress) =>
+          snapshot.done ? pending : undefined,
+      );
+      const warn = jest
+        .spyOn(console, "warn")
+        .mockImplementation(() => undefined);
+      try {
+        const initialCount = await table.countRows();
+        const result = await table.add([{ id: 1 }, { id: 2 }], { progress });
+        expect(result.version).toBeGreaterThan(0);
+        expect(progress).toHaveBeenCalledWith(
+          expect.objectContaining({ done: true }),
+        );
+        expect(await table.countRows()).toBe(initialCount + 2);
+        reject(error);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(warn).toHaveBeenCalledWith(
+          "Table.add progress callback threw:",
+          error,
+        );
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
     it("should let me close the table", async () => {
       expect(table.isOpen()).toBe(true);
       table.close();
