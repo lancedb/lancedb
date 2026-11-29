@@ -15,6 +15,7 @@ import {
   Schema,
   Utf8,
   fromDataToBuffer,
+  makeArrowTable,
   tableFromIPC,
 } from "../lancedb/arrow";
 import { EmbeddingFunction, LanceSchema } from "../lancedb/embedding";
@@ -137,6 +138,53 @@ describe("embedding functions", () => {
       (row) => row.vector !== undefined && row.vector !== null,
     );
     expect(vectorsDefined).toEqual(new Array(5).fill(true));
+  });
+
+  it("uses the incoming Arrow schema when overwriting an embedding table", async () => {
+    @register("overwrite-schema")
+    class TestEmbedding extends EmbeddingFunction<string> {
+      ndims() {
+        return 1;
+      }
+      embeddingDataType() {
+        return new Float32();
+      }
+      async computeSourceEmbeddings(values: string[]) {
+        return values.map((value) => [value.length]);
+      }
+    }
+
+    const db = await connect(tmpDir.name);
+    const embedding = new TestEmbedding();
+    const schema = LanceSchema({
+      text: embedding.sourceField(new Utf8()),
+      vector: embedding.vectorField(),
+    });
+    const table = await db.createTable("embeddings", [{ text: "old" }], {
+      schema,
+    });
+
+    await table.add([{ text: "new row" }], { mode: "overwrite" });
+    const [embedded] = await table.query().toArray();
+    expect([...embedded.vector]).toEqual([7]);
+    expect((await table.schema()).metadata.has("embedding_functions")).toBe(
+      true,
+    );
+
+    const replacementSchema = new Schema(
+      [new Field("replacement", new Utf8(), true)],
+      new Map([["schema-version", "v2"]]),
+    );
+    const replacement = makeArrowTable([{ replacement: "new schema" }], {
+      schema: replacementSchema,
+    });
+    await table.add(replacement, { mode: "overwrite" });
+
+    expect(await table.schema()).toEqual(replacementSchema);
+    const rows = await table.query().toArray();
+    expect(rows.map((row) => row.toJSON())).toEqual([
+      { replacement: "new schema" },
+    ]);
   });
 
   it("should be able to create an empty table with an embedding function", async () => {
