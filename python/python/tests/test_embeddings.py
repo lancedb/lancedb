@@ -1254,7 +1254,7 @@ def test_jina_embeds_a_file_uri_as_an_image(tmp_path):
     image_module = pytest.importorskip("PIL.Image")
     from lancedb.embeddings.jinaai import JinaEmbeddings
 
-    image_path = tmp_path / "caf\u00e9 photo #1%.png"
+    image_path = tmp_path / "photo \u2603 #1%.png"
     image = image_module.new("RGB", (4, 4), color="red")
     image.save(image_path)
     image_uri = image_path.as_uri()
