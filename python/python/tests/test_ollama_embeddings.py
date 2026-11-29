@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 
 import numpy as np
 import pyarrow as pa
@@ -112,6 +114,46 @@ def test_ollama_query_embeddings(ollama_embeddings):
     assert function.compute_query_embeddings("hello") == [[0.0, 5.0]]
     assert len(requests) == 1
     assert requests[0]["input"] == ["hello"]
+
+
+def test_ollama_accepts_null_client_kwargs(monkeypatch):
+    pytest.importorskip("ollama")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append((self.path, body))
+            response = json.dumps({"embeddings": [[0.0, 5.0]]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            function = (
+                get_registry()
+                .get("ollama")
+                .create(
+                    host=f"http://127.0.0.1:{server.server_port}",
+                    ollama_client_kwargs=None,
+                )
+            )
+            assert function.compute_query_embeddings("hello") == [[0.0, 5.0]]
+            function._ollama_client._client.close()
+        finally:
+            server.shutdown()
+            thread.join()
+
+    assert requests == [
+        ("/api/embed", {"model": "nomic-embed-text", "input": ["hello"]})
+    ]
 
 
 def test_ollama_source_embeddings_preserves_api_error(ollama_embeddings):

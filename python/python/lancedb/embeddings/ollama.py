@@ -89,4 +89,4 @@ class OllamaEmbeddings(TextEmbeddingFunction):
     def _ollama_client(self) -> "ollama.Client":
         ollama = attempt_import_or_raise("ollama")
         # ToDo explore ollama.AsyncClient
-        return ollama.Client(host=self.host, **self.ollama_client_kwargs)
+        return ollama.Client(host=self.host, **(self.ollama_client_kwargs or {}))
