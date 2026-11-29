@@ -98,7 +98,7 @@ import {
   createAutoQuery,
   instanceOfFullTextQuery,
 } from "./query";
-import { sanitizeType } from "./sanitize";
+import { sanitizeSchema, sanitizeType } from "./sanitize";
 import { QueryParameters, toParameterBuffer } from "./sql";
 import { IntoSql, toSQL } from "./util";
 export { IndexConfig } from "./native";
@@ -1749,7 +1749,7 @@ export class LocalTable extends Table {
     const mode = options?.mode ?? "append";
     const schema =
       mode === "overwrite" && isArrowTable(data)
-        ? undefined
+        ? sanitizeSchema(data.schema)
         : await this.schema();
 
     const buffer = await fromDataToBuffer(data, undefined, schema);

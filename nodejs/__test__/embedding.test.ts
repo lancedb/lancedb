@@ -171,6 +171,15 @@ describe("embedding functions", () => {
       true,
     );
 
+    const incoming = makeArrowTable([{ text: "fresh", vector: null }], {
+      schema,
+    });
+    await table.add(incoming, { mode: "overwrite" });
+    const reopened = await db.openTable("embeddings");
+    const [fresh] = await reopened.query().toArray();
+    expect(fresh.text).toBe("fresh");
+    expect(fresh.vector?.toJSON()).toEqual([5]);
+
     const replacementSchema = new Schema(
       [new Field("replacement", new Utf8(), true)],
       new Map([["schema-version", "v2"]]),
