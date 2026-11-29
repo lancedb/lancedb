@@ -38,6 +38,30 @@ results = table.search("ETF flows").limit(3).to_list()
 ```
 </CodeGroup>
 
+## Null and empty text
+
+Null and empty text values get a null vector, and `table.add()` rejects a batch with a null
+vector under its default write policy. To keep those rows, make the text and vector columns
+nullable and pass `on_bad_vectors="null"`:
+
+<CodeGroup>
+```python Python icon="python"
+from typing import Optional
+
+class NullableDocument(LanceModel):
+    text: Optional[str] = func.SourceField()
+    vector: Optional[Vector(func.ndims())] = func.VectorField()
+
+table = db.create_table("documents_nullable", schema=NullableDocument)
+table.add(
+    [{"text": "Bitcoin ETF inflows rose for a fifth week."}, {"text": None}, {"text": ""}],
+    on_bad_vectors="null",
+)
+```
+</CodeGroup>
+
+Pass `on_bad_vectors="drop"` instead to skip those rows.
+
 ## Model and configuration
 
 | Model ID | Dimensions | Inputs per request | Truncation |
