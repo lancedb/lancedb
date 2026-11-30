@@ -15,6 +15,32 @@ use crate::{
     utils::{validate_function_name, validate_namespace},
 };
 
+// This parser diagnostic identifies a rejected pagination clause.
+fn with_catalog_pairing(mut error: Error) -> Error {
+    if let Error::Sql {
+        message,
+        grpc_code,
+        metadata,
+        ..
+    } = &mut error
+        && *grpc_code == tonic::Code::InvalidArgument as i32
+        && metadata.error_code.is_none()
+        && metadata.resource.is_none()
+    {
+        let diagnostic = metadata.server.as_ref().map_or(message.as_str(), |build| {
+            message
+                .strip_suffix(&format!(" [server: {build}]"))
+                .unwrap_or(message)
+        });
+        if diagnostic == "unexpected trailing input after the statement: LIMIT" {
+            message.push_str(
+                ". Check the Python SDK version paired with your LanceDB Enterprise build.",
+            );
+        }
+    }
+    error
+}
+
 /// The SQL result of one Function drop, before the public boolean wrapper
 /// discards the advisory details.
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -92,7 +118,8 @@ impl SqlClient {
     ) -> Result<ListingPage<FunctionVersion>> {
         let (batches, page_token) = self
             .listing_page("SHOW FUNCTIONS HISTORY", namespace, options)
-            .await?;
+            .await
+            .map_err(with_catalog_pairing)?;
         let items = strings(&batches, "definition")?
             .into_iter()
             .map(|value| {

@@ -143,6 +143,7 @@ struct TestSqlService {
     gate_refresh_release: Arc<Notify>,
     exchanges: ReceivedExchanges,
     result_overrides: Arc<std::sync::Mutex<HashMap<String, RecordBatch>>>,
+    submission_errors: HashMap<&'static str, Status>,
     materialized_view_job_handle_supported: bool,
     optimize_error: Option<Status>,
     prewarm_error: Option<Status>,
@@ -326,6 +327,7 @@ impl Default for TestSqlService {
             gate_refresh_release: Arc::new(Notify::new()),
             exchanges: Arc::new(std::sync::Mutex::new(Vec::new())),
             result_overrides: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            submission_errors: HashMap::new(),
             materialized_view_job_handle_supported: false,
             optimize_error: None,
             prewarm_error: None,
@@ -538,6 +540,9 @@ impl FlightService for TestSqlService {
                 return Err(Status::invalid_argument("invalid statement"));
             }
             self.capture_headers(request.metadata());
+            if let Some(error) = self.submission_errors.get(command.query.as_str()) {
+                return Err(error.clone());
+            }
             assert_eq!(
                 request.metadata().get(PROTOCOL_HEADER).unwrap(),
                 PROTOCOL_VERSION
@@ -3406,6 +3411,11 @@ async fn function_creation_and_description_use_sql_query_handles() {
         version_json["row_timeout_seconds"] = serde_json::json!(8.0);
         version_json["result_stability"] = serde_json::json!("input_and_context");
         version_json["runtime"] = request_json["runtime"].clone();
+        let requested_index_url = "https://requested.example/simple/";
+        version_json["runtime"]["environment"]["build"] = serde_json::json!({
+            "index_url": requested_index_url,
+            "find_links": ["https://downloads.example/wheels"],
+        });
         version_json["resolved_environment"] = serde_json::json!({
             "packages": [
                 {
@@ -3551,6 +3561,7 @@ async fn function_creation_and_description_use_sql_query_handles() {
         assert_eq!(described.row_timeout_seconds(), Some(8.0));
         assert_eq!(described.result_stability(), Some("input_and_context"));
         assert_eq!(described.runtime().unwrap().kind(), "python");
+        assert_eq!(described.requested_index_url(), Some(requested_index_url));
         assert_eq!(
             described
                 .resolved_environment()
@@ -3570,6 +3581,14 @@ async fn function_creation_and_description_use_sql_query_handles() {
         assert_eq!(described_json["max_concurrency"], 4);
         assert_eq!(described_json["row_timeout_seconds"], 8.0);
         assert_eq!(described_json["result_stability"], "input_and_context");
+        assert_eq!(
+            described_json["runtime"]["environment"]["build"],
+            serde_json::json!({"index_url": requested_index_url})
+        );
+        assert_eq!(
+            described_json["resolved_environment"]["provenance"]["configured_index_urls"],
+            serde_json::json!(["https://packages.example/simple"])
+        );
         let latest = db
             .get_function_latest("embed", &["team".into()])
             .await
@@ -4108,6 +4127,109 @@ async fn secret_listing_preserves_empty_continuations_and_validates_page_options
     assert!(zero.items.is_empty());
     assert!(zero.page_token.is_none());
     assert_eq!(statements.lock().unwrap().len(), 2);
+    shutdown.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn function_catalog_reports_pairing_for_rejected_pagination() {
+    const FORMAT: &str = "unexpected trailing input after the statement: FORMAT";
+    const LIMIT: &str = "unexpected trailing input after the statement: LIMIT";
+    const DESCRIBE: &str = "DESCRIBE FUNCTION \"embed\"";
+    const DESCRIBE_VERSION: &str = "DESCRIBE FUNCTION \"embed\" WITH (version = '1')";
+    const LIST: &str = "SHOW FUNCTIONS HISTORY IN \"public\" LIMIT 1000";
+    const CONTINUATION: &str = "SHOW FUNCTIONS HISTORY IN \"public\" LIMIT 1 FROM 'cursor'";
+
+    let mut continuation_error = Status::invalid_argument(LIMIT);
+    continuation_error.metadata_mut().insert_bin(
+        "x-lancedb-server-build-bin",
+        tonic::metadata::MetadataValue::from_bytes(
+            br#"{"release":"1.2.3","git_sha":"0123456789ab","build_date":"2024-01-01T00:00:00Z"}"#,
+        ),
+    );
+    let service = TestSqlService {
+        submission_errors: HashMap::from([
+            (DESCRIBE, Status::invalid_argument(FORMAT)),
+            (DESCRIBE_VERSION, Status::invalid_argument(FORMAT)),
+            (LIST, Status::invalid_argument(LIMIT)),
+            (CONTINUATION, continuation_error),
+        ]),
+        ..Default::default()
+    };
+    let statements = service.statements.clone();
+    let headers = service.headers.clone();
+    let (client, shutdown) = start_sql_service(service, ClientConfig::default()).await;
+    let db = RemoteDatabase::new_mock(|_| -> http::Response<String> {
+        panic!("unexpected REST request");
+    })
+    .with_sql_client(client);
+    let connection = Connection::new(Arc::new(db), Arc::new(MemoryRegistry::new()));
+    let errors = [
+        connection
+            .get_function_latest("embed", &[])
+            .await
+            .unwrap_err(),
+        connection
+            .get_function("embed", "1", &[])
+            .await
+            .unwrap_err(),
+        connection
+            .list_functions(&[], Default::default())
+            .next_page()
+            .await
+            .unwrap_err(),
+        connection
+            .list_functions(
+                &[],
+                crate::listing::ListingOptions::default()
+                    .page_limit(1)
+                    .page_token("cursor"),
+            )
+            .next_page()
+            .await
+            .unwrap_err(),
+    ];
+    assert_eq!(
+        *statements.lock().unwrap(),
+        [DESCRIBE, DESCRIBE_VERSION, LIST, CONTINUATION]
+    );
+    let headers = headers.lock().unwrap();
+    for (index, (error, diagnostic)) in errors
+        .into_iter()
+        .zip([FORMAT, FORMAT, LIMIT, LIMIT])
+        .enumerate()
+    {
+        let Error::Sql {
+            message,
+            request_id,
+            grpc_code,
+            metadata,
+        } = error
+        else {
+            panic!("unexpected catalog error: {error}")
+        };
+        assert_eq!(grpc_code, tonic::Code::InvalidArgument as i32);
+        assert_eq!(request_id, headers[index].request_id);
+        assert_eq!(metadata.error_code, None);
+        if index < 2 {
+            assert_eq!(message, diagnostic);
+            assert!(metadata.server.is_none());
+            continue;
+        }
+        let diagnostic = if let Some(server) = &metadata.server {
+            assert_eq!(index, 3);
+            assert_eq!(server.release, "1.2.3");
+            format!("{diagnostic} [server: {server}]")
+        } else {
+            assert_ne!(index, 3);
+            diagnostic.to_owned()
+        };
+        assert_eq!(
+            message,
+            format!(
+                "{diagnostic}. Check the Python SDK version paired with your LanceDB Enterprise build."
+            )
+        );
+    }
     shutdown.send(()).unwrap();
 }
 
