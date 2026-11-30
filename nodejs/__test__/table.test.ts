@@ -2697,7 +2697,7 @@ describe("schema evolution", function () {
     ]);
     expect(await tableTimes.schema()).toEqual(
       new Schema([
-        new Field("ts", new arrow.TimestampMicrosecond(), true),
+        new Field("ts", new arrow.TimestampMicrosecond(null), true),
         new Field("dur", new arrow.Duration(arrow.TimeUnit.MICROSECOND), true),
       ]),
     );
