@@ -4,7 +4,7 @@
 import { writeFile } from "node:fs/promises";
 import { Table as ArrowTable, tableFromIPC } from "apache-arrow";
 import { decodeCleanupResult } from "./cleanup";
-import { decodeCompactionResult } from "./compaction";
+import { decodeOptimizeResult } from "./optimize";
 import type { JobFailureInfo, Job as NativeJob } from "./native";
 import { decodePrewarmDataResult } from "./prewarm";
 import {
@@ -143,7 +143,7 @@ export class Job<T = void> {
       (inner.jobType === "prewarm_page_cache"
         ? (decodePrewarmDataResult as (value: unknown) => T)
         : inner.jobType === "compact"
-          ? (decodeCompactionResult as (value: unknown) => T)
+          ? (decodeOptimizeResult as (value: unknown) => T)
           : inner.jobType === "cleanup"
             ? (decodeCleanupResult as (value: unknown) => T)
             : undefined);
