@@ -444,20 +444,26 @@ jobs:
         run: pnpm exec napi artifacts -d nodejs-artifacts
       - name: List packages
         run: find npm
+      - name: Check package contents
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          pnpm check:native-symbols
+          npm pack --dry-run
+          for package_dir in npm/*; do
+            test -f "$package_dir/package.json"
+            compgen -G "$package_dir/*.node" > /dev/null
+            npm pack --dry-run "./$package_dir"
+          done
       - name: Publish
-        env:
-          DRY_RUN: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        if: startsWith(github.ref, 'refs/tags/v')
         run: |
           npm config set provenance true
-          ARGS="--access public"
-          if [[ $DRY_RUN == "true" ]]; then
-            ARGS="$ARGS --dry-run"
-          fi
+          ARGS=(--access public)
           VERSION=$(node -p "require('./package.json').version")
           if [[ $VERSION == *-* ]]; then
-            ARGS="$ARGS --tag preview"
+            ARGS+=(--tag preview)
           fi
-          npm publish $ARGS
+          npm publish "${ARGS[@]}"
   report-failure:
     name: Report Workflow Failure
     runs-on: ubuntu-latest
