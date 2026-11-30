@@ -783,9 +783,16 @@ def _cast_to_target_schema(
     def gen():
         for batch in reader:
             batch = _coerce_blob_write_columns(batch, reordered_schema)
+            unmasked = _unmasked(batch.num_rows)
+            arrays = [
+                _fill_masked_child_nulls(batch.column(index), field, unmasked)
+                for index, field in enumerate(reordered_schema)
+            ]
             # Table but not RecordBatch has cast.
             cast_batches = (
-                pa.Table.from_batches([batch]).cast(reordered_schema).to_batches()
+                pa.Table.from_arrays(arrays, schema=batch.schema)
+                .cast(reordered_schema)
+                .to_batches()
             )
             if cast_batches:
                 yield pa.RecordBatch.from_arrays(
@@ -1151,6 +1158,115 @@ def _align_container_child(child: pa.Field, target_child: pa.Field) -> pa.Field:
     # A list has one child, a map one key and one item, so an inferred child name
     # ("item") aligns positionally and adopts the table's; pa.Table.cast renames it.
     return _align_field(child, target_child).with_name(target_child.name)
+
+
+def _unmasked(length: int) -> pa.Array:
+    return pa.array([False] * length, type=pa.bool_())
+
+
+def _masked_child_placeholder(dtype: pa.DataType) -> pa.Scalar:
+    if pa.types.is_boolean(dtype):
+        return pa.scalar(False)
+    if (
+        pa.types.is_integer(dtype)
+        or pa.types.is_floating(dtype)
+        or pa.types.is_decimal(dtype)
+        or pa.types.is_temporal(dtype)
+    ):
+        return pa.scalar(0, type=dtype)
+    if (
+        pa.types.is_string(dtype)
+        or pa.types.is_large_string(dtype)
+        or pa.types.is_string_view(dtype)
+    ):
+        return pa.scalar("", type=dtype)
+    if (
+        pa.types.is_binary(dtype)
+        or pa.types.is_large_binary(dtype)
+        or pa.types.is_binary_view(dtype)
+    ):
+        return pa.scalar(b"", type=dtype)
+    if pa.types.is_fixed_size_binary(dtype):
+        return pa.scalar(b"\x00" * dtype.byte_width)
+    if (
+        pa.types.is_list(dtype)
+        or pa.types.is_large_list(dtype)
+        or pa.types.is_map(dtype)
+    ):
+        return pa.scalar([], type=dtype)
+    if pa.types.is_fixed_size_list(dtype):
+        return pa.scalar(
+            [_masked_child_placeholder(dtype.value_type).as_py()] * dtype.list_size,
+            type=dtype,
+        )
+    if pa.types.is_struct(dtype):
+        return pa.scalar(
+            {
+                field.name: _masked_child_placeholder(field.type).as_py()
+                for field in dtype
+            },
+            type=dtype,
+        )
+    return pa.scalar(None, type=dtype)
+
+
+def _fill_masked_child_nulls(
+    array: pa.Array, field: pa.Field, mask: pa.Array
+) -> pa.Array:
+    """Fill child nulls hidden by a null parent so required children still cast.
+
+    Arrow sees a null slot in every child of a null struct, and rejects that slot
+    when the target child is non-nullable. The slot is not a value the writer
+    must store, so replace it with a valid placeholder. A null in a child whose
+    parent is present stays null and is still rejected by the cast.
+    """
+    own = pc.or_(mask, pc.is_null(array))
+    target = field.type
+    if pa.types.is_struct(target) and pa.types.is_struct(array.type):
+        children = []
+        for index, child_field in enumerate(target):
+            child = array.field(index)
+            if not child_field.nullable:
+                try:
+                    child = pc.if_else(
+                        own, _masked_child_placeholder(child.type), child
+                    )
+                except (
+                    pa.ArrowInvalid,
+                    pa.ArrowNotImplementedError,
+                    pa.ArrowTypeError,
+                ):
+                    pass
+            children.append(_fill_masked_child_nulls(child, child_field, own))
+        return pa.StructArray.from_arrays(children, fields=array.type, mask=own)
+    if pa.types.is_list(target) and pa.types.is_list(array.type):
+        values = _fill_masked_child_nulls(
+            array.values, target.value_field, _unmasked(len(array.values))
+        )
+        return pa.ListArray.from_arrays(array.offsets, values, mask=own)
+    if pa.types.is_large_list(target) and pa.types.is_large_list(array.type):
+        values = _fill_masked_child_nulls(
+            array.values, target.value_field, _unmasked(len(array.values))
+        )
+        return pa.LargeListArray.from_arrays(array.offsets, values, mask=own)
+    if pa.types.is_fixed_size_list(target) and pa.types.is_fixed_size_list(array.type):
+        size = target.list_size
+        expanded = pa.array(
+            [masked for masked in own.to_pylist() for _ in range(size)],
+            type=pa.bool_(),
+        )
+        values = _fill_masked_child_nulls(array.values, target.value_field, expanded)
+        return pa.FixedSizeListArray.from_arrays(values, size, mask=own)
+    if pa.types.is_map(target) and pa.types.is_map(array.type):
+        entries = array.entries
+        keys = _fill_masked_child_nulls(
+            entries.field(0), target.key_field, _unmasked(len(entries))
+        )
+        items = _fill_masked_child_nulls(
+            entries.field(1), target.item_field, _unmasked(len(entries))
+        )
+        return pa.MapArray.from_arrays(array.offsets, keys, items, mask=own)
+    return array
 
 
 def _arrow_json_storage_type(input_type: pa.DataType) -> Optional[pa.DataType]:

@@ -28,6 +28,7 @@ import numpy as np
 import polars as pl
 import pyarrow as pa
 import pyarrow.dataset
+import pyarrow.parquet as pq
 import pytest
 from lancedb.conftest import MockTextEmbeddingFunction
 from lancedb.db import AsyncConnection, DBConnection
@@ -678,6 +679,42 @@ def test_create_table_preserves_explicit_non_nullable_schema(tmp_db: DBConnectio
         {"id": 1, "note": "a"},
         {"id": 2, "note": "b"},
     ]
+
+
+def test_create_table_null_parent_with_required_struct_child(
+    tmp_db: DBConnection,
+):
+    schema = pa.schema(
+        [
+            pa.field(
+                "profile",
+                pa.struct([pa.field("country", pa.string(), nullable=False)]),
+                nullable=True,
+            )
+        ]
+    )
+    options = dict(new_table_data_storage_version="2.2")
+    source = pa.Table.from_pylist([{"profile": {"country": "CN"}}, {"profile": None}])
+    buffer = pa.BufferOutputStream()
+    pq.write_table(source, buffer)
+    source = pq.read_table(pa.BufferReader(buffer.getvalue()))
+
+    table = tmp_db.create_table(
+        "null_parent", data=source, schema=schema, storage_options=options
+    )
+    assert table.to_arrow().to_pylist() == source.to_pylist()
+    reopened = tmp_db.open_table("null_parent")
+    assert reopened.schema.field("profile").type.field("country").nullable is False
+
+    with pytest.raises(
+        (pa.ArrowInvalid, ValueError, RuntimeError), match="non-nullable"
+    ):
+        tmp_db.create_table(
+            "null_child",
+            data=pa.Table.from_pylist([{"profile": {"country": None}}]),
+            schema=schema,
+            storage_options=options,
+        )
 
 
 def test_add(mem_db: DBConnection):
