@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-//! Tracking for server-side jobs through the `/v1/jobs` API.
+//! Monitoring and control of durable Enterprise jobs.
 
 mod profile;
 
 use std::time::Duration;
 
-use arrow_array::RecordBatch;
+use arrow_array::{Array, RecordBatch, StringArray};
 use async_trait::async_trait;
 use tokio::time::sleep;
 
@@ -226,14 +226,96 @@ pub(super) async fn fetch_job_events<S: HttpSend>(
     Ok(batches)
 }
 
+pub(super) const SQL_JOB_DETAILS_CAPABILITY: &str = "x-lancedb-sql-job-details";
+
+#[derive(Clone)]
+struct SqlJobMonitor {
+    client: super::sql::SqlClient,
+    namespace: Vec<String>,
+}
+
+impl SqlJobMonitor {
+    async fn describe(&self, job_id: &str) -> Result<(String, DescribeJobResponse)> {
+        let query = self
+            .client
+            .execute_job_monitor(crate::database::ExecuteQueryRequest {
+                query: format!(
+                    "SHOW JOB STATUS {} WITH DETAILS FORMAT JSON",
+                    super::table::quote_sql_string(job_id)
+                ),
+                default_namespace_path: self.namespace.clone(),
+                parameters: None,
+                options: Default::default(),
+            })
+            .await?;
+        let request_id = query.id().to_string();
+        let invalid = |message: &str| Error::Runtime {
+            message: format!(
+                "Invalid SQL job description for {job_id} (request_id={request_id}): {message}"
+            ),
+        };
+        let row = super::sql::receipt::ReceiptRow::read(&query)
+            .await?
+            .ok_or_else(|| invalid("expected one row"))?;
+        let doc = row
+            .column("description")
+            .and_then(|col| col.as_any().downcast_ref::<StringArray>())
+            .filter(|col| !col.is_null(0))
+            .ok_or_else(|| invalid("missing description"))?;
+        let description: DescribeJobResponse =
+            serde_json::from_str(doc.value(0)).map_err(|e| invalid(&e.to_string()))?;
+        if description.job_id != job_id {
+            return Err(invalid("job ID does not match the requested handle"));
+        }
+        Ok((request_id, description))
+    }
+}
+
 pub struct RemoteJob<S: HttpSend> {
     client: RestfulLanceDbClient<S>,
     job_id: String,
+    monitor: Option<SqlJobMonitor>,
 }
 
 impl<S: HttpSend> RemoteJob<S> {
     pub fn new(client: RestfulLanceDbClient<S>, job_id: String) -> Self {
-        Self { client, job_id }
+        Self {
+            client,
+            job_id,
+            monitor: None,
+        }
+    }
+
+    pub(super) fn with_sql_monitor(
+        mut self,
+        client: &super::sql::SqlClient,
+        namespace: &[String],
+    ) -> Self {
+        self.monitor = Some(SqlJobMonitor {
+            client: client.clone(),
+            namespace: namespace.to_vec(),
+        });
+        self
+    }
+
+    pub(super) async fn open(self, sql: Option<&super::sql::SqlClient>) -> Result<crate::job::Job> {
+        let (_, description, supported) = self.rest_description().await?;
+        let handle = match sql {
+            Some(sql)
+                if supported
+                    && matches!(
+                        description.job_type.as_str(),
+                        "compact" | "prewarm_page_cache" | "cleanup"
+                    ) =>
+            {
+                self.with_sql_monitor(sql, &[])
+            }
+            _ => self,
+        };
+        Ok(crate::job::Job::opened(
+            Box::new(handle),
+            description.into_description(),
+        ))
     }
 
     pub async fn retry_attempt(&self) -> Result<Self> {
@@ -259,17 +341,32 @@ impl<S: HttpSend> RemoteJob<S> {
                 request_id,
                 status_code: None,
             })?;
-        Ok(Self::new(self.client.clone(), job_id.to_string()))
+        Ok(Self {
+            client: self.client.clone(),
+            job_id: job_id.to_owned(),
+            monitor: self.monitor.clone(),
+        })
     }
 
-    /// One `/v1/jobs/describe` round trip.
     async fn fetch_description(&self) -> Result<(String, DescribeJobResponse)> {
+        if let Some(monitor) = &self.monitor {
+            return monitor.describe(&self.job_id).await;
+        }
+        let (request_id, description, _) = self.rest_description().await?;
+        Ok((request_id, description))
+    }
+
+    async fn rest_description(&self) -> Result<(String, DescribeJobResponse, bool)> {
         let request = self
             .client
             .post("/v1/jobs/describe")
             .json(&serde_json::json!({ "job_id": self.job_id }));
         let (request_id, response) = self.client.send(request).await?;
         let response = self.client.check_response(&request_id, response).await?;
+        let supported = response
+            .headers()
+            .get(SQL_JOB_DETAILS_CAPABILITY)
+            .is_some_and(|v| v == "1");
         let body = response.text().await.err_to_http(request_id.clone())?;
         let description: DescribeJobResponse =
             serde_json::from_str(&body).map_err(|e| Error::Http {
@@ -277,7 +374,7 @@ impl<S: HttpSend> RemoteJob<S> {
                 request_id: request_id.clone(),
                 status_code: None,
             })?;
-        Ok((request_id, description))
+        Ok((request_id, description, supported))
     }
 }
 

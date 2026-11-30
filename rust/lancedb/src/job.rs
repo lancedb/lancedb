@@ -548,6 +548,7 @@ where
         }
     }
 
+    /// Enterprise maintenance handles read scoped SQL status when the server advertises it.
     /// The current status, usually "running", "finished", "failed", or "cancelled".
     /// A running Function refresh reports "waiting_for_capacity" while it
     /// waits for execution workers. [`Job::wait`] continues polling during this wait.

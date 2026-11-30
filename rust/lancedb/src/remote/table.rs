@@ -551,7 +551,7 @@ fn quote_sql_identifier(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
 }
 
-fn quote_sql_string(value: &str) -> String {
+pub(super) fn quote_sql_string(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
@@ -4458,7 +4458,9 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
                 options: Default::default(),
             })
             .await;
-        JobReceipt::Cleanup.accept(submission, &self.client).await
+        JobReceipt::Cleanup
+            .accept(submission, &self.client, client, &self.namespace)
+            .await
     }
 
     async fn compact_async(
@@ -4481,7 +4483,9 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
                 options: Default::default(),
             })
             .await;
-        JobReceipt::Compact.accept(submission, &self.client).await
+        JobReceipt::Compact
+            .accept(submission, &self.client, client, &self.namespace)
+            .await
     }
 
     async fn add_columns(
@@ -5067,7 +5071,9 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
                 options: Default::default(),
             })
             .await;
-        JobReceipt::Prewarm.accept(submission, &self.client).await
+        JobReceipt::Prewarm
+            .accept(submission, &self.client, client, &self.namespace)
+            .await
     }
 
     async fn explain_prewarm_data(

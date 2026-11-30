@@ -14,7 +14,7 @@ import pyarrow as pa
 from lancedb.exceptions import JobCancelledError, JobFailedError
 from lancedb.db import DBConnection
 from lancedb.job import AsyncJob, Job, JobState, _progress_eta
-from lancedb.remote.errors import HttpError, RetryError
+from lancedb.remote.errors import HttpError, RetryError, SqlError
 
 
 @pytest.mark.parametrize("job_class", [AsyncJob, Job])
@@ -261,6 +261,8 @@ def wait_job(request):
 
 
 def transport_error(kind):
+    if kind == "sql":
+        return SqlError("temporarily unavailable", "req-1", 14)
     if kind == "http":
         return HttpError("error sending request", "req-1", is_transport_error=True)
     error = RetryError("retries exhausted", "req-1", 0, 3, 0, 3, 3, 3, None)
@@ -269,7 +271,7 @@ def transport_error(kind):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["http", "retry"])
+@pytest.mark.parametrize("kind", ["http", "retry", "sql"])
 async def test_wait_recovers_from_transport_errors(wait_job, kind, monkeypatch):
     inner = MagicMock(id="job-1", job_type=None)
     inner.wait = AsyncMock(side_effect=[transport_error(kind), '{"rows": 7}'])
@@ -310,6 +312,8 @@ async def test_wait_disconnection_timeout_explains_how_to_reconnect(wait_job):
 @pytest.mark.parametrize(
     "error",
     [
+        SqlError("Job not found", "req-1", 5),
+        SqlError("permission denied", "req-1", 7),
         HttpError("unauthorized", "req-1", 401),
         HttpError("not found", "req-1", 404),
         HttpError(

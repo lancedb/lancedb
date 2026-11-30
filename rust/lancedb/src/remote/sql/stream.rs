@@ -133,6 +133,7 @@ pub(super) struct OpenedSubmission {
 impl StreamingQuery {
     pub(super) async fn open(
         client: Arc<SqlClientInner>,
+        request_id: String,
         query: &str,
         parameters: Option<RecordBatch>,
         default_namespace_path: &[String],
@@ -148,7 +149,6 @@ impl StreamingQuery {
                 ),
             });
         }
-        let request_id = Uuid::new_v4().to_string();
         let read_timeout = resolve_timeout(
             client.client_config.timeout_config.read_timeout,
             "LANCE_CLIENT_READ_TIMEOUT",

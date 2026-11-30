@@ -39,6 +39,8 @@ impl JobReceipt {
         self,
         submission: Result<Query>,
         client: &RestfulLanceDbClient<S>,
+        sql: &crate::remote::sql::SqlClient,
+        namespace: &[String],
     ) -> Result<Job<T>>
     where
         T: Clone + DeserializeOwned + Send + Sync + 'static,
@@ -63,9 +65,10 @@ impl JobReceipt {
                 .filter(|versions| !versions.is_null(0))
                 .ok_or_else(|| self.invalid())?;
         }
-        Ok(Job::new_typed(Box::new(RemoteJob::new(
-            client.clone(),
-            job_id.to_owned(),
-        ))))
+        let mut handle = RemoteJob::new(client.clone(), job_id.to_owned());
+        if row.supports_sql_job_details() {
+            handle = handle.with_sql_monitor(sql, namespace);
+        }
+        Ok(Job::new_typed(Box::new(handle)))
     }
 }

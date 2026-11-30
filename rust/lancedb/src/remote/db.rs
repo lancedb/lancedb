@@ -1284,8 +1284,8 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
 
     async fn open_job(&self, job_id: &str) -> Result<Job> {
         let handle = super::job::RemoteJob::new(self.client.clone(), job_id.to_string());
-        match crate::job::JobHandle::describe(&handle).await {
-            Ok(description) => Ok(Job::opened(Box::new(handle), description)),
+        match handle.open(self.sql_client.as_ref()).await {
+            Ok(job) => Ok(job),
             Err(
                 error @ Error::Http {
                     status_code: Some(StatusCode::NOT_FOUND),

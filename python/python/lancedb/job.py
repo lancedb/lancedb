@@ -36,7 +36,7 @@ from .compaction import CompactionResult
 from .cleanup import CleanupResult
 from .prewarm import PrewarmDataResult
 from .profiling import FunctionProfile, FunctionProfileKind, FunctionProfileStatus
-from .remote.errors import HttpError, RetryError
+from .remote.errors import HttpError, RetryError, SqlError
 
 T = TypeVar("T")
 
@@ -474,6 +474,12 @@ class AsyncJob(Generic[T]):
                     if progress_callback is None:
                         return await self._inner.wait()
                     return await self._inner.wait(progress=progress_callback)
+                except SqlError as error:
+                    # Retrying a read-only poll is safe. Authorization, missing jobs
+                    # and server-reported terminal failures must reach the caller.
+                    if error.grpc_code != 14:  # gRPC UNAVAILABLE
+                        raise
+                    last_error = error
                 except (HttpError, RetryError) as error:
                     cause = error.__cause__ if isinstance(error, RetryError) else error
                     if not isinstance(cause, HttpError) or not cause.is_transport_error:

@@ -4832,6 +4832,179 @@ fn receipt_test_table(
     )
 }
 
+fn monitored_receipt() -> RecordBatch {
+    let batch = prewarm_result();
+    let schema = batch
+        .schema()
+        .as_ref()
+        .clone()
+        .with_metadata(HashMap::from([(
+            crate::remote::job::SQL_JOB_DETAILS_CAPABILITY.into(),
+            "1".into(),
+        )]));
+    batch.with_schema(Arc::new(schema)).unwrap()
+}
+
+const STATUS: &str = "SHOW JOB STATUS 'warming-job' WITH DETAILS FORMAT JSON";
+
+fn status_row(document: serde_json::Value) -> RecordBatch {
+    RecordBatch::try_from_iter([(
+        "description",
+        Arc::new(StringArray::from(vec![document.to_string()])) as ArrayRef,
+    )])
+    .unwrap()
+}
+
+#[tokio::test]
+async fn maintenance_sql_monitor_tracks_metadata_progress_timeout_and_terminal_results() {
+    use crate::job::JobWaitOptions;
+    let service = TestSqlService {
+        adaptive: true,
+        result: monitored_receipt(),
+        ..Default::default()
+    };
+    let rows = service.result_overrides.clone();
+    let statements = service.statements.clone();
+    let headers = service.headers.clone();
+    let (sql, shutdown) = start_sql_service(service, ClientConfig::default()).await;
+    let table = receipt_test_table(sql);
+    let job = table.prewarm_data_async(Default::default()).await.unwrap();
+    let mut doc = serde_json::json!({
+        "job_id":"warming-job", "job_type":"prewarm_page_cache", "job_state":"IN_PROGRESS",
+        "lifecycle_state":"queued","attempt":2,"source_table_version":42, "phase":"queued",
+        "operation_progress":{"fragments_selected":4}
+    });
+    rows.lock()
+        .unwrap()
+        .insert(STATUS.into(), status_row(doc.clone()));
+    assert_eq!(job.status().await.unwrap(), "running");
+    assert_eq!(job.attempt(), Some(2));
+    assert_eq!(job.source_table_version(), Some(42));
+    assert!(job.progress().await.unwrap().is_some());
+    assert!(
+        job.wait_with_options(JobWaitOptions::new().timeout(Duration::from_millis(80)))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("still running")
+    );
+    doc["job_state"] = "DONE".into();
+    doc["lifecycle_state"] = "succeeded".into();
+    doc["result"] = serde_json::json!({"table_version":42,"executors_targeted":2,"executors_completed":2,"fragments_selected":4});
+    rows.lock().unwrap().insert(STATUS.into(), status_row(doc));
+    let result = job
+        .wait_with_progress(|desc| assert_eq!(desc.source_table_version, Some(42)))
+        .await
+        .unwrap();
+    assert_eq!(result.table_version, 42);
+    assert!(statements.lock().unwrap()[1..].iter().all(|s| s == STATUS));
+    assert!(
+        headers
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|h| h.namespace_path == "team")
+    );
+    shutdown.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn maintenance_sql_monitor_preserves_failures_and_rejects_other_handles() {
+    let service = TestSqlService {
+        adaptive: true,
+        result: monitored_receipt(),
+        ..Default::default()
+    };
+    let rows = service.result_overrides.clone();
+    let (sql, shutdown) = start_sql_service(service, ClientConfig::default()).await;
+    let job = receipt_test_table(sql)
+        .cleanup_async(Default::default())
+        .await
+        .unwrap();
+    let mut doc = serde_json::json!({"job_id":"warming-job","job_type":"cleanup","job_state":"FAILED",
+        "failure":{"message":"cleanup worker stopped","retryable":true,"phase":"cleanup"}});
+    rows.lock()
+        .unwrap()
+        .insert(STATUS.into(), status_row(doc.clone()));
+    let Err(Error::JobFailed { failure, .. }) = job.wait().await else {
+        panic!("expected structured failure")
+    };
+    assert_eq!(failure.message.as_deref(), Some("cleanup worker stopped"));
+    assert_eq!(failure.retryable, Some(true));
+    doc["job_state"] = "CANCELLED".into();
+    rows.lock()
+        .unwrap()
+        .insert(STATUS.into(), status_row(doc.clone()));
+    assert!(matches!(job.wait().await, Err(Error::JobCancelled { .. })));
+    doc["job_id"] = "other".into();
+    rows.lock().unwrap().insert(STATUS.into(), status_row(doc));
+    assert!(
+        job.refresh()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("does not match")
+    );
+    shutdown.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn maintenance_sql_monitor_reopens_through_one_authorized_rest_lookup() {
+    let service = TestSqlService {
+        adaptive: true,
+        result: status_row(serde_json::json!({
+            "job_id":"j'1", "job_type":"cleanup","job_state":"DONE","lifecycle_state":"succeeded",
+            "result":{"old_versions":3}
+        })),
+        ..Default::default()
+    };
+    let statements = service.statements.clone();
+    let (sql, shutdown) = start_sql_service(service, ClientConfig::default()).await;
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let observed = lookups.clone();
+    let db = RemoteDatabase::new_mock(move |request| {
+        assert_eq!(request.url().path(), "/v1/jobs/describe");
+        observed.fetch_add(1, Ordering::SeqCst);
+        http::Response::builder()
+            .status(200)
+            .header(crate::remote::job::SQL_JOB_DETAILS_CAPABILITY, "1")
+            .body(r#"{"job_id":"j'1","job_type":"cleanup","job_state":"IN_PROGRESS"}"#.to_owned())
+            .unwrap()
+    })
+    .with_sql_client(sql);
+    let job = db.open_job("j'1").await.unwrap();
+    assert_eq!(job.status().await.unwrap(), "finished");
+    assert_eq!(lookups.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        statements.lock().unwrap().as_slice(),
+        ["SHOW JOB STATUS 'j''1' WITH DETAILS FORMAT JSON"]
+    );
+    shutdown.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn maintenance_sql_monitor_propagates_denial_without_rest_fallback() {
+    for status in [
+        Status::not_found("Job not found"),
+        Status::permission_denied("denied"),
+    ] {
+        let code = status.code() as i32;
+        let service = TestSqlService {
+            adaptive: true,
+            result: monitored_receipt(),
+            submission_errors: HashMap::from([(STATUS, status)]),
+            ..Default::default()
+        };
+        let (sql, shutdown) = start_sql_service(service, ClientConfig::default()).await;
+        let job = receipt_test_table(sql)
+            .compact_async(Default::default())
+            .await
+            .unwrap();
+        assert!(matches!(job.wait().await, Err(Error::Sql { grpc_code, .. }) if grpc_code == code));
+        shutdown.send(()).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn remote_maintenance_job_receipts_require_one_row_and_a_complete_stream() {
     let receipt = prewarm_result();

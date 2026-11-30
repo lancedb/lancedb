@@ -288,6 +288,21 @@ impl SqlClient {
         request: ExecuteQueryRequest,
         materialized_view_job_handle: bool,
     ) -> Result<SubmittedQuery> {
+        self.execute_internal(request, materialized_view_job_handle, Some(&self.queries))
+            .await
+    }
+
+    /// Internal status queries have no public query handle to reopen.
+    pub(super) async fn execute_job_monitor(&self, request: ExecuteQueryRequest) -> Result<Query> {
+        Ok(self.execute_internal(request, false, None).await?.query)
+    }
+
+    async fn execute_internal(
+        &self,
+        request: ExecuteQueryRequest,
+        materialized_view_job_handle: bool,
+        registry: Option<&QueryRegistry>,
+    ) -> Result<SubmittedQuery> {
         let mut client = self.inner.as_ref().clone();
         client.deadline = request
             .options
@@ -316,6 +331,7 @@ impl SqlClient {
             let query_id = Uuid::now_v7();
             let opened = StreamingQuery::open(
                 client.clone(),
+                query_id.to_string(),
                 &request.query,
                 request.parameters,
                 &request.default_namespace_path,
@@ -335,8 +351,9 @@ impl SqlClient {
                         response,
                         job_id.clone(),
                     ));
-                    self.queries
-                        .insert(query_id, RegisteredQuery::Streamed(query.clone()));
+                    if let Some(registry) = registry {
+                        registry.insert(query_id, RegisteredQuery::Streamed(query.clone()));
+                    }
                     query.start_deadline();
                     Query::new(Arc::new(StreamingQueryHandle::new(query)))
                 }
@@ -348,8 +365,9 @@ impl SqlClient {
                         poll_info,
                         job_id,
                     )?);
-                    self.queries
-                        .insert(query_id, RegisteredQuery::Polled(query.clone()));
+                    if let Some(registry) = registry {
+                        registry.insert(query_id, RegisteredQuery::Polled(query.clone()));
+                    }
                     query.start_deadline();
                     Query::new(Arc::new(RemoteQueryHandle::new(query)))
                 }

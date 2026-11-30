@@ -25,6 +25,14 @@ impl ReceiptRow {
         Ok(receipt.filter(|_| rows == 1))
     }
 
+    pub(in crate::remote) fn supports_sql_job_details(&self) -> bool {
+        self.0
+            .schema_ref()
+            .metadata()
+            .get(super::super::job::SQL_JOB_DETAILS_CAPABILITY)
+            .is_some_and(|value| value == "1")
+    }
+
     pub(in crate::remote) fn column(&self, name: &str) -> Option<&ArrayRef> {
         self.0.column_by_name(name)
     }
