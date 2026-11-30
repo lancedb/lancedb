@@ -757,6 +757,7 @@ struct BlobLocationsContext<S: HttpSend> {
     row_is_address: bool,
     expected_query_snapshot: Option<String>,
     freshness: Option<FreshnessHeaders>,
+    parent_freshness: Arc<std::sync::Mutex<FreshnessState>>,
 }
 
 impl<S: HttpSend> BlobLocationsContext<S> {
@@ -1078,6 +1079,11 @@ impl<S: HttpSend> BlobLocationsContext<S> {
                 }
                 BlobLocationItem::Proxy { .. } => {}
             }
+        }
+        if self.version.is_none()
+            && let Some(freshness) = self.freshness
+        {
+            freshness.observe_version(&self.parent_freshness, version);
         }
         log::debug!(
             "blob_locations resolved rows={} version={} identity={} elapsed_ms={:.3}",
@@ -3130,6 +3136,7 @@ impl<S: HttpSend> RemoteTable<S> {
             row_is_address: source.is_some_and(|source| source.row_is_address),
             expected_query_snapshot: identity,
             freshness,
+            parent_freshness: self.freshness.clone(),
         }
     }
 
@@ -6180,6 +6187,104 @@ mod tests {
                 None,
             ])
         );
+    }
+
+    #[tokio::test]
+    async fn latest_blob_locations_advance_the_handle_read_watermark() {
+        for use_ranges in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let resolver_calls = calls.clone();
+            let mut table = RemoteTable::new_mock(
+                "my_table".to_string(),
+                move |request| {
+                    if request.url().host_str() == Some("objects.example") {
+                        return http::Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(header::CONTENT_RANGE, "bytes 0-2/3")
+                            .body(if request.url().path() == "/new" {
+                                b"new".to_vec()
+                            } else {
+                                b"old".to_vec()
+                            })
+                            .unwrap();
+                    }
+                    assert_eq!(request.url().path(), "/v1/table/my_table/blob_locations/");
+                    let body: serde_json::Value =
+                        serde_json::from_slice(request.body().unwrap().as_bytes().unwrap())
+                            .unwrap();
+                    assert!(body["version"].is_null());
+                    let first = resolver_calls.fetch_add(1, Ordering::SeqCst) == 0;
+                    let advanced = request
+                        .headers()
+                        .get("x-lancedb-min-read-version")
+                        .is_some_and(|version| version == "2");
+                    let (version, path, inline) = if first || advanced {
+                        (2, "new", "bmV3")
+                    } else {
+                        (1, "old", "b2xk")
+                    };
+                    let item = if use_ranges {
+                        serde_json::json!({"kind": "presigned", "source_index": 0, "offset": 0, "size": 3})
+                    } else {
+                        serde_json::json!({"kind": "inline", "size": 3, "data_base64": inline})
+                    };
+                    blob_locations_json(
+                        serde_json::json!({
+                            "sources": [{"url": format!("https://objects.example/{path}")}],
+                            "items": [item],
+                        }),
+                        version,
+                    )
+                },
+                Some(Version::new(1, 15, 0)),
+            );
+            table.client.blob_presign_threshold_bytes = 1;
+            let mut headers = header::HeaderMap::new();
+            headers.insert("x-lancedb-blob-locations", "1".parse().unwrap());
+            headers.insert("x-lancedb-blob-ranges", "1".parse().unwrap());
+            table.seed_blob_locations_capability(&headers);
+            table.seed_blob_ranges_capability(&headers);
+
+            for _ in 0..2 {
+                let bytes = if use_ranges {
+                    table
+                        .fetch_blob_ranges("image", &[BlobRangeRequest::new(10, 0, 3)])
+                        .await
+                } else {
+                    table.fetch_blobs_impl("image", &[10]).await
+                }
+                .unwrap();
+                assert_eq!(bytes.value(0), b"new", "use_ranges={use_ranges}");
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn blob_locations_leave_pinned_and_previous_generations_unobserved() {
+        let table = RemoteTable::new_mock(
+            "my_table".to_string(),
+            |request| {
+                assert!(!request.headers().contains_key("x-lancedb-min-read-version"));
+                blob_locations_json(serde_json::json!({"sources": [], "items": [null]}), 7)
+            },
+            Some(Version::new(1, 15, 0)),
+        );
+        let previous_generation = table.snapshot_freshness_headers();
+        table.reset_freshness(None, false);
+        let stale = table.blob_locations_context(
+            "image",
+            None,
+            None,
+            None,
+            None,
+            Some(previous_generation),
+        );
+        stale.resolve(&[10], false).await.unwrap();
+        let source = descriptor_for_refresh_harness().source;
+        let pinned = table.blob_locations_context_for_source(&source);
+        pinned.resolve(&[10], false).await.unwrap();
+        assert_eq!(table.snapshot_freshness_headers().min_read_version, None);
     }
 
     #[tokio::test]
