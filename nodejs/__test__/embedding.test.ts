@@ -751,6 +751,10 @@ describe("embedding functions", () => {
           name: "AuthenticationError",
         }),
       },
+      ...[400, 404, 422].map((status) => ({
+        label: `HTTP ${status}`,
+        error: Object.assign(new Error("Invalid request"), { status }),
+      })),
       {
         label: "HTTP 401",
         error: Object.assign(new Error("Unauthorized"), { status: 401 }),
@@ -775,6 +779,17 @@ describe("embedding functions", () => {
       ).rejects.toBe(error);
       expect(source).toHaveBeenCalledTimes(1);
       expect(wait).not.toHaveBeenCalled();
+    });
+
+    it.each([408, 409, 429, 503])("retries HTTP %i", async (status) => {
+      query.mockRejectedValueOnce(Object.assign(new Error(), { status }));
+      query.mockResolvedValueOnce([1, 2]);
+      const func = new RetryEmbeddingFunction();
+
+      await expect(
+        func.computeQueryEmbeddingsWithRetry("second"),
+      ).resolves.toEqual([1, 2]);
+      expect(wait).toHaveBeenCalledTimes(1);
     });
 
     it("lets a provider classify its own permanent errors", async () => {

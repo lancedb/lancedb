@@ -243,9 +243,9 @@ or other resources that are needed for the embedding function to work.
 protected isRetryableError(error): boolean
 ```
 
-Whether an embedding failure should be retried. By default, known
-authentication and authorization failures are raised immediately.
-Override this method to handle provider-specific permanent errors.
+Whether an embedding failure should be retried. Authentication errors and
+HTTP 4xx errors are raised immediately, except for 408, 409 and 429.
+Override this method to handle provider-specific errors.
 
 #### Parameters
 

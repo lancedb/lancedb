@@ -318,9 +318,9 @@ export abstract class EmbeddingFunction<
   }
 
   /**
-   * Whether an embedding failure should be retried. By default, known
-   * authentication and authorization failures are raised immediately.
-   * Override this method to handle provider-specific permanent errors.
+   * Whether an embedding failure should be retried. Authentication errors and
+   * HTTP 4xx errors are raised immediately, except for 408, 409 and 429.
+   * Override this method to handle provider-specific errors.
    */
   protected isRetryableError(error: unknown): boolean {
     if (typeof error !== "object" || error === null) {
@@ -338,7 +338,19 @@ export abstract class EmbeddingFunction<
       providerError.statusCode,
       providerError.status_code,
     ];
-    return !statuses.some((status) => status === 401 || status === 403);
+    const status = statuses.find(
+      (value): value is number =>
+        typeof value === "number" &&
+        Number.isInteger(value) &&
+        value >= 100 &&
+        value <= 599,
+    );
+    return (
+      status === undefined ||
+      status < 400 ||
+      status >= 500 ||
+      [408, 409, 429].includes(status)
+    );
   }
 }
 
