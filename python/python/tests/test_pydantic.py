@@ -827,8 +827,9 @@ def test_aliased_lance_model_reads_back_its_own_table(mem_db):
     [
         pydantic.AliasChoices("userId"),
         pydantic.AliasPath("userId"),
+        pydantic.AliasChoices(pydantic.AliasPath("profile", "userId"), "userId"),
     ],
-    ids=["alias-choices", "alias-path"],
+    ids=["alias-choices", "alias-path", "nested-alias-with-flat-choice"],
 )
 def test_aliased_lance_model_with_complex_validation_alias_reads_back_its_own_table(
     mem_db, validation_alias
@@ -843,6 +844,104 @@ def test_aliased_lance_model_with_complex_validation_alias_reads_back_its_own_ta
 
     [item] = tbl.search().to_pydantic(Item)
     assert item.user_id == 1
+
+
+@pytest.fixture(
+    params=["shadowed", "safe"], ids=["shadowed-flat-alias", "same-root-safe"]
+)
+def stored_address_alias_case(request):
+    class City(LanceModel):
+        city: str
+
+    choices = [pydantic.AliasPath("shipping", "alternate"), "shipping"]
+    address = {"city": "Paris"}
+    address_type = City
+    if request.param == "shadowed":
+
+        class Address(City):
+            alternate: Optional[City] = None
+
+        choices.append("destination")
+        address["alternate"] = {"city": "Rome"}
+        address_type = Address
+
+    class Order(LanceModel):
+        address: address_type = Field(validation_alias=pydantic.AliasChoices(*choices))
+
+    order = Order.model_validate({choices[-1]: address})
+    return Order, order, address
+
+
+def test_alias_choices_preserve_stored_address(mem_db, stored_address_alias_case):
+    Order, order, address = stored_address_alias_case
+    tbl = mem_db.create_table("orders", schema=Order)
+    tbl.add([order])
+    assert tbl.search().to_arrow().to_pylist() == [{"address": address}]
+
+    [result] = tbl.search().to_pydantic(Order)
+    assert result.model_dump() == {"address": address}
+
+
+@pytest.mark.asyncio
+async def test_alias_choices_preserve_stored_address_async(
+    mem_db_async, stored_address_alias_case
+):
+    Order, order, address = stored_address_alias_case
+    tbl = await mem_db_async.create_table("orders", schema=Order)
+    await tbl.add([order])
+    query = await tbl.search()
+    assert (await query.to_arrow()).to_pylist() == [{"address": address}]
+
+    [result] = await query.to_pydantic(Order)
+    assert result.model_dump() == {"address": address}
+
+
+@pytest.fixture(
+    params=[
+        (None, 42),
+        ({"name": "Pat"}, 42),
+        ({"userId": 7}, 7),
+        ({"userId": None}, None),
+    ],
+    ids=["null-profile", "missing-leaf", "supplied-leaf", "supplied-null-leaf"],
+)
+def profile_alias_case(request):
+    class Item(LanceModel):
+        user_id: Optional[int] = Field(
+            validation_alias=pydantic.AliasChoices(
+                pydantic.AliasPath("profile", "userId"), "userId"
+            )
+        )
+
+    profile, expected = request.param
+    fields = (
+        [("userId", pa.int64())]
+        if profile and "userId" in profile
+        else [("name", pa.string())]
+    )
+    data = pa.table(
+        {"user_id": [42], "profile": pa.array([profile], type=pa.struct(fields))}
+    )
+    return Item, data, expected
+
+
+def test_alias_choices_read_actual_nested_value(mem_db, profile_alias_case):
+    Item, data, expected = profile_alias_case
+    tbl = mem_db.create_table("items", data=data)
+
+    [result] = tbl.search().to_pydantic(Item)
+    assert result.user_id == expected
+
+
+@pytest.mark.asyncio
+async def test_alias_choices_read_actual_nested_value_async(
+    mem_db_async, profile_alias_case
+):
+    Item, data, expected = profile_alias_case
+    tbl = await mem_db_async.create_table("items", data=data)
+
+    [result] = await (await tbl.search()).to_pydantic(Item)
+    assert result.user_id == expected
 
 
 def test_lower_priority_alias_takes_precedence_over_field_name(mem_db):
@@ -999,8 +1098,9 @@ async def test_aliased_lance_model_reads_back_its_own_table_async(mem_db_async):
     [
         pydantic.AliasChoices("userId"),
         pydantic.AliasPath("userId"),
+        pydantic.AliasChoices(pydantic.AliasPath("profile", "userId"), "userId"),
     ],
-    ids=["alias-choices", "alias-path"],
+    ids=["alias-choices", "alias-path", "nested-alias-with-flat-choice"],
 )
 async def test_aliased_lance_model_with_complex_validation_alias_reads_back_async(
     mem_db_async, validation_alias
