@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import json
 import os
 from unittest.mock import MagicMock
 import random
@@ -332,6 +333,35 @@ def test_rrf_reranker(tmp_path):
     _run_test_hybrid_reranker(reranker, tmp_path)
 
 
+def test_openai_reranker_aligns_scores_with_result_row_indices():
+    response = {
+        "documents": [
+            {"index": 1, "content": "Same content.", "relevance_score": 0.9},
+            {"index": 0, "content": "Same content.", "relevance_score": 0.2},
+        ]
+    }
+    client = MagicMock()
+    create = client.chat.completions.create
+    create.return_value.choices[0].message.content = json.dumps(response)
+    rows = pa.table(
+        {
+            "id": [10, 20],
+            "text": ["Same content.", "Same content."],
+            "_distance": [0.1, 0.2],
+        }
+    )
+    reranker = OpenaiReranker()
+    reranker.__dict__["_client"] = client
+    result = reranker.rerank_vector("question", rows)
+    assert result["id"].to_pylist() == [20, 10]
+    assert result["_relevance_score"].to_pylist() == pytest.approx([0.9, 0.2])
+    submitted = json.loads(create.call_args.kwargs["messages"][1]["content"])
+    assert submitted["documents"] == [
+        {"index": 0, "content": "Same content."},
+        {"index": 1, "content": "Same content."},
+    ]
+
+
 def test_mrr_reranker(tmp_path):
     reranker = MRRReranker()
     _run_test_hybrid_reranker(reranker, tmp_path)
@@ -440,6 +470,26 @@ def test_rrf_multivector_ranks_each_result_list():
     )
     assert scores[2] == pytest.approx(1 / 62 + 1 / 61)
     assert result["_rowid"].to_pylist() == [2, 1, 3]
+
+
+@pytest.mark.parametrize("reranker_cls", [RRFReranker, MRRReranker])
+def test_rank_fusion_multivector_can_keep_duplicate_rows(reranker_cls):
+    first = pa.table({"_rowid": [10, 20], "_distance": [0.125, 0.25]})
+    second = pa.table({"_rowid": [20, 30], "_distance": [0.0625, 0.5]})
+    reranker = reranker_cls(return_score="all")
+
+    default = reranker.rerank_multivector([first, second])
+    assert default["_rowid"].to_pylist() == [20, 10, 30]
+    assert default["_distance"].to_pylist()[0] == 0.25
+
+    duplicates = reranker.rerank_multivector([first, second], deduplicate=False)
+    assert duplicates["_rowid"].to_pylist() == [20, 20, 10, 30]
+    assert sorted(duplicates["_distance"].to_pylist()[:2]) == [0.0625, 0.25]
+    default_scores = default["_relevance_score"].to_pylist()
+    assert duplicates["_relevance_score"].to_pylist() == [
+        default_scores[0],
+        *default_scores,
+    ]
 
 
 @pytest.mark.parametrize("reranker_cls", [RRFReranker, MRRReranker])
@@ -600,7 +650,7 @@ def test_openai_reranker_does_not_send_temperature():
     create.return_value.choices = [
         MagicMock(
             message=MagicMock(
-                content='{"documents": [{"content": "a", "relevance_score": 0.5}]}'
+                content='{"documents": [{"index": 0, "relevance_score": 0.5}]}'
             )
         )
     ]
@@ -1048,6 +1098,62 @@ def test_model_reranker_empty_results_preserve_schema(mocker, return_score):
     reranker._client.rerank.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("texts", "expected_ids"),
+    [
+        (["first document", None, "last document"], [2, 0]),
+        ([None, None, None], []),
+    ],
+)
+def test_cohere_reranker_nullable_documents(tmp_path, mocker, texts, expected_ids):
+    table = lancedb.connect(tmp_path).create_table(
+        "documents",
+        pa.table(
+            {
+                "id": [0, 1, 2],
+                "text": pa.array(texts, type=pa.string()),
+                "vector": pa.array(
+                    [[0.0, 0.0], [0.5, 0.0], [1.0, 0.0]],
+                    type=pa.list_(pa.float32(), 2),
+                ),
+            }
+        ),
+    )
+    reranker = CohereReranker(top_n=2, return_score="all")
+    reranker._client = mocker.Mock()
+
+    def rerank(*, documents, **kwargs):
+        assert documents == ["first document", "last document"]
+        return mocker.Mock(
+            results=[
+                mocker.Mock(index=1, relevance_score=0.9),
+                mocker.Mock(index=0, relevance_score=0.7),
+            ]
+        )
+
+    reranker._client.rerank.side_effect = rerank
+    result = (
+        table.search([0.0, 0.0])
+        .limit(3)
+        .rerank(reranker, query_string="Which document is last?")
+        .to_arrow()
+    )
+
+    assert result["id"].to_pylist() == expected_ids
+    assert result.schema.field("_relevance_score").type == pa.float32()
+    assert "_distance" in result.column_names
+    if expected_ids:
+        assert result["_relevance_score"].to_pylist() == pytest.approx([0.9, 0.7])
+        reranker._client.rerank.assert_called_once_with(
+            query="Which document is last?",
+            documents=["first document", "last document"],
+            top_n=2,
+            model=reranker.model_name,
+        )
+    else:
+        reranker._client.rerank.assert_not_called()
+
+
 def test_cross_encoder_reranker_return_all(tmp_path):
     pytest.importorskip("sentence_transformers")
     reranker = CrossEncoderReranker(return_score="all")
@@ -1162,6 +1268,66 @@ def test_linear_combination_missing_fts_is_penalised():
         f"Document with FTS score (rowid 0, {scores[0]:.4f}) should beat "
         f"document with no FTS match (rowid 1, {scores[1]:.4f})"
     )
+
+
+@pytest.mark.parametrize("empty_side", ["vector", "fts"])
+def test_linear_combination_empty_side_keeps_weighted_scores(empty_side):
+    reranker = LinearCombinationReranker(weight=0.25, fill=0.4, return_score="all")
+    vector_results = pa.table(
+        {
+            "_rowid": pa.array([1], pa.uint64()),
+            "_distance": pa.array([0.2], pa.float32()),
+        }
+    )
+    fts_results = pa.table(
+        {"_rowid": pa.array([2], pa.uint64()), "_score": pa.array([0.9], pa.float32())}
+    )
+    both = reranker.rerank_hybrid("query", vector_results, fts_results)
+    scores = dict(zip(both["_rowid"].to_pylist(), both["_relevance_score"].to_pylist()))
+    if empty_side == "vector":
+        result = reranker.rerank_hybrid(
+            "query", vector_results.slice(0, 0), fts_results
+        )
+        row_id, expected, missing_column = 2, 0.825, "_distance"
+    else:
+        result = reranker.rerank_hybrid(
+            "query", vector_results, fts_results.slice(0, 0)
+        )
+        row_id, expected, missing_column = 1, 0.65, "_score"
+
+    assert result["_rowid"].to_pylist() == [row_id]
+    assert result["_relevance_score"].to_pylist() == pytest.approx([expected])
+    assert result["_relevance_score"].to_pylist() == [scores[row_id]]
+    assert result[missing_column].to_pylist() == [None]
+
+
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+def test_linear_combination_fts_only_preserves_null_scores(return_score):
+    reranker = LinearCombinationReranker(
+        weight=0.25, fill=0.4, return_score=return_score
+    )
+    vector_results = pa.table(
+        {"_rowid": pa.array([], pa.uint64()), "_distance": pa.array([], pa.float32())}
+    )
+    fts_results = pa.table(
+        {
+            "_rowid": pa.array([22, 23], pa.uint64()),
+            "_score": pa.array([0.0, None], pa.float32()),
+        }
+    )
+
+    result = reranker.rerank_hybrid("query", vector_results, fts_results)
+
+    assert result["_rowid"].to_pylist() == [22, 23]
+    relevance = result["_relevance_score"]
+    assert relevance.type == pa.float32()
+    assert relevance[0].as_py() == pytest.approx(0.15)
+    assert relevance[1].as_py() is None
+    if return_score == "all":
+        assert result["_score"].equals(fts_results["_score"])
+        assert result["_distance"].equals(pa.chunked_array([pa.nulls(2, pa.float32())]))
+    else:
+        assert result.column_names == ["_rowid", "_relevance_score"]
 
 
 @pytest.mark.parametrize("empty_side", ["vector", "fts"])

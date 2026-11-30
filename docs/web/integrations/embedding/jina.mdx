@@ -8,6 +8,25 @@ import {
   PyEmbeddingJinaMultimodal,
 } from '/snippets/provider_examples.mdx';
 
+## Vector Dimensions {#vector-dimensions}
+
+`ndims()`, used when declaring a schema such as `Vector(func.ndims())`, returns the default width of these models:
+
+| Model | Dimensions |
+|---|---|
+| `jina-clip-v1` | 768 |
+| `jina-clip-v2` | 1024 |
+| `jina-embeddings-v2-small-en` | 512 |
+| `jina-embeddings-v2-base-en` | 768 |
+| `jina-embeddings-v2-base-code` | 768 |
+| `jina-embeddings-v2-base-de` | 768 |
+| `jina-embeddings-v2-base-zh` | 768 |
+| `jina-embeddings-v2-base-es` | 768 |
+| `jina-embeddings-v3` | 1024 |
+| `jina-embeddings-v4` | 2048 |
+
+For any other model name, `ndims()` raises `ValueError`. Appending to an existing table whose vector column is a fixed-size list does not call `ndims()`: the generated vectors are checked against the width stored in the table.
+
 ## Text Embedding Models {#text-embedding-models}
 
 Jina embeddings are used to generate embeddings for text and image data.

@@ -356,7 +356,7 @@ impl BlobFile {
 ///
 /// `row_id` is obtained from a query with row ids enabled.
 /// `offset` and `length` are relative to the beginning of the logical blob.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct BlobRangeRequest {
     /// Row id of the blob value to read.
     pub row_id: u64,
@@ -656,7 +656,9 @@ fn missing_blob_row_ids_error(column: &str, requested: usize, missing: &[u64]) -
     Error::InvalidInput {
         message: format!(
             "blob read for column '{column}' requested {requested} row ids but some \
-             do not exist in the table{detail}; pass row ids collected from this table"
+             do not exist in the table{detail}; pass row ids collected from this table. \
+             If these were row positions, call take_offsets(offsets, with_row_id=True) \
+             first and pass the resulting row ids"
         ),
     }
 }

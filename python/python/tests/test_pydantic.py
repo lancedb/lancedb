@@ -592,6 +592,19 @@ def test_lance_model():
     assert t == TestModel(vec=[0.0] * 16, li=[1, 2, 3])
 
 
+def test_lance_model_with_json_schema_callback(mem_db):
+    def remove_default(schema):
+        del schema["default"]
+
+    class Document(LanceModel):
+        text: str = Field(default="", json_schema_extra=remove_default)
+
+    table = mem_db.create_table("documents", schema=Document)
+    assert table.schema == pa.schema([pa.field("text", pa.string(), nullable=False)])
+    field_schema = Document.model_json_schema()["properties"]["text"]
+    assert "default" not in field_schema
+
+
 def test_optional_nested_model():
     class WAMedia(BaseModel):
         url: str
@@ -814,8 +827,9 @@ def test_aliased_lance_model_reads_back_its_own_table(mem_db):
     [
         pydantic.AliasChoices("userId"),
         pydantic.AliasPath("userId"),
+        pydantic.AliasChoices(pydantic.AliasPath("profile", "userId"), "userId"),
     ],
-    ids=["alias-choices", "alias-path"],
+    ids=["alias-choices", "alias-path", "nested-alias-with-flat-choice"],
 )
 def test_aliased_lance_model_with_complex_validation_alias_reads_back_its_own_table(
     mem_db, validation_alias
@@ -830,6 +844,104 @@ def test_aliased_lance_model_with_complex_validation_alias_reads_back_its_own_ta
 
     [item] = tbl.search().to_pydantic(Item)
     assert item.user_id == 1
+
+
+@pytest.fixture(
+    params=["shadowed", "safe"], ids=["shadowed-flat-alias", "same-root-safe"]
+)
+def stored_address_alias_case(request):
+    class City(LanceModel):
+        city: str
+
+    choices = [pydantic.AliasPath("shipping", "alternate"), "shipping"]
+    address = {"city": "Paris"}
+    address_type = City
+    if request.param == "shadowed":
+
+        class Address(City):
+            alternate: Optional[City] = None
+
+        choices.append("destination")
+        address["alternate"] = {"city": "Rome"}
+        address_type = Address
+
+    class Order(LanceModel):
+        address: address_type = Field(validation_alias=pydantic.AliasChoices(*choices))
+
+    order = Order.model_validate({choices[-1]: address})
+    return Order, order, address
+
+
+def test_alias_choices_preserve_stored_address(mem_db, stored_address_alias_case):
+    Order, order, address = stored_address_alias_case
+    tbl = mem_db.create_table("orders", schema=Order)
+    tbl.add([order])
+    assert tbl.search().to_arrow().to_pylist() == [{"address": address}]
+
+    [result] = tbl.search().to_pydantic(Order)
+    assert result.model_dump() == {"address": address}
+
+
+@pytest.mark.asyncio
+async def test_alias_choices_preserve_stored_address_async(
+    mem_db_async, stored_address_alias_case
+):
+    Order, order, address = stored_address_alias_case
+    tbl = await mem_db_async.create_table("orders", schema=Order)
+    await tbl.add([order])
+    query = await tbl.search()
+    assert (await query.to_arrow()).to_pylist() == [{"address": address}]
+
+    [result] = await query.to_pydantic(Order)
+    assert result.model_dump() == {"address": address}
+
+
+@pytest.fixture(
+    params=[
+        (None, 42),
+        ({"name": "Pat"}, 42),
+        ({"userId": 7}, 7),
+        ({"userId": None}, None),
+    ],
+    ids=["null-profile", "missing-leaf", "supplied-leaf", "supplied-null-leaf"],
+)
+def profile_alias_case(request):
+    class Item(LanceModel):
+        user_id: Optional[int] = Field(
+            validation_alias=pydantic.AliasChoices(
+                pydantic.AliasPath("profile", "userId"), "userId"
+            )
+        )
+
+    profile, expected = request.param
+    fields = (
+        [("userId", pa.int64())]
+        if profile and "userId" in profile
+        else [("name", pa.string())]
+    )
+    data = pa.table(
+        {"user_id": [42], "profile": pa.array([profile], type=pa.struct(fields))}
+    )
+    return Item, data, expected
+
+
+def test_alias_choices_read_actual_nested_value(mem_db, profile_alias_case):
+    Item, data, expected = profile_alias_case
+    tbl = mem_db.create_table("items", data=data)
+
+    [result] = tbl.search().to_pydantic(Item)
+    assert result.user_id == expected
+
+
+@pytest.mark.asyncio
+async def test_alias_choices_read_actual_nested_value_async(
+    mem_db_async, profile_alias_case
+):
+    Item, data, expected = profile_alias_case
+    tbl = await mem_db_async.create_table("items", data=data)
+
+    [result] = await (await tbl.search()).to_pydantic(Item)
+    assert result.user_id == expected
 
 
 def test_lower_priority_alias_takes_precedence_over_field_name(mem_db):
@@ -986,8 +1098,9 @@ async def test_aliased_lance_model_reads_back_its_own_table_async(mem_db_async):
     [
         pydantic.AliasChoices("userId"),
         pydantic.AliasPath("userId"),
+        pydantic.AliasChoices(pydantic.AliasPath("profile", "userId"), "userId"),
     ],
-    ids=["alias-choices", "alias-path"],
+    ids=["alias-choices", "alias-path", "nested-alias-with-flat-choice"],
 )
 async def test_aliased_lance_model_with_complex_validation_alias_reads_back_async(
     mem_db_async, validation_alias
@@ -1239,6 +1352,67 @@ def test_literal_with_mixed_value_types_raises_type_error(annotation):
 
     with pytest.raises(TypeError, match="same type"):
         pydantic_to_schema(TestModel)
+
+
+def test_literal_with_none_is_nullable():
+    # Literal["a", None] is the same type as Optional[Literal["a"]] (PEP 586)
+    class TestModel(pydantic.BaseModel):
+        status: Literal["todo", "done", None] = None
+        opt_status: Optional[Literal["todo", None]] = None
+        tags: List[Literal["a", "b", None]]
+
+    schema = pydantic_to_schema(TestModel)
+
+    assert schema.field("status").type == pa.utf8()
+    assert schema.field("status").nullable
+    assert schema.field("opt_status").type == pa.utf8()
+    assert schema.field("opt_status").nullable
+    assert schema.field("tags").type == pa.list_(pa.field("item", pa.utf8(), True))
+
+
+def test_literal_with_none_round_trip(mem_db):
+    class TestModel(LanceModel):
+        status: Literal["todo", "done", None] = None
+        vector: Vector(2)
+
+    rows = [
+        TestModel(status="done", vector=[1.0, 2.0]),
+        TestModel(status=None, vector=[3.0, 4.0]),
+    ]
+    tbl = mem_db.create_table("test", schema=TestModel)
+    tbl.add(rows)
+
+    assert tbl.search().to_pydantic(TestModel) == rows
+
+
+def test_literal_of_plain_enum_with_none_raises_type_error():
+    # The stored value "red" would not validate against Color.RED on read.
+    class Color(Enum):
+        RED = "red"
+
+    for annotation in (Literal[Color.RED, None], Optional[Literal[Color.RED, None]]):
+        TestModel = pydantic.create_model("TestModel", color=(annotation, None))
+
+        with pytest.raises(TypeError, match="same type"):
+            pydantic_to_schema(TestModel)
+
+
+def test_literal_of_str_enum_with_none_round_trip(mem_db):
+    class Color(str, Enum):
+        RED = "red"
+
+    class TestModel(LanceModel):
+        color: Literal[Color.RED, None] = None
+        vector: Vector(2)
+
+    rows = [
+        TestModel(color=Color.RED, vector=[1.0, 2.0]),
+        TestModel(color=None, vector=[3.0, 4.0]),
+    ]
+    tbl = mem_db.create_table("test", schema=TestModel)
+    tbl.add(rows)
+
+    assert tbl.search().to_pydantic(TestModel) == rows
 
 
 def test_literal_time_and_timedelta_round_trip(mem_db):
