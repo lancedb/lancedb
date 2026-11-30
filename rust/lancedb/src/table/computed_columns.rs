@@ -5430,15 +5430,20 @@ mod tests {
 
     #[test]
     fn test_non_blob_input_does_not_require_json_round_trip() {
-        let json = lance_namespace::schema::arrow_schema_to_json(&ArrowSchema::new(vec![
-            ArrowField::new("event_time", DataType::Time64(TimeUnit::Microsecond), false),
-        ]))
-        .unwrap();
+        for (unit, expected) in [
+            (TimeUnit::Microsecond, "time64:us"),
+            (TimeUnit::Nanosecond, "time64:ns"),
+        ] {
+            let json = lance_namespace::schema::arrow_schema_to_json(&ArrowSchema::new(vec![
+                ArrowField::new("event_time", DataType::Time64(unit), false),
+            ]))
+            .unwrap();
 
-        assert_eq!(
-            canonical_input_arrow_type(&json.fields[0]).unwrap(),
-            "time64"
-        );
+            assert_eq!(
+                canonical_input_arrow_type(&json.fields[0]).unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]
