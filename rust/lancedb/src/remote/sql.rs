@@ -836,7 +836,11 @@ impl SqlClientInner {
             insert_header(&mut headers, "x-api-key", &self.api_key)?;
         }
 
-        insert_header(&mut headers, "database", &self.database)?;
+        if self.database.is_empty() {
+            headers.remove("database");
+        } else {
+            insert_header(&mut headers, "database", &self.database)?;
+        }
         if let Some(database_prefix) = &self.database_prefix {
             insert_header(&mut headers, "x-lancedb-database-prefix", database_prefix)?;
         }

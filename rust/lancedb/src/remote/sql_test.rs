@@ -5105,6 +5105,17 @@ async fn registry_monitor_can_poll_again_after_a_read_timeout() {
 }
 
 #[tokio::test]
+async fn unscoped_connections_omit_the_database_header() {
+    let mut config = ClientConfig::default();
+    config
+        .extra_headers
+        .insert("database".into(), "stale".into());
+    let sql = SqlClient::new(String::new(), None, "key".into(), None, None, config);
+    let headers = sql.inner.headers(&[], "request").await.unwrap();
+    assert!(!headers.contains_key("database"));
+}
+
+#[tokio::test]
 async fn reopen_and_poll_on_https_rest_without_a_flight_endpoint() {
     let sql = SqlClient::new(
         "test".into(),
