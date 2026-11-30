@@ -821,9 +821,9 @@ mod tests {
 
         #[derive(Debug, PartialEq, Eq)]
         enum TestProgressCall {
-            StageStart(String, Option<u64>, String),
-            StageProgress(String, u64),
-            StageComplete(String),
+            Start(String, Option<u64>, String),
+            Progress(String, u64),
+            Complete(String),
         }
         #[derive(Debug)]
         struct TestProgress {
@@ -832,31 +832,25 @@ mod tests {
         #[async_trait]
         impl IndexBuildProgress for TestProgress {
             async fn stage_start(&self, stage: &str, total: Option<u64>, unit: &str) -> Result<()> {
-                self.calls
-                    .lock()
-                    .unwrap()
-                    .push(TestProgressCall::StageStart(
-                        stage.to_string(),
-                        total,
-                        unit.to_string(),
-                    ));
+                self.calls.lock().unwrap().push(TestProgressCall::Start(
+                    stage.to_string(),
+                    total,
+                    unit.to_string(),
+                ));
                 Ok(())
             }
             async fn stage_progress(&self, stage: &str, completed: u64) -> Result<()> {
                 self.calls
                     .lock()
                     .unwrap()
-                    .push(TestProgressCall::StageProgress(
-                        stage.to_string(),
-                        completed,
-                    ));
+                    .push(TestProgressCall::Progress(stage.to_string(), completed));
                 Ok(())
             }
             async fn stage_complete(&self, stage: &str) -> Result<()> {
                 self.calls
                     .lock()
                     .unwrap()
-                    .push(TestProgressCall::StageComplete(stage.to_string()));
+                    .push(TestProgressCall::Complete(stage.to_string()));
                 Ok(())
             }
         }
@@ -883,14 +877,14 @@ mod tests {
         ] {
             assert!(
                 calls.iter().any(
-                    |call| matches!(call, TestProgressCall::StageStart(name, _, _) if name == stage)
+                    |call| matches!(call, TestProgressCall::Start(name, _, _) if name == stage)
                 ),
                 "expected stage_start for {stage}"
             );
             assert!(
-                calls.iter().any(
-                    |call| matches!(call, TestProgressCall::StageComplete(name) if name == stage)
-                ),
+                calls
+                    .iter()
+                    .any(|call| matches!(call, TestProgressCall::Complete(name) if name == stage)),
                 "expected stage_complete for {stage}"
             );
         }

@@ -407,12 +407,35 @@ impl IndexBuilder {
     /// progress, use [`Self::execute_async`] and [`Job::wait_with_progress`] instead.
     ///
     /// ```
-    /// # use std::sync::Arc;
-    /// # use lance::index::IndexBuildProgress;
-    /// # use lancedb::{Table, index::Index};
-    /// # async fn example(table: &Table, progress: Arc<dyn IndexBuildProgress>) -> lancedb::Result<()> {
+    /// use std::sync::Arc;
+    /// use async_trait::async_trait;
+    /// use lance::index::IndexBuildProgress;
+    /// use lancedb::{Table, index::Index};
+    ///
+    /// #[derive(Debug)]
+    /// struct LogProgress;
+    ///
+    /// #[async_trait]
+    /// impl IndexBuildProgress for LogProgress {
+    ///     async fn stage_start(&self, stage: &str, total: Option<u64>, unit: &str) -> lance::Result<()> {
+    ///         eprintln!("{stage}: started (total: {total:?} {unit})");
+    ///         Ok(())
+    ///     }
+    ///
+    ///     async fn stage_progress(&self, stage: &str, completed: u64) -> lance::Result<()> {
+    ///         eprintln!("{stage}: {completed} completed");
+    ///         Ok(())
+    ///     }
+    ///
+    ///     async fn stage_complete(&self, stage: &str) -> lance::Result<()> {
+    ///         eprintln!("{stage}: complete");
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// # async fn example(table: &Table) -> lancedb::Result<()> {
     /// table.create_index(&["vector"], Index::Auto)
-    ///     .progress(progress)
+    ///     .progress(Arc::new(LogProgress))
     ///     .execute_async().await?
     ///     .wait().await?;
     /// # Ok(())
