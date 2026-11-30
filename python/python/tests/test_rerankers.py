@@ -1098,6 +1098,62 @@ def test_model_reranker_empty_results_preserve_schema(mocker, return_score):
     reranker._client.rerank.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("texts", "expected_ids"),
+    [
+        (["first document", None, "last document"], [2, 0]),
+        ([None, None, None], []),
+    ],
+)
+def test_cohere_reranker_nullable_documents(tmp_path, mocker, texts, expected_ids):
+    table = lancedb.connect(tmp_path).create_table(
+        "documents",
+        pa.table(
+            {
+                "id": [0, 1, 2],
+                "text": pa.array(texts, type=pa.string()),
+                "vector": pa.array(
+                    [[0.0, 0.0], [0.5, 0.0], [1.0, 0.0]],
+                    type=pa.list_(pa.float32(), 2),
+                ),
+            }
+        ),
+    )
+    reranker = CohereReranker(top_n=2, return_score="all")
+    reranker._client = mocker.Mock()
+
+    def rerank(*, documents, **kwargs):
+        assert documents == ["first document", "last document"]
+        return mocker.Mock(
+            results=[
+                mocker.Mock(index=1, relevance_score=0.9),
+                mocker.Mock(index=0, relevance_score=0.7),
+            ]
+        )
+
+    reranker._client.rerank.side_effect = rerank
+    result = (
+        table.search([0.0, 0.0])
+        .limit(3)
+        .rerank(reranker, query_string="Which document is last?")
+        .to_arrow()
+    )
+
+    assert result["id"].to_pylist() == expected_ids
+    assert result.schema.field("_relevance_score").type == pa.float32()
+    assert "_distance" in result.column_names
+    if expected_ids:
+        assert result["_relevance_score"].to_pylist() == pytest.approx([0.9, 0.7])
+        reranker._client.rerank.assert_called_once_with(
+            query="Which document is last?",
+            documents=["first document", "last document"],
+            top_n=2,
+            model=reranker.model_name,
+        )
+    else:
+        reranker._client.rerank.assert_not_called()
+
+
 def test_cross_encoder_reranker_return_all(tmp_path):
     pytest.importorskip("sentence_transformers")
     reranker = CrossEncoderReranker(return_score="all")
