@@ -15,9 +15,8 @@ use crate::{
     utils::{validate_function_name, validate_namespace},
 };
 
-// These parser diagnostics identify a rejected clause emitted by this SDK.
-// They do not identify the server build.
-fn with_catalog_pairing(mut error: Error, clause: &str) -> Error {
+// This parser diagnostic identifies a rejected pagination clause.
+fn with_catalog_pairing(mut error: Error) -> Error {
     if let Error::Sql {
         message,
         grpc_code,
@@ -33,13 +32,9 @@ fn with_catalog_pairing(mut error: Error, clause: &str) -> Error {
                 .strip_suffix(&format!(" [server: {build}]"))
                 .unwrap_or(message)
         });
-        if diagnostic.strip_prefix("unexpected trailing input after the statement: ")
-            == Some(clause)
-        {
+        if diagnostic == "unexpected trailing input after the statement: LIMIT" {
             message.push_str(
-                ". Check the Python SDK version paired with your LanceDB Enterprise build. \
-                 For a build paired with b8, install lancedb==0.42.0b8. \
-                 To use lancedb==0.42.0b38, connect to a LanceDB Enterprise build that pins b38.",
+                ". Check the Python SDK version paired with your LanceDB Enterprise build.",
             );
         }
     }
@@ -100,7 +95,6 @@ impl SqlClient {
             Some(version) => format!(" WITH (version = {})", literal(version)),
             None => String::new(),
         };
-        let with_pairing = |error| with_catalog_pairing(error, "FORMAT");
         self.object_job(
             ExecuteQueryRequest {
                 query: format!(
@@ -113,11 +107,9 @@ impl SqlClient {
             },
             definition,
         )
-        .await
-        .map_err(with_pairing)?
+        .await?
         .wait()
         .await
-        .map_err(with_pairing)
     }
     pub(in crate::remote) async fn list_functions(
         &self,
@@ -127,7 +119,7 @@ impl SqlClient {
         let (batches, page_token) = self
             .listing_page("SHOW FUNCTIONS HISTORY", namespace, options)
             .await
-            .map_err(|error| with_catalog_pairing(error, "LIMIT"))?;
+            .map_err(with_catalog_pairing)?;
         let items = strings(&batches, "definition")?
             .into_iter()
             .map(|value| {

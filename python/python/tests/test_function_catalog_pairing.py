@@ -13,8 +13,8 @@ import pytest
 from utils import start_server_thread
 
 
-DESCRIBE = 'DESCRIBE FUNCTION "embed" FORMAT JSON'
-DESCRIBE_VERSION = "DESCRIBE FUNCTION \"embed\" WITH (version = '1') FORMAT JSON"
+DESCRIBE = 'DESCRIBE FUNCTION "embed"'
+DESCRIBE_VERSION = "DESCRIBE FUNCTION \"embed\" WITH (version = '1')"
 LIST = 'SHOW FUNCTIONS HISTORY IN "public" LIMIT 1000'
 CONTINUE = "SHOW FUNCTIONS HISTORY IN \"public\" LIMIT 1 FROM 'opaque''cursor'"
 TRAILING_INPUT = "unexpected trailing input after the statement: "
@@ -79,7 +79,7 @@ async def connect(server, asynchronous, endpoint="http://127.0.0.1:1"):
     [
         (DESCRIBE, "ArrowInvalid", TRAILING_INPUT + "LIMIT", 3),
         (LIST, "ArrowInvalid", TRAILING_INPUT + "FORMAT", 3),
-        (DESCRIBE, "ArrowInvalid", TRAILING_INPUT + "FORMATTER", 3),
+        (LIST, "ArrowInvalid", TRAILING_INPUT + "LIMITER", 3),
         (DESCRIBE, "ArrowKeyError", "Function 'embed' was not found", 5),
         (DESCRIBE, "FlightUnauthorizedError", TRAILING_INPUT + "FORMAT", 7),
         (LIST, "FlightUnavailableError", TRAILING_INPUT + "LIMIT", 14),
@@ -109,7 +109,7 @@ def test_function_catalog_preserves_other_sql_errors(
         else:
             db.execute_query(statement).read_all()
     assert diagnostic in str(exc.value)
-    assert "lancedb==" not in str(exc.value)
+    assert "Check the Python SDK version" not in str(exc.value)
     assert exc.value.grpc_code == code
     assert flight_catalog.requests == [statement]
 
@@ -127,9 +127,7 @@ async def test_function_catalog_reads_and_pages_after_discovery_404(
     )
     first = json.loads(fixture.read_text())
     second = {**first, "version": "2"}
-    description = pa.table(
-        {"description": [json.dumps(first)]}
-    ).replace_schema_metadata({"lancedb.describe.format": "json"})
+    description = pa.table({"definition": [json.dumps(first)]})
     page = pa.table({"definition": [json.dumps(first)]}).replace_schema_metadata(
         {"lancedb.next_page_token": "opaque'cursor"}
     )
@@ -170,12 +168,12 @@ async def test_function_catalog_reads_and_pages_after_discovery_404(
 async def test_function_catalog_keeps_malformed_result_errors(flight_catalog):
     flight_catalog.replies.extend(
         [
-            (DESCRIBE, pa.table({"name": ["embed"], "version": ["1"]})),
+            (DESCRIBE, pa.table({"definition": ["malformed JSON"]})),
             (LIST, pa.table({"name": ["embed"]})),
         ]
     )
     db = await connect(flight_catalog, True)
-    with pytest.raises(RuntimeError, match="requires one UTF8 description column"):
+    with pytest.raises(RuntimeError, match="invalid SQL definition"):
         await db.get_function("embed")
     with pytest.raises(RuntimeError, match="missing string column 'definition'"):
         await anext(db.list_functions())

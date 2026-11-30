@@ -4131,16 +4131,16 @@ async fn secret_listing_preserves_empty_continuations_and_validates_page_options
 }
 
 #[tokio::test]
-async fn function_catalog_reports_pairing_for_rejected_clauses() {
+async fn function_catalog_reports_pairing_for_rejected_pagination() {
     const FORMAT: &str = "unexpected trailing input after the statement: FORMAT";
     const LIMIT: &str = "unexpected trailing input after the statement: LIMIT";
-    const DESCRIBE: &str = "DESCRIBE FUNCTION \"embed\" FORMAT JSON";
-    const DESCRIBE_VERSION: &str = "DESCRIBE FUNCTION \"embed\" WITH (version = '1') FORMAT JSON";
+    const DESCRIBE: &str = "DESCRIBE FUNCTION \"embed\"";
+    const DESCRIBE_VERSION: &str = "DESCRIBE FUNCTION \"embed\" WITH (version = '1')";
     const LIST: &str = "SHOW FUNCTIONS HISTORY IN \"public\" LIMIT 1000";
     const CONTINUATION: &str = "SHOW FUNCTIONS HISTORY IN \"public\" LIMIT 1 FROM 'cursor'";
 
-    let mut describe_version_error = Status::invalid_argument(FORMAT);
-    describe_version_error.metadata_mut().insert_bin(
+    let mut continuation_error = Status::invalid_argument(LIMIT);
+    continuation_error.metadata_mut().insert_bin(
         "x-lancedb-server-build-bin",
         tonic::metadata::MetadataValue::from_bytes(
             br#"{"release":"1.2.3","git_sha":"0123456789ab","build_date":"2024-01-01T00:00:00Z"}"#,
@@ -4149,9 +4149,9 @@ async fn function_catalog_reports_pairing_for_rejected_clauses() {
     let service = TestSqlService {
         submission_errors: HashMap::from([
             (DESCRIBE, Status::invalid_argument(FORMAT)),
-            (DESCRIBE_VERSION, describe_version_error),
+            (DESCRIBE_VERSION, Status::invalid_argument(FORMAT)),
             (LIST, Status::invalid_argument(LIMIT)),
-            (CONTINUATION, Status::invalid_argument(LIMIT)),
+            (CONTINUATION, continuation_error),
         ]),
         ..Default::default()
     };
@@ -4210,20 +4210,24 @@ async fn function_catalog_reports_pairing_for_rejected_clauses() {
         assert_eq!(grpc_code, tonic::Code::InvalidArgument as i32);
         assert_eq!(request_id, headers[index].request_id);
         assert_eq!(metadata.error_code, None);
-        let original = if let Some(server) = &metadata.server {
-            assert_eq!(index, 1);
+        if index < 2 {
+            assert_eq!(message, diagnostic);
+            assert!(metadata.server.is_none());
+            continue;
+        }
+        let diagnostic = if let Some(server) = &metadata.server {
+            assert_eq!(index, 3);
             assert_eq!(server.release, "1.2.3");
             format!("{diagnostic} [server: {server}]")
         } else {
-            assert_ne!(index, 1);
+            assert_ne!(index, 3);
             diagnostic.to_owned()
         };
-        assert!(message.starts_with(&format!("{original}. ")), "{message}");
-        assert!(message.contains("lancedb==0.42.0b8"), "{message}");
-        assert!(message.contains("lancedb==0.42.0b38"), "{message}");
-        assert!(
-            message.contains("LanceDB Enterprise build that pins b38"),
-            "{message}"
+        assert_eq!(
+            message,
+            format!(
+                "{diagnostic}. Check the Python SDK version paired with your LanceDB Enterprise build."
+            )
         );
     }
     shutdown.send(()).unwrap();
