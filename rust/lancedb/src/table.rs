@@ -1571,12 +1571,11 @@ impl Table {
     /// # }
     /// ```
     ///
-    /// On LanceDB Enterprise clusters that enable direct Blob reads, large
-    /// values and individual ranges may be fetched from short-lived object-store
-    /// URLs instead of the LanceDB proxy. Clients then need network access to
-    /// the object-store endpoint, including private endpoint routing, DNS, TLS
-    /// trust and egress rules, in addition to the LanceDB endpoint. Small reads
-    /// stay on the LanceDB proxy.
+    /// On LanceDB Enterprise clusters that enable direct Blob reads, eligible
+    /// Blob V2 values of at least 32 MiB may use short-lived object-store URLs.
+    /// Smaller values go through LanceDB. Direct reads also require
+    /// network access to the object store, including endpoint routing, DNS,
+    /// TLS trust, and egress rules.
     /// Blobs inside lists cannot be fetched by row id. Returns
     /// [`Error::InvalidInput`] for those paths, when the column does not exist,
     /// or when it is not a blob column. Returns [`Error::NotSupported`] on
@@ -1628,12 +1627,11 @@ impl Table {
     /// # }
     /// ```
     ///
-    /// On LanceDB Enterprise clusters that enable direct Blob reads, large
-    /// values and individual ranges may be fetched from short-lived object-store
-    /// URLs instead of the LanceDB proxy. Clients then need network access to
-    /// the object-store endpoint, including private endpoint routing, DNS, TLS
-    /// trust and egress rules, in addition to the LanceDB endpoint. Small reads
-    /// stay on the LanceDB proxy.
+    /// On LanceDB Enterprise clusters that enable direct Blob reads, eligible
+    /// Blob V2 ranges of at least 32 MiB may use short-lived object-store URLs.
+    /// Smaller ranges go through LanceDB. Direct reads also require
+    /// network access to the object store, including endpoint routing, DNS,
+    /// TLS trust, and egress rules.
     /// Returns an error when a range is invalid, a requested row id does not
     /// exist, or the column is not a blob column. Returns
     /// [`Error::NotSupported`] on table types without blob support.
@@ -1661,12 +1659,11 @@ impl Table {
     /// `ClientConfig::blob_request_concurrency` or the
     /// `LANCE_CLIENT_BLOB_REQUEST_CONCURRENCY` environment variable to tune it.
     ///
-    /// On LanceDB Enterprise clusters that enable direct Blob reads, large
-    /// values and individual ranges may be fetched from short-lived object-store
-    /// URLs instead of the LanceDB proxy. Clients then need network access to
-    /// the object-store endpoint, including private endpoint routing, DNS, TLS
-    /// trust and egress rules, in addition to the LanceDB endpoint. Small reads
-    /// stay on the LanceDB proxy.
+    /// On LanceDB Enterprise clusters that enable direct Blob reads, eligible
+    /// Blob V2 reads of at least 32 MiB may use short-lived object-store URLs.
+    /// Smaller reads go through LanceDB. Direct reads also require
+    /// network access to the object store, including endpoint routing, DNS,
+    /// TLS trust, and egress rules.
     /// `_rowid` values stay valid after compaction when the table has stable
     /// row ids. One missing or deleted row id rejects the whole request; no
     /// partial handles are returned.
@@ -1694,10 +1691,10 @@ impl Table {
     ///
     /// The descriptor carries its table version, branch, column and row identity.
     /// Opening does not materialize the payload or change this table's checkout.
-    /// On Enterprise clusters that enable direct Blob reads, large range reads
-    /// may use a short-lived object-store URL; the client needs network access
-    /// to that endpoint in addition to the LanceDB endpoint. Small reads stay
-    /// on the authenticated LanceDB byte-range endpoint.
+    /// On Enterprise clusters that enable direct Blob reads, eligible Blob V2
+    /// ranges of at least 32 MiB may use a short-lived object-store URL.
+    /// Direct reads require network access to the object-store endpoint.
+    /// Smaller ranges go through the authenticated LanceDB byte-range endpoint.
     ///
     /// ```
     /// use lancedb::{Table, blob::BlobDescriptor};
@@ -3116,6 +3113,10 @@ impl Table {
     }
 
     /// Checks out a specific version of the Table by tag
+    ///
+    /// On Enterprise tables, the tag must belong to this handle's branch. Use
+    /// [`Self::checkout_branch`] to obtain a handle for another branch first.
+    /// A failed Enterprise tag checkout leaves the handle unchanged.
     ///
     /// Any read operation on the table will now access the data at the version referenced by the tag.
     /// As a consequence, calling this method will disable any read consistency interval
@@ -4847,6 +4848,7 @@ impl BaseTable for NativeTable {
         params: MergeInsertBuilder,
         new_data: Box<dyn RecordBatchReader + Send>,
     ) -> Result<MergeResult> {
+        self.dataset.ensure_mutable()?;
         let source_schema = arrow_array::RecordBatchReader::schema(&new_data);
         self.ensure_not_a_view("merge insert into").await?;
         computed_columns::ensure_not_written(
@@ -6059,6 +6061,22 @@ mod tests {
 
         // a pinned version is a detached head: writes are rejected
         assert!(pinned.add(sample_rows(vec![9])).execute().await.is_err());
+        let exp_head = head.version().await.unwrap();
+        for pinned_table in [&pinned, &pinned_direct] {
+            let mut merge = pinned_table.merge_insert(&["i"]);
+            merge
+                .when_matched_update_all(None)
+                .when_not_matched_insert_all();
+            let err = merge.execute(sample_rows(vec![300])).await.unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { message }
+                if message == "table cannot be modified when a specific version is checked out"));
+            assert_eq!(pinned_table.version().await.unwrap(), exp_v2);
+            assert_eq!(pinned_table.count_rows(None).await.unwrap(), 2);
+        }
+        assert_eq!(head.version().await.unwrap(), exp_head);
+        assert_eq!(head.count_rows(None).await.unwrap(), 3);
+        assert_eq!(table.version().await.unwrap(), main_v2);
+        assert_eq!(table.count_rows(None).await.unwrap(), 4);
 
         // version-only (no branch) time-travels main itself: its fork-point
         // version holds only main's first row, and the shared version number
@@ -6506,8 +6524,35 @@ mod tests {
             .unwrap();
         let version = table.version().await.unwrap();
         table.add(some_sample_data()).execute().await.unwrap();
+        let latest_version = table.version().await.unwrap();
+        let opened = conn
+            .open_table("my_table")
+            .version(version)
+            .execute()
+            .await
+            .unwrap();
         table.checkout(version).await.unwrap();
-        assert!(table.add(some_sample_data()).execute().await.is_err())
+        assert!(table.add(some_sample_data()).execute().await.is_err());
+        for pinned_table in [&table, &opened] {
+            let mut merge = pinned_table.merge_insert(&["i"]);
+            merge
+                .when_matched_update_all(None)
+                .when_not_matched_insert_all();
+            let err = merge.execute(sample_rows(vec![300])).await.unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { message }
+                if message == "table cannot be modified when a specific version is checked out"));
+            assert_eq!(pinned_table.version().await.unwrap(), version);
+            assert_eq!(pinned_table.count_rows(None).await.unwrap(), 1);
+        }
+
+        table.checkout_latest().await.unwrap();
+        assert_eq!(table.version().await.unwrap(), latest_version);
+        assert_eq!(table.count_rows(None).await.unwrap(), 2);
+        let mut merge = table.merge_insert(&["i"]);
+        merge.when_not_matched_insert_all();
+        let result = merge.execute(sample_rows(vec![300])).await.unwrap();
+        assert_eq!(result.num_inserted_rows, 1);
+        assert_eq!(table.count_rows(None).await.unwrap(), 3);
     }
 
     #[tokio::test]
