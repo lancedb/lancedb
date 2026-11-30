@@ -82,11 +82,54 @@ import {
   RefreshColumnResult,
   RefreshMaterializedViewResult,
   TableStatistics,
+  TagContents,
   Tags,
   UpdateFieldMetadataResult,
   UpdateResult,
   Table as _NativeTable,
 } from "./native";
+
+/**
+ * Copies accessor properties from a napi-rs class prototype onto an instance
+ * as own enumerable properties, reusing the same getters and setters. napi-rs
+ * exposes class fields as prototype accessors, which are invisible to
+ * `Object.keys`, object spread and `JSON.stringify`; promoting them to own
+ * properties keeps the class (and `instanceof`) intact while making returned
+ * values serializable.
+ */
+function exposeOwnAccessors<T extends object>(instance: T, keys: string[]): T {
+  const proto = Object.getPrototypeOf(instance);
+  for (const key of keys) {
+    if (Object.prototype.hasOwnProperty.call(instance, key)) continue;
+    const desc = Object.getOwnPropertyDescriptor(proto, key);
+    if (
+      desc !== undefined &&
+      (desc.get !== undefined || desc.set !== undefined)
+    ) {
+      Object.defineProperty(instance, key, {
+        get: desc.get,
+        set: desc.set,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+  }
+  return instance;
+}
+
+// `Tags` is a native napi-rs class returned directly from `Table.tags()`.
+// Post-process `list()` results so each `TagContents` instance carries
+// `version` and `manifestSize` as own enumerable properties.
+const nativeTagsList = Tags.prototype.list;
+Tags.prototype.list = async function (
+  this: Tags,
+): Promise<Record<string, TagContents>> {
+  const tags = await nativeTagsList.call(this);
+  for (const contents of Object.values(tags)) {
+    exposeOwnAccessors(contents, ["version", "manifestSize"]);
+  }
+  return tags;
+};
 import {
   AutoQuery,
   FullTextQuery,
@@ -1425,6 +1468,12 @@ export abstract class Table {
    *
    * Calling this method will set the table into time-travel mode. If you
    * wish to return to standard mode, call `checkoutLatest`.
+   *
+   * In LanceDB Embedded, a tag can select a read-only snapshot on another branch.
+   * `checkoutLatest()` returns to this handle's original branch. Restoring a
+   * snapshot from another branch is rejected before writing. Use
+   * {@link Branches.checkout} to open that branch before restoring its tag.
+   *
    * @param {number | string} version The version to checkout, could be version number or tag
    * @example
    * ```typescript
@@ -1482,15 +1531,18 @@ export abstract class Table {
   abstract branches(): Promise<Branches>;
 
   /**
-   * The branch this table handle is scoped to, or `null` for the main branch.
+   * The branch of the visible snapshot, or `null` for the main branch.
    *
-   * A handle returned by {@link Branches.create} or {@link Branches.checkout}
-   * reports the branch it targets; a handle opened normally reports `null`.
+   * During Embedded tag time travel, this can differ from the handle's original
+   * branch, which `checkoutLatest()` returns to.
    */
   abstract currentBranch(): string | null;
 
   /**
    * Restore the table to the currently checked out version
+   *
+   * LanceDB Embedded rejects a snapshot on another branch before writing.
+   * Open that branch with {@link Branches.checkout} before restoring its tag.
    *
    * This operation will fail if checkout has not been called previously
    *
@@ -2061,9 +2113,9 @@ export class LocalTable extends Table {
 
   vectorSearch(vector: IntoVector | MultiVector): VectorQuery {
     if (isMultiVector(vector)) {
-      const query = this.query().nearestTo(vector[0]);
+      let query = this.query().nearestTo(vector[0]);
       for (const v of vector.slice(1)) {
-        query.addQueryVector(v);
+        query = query.addQueryVector(v);
       }
       return query;
     }
@@ -2935,6 +2987,7 @@ export class Branches {
         ),
       );
     }
+    validateNonNegativeInteger(fromVersion ?? undefined, "fromVersion");
     return new LocalTable(
       await this.#inner.create(name, fromRefOrOptions, fromVersion),
     );
@@ -2948,6 +3001,7 @@ export class Branches {
    * latest and stays writable.
    */
   async checkout(name: string, version?: number): Promise<Table> {
+    validateNonNegativeInteger(version ?? undefined, "version");
     return new LocalTable(await this.#inner.checkout(name, version));
   }
 

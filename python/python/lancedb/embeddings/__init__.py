@@ -17,6 +17,7 @@ from .oci_genai import OCIGenAIEmbeddings
 from .ollama import OllamaEmbeddings
 from .open_clip import OpenClipEmbeddings
 from .openai import OpenAIEmbeddings
+from .assetfeed import AssetFeedEmbeddings
 from .nvidia import NvidiaEmbeddings
 from .registry import EmbeddingFunctionRegistry, get_registry, register
 from .sentence_transformers import SentenceTransformerEmbeddings
@@ -42,6 +43,7 @@ __all__ = [
     "register",
     "SentenceTransformerEmbeddings",
     "OpenAIEmbeddings",
+    "AssetFeedEmbeddings",
     "NvidiaEmbeddings",
     "OpenClipEmbeddings",
     "BedRockText",

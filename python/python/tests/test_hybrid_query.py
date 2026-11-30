@@ -81,6 +81,55 @@ async def test_async_hybrid_query_with_row_ids(table: AsyncTable):
     assert result["_rowid"].to_pylist() == [0, 3]
 
 
+def test_hybrid_rerank_return_score_all_omits_unrequested_rowid(sync_table: Table):
+    reranker = RRFReranker(return_score="all")
+
+    def hybrid():
+        return sync_table.search(query_type="hybrid").vector([0.0, 0.4]).text("dog")
+
+    default_cols = hybrid().rerank(reranker).to_arrow().column_names
+    assert "_rowid" not in default_cols
+    assert "_distance" in default_cols
+    assert "_score" in default_cols
+    assert "_relevance_score" in default_cols
+
+    explicit_false = (
+        hybrid().with_row_id(False).rerank(reranker).to_arrow().column_names
+    )
+    assert "_rowid" not in explicit_false
+    assert "_distance" in explicit_false
+    assert "_score" in explicit_false
+    assert "_relevance_score" in explicit_false
+
+    requested = hybrid().with_row_id(True).rerank(reranker).to_arrow().column_names
+    assert "_rowid" in requested
+    assert "_distance" in requested
+    assert "_score" in requested
+    assert "_relevance_score" in requested
+
+
+@pytest.mark.asyncio
+async def test_async_hybrid_rerank_return_score_all_omits_unrequested_rowid(
+    table: AsyncTable,
+):
+    reranker = RRFReranker(return_score="all")
+
+    def hybrid():
+        return table.query().nearest_to([0.0, 0.4]).nearest_to_text("dog")
+
+    result = await hybrid().rerank(reranker).to_arrow()
+    assert "_rowid" not in result.column_names
+    assert "_distance" in result.column_names
+    assert "_score" in result.column_names
+    assert "_relevance_score" in result.column_names
+
+    requested = await hybrid().with_row_id().rerank(reranker).to_arrow()
+    assert "_rowid" in requested.column_names
+    assert "_distance" in requested.column_names
+    assert "_score" in requested.column_names
+    assert "_relevance_score" in requested.column_names
+
+
 def test_hybrid_fragment_constraints_fail_loud(sync_table: Table):
     query = (
         sync_table.search("dog", query_type="hybrid")
@@ -633,6 +682,43 @@ def test_hybrid_single_fts_match_keeps_fts_weight(tmp_path, normalize):
         "apple banana",
         "cherry grape",
     ]
+
+
+@pytest.mark.parametrize("normalize", ["score", "rank"])
+def test_hybrid_tied_fts_matches_share_fts_weight(tmp_path, normalize):
+    from lancedb.rerankers import LinearCombinationReranker
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "test",
+        [
+            {"text": "zebra apple", "vector": [5.0, 5.0]},
+            {"text": "zebra grape", "vector": [5.0, 5.1]},
+            {"text": "cherry plum", "vector": [0.0, 0.0]},
+        ],
+    )
+    table.create_fts_index("text")
+
+    results = (
+        table.search(query_type="hybrid")
+        .vector([0.0, 0.0])
+        .text("zebra")
+        .rerank(LinearCombinationReranker(weight=0.3), normalize=normalize)
+        .limit(3)
+        .to_arrow()
+    )
+
+    # Both FTS matches have the same BM25 score, so both rank above the
+    # document without the keyword.
+    assert results["text"].to_pylist()[-1] == "cherry plum"
+
+
+def test_rank_gives_tied_scores_the_same_rank():
+    table = pa.table({"_score": pa.array([0.5, 0.9, 0.5, 0.1], pa.float32())})
+    ranked = LanceHybridQueryBuilder._rank(table, "_score")
+    assert ranked["_score"].to_pylist() == [2.5, 4.0, 2.5, 1.0]
+    ranked = LanceHybridQueryBuilder._rank(table, "_score", ascending=False)
+    assert ranked["_score"].to_pylist() == [2.5, 1.0, 2.5, 4.0]
 
 
 def test_hybrid_query_rejects_query_with_vector(sync_table: Table):

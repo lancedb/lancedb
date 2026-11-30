@@ -625,6 +625,7 @@
             "group": "Embedding Providers",
             "pages": [
               "integrations/embedding/huggingface",
+              "integrations/embedding/assetfeed",
               "integrations/embedding/aws",
               "integrations/embedding/cohere",
               "integrations/embedding/colpali",
@@ -646,6 +647,7 @@
             "group": "Rerankers",
             "pages": [
               "integrations/reranking/answerdotai",
+              "integrations/reranking/assetfeed",
               "integrations/reranking/cohere",
               "integrations/reranking/colbert",
               "integrations/reranking/jina",

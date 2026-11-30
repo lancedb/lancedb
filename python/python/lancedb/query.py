@@ -30,9 +30,14 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pydantic
+from pydantic_core import PydanticUndefined
 from typing_extensions import Annotated
 
-from lancedb._lancedb import fts_query_to_json
+from lancedb._lancedb import (
+    _share_hybrid_subquery_filter,
+    _uses_sql_subquery_filter,
+    fts_query_to_json,
+)
 from lancedb.background_loop import LOOP
 from . import __version__
 from .arrow import AsyncRecordBatchReader
@@ -90,71 +95,86 @@ def _top_level_alias_key(alias: Any) -> str | None:
     return None
 
 
-def _top_level_alias_keys(alias: Any) -> set[str]:
-    options = alias.choices if isinstance(alias, pydantic.AliasChoices) else (alias,)
-    return {
-        key for option in options if (key := _top_level_alias_key(option)) is not None
-    }
+def _alias_choices(alias: Any) -> tuple[Any, ...]:
+    return (
+        tuple(alias.choices) if isinstance(alias, pydantic.AliasChoices) else (alias,)
+    )
 
 
 def _single_component_alias(alias: Any) -> str | None:
-    # AliasChoices validates against the first matching source, so only use
-    # its first option as a field-name fallback.
-    option = alias.choices[0] if isinstance(alias, pydantic.AliasChoices) else alias
-    if isinstance(option, pydantic.AliasPath) and len(option.path) != 1:
+    if isinstance(alias, pydantic.AliasPath) and len(alias.path) != 1:
         # A nested path needs a structured payload; do not infer one here.
         return None
-    return _top_level_alias_key(option)
+    return _top_level_alias_key(alias)
+
+
+def _has_alias_value(alias: Any, row: dict) -> bool:
+    if isinstance(alias, pydantic.AliasPath):
+        return alias.search_dict_for_path(row) is not PydanticUndefined
+    return isinstance(alias, str) and alias in row
 
 
 def _rows_to_models(model: type[T], rows: List[dict]) -> List[T]:
     """Build ``model`` instances from result rows.
 
-    A table created from a LanceModel stores each field under its name, while
-    pydantic validates an aliased field by its alias. Pass a row's value under
-    the alias when the row has the field name but none of the aliases, so a
-    model with aliases can read the tables it wrote; rows keyed by any alias
-    still work.
+    A table created from a LanceModel stores each field under its name. Use a
+    flat validation alias for a stored value when no supplied alias resolves.
     """
     if model.model_config.get("validate_by_alias", True) is False:
         # Name-only validation: pydantic reads field names and ignores aliases.
         return [model(**row) for row in rows]
+    # populate_by_name is the pre-2.11 spelling; an explicit new flag wins.
+    if model.model_config.get(
+        "validate_by_name", model.model_config.get("populate_by_name", False)
+    ):
+        return [model(**row) for row in rows]
+
     aliases = {
-        name: field.validation_alias or field.alias
+        name: _alias_choices(field.validation_alias or field.alias)
         for name, field in model.model_fields.items()
     }
-    # populate_by_name is the pre-2.11 spelling; an explicit new flag wins.
-    accepts_by_name = model.model_config.get(
-        "validate_by_name",
-        model.model_config.get("populate_by_name", False),
-    )
     # Every top-level key some field reads, including the first step of an
     # AliasPath and each choice of an AliasChoices.
-    alias_keys = {}
-    for name, alias in aliases.items():
-        keys = _top_level_alias_keys(alias)
-        if not keys or accepts_by_name:
-            keys.add(name)
-        alias_keys[name] = keys
     readers = {}
-    for name, keys in alias_keys.items():
-        for key in keys:
+    for name, choices in aliases.items():
+        keys = {
+            key for alias in choices if (key := _top_level_alias_key(alias)) is not None
+        }
+        for key in keys or {name}:
             readers.setdefault(key, set()).add(name)
-    renames = {
-        name: target
-        for name, alias in aliases.items()
-        if (target := _single_component_alias(alias)) is not None
+
+    renames = {}
+    for name, choices in aliases.items():
         # Do not move a source that another field reads.
-        and target != name
-        and not (readers.get(name, set()) - {name})
-        # Do not add a source that another field accepts. Introducing a shared
-        # alias key could change that field's Pydantic selection.
-        and not (readers.get(target, set()) - {name})
-    }
+        if readers.get(name, set()) - {name}:
+            continue
+        targets = []
+        for index, alias in enumerate(choices):
+            target = _single_component_alias(alias)
+            if target is None:
+                continue
+            # Do not add a key that another field accepts.
+            if target == name or readers.get(target, set()) - {name}:
+                break
+            targets.append((target, index))
+        if targets:
+            renames[name] = targets
+
     for row in rows:
-        for name, target in renames.items():
-            if name in row and not any(key in row for key in alias_keys[name]):
+        for name, targets in renames.items():
+            choices = aliases[name]
+            if name not in row or any(
+                _has_alias_value(alias, row) for alias in choices
+            ):
+                continue
+            for target, index in targets:
+                candidate = {target: row[name]}
+                # Adding a flat alias can make an earlier path under the same
+                # root point inside the stored value instead of to the value.
+                if any(_has_alias_value(alias, candidate) for alias in choices[:index]):
+                    continue
                 row[target] = row.pop(name)
+                break
     return [model(**row) for row in rows]
 
 
@@ -3074,6 +3094,16 @@ class LanceFtsQueryBuilder(LanceQueryBuilder):
 
 
 class LanceEmptyQueryBuilder(LanceQueryBuilder):
+    def limit(self, limit: Union[int, None]) -> Self:
+        """Set the maximum rows for a plain scan. Zero returns no rows.
+
+        Pass ``None`` to scan without a limit.
+        """
+        if limit == 0:
+            self._limit = 0
+            return self
+        return super().limit(limit)
+
     def to_arrow(
         self,
         *,
@@ -3282,8 +3312,8 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         # WAL-PK-FUSION: delete both, and the `with_row_id` override below.
         # Set by `_create_query_builders` when the legs are fused on the key.
         self._pk_fusion: Optional[_wal_hybrid.PkFusion] = None
-        # `_with_row_id` is also turned on by `rerank(return_score="all")` for
-        # the reranker's own use, so it cannot answer "did the caller ask?".
+        # Whether the caller asked for `_rowid`. Distinct from the row ids
+        # `_run_hybrid` always requests on both legs for fusion/reranking.
         self._caller_requested_row_id = False
 
     def order_by(self, ordering: _OrderingInput = None) -> Self:
@@ -3340,9 +3370,10 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
     def with_row_id(self, with_row_id: bool) -> Self:  # WAL-PK-FUSION: delete.
         """Set whether to return row ids.
 
-        Recorded separately from `_with_row_id`, which `rerank(return_score=
-        "all")` also sets for its own use — on an RTE table only a caller who
-        asked is refused, and the reranker still falls back to the primary key.
+        Recorded separately from the row ids `_run_hybrid` requests on both
+        search legs for fusion and reranking — on an RTE table only a caller
+        who asked is refused, and the reranker still falls back to the primary
+        key.
         """
         self._caller_requested_row_id = with_row_id
         return super().with_row_id(with_row_id)
@@ -3404,11 +3435,26 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
                 blob_sources=blob_sources,
                 schema=schema,
             )
-        with ThreadPoolExecutor() as executor:
-            fts_future = executor.submit(fts_query.to_arrow, timeout=timeout)
-            vector_future = executor.submit(vector_query.to_arrow, timeout=timeout)
-            fts_results = fts_future.result()
-            vector_results = vector_future.result()
+        if (
+            isinstance(self._where, str)
+            and _uses_sql_subquery_filter(self._where)
+            and not _is_remote_query_table(self._table)
+        ):
+            # Keep the existing Python reranker, but prepare the two native
+            # legs together so they use the same snapshot and eligibility mask.
+            self._table._ensure_no_legacy_fts_index()
+            async_table = self._table._table
+            fts = async_table._sync_query_to_async(fts_query.to_query_object())
+            vec = async_table._sync_query_to_async(vector_query.to_query_object())
+            fts_results, vector_results = LOOP.run(
+                _execute_hybrid_subquery_legs(fts, vec, timeout)
+            )
+        else:
+            with ThreadPoolExecutor() as executor:
+                fts_future = executor.submit(fts_query.to_arrow, timeout=timeout)
+                vector_future = executor.submit(vector_query.to_arrow, timeout=timeout)
+                fts_results = fts_future.result()
+                vector_results = vector_future.result()
         if self._pk_fusion is not None:  # WAL-PK-FUSION: delete.
             vector_results, fts_results = self._pk_fusion.stamp(
                 vector_results, fts_results
@@ -3609,8 +3655,12 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         sort_indices = np.argsort(scores)
         if not ascending:
             sort_indices = sort_indices[::-1]
-        ranks = np.empty_like(sort_indices)
+        ranks = np.empty(len(scores))
         ranks[sort_indices] = np.arange(len(scores)) + 1
+        # Equal scores share the average of their ranks, so the order argsort
+        # happens to put them in does not decide which one counts as better.
+        _, groups, counts = np.unique(scores, return_inverse=True, return_counts=True)
+        ranks = (np.bincount(groups, weights=ranks) / counts)[groups]
         # replace the _score column with the ranks
         _score_idx = results.column_names.index(column)
         results = results.set_column(
@@ -3669,11 +3719,6 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
 
         self._norm = normalize
         self._reranker = reranker
-        if reranker.score == "all":
-            # WAL-PK-FUSION: without the fallback, `self.with_row_id(True)`.
-            # Not through `with_row_id`, which records caller intent: the
-            # reranker's need for row ids must not refuse an RTE table.
-            self._with_row_id = True
 
         return self
 
@@ -5791,6 +5836,18 @@ class AsyncVectorQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         return AsyncRecordBatchReader(results, max_batch_length=max_batch_length)
 
 
+async def _execute_hybrid_subquery_legs(
+    fts: AsyncFTSQuery, vector: AsyncVectorQuery, timeout: Optional[timedelta]
+) -> tuple[pa.Table, pa.Table]:
+    fts._inner, vector._inner = await _share_hybrid_subquery_filter(
+        fts._inner, vector._inner
+    )
+    fts_results, vector_results = await asyncio.gather(
+        fts.to_arrow(timeout=timeout), vector.to_arrow(timeout=timeout)
+    )
+    return fts_results, vector_results
+
+
 class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
     """
     A query builder that performs hybrid vector and full text search.
@@ -5936,8 +5993,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
             caller_requested_row_id=self._user_requested_row_id(),
         )
 
-    async def _prepare_hybrid_blobs(self, fts_query, blob_sources):
-        req = fts_query._inner.to_query_request()
+    async def _prepare_hybrid_blobs(self, req, blob_sources):
         blob_auto_row_id = bool(blob_sources)
         blob_paths: tuple[str, ...] = ()
         if self._table is not None:
@@ -5972,7 +6028,8 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         if not method:
             return None
         if blob_auto_row_id is None:
-            blob_auto_row_id = await self._prepare_hybrid_blobs(fts_query, None)
+            req = fts_query._inner.to_query_request()
+            blob_auto_row_id = await self._prepare_hybrid_blobs(req, None)
         if blob_auto_row_id:
             return None
         return await _try_server_hybrid(
@@ -5988,7 +6045,8 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
     ) -> AsyncRecordBatchReader:
         fts_query, vec_query, limit, offset = await self._create_child_queries()
 
-        blob_auto_row_id = await self._prepare_hybrid_blobs(fts_query, blob_sources)
+        req = fts_query._inner.to_query_request()
+        blob_auto_row_id = await self._prepare_hybrid_blobs(req, blob_sources)
         result = await self._try_server_fusion(
             fts_query, vec_query, limit, offset, blob_auto_row_id, timeout=timeout
         )
@@ -5997,10 +6055,15 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
                 result = result.drop(["_rowid"])
             return AsyncRecordBatchReader(result, max_batch_length=max_batch_length)
 
-        fts_results, vector_results = await asyncio.gather(
-            fts_query.to_arrow(timeout=timeout),
-            vec_query.to_arrow(timeout=timeout),
-        )
+        if isinstance(req.filter, str) and _uses_sql_subquery_filter(req.filter):
+            fts_results, vector_results = await _execute_hybrid_subquery_legs(
+                fts_query, vec_query, timeout
+            )
+        else:
+            fts_results, vector_results = await asyncio.gather(
+                fts_query.to_arrow(timeout=timeout),
+                vec_query.to_arrow(timeout=timeout),
+            )
         if self._pk_fusion is not None:  # WAL-PK-FUSION: delete.
             vector_results, fts_results = self._pk_fusion.stamp(
                 vector_results, fts_results

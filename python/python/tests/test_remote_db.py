@@ -470,6 +470,61 @@ async def test_merge_retry_override_isolation(sync_api):
             await check(await db.open_table("test"))
 
 
+@pytest.mark.parametrize("sync_api", [False, True])
+@pytest.mark.asyncio
+async def test_merge_insert_nullable_source_into_primary_key(sync_api):
+    # The table's primary key marker must not reach the server on a nullable
+    # source field: Lance rejects that schema before merging.
+    sent = []
+
+    def handler(request):
+        if request.path == "/v1/table/test/describe/":
+            key = {"lance-schema:unenforced-primary-key:position": "1"}
+            fields = [
+                {
+                    "name": "id",
+                    "type": {"type": "int64"},
+                    "nullable": False,
+                    "metadata": key,
+                },
+                {"name": "n", "type": {"type": "int64"}, "nullable": True},
+            ]
+            send_json(request, {"version": 1, "schema": {"fields": fields}})
+            return
+        assert urlparse(request.path).path == "/v1/table/test/merge_insert/"
+        body = bytearray()
+        if request.headers.get("Transfer-Encoding") == "chunked":
+            while size := int(request.rfile.readline().split(b";")[0], 16):
+                body.extend(request.rfile.read(size))
+                request.rfile.read(2)
+        else:
+            body.extend(
+                request.rfile.read(int(request.headers.get("Content-Length", 0)))
+            )
+        sent.append(pa.ipc.open_stream(body).read_all())
+        send_json(request, {"version": 2})
+
+    rows = [{"id": 1, "n": 10}, {"id": 2, "n": 20}]
+    if sync_api:
+        with mock_lancedb_connection(handler) as db:
+            merge = db.open_table("test").merge_insert("id")
+            merge.when_matched_update_all().when_not_matched_insert_all().execute(rows)
+    else:
+        async with mock_lancedb_connection_async(handler) as db:
+            merge = (await db.open_table("test")).merge_insert("id")
+            await (
+                merge.when_matched_update_all()
+                .when_not_matched_insert_all()
+                .execute(rows)
+            )
+
+    assert len(sent) == 1
+    assert sent[0].to_pylist() == rows
+    key = sent[0].schema.field("id")
+    assert key.nullable
+    assert not key.metadata
+
+
 @pytest.fixture
 def missing_table_handler(cached, namespace_path):
     request_ids = []
