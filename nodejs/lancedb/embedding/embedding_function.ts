@@ -18,82 +18,30 @@ import {
 import { sanitizeType } from "../sanitize";
 import { getRegistry } from "./registry";
 
-/**
- * Options for {@link retryWithExponentialBackoff}.
- */
-export interface RetryOptions {
-  /** Initial delay in seconds before the first retry. Defaults to 1. */
-  initialDelay?: number;
-  /** Base for the exponential backoff multiplier. Defaults to 2. */
-  exponentialBase?: number;
-  /** Whether to add random jitter to the delay. Defaults to true. */
-  jitter?: boolean;
-  /** Maximum number of retries. Set to 0 to disable retries. Defaults to 7. */
-  maxRetries?: number;
-}
+const MAX_RETRY_DELAY_MS = 60_000;
 
-function isNonRetryableError(error: unknown): boolean {
-  if (typeof error !== "object" || error === null) {
-    return false;
-  }
-  const err = error as Record<string, unknown>;
-
-  if (err.constructor?.name === "AuthenticationError") {
-    return true;
-  }
-  if (typeof err.status_code === "number") {
-    return err.status_code === 401 || err.status_code === 403;
-  }
-  if (typeof err.status === "number") {
-    return err.status === 401 || err.status === 403;
-  }
-  return false;
-}
-
-/**
- * Retry an async function with exponential backoff.
- *
- * Non-retryable errors (authentication failures, 401/403 status codes) are
- * rethrown immediately without consuming retries.
- *
- * @param fn    - The async function to retry.
- * @param options - Optional {@link RetryOptions} to configure retry behavior.
- * @returns The resolved value of `fn`.
- */
-export async function retryWithExponentialBackoff<R>(
+async function retryWithExponentialBackoff<R>(
   fn: () => Promise<R>,
-  options?: RetryOptions,
+  maxRetries: number,
+  isRetryable: (error: unknown) => boolean,
 ): Promise<R> {
-  const {
-    initialDelay = 1,
-    exponentialBase = 2,
-    jitter = true,
-    maxRetries = 7,
-  } = options ?? {};
+  if (!Number.isSafeInteger(maxRetries) || maxRetries < 0) {
+    throw new RangeError("maxRetries must be a nonnegative safe integer");
+  }
 
-  let numRetries = 0;
-  let delay = initialDelay;
-
-  while (true) {
+  let delayMs = 1_000;
+  for (let retries = 0; ; retries++) {
     try {
       return await fn();
-    } catch (e) {
-      // Don't retry on authentication errors (e.g., OpenAI 401)
-      // These are permanent failures that won't be fixed by retrying
-      if (isNonRetryableError(e)) throw e;
-
-      numRetries += 1;
-      if (numRetries > maxRetries) {
-        throw new Error(`Maximum number of retries (${maxRetries}) exceeded.`, {
-          cause: e,
-        });
+    } catch (error) {
+      if (retries >= maxRetries || !isRetryable(error)) {
+        throw error;
       }
-      delay *= exponentialBase * (1 + (jitter ? Math.random() : 0));
-      console.warn(
-        `Embedding retry ${numRetries}/${maxRetries} after error: ${e}. ` +
-          `Retrying in ${delay.toFixed(1)}s...`,
-      );
-      await setTimeout(delay * 1000);
+
+      delayMs = Math.min(delayMs * 2, MAX_RETRY_DELAY_MS);
+      // Keep retries spread out even once the base delay reaches the cap.
+      const waitMs = delayMs * (0.5 + Math.random() / 2);
+      await setTimeout(waitMs);
     }
   }
 }
@@ -144,8 +92,18 @@ export abstract class EmbeddingFunction<
   readonly TOptions!: M;
 
   /**
-   * Maximum number of retries for embedding API calls.
-   * Set to 0 to disable retries. Defaults to 7.
+   * Maximum number of additional attempts for a failed embedding call.
+   * Must be a nonnegative safe integer. Defaults to 7. Set to 0 to disable
+   * retries. The delay between attempts is capped at 60 seconds.
+   *
+   * Set this in your subclass to apply the same limit when LanceDB
+   * reconstructs the embedding function from table metadata.
+   *
+   * @example
+   * ```ts
+   * // In your EmbeddingFunction subclass
+   * override maxRetries = 0;
+   * ```
    */
   maxRetries = 7;
 
@@ -328,27 +286,59 @@ export abstract class EmbeddingFunction<
   }
 
   /**
-   * Compute the embeddings for a given query with retries
+   * Compute a query embedding with up to {@link maxRetries} retries.
+   * @example
+   * ```ts
+   * const vector = await func.computeQueryEmbeddingsWithRetry("hello");
+   * ```
    */
   async computeQueryEmbeddingsWithRetry(data: T): Promise<Awaited<IntoVector>> {
     return retryWithExponentialBackoff(
       () => this.computeQueryEmbeddings(data),
-      {
-        maxRetries: this.maxRetries,
-      },
+      this.maxRetries,
+      (error) => this.isRetryableError(error),
     );
   }
 
   /**
-   * Compute the embeddings for the source column in the database with retries
+   * Compute source embeddings with up to {@link maxRetries} retries.
+   * @example
+   * ```ts
+   * const vectors = await func.computeSourceEmbeddingsWithRetry(["hello", "world"]);
+   * ```
    */
   async computeSourceEmbeddingsWithRetry(
     data: T[],
   ): Promise<number[][] | Float32Array[] | Float64Array[]> {
     return retryWithExponentialBackoff(
       () => this.computeSourceEmbeddings(data),
-      { maxRetries: this.maxRetries },
+      this.maxRetries,
+      (error) => this.isRetryableError(error),
     );
+  }
+
+  /**
+   * Whether an embedding failure should be retried. By default, known
+   * authentication and authorization failures are raised immediately.
+   * Override this method to handle provider-specific permanent errors.
+   */
+  protected isRetryableError(error: unknown): boolean {
+    if (typeof error !== "object" || error === null) {
+      return true;
+    }
+    const providerError = error as Record<string, unknown>;
+    if (
+      providerError.name === "AuthenticationError" ||
+      providerError.constructor?.name === "AuthenticationError"
+    ) {
+      return false;
+    }
+    const statuses = [
+      providerError.status,
+      providerError.statusCode,
+      providerError.status_code,
+    ];
+    return !statuses.some((status) => status === 401 || status === 403);
   }
 }
 
