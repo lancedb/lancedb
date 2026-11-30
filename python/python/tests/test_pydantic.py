@@ -592,6 +592,19 @@ def test_lance_model():
     assert t == TestModel(vec=[0.0] * 16, li=[1, 2, 3])
 
 
+def test_lance_model_with_json_schema_callback(mem_db):
+    def remove_default(schema):
+        del schema["default"]
+
+    class Document(LanceModel):
+        text: str = Field(default="", json_schema_extra=remove_default)
+
+    table = mem_db.create_table("documents", schema=Document)
+    assert table.schema == pa.schema([pa.field("text", pa.string(), nullable=False)])
+    field_schema = Document.model_json_schema()["properties"]["text"]
+    assert "default" not in field_schema
+
+
 def test_optional_nested_model():
     class WAMedia(BaseModel):
         url: str
