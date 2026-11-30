@@ -12,7 +12,7 @@ use arrow_array::RecordBatch;
 use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::error::FlightError;
 use arrow_flight::flight_service_client::FlightServiceClient;
-use arrow_flight::sql::{CommandStatementQuery, ProstMessageExt};
+use arrow_flight::sql::{CommandGetSqlInfo, CommandStatementQuery, ProstMessageExt};
 use arrow_flight::{
     Action, CancelFlightInfoRequest, CancelFlightInfoResult, CancelStatus, FlightClient,
     FlightDescriptor, FlightEndpoint, FlightInfo, PollInfo,
@@ -87,6 +87,7 @@ struct SqlClientInner {
 }
 
 struct SqlConnection {
+    registry_job_details: OnceCell<bool>,
     // FlightClient does not expose its transport. Cancellation retains the channel so it can
     // install a per-call interceptor that records whether a request was dispatched.
     channel: Channel,
@@ -225,6 +226,46 @@ impl SqlClient {
             }),
             queries: Arc::new(QueryRegistry::new()),
         }
+    }
+
+    /// Discover the server contract before looking up an opaque job ID. Only the
+    /// protocol version is cached; each description is authorized by the server.
+    pub(super) async fn supports_registry_job_details(&self) -> Result<bool> {
+        let request_id = Uuid::new_v4().to_string();
+        let connection = match self.inner.connection(&request_id).await {
+            Ok(connection) => connection,
+            // Older REST deployments have no Flight listener at the derived address.
+            Err(_) if self.inner.sql_host_override.is_none() => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let supported = connection
+            .registry_job_details
+            .get_or_try_init(|| async {
+                let headers = self.inner.headers(&[], &request_id).await?;
+                let command = CommandGetSqlInfo { info: vec![] };
+                let mut request =
+                    Request::new(FlightDescriptor::new_cmd(command.as_any().encode_to_vec()));
+                *request.metadata_mut() = client_with_headers(connection.client.clone(), &headers)?
+                    .metadata()
+                    .clone();
+                let timeout = resolve_timeout(
+                    self.inner.client_config.timeout_config.read_timeout,
+                    "LANCE_CLIENT_READ_TIMEOUT",
+                    Some(DEFAULT_READ_TIMEOUT),
+                )?
+                .unwrap();
+                request.set_timeout(timeout);
+                match connection.client.clone().get_flight_info(request).await {
+                    Ok(response) => Ok(response
+                        .metadata()
+                        .get("x-lancedb-sql-registry-job-details")
+                        .is_some_and(|value| value == "1")),
+                    Err(status) if status.code() == tonic::Code::Unimplemented => Ok(false),
+                    Err(status) => Err(sql_status_error(&request_id, &status)),
+                }
+            })
+            .await?;
+        Ok(*supported)
     }
 
     /// Unknown headers are otherwise silently ignored by older SQL servers.
@@ -739,7 +780,11 @@ impl SqlClientInner {
                 let channel = connect_channel(&target, &self.client_config, request_id).await?;
                 let client = FlightServiceClient::new(channel.clone())
                     .max_decoding_message_size(MAX_SQL_MESSAGE_SIZE);
-                Ok::<_, Error>(SqlConnection { channel, client })
+                Ok::<_, Error>(SqlConnection {
+                    channel,
+                    client,
+                    registry_job_details: OnceCell::new(),
+                })
             })
             .await
     }

@@ -124,6 +124,7 @@ type ReceivedExchanges = Arc<std::sync::Mutex<Vec<(String, Option<RecordBatch>)>
 
 #[derive(Clone)]
 struct TestSqlService {
+    registry_job_details: bool,
     adaptive: bool,
     defer: bool,
     invalid_decision: bool,
@@ -331,6 +332,7 @@ impl Default for TestSqlService {
             materialized_view_job_handle_supported: false,
             optimize_error: None,
             prewarm_error: None,
+            registry_job_details: false,
             prewarm_azure_supported: false,
             exchange_drops: Arc::new(AtomicUsize::new(0)),
             result,
@@ -371,6 +373,23 @@ impl FlightService for TestSqlService {
         request: Request<FlightDescriptor>,
     ) -> std::result::Result<Response<FlightInfo>, Status> {
         self.capture_headers(request.metadata());
+        if Any::decode(request.get_ref().cmd.as_ref())
+            .ok()
+            .and_then(|any| {
+                any.unpack::<arrow_flight::sql::CommandGetSqlInfo>()
+                    .ok()
+                    .flatten()
+            })
+            .is_some()
+        {
+            let mut response = Response::new(FlightInfo::new());
+            if self.registry_job_details {
+                response
+                    .metadata_mut()
+                    .insert("x-lancedb-sql-registry-job-details", "1".parse().unwrap());
+            }
+            return Ok(response);
+        }
         assert!(
             request
                 .metadata()
@@ -4945,6 +4964,45 @@ async fn maintenance_sql_monitor_preserves_failures_and_rejects_other_handles() 
             .to_string()
             .contains("does not match")
     );
+    shutdown.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn reopen_registry_job_without_rest() {
+    let service = TestSqlService {
+        adaptive: true,
+        registry_job_details: true,
+        result: status_row(serde_json::json!({
+            "job_id":"j'1", "job_type":"future_job_family","job_state":"DONE",
+            "result":{"count":3}
+        })),
+        submission_errors: HashMap::from([
+            (
+                "SHOW JOB STATUS 'hidden' WITH DETAILS FORMAT JSON",
+                Status::not_found("Job not found"),
+            ),
+            (
+                "SHOW JOB STATUS 'denied' WITH DETAILS FORMAT JSON",
+                Status::permission_denied("denied"),
+            ),
+        ]),
+        ..Default::default()
+    };
+    let (sql, shutdown) = start_sql_service(service, ClientConfig::default()).await;
+    let db =
+        RemoteDatabase::new_mock(|_| -> http::Response<String> { panic!("reopen must use SQL") })
+            .with_sql_client(sql);
+    let job = db.open_job("j'1").await.unwrap();
+    assert_eq!(job.job_type().unwrap(), "future_job_family");
+    assert_eq!(job.status().await.unwrap(), "finished");
+    assert!(matches!(
+        db.open_job("hidden").await,
+        Err(Error::JobNotFound { .. })
+    ));
+    assert!(matches!(
+        db.open_job("denied").await,
+        Err(Error::Sql { grpc_code: 7, .. })
+    ));
     shutdown.send(()).unwrap();
 }
 

@@ -299,6 +299,26 @@ impl<S: HttpSend> RemoteJob<S> {
     }
 
     pub(super) async fn open(self, sql: Option<&super::sql::SqlClient>) -> Result<crate::job::Job> {
+        if let Some(sql) = sql
+            && sql.supports_registry_job_details().await?
+        {
+            let handle = self.with_sql_monitor(sql, &[]);
+            let (_, description) =
+                handle
+                    .fetch_description()
+                    .await
+                    .map_err(|error| match error {
+                        Error::Sql { grpc_code: 5, .. } => Error::JobNotFound {
+                            job_id: handle.job_id.clone(),
+                            source: Box::new(error),
+                        },
+                        error => error,
+                    })?;
+            return Ok(crate::job::Job::opened(
+                Box::new(handle),
+                description.into_description(),
+            ));
+        }
         let (_, description, supported) = self.rest_description().await?;
         let handle = match sql {
             Some(sql)
