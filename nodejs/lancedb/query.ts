@@ -91,9 +91,11 @@ function blobProjectionSource(sql: string): string {
     return sql;
   }
 
-  return Array.from(column.matchAll(SQL_COLUMN_COMPONENT), ([part]) =>
+  const parts = Array.from(column.matchAll(SQL_COLUMN_COMPONENT), ([part]) =>
     part.startsWith("`") ? part.slice(1, -1).replaceAll("``", "`") : part,
-  ).join(".");
+  );
+  // The Blob lookup uses dots as separators and cannot distinguish literal dots.
+  return parts.some((part) => part.includes(".")) ? sql : parts.join(".");
 }
 
 function blobSources(

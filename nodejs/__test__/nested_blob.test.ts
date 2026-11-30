@@ -248,6 +248,39 @@ describe('nested blobs with blobMode "bytes"', () => {
     },
   );
 
+  it("leaves a quoted component containing a dot as a descriptor", async () => {
+    const db = await connect(tmpDir.name);
+    const schema = new Schema([
+      new Field(
+        "info",
+        new Struct([
+          blob("image.ext"),
+          new Field("image", new Struct([blob("ext")]), true),
+        ]),
+        true,
+      ),
+    ]);
+    const dotted = await db.createTable(
+      "dotted_blobs",
+      [
+        {
+          info: {
+            "image.ext": Buffer.from("literal"),
+            image: { ext: Buffer.from("nested") },
+          },
+        },
+      ],
+      { schema },
+    );
+    const [row] = await dotted
+      .query()
+      .select({ literal: "info.`image.ext`", nested: "info.`image`.ext" })
+      .toArray({ blobMode: "bytes" });
+
+    expect(Number(row.literal.size)).toBe(7);
+    expect(Buffer.from(row.nested).toString()).toBe("nested");
+  });
+
   it("materializes dotted aliases independently of nested fields", async () => {
     const [row] = await table
       .query()
