@@ -12,6 +12,7 @@ import pyarrow.compute as pc
 import pytest
 from lancedb.conftest import MockTextEmbeddingFunction  # noqa
 from lancedb.embeddings import EmbeddingFunctionRegistry
+from lancedb.index import FTS
 from lancedb.pydantic import LanceModel, Vector
 from lancedb.rerankers import (
     LinearCombinationReranker,
@@ -408,6 +409,72 @@ def test_mrr_multivector_rewards_consensus():
     assert scores[2] > scores[1]
     # The consensus document ranks first overall.
     assert result["_rowid"].to_pylist()[0] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("query_type", ["vector", "fts"])
+@pytest.mark.parametrize(
+    "return_score,with_row_id,empty",
+    [
+        ("relevance", False, False),
+        ("all", False, False),
+        ("relevance", True, True),
+        ("all", True, True),
+    ],
+)
+async def test_rrf_single_mode_query(
+    tmp_path, asynchronous, query_type, return_score, with_row_id, empty
+):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "docs",
+        [
+            {"id": 1, "text": "dog dog", "vector": [0.0, 0.0]},
+            {"id": 2, "text": "cat", "vector": [1.0, 1.0]},
+            {"id": 3, "text": "dog in a garden", "vector": [2.0, 2.0]},
+        ],
+    )
+    table.create_index("text", config=FTS())
+    term = "absent" if empty else "dog"
+    reranker = RRFReranker(return_score=return_score)
+
+    if asynchronous:
+        async_db = await lancedb.connect_async(tmp_path)
+        async_table = await async_db.open_table("docs")
+        if query_type == "vector":
+            query = async_table.query().nearest_to([0.0, 0.0])
+        else:
+            query = async_table.query().nearest_to_text(term)
+    elif query_type == "vector":
+        query = table.search([0.0, 0.0])
+    else:
+        query = table.search(term, query_type="fts")
+
+    query = query.select(["id"]).limit(2)
+    if with_row_id:
+        query = query.with_row_id() if asynchronous else query.with_row_id(True)
+    if empty and query_type == "vector":
+        query = query.where("id < 0")
+    if query_type == "vector":
+        query = query.rerank(reranker, query_string="dog")
+    else:
+        query = query.rerank(reranker)
+    result = await query.to_arrow() if asynchronous else query.to_arrow()
+
+    expected_ids = [] if empty else [1, 2 if query_type == "vector" else 3]
+    assert result["id"].to_pylist() == expected_ids
+    assert result.column_names.count("_relevance_score") == 1
+    assert result["_relevance_score"].type == pa.float32()
+    assert result["_relevance_score"].to_pylist() == pytest.approx(
+        [1 / (61 + index) for index in range(len(expected_ids))]
+    )
+    source_score = "_distance" if query_type == "vector" else "_score"
+    assert (source_score in result.column_names) == (return_score == "all")
+    # The synchronous builder also requests row IDs for return_score="all".
+    assert ("_rowid" in result.column_names) == (
+        with_row_id or (not asynchronous and return_score == "all")
+    )
 
 
 def test_rrf_multivector_ranks_each_result_list():

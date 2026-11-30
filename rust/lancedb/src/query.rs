@@ -33,7 +33,8 @@ use half::f16;
 /// Re-export Lance ColumnOrdering type for use in query ordering
 pub use lance::dataset::scanner::ColumnOrdering;
 use lance::dataset::{ROW_ID, scanner::DatasetRecordBatchStream};
-use lance_arrow::RecordBatchExt;
+use lance::io::exec::QUERY_INDEX_COL;
+use lance_arrow::{RecordBatchExt, SchemaExt};
 use lance_datafusion::exec::{execute_plan, format_plan as format_analyzed_plan};
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::SCORE_COL;
@@ -41,7 +42,9 @@ use lance_index::vector::DIST_COL;
 
 use crate::error::{Error, Result};
 use crate::rerankers::rrf::RRFReranker;
-use crate::rerankers::{NormalizeMethod, Reranker, check_reranker_result};
+use crate::rerankers::{
+    NormalizeMethod, RELEVANCE_SCORE, Reranker, check_reranker_result, relevance_score_field,
+};
 use crate::table::{BaseTable, NativeTableExt};
 use crate::utils::{MaxBatchLengthStream, TimeoutStream};
 use crate::{ApproxMode, DistanceType};
@@ -534,7 +537,26 @@ pub trait QueryBase {
 
     /// Rerank the results using the specified reranker.
     ///
-    /// This is currently only supported for Hybrid Search.
+    /// Vector, full-text, and hybrid queries each invoke their corresponding
+    /// [`Reranker`] method. A vector query must produce one ranked list.
+    /// Independent vector queries batched into one request are unsupported.
+    /// Reranking a single list uses the requested projection, including row IDs
+    /// when selected. Use [`ExecutableQuery::execute`] to collect candidates
+    /// and apply the reranker.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use lancedb::{Table, Result, query::{ExecutableQuery, QueryBase}};
+    /// use lancedb::rerankers::rrf::RRFReranker;
+    ///
+    /// async fn search(table: &Table) -> Result<()> {
+    ///     let _results = table.vector_search(&[1.0_f32, 2.0])?
+    ///         .limit(10)
+    ///         .rerank(Arc::new(RRFReranker::default()))
+    ///         .execute().await?;
+    ///     Ok(())
+    /// }
+    /// ```
     fn rerank(self, reranker: Arc<dyn Reranker>) -> Self;
 
     /// The method to normalize the scores. Can be "rank" or "Score". If "Rank",
@@ -1168,6 +1190,22 @@ impl Query {
     pub fn current_request(&self) -> &QueryRequest {
         &self.request
     }
+
+    fn single_search_rerank(&self) -> Option<SingleSearchRerank<'_>> {
+        Some(SingleSearchRerank {
+            reranker: self.request.reranker.as_deref()?,
+            search: SingleSearch::FullText(self.request.full_text_search.as_ref()?),
+            limit: self.request.limit,
+        })
+    }
+
+    async fn inner_execute_with_options(
+        &self,
+        options: QueryExecutionOptions,
+    ) -> Result<SendableRecordBatchStream> {
+        let query = AnyQuery::Query(self.request.clone());
+        Ok(self.parent.query(&query, options).await?.into())
+    }
 }
 
 impl HasQuery for Query {
@@ -1186,10 +1224,23 @@ impl ExecutableQuery for Query {
         &self,
         options: QueryExecutionOptions,
     ) -> Result<SendableRecordBatchStream> {
-        let query = AnyQuery::Query(self.request.clone());
-        Ok(SendableRecordBatchStream::from(
-            self.parent.clone().query(&query, options).await?,
-        ))
+        if let Some(rerank) = self.single_search_rerank() {
+            let candidates =
+                self.inner_execute_with_options(options.without_output_batch_length_limit());
+            return rerank.execute(candidates, options).await;
+        }
+        self.inner_execute_with_options(options).await
+    }
+
+    async fn output_schema(&self) -> Result<SchemaRef> {
+        let input = self
+            .create_plan(QueryExecutionOptions::default())
+            .await?
+            .schema();
+        match self.single_search_rerank() {
+            Some(rerank) => rerank.output_schema(&input).await,
+            None => Ok(input),
+        }
     }
 
     async fn explain_plan(&self, verbose: bool) -> Result<String> {
@@ -1336,6 +1387,20 @@ impl VectorQuery {
 
     pub fn current_request(&self) -> &VectorQueryRequest {
         &self.request
+    }
+
+    fn single_search_rerank(&self) -> Option<SingleSearchRerank<'_>> {
+        let base = &self.request.base;
+        if base.full_text_search.is_some() || self.request.query_vector.is_empty() {
+            return None;
+        }
+        Some(SingleSearchRerank {
+            reranker: base.reranker.as_deref()?,
+            search: SingleSearch::Vector {
+                multiple_vectors: self.request.query_vector.len() > 1,
+            },
+            limit: Some(base.limit.unwrap_or(DEFAULT_TOP_K)),
+        })
     }
 
     pub fn into_plain(self) -> Query {
@@ -1638,7 +1703,7 @@ impl VectorQuery {
 
         vector_query.request.base.full_text_search = None;
         let (fts_results, vec_results) = try_join!(
-            fts_query.execute_with_options(internal_options.clone()),
+            fts_query.inner_execute_with_options(internal_options.clone()),
             vector_query.inner_execute_with_options(internal_options)
         )?;
 
@@ -1752,6 +1817,115 @@ impl VectorQuery {
     }
 }
 
+enum SingleSearch<'a> {
+    Vector { multiple_vectors: bool },
+    FullText(&'a FullTextSearchQuery),
+}
+
+struct SingleSearchRerank<'a> {
+    reranker: &'a dyn Reranker,
+    search: SingleSearch<'a>,
+    limit: Option<usize>,
+}
+
+impl SingleSearchRerank<'_> {
+    async fn output_schema(&self, input: &SchemaRef) -> Result<SchemaRef> {
+        // Multiple query vectors can also form one multivector search. Only
+        // independent searches produce the query_index column.
+        if matches!(
+            self.search,
+            SingleSearch::Vector {
+                multiple_vectors: true
+            }
+        ) && input.column_with_name(QUERY_INDEX_COL).is_some()
+        {
+            return Err(Error::NotSupported {
+                message:
+                    "reranking batched vector searches is unsupported. Run one query per vector"
+                        .into(),
+            });
+        }
+
+        let mut output = match self.reranker.output_schema(input).await? {
+            Some(schema) => schema,
+            None => Arc::new(input.try_with_column(relevance_score_field())?),
+        };
+        let score_fields = output
+            .fields()
+            .iter()
+            .filter(|field| field.name() == RELEVANCE_SCORE);
+        if score_fields.count() != 1 {
+            return Err(Error::Schema {
+                message: format!(
+                    "a single-mode reranker must declare exactly one {RELEVANCE_SCORE} field"
+                ),
+            });
+        }
+        // The candidate stream is authoritative for query metadata, including
+        // the snapshot used for row-addressed blob reads.
+        if output.metadata() != input.metadata() {
+            Arc::make_mut(&mut output)
+                .metadata
+                .clone_from(input.metadata());
+        }
+        Ok(output)
+    }
+
+    async fn execute(
+        &self,
+        candidates: impl Future<Output = Result<SendableRecordBatchStream>> + Send,
+        options: QueryExecutionOptions,
+    ) -> Result<SendableRecordBatchStream> {
+        let rerank = async {
+            let candidates = candidates.await?;
+            let input_schema = candidates.schema();
+            let output_schema = self.output_schema(&input_schema).await?;
+            let batches = candidates.try_collect::<Vec<_>>().await?;
+            let candidates = concat_batches(&input_schema, &batches)?;
+            let mut results = match self.search {
+                SingleSearch::Vector { .. } => self.reranker.rerank_vector("", candidates).await?,
+                SingleSearch::FullText(fts) => {
+                    self.reranker
+                        .rerank_fts(&fts.query.query(), candidates)
+                        .await?
+                }
+            };
+            if results.schema().fields() != output_schema.fields() {
+                return Err(Error::Schema {
+                    message: format!(
+                        "reranker returned fields {:?}, but declared {:?}",
+                        results.schema().fields(),
+                        output_schema.fields()
+                    ),
+                });
+            }
+            results
+                .schema_metadata_mut()
+                .clone_from(output_schema.metadata());
+            if let Some(limit) = self.limit
+                && results.num_rows() > limit
+            {
+                results = results.slice(0, limit);
+            }
+            Ok(single_batch_stream(
+                results,
+                options.max_batch_length as usize,
+            ))
+        };
+
+        match options.timeout {
+            Some(timeout) => {
+                tokio::time::timeout(timeout, rerank)
+                    .await
+                    .map_err(|_| Error::Timeout {
+                        message: format!("Query timeout after {} ms", timeout.as_millis()),
+                    })?
+            }
+            None => rerank.await,
+        }
+    }
+}
+
 fn single_batch_stream(batch: RecordBatch, max_batch_length: usize) -> SendableRecordBatchStream {
     let schema = batch.schema();
     if max_batch_length == 0 || batch.num_rows() <= max_batch_length {
@@ -1788,7 +1962,23 @@ impl ExecutableQuery for VectorQuery {
             return Ok(hybrid_result);
         }
 
+        if let Some(rerank) = self.single_search_rerank() {
+            let candidates =
+                self.inner_execute_with_options(options.without_output_batch_length_limit());
+            return rerank.execute(candidates, options).await;
+        }
         self.inner_execute_with_options(options).await
+    }
+
+    async fn output_schema(&self) -> Result<SchemaRef> {
+        let input = self
+            .create_plan(QueryExecutionOptions::default())
+            .await?
+            .schema();
+        match self.single_search_rerank() {
+            Some(rerank) => rerank.output_schema(&input).await,
+            None => Ok(input),
+        }
     }
 
     async fn explain_plan(&self, verbose: bool) -> Result<String> {

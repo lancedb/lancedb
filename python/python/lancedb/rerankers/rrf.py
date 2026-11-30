@@ -14,20 +14,9 @@ if TYPE_CHECKING:
 
 class RRFReranker(Reranker):
     """
-    Rerank search results using Reciprocal Rank Fusion (RRF).
-
-    RRF is a simple yet effective algorithm for combining ranked lists.
-    It can be used for:
-
-    - Vector search reranking
-    - Full-text search reranking
-    - Hybrid search (vector + FTS) reranking
-
-    The algorithm assigns scores based on rank position:
-
-        score = 1 / (rank + K)
-
-    where rank is the 0-indexed position and K is a constant (default 60).
+    Rerank vector, full-text, or hybrid search results using Reciprocal Rank
+    Fusion (RRF). Each list contributes `1 / (K + rank)` per row, with ranks
+    starting at 1. A single list keeps its input order.
 
     Parameters
     ----------
@@ -40,11 +29,14 @@ class RRFReranker(Reranker):
 
     Examples
     --------
-    >>> reranker = RRFReranker(K=60)
-    >>> # Vector search with reranking
-    >>> results = table.search(query_vector).rerank(reranker).to_arrow()  # doctest: +SKIP
-    >>> # Hybrid search with reranking
-    >>> results = table.search(query, query_type="hybrid").rerank(reranker).to_arrow()  # doctest: +SKIP
+    For a vector query, pass the query text to the builder when supplying a
+    precomputed vector. Full-text and hybrid queries already have query text.
+
+    ```python
+    reranker = RRFReranker(K=60)
+    vector = table.search(query_vector).rerank(reranker, query_string=query).to_arrow()
+    fts = table.search(query, query_type="fts").rerank(reranker).to_arrow()
+    ```
 
     References
     ----------
@@ -62,80 +54,22 @@ class RRFReranker(Reranker):
     def __str__(self):
         return f"RRFReranker(K={self.K})"
 
-    def rerank_vector(self, query: str, vector_results: pa.Table) -> pa.Table:
-        """
-        Rerank vector search results using RRF based on result position.
-
-        Parameters
-        ----------
-        query : str
-            The query string (unused in RRF)
-        vector_results : pa.Table
-            Vector search results with _distance column
-
-        Returns
-        -------
-        pa.Table
-            Results with _relevance_score column, sorted descending
-        """
-        # Calculate RRF scores based on rank
-        vector_ids = vector_results.column("_rowid").to_pylist()
-        rrf_score_map = {}
-        for i, result_id in enumerate(vector_ids):
-            rrf_score_map[result_id] = 1.0 / (i + self.K)
-
-        # Add relevance scores
-        relevance_scores = [rrf_score_map[row_id] for row_id in vector_ids]
-        vector_results = vector_results.append_column(
-            "_relevance_score", pa.array(relevance_scores, type=pa.float32())
+    def _rerank_list(self, results: pa.Table) -> pa.Table:
+        scores = pa.array(
+            [1 / (rank + self.K) for rank in range(1, len(results) + 1)],
+            type=pa.float32(),
+        )
+        return self._keep_relevance_score(
+            results.append_column("_relevance_score", scores)
         )
 
-        # Sort and handle score visibility
-        vector_results = vector_results.sort_by([("_relevance_score", "descending")])
-
-        if self.score == "relevance":
-            vector_results = self._keep_relevance_score(vector_results)
-
-        return vector_results
+    def rerank_vector(self, query: str, vector_results: pa.Table) -> pa.Table:
+        """Score vector search results in rank order."""
+        return self._rerank_list(vector_results)
 
     def rerank_fts(self, query: str, fts_results: pa.Table) -> pa.Table:
-        """
-        Rerank FTS search results using RRF based on result position.
-
-        Parameters
-        ----------
-        query : str
-            The query string (unused in RRF)
-        fts_results : pa.Table
-            FTS search results with _score column
-
-        Returns
-        -------
-        pa.Table
-            Results with _relevance_score column, sorted descending
-        """
-        # Handle empty results
-        fts_results = self._handle_empty_results(fts_results)
-
-        # Calculate RRF scores based on rank
-        fts_ids = fts_results.column("_rowid").to_pylist()
-        rrf_score_map = {}
-        for i, result_id in enumerate(fts_ids):
-            rrf_score_map[result_id] = 1.0 / (i + self.K)
-
-        # Add relevance scores
-        relevance_scores = [rrf_score_map[row_id] for row_id in fts_ids]
-        fts_results = fts_results.append_column(
-            "_relevance_score", pa.array(relevance_scores, type=pa.float32())
-        )
-
-        # Sort and handle score visibility
-        fts_results = fts_results.sort_by([("_relevance_score", "descending")])
-
-        if self.score == "relevance":
-            fts_results = self._keep_relevance_score(fts_results)
-
-        return fts_results
+        """Score full-text search results in rank order."""
+        return self._rerank_list(fts_results)
 
     def rerank_hybrid(
         self,
@@ -179,10 +113,7 @@ class RRFReranker(Reranker):
         deduplicate: bool = True,  # noqa: F821 # TODO: automatically deduplicates
     ):
         """
-        Overridden method to rerank the results from multiple vector searches.
-        This leverages the RRF hybrid reranking algorithm to combine the
-        results from multiple vector searches as it doesn't support reranking
-        vector results individually.
+        Combine the ranked lists from multiple vector searches using RRF.
         """
         if not vector_results:
             raise ValueError("vector_results must not be empty")

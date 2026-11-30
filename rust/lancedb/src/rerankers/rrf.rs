@@ -12,27 +12,17 @@ use arrow_array::{Float32Array, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, SortOptions};
 use async_trait::async_trait;
 use lance::dataset::ROW_ID;
+use lance_arrow::RecordBatchExt;
 
 use crate::error::{Error, Result};
-use crate::rerankers::{RELEVANCE_SCORE, Reranker};
+use crate::rerankers::{RELEVANCE_SCORE, Reranker, relevance_score_field};
 
-/// Reranks search results using Reciprocal Rank Fusion (RRF) algorithm.
+/// Reranks search results using Reciprocal Rank Fusion (RRF).
 ///
-/// RRF is a simple yet effective method for combining ranked lists. It assigns
-/// scores based on the formula: `score = 1 / (rank + k)`, where `rank` is the
-/// position in the results (0-indexed) and `k` is a constant (default 60).
-///
-/// # Supported Modes
-///
-/// - **Vector-only**: Reranks vector search results based on their position
-/// - **FTS-only**: Reranks full-text search results based on their position
-/// - **Hybrid**: Combines vector and FTS results using RRF fusion
-///
-/// # References
-///
-/// Cormack, G. V., Clarke, C. L., & Buettcher, S. (2009).
-/// "Reciprocal rank fusion outperforms condorcet and individual rank learning methods"
-/// SIGIR '09. https://plg.uwaterloo.ca/~gvcormac/cormacksigir09-rrf.pdf
+/// For a single ranked list, each row keeps its position and receives
+/// `1 / (k + rank)` as its relevance score, with ranks starting at 1.
+/// For hybrid search, RRF sums the contributions from both ranked lists
+/// for each row and sorts by the combined score.
 #[derive(Debug)]
 pub struct RRFReranker {
     k: f32,
@@ -49,6 +39,13 @@ impl RRFReranker {
     pub fn new(k: f32) -> Self {
         Self { k }
     }
+
+    fn rerank_list(&self, results: RecordBatch) -> Result<RecordBatch> {
+        let scores = Float32Array::from_iter_values(
+            (0..results.num_rows()).map(|index| 1.0 / ((index + 1) as f32 + self.k)),
+        );
+        Ok(results.try_with_column(relevance_score_field(), Arc::new(scores))?)
+    }
 }
 
 impl Default for RRFReranker {
@@ -64,117 +61,11 @@ impl Reranker for RRFReranker {
         _query: &str,
         vector_results: RecordBatch,
     ) -> Result<RecordBatch> {
-        // Extract row IDs
-        let row_ids = vector_results
-            .column_by_name(ROW_ID)
-            .ok_or(Error::InvalidInput {
-                message: format!("expected column {} not found", ROW_ID),
-            })?;
-        let row_ids: UInt64Array = downcast_array(&row_ids);
-
-        // Calculate RRF scores based on rank (position in results)
-        let mut rrf_score_map = BTreeMap::new();
-        for (i, &result_id) in row_ids.values().iter().enumerate() {
-            let score = 1.0 / (i as f32 + self.k);
-            rrf_score_map.insert(result_id, score);
-        }
-
-        // Create relevance score array
-        let relevance_scores = Float32Array::from_iter_values(
-            row_ids
-                .values()
-                .iter()
-                .map(|row_id| *rrf_score_map.get(row_id).unwrap()),
-        );
-
-        // Sort by relevance score descending
-        let sort_indices = sort_to_indices(
-            &relevance_scores,
-            Some(SortOptions {
-                descending: true,
-                ..Default::default()
-            }),
-            None,
-        )?;
-
-        // Add relevance score column
-        let mut columns = vector_results.columns().to_vec();
-        columns.push(Arc::new(relevance_scores));
-
-        // Sort all columns
-        let columns = columns
-            .iter()
-            .map(|c| take(c, &sort_indices, None).unwrap())
-            .collect();
-
-        // Add relevance score to schema
-        let mut fields = vector_results.schema().fields().to_vec();
-        fields.push(Arc::new(Field::new(
-            RELEVANCE_SCORE,
-            DataType::Float32,
-            false,
-        )));
-        let schema = Schema::new(fields);
-
-        let result = RecordBatch::try_new(Arc::new(schema), columns)?;
-        Ok(result)
+        self.rerank_list(vector_results)
     }
 
     async fn rerank_fts(&self, _query: &str, fts_results: RecordBatch) -> Result<RecordBatch> {
-        // Extract row IDs
-        let row_ids = fts_results
-            .column_by_name(ROW_ID)
-            .ok_or(Error::InvalidInput {
-                message: format!("expected column {} not found", ROW_ID),
-            })?;
-        let row_ids: UInt64Array = downcast_array(&row_ids);
-
-        // Calculate RRF scores based on rank (position in results)
-        let mut rrf_score_map = BTreeMap::new();
-        for (i, &result_id) in row_ids.values().iter().enumerate() {
-            let score = 1.0 / (i as f32 + self.k);
-            rrf_score_map.insert(result_id, score);
-        }
-
-        // Create relevance score array
-        let relevance_scores = Float32Array::from_iter_values(
-            row_ids
-                .values()
-                .iter()
-                .map(|row_id| *rrf_score_map.get(row_id).unwrap()),
-        );
-
-        // Sort by relevance score descending
-        let sort_indices = sort_to_indices(
-            &relevance_scores,
-            Some(SortOptions {
-                descending: true,
-                ..Default::default()
-            }),
-            None,
-        )?;
-
-        // Add relevance score column
-        let mut columns = fts_results.columns().to_vec();
-        columns.push(Arc::new(relevance_scores));
-
-        // Sort all columns
-        let columns = columns
-            .iter()
-            .map(|c| take(c, &sort_indices, None).unwrap())
-            .collect();
-
-        // Add relevance score to schema
-        let mut fields = fts_results.schema().fields().to_vec();
-        fields.push(Arc::new(Field::new(
-            RELEVANCE_SCORE,
-            DataType::Float32,
-            false,
-        )));
-        let schema = Schema::new(fields);
-
-        let result = RecordBatch::try_new(Arc::new(schema), columns)?;
-        Ok(result)
+        self.rerank_list(fts_results)
     }
 
     async fn rerank_hybrid(

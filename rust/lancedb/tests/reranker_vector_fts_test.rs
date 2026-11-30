@@ -1,164 +1,286 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-//! Integration tests for vector-only and FTS-only reranking functionality.
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use std::sync::Arc;
-
-use arrow_array::{Float32Array, RecordBatch, StringArray, UInt64Array};
+use arrow::buffer::OffsetBuffer;
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Float32Type, Int32Type};
+use arrow_array::{Array, FixedSizeListArray, Int32Array, ListArray, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
+use async_trait::async_trait;
+use futures::TryStreamExt;
 use lance::dataset::ROW_ID;
-use lancedb::rerankers::rrf::RRFReranker;
-use lancedb::rerankers::Reranker;
+use lance_index::scalar::FullTextSearchQuery;
+use lancedb::index::Index;
+use lancedb::query::{ExecutableQuery, QueryBase, QueryExecutionOptions, Select};
+use lancedb::rerankers::{Reranker, rrf::RRFReranker};
+use lancedb::{DistanceType, Error, Result, Table, connect};
+use tempfile::TempDir;
 
-const RELEVANCE_SCORE: &str = "_relevance_score";
+const SCORE: &str = "_relevance_score";
+const SEARCH_VECTOR: &[f32] = &[1.0, 0.0];
 
-#[tokio::test]
-async fn test_rrf_reranker_vector_only() {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("name", DataType::Utf8, false),
-        Field::new(ROW_ID, DataType::UInt64, false),
-    ]));
-
-    let vec_results = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(StringArray::from(vec!["foo", "bar", "baz"])),
-            Arc::new(UInt64Array::from(vec![1, 2, 3])),
-        ],
-    )
-    .unwrap();
-
-    let reranker = RRFReranker::new(1.0);
-    let result = reranker
-        .rerank_vector("test query", vec_results)
-        .await
-        .unwrap();
-
-    // Should have name, _rowid, _relevance_score
-    assert_eq!(3, result.schema().fields().len());
-    assert_eq!(
-        RELEVANCE_SCORE,
-        result.schema().fields().get(2).unwrap().name()
+fn search_batch(start: i32, text: Vec<&str>, vectors: Vec<[f32; 2]>) -> RecordBatch {
+    let vector = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+        vectors.into_iter().map(|v| Some(v.map(Some))),
+        2,
     );
-
-    // Scores should be: 1/1=1.0, 1/2=0.5, 1/3=0.333...
-    let scores = result
-        .column(2)
-        .as_any()
-        .downcast_ref::<Float32Array>()
-        .unwrap();
-    assert_eq!(scores.value(0), 1.0);
-    assert_eq!(scores.value(1), 0.5);
-    assert!((scores.value(2) - 0.333333).abs() < 0.0001);
-}
-
-#[tokio::test]
-async fn test_rrf_reranker_fts_only() {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("text", DataType::Utf8, false),
-        Field::new(ROW_ID, DataType::UInt64, false),
-    ]));
-
-    let fts_results = RecordBatch::try_new(
-        schema.clone(),
+    RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("text", DataType::Utf8, false),
+            Field::new("vector", vector.data_type().clone(), false),
+        ])),
         vec![
-            Arc::new(StringArray::from(vec!["alpha", "beta"])),
-            Arc::new(UInt64Array::from(vec![10, 20])),
+            Arc::new(Int32Array::from_iter_values(
+                start..start + text.len() as i32,
+            )),
+            Arc::new(StringArray::from(text)),
+            Arc::new(vector),
         ],
     )
-    .unwrap();
+    .unwrap()
+}
 
-    let reranker = RRFReranker::new(60.0); // Default k
-    let result = reranker
-        .rerank_fts("search query", fts_results)
+async fn search_table() -> (TempDir, Table) {
+    let directory = tempfile::tempdir().unwrap();
+    let db = connect(directory.path().to_str().unwrap())
+        .execute()
         .await
         .unwrap();
-
-    // Should have text, _rowid, _relevance_score
-    assert_eq!(3, result.schema().fields().len());
-
-    // Scores should be descending
-    let scores = result
-        .column(2)
-        .as_any()
-        .downcast_ref::<Float32Array>()
+    let table = db
+        .create_table(
+            "search",
+            search_batch(1, vec!["dog dog", "cat"], vec![[1.0, 0.0], [2.0, 0.0]]),
+        )
+        .execute()
+        .await
         .unwrap();
-    assert!(scores.value(0) > scores.value(1));
-
-    // First score = 1/(0+60) = 0.0166...
-    assert!((scores.value(0) - 1.0 / 60.0).abs() < 0.0001);
+    table
+        .add(search_batch(3, vec!["dog in a garden"], vec![[3.0, 0.0]]))
+        .execute()
+        .await
+        .unwrap();
+    table
+        .create_index(&["text"], Index::FTS(Default::default()))
+        .execute()
+        .await
+        .unwrap();
+    (directory, table)
 }
 
 #[tokio::test]
-async fn test_rrf_reranker_vector_only_with_default_k() {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("content", DataType::Utf8, false),
-        Field::new(ROW_ID, DataType::UInt64, false),
-    ]));
-
-    let vec_results = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(StringArray::from(vec![
-                "first", "second", "third", "fourth",
-            ])),
-            Arc::new(UInt64Array::from(vec![100, 200, 300, 400])),
-        ],
-    )
-    .unwrap();
-
-    let reranker = RRFReranker::default(); // Uses k=60
-    let result = reranker.rerank_vector("test", vec_results).await.unwrap();
-
-    // Verify all results are present
-    assert_eq!(4, result.num_rows());
-
-    // Verify schema includes relevance score
-    assert!(result.schema().column_with_name(RELEVANCE_SCORE).is_some());
-
-    // Verify scores are in descending order
-    let scores = result
-        .column_by_name(RELEVANCE_SCORE)
+async fn vector_rrf_matches_output_schema_and_keeps_rank_order() {
+    let (_directory, table) = search_table().await;
+    let query = table
+        .vector_search(SEARCH_VECTOR)
         .unwrap()
-        .as_any()
-        .downcast_ref::<Float32Array>()
-        .unwrap();
+        .select(Select::columns(&["id"]))
+        .limit(2)
+        .rerank(Arc::new(RRFReranker::default()));
+    let schema = query.output_schema().await.unwrap();
+    assert_eq!(
+        schema.field_with_name(SCORE).unwrap().data_type(),
+        &DataType::Float32
+    );
+    assert!(schema.column_with_name(ROW_ID).is_none());
 
-    for i in 0..scores.len() - 1 {
-        assert!(scores.value(i) >= scores.value(i + 1));
+    let mut options = QueryExecutionOptions::default();
+    options.max_batch_length = 1;
+    let results = query.execute_with_options(options).await.unwrap();
+    assert_eq!(results.schema(), schema);
+    let batches = results.try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(batches.len(), 2);
+    for (batch, (id, score)) in batches.iter().zip([(1, 1.0 / 61.0), (2, 1.0 / 62.0)]) {
+        assert_eq!(batch.schema(), schema);
+        assert_eq!(
+            batch["id"].as_primitive::<Int32Type>().values().as_ref(),
+            &[id]
+        );
+        assert_eq!(
+            batch[SCORE].as_primitive::<Float32Type>().values().as_ref(),
+            &[score]
+        );
     }
 }
 
 #[tokio::test]
-async fn test_rrf_reranker_fts_only_single_result() {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("text", DataType::Utf8, false),
-        Field::new(ROW_ID, DataType::UInt64, false),
-    ]));
+async fn fts_rrf_preserves_selected_row_ids_and_empty_schema() {
+    let (_directory, table) = search_table().await;
+    let reranker = Arc::new(RRFReranker::default());
+    for (term, expected_ids, expected_scores) in [
+        ("dog", &[1, 3][..], &[1.0 / 61.0, 1.0 / 62.0][..]),
+        ("absent", &[][..], &[][..]),
+    ] {
+        let query = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new(term.into()))
+            .select(Select::columns(&["id"]))
+            .with_row_id()
+            .rerank(reranker.clone());
+        let schema = query.output_schema().await.unwrap();
+        assert!(schema.column_with_name(ROW_ID).is_some());
+        let mut results = query.execute().await.unwrap();
+        assert_eq!(results.schema(), schema);
+        let batch = results.try_next().await.unwrap().unwrap();
+        assert_eq!(batch.schema(), schema);
+        assert_eq!(
+            batch["id"].as_primitive::<Int32Type>().values().as_ref(),
+            expected_ids
+        );
+        assert_eq!(
+            batch[SCORE].as_primitive::<Float32Type>().values().as_ref(),
+            expected_scores
+        );
+        assert!(results.try_next().await.unwrap().is_none());
+    }
+}
 
-    let fts_results = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(StringArray::from(vec!["single"])),
-            Arc::new(UInt64Array::from(vec![1])),
-        ],
-    )
-    .unwrap();
+#[derive(Debug, Default)]
+struct TrackingReranker {
+    calls: Mutex<Vec<(&'static str, String)>>,
+    pause_vector: bool,
+}
 
-    let reranker = RRFReranker::default();
-    let result = reranker.rerank_fts("query", fts_results).await.unwrap();
+#[async_trait]
+impl Reranker for TrackingReranker {
+    async fn rerank_vector(&self, query: &str, results: RecordBatch) -> Result<RecordBatch> {
+        self.calls.lock().unwrap().push(("vector", query.into()));
+        if self.pause_vector {
+            // Pause after the candidates are ready, then let time advance inside the callback.
+            tokio::time::pause();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+        RRFReranker::default().rerank_vector(query, results).await
+    }
 
-    // Should handle single result correctly
-    assert_eq!(1, result.num_rows());
+    async fn rerank_fts(&self, query: &str, results: RecordBatch) -> Result<RecordBatch> {
+        self.calls.lock().unwrap().push(("fts", query.into()));
+        RRFReranker::default().rerank_fts(query, results).await
+    }
 
-    let scores = result
-        .column_by_name(RELEVANCE_SCORE)
+    async fn rerank_hybrid(
+        &self,
+        query: &str,
+        vector: RecordBatch,
+        fts: RecordBatch,
+    ) -> Result<RecordBatch> {
+        self.calls.lock().unwrap().push(("hybrid", query.into()));
+        RRFReranker::default()
+            .rerank_hybrid(query, vector, fts)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn search_dispatches_only_the_matching_reranker_callback() {
+    let (_directory, table) = search_table().await;
+    let reranker = Arc::new(TrackingReranker::default());
+    let fts = table
+        .query()
+        .full_text_search(FullTextSearchQuery::new("dog".into()));
+    let vector = table
+        .vector_search(SEARCH_VECTOR)
         .unwrap()
-        .as_any()
-        .downcast_ref::<Float32Array>()
+        .rerank(reranker.clone());
+    vector.output_schema().await.unwrap();
+    assert!(reranker.calls.lock().unwrap().is_empty());
+    vector.execute().await.unwrap();
+    fts.clone()
+        .rerank(reranker.clone())
+        .execute()
+        .await
         .unwrap();
+    fts.nearest_to(SEARCH_VECTOR)
+        .unwrap()
+        .rerank(reranker.clone())
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(
+        *reranker.calls.lock().unwrap(),
+        [
+            ("vector", String::new()),
+            ("fts", "dog".into()),
+            ("hybrid", "dog".into())
+        ],
+    );
+}
 
-    // First (and only) score should be 1/(0+60)
-    assert!((scores.value(0) - 1.0 / 60.0).abs() < 0.0001);
+#[tokio::test]
+async fn vector_query_timeout_covers_the_reranker_callback() {
+    let (_directory, table) = search_table().await;
+    let reranker = Arc::new(TrackingReranker {
+        pause_vector: true,
+        ..Default::default()
+    });
+    let query = table
+        .vector_search(SEARCH_VECTOR)
+        .unwrap()
+        .rerank(reranker.clone());
+    let mut options = QueryExecutionOptions::default();
+    options.timeout = Some(Duration::from_secs(10));
+    assert!(matches!(
+        query.execute_with_options(options).await,
+        Err(Error::Timeout { .. })
+    ));
+    assert_eq!(*reranker.calls.lock().unwrap(), [("vector", String::new())]);
+}
+
+#[tokio::test]
+async fn vector_rerank_accepts_a_multivector_list_but_rejects_independent_queries() {
+    let (_directory, table) = search_table().await;
+    let reranker = Arc::new(RRFReranker::default());
+    let batch_query = table
+        .vector_search(SEARCH_VECTOR)
+        .unwrap()
+        .add_query_vector(&[0.0, 1.0])
+        .unwrap()
+        .rerank(reranker.clone());
+    assert!(matches!(
+        batch_query.output_schema().await,
+        Err(Error::NotSupported { .. })
+    ));
+    assert!(matches!(
+        batch_query.execute().await,
+        Err(Error::NotSupported { .. })
+    ));
+
+    let db = connect("memory://").execute().await.unwrap();
+    let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+        [Some([Some(1.0), Some(0.0)]), Some([Some(0.0), Some(1.0)])],
+        2,
+    );
+    let column = ListArray::new(
+        Arc::new(Field::new("item", vectors.data_type().clone(), true)),
+        OffsetBuffer::new(vec![0, 2].into()),
+        Arc::new(vectors),
+        None,
+    );
+    let batch = RecordBatch::try_from_iter([("vector", Arc::new(column) as _)]).unwrap();
+    let table = db
+        .create_table("multivector", batch)
+        .execute()
+        .await
+        .unwrap();
+    let query = table
+        .vector_search(SEARCH_VECTOR)
+        .unwrap()
+        .add_query_vector(&[0.0, 1.0])
+        .unwrap()
+        .distance_type(DistanceType::Cosine)
+        .rerank(reranker);
+    let schema = query.output_schema().await.unwrap();
+    let mut results = query.execute().await.unwrap();
+    assert_eq!(results.schema(), schema);
+    let result = results.try_next().await.unwrap().unwrap();
+    assert_eq!(
+        result[SCORE]
+            .as_primitive::<Float32Type>()
+            .values()
+            .as_ref(),
+        &[1.0 / 61.0]
+    );
 }
