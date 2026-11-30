@@ -88,6 +88,11 @@ import {
     RsVersioningMakeQuotesReader as RsVersioningMakeQuotesReader,
 } from '/snippets/tables.mdx';
 import {
+    PyVersioningCheckpointDelta as VersioningCheckpointDelta,
+    TsVersioningCheckpointDelta as TsVersioningCheckpointDelta,
+    RsVersioningCheckpointDelta as RsVersioningCheckpointDelta,
+} from '/snippets/table_delta_docs.mdx';
+import {
     PyMultimodalImports as MultimodalImports,
     TsMultimodalImports as TsMultimodalImports,
     RsMultimodalImports as RsMultimodalImports,
@@ -814,11 +819,7 @@ The other fetch methods load bytes directly:
 | Need | Python | TypeScript | Rust |
 | --- | --- | --- | --- |
 | Whole payloads for a set of rows | `fetch_blobs` | `fetchBlobs` | `fetch_blobs` |
-| Byte slices across many rows in one call | `fetch_blob_ranges` | Not available. Use `fetchBlobFiles` and `readRanges`. | `fetch_blob_ranges` |
-
-{/* Draft for the TypeScript cross-row Blob range release. Replace the row above:
 | Byte slices across many rows in one call | `fetch_blob_ranges` | `fetchBlobRanges` | `fetch_blob_ranges` |
-*/}
 
 - `fetch_blobs` returns the full bytes for each row ID in order. Null blobs
   produce null entries, and empty blobs produce empty byte strings.
@@ -828,6 +829,11 @@ The other fetch methods load bytes directly:
 - `fetch_blob_ranges` takes `(row_id, offset, length)` requests and returns one
   slice per request, in order. A request list can repeat a row to read more
   than one slice of that blob.
+
+On Enterprise clusters with direct Blob reads enabled, the SDK's default
+threshold for eligible Blob V2 payloads or ranges is **32 MiB (inclusive)**.
+Smaller reads go through LanceDB. Direct reads use parts of up to 16 MiB and
+require the client to reach the object-store endpoint as well as LanceDB.
 
 <CodeGroup>
     <CodeBlock filename="Python" language="Python" icon="python">
@@ -843,22 +849,17 @@ The other fetch methods load bytes directly:
     </CodeBlock>
 </CodeGroup>
 
-{/* Draft for the TypeScript cross-row Blob range release.
 <Info>
-Upcoming-release draft: TypeScript adds `fetchBlobRanges` for cross-row slices.
-Until that SDK release is available, use `fetchBlobFiles` and `readRanges`.
-Server-side batching requires a deployment with the validated range capability;
-older servers continue using the descriptor and Range path selected before the
-read. An error from the selected batched endpoint is returned without fallback.
-A batched call keeps the native snapshot identity from its first range response
-across every partition and requires each serving node to verify it. Missing identity
-support or a replaced/deleted snapshot fails the whole call; upgrade all serving
-nodes before selecting the batched endpoint with a new SDK.
-Custom TypeScript `Table` subclasses must implement the new abstract method.
+TypeScript `fetchBlobRanges` uses the batched `/fetch_blob_ranges` endpoint when
+the server advertises the range capability; older servers use descriptor queries
+and Range reads. An error from the selected endpoint is returned without
+fallback. The call keeps the native snapshot identity from its first response
+across every partition, so missing identity support or a replaced snapshot fails
+the whole call. Upgrade every serving node before selecting the batched endpoint
+with a new SDK.
 </Info>
-*/}
 
-Python and Rust read slices across rows with `fetch_blob_ranges`. On a handle,
+All three SDKs read slices across rows with the range API. On a handle,
 `read_ranges` reads more than one slice of one blob. Python takes
 `(offset, length)` pairs, TypeScript takes `{ start, end }` ranges with an
 exclusive `end`, and Rust takes `start..end` ranges:
@@ -869,14 +870,6 @@ exclusive `end`, and Rust takes `start..end` ranges:
     </CodeBlock>
 
     <CodeBlock filename="TypeScript" language="TypeScript" icon="square-js">
-    {/* Draft for the TypeScript cross-row Blob range release.
-    {`// Upcoming-release draft: slices from more than one row.
-const slices = await blobTable.fetchBlobRanges("image", [
-  { rowId: rowIds[0]!, offset: 0n, length: 6n },
-  { rowId: rowIds[1]!, offset: 7n, length: 5n },
-]);
-`}{"\n"}
-    */}
     {TsBlobApiRanges}
     </CodeBlock>
 
@@ -1514,6 +1507,12 @@ but following the conventions keeps your tables consistent with Enterprise tooli
 You can remove columns using the [`drop_columns`](https://lancedb.github.io/lancedb/python/python/#lancedb.table.Table.drop_columns)
  method in Python, [`dropColumns`](https://lancedb.github.io/lancedb/js/classes/Table/#dropcolumns) in TypeScript/JavaScript, or `drop_columns` in Rust.
 
+If a data file still stores other columns, the table keeps it and its ordinary
+Blob v2 sidecar files when you drop a column or add a new one with the same name.
+Compaction can rewrite the current columns into new data files. Cleanup can
+reclaim the superseded data files and their sidecars once the applicable retention
+window has passed and no retained version, including any tagged version, references
+those files. See [Garbage Collection](/maintenance/cleanup).
 
 #### Set Up the example table {#schema-set-up-the-example-table-3}
 
@@ -1711,6 +1710,24 @@ First, let's see all the versions we've created:
     </CodeBlock>
 </CodeGroup>
 
+{/*
+Draft for the Python timestamp checkout release.
+
+In Python, pass a `datetime` to `table.checkout(cutoff)` to read a table as of
+that instant. The backend reports the commit times in the current branch's
+version history. Checkout selects the highest retained version whose reported
+time is at or before the cutoff. To read several tables as of the same time,
+capture one cutoff with `datetime.now(timezone.utc)` and pass it to each table.
+If no retained version qualifies, `checkout()` raises `ValueError`.
+
+Some Enterprise servers report commit times in whole milliseconds. Two commits
+on opposite sides of the cutoff can then share a timestamp, and `checkout()`
+selects the higher version. For reproducible reports, record
+`table.current_branch()` and `table.version` for each input after checkout.
+To read the same snapshot again, pass both values to
+`db.open_table(name, branch=branch, version=version)`.
+*/}
+
 #### Restore a Version Snapshot {#versioning-restore-a-version-snapshot}
 
 Now let's restore a captured version snapshot:
@@ -1742,6 +1759,28 @@ page).
 The tags API supports the standard CRUD operations (create, list, update, delete),
 plus checking out by tag name.
 
+A tag identifies both a branch and a version.
+
+On Embedded tables, checking out a tag on another branch selects a read-only
+snapshot on that branch. `checkout_latest()` (Python and Rust) or
+`checkoutLatest()` (TypeScript) returns to the handle's original branch, so later
+writes stay on that branch. Restoring a snapshot from another branch raises an
+error before writing. To restore the tag's snapshot, first open a handle on its
+branch with `branches.checkout()` (Python and TypeScript) or `checkout_branch()`
+(Rust).
+
+On Enterprise tables, a tag must belong to the handle's current branch;
+checking out a tag on another branch raises an error without changing the
+current selection. Obtain a handle for the tag's branch first: in Python, use
+`branch_table = table.branches.checkout("exp")`, then
+`branch_table.checkout("baseline")` to read a tag named `baseline` on `exp`.
+See [Branches](/tables/branching) for more on branch handles.
+
+In Python, `tags.create()` accepts an optional `version`. If you omit it, the
+tag uses the version the table handle currently shows. That includes a handle
+checked out to an older version, so pass `version` explicitly when the tag must
+not depend on the handle's checkout state.
+
 <CodeGroup>
     <CodeBlock filename="Python" language="Python" icon="python">
     {VersioningTags}
@@ -1760,6 +1799,51 @@ plus checking out by tag name.
 Deleting a tag only removes the label, not the version it points to. After
 deletion, the underlying table version becomes eligible for cleanup again.
 </Note>
+
+{/*
+Draft until the checkpoint-delta API is released.
+
+### Compute changes since a checkpoint {#versioning-checkpoint-delta}
+
+Use `table.delta(from_version, to_version=None)` to stream the rows inserted,
+updated, or deleted since a checkpoint. Tag the checkpoint version, then create
+a delta from that tag. Omitting `to_version` uses the table's current visible
+snapshot. The endpoints are fixed when the delta is created, so later writes or
+tag moves do not change the comparison.
+
+The row-level readers require stable row IDs at both endpoints. Create the table
+with stable row IDs enabled, as shown below. If a table does not have them, the
+row-level readers explain how to recreate it with the option. `list_transactions()`
+reports the transactions in the range and works without stable row IDs.
+
+This preview supports Python, TypeScript, and Rust for LanceDB Embedded. The
+API accepts versions and tags on the current branch only, and rejects tags that
+belong to another branch. TypeScript exposes endpoint and transaction
+`readVersion` values as `bigint`, and reader schemas are available before
+streaming. LanceDB Enterprise tables do not support row-level deltas.
+
+A `Restore` can reintroduce rows with older row-version metadata that the delta
+readers do not report as changed. For that reason, the row-level readers reject
+a nonempty range that contains a `Restore`. They also reject a range whose
+transaction history is incomplete, because they cannot rule out a hidden
+`Restore`. Recompute the checkpoint with a full rescan and reinitialize it at
+the range end version. `list_transactions()` remains available for the same
+range. Branch-vs-main summaries remain a separate `branches.diff()` API.
+
+<CodeGroup>
+    <CodeBlock filename="Python" language="Python" icon="python">
+    {VersioningCheckpointDelta}
+    </CodeBlock>
+
+    <CodeBlock filename="TypeScript" language="TypeScript" icon="square-js">
+    {TsVersioningCheckpointDelta}
+    </CodeBlock>
+
+    <CodeBlock filename="Rust" language="Rust" icon="rust">
+    {RsVersioningCheckpointDelta}
+    </CodeBlock>
+</CodeGroup>
+*/}
 
 {/*
 Draft until branching reaches early access.

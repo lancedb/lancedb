@@ -99,14 +99,17 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
         texts: list[str] or np.ndarray (of str)
             The texts to embed
         """
-        openai = attempt_import_or_raise("openai")
-
         valid_texts = []
         valid_indices = []
         for idx, text in enumerate(texts):
             if text:
                 valid_texts.append(text)
                 valid_indices.append(idx)
+
+        if not valid_texts:
+            return [None] * len(texts)
+
+        openai = attempt_import_or_raise("openai")
 
         # TODO retry, rate limit, token limit
         def embed_batch(texts_batch, indices_batch):
@@ -118,7 +121,20 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
                 kwargs["dimensions"] = self.dim
 
             rs = self._openai_client.embeddings.create(**kwargs)
-            return {idx: v.embedding for v, idx in zip(rs.data, indices_batch)}
+            embeddings = {}
+            for item in rs.data:
+                index = item.index
+                if type(index) is not int or not 0 <= index < len(indices_batch):
+                    raise ValueError(
+                        f"OpenAI returned an invalid embedding index: {index!r}"
+                    )
+                row_index = indices_batch[index]
+                if row_index in embeddings:
+                    raise ValueError(
+                        f"OpenAI returned a duplicate embedding index: {index}"
+                    )
+                embeddings[row_index] = item.embedding
+            return embeddings
 
         def embed_one_or_log(idx, text):
             # Retry a single rejected input
