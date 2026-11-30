@@ -2356,8 +2356,9 @@ impl Table {
     /// a durable handle and actual results. Explicit cleanup/index requests remain
     /// unsupported in Enterprise.
     ///
-    /// Select [`OptimizeAction::RewriteData`] to preserve Embedded versions and
-    /// skip separate index maintenance. Omitted settings inherit table policy;
+    /// Select [`OptimizeAction::RewriteData`] to skip explicit pruning and
+    /// separate index maintenance. Rewrite commits still honor configured automatic
+    /// cleanup, which can remove historical versions without appearing in prune statistics. Omitted settings inherit table policy;
     /// explicit values, including zero I/O buffering, override it.
     ///
     /// ```no_run

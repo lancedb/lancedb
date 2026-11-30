@@ -114,3 +114,58 @@ async fn optimize_inherits_table_policy_and_invocation_overrides_it() {
         "1"
     );
 }
+
+#[tokio::test]
+async fn rewrite_only_honors_automatic_cleanup_without_reporting_explicit_pruning() {
+    for automatic_cleanup in [false, true] {
+        let table = table().await;
+        table.add(rows(vec![2])).execute().await.unwrap();
+        let mut config = vec![(
+            "lance.compaction.target_rows_per_fragment".into(),
+            "100".into(),
+        )];
+        if automatic_cleanup {
+            config.extend([
+                ("lance.auto_cleanup.interval".into(), "4".into()),
+                ("lance.auto_cleanup.retain_versions".into(), "1".into()),
+                ("lance.auto_cleanup.older_than".into(), "0s".into()),
+            ]);
+        }
+        table
+            .as_native()
+            .unwrap()
+            .update_config(config)
+            .await
+            .unwrap();
+        assert!(
+            table
+                .list_versions()
+                .await
+                .unwrap()
+                .iter()
+                .any(|v| v.version == 1)
+        );
+        // Ensure the existing versions are older than the zero-age cleanup cutoff.
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+        let stats = table
+            .optimize(OptimizeAction::RewriteData {
+                options: OptimizeOptions::default(),
+                remap_options: None,
+            })
+            .await
+            .unwrap();
+        assert!(stats.compaction.unwrap().fragments_removed > 0);
+        // These statistics describe only the SDK's explicit cleanup phase.
+        assert!(stats.prune.is_none());
+        assert_eq!(table.count_rows(None).await.unwrap(), 2);
+        let versions = table.list_versions().await.unwrap();
+        assert_eq!(versions.iter().any(|v| v.version == 1), !automatic_cleanup);
+        if automatic_cleanup {
+            assert!(table.checkout(1).await.is_err());
+        } else {
+            table.checkout(1).await.unwrap();
+            assert_eq!(table.count_rows(None).await.unwrap(), 1);
+        }
+    }
+}

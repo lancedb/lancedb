@@ -500,7 +500,10 @@ class OptimizeOptions(TypedDict, total=False):
     """Maximum number of source fragments compacted in one run."""
 
     max_source_rows: Optional[int]
-    """Maximum live source rows per run, applied to whole planned tasks."""
+    """Maximum live source rows per run, applied to whole planned tasks.
+
+    Omit to inherit table policy. On Embedded tables, explicit None clears the limit.
+    """
 
     max_source_bytes: Optional[int]
     """Maximum source bytes per run, applied to whole planned tasks."""
@@ -526,7 +529,10 @@ class OptimizeOptions(TypedDict, total=False):
     action: Optional[Literal["rewrite_data"]]
     """Convenience calls: omit for Embedded's full maintenance cycle;
     Enterprise submits rewriting only. Jobs and previews always cover rewriting.
-    The only explicit action currently supported is ``rewrite_data``.
+    The only explicit action currently supported is ``rewrite_data``. It skips
+    explicit cleanup and separate index maintenance; rewrite commits still honor
+    table-configured automatic cleanup, which can remove historical versions
+    without appearing in prune statistics.
     """
 
 
@@ -7184,7 +7190,12 @@ class LanceTable(Table):
     @deprecation.deprecated(
         deprecated_in="0.21.0",
         current_version=__version__,
-        details="Use `Table.optimize` instead.",
+        details=(
+            'Use `table.optimize(action="rewrite_data", ...).compaction` for supported '
+            "options. Omit max_source_rows to inherit table policy; explicit None "
+            "clears it. Options such as min_bytes_per_file still require "
+            "compact_files()."
+        ),
     )
     def compact_files(self, *args, **kwargs) -> CompactionStats:
         """
@@ -7196,6 +7207,17 @@ class LanceTable(Table):
         Arguments are passed onto `lance.dataset.DatasetOptimizer.compact_files`.
          (see Lance documentation for more details) For most cases, the default
         should be fine.
+
+        For supported keyword options, migrate to
+        ``table.optimize(action="rewrite_data", ...).compaction`` to skip the
+        explicit cleanup and separate index-maintenance phases. Commits still
+        honor configured automatic cleanup. Omit ``max_source_rows`` to inherit
+        table policy; unlike this legacy method, the new API treats explicit
+        ``max_source_rows=None`` as clearing the budget.
+
+        ``min_bytes_per_file``, ``source_budget_mode``,
+        ``max_data_files_per_fragment``, ``scope``, and ``data_cache_bytes`` are
+        not exposed by Python Optimize and still require this legacy method.
         """
         self._ensure_mutable()
         stats = self.to_lance().optimize.compact_files(*args, **kwargs)

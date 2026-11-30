@@ -17,7 +17,9 @@ Enterprise jobs support data rewrites; cleanup options are Embedded-only.
 optional action: "rewrite_data";
 ```
 
-Select only data rewriting, retaining history and skipping separate index maintenance.
+Select only data rewriting, skipping explicit cleanup and separate index maintenance.
+Rewrite commits still honor table-configured automatic cleanup, which can remove
+historical versions without appearing in prune statistics.
 For convenience calls, omit for Embedded's full rewrite/prune/index cycle.
 Enterprise, durable jobs, and previews support rewriting only.
 
