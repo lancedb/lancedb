@@ -3054,6 +3054,10 @@ impl Table {
 
     /// Checks out a specific version of the Table by tag
     ///
+    /// On Enterprise tables, the tag must belong to this handle's branch. Use
+    /// [`Self::checkout_branch`] to obtain a handle for another branch first.
+    /// A failed Enterprise tag checkout leaves the handle unchanged.
+    ///
     /// Any read operation on the table will now access the data at the version referenced by the tag.
     /// As a consequence, calling this method will disable any read consistency interval
     /// that was previously set.
@@ -3597,6 +3601,43 @@ impl NativeTable {
         .await
     }
 
+    /// Open a native table at a retained version of the dataset at `uri`.
+    ///
+    /// The version is selected during the dataset open. The returned handle is
+    /// read-only until it checks out the latest version. `params` supplies the
+    /// session, storage options, and commit handler for the dataset.
+    ///
+    /// ```
+    /// use lancedb::table::{BaseTable, NativeTable};
+    ///
+    /// async fn count_snapshot(uri: &str, version: u64) -> lancedb::Result<usize> {
+    ///     let table = NativeTable::open_at_version(uri, "events", version, Default::default()).await?;
+    ///     let rows = table.count_rows(None).await?;
+    ///     table.checkout_latest().await?;
+    ///     Ok(rows)
+    /// }
+    /// ```
+    pub async fn open_at_version(
+        uri: &str,
+        name: &str,
+        version: u64,
+        params: ReadParams,
+    ) -> Result<Self> {
+        Self::open_native(
+            uri,
+            name,
+            Vec::new(),
+            None,
+            Some(params),
+            None,
+            None,
+            HashSet::new(),
+            None,
+            Some(version),
+        )
+        .await
+    }
+
     /// Opens an existing Table
     ///
     /// # Arguments
@@ -3623,6 +3664,34 @@ impl NativeTable {
         namespace_client: Option<Arc<dyn LanceNamespace>>,
         pushdown_operations: HashSet<NamespaceClientPushdownOperation>,
         managed_versioning: Option<bool>,
+    ) -> Result<Self> {
+        Self::open_native(
+            uri,
+            name,
+            namespace,
+            write_store_wrapper,
+            params,
+            read_consistency_interval,
+            namespace_client,
+            pushdown_operations,
+            managed_versioning,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_native(
+        uri: &str,
+        name: &str,
+        namespace: Vec<String>,
+        write_store_wrapper: Option<Arc<dyn WrappingObjectStore>>,
+        params: Option<ReadParams>,
+        read_consistency_interval: Option<std::time::Duration>,
+        namespace_client: Option<Arc<dyn LanceNamespace>>,
+        pushdown_operations: HashSet<NamespaceClientPushdownOperation>,
+        managed_versioning: Option<bool>,
+        version: Option<u64>,
     ) -> Result<Self> {
         let params = params.unwrap_or_default();
         // patch the params if we have a write store wrapper
@@ -3661,6 +3730,9 @@ impl NativeTable {
         };
 
         let mut builder = DatasetBuilder::from_uri(uri).with_read_params(params);
+        if let Some(version) = version {
+            builder = builder.with_version(version);
+        }
 
         // Set up commit handler when managed_versioning is enabled
         if managed_versioning && let Some(ref ns_client) = namespace_client {
@@ -3688,9 +3760,12 @@ impl NativeTable {
             Err(e) => return Err(e.into()),
         };
 
-        crate::docs::check_table_maintenance_warnings(&dataset, uri).await;
-
-        let dataset = DatasetConsistencyWrapper::new_latest(dataset, read_consistency_interval);
+        let dataset = if version.is_some() {
+            DatasetConsistencyWrapper::new_time_travel(dataset, read_consistency_interval)
+        } else {
+            crate::docs::check_table_maintenance_warnings(&dataset, uri).await;
+            DatasetConsistencyWrapper::new_latest(dataset, read_consistency_interval)
+        };
         let id = Self::build_id(&namespace, name);
 
         Ok(Self {
@@ -4709,6 +4784,7 @@ impl BaseTable for NativeTable {
         params: MergeInsertBuilder,
         new_data: Box<dyn RecordBatchReader + Send>,
     ) -> Result<MergeResult> {
+        self.dataset.ensure_mutable()?;
         let source_schema = arrow_array::RecordBatchReader::schema(&new_data);
         self.ensure_not_a_view("merge insert into").await?;
         computed_columns::ensure_not_written(
@@ -5285,6 +5361,41 @@ mod tests {
             .unwrap();
 
         assert_eq!(table.name, "test")
+    }
+
+    #[tokio::test]
+    async fn opens_a_retained_native_version_with_an_unreadable_latest_manifest() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("events.lance");
+        let uri = path.to_str().unwrap();
+        let batch = make_test_batches();
+        let rows = batch.num_rows();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            uri,
+            None,
+        )
+        .await
+        .unwrap();
+        let retained = dataset.version().version;
+        dataset
+            .append(
+                RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(dataset.count_rows(None).await.unwrap(), rows * 2);
+        let latest = dataset.manifest_location().path.filename().unwrap();
+        std::fs::write(path.join("_versions").join(latest), b"unreadable manifest").unwrap();
+        assert!(NativeTable::open(uri).await.is_err());
+
+        let pinned = NativeTable::open_at_version(uri, "events", retained, ReadParams::default())
+            .await
+            .unwrap();
+        assert_eq!(pinned.version().await.unwrap(), retained);
+        assert_eq!(pinned.count_rows(None).await.unwrap(), rows);
+        assert!(pinned.dataset.ensure_mutable().is_err());
     }
 
     /// The per-row error store is a server feature; a LanceDB Embedded table says so
@@ -5874,6 +5985,22 @@ mod tests {
 
         // a pinned version is a detached head: writes are rejected
         assert!(pinned.add(sample_rows(vec![9])).execute().await.is_err());
+        let exp_head = head.version().await.unwrap();
+        for pinned_table in [&pinned, &pinned_direct] {
+            let mut merge = pinned_table.merge_insert(&["i"]);
+            merge
+                .when_matched_update_all(None)
+                .when_not_matched_insert_all();
+            let err = merge.execute(sample_rows(vec![300])).await.unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { message }
+                if message == "table cannot be modified when a specific version is checked out"));
+            assert_eq!(pinned_table.version().await.unwrap(), exp_v2);
+            assert_eq!(pinned_table.count_rows(None).await.unwrap(), 2);
+        }
+        assert_eq!(head.version().await.unwrap(), exp_head);
+        assert_eq!(head.count_rows(None).await.unwrap(), 3);
+        assert_eq!(table.version().await.unwrap(), main_v2);
+        assert_eq!(table.count_rows(None).await.unwrap(), 4);
 
         // version-only (no branch) time-travels main itself: its fork-point
         // version holds only main's first row, and the shared version number
@@ -6259,8 +6386,35 @@ mod tests {
             .unwrap();
         let version = table.version().await.unwrap();
         table.add(some_sample_data()).execute().await.unwrap();
+        let latest_version = table.version().await.unwrap();
+        let opened = conn
+            .open_table("my_table")
+            .version(version)
+            .execute()
+            .await
+            .unwrap();
         table.checkout(version).await.unwrap();
-        assert!(table.add(some_sample_data()).execute().await.is_err())
+        assert!(table.add(some_sample_data()).execute().await.is_err());
+        for pinned_table in [&table, &opened] {
+            let mut merge = pinned_table.merge_insert(&["i"]);
+            merge
+                .when_matched_update_all(None)
+                .when_not_matched_insert_all();
+            let err = merge.execute(sample_rows(vec![300])).await.unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { message }
+                if message == "table cannot be modified when a specific version is checked out"));
+            assert_eq!(pinned_table.version().await.unwrap(), version);
+            assert_eq!(pinned_table.count_rows(None).await.unwrap(), 1);
+        }
+
+        table.checkout_latest().await.unwrap();
+        assert_eq!(table.version().await.unwrap(), latest_version);
+        assert_eq!(table.count_rows(None).await.unwrap(), 2);
+        let mut merge = table.merge_insert(&["i"]);
+        merge.when_not_matched_insert_all();
+        let result = merge.execute(sample_rows(vec![300])).await.unwrap();
+        assert_eq!(result.num_inserted_rows, 1);
+        assert_eq!(table.count_rows(None).await.unwrap(), 3);
     }
 
     #[tokio::test]
