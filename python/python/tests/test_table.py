@@ -4206,6 +4206,119 @@ def test_merge_insert_nullable_pandas_into_pydantic_schema(mem_db: DBConnection)
     assert table.to_arrow().sort_by("id") == expected
 
 
+_PK_POSITION = {b"lance-schema:unenforced-primary-key:position": b"1"}
+
+
+def _primary_key_table(db: DBConnection) -> LanceTable:
+    schema = pa.schema(
+        [pa.field("id", pa.string(), nullable=False), pa.field("n", pa.int64())]
+    )
+    table = db.create_table(
+        "pk", pa.Table.from_pylist([{"id": "a", "n": 1}, {"id": "b", "n": 2}], schema)
+    )
+    table.set_unenforced_primary_key("id")
+    return table
+
+
+@pytest.mark.parametrize("source", ["pandas", "pylist", "arrow"])
+@pytest.mark.parametrize("where", [None, "target.n < source.n"])
+def test_merge_insert_nullable_source_into_primary_key(
+    mem_db: DBConnection, source, where
+):
+    # Pandas, dicts and inferred Arrow give a nullable key column. Lance rejects
+    # a source schema that marks a nullable field as the primary key, so the
+    # table's key marker must not be copied onto it.
+    table = _primary_key_table(mem_db)
+    rows = [{"id": "b", "n": 20}, {"id": "c", "n": 30}]
+    if source == "pandas":
+        rows = pytest.importorskip("pandas").DataFrame(rows)
+    elif source == "arrow":
+        rows = pa.Table.from_pylist(rows)
+
+    result = (
+        table.merge_insert("id")
+        .when_matched_update_all(where=where)
+        .when_not_matched_insert_all()
+        .execute(rows)
+    )
+
+    assert (result.num_updated_rows, result.num_inserted_rows) == (1, 1)
+    assert table.to_arrow().sort_by("id").to_pylist() == [
+        {"id": "a", "n": 1},
+        {"id": "b", "n": 20},
+        {"id": "c", "n": 30},
+    ]
+    assert table.schema.field("id").metadata == _PK_POSITION
+
+
+def test_merge_insert_null_primary_key_rejected(mem_db: DBConnection):
+    table = _primary_key_table(mem_db)
+    rows = [{"id": None, "n": 9}, {"id": "c", "n": 30}]
+    with pytest.raises(ValueError, match="contained null values"):
+        (
+            table.merge_insert("id")
+            .when_matched_update_all()
+            .when_not_matched_insert_all()
+            .execute(rows)
+        )
+    assert table.count_rows() == 2
+
+
+def test_merge_insert_nullable_struct_source_into_nested_primary_key(
+    mem_db: DBConnection,
+):
+    # Lance also rejects a primary key under a nullable ancestor, whatever the
+    # merge key is.
+    key = pa.field("s", pa.struct([pa.field("id", pa.int64(), nullable=False)]), False)
+    schema = pa.schema([key, pa.field("n", pa.int64())])
+    table = mem_db.create_table(
+        "pk", pa.Table.from_pylist([{"s": {"id": 1}, "n": 1}], schema)
+    )
+    table.set_unenforced_primary_key("s.id")
+
+    result = (
+        table.merge_insert("n")
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .execute([{"s": {"id": 5}, "n": 1}, {"s": {"id": 2}, "n": 20}])
+    )
+
+    assert (result.num_updated_rows, result.num_inserted_rows) == (1, 1)
+    assert table.to_arrow().sort_by("n").to_pylist() == [
+        {"s": {"id": 5}, "n": 1},
+        {"s": {"id": 2}, "n": 20},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_merge_insert_nullable_source_into_primary_key_async(
+    mem_db_async: AsyncConnection,
+):
+    pd = pytest.importorskip("pandas")
+    schema = pa.schema(
+        [pa.field("id", pa.string(), nullable=False), pa.field("n", pa.int64())]
+    )
+    table = await mem_db_async.create_table(
+        "pk", pa.Table.from_pylist([{"id": "a", "n": 1}, {"id": "b", "n": 2}], schema)
+    )
+    await table.set_unenforced_primary_key("id")
+
+    result = await (
+        table.merge_insert("id")
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .execute(pd.DataFrame({"id": ["b", "c"], "n": [20, 30]}))
+    )
+
+    assert (result.num_updated_rows, result.num_inserted_rows) == (1, 1)
+    assert (await table.to_arrow()).sort_by("id").to_pylist() == [
+        {"id": "a", "n": 1},
+        {"id": "b", "n": 20},
+        {"id": "c", "n": 30},
+    ]
+    assert (await table.schema()).field("id").metadata == _PK_POSITION
+
+
 def test_merge_insert_by_source_delete_expr(mem_db: DBConnection):
     table = mem_db.create_table(
         "my_table",

@@ -790,6 +790,47 @@ def _cast_to_target_schema(
     return pa.RecordBatchReader.from_batches(reordered_schema, gen())
 
 
+_PRIMARY_KEY_METADATA_KEYS = (
+    b"lance-schema:unenforced-primary-key",
+    b"lance-schema:unenforced-primary-key:position",
+)
+
+
+def _drop_nullable_primary_key(reader: pa.RecordBatchReader) -> pa.RecordBatchReader:
+    """Remove the table's primary key markers from source fields that allow nulls.
+
+    Casting to the table schema copies the table's field metadata but keeps the
+    source's nullability, and Lance rejects a schema with a nullable primary key.
+    merge_insert reads the key from the table, and the write still rejects null
+    keys.
+    """
+    schema = pa.schema(
+        [_drop_primary_key(field, False) for field in reader.schema],
+        metadata=reader.schema.metadata,
+    )
+    if schema.equals(reader.schema, check_metadata=True):
+        return reader
+    return pa.RecordBatchReader.from_batches(
+        schema,
+        (pa.RecordBatch.from_arrays(batch.columns, schema=schema) for batch in reader),
+    )
+
+
+def _drop_primary_key(field: pa.Field, nullable_ancestor: bool) -> pa.Field:
+    nullable = nullable_ancestor or field.nullable
+    if pa.types.is_struct(field.type):
+        field = field.with_type(
+            pa.struct([_drop_primary_key(child, nullable) for child in field.type])
+        )
+    metadata = field.metadata or {}
+    if nullable and any(key in metadata for key in _PRIMARY_KEY_METADATA_KEYS):
+        kept = {
+            k: v for k, v in metadata.items() if k not in _PRIMARY_KEY_METADATA_KEYS
+        }
+        field = field.with_metadata(kept) if kept else field.remove_metadata()
+    return field
+
+
 def _preserve_blob_v2_fields(
     inferred_schema: pa.Schema, existing_schema: pa.Schema
 ) -> pa.Schema:
@@ -8965,6 +9006,7 @@ class AsyncTable:
         )
         if isinstance(data, pa.Table):
             data = pa.RecordBatchReader.from_batches(data.schema, data.to_batches())
+        data = _drop_nullable_primary_key(data)
         return await self._inner.execute_merge_insert(
             data,
             dict(
