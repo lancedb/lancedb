@@ -7,8 +7,9 @@ import io
 import base64
 from functools import cached_property
 from urllib.parse import urlparse
+from urllib.request import url2pathname
 from pathlib import Path
-from typing import TYPE_CHECKING, List, Union, Optional, Any, Dict
+from typing import TYPE_CHECKING, ClassVar, List, Union, Optional, Any, Dict
 
 import numpy as np
 import pyarrow as pa
@@ -48,14 +49,46 @@ class JinaEmbeddings(EmbeddingFunction):
         The api key to access Jina API. If you pass None, you can set JINA_API_KEY
         environment variable
 
+    Notes
+    -----
+    ``ndims()`` knows the default width of these models and raises
+    ``ValueError`` for any other name: jina-clip-v1, jina-clip-v2,
+    jina-embeddings-v2-small-en, jina-embeddings-v2-base-en,
+    jina-embeddings-v2-base-code, jina-embeddings-v2-base-de,
+    jina-embeddings-v2-base-zh, jina-embeddings-v2-base-es,
+    jina-embeddings-v3 and jina-embeddings-v4.
+
+    Appending to a table whose vector column is a fixed-size list does not call
+    ``ndims()``: generated vectors are checked against the stored width.
     """
 
     name: str = "jina-clip-v1"
     api_key: Optional[str] = None
 
+    # Default output dimensions of the Jina embedding models, from the model
+    # configs / model pages: https://huggingface.co/jinaai and
+    # https://jina.ai/models/
+    _MODEL_DIMS: ClassVar[Dict[str, int]] = {
+        "jina-clip-v1": 768,
+        "jina-clip-v2": 1024,
+        "jina-embeddings-v2-small-en": 512,
+        "jina-embeddings-v2-base-en": 768,
+        "jina-embeddings-v2-base-code": 768,
+        "jina-embeddings-v2-base-de": 768,
+        "jina-embeddings-v2-base-zh": 768,
+        "jina-embeddings-v2-base-es": 768,
+        "jina-embeddings-v3": 1024,
+        "jina-embeddings-v4": 2048,
+    }
+
     def ndims(self):
-        # TODO: fix hardcoding
-        return 768
+        try:
+            return self._MODEL_DIMS[self.name]
+        except KeyError:
+            raise ValueError(
+                f"Unknown Jina model {self.name!r}: cannot determine the embedding "
+                f"dimension. Supported models: {sorted(self._MODEL_DIMS)}"
+            ) from None
 
     @staticmethod
     def sensitive_keys() -> List[str]:
@@ -87,14 +120,18 @@ class JinaEmbeddings(EmbeddingFunction):
         if isinstance(image, bytes):
             image_dict = {"image": base64.b64encode(image).decode("utf-8")}
         elif isinstance(image, (str, Path)):
-            parsed = urlparse(str(image))
+            parsed = urlparse(image) if isinstance(image, str) else None
             PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
-            if parsed.scheme == "file":
-                pil_image = PIL_Image.open(parsed.path)
-            elif parsed.scheme == "" or (os.name == "nt" and len(parsed.scheme) == 1):
+            if (
+                parsed is None
+                or not parsed.scheme
+                or (os.name == "nt" and len(parsed.scheme) == 1)
+            ):
                 # A Windows drive letter parses as a one-character scheme
                 # ("C:\\img.png" -> scheme="c"), so treat it as a local path.
-                pil_image = PIL_Image.open(image if os.name == "nt" else parsed.path)
+                pil_image = PIL_Image.open(image)
+            elif parsed.scheme == "file":
+                pil_image = PIL_Image.open(url2pathname(parsed.path))
             elif parsed.scheme.startswith("http"):
                 pil_image = PIL_Image.open(io.BytesIO(url_retrieve(image)))
             else:

@@ -19,6 +19,7 @@ import {
   Table,
   TableDelta,
   TableDeltaReader,
+  TagContents,
   VectorQuery,
   blob,
   connect,
@@ -387,6 +388,41 @@ describe.each(arrowVersions)(
         });
         expect(res.version).toBeGreaterThan(0);
         expect(warn).toHaveBeenCalled();
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it("reports rejected progress promises without interrupting a completed append", async () => {
+      const error = new Error("write observer failed");
+      let reject!: (reason: Error) => void;
+      const pending = new Promise<void>((_resolve, rejectPromise) => {
+        reject = rejectPromise;
+      });
+      // Prevent Jest from treating the baseline's escaped rejection as
+      // a harness error. The missing warning is the regression assertion.
+      pending.catch(() => undefined);
+      const progress = jest.fn(
+        (snapshot: import("../lancedb").WriteProgress) =>
+          snapshot.done ? pending : undefined,
+      );
+      const warn = jest
+        .spyOn(console, "warn")
+        .mockImplementation(() => undefined);
+      try {
+        const initialCount = await table.countRows();
+        const result = await table.add([{ id: 1 }, { id: 2 }], { progress });
+        expect(result.version).toBeGreaterThan(0);
+        expect(progress).toHaveBeenCalledWith(
+          expect.objectContaining({ done: true }),
+        );
+        expect(await table.countRows()).toBe(initialCount + 2);
+        reject(error);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(warn).toHaveBeenCalledWith(
+          "Table.add progress callback threw:",
+          error,
+        );
       } finally {
         warn.mockRestore();
       }
@@ -1793,6 +1829,41 @@ describe("When creating an index", () => {
     expect(fs.readdirSync(indexDir)).toHaveLength(1);
   });
 
+  test("create a ZoneMap index and use it for range filters", async () => {
+    await tbl.createIndex("id", { config: Index.zoneMap() });
+    expect(await tbl.listIndices()).toEqual([
+      expect.objectContaining({
+        indexType: "ZoneMap",
+        columns: ["id"],
+      }),
+    ]);
+
+    const query = tbl.query().where("id >= 100 AND id < 110").select(["id"]);
+    expect(await query.explainPlan(true)).toContain("ScalarIndexQuery");
+    expect(
+      (await query.toArray()).map((row) => row.id).sort((a, b) => a - b),
+    ).toEqual(Array.from({ length: 10 }, (_, i) => i + 100));
+  });
+
+  test.each([
+    ["default", undefined],
+    ["custom", { numberOfItems: 64, probability: 0.01 }],
+  ])("create a BloomFilter index with %s options", async (_, options) => {
+    await tbl.createIndex("id", { config: Index.bloomFilter(options) });
+    expect(await tbl.listIndices()).toEqual([
+      expect.objectContaining({
+        indexType: "BloomFilter",
+        columns: ["id"],
+      }),
+    ]);
+
+    const query = tbl.query().where("id IN (42, 142, 999)").select(["id"]);
+    expect(await query.explainPlan(true)).toContain("ScalarIndexQuery");
+    expect(
+      (await query.toArray()).map((row) => row.id).sort((a, b) => a - b),
+    ).toEqual([42, 142]);
+  });
+
   test("create a hnswPq index", async () => {
     await tbl.createIndex("vec", {
       config: Index.hnswPq({
@@ -2743,6 +2814,32 @@ describe("schema evolution", function () {
       const schema = new Schema([new Field("val", listType, true)]);
       expect(await tableLists.schema()).toEqual(schema);
     }
+
+    // timestamps and durations in another time unit
+    const tableTimes = await con.createTable(
+      "times",
+      [{ ts: new Date(0), dur: 1000n }],
+      {
+        schema: new Schema([
+          new Field("ts", new arrow.TimestampMillisecond(), true),
+          new Field(
+            "dur",
+            new arrow.Duration(arrow.TimeUnit.MILLISECOND),
+            true,
+          ),
+        ]),
+      },
+    );
+    await tableTimes.alterColumns([
+      { path: "ts", dataType: new arrow.TimestampMicrosecond() },
+      { path: "dur", dataType: new arrow.Duration(arrow.TimeUnit.MICROSECOND) },
+    ]);
+    expect(await tableTimes.schema()).toEqual(
+      new Schema([
+        new Field("ts", new arrow.TimestampMicrosecond(null), true),
+        new Field("dur", new arrow.Duration(arrow.TimeUnit.MICROSECOND), true),
+      ]),
+    );
   });
 
   it("can drop a column from the schema", async function () {
@@ -4118,6 +4215,34 @@ describe("when dealing with tags", () => {
     await tags.create("tag-checkout");
     expect(await tags.getVersion("tag-checkout")).toBe(2);
   });
+
+  it("returns serializable TagContents instances from list()", async () => {
+    const conn = await connect(tmpDir.name, {
+      readConsistencyInterval: 0,
+    });
+    const table = await conn.createTable("my_table", [
+      { id: 1n, vector: [0.1, 0.2] },
+    ]);
+    const tagsManager = await table.tags();
+    await tagsManager.create("tag1", 1);
+
+    const list = await tagsManager.list();
+    const tag1 = list["tag1"];
+
+    // The runtime class export and instance identity are preserved.
+    expect(tag1).toBeInstanceOf(TagContents);
+
+    // version and manifestSize are own enumerable properties, so spread
+    // and JSON serialization see them.
+    expect(Object.keys(tag1)).toEqual(
+      expect.arrayContaining(["version", "manifestSize"]),
+    );
+    expect({ ...tag1 }.version).toBe(1);
+
+    const serialized = JSON.parse(JSON.stringify(list));
+    expect(serialized["tag1"].version).toBe(1);
+    expect(serialized["tag1"].manifestSize).toBeGreaterThan(0);
+  });
 });
 
 describe("when dealing with branches", () => {
@@ -4127,6 +4252,43 @@ describe("when dealing with branches", () => {
   });
   afterEach(() => {
     tmpDir.removeCallback();
+  });
+
+  it("reads cross-branch tags without redirecting writes or restores", async () => {
+    const conn = await connect(tmpDir.name, { readConsistencyInterval: 0 });
+    const main = await conn.createTable("tag_branch", [{ i: 0 }]);
+    const exp = await (await main.branches()).create("exp");
+    await main.add([{ i: 100 }]);
+    await exp.add([{ i: 10 }]);
+    await (await main.tags()).create("main-v2", 2);
+    await (await exp.tags()).create("exp-v2", 2);
+
+    for (const [handle, tag, ownBranch, snapshotRow] of [
+      [main, "exp-v2", null, 10],
+      [exp, "main-v2", "exp", 100],
+    ] as const) {
+      await handle.checkout(tag);
+      expect(await handle.version()).toBe(2);
+      expect(await handle.countRows(`i = ${snapshotRow}`)).toBe(1);
+      await expect(handle.restore()).rejects.toThrow("cannot restore");
+      expect(await main.version()).toBe(2);
+      expect(await exp.version()).toBe(2);
+      await handle.checkoutLatest();
+      expect(handle.currentBranch()).toBe(ownBranch);
+    }
+    await main.add([{ i: 101 }]);
+    await exp.add([{ i: 11 }]);
+
+    for (const [branch, expectedRow, unexpectedRow] of [
+      ["main", 101, 11],
+      ["exp", 11, 101],
+    ] as const) {
+      const fresh = await (await main.branches()).checkout(branch);
+      expect(await fresh.version()).toBe(3);
+      expect(await fresh.countRows()).toBe(3);
+      expect(await fresh.countRows(`i = ${expectedRow}`)).toBe(1);
+      expect(await fresh.countRows(`i = ${unexpectedRow}`)).toBe(0);
+    }
   });
 
   it("forks from a tag on a branch with the same version as main", async () => {
@@ -4157,6 +4319,42 @@ describe("when dealing with branches", () => {
     expect(positional.currentBranch()).toBe("from-exp");
     expect(await positional.countRows("i = 10")).toBe(1);
     expect(await positional.countRows("i = 100")).toBe(0);
+  });
+
+  it("rejects a fractional source version when creating a branch", async () => {
+    const conn = await connect(tmpDir.name);
+    const table = await conn.createTable("my_table", [{ i: 0 }]);
+    await table.add([{ i: 1 }]);
+    const branches = await table.branches();
+
+    await expect(branches.create("invalid", undefined, 1.5)).rejects.toThrow(
+      "fromVersion must be a non-negative integer",
+    );
+    expect(await branches.list()).not.toHaveProperty("invalid");
+  });
+
+  it("rejects a fractional branch version on checkout and open", async () => {
+    const conn = await connect(tmpDir.name);
+    const table = await conn.createTable("my_table", [{ i: 0 }]);
+    const branches = await table.branches();
+    const branch = await branches.create("exp");
+    await branch.add([{ i: 1 }]);
+    await branch.add([{ i: 2 }]);
+
+    const results = await Promise.allSettled([
+      branches.checkout("exp", 2.5),
+      conn.openTable("my_table", undefined, { branch: "exp", version: 2.5 }),
+    ]);
+    expect(results).toEqual([
+      {
+        status: "rejected",
+        reason: new Error("version must be a non-negative integer"),
+      },
+      {
+        status: "rejected",
+        reason: new Error("version must be a non-negative integer"),
+      },
+    ]);
   });
 
   it("rejects fromTag combined with another source before main normalization", async () => {
@@ -6474,18 +6672,35 @@ describe("durable compaction validation", () => {
 });
 
 describe("Enterprise table overrides", () => {
-  it("keeps override methods optional for existing custom Table subclasses", async () => {
-    // Declare the old Table surface; only the new methods must be inherited.
-    // Keeping these override methods abstract must fail type checking here.
+  it("keeps added operations optional for existing custom Table subclasses", async () => {
+    // Declare the old Table surface; the new methods must be inherited.
     // biome-ignore lint/correctness/noUnusedVariables: declaration merging supplies the legacy members
     interface LegacyTable
       extends Omit<
         Table,
-        "getTableOverrides" | "updateTableOverrides" | "resetTableOverrides"
+        | "getTableOverrides"
+        | "updateTableOverrides"
+        | "resetTableOverrides"
+        | "functionErrors"
+        | "functionErrorRows"
+        | "retryFailed"
+        | "upgradeColumn"
+        | "quarantineFailed"
+        | "functionProvenance"
       > {}
-    class LegacyTable extends Table {}
+    class LegacyTable extends Table {
+      async functionErrors() {
+        return { records: [], fragments: [], truncated: false };
+      }
+    }
 
     const table = new LegacyTable();
+    await expect(table.functionErrorRows()).rejects.toThrow(
+      "Function row-failure workflow",
+    );
+    await expect(table.retryFailed("embedding")).rejects.toThrow(
+      "retryFailed is not supported on this table type",
+    );
     await expect(table.delta(1)).rejects.toThrow(
       "table.delta is only supported on LanceDB Embedded tables",
     );

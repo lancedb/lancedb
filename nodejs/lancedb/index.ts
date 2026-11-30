@@ -63,8 +63,13 @@ export {
   RefreshColumnResult,
   FunctionErrors,
   FunctionErrorsOptions,
+  FunctionErrorGroup,
   FunctionErrorRecord,
   FunctionErrorFragment,
+  FunctionProvenance,
+  FunctionProvenanceOptions,
+  FunctionQuarantineOptions,
+  FunctionValueProvenance,
   RefreshMaterializedViewResult,
   AlterColumnsResult,
   UpdateFieldMetadataResult,
@@ -88,6 +93,7 @@ export {
 } from "./arrow";
 
 export { blob, isBlobField, BlobFile } from "./blob";
+export type { BlobDescriptor, BlobDescriptorSource } from "./blob";
 export type {
   BlobData,
   BlobInput,
@@ -110,6 +116,15 @@ export {
   DescribeNamespaceResponse,
   RenameTableOptions,
 } from "./connection";
+
+export type {
+  FunctionErrorRowsOptions,
+  FunctionFailedRow,
+  FunctionRecompute,
+  RefreshColumnJobResult,
+  RetryFailedOptions,
+  UpgradeColumnOptions,
+} from "./function_recovery";
 
 export { JobFailureInfo, JobInfo, Session } from "./native.js";
 
@@ -163,6 +178,7 @@ export {
   IvfFlatOptions,
   HnswPqOptions,
   HnswSqOptions,
+  BloomFilterOptions,
   FtsOptions,
   RTreeOptions,
   BaseTokenizer,
