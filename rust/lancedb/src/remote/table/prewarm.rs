@@ -3,7 +3,7 @@
 
 //! SQL submission and preview decoding for data-cache prewarm jobs.
 
-use arrow_array::{RecordBatch, StringArray};
+use arrow_array::RecordBatch;
 use datafusion_sql::sqlparser::{dialect::GenericDialect, parser::Parser, tokenizer::Token};
 
 use super::{quote_sql_identifier, quote_sql_string};
@@ -130,6 +130,7 @@ pub(super) fn map_error(error: Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow_array::StringArray;
     use std::sync::Arc;
 
     #[test]
