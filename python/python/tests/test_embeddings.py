@@ -3,6 +3,7 @@
 
 import os
 import pickle
+from types import SimpleNamespace
 from typing import List, Optional, Union
 from unittest.mock import MagicMock, patch
 
@@ -1086,6 +1087,7 @@ def test_openai_bad_request_partial_batch_recovery():
         if input[0] == "bad text":
             raise FakeBadRequestError("bad request")
         embedding = MagicMock()
+        embedding.index = 0
         embedding.embedding = [0.1, 0.2, 0.3]
         result = MagicMock()
         result.data = [embedding]
@@ -1112,10 +1114,58 @@ def mock_openai_client(monkeypatch):
     client = MagicMock()
     client.embeddings.create.return_value.data = []
     monkeypatch.setattr(
-        "lancedb.embeddings.openai.attempt_import_or_raise", MagicMock()
+        "lancedb.embeddings.openai.attempt_import_or_raise",
+        lambda _: SimpleNamespace(
+            AuthenticationError=type("AuthenticationError", (Exception,), {}),
+            BadRequestError=type("BadRequestError", (Exception,), {}),
+        ),
     )
     monkeypatch.setattr(get_registry().get("openai"), "_openai_client", client)
     return client
+
+
+def test_openai_keeps_embedding_indices_aligned_with_input_rows(mock_openai_client):
+    model = get_registry().get("openai").create(name="text-embedding-3-small", dim=2)
+    mock_openai_client.embeddings.create.return_value.data = [
+        SimpleNamespace(index=1, embedding=[0.0, 1.0]),
+        SimpleNamespace(index=0, embedding=[1.0, 0.0]),
+    ]
+
+    assert model.compute_source_embeddings(["alpha", None, "beta", ""]) == [
+        [1.0, 0.0],
+        None,
+        [0.0, 1.0],
+        None,
+    ]
+    mock_openai_client.embeddings.create.assert_called_once_with(
+        input=["alpha", "beta"], model="text-embedding-3-small", dimensions=2
+    )
+
+
+def test_openai_preserves_a_missing_embedding_at_its_original_row(mock_openai_client):
+    model = get_registry().get("openai").create()
+    mock_openai_client.embeddings.create.return_value.data = [
+        SimpleNamespace(index=1, embedding=[0.0, 1.0]),
+    ]
+
+    assert model.compute_source_embeddings(["alpha", None, "beta"]) == [
+        None,
+        None,
+        [0.0, 1.0],
+    ]
+
+
+@pytest.mark.parametrize("indices", [[0, 0], [0, 2], [0, -1]])
+def test_openai_rejects_duplicate_or_out_of_range_embedding_indices(
+    mock_openai_client, indices
+):
+    model = get_registry().get("openai").create()
+    mock_openai_client.embeddings.create.return_value.data = [
+        SimpleNamespace(index=index, embedding=[1.0, 0.0]) for index in indices
+    ]
+
+    with pytest.raises(ValueError, match="embedding index"):
+        model.compute_source_embeddings(["alpha", "beta"])
 
 
 @pytest.mark.parametrize(
