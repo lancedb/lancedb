@@ -625,6 +625,7 @@
             "group": "Embedding Providers",
             "pages": [
               "integrations/embedding/huggingface",
+              "integrations/embedding/assetfeed",
               "integrations/embedding/aws",
               "integrations/embedding/cohere",
               "integrations/embedding/colpali",
