@@ -5461,7 +5461,10 @@ async def test_remote_experimental_hybrid_negotiation(
         assert result["_relevance_score"].to_pylist()[0] == pytest.approx(
             1.0 if case == "linear" else 2 / 61
         )
-        assert ("_rowid" in result.column_names) == (sync and case == "all-scores")
+        assert "_rowid" not in result.column_names
+        if case == "all-scores":
+            assert result["_distance"].to_pylist() == [0.0]
+            assert result["_score"].to_pylist() == [1.0]
 
     fused = [(method, body) for method, body in requests if method]
     legs = [body for method, body in requests if not method]
