@@ -126,6 +126,7 @@ type ReceivedExchanges = Arc<std::sync::Mutex<Vec<(String, Option<RecordBatch>)>
 struct TestSqlService {
     registry_job_details: bool,
     delay_next_sql_info: Arc<AtomicBool>,
+    delay_next_job_status: Arc<AtomicBool>,
     adaptive: bool,
     defer: bool,
     invalid_decision: bool,
@@ -335,6 +336,7 @@ impl Default for TestSqlService {
             prewarm_error: None,
             registry_job_details: false,
             delay_next_sql_info: Default::default(),
+            delay_next_job_status: Default::default(),
             prewarm_azure_supported: false,
             exchange_drops: Arc::new(AtomicUsize::new(0)),
             result,
@@ -549,6 +551,11 @@ impl FlightService for TestSqlService {
             .and_then(|command| command.unpack::<CommandStatementQuery>().ok().flatten());
         if let Some(command) = &initial {
             self.statements.lock().unwrap().push(command.query.clone());
+            if command.query.starts_with("SHOW JOB STATUS")
+                && self.delay_next_job_status.swap(false, Ordering::SeqCst)
+            {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
             if command.query.starts_with("OPTIMIZE ")
                 && let Some(error) = &self.optimize_error
             {
@@ -4884,13 +4891,25 @@ async fn maintenance_sql_monitor_tracks_metadata_progress_timeout_and_terminal_r
     use crate::job::JobWaitOptions;
     let service = TestSqlService {
         adaptive: true,
+        registry_job_details: true,
         result: monitored_receipt(),
         ..Default::default()
     };
     let rows = service.result_overrides.clone();
     let statements = service.statements.clone();
     let headers = service.headers.clone();
-    let (sql, shutdown) = start_sql_service(service, ClientConfig::default()).await;
+    let prefix = "tenant/nested";
+    let (sql, shutdown) =
+        start_sql_service_with_prefix(service, ClientConfig::default(), Some(prefix)).await;
+    let fresh = SqlClient::new(
+        "analytics".into(),
+        Some(prefix.into()),
+        "test-key".into(),
+        None,
+        sql.inner.sql_host_override.clone(),
+        ClientConfig::default(),
+    );
+
     let table = receipt_test_table(sql);
     let job = table.prewarm_data_async(Default::default()).await.unwrap();
     let mut doc = serde_json::json!({
@@ -4928,6 +4947,23 @@ async fn maintenance_sql_monitor_tracks_metadata_progress_timeout_and_terminal_r
             .unwrap()
             .iter()
             .all(|h| h.namespace_path == "team")
+    );
+    let db = RemoteDatabase::new_mock(|_| -> http::Response<String> {
+        panic!("unexpected REST lookup")
+    })
+    .with_sql_client(fresh);
+    db.open_job("warming-job")
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(
+        headers
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|h| h.database == "analytics" && h.database_prefix == prefix)
     );
     shutdown.send(()).unwrap();
 }
@@ -5038,6 +5074,69 @@ async fn reopen_registry_job_without_rest() {
         Err(Error::Sql { grpc_code: 7, .. })
     ));
     shutdown.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn registry_monitor_can_poll_again_after_a_read_timeout() {
+    let delay = Arc::new(AtomicBool::new(false));
+    let service = TestSqlService {
+        adaptive: true,
+        registry_job_details: true,
+        delay_next_job_status: delay.clone(),
+        result: status_row(
+            serde_json::json!({"job_id":"saved", "job_type":"cleanup", "job_state":"DONE"}),
+        ),
+        ..Default::default()
+    };
+    let mut config = ClientConfig::default();
+    config.timeout_config.read_timeout = Some(Duration::from_millis(500));
+    let (sql, shutdown) = start_sql_service(service, config).await;
+    let db =
+        RemoteDatabase::new_mock(|_| -> http::Response<String> { panic!("unexpected REST poll") })
+            .with_sql_client(sql);
+    let job = db.open_job("saved").await.unwrap();
+    delay.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        job.wait().await,
+        Err(Error::Sql { grpc_code: 4, .. })
+    ));
+    job.wait().await.unwrap();
+    shutdown.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn reopen_and_poll_on_https_rest_without_a_flight_endpoint() {
+    let sql = SqlClient::new(
+        "test".into(),
+        None,
+        "key".into(),
+        Some("https://example.invalid".into()),
+        None,
+        ClientConfig::default(),
+    );
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let observed = lookups.clone();
+    let db = RemoteDatabase::new_mock(move |request| {
+        assert_eq!(request.url().path(), "/v1/jobs/describe");
+        let state = if observed.fetch_add(1, Ordering::SeqCst) == 0 {
+            "IN_PROGRESS"
+        } else {
+            "DONE"
+        };
+        http::Response::builder()
+            .status(200)
+            .header(crate::remote::job::SQL_JOB_DETAILS_CAPABILITY, "1")
+            .body(
+                serde_json::json!({"job_id":"saved","job_type":"cleanup","job_state":state})
+                    .to_string(),
+            )
+            .unwrap()
+    })
+    .with_sql_client(sql);
+    let job = db.open_job("saved").await.unwrap();
+    assert_eq!(job.status().await.unwrap(), "finished");
+    job.wait().await.unwrap();
+    assert!(lookups.load(Ordering::SeqCst) >= 3);
 }
 
 #[tokio::test]
@@ -5919,7 +6018,7 @@ async fn sql_read_timeout_is_per_query_and_cancels_deferred_execution() {
     let query = client.execute(request).await.unwrap();
     let error = collect_result(&query).await.unwrap_err();
     assert!(
-        error.to_string().contains("SQL result read timed out"),
+        matches!(&error, Error::Sql { grpc_code: 4, message, .. } if message.contains("SQL result read timed out")),
         "{error}"
     );
     wait_for(

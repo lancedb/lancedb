@@ -477,7 +477,7 @@ class AsyncJob(Generic[T]):
                 except SqlError as error:
                     # Retrying a read-only poll is safe. Authorization, missing jobs
                     # and server-reported terminal failures must reach the caller.
-                    if error.grpc_code != 14:  # gRPC UNAVAILABLE
+                    if error.grpc_code not in (4, 14):  # DEADLINE_EXCEEDED, UNAVAILABLE
                         raise
                     last_error = error
                 except (HttpError, RetryError) as error:

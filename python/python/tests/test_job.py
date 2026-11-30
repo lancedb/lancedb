@@ -261,6 +261,8 @@ def wait_job(request):
 
 
 def transport_error(kind):
+    if kind == "sql_timeout":
+        return SqlError("SQL result read timed out", "req-1", 4)
     if kind == "sql":
         return SqlError("temporarily unavailable", "req-1", 14)
     if kind == "http":
@@ -271,7 +273,7 @@ def transport_error(kind):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["http", "retry", "sql"])
+@pytest.mark.parametrize("kind", ["http", "retry", "sql", "sql_timeout"])
 async def test_wait_recovers_from_transport_errors(wait_job, kind, monkeypatch):
     inner = MagicMock(id="job-1", job_type=None)
     inner.wait = AsyncMock(side_effect=[transport_error(kind), '{"rows": 7}'])

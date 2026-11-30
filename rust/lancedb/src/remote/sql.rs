@@ -86,6 +86,12 @@ struct SqlClientInner {
     cancel_on_drop: bool,
 }
 
+pub(super) enum RegistryJobSupport {
+    NoFlight,
+    LegacyFlight,
+    Registry,
+}
+
 struct SqlConnection {
     registry_job_details: OnceCell<bool>,
     // FlightClient does not expose its transport. Cancellation retains the channel so it can
@@ -117,7 +123,7 @@ impl ResultEndpointStream {
     async fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
         tokio::time::timeout(self.read_timeout, self.stream.try_next())
             .await
-            .map_err(|_| sql_error(&self.request_id, "SQL result read timed out"))?
+            .map_err(|_| sql_read_timeout(&self.request_id, "SQL result read timed out"))?
             .map_err(|err| sql_flight_error(&self.request_id, &err))
     }
 }
@@ -238,12 +244,14 @@ impl SqlClient {
 
     /// Discover the server contract before looking up an opaque job ID. Only the
     /// protocol version is cached; each description is authorized by the server.
-    pub(super) async fn supports_registry_job_details(&self) -> Result<bool> {
+    pub(super) async fn registry_job_support(&self) -> Result<RegistryJobSupport> {
         let request_id = Uuid::new_v4().to_string();
         let connection = match self.inner.connection(&request_id).await {
             Ok(connection) => connection,
             // Older REST deployments have no Flight listener at the derived address.
-            Err(_) if self.inner.sql_host_override.is_none() => return Ok(false),
+            Err(_) if self.inner.sql_host_override.is_none() => {
+                return Ok(RegistryJobSupport::NoFlight);
+            }
             Err(error) => return Err(error),
         };
         let supported = connection
@@ -273,7 +281,11 @@ impl SqlClient {
                 }
             })
             .await?;
-        Ok(*supported)
+        Ok(if *supported {
+            RegistryJobSupport::Registry
+        } else {
+            RegistryJobSupport::LegacyFlight
+        })
     }
 
     /// Unknown headers are otherwise silently ignored by older SQL servers.
@@ -559,7 +571,7 @@ impl SqlClientInner {
             .await?;
         tokio::time::timeout(read_timeout, client.poll_flight_info(descriptor))
             .await
-            .map_err(|_| sql_error(&request_id, "SQL query poll timed out"))?
+            .map_err(|_| sql_read_timeout(&request_id, "SQL query poll timed out"))?
             .map_err(|err| sql_flight_error(&request_id, &err))
     }
 
@@ -628,7 +640,7 @@ impl SqlClientInner {
                     tokio::time::sleep(poll_retry_delay(&retry_config, retry_count)).await;
                     continue;
                 }
-                Err(_) => return Err(sql_error(&request_id, "SQL query poll timed out")),
+                Err(_) => return Err(sql_read_timeout(&request_id, "SQL query poll timed out")),
                 Ok(Err(status))
                     if matches!(
                         status.code(),
@@ -681,7 +693,7 @@ impl SqlClientInner {
         let response =
             tokio::time::timeout(read_timeout, connection.client.clone().do_get(request))
                 .await
-                .map_err(|_| sql_error(&request_id, "SQL result fetch timed out"))?
+                .map_err(|_| sql_read_timeout(&request_id, "SQL result fetch timed out"))?
                 .map_err(|status| sql_status_error(&request_id, &status))?;
         let job_id = sql_job_id_from_metadata(response.metadata());
         let stream = response
@@ -2085,6 +2097,10 @@ async fn with_overall_timeout<T>(
         }
         None => future.await,
     }
+}
+
+fn sql_read_timeout(request_id: &str, message: &str) -> Error {
+    sql_status_error(request_id, &tonic::Status::deadline_exceeded(message))
 }
 
 fn sql_error(request_id: &str, error: impl std::fmt::Display) -> Error {

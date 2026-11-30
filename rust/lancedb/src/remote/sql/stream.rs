@@ -21,7 +21,7 @@ use uuid::Uuid;
 use super::{
     ABANDONED_QUERY_RETENTION, DEFAULT_READ_TIMEOUT, ResultEndpointStream, ResultStartGuard,
     SqlClientInner, TERMINAL_QUERY_RETENTION, resolve_timeout, sql_error, sql_flight_error,
-    sql_result_stream, sql_status_error, with_overall_timeout,
+    sql_read_timeout, sql_result_stream, sql_status_error, with_overall_timeout,
 };
 use crate::arrow::SendableRecordBatchStream;
 use crate::error::{Error, Result};
@@ -193,7 +193,7 @@ impl StreamingQuery {
             client.set_execution_timeout(&mut request);
             tokio::time::timeout(read_timeout, flight.do_get(request)).await
         }
-        .map_err(|_| sql_error(&request_id, "SQL query submission timed out"))?
+        .map_err(|_| sql_read_timeout(&request_id, "SQL query submission timed out"))?
         .map_err(|error| sql_status_error(&request_id, &error))?;
         let response_job_id = super::sql_job_id_from_metadata(response.metadata());
         let negotiated = response
@@ -204,7 +204,7 @@ impl StreamingQuery {
         if negotiated {
             let first = tokio::time::timeout(read_timeout, response_stream.message())
                 .await
-                .map_err(|_| sql_error(&request_id, "SQL query handoff timed out"))?
+                .map_err(|_| sql_read_timeout(&request_id, "SQL query handoff timed out"))?
                 .map_err(|error| sql_status_error(&request_id, &error))?
                 .ok_or_else(|| {
                     sql_error(&request_id, "SQL response omitted its execution decision")
