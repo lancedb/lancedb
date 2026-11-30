@@ -5151,6 +5151,49 @@ async fn reopen_and_poll_on_https_rest_without_a_flight_endpoint() {
 }
 
 #[tokio::test]
+async fn reopen_falls_back_when_derived_flight_channel_drops_during_discovery() {
+    for explicit_endpoint in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut config = ClientConfig::default();
+        config.timeout_config.timeout = Some(Duration::from_secs(5));
+        let sql = SqlClient::new(
+            "test".into(),
+            None,
+            "key".into(),
+            Some(format!("http://127.0.0.1:{}", addr.port() - 1)),
+            explicit_endpoint.then(|| format!("grpc://{addr}")),
+            config,
+        );
+        let (connected, incoming) = tokio::join!(sql.inner.connection("probe"), listener.accept());
+        assert!(connected.is_ok(), "the client must have opened a channel");
+        drop(listener);
+        drop(incoming.unwrap());
+
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let observed = lookups.clone();
+        let db = RemoteDatabase::new_mock(move |request| {
+            assert_eq!(request.url().path(), "/v1/jobs/describe");
+            observed.fetch_add(1, Ordering::SeqCst);
+            http::Response::builder()
+                .status(200)
+                .header(crate::remote::job::SQL_JOB_DETAILS_CAPABILITY, "1")
+                .body(r#"{"job_id":"saved","job_type":"cleanup","job_state":"DONE"}"#.to_owned())
+                .unwrap()
+        })
+        .with_sql_client(sql);
+        let result = db.open_job("saved").await;
+        if explicit_endpoint {
+            assert!(matches!(result, Err(Error::Sql { .. })));
+            assert_eq!(lookups.load(Ordering::SeqCst), 0);
+        } else {
+            assert_eq!(result.unwrap().status().await.unwrap(), "finished");
+            assert_eq!(lookups.load(Ordering::SeqCst), 2);
+        }
+    }
+}
+
+#[tokio::test]
 async fn maintenance_sql_monitor_reopens_through_one_authorized_rest_lookup() {
     let service = TestSqlService {
         adaptive: true,

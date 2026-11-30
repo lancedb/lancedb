@@ -92,6 +92,17 @@ pub(super) enum RegistryJobSupport {
     Registry,
 }
 
+enum RegistryProbeError {
+    NoFlight,
+    Request(Error),
+}
+
+impl From<Error> for RegistryProbeError {
+    fn from(error: Error) -> Self {
+        Self::Request(error)
+    }
+}
+
 struct SqlConnection {
     registry_job_details: OnceCell<bool>,
     // FlightClient does not expose its transport. Cancellation retains the channel so it can
@@ -256,36 +267,50 @@ impl SqlClient {
         };
         let supported = connection
             .registry_job_details
-            .get_or_try_init(|| async {
-                let headers = self.inner.headers(&[], &request_id).await?;
-                let command = CommandGetSqlInfo { info: vec![] };
-                let mut request =
-                    Request::new(FlightDescriptor::new_cmd(command.as_any().encode_to_vec()));
-                *request.metadata_mut() = client_with_headers(connection.client.clone(), &headers)?
-                    .metadata()
-                    .clone();
-                let timeout = resolve_timeout(
-                    self.inner.client_config.timeout_config.read_timeout,
-                    "LANCE_CLIENT_READ_TIMEOUT",
-                    Some(DEFAULT_READ_TIMEOUT),
-                )?
-                .unwrap();
-                request.set_timeout(timeout);
-                match connection.client.clone().get_flight_info(request).await {
-                    Ok(response) => Ok(response
-                        .metadata()
-                        .get("x-lancedb-sql-registry-job-details")
-                        .is_some_and(|value| value == "1")),
-                    Err(status) if status.code() == tonic::Code::Unimplemented => Ok(false),
-                    Err(status) => Err(sql_status_error(&request_id, &status)),
-                }
-            })
-            .await?;
-        Ok(if *supported {
-            RegistryJobSupport::Registry
-        } else {
-            RegistryJobSupport::LegacyFlight
-        })
+            .get_or_try_init(|| self.probe_registry_job_details(connection, &request_id))
+            .await;
+        match supported {
+            Ok(true) => Ok(RegistryJobSupport::Registry),
+            Ok(false) => Ok(RegistryJobSupport::LegacyFlight),
+            Err(RegistryProbeError::NoFlight) => Ok(RegistryJobSupport::NoFlight),
+            Err(RegistryProbeError::Request(error)) => Err(error),
+        }
+    }
+
+    async fn probe_registry_job_details(
+        &self,
+        connection: &SqlConnection,
+        request_id: &str,
+    ) -> std::result::Result<bool, RegistryProbeError> {
+        let headers = self.inner.headers(&[], request_id).await?;
+        let command = CommandGetSqlInfo { info: vec![] };
+        let mut request = Request::new(FlightDescriptor::new_cmd(command.as_any().encode_to_vec()));
+        *request.metadata_mut() = client_with_headers(connection.client.clone(), &headers)?
+            .metadata()
+            .clone();
+        let timeout = resolve_timeout(
+            self.inner.client_config.timeout_config.read_timeout,
+            "LANCE_CLIENT_READ_TIMEOUT",
+            Some(DEFAULT_READ_TIMEOUT),
+        )?
+        .unwrap();
+        request.set_timeout(timeout);
+        match connection.client.clone().get_flight_info(request).await {
+            Ok(response) => Ok(response
+                .metadata()
+                .get("x-lancedb-sql-registry-job-details")
+                .is_some_and(|value| value == "1")),
+            Err(status) if status.code() == tonic::Code::Unimplemented => Ok(false),
+            // The transport can finish opening the channel before HTTP/2 setup or
+            // reconnect fails. A derived address is only a discovery hint.
+            Err(status)
+                if self.inner.sql_host_override.is_none()
+                    && is_discovery_transport_failure(&status) =>
+            {
+                Err(RegistryProbeError::NoFlight)
+            }
+            Err(status) => Err(sql_status_error(request_id, &status).into()),
+        }
     }
 
     /// Unknown headers are otherwise silently ignored by older SQL servers.
@@ -1923,6 +1948,19 @@ fn endpoint_uri(scheme: &str, host: &str, port: u16) -> String {
     } else {
         format!("{scheme}://{host}:{port}")
     }
+}
+
+fn is_discovery_transport_failure(status: &tonic::Status) -> bool {
+    matches!(
+        status.code(),
+        tonic::Code::Cancelled
+            | tonic::Code::Unavailable
+            | tonic::Code::Unknown
+            | tonic::Code::Internal
+    ) && std::error::Error::source(status).is_some_and(|source| {
+        !std::iter::successors(Some(source), |error| error.source())
+            .any(|error| error.is::<tonic::TimeoutExpired>())
+    })
 }
 
 async fn connect_channel(
