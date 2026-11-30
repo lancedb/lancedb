@@ -8376,7 +8376,7 @@ async def test_remote_optimize_forwards_per_job_data_options(
     if method == "optimize":
         assert stats.prune.bytes_removed == 0
     else:
-        assert stats.id == "optimize-job"
+        assert stats.id() == "optimize-job"
 
 
 def test_remote_optimize_does_not_drop_options_after_server_rejection():
@@ -9747,7 +9747,7 @@ async def test_legacy_optimize_submits_once_with_settings(asynchronous, method):
                     compaction_options={"io_buffer_size": 0, "max_source_rows": 7}
                 )
         if method == "compact_async":
-            assert result.id == "legacy-optimize-job"
+            assert result.id() == "legacy-optimize-job"
     assert len(server.tickets) == 1
     assert b"io_buffer_size = 0" in server.tickets[0]
     assert b"max_source_rows = 7" in server.tickets[0]

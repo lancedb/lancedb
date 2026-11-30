@@ -464,7 +464,8 @@ task at a time can also reduce memory use.
 
 Python and Rust's options-only `optimize()` calls both run Embedded's full
 rewrite, prune, and index-maintenance cycle. Select the explicit rewrite-only
-action to preserve versions and skip separate index maintenance.
+action to skip the explicit prune phase and separate index maintenance.
+Table-configured automatic cleanup can still run when rewriting commits.
 
 TypeScript's `optimize()` exposes the fragment row target through
 `targetRowsPerFragment` and the scanner batch size through
@@ -519,9 +520,12 @@ Embedded `optimize()` still waits for compaction, cleanup, and index maintenance
 returning actual statistics. Select only data rewrites with Python
 `optimize(action="rewrite_data")`, TypeScript
 `optimize({ action: "rewrite_data" })`, or Rust
-`optimize(OptimizeAction::RewriteData { options: OptimizeOptions::default(), remap_options: None })`. Rewrite-only requests preserve old
-versions and skip the separate index maintenance phase. Cleanup arguments cannot
-be combined with a rewrite-only action.
+`optimize(OptimizeAction::RewriteData { options: OptimizeOptions::default(), remap_options: None })`.
+Rewrite-only requests skip the explicit cleanup and separate index maintenance
+phases. Rewrite commits still honor the table's automatic cleanup policy, which
+can remove historical versions. The returned prune statistics describe only the
+explicit cleanup phase; they do not report automatic cleanup. Cleanup arguments
+cannot be combined with a rewrite-only action.
 
 ### Flat Optimize options
 

@@ -4,8 +4,8 @@
 import { writeFile } from "node:fs/promises";
 import { Table as ArrowTable, tableFromIPC } from "apache-arrow";
 import { decodeCleanupResult } from "./cleanup";
-import { decodeOptimizeResult } from "./optimize";
 import type { JobFailureInfo, Job as NativeJob } from "./native";
+import { decodeOptimizeResult } from "./optimize";
 import { decodePrewarmDataResult } from "./prewarm";
 import {
   type FunctionProfile,

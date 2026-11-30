@@ -7839,3 +7839,63 @@ async def test_optimize_inherits_embedded_table_config(tmp_path, asynchronous):
         )
         assert stats.compaction.fragments_removed == 2
         assert table.count_rows() == 2
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.asyncio
+async def test_compact_files_migration_distinguishes_omission_from_none(
+    tmp_path, asynchronous
+):
+    pytest.importorskip("lance")
+    seed = lancedb.connect(tmp_path).create_table("migration", [{"id": 1}])
+    seed.add([{"id": 2}])
+    seed.to_lance().update_config({"lance.compaction.max_source_rows": "1"})
+    seed.checkout_latest()
+    with pytest.warns(DeprecationWarning) as warnings:
+        legacy = seed.compact_files(target_rows_per_fragment=100, max_source_rows=None)
+    assert legacy.fragments_removed == 0
+    message = str(warnings[0].message)
+    assert 'table.optimize(action="rewrite_data", ...).compaction' in message
+    assert "Omit max_source_rows to inherit table policy" in message
+    assert "min_bytes_per_file still require compact_files()" in message
+
+    options = {"action": "rewrite_data", "target_rows_per_fragment": 100}
+    if asynchronous:
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.open_table("migration")
+        inherited = await table.optimize(**options)
+        cleared = await table.optimize(**options, max_source_rows=None)
+        assert await table.count_rows() == 2
+    else:
+        table = lancedb.connect(tmp_path).open_table("migration")
+        inherited = table.optimize(**options)
+        cleared = table.optimize(**options, max_source_rows=None)
+        assert table.count_rows() == 2
+    assert inherited.compaction.fragments_removed == 0
+    assert cleared.compaction.fragments_removed == 2
+    seed.checkout_latest()
+    assert seed.to_lance().config()["lance.compaction.max_source_rows"] == "1"
+
+
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("min_bytes_per_file", 1024**3),
+        ("source_budget_mode", "hard"),
+        ("max_data_files_per_fragment", 1),
+        ("scope", "all"),
+        ("data_cache_bytes", 0),
+    ],
+)
+def test_compact_files_retains_options_not_exposed_by_python_optimize(
+    tmp_path, name, value
+):
+    pytest.importorskip("lance")
+    table = lancedb.connect(tmp_path).create_table("legacy_options", [{"id": 1}])
+    table.add([{"id": 2}])
+    with pytest.raises(TypeError, match=f"Unsupported Optimize option: {name}"):
+        table.optimize(action="rewrite_data", **{name: value})
+    with pytest.warns(DeprecationWarning):
+        stats = table.compact_files(**{name: value})
+    assert stats.fragments_removed == 2
+    assert table.count_rows() == 2

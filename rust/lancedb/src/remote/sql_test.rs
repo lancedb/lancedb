@@ -4924,10 +4924,12 @@ async fn remote_maintenance_job_receipts_require_one_row_and_a_complete_stream()
         let (sql, shutdown) = start_sql_service(service, ClientConfig::default()).await;
         let table = receipt_test_table(sql);
         let compact = table.compact_async(Default::default()).await;
+        let optimize = table.optimize_async(Default::default()).await;
         let prewarm = table.prewarm_data_async(Default::default()).await;
         let cleanup = table.cleanup_async(Default::default()).await;
         for (result, command) in [
             (compact.as_ref().map(|j| j.id()), "OPTIMIZE"),
+            (optimize.as_ref().map(|j| j.id()), "OPTIMIZE"),
             (prewarm.as_ref().map(|j| j.id()), "PREWARM"),
             (cleanup.as_ref().map(|j| j.id()), "VACUUM"),
         ] {
@@ -4948,7 +4950,7 @@ async fn remote_maintenance_job_receipts_require_one_row_and_a_complete_stream()
             .iter()
             .map(|sql| sql.split_whitespace().next().unwrap().to_owned())
             .collect();
-        assert_eq!(commands, ["OPTIMIZE", "PREWARM", "VACUUM"]);
+        assert_eq!(commands, ["OPTIMIZE", "OPTIMIZE", "PREWARM", "VACUUM"]);
         shutdown.send(()).unwrap();
     }
 }

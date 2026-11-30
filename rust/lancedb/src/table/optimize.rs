@@ -492,7 +492,9 @@ pub enum OptimizeAction {
     /// Embedded rewrites data, prunes versions, and optimizes indexes. Enterprise
     /// submits only its supported data rewrite, returning after acceptance.
     AllWithOptions(OptimizeOptions),
-    /// Rewrite only data, preserving versions and skipping separate index maintenance.
+    /// Rewrite only data, skipping explicit pruning and separate index maintenance.
+    /// Commits still honor table-configured automatic cleanup, which can remove versions.
+    /// Prune statistics cover only explicit cleanup, not automatic cleanup.
     /// Settings inherit table policy. Custom remappers are Embedded-only.
     RewriteData {
         options: OptimizeOptions,
@@ -1033,7 +1035,7 @@ mod tests {
         let initial_row_count = table.count_rows(None).await.unwrap();
         assert_eq!(initial_row_count, 600);
 
-        // Both Optimize entry points rewrite only data and preserve history.
+        // Both entry points skip explicit pruning; this table has no automatic cleanup.
         let stats = if optional_overrides {
             table
                 .optimize(OptimizeAction::RewriteData {
