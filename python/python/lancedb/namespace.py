@@ -10,52 +10,383 @@ through a namespace abstraction.
 
 from __future__ import annotations
 
-import asyncio
+import json
 import sys
-from typing import Dict, Iterable, List, Optional, Union
+import warnings
+from typing import Any, Dict, Iterable, List, Optional, Union
+from uuid import UUID
 
 if sys.version_info >= (3, 12):
     from typing import override
 else:
     from overrides import override
 
+from lancedb.query import Query
+
 from datetime import timedelta
 import pyarrow as pa
 
-from lancedb.db import DBConnection, LanceDBConnection
-from lancedb.namespace_utils import (
-    _normalize_create_namespace_mode,
-    _normalize_drop_namespace_mode,
-    _normalize_drop_namespace_behavior,
+from lance_namespace_urllib3_client.models.json_arrow_data_type import JsonArrowDataType
+from lance_namespace_urllib3_client.models.json_arrow_field import JsonArrowField
+from lance_namespace_urllib3_client.models.json_arrow_schema import JsonArrowSchema
+from lance_namespace_urllib3_client.models.query_table_request import QueryTableRequest
+from lance_namespace_urllib3_client.models.query_table_request_columns import (
+    QueryTableRequestColumns,
 )
-from lancedb.io import StorageOptionsProvider
+from lance_namespace_urllib3_client.models.query_table_request_full_text_query import (
+    QueryTableRequestFullTextQuery,
+)
+from lance_namespace_urllib3_client.models.query_table_request_vector import (
+    QueryTableRequestVector,
+)
+from lance_namespace_urllib3_client.models.string_fts_query import StringFtsQuery
+from lance_namespace_urllib3_client.models.structured_fts_query import (
+    StructuredFtsQuery,
+)
+from lance_namespace.errors import (
+    NamespaceNotEmptyError,
+    NamespaceNotFoundError,
+    TableNotFoundError,
+)
+from lancedb._lancedb import (
+    connect_namespace as _connect_namespace,
+    connect_namespace_client as _connect_namespace_client,
+)
+from lancedb.background_loop import LOOP
+from lancedb.arrow import AsyncRecordBatchReader
+from lancedb.db import AsyncConnection, DBConnection
+from lancedb.job import AsyncJob, Job
+from lancedb.listing import (
+    AsyncListing,
+    AsyncNamespaceListing,
+    AsyncTableListing,
+    Listing,
+    NamespaceListing,
+    TableListing,
+)
+from lancedb.sql import AsyncQuery as AsyncSqlQuery
+from lancedb.sql import QueryDescription, QueryParameters
 from lance_namespace import (
     LanceNamespace,
     connect as namespace_connect,
     CreateNamespaceResponse,
     DescribeNamespaceResponse,
     DropNamespaceResponse,
-    ListNamespacesResponse,
-    ListTablesResponse,
-    ListTablesRequest,
-    DescribeTableRequest,
-    DescribeNamespaceRequest,
-    DropTableRequest,
-    ListNamespacesRequest,
-    CreateNamespaceRequest,
-    DropNamespaceRequest,
-    CreateEmptyTableRequest,
+    NamespaceExistsRequest,
+    TableExistsRequest,
+)
+from lancedb.materialized_view import (
+    AsyncMaterializedView,
+    MaterializedView,
+    MaterializedViewSource,
+    SelectArg,
 )
 from lancedb.table import AsyncTable, LanceTable, Table
+from lancedb.query import MatchQuery, MultiMatchQuery, PhraseQuery
 from lancedb.util import validate_table_name
 from lancedb.common import DATA
 from lancedb.pydantic import LanceModel
 from lancedb.embeddings import EmbeddingFunctionConfig
 from ._lancedb import Session
 
-from lance_namespace_urllib3_client.models.json_arrow_schema import JsonArrowSchema
-from lance_namespace_urllib3_client.models.json_arrow_field import JsonArrowField
-from lance_namespace_urllib3_client.models.json_arrow_data_type import JsonArrowDataType
+
+_MAX_QUERY_K = 2**31 - 1
+
+
+def _create_table_storage_options(
+    storage_options: Optional[Dict[str, str]],
+    data_storage_version: Optional[str],
+    enable_v2_manifest_paths: Optional[bool],
+) -> Optional[Dict[str, str]]:
+    if data_storage_version is None and enable_v2_manifest_paths is None:
+        return storage_options
+    options = dict(storage_options or {})
+    for name, value in (
+        ("data_storage_version", data_storage_version),
+        ("enable_v2_manifest_paths", enable_v2_manifest_paths),
+    ):
+        if value is not None:
+            warnings.warn(
+                f"setting {name} directly on create_table is deprecated. "
+                "Use storage_options instead.",
+                DeprecationWarning,
+                stacklevel=3,
+            )
+            options[f"new_table_{name}"] = (
+                str(value).lower() if isinstance(value, bool) else value
+            )
+    return options
+
+
+def _query_to_namespace_request(
+    table_id: List[str],
+    query: "Query",
+) -> QueryTableRequest:
+    """
+    Convert a LanceDB Query object to a QueryTableRequest for server-side query.
+
+    Parameters
+    ----------
+    table_id : List[str]
+        The table identifier (namespace path + table name)
+    query : Query
+        The LanceDB Query object to convert
+
+    Returns
+    -------
+    QueryTableRequest
+        The namespace QueryTableRequest
+    """
+    from lancedb.query import Query
+
+    if not isinstance(query, Query):
+        raise TypeError(f"Expected Query, got {type(query)}")
+    if query.search_effort is not None:
+        raise ValueError(
+            "namespace QueryTable does not support search_effort; "
+            "execute the query locally"
+        )
+
+    vector_request = None
+    if query.vector is not None:
+        if isinstance(query.vector, pa.Array):
+            vector_list = query.vector.to_pylist()
+        elif (
+            isinstance(query.vector, list)
+            and query.vector
+            and isinstance(query.vector[0], pa.Array)
+        ):
+            vector_list = [v.to_pylist() for v in query.vector]
+        else:
+            vector_list = query.vector
+
+        if (
+            isinstance(vector_list, list)
+            and vector_list
+            and isinstance(vector_list[0], list)
+        ):
+            vector_request = QueryTableRequestVector(multi_vector=vector_list)
+        else:
+            vector_request = QueryTableRequestVector(single_vector=vector_list)
+
+    columns_request = None
+    if query.columns is not None:
+        if isinstance(query.columns, dict):
+            columns_request = QueryTableRequestColumns(column_aliases=query.columns)
+        else:
+            columns_request = QueryTableRequestColumns(column_names=query.columns)
+
+    full_text_query_request = None
+    if query.full_text_query is not None:
+        fts_query = query.full_text_query
+        if isinstance(fts_query, str):
+            full_text_query_request = QueryTableRequestFullTextQuery(
+                string_query=StringFtsQuery(query=fts_query)
+            )
+        elif getattr(fts_query, "operator", None) is not None:
+            columns = fts_query.columns or []
+            text = fts_query.query
+            if len(text) >= 2 and text.startswith('"') and text.endswith('"'):
+                if len(columns) > 1:
+                    raise ValueError(
+                        "Phrase queries cannot be used with multiple columns."
+                    )
+                structured = PhraseQuery(text[1:-1], columns[0] if columns else None)
+            elif len(columns) > 1:
+                structured = MultiMatchQuery(text, columns, operator=fts_query.operator)
+            else:
+                structured = MatchQuery(
+                    text, columns[0] if columns else None, operator=fts_query.operator
+                )
+            full_text_query_request = QueryTableRequestFullTextQuery(
+                structured_query=StructuredFtsQuery.from_dict(
+                    {"query": json.loads(structured.to_json())}
+                )
+            )
+        elif hasattr(fts_query, "query"):
+            full_text_query_request = QueryTableRequestFullTextQuery(
+                string_query=StringFtsQuery(
+                    query=fts_query.query,
+                    columns=fts_query.columns
+                    if hasattr(fts_query, "columns")
+                    else None,
+                )
+            )
+
+    prefilter = None
+    if query.postfilter is not None:
+        prefilter = not query.postfilter
+
+    if query.limit is not None:
+        k = query.limit
+    elif query.vector is None and query.full_text_query is None:
+        # limit k to max i32 value to avoid client overflows
+        k = _MAX_QUERY_K
+    else:
+        k = 10
+
+    # Build request kwargs, only including non-None values for optional fields
+    # that Pydantic doesn't accept as None
+    kwargs: dict = {
+        "id": table_id,
+        "k": k,
+        # vector is required in the model but can be empty for non-vector queries
+        "vector": vector_request
+        if vector_request is not None
+        else QueryTableRequestVector(),
+    }
+    if query.vector_column is not None:
+        kwargs["vector_column"] = query.vector_column
+    if query.filter is not None:
+        kwargs["filter"] = query.filter
+    if prefilter is not None:
+        kwargs["prefilter"] = prefilter
+    if full_text_query_request is not None:
+        kwargs["full_text_query"] = full_text_query_request
+    if columns_request is not None:
+        kwargs["columns"] = columns_request
+    if query.offset is not None:
+        kwargs["offset"] = query.offset
+    if query.with_row_id is not None:
+        kwargs["with_row_id"] = query.with_row_id
+    if query.ef is not None:
+        kwargs["ef"] = query.ef
+    if query.nprobes is not None:
+        kwargs["nprobes"] = query.nprobes
+    if query.minimum_nprobes is not None:
+        kwargs["minimum_nprobes"] = query.minimum_nprobes
+    if query.maximum_nprobes is not None:
+        kwargs["maximum_nprobes"] = query.maximum_nprobes
+    if query.refine_factor is not None:
+        kwargs["refine_factor"] = query.refine_factor
+    if query.lower_bound is not None:
+        kwargs["lower_bound"] = query.lower_bound
+    if query.upper_bound is not None:
+        kwargs["upper_bound"] = query.upper_bound
+    if query.bypass_vector_index is not None:
+        kwargs["bypass_vector_index"] = query.bypass_vector_index
+    if query.fast_search is not None:
+        kwargs["fast_search"] = query.fast_search
+    if query.distance_type is not None:
+        kwargs["distance_type"] = query.distance_type
+
+    if kwargs.get("maximum_nprobes") == 0:
+        # The generated 0.13 model rejects LanceDB's unbounded sentinel;
+        # model_copy preserves direct wire pass-through to the Lance receiver.
+        maximum_nprobes = kwargs.pop("maximum_nprobes")
+        return QueryTableRequest(**kwargs).model_copy(
+            update={"maximum_nprobes": maximum_nprobes}
+        )
+    return QueryTableRequest(**kwargs)
+
+
+def _execute_server_side_query(
+    namespace_client: LanceNamespace,
+    table_id: List[str],
+    query: "Query",
+) -> pa.RecordBatchReader:
+    """
+    Execute a query on the namespace server and return results as RecordBatchReader.
+
+    Parameters
+    ----------
+    namespace_client : LanceNamespace
+        The namespace client to use
+    table_id : List[str]
+        The table identifier (namespace path + table name)
+    query : Query
+        The LanceDB Query object
+
+    Returns
+    -------
+    pa.RecordBatchReader
+        The query results as a RecordBatchReader
+    """
+    request = _query_to_namespace_request(table_id, query)
+    ipc_bytes = namespace_client.query_table(request)
+    return _arrow_ipc_to_record_batch_reader(ipc_bytes)
+
+
+def _data_to_arrow_ipc(
+    data: Optional["DATA"],
+    schema: Optional[Union[pa.Schema, LanceModel]],
+    embedding_functions: Optional[List[EmbeddingFunctionConfig]] = None,
+    on_bad_vectors: str = "error",
+    fill_value: float = 0.0,
+) -> bytes:
+    """
+    Convert data to Arrow IPC format (file format) for server-side create_table.
+
+    If data is None but schema is provided, creates an empty IPC stream with
+    just the schema in the header (zero batches). This is used to create
+    empty tables with just a schema.
+
+    Returns the serialized Arrow IPC bytes.
+    """
+    from lancedb.embeddings import EmbeddingFunctionRegistry
+    from lancedb.table import _sanitize_data
+
+    if isinstance(schema, type) and issubclass(schema, LanceModel):
+        schema = schema.to_arrow_schema()
+
+    # Get embedding metadata (same pattern as db.py create_table)
+    registry = EmbeddingFunctionRegistry.get_instance()
+    if embedding_functions:
+        metadata = registry.get_table_metadata(embedding_functions)
+    elif schema is not None:
+        metadata = schema.metadata
+    else:
+        metadata = None
+
+    # Handle schema-only table creation (no data)
+    if data is None:
+        if schema is None:
+            raise ValueError(
+                "Either data or schema is required for server-side create_table"
+            )
+        # Create empty IPC stream with just the schema in the header
+        if metadata:
+            schema = schema.with_metadata(metadata)
+        sink = pa.BufferOutputStream()
+        with pa.ipc.new_stream(sink, schema) as writer:
+            pass  # No batches to write, just schema in header
+        return sink.getvalue().to_pybytes()
+
+    reader = _sanitize_data(
+        data,
+        target_schema=schema,
+        metadata=metadata,
+        on_bad_vectors=on_bad_vectors,
+        fill_value=fill_value,
+    )
+
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, reader.schema) as writer:
+        for batch in reader:
+            writer.write_batch(batch)
+
+    return sink.getvalue().to_pybytes()
+
+
+def _arrow_ipc_to_record_batch_reader(ipc_bytes: bytes) -> pa.RecordBatchReader:
+    """
+    Convert Arrow IPC bytes to a RecordBatchReader.
+    """
+    buf = pa.py_buffer(ipc_bytes)
+    reader = pa.ipc.open_file(buf)
+    batches = [reader.get_batch(i) for i in range(reader.num_record_batches)]
+    return pa.RecordBatchReader.from_batches(reader.schema, batches)
+
+
+def _normalize_create_table_mode(mode: str) -> str:
+    """Normalize create table mode string for namespace API."""
+    mode_lower = mode.lower()
+    if mode_lower == "create":
+        return "Create"
+    elif mode_lower == "overwrite":
+        return "Overwrite"
+    else:
+        raise ValueError(f"Invalid mode: {mode}. Must be 'create' or 'overwrite'")
 
 
 def _convert_pyarrow_type_to_json(arrow_type: pa.DataType) -> JsonArrowDataType:
@@ -122,91 +453,21 @@ def _convert_pyarrow_schema_to_json(schema: pa.Schema) -> JsonArrowSchema:
     return JsonArrowSchema(fields=fields, metadata=meta)
 
 
-class LanceNamespaceStorageOptionsProvider(StorageOptionsProvider):
-    """Storage options provider that fetches storage options from a LanceNamespace.
+def _builds_namespace_natively(
+    namespace_client_impl: Optional[str],
+    namespace_client_properties: Optional[Dict[str, str]],
+) -> bool:
+    """Whether ``connect_namespace_client`` builds the namespace client natively
+    in Rust (installing the read-freshness context provider) rather than wrapping
+    the pre-built Python client.
 
-    This provider automatically fetches fresh storage options by calling the
-    namespace's describe_table() method, which returns both the table location
-    and time-limited storage options. This enables automatic credential refresh
-    for tables accessed through namespace connections.
-
-    Parameters
-    ----------
-    namespace : LanceNamespace
-        The namespace instance with a describe_table() method
-    table_id : List[str]
-        The table identifier (namespace path + table name)
-
-    Examples
-    --------
-    Create a provider and fetch storage options::
-
-        from lance_namespace import connect as namespace_connect
-
-        # Connect to namespace (requires a running namespace server)
-        namespace = namespace_connect("rest", {"uri": "https://..."})
-        provider = LanceNamespaceStorageOptionsProvider(
-            namespace=namespace,
-            table_id=["my_namespace", "my_table"]
-        )
-        options = provider.fetch_storage_options()
+    Must mirror Rust ``build_namespace_natively`` in ``python/src/connection.rs``.
     """
+    return namespace_client_impl == "rest" and bool(namespace_client_properties)
 
-    def __init__(self, namespace: LanceNamespace, table_id: List[str]):
-        """Initialize with namespace and table ID.
 
-        Parameters
-        ----------
-        namespace : LanceNamespace
-            The namespace instance with a describe_table() method
-        table_id : List[str]
-            The table identifier
-        """
-        self._namespace = namespace
-        self._table_id = table_id
-
-    def fetch_storage_options(self) -> Dict[str, str]:
-        """Fetch storage options from the namespace.
-
-        This calls namespace.describe_table() to get the latest storage options
-        and their expiration time.
-
-        Returns
-        -------
-        Dict[str, str]
-            Flat dictionary of string key-value pairs containing storage options.
-            May include "expires_at_millis" key for automatic refresh.
-
-        Raises
-        ------
-        RuntimeError
-            If namespace does not return storage_options
-        """
-        request = DescribeTableRequest(id=self._table_id, version=None)
-        response = self._namespace.describe_table(request)
-        storage_options = response.storage_options
-        if storage_options is None:
-            raise RuntimeError(
-                "Namespace did not return storage_options. "
-                "Ensure the namespace supports storage options providing."
-            )
-
-        # Return the storage_options directly - it's already a flat Map<String, String>
-        return storage_options
-
-    def provider_id(self) -> str:
-        """Return a human-readable unique identifier for this provider instance."""
-        # Try to call namespace_id() if available (lance-namespace >= 0.0.20)
-        if hasattr(self._namespace, "namespace_id"):
-            namespace_id = self._namespace.namespace_id()
-        else:
-            # Fallback for older namespace versions
-            namespace_id = str(self._namespace)
-
-        return (
-            f"LanceNamespaceStorageOptionsProvider {{ "
-            f"namespace: {namespace_id}, table_id: {self._table_id!r} }}"
-        )
+def _supports_native_namespace(namespace_client_impl: str) -> bool:
+    return namespace_client_impl in {"dir", "rest"}
 
 
 class LanceNamespaceDBConnection(DBConnection):
@@ -219,19 +480,23 @@ class LanceNamespaceDBConnection(DBConnection):
 
     def __init__(
         self,
-        namespace: LanceNamespace,
+        namespace_client: Optional[LanceNamespace] = None,
         *,
         read_consistency_interval: Optional[timedelta] = None,
         storage_options: Optional[Dict[str, str]] = None,
         session: Optional[Session] = None,
+        namespace_client_pushdown_operations: Optional[List[str]] = None,
+        namespace_client_impl: Optional[str] = None,
+        namespace_client_properties: Optional[Dict[str, str]] = None,
+        _inner: Optional[AsyncConnection] = None,
     ):
         """
         Initialize a namespace-based LanceDB connection.
 
         Parameters
         ----------
-        namespace : LanceNamespace
-            The namespace instance to use for table management
+        namespace_client : LanceNamespace
+            The namespace client to use for table management
         read_consistency_interval : Optional[timedelta]
             The interval at which to check for updates to the table from other
             processes. If None, then consistency is not checked.
@@ -239,38 +504,127 @@ class LanceNamespaceDBConnection(DBConnection):
             Additional options for the storage backend
         session : Optional[Session]
             A session to use for this connection
+        namespace_client_pushdown_operations : Optional[List[str]]
+            List of namespace operations to push down to the namespace server.
+            Supported values:
+
+            - "QueryTable": Execute queries on the namespace server via
+              namespace.query_table() instead of locally. Queries with a
+              nonempty ``order_by`` or an explicit ``scan_in_order(True)``
+              execute on the client and require access to the table storage.
+            - "CreateTable": Execute table creation on the namespace server via
+              namespace.create_table() instead of using declare_table + local write.
+
+            Default is None (no pushdown, all operations run locally).
+        namespace_client_impl : Optional[str]
+            The namespace implementation name used to create this connection.
+            Stored for serialization purposes.
+        namespace_client_properties : Optional[Dict[str, str]]
+            The namespace properties used to create this connection.
+            Stored for serialization purposes.
         """
-        self._ns = namespace
+        self._namespace_client = namespace_client
         self.read_consistency_interval = read_consistency_interval
         self.storage_options = storage_options or {}
         self.session = session
+        self._namespace_client_pushdown_operations = set(
+            namespace_client_pushdown_operations or []
+        )
+        self._namespace_client_impl = namespace_client_impl
+        self._namespace_client_properties = namespace_client_properties
+        # When the namespace connection or client is built natively in Rust, the
+        # underlying Rust table performs QueryTable pushdown through the
+        # read-freshness context provider, which the pure-Python ``query_table``
+        # path bypasses.
+        self._route_pushdown_to_rust = _inner is not None or _builds_namespace_natively(
+            namespace_client_impl, namespace_client_properties
+        )
+        if _inner is not None:
+            self._inner = _inner
+        else:
+            if namespace_client is None:
+                raise ValueError("namespace_client is required without a native _inner")
+            self._inner = AsyncConnection(
+                _connect_namespace_client(
+                    namespace_client,
+                    read_consistency_interval=(
+                        read_consistency_interval.total_seconds()
+                        if read_consistency_interval is not None
+                        else None
+                    ),
+                    storage_options=self.storage_options or None,
+                    session=session,
+                    namespace_client_pushdown_operations=(
+                        list(self._namespace_client_pushdown_operations)
+                    ),
+                    namespace_client_impl=namespace_client_impl,
+                    namespace_client_properties=namespace_client_properties,
+                )
+            )
+        self._uri = self._inner.uri
+
+    @override
+    def is_open(self) -> bool:
+        return self._inner.is_open()
+
+    @override
+    def close(self) -> None:
+        self._inner.close()
+
+    @override
+    def serialize(self) -> str:
+        import json
+
+        return json.dumps(
+            {
+                "connection_type": "namespace",
+                "namespace_client_impl": self._namespace_client_impl,
+                "namespace_client_properties": self._namespace_client_properties,
+                "namespace_client_pushdown_operations": sorted(
+                    self._namespace_client_pushdown_operations
+                ),
+                "storage_options": self.storage_options or None,
+                "read_consistency_interval_seconds": (
+                    self.read_consistency_interval.total_seconds()
+                    if self.read_consistency_interval is not None
+                    else None
+                ),
+            }
+        )
 
     @override
     def table_names(
         self,
         page_token: Optional[str] = None,
-        limit: int = 10,
+        limit: Optional[int] = None,
         *,
-        namespace: Optional[List[str]] = None,
+        namespace_path: Optional[List[str]] = None,
     ) -> Iterable[str]:
         """
         List table names in the database.
 
+        If limit is None, return all table names; zero returns an empty list.
+
         .. deprecated::
-            Use :meth:`list_tables` instead, which provides proper pagination support.
+            Iterate over :meth:`list_tables` to get all names, or use
+            :meth:`table_exists` to check for a particular table. The listing's
+            ``tables`` attribute contains only one page.
         """
         import warnings
 
         warnings.warn(
-            "table_names() is deprecated, use list_tables() instead",
+            "table_names() is deprecated, iterate list_tables() for all names "
+            "or use table_exists([name]) to check existence",
             DeprecationWarning,
             stacklevel=2,
         )
-        if namespace is None:
-            namespace = []
-        request = ListTablesRequest(id=namespace, page_token=page_token, limit=limit)
-        response = self._ns.list_tables(request)
-        return response.tables if response.tables else []
+        if namespace_path is None:
+            namespace_path = []
+        return LOOP.run(
+            self._inner.table_names(
+                namespace_path=namespace_path, start_after=page_token, limit=limit
+            )
+        )
 
     @override
     def create_table(
@@ -284,161 +638,272 @@ class LanceNamespaceDBConnection(DBConnection):
         fill_value: float = 0.0,
         embedding_functions: Optional[List[EmbeddingFunctionConfig]] = None,
         *,
-        namespace: Optional[List[str]] = None,
+        namespace_path: Optional[List[str]] = None,
         storage_options: Optional[Dict[str, str]] = None,
-        storage_options_provider: Optional[StorageOptionsProvider] = None,
         data_storage_version: Optional[str] = None,
         enable_v2_manifest_paths: Optional[bool] = None,
+        initial_bases: Optional[List[Any]] = None,
+        allow_external_blob_outside_bases: bool = False,
     ) -> Table:
-        if namespace is None:
-            namespace = []
+        if namespace_path is None:
+            namespace_path = []
         if mode.lower() not in ["create", "overwrite"]:
             raise ValueError("mode must be either 'create' or 'overwrite'")
         validate_table_name(name)
-
-        # Get location from namespace
-        table_id = namespace + [name]
-
-        # Step 1: Get the table location and storage options from namespace
-        # In overwrite mode, if table exists, use describe_table to get
-        # existing location. Otherwise, call create_empty_table to reserve
-        # a new location
-        location = None
-        namespace_storage_options = None
-        if mode.lower() == "overwrite":
-            # Try to describe the table first to see if it exists
-            try:
-                describe_request = DescribeTableRequest(id=table_id)
-                describe_response = self._ns.describe_table(describe_request)
-                location = describe_response.location
-                namespace_storage_options = describe_response.storage_options
-            except Exception:
-                # Table doesn't exist, will create a new one below
-                pass
-
-        if location is None:
-            # Table doesn't exist or mode is "create", reserve a new location
-            create_empty_request = CreateEmptyTableRequest(
-                id=table_id,
-                location=None,
-                properties=self.storage_options if self.storage_options else None,
+        storage_options = _create_table_storage_options(
+            storage_options, data_storage_version, enable_v2_manifest_paths
+        )
+        async_table = LOOP.run(
+            self._inner.create_table(
+                name,
+                data,
+                schema=schema,
+                mode=mode,
+                exist_ok=exist_ok,
+                on_bad_vectors=on_bad_vectors,
+                fill_value=fill_value,
+                embedding_functions=embedding_functions,
+                namespace_path=namespace_path,
+                storage_options=storage_options,
+                initial_bases=initial_bases,
+                allow_external_blob_outside_bases=allow_external_blob_outside_bases,
             )
-            create_empty_response = self._ns.create_empty_table(create_empty_request)
-
-            if not create_empty_response.location:
-                raise ValueError(
-                    "Table location is missing from create_empty_table response"
-                )
-
-            location = create_empty_response.location
-            namespace_storage_options = create_empty_response.storage_options
-
-        # Merge storage options: self.storage_options < user options < namespace options
-        merged_storage_options = dict(self.storage_options)
-        if storage_options:
-            merged_storage_options.update(storage_options)
-        if namespace_storage_options:
-            merged_storage_options.update(namespace_storage_options)
-
-        # Step 2: Create table using LanceTable.create with the location
-        # We need a temporary connection for the LanceTable.create method
-        temp_conn = LanceDBConnection(
-            location,  # Use the actual location as the connection URI
-            read_consistency_interval=self.read_consistency_interval,
-            storage_options=merged_storage_options,
-            session=self.session,
         )
 
-        # Create a storage options provider if not provided by user
-        # Only create if namespace returned storage_options (not None)
-        if storage_options_provider is None and namespace_storage_options is not None:
-            storage_options_provider = LanceNamespaceStorageOptionsProvider(
-                namespace=self._ns,
-                table_id=table_id,
-            )
-
-        tbl = LanceTable.create(
-            temp_conn,
+        return LanceTable(
+            self,
             name,
-            data,
-            schema,
-            mode=mode,
-            exist_ok=exist_ok,
-            on_bad_vectors=on_bad_vectors,
-            fill_value=fill_value,
-            embedding_functions=embedding_functions,
-            namespace=namespace,
-            storage_options=merged_storage_options,
-            storage_options_provider=storage_options_provider,
-            location=location,
+            namespace_path=namespace_path,
+            storage_options=storage_options,
+            namespace_client=self._namespace_client,
+            pushdown_operations=self._namespace_client_pushdown_operations,
+            route_pushdown_to_rust=self._route_pushdown_to_rust,
+            _async=async_table,
         )
-
-        return tbl
 
     @override
     def open_table(
         self,
         name: str,
         *,
-        namespace: Optional[List[str]] = None,
+        namespace_path: Optional[List[str]] = None,
         storage_options: Optional[Dict[str, str]] = None,
-        storage_options_provider: Optional[StorageOptionsProvider] = None,
         index_cache_size: Optional[int] = None,
+        branch: Optional[str] = None,
+        version: Optional[int] = None,
     ) -> Table:
-        if namespace is None:
-            namespace = []
-        table_id = namespace + [name]
-        request = DescribeTableRequest(id=table_id)
-        response = self._ns.describe_table(request)
-
-        # Merge storage options: self.storage_options < user options < namespace options
-        merged_storage_options = dict(self.storage_options)
-        if storage_options:
-            merged_storage_options.update(storage_options)
-        if response.storage_options:
-            merged_storage_options.update(response.storage_options)
-
-        # Create a storage options provider if not provided by user
-        # Only create if namespace returned storage_options (not None)
-        if storage_options_provider is None and response.storage_options is not None:
-            storage_options_provider = LanceNamespaceStorageOptionsProvider(
-                namespace=self._ns,
-                table_id=table_id,
+        if namespace_path is None:
+            namespace_path = []
+        try:
+            async_table = LOOP.run(
+                self._inner.open_table(
+                    name,
+                    namespace_path=namespace_path,
+                    storage_options=storage_options,
+                    index_cache_size=index_cache_size,
+                )
             )
+        except (RuntimeError, ValueError) as e:
+            if "Table not found" in str(e) or "was not found" in str(e):
+                table_id = namespace_path + [name]
+                raise TableNotFoundError(f"Table not found: {'$'.join(table_id)}")
+            raise
 
-        return self._lance_table_from_uri(
+        tbl = LanceTable(
+            self,
             name,
-            response.location,
-            namespace=namespace,
-            storage_options=merged_storage_options,
-            storage_options_provider=storage_options_provider,
-            index_cache_size=index_cache_size,
+            namespace_path=namespace_path,
+            storage_options=storage_options,
+            namespace_client=self._namespace_client,
+            pushdown_operations=self._namespace_client_pushdown_operations,
+            route_pushdown_to_rust=self._route_pushdown_to_rust,
+            _async=async_table,
+        )
+        if branch is not None:
+            tbl = tbl.branches.checkout(branch, version)
+        elif version is not None:
+            tbl.checkout(version)
+        return tbl
+
+    @override
+    def create_materialized_view(
+        self,
+        name: str,
+        source: Optional[MaterializedViewSource] = None,
+        *,
+        query: Optional[str] = None,
+        select: "SelectArg" = None,
+        where: Optional[str] = None,
+        limit: Optional[int] = None,
+        with_no_data: bool = False,
+        auto_refresh_enabled: Optional[bool] = None,
+        auto_refresh_interval_seconds: Optional[float] = None,
+        total_cpu_millis: Optional[int] = None,
+        total_memory_bytes: Optional[int] = None,
+        total_gpu_count: Optional[int] = None,
+        gpu_class: Optional[str] = None,
+        gpu_count: Optional[int] = None,
+        exist_ok: bool = False,
+    ) -> "MaterializedView":
+        """Define a materialized view over a table in the root namespace.
+        See
+        [DBConnection.create_materialized_view][lancedb.DBConnection.create_materialized_view].
+        """
+        return MaterializedView(
+            self.open_table(
+                LOOP.run(
+                    self._inner.create_materialized_view(
+                        name,
+                        source,
+                        query=query,
+                        select=select,
+                        where=where,
+                        limit=limit,
+                        with_no_data=with_no_data,
+                        auto_refresh_enabled=auto_refresh_enabled,
+                        auto_refresh_interval_seconds=auto_refresh_interval_seconds,
+                        total_cpu_millis=total_cpu_millis,
+                        total_memory_bytes=total_memory_bytes,
+                        total_gpu_count=total_gpu_count,
+                        exist_ok=exist_ok,
+                        gpu_class=gpu_class,
+                        gpu_count=gpu_count,
+                    )
+                ).name
+            )
         )
 
     @override
-    def drop_table(self, name: str, namespace: Optional[List[str]] = None):
-        # Use namespace drop_table directly
-        if namespace is None:
-            namespace = []
-        table_id = namespace + [name]
-        request = DropTableRequest(id=table_id)
-        self._ns.drop_table(request)
+    def create_materialized_view_async(
+        self,
+        name: str,
+        source: Optional[MaterializedViewSource] = None,
+        *,
+        query: Optional[str] = None,
+        select: "SelectArg" = None,
+        where: Optional[str] = None,
+        limit: Optional[int] = None,
+        with_no_data: bool = False,
+        auto_refresh_enabled: Optional[bool] = None,
+        auto_refresh_interval_seconds: Optional[float] = None,
+        total_cpu_millis: Optional[int] = None,
+        total_memory_bytes: Optional[int] = None,
+        total_gpu_count: Optional[int] = None,
+        gpu_class: Optional[str] = None,
+        gpu_count: Optional[int] = None,
+        exist_ok: bool = False,
+    ) -> Job[None]:
+        job = LOOP.run(
+            self._inner.create_materialized_view_async(
+                name,
+                source,
+                query=query,
+                select=select,
+                where=where,
+                limit=limit,
+                with_no_data=with_no_data,
+                auto_refresh_enabled=auto_refresh_enabled,
+                auto_refresh_interval_seconds=auto_refresh_interval_seconds,
+                total_cpu_millis=total_cpu_millis,
+                total_memory_bytes=total_memory_bytes,
+                total_gpu_count=total_gpu_count,
+                exist_ok=exist_ok,
+                gpu_class=gpu_class,
+                gpu_count=gpu_count,
+            )
+        )
+        return Job(job)
+
+    @override
+    def open_materialized_view(self, name: str) -> "MaterializedView":
+        """Open the materialized view named ``name``."""
+        view = MaterializedView(self.open_table(name))
+        view.definition
+        return view
+
+    @override
+    def list_materialized_views(
+        self, *, page_token: Optional[str] = None, page_limit: Optional[int] = None
+    ) -> Listing[str]:
+        """The names of the materialized views in the root namespace.
+
+        Returns a lazy iterator. ``page_limit`` limits each request, not the total;
+        ``page_token`` resumes from a saved token. Requests and errors occur during
+        iteration. See [pagination state][lancedb.listing.AsyncListing].
+        """
+        return Listing(
+            self._inner.list_materialized_views(
+                page_token=page_token, page_limit=page_limit
+            )
+        )
+
+    @override
+    def drop_materialized_view(
+        self, name: str, namespace_path: Optional[List[str]] = None
+    ) -> None:
+        if namespace_path is None:
+            namespace_path = []
+        LOOP.run(
+            self._inner.drop_materialized_view(name, namespace_path=namespace_path)
+        )
+
+    @override
+    def drop_materialized_view_async(
+        self, name: str, namespace_path: Optional[List[str]] = None
+    ) -> Job[None]:
+        if namespace_path is None:
+            namespace_path = []
+        return Job(
+            LOOP.run(
+                self._inner.drop_materialized_view_async(
+                    name, namespace_path=namespace_path
+                )
+            )
+        )
+
+    @override
+    def drop_table(self, name: str, namespace_path: Optional[List[str]] = None):
+        if namespace_path is None:
+            namespace_path = []
+        LOOP.run(self._inner.drop_table(name, namespace_path=namespace_path))
+
+    @override
+    def drop_table_async(
+        self, name: str, namespace_path: Optional[List[str]] = None
+    ) -> Job:
+        """Start dropping a table and return its cleanup job."""
+        if namespace_path is None:
+            namespace_path = []
+        job = LOOP.run(
+            self._inner.drop_table_async(name, namespace_path=namespace_path)
+        )
+        return Job(job if isinstance(job, AsyncJob) else AsyncJob(job))
 
     @override
     def rename_table(
         self,
         cur_name: str,
         new_name: str,
-        cur_namespace: Optional[List[str]] = None,
-        new_namespace: Optional[List[str]] = None,
+        cur_namespace_path: Optional[List[str]] = None,
+        new_namespace_path: Optional[List[str]] = None,
     ):
-        if cur_namespace is None:
-            cur_namespace = []
-        if new_namespace is None:
-            new_namespace = []
-        raise NotImplementedError(
-            "rename_table is not supported for namespace connections"
-        )
+        if cur_namespace_path is None:
+            cur_namespace_path = []
+        if new_namespace_path is None:
+            new_namespace_path = []
+        try:
+            LOOP.run(
+                self._inner.rename_table(
+                    cur_name,
+                    new_name,
+                    cur_namespace_path=cur_namespace_path,
+                    new_namespace_path=new_namespace_path,
+                )
+            )
+        except RuntimeError as e:
+            if "rename_table not implemented" in str(e):
+                raise NotImplementedError("rename_table not implemented") from e
+            raise
 
     @override
     def drop_database(self):
@@ -447,26 +912,25 @@ class LanceNamespaceDBConnection(DBConnection):
         )
 
     @override
-    def drop_all_tables(self, namespace: Optional[List[str]] = None):
-        if namespace is None:
-            namespace = []
-        for table_name in self.table_names(namespace=namespace):
-            self.drop_table(table_name, namespace=namespace)
+    def drop_all_tables(self, namespace_path: Optional[List[str]] = None):
+        if namespace_path is None:
+            namespace_path = []
+        LOOP.run(self._inner.drop_all_tables(namespace_path=namespace_path))
 
     @override
     def list_namespaces(
         self,
-        namespace: Optional[List[str]] = None,
+        namespace_path: Optional[List[str]] = None,
         page_token: Optional[str] = None,
         limit: Optional[int] = None,
-    ) -> ListNamespacesResponse:
+    ) -> NamespaceListing:
         """
         List child namespaces under the given namespace.
 
         Parameters
         ----------
-        namespace : Optional[List[str]]
-            The parent namespace to list children from.
+        namespace_path : Optional[List[str]]
+            The parent namespace path to list children from.
             If None, lists root-level namespaces.
         page_token : Optional[str]
             Token for pagination. Use the token from a previous response
@@ -476,24 +940,21 @@ class LanceNamespaceDBConnection(DBConnection):
 
         Returns
         -------
-        ListNamespacesResponse
+        NamespaceListing
             Response containing namespace names and optional page_token for pagination.
         """
-        if namespace is None:
-            namespace = []
-        request = ListNamespacesRequest(
-            id=namespace, page_token=page_token, limit=limit
-        )
-        response = self._ns.list_namespaces(request)
-        return ListNamespacesResponse(
-            namespaces=response.namespaces if response.namespaces else [],
-            page_token=response.page_token,
+        if namespace_path is None:
+            namespace_path = []
+        return NamespaceListing(
+            self._inner.list_namespaces(
+                namespace_path=namespace_path, page_token=page_token, limit=limit
+            )
         )
 
     @override
     def create_namespace(
         self,
-        namespace: List[str],
+        namespace_path: List[str],
         mode: Optional[str] = None,
         properties: Optional[Dict[str, str]] = None,
     ) -> CreateNamespaceResponse:
@@ -502,7 +963,7 @@ class LanceNamespaceDBConnection(DBConnection):
 
         Parameters
         ----------
-        namespace : List[str]
+        namespace_path : List[str]
             The namespace path to create.
         mode : str, optional
             Creation mode - "create" (fail if exists), "exist_ok" (skip if exists),
@@ -515,20 +976,18 @@ class LanceNamespaceDBConnection(DBConnection):
         CreateNamespaceResponse
             Response containing the properties of the created namespace.
         """
-        request = CreateNamespaceRequest(
-            id=namespace,
-            mode=_normalize_create_namespace_mode(mode),
-            properties=properties,
-        )
-        response = self._ns.create_namespace(request)
-        return CreateNamespaceResponse(
-            properties=response.properties if hasattr(response, "properties") else None
+        return LOOP.run(
+            self._inner.create_namespace(
+                namespace_path=namespace_path,
+                mode=mode,
+                properties=properties,
+            )
         )
 
     @override
     def drop_namespace(
         self,
-        namespace: List[str],
+        namespace_path: List[str],
         mode: Optional[str] = None,
         behavior: Optional[str] = None,
     ) -> DropNamespaceResponse:
@@ -537,7 +996,7 @@ class LanceNamespaceDBConnection(DBConnection):
 
         Parameters
         ----------
-        namespace : List[str]
+        namespace_path : List[str]
             The namespace path to drop.
         mode : str, optional
             Whether to skip if not exists ("SKIP") or fail ("FAIL"). Case insensitive.
@@ -550,29 +1009,29 @@ class LanceNamespaceDBConnection(DBConnection):
         DropNamespaceResponse
             Response containing properties and transaction_id if applicable.
         """
-        request = DropNamespaceRequest(
-            id=namespace,
-            mode=_normalize_drop_namespace_mode(mode),
-            behavior=_normalize_drop_namespace_behavior(behavior),
-        )
-        response = self._ns.drop_namespace(request)
-        return DropNamespaceResponse(
-            properties=(
-                response.properties if hasattr(response, "properties") else None
-            ),
-            transaction_id=(
-                response.transaction_id if hasattr(response, "transaction_id") else None
-            ),
-        )
+        try:
+            return LOOP.run(
+                self._inner.drop_namespace(
+                    namespace_path=namespace_path,
+                    mode=mode,
+                    behavior=behavior,
+                )
+            )
+        except RuntimeError as e:
+            if "Namespace not empty" in str(e):
+                raise NamespaceNotEmptyError(str(e)) from e
+            raise
 
     @override
-    def describe_namespace(self, namespace: List[str]) -> DescribeNamespaceResponse:
+    def describe_namespace(
+        self, namespace_path: List[str]
+    ) -> DescribeNamespaceResponse:
         """
         Describe a namespace.
 
         Parameters
         ----------
-        namespace : List[str]
+        namespace_path : List[str]
             The namespace identifier to describe.
 
         Returns
@@ -580,25 +1039,72 @@ class LanceNamespaceDBConnection(DBConnection):
         DescribeNamespaceResponse
             Response containing the namespace properties.
         """
-        request = DescribeNamespaceRequest(id=namespace)
-        response = self._ns.describe_namespace(request)
-        return DescribeNamespaceResponse(
-            properties=response.properties if hasattr(response, "properties") else None
-        )
+        return LOOP.run(self._inner.describe_namespace(namespace_path))
+
+    @override
+    def namespace_exists(self, namespace_id: List[str]) -> bool:
+        """
+        Check if a namespace exists.
+
+        Parameters
+        ----------
+        namespace_id : List[str]
+            The namespace identifier to check.
+
+        Returns
+        -------
+        bool
+            True if the namespace exists, False otherwise.
+        """
+        request = NamespaceExistsRequest(id=namespace_id)
+        try:
+            self._namespace_client.namespace_exists(request)
+            return True
+        except NamespaceNotFoundError:
+            return False
+
+    @override
+    def table_exists(self, table_id: List[str]) -> bool:
+        """
+        Check if a table exists.
+
+        Parameters
+        ----------
+        table_id : List[str]
+            The table identifier to check (full path including namespace
+            segments and table name).
+
+        Returns
+        -------
+        bool
+            True if the table exists, False otherwise.
+        """
+        if self._route_pushdown_to_rust:
+            return LOOP.run(self._inner.table_exists(table_id))
+        request = TableExistsRequest(id=table_id)
+        try:
+            self._namespace_client.table_exists(request)
+            return True
+        except TableNotFoundError:
+            return False
 
     @override
     def list_tables(
         self,
-        namespace: Optional[List[str]] = None,
+        namespace_path: Optional[List[str]] = None,
         page_token: Optional[str] = None,
         limit: Optional[int] = None,
-    ) -> ListTablesResponse:
+    ) -> TableListing:
         """
-        List all tables in this database with pagination support.
+        Iterate over all tables in this database, fetching pages as needed.
+
+        The ``tables`` attribute contains only the current page (100 names by
+        default). Iterate over the listing to visit all pages, or use
+        ``table_exists([name])`` to check for a particular table.
 
         Parameters
         ----------
-        namespace : List[str], optional
+        namespace_path : List[str], optional
             The namespace to list tables in.
             None or empty list represents root namespace.
         page_token : str, optional
@@ -609,16 +1115,15 @@ class LanceNamespaceDBConnection(DBConnection):
 
         Returns
         -------
-        ListTablesResponse
+        TableListing
             Response containing table names and optional page_token for pagination.
         """
-        if namespace is None:
-            namespace = []
-        request = ListTablesRequest(id=namespace, page_token=page_token, limit=limit)
-        response = self._ns.list_tables(request)
-        return ListTablesResponse(
-            tables=response.tables if response.tables else [],
-            page_token=response.page_token,
+        if namespace_path is None:
+            namespace_path = []
+        return TableListing(
+            self._inner.list_tables(
+                namespace_path=namespace_path, page_token=page_token, limit=limit
+            )
         )
 
     def _lance_table_from_uri(
@@ -626,32 +1131,68 @@ class LanceNamespaceDBConnection(DBConnection):
         name: str,
         table_uri: str,
         *,
-        namespace: Optional[List[str]] = None,
+        namespace_path: Optional[List[str]] = None,
         storage_options: Optional[Dict[str, str]] = None,
-        storage_options_provider: Optional[StorageOptionsProvider] = None,
         index_cache_size: Optional[int] = None,
+        namespace_client: Optional[Any] = None,
+        managed_versioning: Optional[bool] = None,
     ) -> LanceTable:
-        # Open a table directly from a URI using the location parameter
-        # Note: storage_options should already be merged by the caller
-        if namespace is None:
-            namespace = []
-        temp_conn = LanceDBConnection(
-            table_uri,  # Use the table location as the connection URI
-            read_consistency_interval=self.read_consistency_interval,
-            storage_options=storage_options if storage_options is not None else {},
-            session=self.session,
+        # Open a table directly from the namespace-resolved physical location.
+        #
+        # Open the table through the Rust namespace-backed connection.  The Rust
+        # layer keeps the logical namespace path and namespace client intact.
+        if namespace_path is None:
+            namespace_path = []
+
+        async_table = LOOP.run(
+            self._inner.open_table(
+                name,
+                namespace_path=namespace_path,
+                storage_options=storage_options,
+                index_cache_size=index_cache_size,
+                location=None,
+                namespace_client=namespace_client,
+                managed_versioning=managed_versioning,
+            )
         )
 
-        # Open the table using the temporary connection with the location parameter
-        return LanceTable.open(
-            temp_conn,
+        return LanceTable(
+            self,
             name,
-            namespace=namespace,
+            namespace_path=namespace_path,
             storage_options=storage_options,
-            storage_options_provider=storage_options_provider,
-            index_cache_size=index_cache_size,
             location=table_uri,
+            namespace_client=namespace_client,
+            managed_versioning=managed_versioning,
+            pushdown_operations=self._namespace_client_pushdown_operations,
+            _async=async_table,
         )
+
+    @override
+    def namespace_client(self) -> LanceNamespace:
+        """Get the namespace client for this connection.
+
+        For namespace connections, this returns the backing namespace client
+        that was provided during construction.
+
+        Returns
+        -------
+        LanceNamespace
+            The namespace client for this connection.
+        """
+        if self._namespace_client is None:
+            if (
+                self._namespace_client_impl is None
+                or self._namespace_client_properties is None
+            ):
+                raise ValueError(
+                    "Cannot construct a Python namespace client without "
+                    "namespace implementation properties"
+                )
+            self._namespace_client = namespace_connect(
+                self._namespace_client_impl, self._namespace_client_properties
+            )
+        return self._namespace_client
 
 
 class AsyncLanceNamespaceDBConnection:
@@ -664,19 +1205,23 @@ class AsyncLanceNamespaceDBConnection:
 
     def __init__(
         self,
-        namespace: LanceNamespace,
+        namespace_client: Optional[LanceNamespace] = None,
         *,
         read_consistency_interval: Optional[timedelta] = None,
         storage_options: Optional[Dict[str, str]] = None,
         session: Optional[Session] = None,
+        namespace_client_pushdown_operations: Optional[List[str]] = None,
+        namespace_client_impl: Optional[str] = None,
+        namespace_client_properties: Optional[Dict[str, str]] = None,
+        _inner: Optional[AsyncConnection] = None,
     ):
         """
         Initialize an async namespace-based LanceDB connection.
 
         Parameters
         ----------
-        namespace : LanceNamespace
-            The namespace instance to use for table management
+        namespace_client : LanceNamespace
+            The namespace client to use for table management
         read_consistency_interval : Optional[timedelta]
             The interval at which to check for updates to the table from other
             processes. If None, then consistency is not checked.
@@ -684,37 +1229,94 @@ class AsyncLanceNamespaceDBConnection:
             Additional options for the storage backend
         session : Optional[Session]
             A session to use for this connection
+        namespace_client_pushdown_operations : Optional[List[str]]
+            List of namespace operations to push down to the namespace server.
+            Supported values:
+
+            - "QueryTable": Execute queries on the namespace server via
+              namespace.query_table() instead of locally. Queries with a
+              nonempty ``order_by`` or an explicit ``scan_in_order(True)``
+              execute on the client and require access to the table storage.
+            - "CreateTable": Execute table creation on the namespace server via
+              namespace.create_table() instead of using declare_table + local write.
+
+            Default is None (no pushdown, all operations run locally).
+        namespace_client_impl : Optional[str]
+            The namespace implementation name used to create this connection.
+            Required (with ``namespace_client_properties``) for the Rust client to
+            be built natively and install the read-freshness provider.
+        namespace_client_properties : Optional[Dict[str, str]]
+            The namespace properties used to create this connection.
         """
-        self._ns = namespace
+        self._namespace_client = namespace_client
         self.read_consistency_interval = read_consistency_interval
         self.storage_options = storage_options or {}
         self.session = session
+        self._namespace_client_pushdown_operations = set(
+            namespace_client_pushdown_operations or []
+        )
+        self._namespace_client_impl = namespace_client_impl
+        self._namespace_client_properties = namespace_client_properties
+        # See LanceNamespaceDBConnection: when Rust owns the namespace
+        # connection/client, its table performs QueryTable pushdown through the
+        # read-freshness provider, so defer to it rather than the urllib3 client
+        # path (which omits x-lancedb-min-timestamp).
+        self._route_pushdown_to_rust = _inner is not None or _builds_namespace_natively(
+            namespace_client_impl, namespace_client_properties
+        )
+        if _inner is not None:
+            self._inner = _inner
+        else:
+            if namespace_client is None:
+                raise ValueError("namespace_client is required without a native _inner")
+            self._inner = AsyncConnection(
+                _connect_namespace_client(
+                    namespace_client,
+                    read_consistency_interval=(
+                        read_consistency_interval.total_seconds()
+                        if read_consistency_interval is not None
+                        else None
+                    ),
+                    storage_options=self.storage_options or None,
+                    session=session,
+                    namespace_client_pushdown_operations=(
+                        list(self._namespace_client_pushdown_operations)
+                    ),
+                    namespace_client_impl=namespace_client_impl,
+                    namespace_client_properties=namespace_client_properties,
+                )
+            )
 
     async def table_names(
         self,
         page_token: Optional[str] = None,
-        limit: int = 10,
+        limit: Optional[int] = None,
         *,
-        namespace: Optional[List[str]] = None,
+        namespace_path: Optional[List[str]] = None,
     ) -> Iterable[str]:
         """
         List table names in the namespace.
 
+        If limit is None, return all table names; zero returns an empty list.
+
         .. deprecated::
-            Use :meth:`list_tables` instead, which provides proper pagination support.
+            Iterate over :meth:`list_tables` to get all names, or use
+            :meth:`table_exists` to check for a particular table. The listing's
+            ``tables`` attribute contains only one page.
         """
         import warnings
 
         warnings.warn(
-            "table_names() is deprecated, use list_tables() instead",
+            "table_names() is deprecated, iterate list_tables() for all names "
+            "or use table_exists([name]) to check existence",
             DeprecationWarning,
             stacklevel=2,
         )
-        if namespace is None:
-            namespace = []
-        request = ListTablesRequest(id=namespace, page_token=page_token, limit=limit)
-        response = self._ns.list_tables(request)
-        return response.tables if response.tables else []
+        if namespace_path is None:
+            namespace_path = []
+        return await self._inner.table_names(
+            namespace_path=namespace_path, start_after=page_token, limit=limit
+        )
 
     async def create_table(
         self,
@@ -727,177 +1329,236 @@ class AsyncLanceNamespaceDBConnection:
         fill_value: float = 0.0,
         embedding_functions: Optional[List[EmbeddingFunctionConfig]] = None,
         *,
-        namespace: Optional[List[str]] = None,
+        namespace_path: Optional[List[str]] = None,
         storage_options: Optional[Dict[str, str]] = None,
-        storage_options_provider: Optional[StorageOptionsProvider] = None,
         data_storage_version: Optional[str] = None,
         enable_v2_manifest_paths: Optional[bool] = None,
+        initial_bases: Optional[List[Any]] = None,
+        allow_external_blob_outside_bases: bool = False,
     ) -> AsyncTable:
         """Create a new table in the namespace."""
-        if namespace is None:
-            namespace = []
+        if namespace_path is None:
+            namespace_path = []
         if mode.lower() not in ["create", "overwrite"]:
             raise ValueError("mode must be either 'create' or 'overwrite'")
         validate_table_name(name)
-
-        # Get location from namespace
-        table_id = namespace + [name]
-
-        # Step 1: Get the table location and storage options from namespace
-        location = None
-        namespace_storage_options = None
-        if mode.lower() == "overwrite":
-            # Try to describe the table first to see if it exists
-            try:
-                describe_request = DescribeTableRequest(id=table_id)
-                describe_response = self._ns.describe_table(describe_request)
-                location = describe_response.location
-                namespace_storage_options = describe_response.storage_options
-            except Exception:
-                # Table doesn't exist, will create a new one below
-                pass
-
-        if location is None:
-            # Table doesn't exist or mode is "create", reserve a new location
-            create_empty_request = CreateEmptyTableRequest(
-                id=table_id,
-                location=None,
-                properties=self.storage_options if self.storage_options else None,
-            )
-            create_empty_response = self._ns.create_empty_table(create_empty_request)
-
-            if not create_empty_response.location:
-                raise ValueError(
-                    "Table location is missing from create_empty_table response"
-                )
-
-            location = create_empty_response.location
-            namespace_storage_options = create_empty_response.storage_options
-
-        # Merge storage options: self.storage_options < user options < namespace options
-        merged_storage_options = dict(self.storage_options)
-        if storage_options:
-            merged_storage_options.update(storage_options)
-        if namespace_storage_options:
-            merged_storage_options.update(namespace_storage_options)
-
-        # Step 2: Create table using LanceTable.create with the location
-        # Run the sync operation in a thread
-        def _create_table():
-            temp_conn = LanceDBConnection(
-                location,
-                read_consistency_interval=self.read_consistency_interval,
-                storage_options=merged_storage_options,
-                session=self.session,
-            )
-
-            # Create a storage options provider if not provided by user
-            if (
-                storage_options_provider is None
-                and namespace_storage_options is not None
-            ):
-                provider = LanceNamespaceStorageOptionsProvider(
-                    namespace=self._ns,
-                    table_id=table_id,
-                )
-            else:
-                provider = storage_options_provider
-
-            return LanceTable.create(
-                temp_conn,
-                name,
-                data,
-                schema,
-                mode=mode,
-                exist_ok=exist_ok,
-                on_bad_vectors=on_bad_vectors,
-                fill_value=fill_value,
-                embedding_functions=embedding_functions,
-                namespace=namespace,
-                storage_options=merged_storage_options,
-                storage_options_provider=provider,
-                location=location,
-            )
-
-        lance_table = await asyncio.to_thread(_create_table)
-        # Get the underlying async table from LanceTable
-        return lance_table._table
+        storage_options = _create_table_storage_options(
+            storage_options, data_storage_version, enable_v2_manifest_paths
+        )
+        table = await self._inner.create_table(
+            name,
+            data,
+            schema=schema,
+            mode=mode,
+            exist_ok=exist_ok,
+            on_bad_vectors=on_bad_vectors,
+            fill_value=fill_value,
+            namespace_path=namespace_path,
+            embedding_functions=embedding_functions,
+            storage_options=storage_options,
+            initial_bases=initial_bases,
+            allow_external_blob_outside_bases=allow_external_blob_outside_bases,
+        )
+        return table._set_namespace_context(
+            namespace_path=namespace_path,
+            namespace_client=self._namespace_client,
+            pushdown_operations=self._namespace_client_pushdown_operations,
+            route_pushdown_to_rust=self._route_pushdown_to_rust,
+        )
 
     async def open_table(
         self,
         name: str,
         *,
-        namespace: Optional[List[str]] = None,
+        namespace_path: Optional[List[str]] = None,
         storage_options: Optional[Dict[str, str]] = None,
-        storage_options_provider: Optional[StorageOptionsProvider] = None,
         index_cache_size: Optional[int] = None,
+        branch: Optional[str] = None,
+        version: Optional[int] = None,
     ) -> AsyncTable:
         """Open an existing table from the namespace."""
-        if namespace is None:
-            namespace = []
-        table_id = namespace + [name]
-        request = DescribeTableRequest(id=table_id)
-        response = self._ns.describe_table(request)
-
-        # Merge storage options: self.storage_options < user options < namespace options
-        merged_storage_options = dict(self.storage_options)
-        if storage_options:
-            merged_storage_options.update(storage_options)
-        if response.storage_options:
-            merged_storage_options.update(response.storage_options)
-
-        # Create a storage options provider if not provided by user
-        if storage_options_provider is None and response.storage_options is not None:
-            storage_options_provider = LanceNamespaceStorageOptionsProvider(
-                namespace=self._ns,
-                table_id=table_id,
-            )
-
-        # Open table in a thread
-        def _open_table():
-            temp_conn = LanceDBConnection(
-                response.location,
-                read_consistency_interval=self.read_consistency_interval,
-                storage_options=merged_storage_options,
-                session=self.session,
-            )
-
-            return LanceTable.open(
-                temp_conn,
+        if namespace_path is None:
+            namespace_path = []
+        try:
+            table = await self._inner.open_table(
                 name,
-                namespace=namespace,
-                storage_options=merged_storage_options,
-                storage_options_provider=storage_options_provider,
+                namespace_path=namespace_path,
+                storage_options=storage_options,
                 index_cache_size=index_cache_size,
-                location=response.location,
             )
+        except (RuntimeError, ValueError) as e:
+            if "Table not found" in str(e) or "was not found" in str(e):
+                table_id = namespace_path + [name]
+                raise TableNotFoundError(f"Table not found: {'$'.join(table_id)}")
+            raise
+        # "main" is the default branch, so treat it as no branch (mirrors the
+        # sync remote path); the version still applies.
+        if branch is not None and branch != "main":
+            table = await table.branches.checkout(branch, version)
+        elif version is not None:
+            await table.checkout(version)
+        return table._set_namespace_context(
+            namespace_path=namespace_path,
+            namespace_client=self._namespace_client,
+            pushdown_operations=self._namespace_client_pushdown_operations,
+            route_pushdown_to_rust=self._route_pushdown_to_rust,
+        )
 
-        lance_table = await asyncio.to_thread(_open_table)
-        return lance_table._table
+    async def create_materialized_view(
+        self,
+        name: str,
+        source: Optional[MaterializedViewSource] = None,
+        *,
+        query: Optional[str] = None,
+        select: "SelectArg" = None,
+        where: Optional[str] = None,
+        limit: Optional[int] = None,
+        with_no_data: bool = False,
+        auto_refresh_enabled: Optional[bool] = None,
+        auto_refresh_interval_seconds: Optional[float] = None,
+        total_cpu_millis: Optional[int] = None,
+        total_memory_bytes: Optional[int] = None,
+        total_gpu_count: Optional[int] = None,
+        gpu_class: Optional[str] = None,
+        gpu_count: Optional[int] = None,
+        exist_ok: bool = False,
+    ) -> "AsyncMaterializedView":
+        """Define a materialized view over a table in the root namespace."""
+        view = await self._inner.create_materialized_view(
+            name,
+            source,
+            query=query,
+            select=select,
+            where=where,
+            limit=limit,
+            with_no_data=with_no_data,
+            auto_refresh_enabled=auto_refresh_enabled,
+            auto_refresh_interval_seconds=auto_refresh_interval_seconds,
+            total_cpu_millis=total_cpu_millis,
+            total_memory_bytes=total_memory_bytes,
+            total_gpu_count=total_gpu_count,
+            exist_ok=exist_ok,
+            gpu_class=gpu_class,
+            gpu_count=gpu_count,
+        )
+        # Reopen through the namespace so the view's table carries the
+        # namespace client and pushdown configuration a bare inner table lacks.
+        return AsyncMaterializedView(await self.open_table(view.name))
 
-    async def drop_table(self, name: str, namespace: Optional[List[str]] = None):
+    async def create_materialized_view_async(
+        self,
+        name: str,
+        source: Optional[MaterializedViewSource] = None,
+        *,
+        query: Optional[str] = None,
+        select: "SelectArg" = None,
+        where: Optional[str] = None,
+        limit: Optional[int] = None,
+        with_no_data: bool = False,
+        auto_refresh_enabled: Optional[bool] = None,
+        auto_refresh_interval_seconds: Optional[float] = None,
+        total_cpu_millis: Optional[int] = None,
+        total_memory_bytes: Optional[int] = None,
+        total_gpu_count: Optional[int] = None,
+        gpu_class: Optional[str] = None,
+        gpu_count: Optional[int] = None,
+        exist_ok: bool = False,
+    ) -> AsyncJob[None]:
+        """Submit materialized-view creation and return its job."""
+        return await self._inner.create_materialized_view_async(
+            name,
+            source,
+            query=query,
+            select=select,
+            where=where,
+            limit=limit,
+            with_no_data=with_no_data,
+            auto_refresh_enabled=auto_refresh_enabled,
+            auto_refresh_interval_seconds=auto_refresh_interval_seconds,
+            total_cpu_millis=total_cpu_millis,
+            total_memory_bytes=total_memory_bytes,
+            total_gpu_count=total_gpu_count,
+            exist_ok=exist_ok,
+            gpu_class=gpu_class,
+            gpu_count=gpu_count,
+        )
+
+    async def open_materialized_view(self, name: str) -> "AsyncMaterializedView":
+        """Open the materialized view named ``name``."""
+        view = AsyncMaterializedView(await self.open_table(name))
+        await view.definition()
+        return view
+
+    def list_materialized_views(
+        self, *, page_token: Optional[str] = None, page_limit: Optional[int] = None
+    ) -> AsyncListing[str]:
+        """The names of the materialized views in the root namespace.
+
+        Returns a lazy iterator. ``page_limit`` limits each request, not the total;
+        ``page_token`` resumes from a saved token. Requests and errors occur during
+        iteration. See [pagination state][lancedb.listing.AsyncListing].
+        """
+        return AsyncListing(
+            self._inner.list_materialized_views(
+                page_token=page_token, page_limit=page_limit
+            )
+        )
+
+    async def drop_materialized_view(
+        self, name: str, namespace_path: Optional[List[str]] = None
+    ) -> None:
+        """Drop a materialized view from the namespace."""
+        if namespace_path is None:
+            namespace_path = []
+        await self._inner.drop_materialized_view(name, namespace_path=namespace_path)
+
+    async def drop_materialized_view_async(
+        self, name: str, namespace_path: Optional[List[str]] = None
+    ) -> AsyncJob[None]:
+        """Start dropping a materialized view and return its cleanup job."""
+        if namespace_path is None:
+            namespace_path = []
+        return await self._inner.drop_materialized_view_async(
+            name, namespace_path=namespace_path
+        )
+
+    async def drop_table(self, name: str, namespace_path: Optional[List[str]] = None):
         """Drop a table from the namespace."""
-        if namespace is None:
-            namespace = []
-        table_id = namespace + [name]
-        request = DropTableRequest(id=table_id)
-        self._ns.drop_table(request)
+        if namespace_path is None:
+            namespace_path = []
+        await self._inner.drop_table(name, namespace_path=namespace_path)
+
+    async def drop_table_async(
+        self, name: str, namespace_path: Optional[List[str]] = None
+    ) -> AsyncJob:
+        """Start dropping a table and return its cleanup job."""
+        if namespace_path is None:
+            namespace_path = []
+        return await self._inner.drop_table_async(name, namespace_path=namespace_path)
 
     async def rename_table(
         self,
         cur_name: str,
         new_name: str,
-        cur_namespace: Optional[List[str]] = None,
-        new_namespace: Optional[List[str]] = None,
+        cur_namespace_path: Optional[List[str]] = None,
+        new_namespace_path: Optional[List[str]] = None,
     ):
-        """Rename is not supported for namespace connections."""
-        if cur_namespace is None:
-            cur_namespace = []
-        if new_namespace is None:
-            new_namespace = []
-        raise NotImplementedError(
-            "rename_table is not supported for namespace connections"
-        )
+        """Rename a table in the namespace."""
+        if cur_namespace_path is None:
+            cur_namespace_path = []
+        if new_namespace_path is None:
+            new_namespace_path = []
+        try:
+            await self._inner.rename_table(
+                cur_name,
+                new_name,
+                cur_namespace_path=cur_namespace_path,
+                new_namespace_path=new_namespace_path,
+            )
+        except RuntimeError as e:
+            if "rename_table not implemented" in str(e):
+                raise NotImplementedError("rename_table not implemented") from e
+            raise
 
     async def drop_database(self):
         """Deprecated method."""
@@ -905,27 +1566,25 @@ class AsyncLanceNamespaceDBConnection:
             "drop_database is deprecated, use drop_all_tables instead"
         )
 
-    async def drop_all_tables(self, namespace: Optional[List[str]] = None):
+    async def drop_all_tables(self, namespace_path: Optional[List[str]] = None):
         """Drop all tables in the namespace."""
-        if namespace is None:
-            namespace = []
-        table_names = await self.table_names(namespace=namespace)
-        for table_name in table_names:
-            await self.drop_table(table_name, namespace=namespace)
+        if namespace_path is None:
+            namespace_path = []
+        await self._inner.drop_all_tables(namespace_path=namespace_path)
 
-    async def list_namespaces(
+    def list_namespaces(
         self,
-        namespace: Optional[List[str]] = None,
+        namespace_path: Optional[List[str]] = None,
         page_token: Optional[str] = None,
         limit: Optional[int] = None,
-    ) -> ListNamespacesResponse:
+    ) -> AsyncNamespaceListing:
         """
         List child namespaces under the given namespace.
 
         Parameters
         ----------
-        namespace : Optional[List[str]]
-            The parent namespace to list children from.
+        namespace_path : Optional[List[str]]
+            The parent namespace path to list children from.
             If None, lists root-level namespaces.
         page_token : Optional[str]
             Token for pagination. Use the token from a previous response
@@ -935,23 +1594,18 @@ class AsyncLanceNamespaceDBConnection:
 
         Returns
         -------
-        ListNamespacesResponse
+        NamespaceListing
             Response containing namespace names and optional page_token for pagination.
         """
-        if namespace is None:
-            namespace = []
-        request = ListNamespacesRequest(
-            id=namespace, page_token=page_token, limit=limit
-        )
-        response = self._ns.list_namespaces(request)
-        return ListNamespacesResponse(
-            namespaces=response.namespaces if response.namespaces else [],
-            page_token=response.page_token,
+        if namespace_path is None:
+            namespace_path = []
+        return self._inner.list_namespaces(
+            namespace_path=namespace_path, page_token=page_token, limit=limit
         )
 
     async def create_namespace(
         self,
-        namespace: List[str],
+        namespace_path: List[str],
         mode: Optional[str] = None,
         properties: Optional[Dict[str, str]] = None,
     ) -> CreateNamespaceResponse:
@@ -960,7 +1614,7 @@ class AsyncLanceNamespaceDBConnection:
 
         Parameters
         ----------
-        namespace : List[str]
+        namespace_path : List[str]
             The namespace path to create.
         mode : str, optional
             Creation mode - "create" (fail if exists), "exist_ok" (skip if exists),
@@ -973,19 +1627,15 @@ class AsyncLanceNamespaceDBConnection:
         CreateNamespaceResponse
             Response containing the properties of the created namespace.
         """
-        request = CreateNamespaceRequest(
-            id=namespace,
-            mode=_normalize_create_namespace_mode(mode),
+        return await self._inner.create_namespace(
+            namespace_path=namespace_path,
+            mode=mode,
             properties=properties,
-        )
-        response = self._ns.create_namespace(request)
-        return CreateNamespaceResponse(
-            properties=response.properties if hasattr(response, "properties") else None
         )
 
     async def drop_namespace(
         self,
-        namespace: List[str],
+        namespace_path: List[str],
         mode: Optional[str] = None,
         behavior: Optional[str] = None,
     ) -> DropNamespaceResponse:
@@ -994,7 +1644,7 @@ class AsyncLanceNamespaceDBConnection:
 
         Parameters
         ----------
-        namespace : List[str]
+        namespace_path : List[str]
             The namespace path to drop.
         mode : str, optional
             Whether to skip if not exists ("SKIP") or fail ("FAIL"). Case insensitive.
@@ -1007,30 +1657,26 @@ class AsyncLanceNamespaceDBConnection:
         DropNamespaceResponse
             Response containing properties and transaction_id if applicable.
         """
-        request = DropNamespaceRequest(
-            id=namespace,
-            mode=_normalize_drop_namespace_mode(mode),
-            behavior=_normalize_drop_namespace_behavior(behavior),
-        )
-        response = self._ns.drop_namespace(request)
-        return DropNamespaceResponse(
-            properties=(
-                response.properties if hasattr(response, "properties") else None
-            ),
-            transaction_id=(
-                response.transaction_id if hasattr(response, "transaction_id") else None
-            ),
-        )
+        try:
+            return await self._inner.drop_namespace(
+                namespace_path=namespace_path,
+                mode=mode,
+                behavior=behavior,
+            )
+        except RuntimeError as e:
+            if "Namespace not empty" in str(e):
+                raise NamespaceNotEmptyError(str(e)) from e
+            raise
 
     async def describe_namespace(
-        self, namespace: List[str]
+        self, namespace_path: List[str]
     ) -> DescribeNamespaceResponse:
         """
         Describe a namespace.
 
         Parameters
         ----------
-        namespace : List[str]
+        namespace_path : List[str]
             The namespace identifier to describe.
 
         Returns
@@ -1038,24 +1684,69 @@ class AsyncLanceNamespaceDBConnection:
         DescribeNamespaceResponse
             Response containing the namespace properties.
         """
-        request = DescribeNamespaceRequest(id=namespace)
-        response = self._ns.describe_namespace(request)
-        return DescribeNamespaceResponse(
-            properties=response.properties if hasattr(response, "properties") else None
-        )
+        return await self._inner.describe_namespace(namespace_path)
 
-    async def list_tables(
-        self,
-        namespace: Optional[List[str]] = None,
-        page_token: Optional[str] = None,
-        limit: Optional[int] = None,
-    ) -> ListTablesResponse:
+    async def namespace_exists(self, namespace_id: List[str]) -> bool:
         """
-        List all tables in this database with pagination support.
+        Check if a namespace exists.
 
         Parameters
         ----------
-        namespace : List[str], optional
+        namespace_id : List[str]
+            The namespace identifier to check.
+
+        Returns
+        -------
+        bool
+            True if the namespace exists, False otherwise.
+        """
+        request = NamespaceExistsRequest(id=namespace_id)
+        try:
+            self._namespace_client.namespace_exists(request)
+            return True
+        except NamespaceNotFoundError:
+            return False
+
+    async def table_exists(self, table_id: List[str]) -> bool:
+        """
+        Check if a table exists.
+
+        Parameters
+        ----------
+        table_id : List[str]
+            The table identifier to check (full path including namespace
+            segments and table name).
+
+        Returns
+        -------
+        bool
+            True if the table exists, False otherwise.
+        """
+        if self._route_pushdown_to_rust:
+            return await self._inner.table_exists(table_id)
+        request = TableExistsRequest(id=table_id)
+        try:
+            self._namespace_client.table_exists(request)
+            return True
+        except TableNotFoundError:
+            return False
+
+    def list_tables(
+        self,
+        namespace_path: Optional[List[str]] = None,
+        page_token: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> AsyncTableListing:
+        """
+        Iterate over all tables in this database, fetching pages as needed.
+
+        The ``tables`` attribute contains only the current page (100 names by
+        default). Iterate over the listing to visit all pages, or use
+        ``table_exists([name])`` to check for a particular table.
+
+        Parameters
+        ----------
+        namespace_path : List[str], optional
             The namespace to list tables in.
             None or empty list represents root namespace.
         page_token : str, optional
@@ -1066,40 +1757,111 @@ class AsyncLanceNamespaceDBConnection:
 
         Returns
         -------
-        ListTablesResponse
+        TableListing
             Response containing table names and optional page_token for pagination.
         """
-        if namespace is None:
-            namespace = []
-        request = ListTablesRequest(id=namespace, page_token=page_token, limit=limit)
-        response = self._ns.list_tables(request)
-        return ListTablesResponse(
-            tables=response.tables if response.tables else [],
-            page_token=response.page_token,
+        if namespace_path is None:
+            namespace_path = []
+        return self._inner.list_tables(
+            namespace_path=namespace_path, page_token=page_token, limit=limit
         )
+
+    async def execute_query(
+        self,
+        query: str,
+        *,
+        default_namespace_path: Optional[List[str]] = None,
+        parameters: Optional[QueryParameters] = None,
+        timeout: Optional[timedelta] = None,
+        read_timeout: Optional[timedelta] = None,
+        cancel_on_drop: bool = False,
+    ) -> AsyncRecordBatchReader:
+        """Execute SQL when supported by the underlying connection."""
+        return await self._inner.execute_query(
+            query,
+            default_namespace_path=default_namespace_path,
+            parameters=parameters,
+            timeout=timeout,
+            read_timeout=read_timeout,
+            cancel_on_drop=cancel_on_drop,
+        )
+
+    async def execute_query_async(
+        self,
+        query: str,
+        *,
+        default_namespace_path: Optional[List[str]] = None,
+        parameters: Optional[QueryParameters] = None,
+        timeout: Optional[timedelta] = None,
+        read_timeout: Optional[timedelta] = None,
+        cancel_on_drop: bool = False,
+    ) -> AsyncSqlQuery:
+        """Start executing SQL when supported by the underlying connection.
+
+        Namespace-backed LanceDB Embedded connections do not support SQL.
+        """
+        return await self._inner.execute_query_async(
+            query,
+            default_namespace_path=default_namespace_path,
+            parameters=parameters,
+            timeout=timeout,
+            read_timeout=read_timeout,
+            cancel_on_drop=cancel_on_drop,
+        )
+
+    async def describe_query(self, query_id: Union[UUID, str]) -> QueryDescription:
+        """Describe a submitted SQL query when supported."""
+        return await self._inner.describe_query(query_id)
+
+    async def namespace_client(self) -> LanceNamespace:
+        """Get the namespace client for this connection.
+
+        For namespace connections, this returns the backing namespace client
+        that was provided during construction.
+
+        Returns
+        -------
+        LanceNamespace
+            The namespace client for this connection.
+        """
+        if self._namespace_client is None:
+            if (
+                self._namespace_client_impl is None
+                or self._namespace_client_properties is None
+            ):
+                raise ValueError(
+                    "Cannot construct a Python namespace client without "
+                    "namespace implementation properties"
+                )
+            self._namespace_client = namespace_connect(
+                self._namespace_client_impl, self._namespace_client_properties
+            )
+        return self._namespace_client
 
 
 def connect_namespace(
-    impl: str,
-    properties: Dict[str, str],
+    namespace_client_impl: str,
+    namespace_client_properties: Dict[str, str],
     *,
     read_consistency_interval: Optional[timedelta] = None,
     storage_options: Optional[Dict[str, str]] = None,
     session: Optional[Session] = None,
+    namespace_client_pushdown_operations: Optional[List[str]] = None,
 ) -> LanceNamespaceDBConnection:
     """
     Connect to a LanceDB database through a namespace.
 
     Parameters
     ----------
-    impl : str
-        The namespace implementation to use. For examples:
+    namespace_client_impl : str
+        The namespace client implementation to use. For examples:
+
         - "dir" for DirectoryNamespace
         - "rest" for REST-based namespace
         - Full module path for custom implementations
-    properties : Dict[str, str]
-        Configuration properties for the namespace implementation.
-        Different namespace implemenation has different config properties.
+    namespace_client_properties : Dict[str, str]
+        Configuration properties for the namespace client implementation.
+        Different namespace implementations have different config properties.
         For example, use DirectoryNamespace with {"root": "/path/to/directory"}
     read_consistency_interval : Optional[timedelta]
         The interval at which to check for updates to the table from other
@@ -1108,30 +1870,73 @@ def connect_namespace(
         Additional options for the storage backend
     session : Optional[Session]
         A session to use for this connection
+    namespace_client_pushdown_operations : Optional[List[str]]
+        List of namespace operations to push down to the namespace server.
+        Supported values:
+
+        - "QueryTable": Execute queries on the namespace server via
+          namespace.query_table() instead of locally. Queries with a nonempty
+          ``order_by`` or an explicit ``scan_in_order(True)`` execute on the
+          client and require access to the table storage.
+        - "CreateTable": Execute table creation on the namespace server via
+          namespace.create_table() instead of using declare_table + local write.
+
+        Default is None (no pushdown, all operations run locally).
 
     Returns
     -------
     LanceNamespaceDBConnection
         A namespace-based connection to LanceDB
     """
-    namespace = namespace_connect(impl, properties)
+    if _supports_native_namespace(namespace_client_impl):
+        inner = AsyncConnection(
+            _connect_namespace(
+                namespace_client_impl,
+                namespace_client_properties,
+                read_consistency_interval=(
+                    read_consistency_interval.total_seconds()
+                    if read_consistency_interval is not None
+                    else None
+                ),
+                storage_options=storage_options,
+                session=session,
+                namespace_client_pushdown_operations=namespace_client_pushdown_operations,
+            )
+        )
+        return LanceNamespaceDBConnection(
+            namespace_client=None,
+            read_consistency_interval=read_consistency_interval,
+            storage_options=storage_options,
+            session=session,
+            namespace_client_pushdown_operations=namespace_client_pushdown_operations,
+            namespace_client_impl=namespace_client_impl,
+            namespace_client_properties=namespace_client_properties,
+            _inner=inner,
+        )
 
-    # Return the namespace-based connection
+    namespace_client = namespace_connect(
+        namespace_client_impl, namespace_client_properties
+    )
+
     return LanceNamespaceDBConnection(
-        namespace,
+        namespace_client=namespace_client,
         read_consistency_interval=read_consistency_interval,
         storage_options=storage_options,
         session=session,
+        namespace_client_pushdown_operations=namespace_client_pushdown_operations,
+        namespace_client_impl=namespace_client_impl,
+        namespace_client_properties=namespace_client_properties,
     )
 
 
 def connect_namespace_async(
-    impl: str,
-    properties: Dict[str, str],
+    namespace_client_impl: str,
+    namespace_client_properties: Dict[str, str],
     *,
     read_consistency_interval: Optional[timedelta] = None,
     storage_options: Optional[Dict[str, str]] = None,
     session: Optional[Session] = None,
+    namespace_client_pushdown_operations: Optional[List[str]] = None,
 ) -> AsyncLanceNamespaceDBConnection:
     """
     Connect to a LanceDB database through a namespace (returns async connection).
@@ -1141,14 +1946,15 @@ def connect_namespace_async(
 
     Parameters
     ----------
-    impl : str
-        The namespace implementation to use. For examples:
+    namespace_client_impl : str
+        The namespace client implementation to use. For examples:
+
         - "dir" for DirectoryNamespace
         - "rest" for REST-based namespace
         - Full module path for custom implementations
-    properties : Dict[str, str]
-        Configuration properties for the namespace implementation.
-        Different namespace implemenation has different config properties.
+    namespace_client_properties : Dict[str, str]
+        Configuration properties for the namespace client implementation.
+        Different namespace implementations have different config properties.
         For example, use DirectoryNamespace with {"root": "/path/to/directory"}
     read_consistency_interval : Optional[timedelta]
         The interval at which to check for updates to the table from other
@@ -1157,6 +1963,18 @@ def connect_namespace_async(
         Additional options for the storage backend
     session : Optional[Session]
         A session to use for this connection
+    namespace_client_pushdown_operations : Optional[List[str]]
+        List of namespace operations to push down to the namespace server.
+        Supported values:
+
+        - "QueryTable": Execute queries on the namespace server via
+          namespace.query_table() instead of locally. Queries with a nonempty
+          ``order_by`` or an explicit ``scan_in_order(True)`` execute on the
+          client and require access to the table storage.
+        - "CreateTable": Execute table creation on the namespace server via
+          namespace.create_table() instead of using declare_table + local write.
+
+        Default is None (no pushdown, all operations run locally).
 
     Returns
     -------
@@ -1173,12 +1991,42 @@ def connect_namespace_async(
     ...     tables = await db.table_names()
     ...     table = await db.create_table("my_table", schema=schema)
     """
-    namespace = namespace_connect(impl, properties)
+    if _supports_native_namespace(namespace_client_impl):
+        inner = AsyncConnection(
+            _connect_namespace(
+                namespace_client_impl,
+                namespace_client_properties,
+                read_consistency_interval=(
+                    read_consistency_interval.total_seconds()
+                    if read_consistency_interval is not None
+                    else None
+                ),
+                storage_options=storage_options,
+                session=session,
+                namespace_client_pushdown_operations=namespace_client_pushdown_operations,
+            )
+        )
+        return AsyncLanceNamespaceDBConnection(
+            namespace_client=None,
+            read_consistency_interval=read_consistency_interval,
+            storage_options=storage_options,
+            session=session,
+            namespace_client_pushdown_operations=namespace_client_pushdown_operations,
+            namespace_client_impl=namespace_client_impl,
+            namespace_client_properties=namespace_client_properties,
+            _inner=inner,
+        )
 
-    # Return the async namespace-based connection
+    namespace_client = namespace_connect(
+        namespace_client_impl, namespace_client_properties
+    )
+
     return AsyncLanceNamespaceDBConnection(
-        namespace,
+        namespace_client=namespace_client,
         read_consistency_interval=read_consistency_interval,
         storage_options=storage_options,
         session=session,
+        namespace_client_pushdown_operations=namespace_client_pushdown_operations,
+        namespace_client_impl=namespace_client_impl,
+        namespace_client_properties=namespace_client_properties,
     )

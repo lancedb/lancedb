@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 from datetime import timedelta
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, List, Optional, Union
+
+from .expr import Expr
 
 if TYPE_CHECKING:
     from .common import DATA
@@ -32,8 +34,11 @@ class LanceMergeInsertBuilder(object):
         self._when_not_matched_insert_all = False
         self._when_not_matched_by_source_delete = False
         self._when_not_matched_by_source_condition = None
+        self._when_not_matched_by_source_condition_expr = None
         self._timeout = None
         self._use_index = True
+        self._use_rte = None
+        self._validate_single_shard = None
 
     def when_matched_update_all(
         self, *, where: Optional[str] = None
@@ -46,6 +51,15 @@ class LanceMergeInsertBuilder(object):
         If there are multiple matches then the behavior is undefined.
         Currently this causes multiple copies of the row to be created
         but that behavior is subject to change.
+
+        Parameters
+        ----------
+        where: Optional[str], default None
+            An optional filter to limit which rows are updated. Column
+            references in this expression must be prefixed with "target."
+            to refer to the existing table data. For example, to only
+            update rows where the existing color is red, use:
+            ``where="target.color = 'red'"``
         """
         self._when_matched_update_all = True
         self._when_matched_update_all_condition = where
@@ -60,7 +74,7 @@ class LanceMergeInsertBuilder(object):
         return self
 
     def when_not_matched_by_source_delete(
-        self, condition: Optional[str] = None
+        self, condition: Union[str, Expr, None] = None
     ) -> LanceMergeInsertBuilder:
         """
         Rows that exist only in the target table (old data) will be
@@ -69,14 +83,19 @@ class LanceMergeInsertBuilder(object):
 
         Parameters
         ----------
-        condition: Optional[str], default None
+        condition: str or :class:`~lancedb.expr.Expr` or None, default None
             If None then all such rows will be deleted.  Otherwise the
-            condition will be used as an SQL filter to limit what rows
-            are deleted.
+            condition will be used as a filter to limit what rows are deleted.
+            Can be a SQL string or a type-safe :class:`~lancedb.expr.Expr`
+            built with :func:`~lancedb.expr.col` and :func:`~lancedb.expr.lit`.
         """
         self._when_not_matched_by_source_delete = True
-        if condition is not None:
+        if isinstance(condition, Expr):
+            self._when_not_matched_by_source_condition_expr = condition._inner
+            self._when_not_matched_by_source_condition = None
+        else:
             self._when_not_matched_by_source_condition = condition
+            self._when_not_matched_by_source_condition_expr = None
         return self
 
     def use_index(self, use_index: bool) -> LanceMergeInsertBuilder:
@@ -96,12 +115,54 @@ class LanceMergeInsertBuilder(object):
         self._use_index = use_index
         return self
 
+    def use_rte(self, enable: bool) -> LanceMergeInsertBuilder:
+        """
+        Control RTE routing for this merge.
+
+        By default (unset), a `merge_insert` on a table with an RTE write spec is
+        routed through Lance's MemWAL shard writer, and a table without one uses
+        the standard path.
+
+        Parameters
+        ----------
+        enable: bool
+            ``True`` forces RTE routing and errors if the table has no RTE
+            write spec. ``False`` forces the standard write path even when a spec
+            is set.
+        """
+        self._use_rte = enable
+        return self
+
+    def validate_single_shard(
+        self, validate_single_shard: bool
+    ) -> LanceMergeInsertBuilder:
+        """
+        Controls how an LSM merge checks that its input targets a single shard.
+
+        When a table has an RTE write spec, every row in a `merge_insert` call
+        must route to the same shard. When `True` (the default), every row is
+        inspected to verify this. When `False`, only the first row is inspected
+        and the shard it routes to is used for the whole input — a faster path
+        for callers that have already pre-sharded their input.
+
+        Has no effect on tables without an RTE write spec.
+
+        Parameters
+        ----------
+        validate_single_shard: bool
+            Whether to check every row routes to one shard. Defaults to `True`.
+        """
+        self._validate_single_shard = validate_single_shard
+        return self
+
     def execute(
         self,
         new_data: DATA,
         on_bad_vectors: str = "error",
         fill_value: float = 0.0,
         timeout: Optional[timedelta] = None,
+        *,
+        retries: Optional[int] = None,
     ) -> MergeInsertResult:
         """
         Executes the merge insert operation
@@ -130,7 +191,22 @@ class LanceMergeInsertBuilder(object):
             first attempt will not be cancelled.
 
             When this is set, the timeout is enforced on all attempts, including
-            the first.
+            the first. For remote tables it is sent as a server execution timeout;
+            it does not extend HTTP read or proxy idle timeouts, or prove that a
+            failed request did not commit.
+        retries: int, optional
+            Override the remote retry budget for this execution only (0 to 255).
+            Use ``execute(new_data, retries=0)`` to disable even retries after
+            precommit conflicts (409) or rate limits (429). This does not change
+            connection-wide/read budgets or local transaction conflict retries.
+
+            By default, remote calls use the connection's
+            [RetryConfig][lancedb.remote.RetryConfig]. Its ``statuses`` (also set
+            through ``LANCE_CLIENT_RETRY_STATUSES``) selects candidates within
+            the retry budget; it never permits replay of ambiguous merge outcomes.
+            In particular, 502, ordinary 503, and 504 are never replayed, even if
+            configured. Reconcile table contents before manually repeating a merge
+            whose commit outcome is unknown.
 
         Returns
         -------
@@ -139,4 +215,6 @@ class LanceMergeInsertBuilder(object):
         """
         if timeout is not None:
             self._timeout = timeout
-        return self._table._do_merge(self, new_data, on_bad_vectors, fill_value)
+        return self._table._do_merge(
+            self, new_data, on_bad_vectors, fill_value, retries=retries
+        )

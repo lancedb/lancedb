@@ -13,7 +13,7 @@ use crate::Result;
 /// The result of an update operation
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct UpdateResult {
-    #[serde(default)]
+    #[serde(default, alias = "updated_rows")]
     pub rows_updated: u64,
     /// The commit version associated with the operation.
     #[serde(default)]
@@ -26,6 +26,7 @@ pub struct UpdateBuilder {
     parent: Arc<dyn BaseTable>,
     pub(crate) filter: Option<String>,
     pub(crate) columns: Vec<(String, String)>,
+    pub(crate) retries: Option<u8>,
 }
 
 impl UpdateBuilder {
@@ -34,7 +35,15 @@ impl UpdateBuilder {
             parent,
             filter: None,
             columns: Vec::new(),
+            retries: None,
         }
+    }
+
+    /// Override the remote retry budget for this call. `0` disables retries.
+    /// Ambiguous write results are never replayed. Ignored by embedded tables.
+    pub fn retries(mut self, retries: u8) -> Self {
+        self.retries = Some(retries);
+        self
     }
 
     /// Limits the update operation to rows matching the given filter
@@ -62,27 +71,45 @@ impl UpdateBuilder {
     }
 
     /// Executes the update operation.
-    pub async fn execute(self) -> Result<UpdateResult> {
+    pub async fn execute(mut self) -> Result<UpdateResult> {
         if self.columns.is_empty() {
             Err(Error::InvalidInput {
                 message: "at least one column must be specified in an update operation".to_string(),
             })
         } else {
+            self.canonicalize_filter()?;
             self.parent.clone().update(self).await
         }
+    }
+
+    pub(crate) fn canonicalize_filter(&mut self) -> Result<()> {
+        self.filter = self
+            .filter
+            .take()
+            .map(|predicate| crate::expr::canonicalize_sql_predicate(&predicate))
+            .transpose()?;
+        Ok(())
     }
 }
 
 /// Internal implementation of the update logic
 pub(crate) async fn execute_update(
     table: &NativeTable,
-    update: UpdateBuilder,
+    mut update: UpdateBuilder,
 ) -> Result<UpdateResult> {
+    update.canonicalize_filter()?;
+    table.dataset.ensure_mutable()?;
+
     // 1. Snapshot the current dataset
-    let dataset = table.dataset.get().await?.clone();
+    let dataset = table.dataset.get().await?;
+    crate::materialized_view::ensure_not_a_view(&table.name, &dataset.schema().metadata, "update")?;
+    super::computed_columns::ensure_not_written(
+        &arrow_schema::Schema::from(dataset.schema()),
+        update.columns.iter().map(|(name, _)| name.as_str()),
+    )?;
 
     // 2. Initialize the Lance Core builder
-    let mut builder = LanceUpdateBuilder::new(Arc::new(dataset));
+    let mut builder = LanceUpdateBuilder::new(dataset);
 
     // 3. Apply the filter (WHERE clause)
     if let Some(predicate) = update.filter {
@@ -90,6 +117,11 @@ pub(crate) async fn execute_update(
     }
 
     // 4. Apply the columns (SET clause)
+    let written_columns = update
+        .columns
+        .iter()
+        .map(|(column, _)| column.clone())
+        .collect::<Vec<_>>();
     for (column, value) in update.columns {
         builder = builder.set(column, &value)?;
     }
@@ -97,16 +129,26 @@ pub(crate) async fn execute_update(
     // 5. Execute the operation (Write new files)
     let operation = builder.build()?;
     let res = operation.execute().await?;
+    let mut new_dataset = res.new_dataset.as_ref().clone();
+    if res.rows_updated > 0
+        && let Err(error) = super::freshness::preserve_function_freshness(
+            &mut new_dataset,
+            super::freshness::FunctionWrite::Update {
+                columns: &written_columns,
+            },
+        )
+        .await
+    {
+        log::warn!("update committed but Function freshness could not be preserved: {error}");
+    }
 
     // 6. Update the table's view of the latest version
-    table
-        .dataset
-        .set_latest(res.new_dataset.as_ref().clone())
-        .await;
+    let version = new_dataset.version().version;
+    table.dataset.update(new_dataset);
 
     Ok(UpdateResult {
         rows_updated: res.rows_updated,
-        version: res.new_dataset.version().version,
+        version,
     })
 }
 
@@ -116,10 +158,9 @@ mod tests {
     use crate::query::QueryBase;
     use crate::query::{ExecutableQuery, Select};
     use arrow_array::{
-        record_batch, Array, BooleanArray, Date32Array, FixedSizeListArray, Float32Array,
-        Float64Array, Int32Array, Int64Array, LargeStringArray, RecordBatch, RecordBatchIterator,
-        RecordBatchReader, StringArray, TimestampMillisecondArray, TimestampNanosecondArray,
-        UInt32Array,
+        Array, BooleanArray, Date32Array, FixedSizeListArray, Float32Array, Float64Array,
+        Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray,
+        TimestampMillisecondArray, TimestampNanosecondArray, UInt32Array, record_batch,
     };
     use arrow_data::ArrayDataBuilder;
     use arrow_schema::{ArrowError, DataType, Field, Schema, TimeUnit};
@@ -167,51 +208,46 @@ mod tests {
             ),
         ]));
 
-        let record_batch_iter = RecordBatchIterator::new(
-            vec![RecordBatch::try_new(
-                schema.clone(),
-                vec![
-                    Arc::new(Int32Array::from_iter_values(0..10)),
-                    Arc::new(Int64Array::from_iter_values(0..10)),
-                    Arc::new(UInt32Array::from_iter_values(0..10)),
-                    Arc::new(StringArray::from_iter_values(vec![
-                        "a", "b", "c", "d", "e", "f", "g", "h", "i", "j",
-                    ])),
-                    Arc::new(LargeStringArray::from_iter_values(vec![
-                        "a", "b", "c", "d", "e", "f", "g", "h", "i", "j",
-                    ])),
-                    Arc::new(Float32Array::from_iter_values((0..10).map(|i| i as f32))),
-                    Arc::new(Float64Array::from_iter_values((0..10).map(|i| i as f64))),
-                    Arc::new(Into::<BooleanArray>::into(vec![
-                        true, false, true, false, true, false, true, false, true, false,
-                    ])),
-                    Arc::new(Date32Array::from_iter_values(0..10)),
-                    Arc::new(TimestampNanosecondArray::from_iter_values(0..10)),
-                    Arc::new(TimestampMillisecondArray::from_iter_values(0..10)),
-                    Arc::new(
-                        create_fixed_size_list(
-                            Float32Array::from_iter_values((0..20).map(|i| i as f32)),
-                            2,
-                        )
-                        .unwrap(),
-                    ),
-                    Arc::new(
-                        create_fixed_size_list(
-                            Float64Array::from_iter_values((0..20).map(|i| i as f64)),
-                            2,
-                        )
-                        .unwrap(),
-                    ),
-                ],
-            )
-            .unwrap()]
-            .into_iter()
-            .map(Ok),
+        let batch = RecordBatch::try_new(
             schema.clone(),
-        );
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..10)),
+                Arc::new(Int64Array::from_iter_values(0..10)),
+                Arc::new(UInt32Array::from_iter_values(0..10)),
+                Arc::new(StringArray::from_iter_values(vec![
+                    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j",
+                ])),
+                Arc::new(LargeStringArray::from_iter_values(vec![
+                    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j",
+                ])),
+                Arc::new(Float32Array::from_iter_values((0..10).map(|i| i as f32))),
+                Arc::new(Float64Array::from_iter_values((0..10).map(|i| i as f64))),
+                Arc::new(Into::<BooleanArray>::into(vec![
+                    true, false, true, false, true, false, true, false, true, false,
+                ])),
+                Arc::new(Date32Array::from_iter_values(0..10)),
+                Arc::new(TimestampNanosecondArray::from_iter_values(0..10)),
+                Arc::new(TimestampMillisecondArray::from_iter_values(0..10)),
+                Arc::new(
+                    create_fixed_size_list(
+                        Float32Array::from_iter_values((0..20).map(|i| i as f32)),
+                        2,
+                    )
+                    .unwrap(),
+                ),
+                Arc::new(
+                    create_fixed_size_list(
+                        Float64Array::from_iter_values((0..20).map(|i| i as f64)),
+                        2,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
 
         let table = conn
-            .create_table("my_table", record_batch_iter)
+            .create_table("my_table", batch)
             .execute()
             .await
             .unwrap();
@@ -338,15 +374,13 @@ mod tests {
         Ok(FixedSizeListArray::from(data))
     }
 
-    fn make_test_batches() -> impl RecordBatchReader + Send + Sync + 'static {
+    fn make_test_batch() -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int32, false)]));
-        RecordBatchIterator::new(
-            vec![RecordBatch::try_new(
-                schema.clone(),
-                vec![Arc::new(Int32Array::from_iter_values(0..10))],
-            )],
-            schema,
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from_iter_values(0..10))],
         )
+        .unwrap()
     }
 
     #[tokio::test]
@@ -367,12 +401,8 @@ mod tests {
         )
         .unwrap();
 
-        let schema = batch.schema();
-        // need the iterator for create table
-        let record_batch_iter = RecordBatchIterator::new(vec![Ok(batch)], schema);
-
         let table = conn
-            .create_table("my_table", record_batch_iter)
+            .create_table("my_table", batch)
             .execute()
             .await
             .unwrap();
@@ -430,12 +460,47 @@ mod tests {
             .await
             .unwrap();
         let tbl = conn
-            .create_table("my_table", make_test_batches())
+            .create_table("my_table", make_test_batch())
             .execute()
             .await
             .unwrap();
         assert_eq!(1, tbl.count_rows(Some("i == 0".to_string())).await.unwrap());
         tbl.update().column("i", "i+1").execute().await.unwrap();
         assert_eq!(0, tbl.count_rows(Some("i == 0".to_string())).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn update_allows_function_inputs_but_protects_outputs() {
+        let table = crate::table::computed_columns::test_support::bound_table().await;
+        let result = table
+            .update()
+            .column("title", "'changed'")
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(result.rows_updated, 1);
+        assert_eq!(
+            table
+                .count_rows(Some("title = 'changed' AND search_text = 'a b'".into()))
+                .await
+                .unwrap(),
+            1
+        );
+        for column in ["search_text", "search_token_count"] {
+            let version = table.version().await.unwrap();
+            let err = table
+                .update()
+                .column("title", "'must not commit'")
+                .column(column, "NULL")
+                .execute()
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, crate::Error::InvalidInput { message }
+                if message.contains("is computed") && message.contains("cannot be written directly")),
+                "{column}: {err:?}"
+            );
+            assert_eq!(table.version().await.unwrap(), version);
+        }
     }
 }

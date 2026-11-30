@@ -1,6 +1,12 @@
 LanceDB is a database designed for retrieval, including vector, full-text, and hybrid search.
-It is a wrapper around Lance. There are two backends: local (in-process like SQLite) and
-remote (against LanceDB Cloud).
+It is a wrapper around Lance. There are two editions: LanceDB Embedded (in-process, like
+SQLite) and LanceDB Enterprise (a server cluster reached over HTTP).
+
+In user-facing text (docs, docstrings, error messages, examples), always say "Embedded"
+and "Enterprise". Don't say "local" or "remote" tables. ("LanceDB Cloud" means only the
+legacy hosted service, not Enterprise.) The code implements Enterprise in the `remote`
+module, the `remote` cargo feature, and `Remote*` types. Those names are internal and
+shouldn't leak into user-facing text.
 
 The core of LanceDB is written in Rust. There are bindings in Python, Typescript, and Java.
 
@@ -17,9 +23,36 @@ Common commands:
 * Run tests: `cargo test --quiet --features remote --tests`
 * Run specific test: `cargo test --quiet --features remote -p <package_name> --test <test_name>`
 * Lint: `cargo clippy --quiet --features remote --tests --examples`
-* Format: `cargo fmt --all`
+* Format Rust: `cargo fmt --all`
+* Use repository-defined Cargo profiles instead of ad hoc LTO overrides.
+* Use `release-with-debug` for benchmarks and profiling so optimized builds keep debug symbols without a rebuild.
+* Use `release-no-lto` only for local debugging, IO-bound benchmarks, or compile-time-sensitive performance investigation where LTO would not affect the measured bottleneck.
+* Format Python: `ruff format .`
+* Lint Python: `ruff check .`
+* Bootstrap Python dev env: `cd python && uv run --extra tests --extra dev maturin develop --extras tests,dev`
+* Run Python tests: `cd python && uv run --extra tests pytest python/tests -vv --durations=10 -m "not slow and not s3_test"`
+* Run specific Python test: `cd python && uv run --extra tests pytest python/tests/<test_file>.py::<test_name> -q`
 
-Before committing changes, run formatting.
+For Python validation, prefer the uv-managed environment declared by `python/uv.lock`.
+Do not treat system `python`, global `pytest`, or missing editable-install errors as
+final blockers; bootstrap or enter the uv environment instead. If `lancedb._lancedb`
+is missing or stale, or if Rust/PyO3 binding code changed, rebuild the Python
+extension with the bootstrap command above before running tests.
+
+Before committing changes, run formatting for every language you touched. At minimum:
+
+* Rust changes: run `cargo fmt --all`.
+* Python changes: run `ruff format .` and `ruff check .` from the repository root,
+  and run targeted tests through `cd python && uv run ...`.
+* TypeScript changes: run the relevant `pnpm` lint, format, build, and docs commands in `nodejs`.
+
+Before creating a PR, the exact value passed to `gh pr create --title` must follow
+Conventional Commits, such as `fix: support nested field paths in native index creation`
+or `feat(python): add dataset multiprocessing support`. Do not use a plain natural
+language summary like `Support nested field paths in native index creation` as the PR
+title. The semantic-release check uses the PR title and body as the merge commit message,
+so a non-conventional PR title will fail CI. After creating a PR, read the remote PR title
+back and fix it immediately if it is not conventional.
 
 ## Coding tips
 
@@ -45,9 +78,10 @@ Before committing changes, run formatting.
 ## Example plan: adding a new method on Table
 
 Adding a new method involves first adding it to the Rust core, then exposing it
-in the Python and TypeScript bindings. There are both local and remote tables.
-Remote tables are implemented via a HTTP API and require the `remote` cargo
-feature flag to be enabled. Python has both sync and async methods.
+in the Python and TypeScript bindings. Every method needs an Embedded and an
+Enterprise implementation. Enterprise tables are implemented via a HTTP API in the
+`remote` module and require the `remote` cargo feature flag to be enabled. Python
+has both sync and async methods.
 
 Rust core changes:
 
@@ -68,16 +102,45 @@ Python bindings changes:
     * Should use `LOOP.run()` to call the corresponding `AsyncTable` method.
 6. Add concrete sync method to `RemoteTable` class in `python/python/lancedb/remote/table.py`.
 7. Add unit test in `python/tests/test_table.py`.
+8. If you added a new public class or module-level function (not just a method on an
+   existing class), expose it in the API reference. See "Python API reference" below.
 
 TypeScript bindings changes:
 
 1. Add napi-rs method binding on `Table` in `nodejs/src/table.rs`.
-2. Run `npm run build` to generate TypeScript definitions.
-3. Add typescript method on abstract class `Table` in `nodejs/src/table.ts`.
-4. Add concrete method on `LocalTable` class in `nodejs/src/native_table.ts`.
-    * Note: despite the name, this class is also used for remote tables.
+2. Run `pnpm build` to generate TypeScript definitions.
+3. Add typescript method on abstract class `Table` in `nodejs/lancedb/table.ts`.
+4. Add concrete method on `LocalTable` class in `nodejs/lancedb/table.ts`.
+    * Note: despite the name, this class is also used for Enterprise tables.
 5. Add test in `nodejs/__test__/table.test.ts`.
-6. Run `npm run docs` to generate TypeScript documentation.
+6. Run `pnpm run docs` to generate TypeScript documentation.
+
+## Python API reference
+
+`docs/src/python/python.md` is the entire Python API reference. It is maintained by
+hand, and anything not listed there is not rendered at all, so new public classes and
+module-level functions have to be added explicitly. How depends on the module:
+
+* `lancedb.index`, `lancedb.embeddings`, `lancedb.remote`, and `lancedb.rerankers` are
+  rendered by a single directive each, driven by the module's `__all__`. Add the new
+  name to `__all__` and it appears; forget, and it is silently omitted.
+* Everything else (`lancedb`, `lancedb.table`, `lancedb.query`, `lancedb.db`, ...) is
+  listed symbol by symbol. Add a `::: lancedb.<module>.<Name>` line to the matching
+  section, and remember that the page separates synchronous and asynchronous APIs.
+
+Deliberately undocumented: concrete implementations reached through an abstract base
+(`LanceTable`, `LanceDBConnection`, `RemoteDBConnection`), query base classes already
+covered by `inherited_members`, and internal helpers.
+
+Cross-references in docstrings use mkdocstrings syntax, `[text][lancedb.table.Table]`.
+Plain relative links such as `[Table](Table)` do not resolve. To check your work:
+
+```shell
+pip install -r docs/requirements.txt
+cd docs && PYTHONPATH=. mkdocs build
+```
+
+The docs site only builds on pushes to `main`, so this is not covered by PR CI.
 
 ## Review Guidelines
 
@@ -99,3 +162,17 @@ Please consider the following when reviewing code contributions.
 ### Documentation
 * New features must include updates to the rust documentation comments. Link to
   relevant structs and methods to increase the value of documentation.
+* User guides (`docs/web`) are evergreen: document only the current API. Don't add
+  migration tables or deprecation notices there. Mark deprecated APIs in their
+  docstrings, which feed the API reference.
+
+### Breaking changes and deprecation
+* Prefer deprecating over removing a released public API. When the new name differs
+  from the old one, keep the old one as a deprecated alias (`#[deprecated]` in Rust,
+  `DeprecationWarning` in Python, `@deprecated` in TypeScript), with a test that it
+  still works.
+* Don't reuse a released public name for something with a different meaning. Callers
+  get a confusing error instead of a deprecation warning.
+* For a breaking change, add `!` to the PR title and start the PR body with a
+  `BREAKING CHANGE:` paragraph covering the new behavior, the old behavior, and how to
+  migrate. Release notes are generated from it.
