@@ -189,6 +189,42 @@ def test_create_trusts_its_own_config(tmp_path):
     assert restored.trust_remote_code is True
 
 
+def test_create_trusts_its_config_under_every_alias(monkeypatch, tmp_path):
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_functions", registry._functions.copy())
+
+    class TwoNames(TextEmbeddingFunction):
+        name: str = "default"
+
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts):
+            return [[1.0, 2.0] for _ in texts]
+
+    registry.register("first-name")(TwoNames)
+    registry.register("second-name")(TwoNames)
+
+    for alias in ("first-name", "second-name"):
+        func = registry.get(alias).create(name="custom")
+        db = lancedb.connect(tmp_path / alias)
+        table = db.create_table(
+            "t",
+            data=[{"text": "hello"}],
+            embedding_functions=[
+                EmbeddingFunctionConfig(
+                    source_column="text", vector_column="vector", function=func
+                )
+            ],
+        )
+        assert table.to_arrow()["vector"].to_pylist() == [[1.0, 2.0]]
+
+        table = db.open_table("t")
+        assert isinstance(table.embedding_functions["vector"].function, TwoNames)
+        table.add([{"text": "goodbye"}])
+        assert table.count_rows() == 2
+
+
 def test_create_trusts_only_the_revision_it_selected():
     # Anyone can push a PR ref to a Hugging Face repo, so trusting a model's
     # default branch must not extend to its other revisions.

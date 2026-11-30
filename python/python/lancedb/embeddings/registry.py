@@ -411,10 +411,13 @@ class EmbeddingFunctionRegistry:
         self._allowed_remote_code.update(func.loaded_models())
         for url in func.endpoints():
             self.allow_endpoint(url)
-        name = next(
-            (k for k, cls in self._functions.items() if cls is type(func)), None
-        )
-        if name is not None and name not in self._safe_to_restore:
+        # Trust the name function_to_metadata writes, since a class registered
+        # under several aliases is restored by that one.
+        name = _registered_name(func)
+        if (
+            self._functions.get(name) is type(func)
+            and name not in self._safe_to_restore
+        ):
             self._trusted_configs.add((name, _canonical_config(func._original_args)))
 
     def function_to_metadata(self, conf: "EmbeddingFunctionConfig"):
@@ -426,9 +429,7 @@ class EmbeddingFunctionRegistry:
         if isinstance(func, UntrustedEmbeddingFunction):
             name = func.function_name
         else:
-            name = getattr(
-                func, "__embedding_function_registry_alias__", func.__class__.__name__
-            )
+            name = _registered_name(func)
         json_data = func.safe_model_dump()
         return {
             "name": name,
@@ -553,6 +554,12 @@ def _is_trusted_function(func) -> bool:
     func = inspect.unwrap(getattr(func, "__func__", func))
     module = getattr(func, "__module__", None) or ""
     return module.split(".")[0] in _TRUSTED_VALIDATOR_MODULES
+
+
+def _registered_name(func: EmbeddingFunction) -> str:
+    return getattr(
+        func, "__embedding_function_registry_alias__", func.__class__.__name__
+    )
 
 
 def _canonical_config(args: dict) -> str:
