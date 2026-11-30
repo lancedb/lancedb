@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
+import asyncio
 import contextlib
 import inspect
 import pickle
@@ -434,6 +435,63 @@ async def test_create_table_from_iterator_async(mem_db_async: lancedb.AsyncConne
 
     table = await mem_db_async.create_table("test", data=gen_data())
     assert await table.count_rows() == 10
+
+
+@pytest.mark.asyncio
+async def test_create_table_empty_vector_column_async(
+    mem_db_async: lancedb.AsyncConnection,
+):
+    # A zero-row list column named like a vector leaves nothing to infer the
+    # dimension from; create_table used to hang instead of returning.
+    data = pa.table(
+        {
+            "id": pa.array([], type=pa.int64()),
+            "vector": pa.array([], type=pa.list_(pa.float32())),
+        }
+    )
+
+    table = await asyncio.wait_for(
+        mem_db_async.create_table("test", data=data), timeout=10
+    )
+
+    assert await table.count_rows() == 0
+    assert await table.schema() == data.schema
+
+
+@pytest.mark.parametrize(
+    "batches",
+    [
+        [[{"id": 1, "text": "foo"}], [{"id": "two", "text": "bar"}]],
+        [[{"id": 1, "text": "foo"}], [{"id": [2], "text": "bar"}]],
+        [[{"id": 1, "text": "foo"}], [{"id": 2, "text": "bar", "extra": 0}]],
+        [
+            pd.DataFrame({"id": [1], "text": ["foo"]}),
+            pd.DataFrame({"id": ["two"], "text": ["bar"]}),
+        ],
+    ],
+    ids=["invalid_cast", "unsupported_cast", "extra_column", "dataframes"],
+)
+def test_create_table_from_iterator_with_mismatched_batches(
+    mem_db: lancedb.DBConnection, batches
+):
+    with pytest.raises(
+        RuntimeError, match="does not match the schema of other batches"
+    ):
+        mem_db.create_table("test", data=iter(batches))
+
+
+def test_create_table_from_iterator_with_mismatched_list_width(
+    mem_db: lancedb.DBConnection,
+):
+    batches = [
+        pa.table({"v": pa.array([[1, 2]], type=pa.list_(pa.int64(), 2))}),
+        pa.table({"v": pa.array([[1, 2, 3]], type=pa.list_(pa.int64(), 3))}),
+    ]
+    with pytest.raises(RuntimeError) as exc_info:
+        mem_db.create_table("test", data=iter(batches))
+    expected, _, actual = str(exc_info.value).partition("Got:")
+    assert "v: fixed_size_list<item: int64>[2]" in expected
+    assert "v: fixed_size_list<item: int64>[3]" in actual
 
 
 def test_create_exist_ok_mode(tmp_db: lancedb.DBConnection):

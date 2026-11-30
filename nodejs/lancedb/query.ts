@@ -378,9 +378,18 @@ export class QueryBase<
     blobContext?: QueryBlobContext,
   ) {
     if (inner !== undefined) {
-      this.inner = inner;
+      this.setInner(inner);
     }
     this.blobContext = blobContext;
+  }
+
+  private setInner(inner: NativeQueryType | Promise<NativeQueryType>): void {
+    this.inner = inner;
+    if (inner instanceof Promise) {
+      // Preparation can fail before a terminal call. Keep the original
+      // rejection available to that call without leaving it unhandled.
+      void inner.catch(() => undefined);
+    }
   }
 
   // call a function on the inner (either a promise or the actual object)
@@ -389,10 +398,12 @@ export class QueryBase<
    */
   protected doCall(fn: (inner: NativeQueryType) => void) {
     if (this.inner instanceof Promise) {
-      this.inner = this.inner.then((inner) => {
-        fn(inner);
-        return inner;
-      });
+      this.setInner(
+        this.inner.then((inner) => {
+          fn(inner);
+          return inner;
+        }),
+      );
     } else {
       fn(this.inner);
     }

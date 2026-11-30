@@ -15,6 +15,9 @@ from .registry import register
 from .utils import TEXT, api_key_not_found_help
 
 EMBEDDING_BATCH_SIZE = 100
+# Only the full 3072-dimensional output of gemini-embedding-001 is returned
+# L2-normalized by the API; truncated outputs have to be normalized by the caller.
+FULL_EMBEDDING_DIMS = 3072
 
 
 @register("gemini-text")
@@ -58,6 +61,11 @@ class GeminiText(TextEmbeddingFunction):
         Sets the task type for the queries.
     source_task_type : str, default "retrieval_document"
         Sets the task type for ingestion.
+    normalize : bool, default False
+        L2-normalize gemini-embedding-001 outputs with fewer than 3072
+        dimensions, which the API does not return normalized. The setting is
+        saved with the table. Enable it for new tables only: existing rows
+        are not rewritten.
 
     Examples
     --------
@@ -85,6 +93,7 @@ class GeminiText(TextEmbeddingFunction):
     dim: Optional[int] = None
     query_task_type: str = "retrieval_query"
     source_task_type: str = "retrieval_document"
+    normalize: bool = False
 
     model_config = ConfigDict(ignored_types=(cached_property,))
 
@@ -120,20 +129,14 @@ class GeminiText(TextEmbeddingFunction):
         task_type = kwargs.get("task_type")
 
         # Build content objects for embed_content
-        contents = []
-        for text in texts:
-            if task_type == "retrieval_document":
-                # Provide a title for retrieval_document task
-                contents.append(
-                    {"parts": [{"text": "Embedding of a document"}, {"text": text}]}
-                )
-            else:
-                contents.append({"parts": [{"text": text}]})
+        contents = [{"parts": [{"text": text}]} for text in texts]
 
         # Build config
         config_kwargs = {"output_dimensionality": self.ndims()}
         if task_type:
             config_kwargs["task_type"] = task_type.upper()  # API expects uppercase
+            if task_type.lower() == "retrieval_document":
+                config_kwargs["title"] = kwargs.get("title", "Embedding of a document")
 
         config = types.EmbedContentConfig(**config_kwargs) if config_kwargs else None
 
@@ -148,7 +151,19 @@ class GeminiText(TextEmbeddingFunction):
             )
             embeddings.extend([np.array(e.values) for e in response.embeddings])
 
+        if (
+            self.normalize
+            and self.name.removeprefix("models/") == "gemini-embedding-001"
+            and self.ndims() < FULL_EMBEDDING_DIMS
+        ):
+            embeddings = [self._l2_normalize(e) for e in embeddings]
+
         return embeddings
+
+    @staticmethod
+    def _l2_normalize(vector: np.ndarray) -> np.ndarray:
+        norm = np.linalg.norm(vector)
+        return vector / norm if norm > 0 else vector
 
     @cached_property
     def client(self):

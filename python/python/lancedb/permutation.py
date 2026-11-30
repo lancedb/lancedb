@@ -3,6 +3,7 @@
 
 import copy
 import json
+import operator
 import os
 
 from deprecation import deprecated
@@ -1244,7 +1245,20 @@ class Permutation:
         Rename the given columns in the permutation
 
         If any of the columns do not exist then an error will be raised
-        If any of the new names already exist then an error will be raised
+        If any of the new names already exist then an error will be raised, unless
+        that name is itself renamed by the same call
+
+        The map is applied as one rename, so a name freed by the same call can be
+        reused: ``rename_columns({"a": "b", "b": "c"})`` yields ``b`` and ``c``
+        rather than failing because ``b`` still exists part-way through.
+
+        Every key must name a column that exists in the input selection. A name
+        created by another entry in the same map is not a valid source:
+        ``rename_columns({"a": "x", "x": "y"})`` raises when ``x`` is absent from
+        the input. Use successive ``rename_column`` calls for ordered renames:
+        ``rename_column("a", "x")`` then ``rename_column("x", "y")``.
+
+        An empty map returns this permutation unchanged.
 
         Note: this does not actually modify the underlying dataset.  It only changes
         the name of the column that is visible from this permutation.  This is a
@@ -1252,11 +1266,30 @@ class Permutation:
         No data will be copied.
         """
         assert column_map is not None, "column_map is required"
+        if not column_map:
+            # Rebuilding the selection would copy the permutation and drop the
+            # version it is pinned to, so a map that renames nothing is a no-op.
+            return self
 
-        new_permutation = self
+        new_selection = {}
+        occupied = {name for name in self.selection if name not in column_map}
         for old_name, new_name in column_map.items():
-            new_permutation = new_permutation.rename_column(old_name, new_name)
-        return new_permutation
+            if old_name is None or new_name is None:
+                raise ValueError("Cannot rename a column to or from `None`")
+            if old_name not in self.selection:
+                raise ValueError(
+                    f"Cannot rename column `{old_name}` because it does not exist"
+                )
+            if new_name in occupied:
+                raise ValueError(
+                    f"Cannot rename column `{old_name}` to `{new_name}` because a "
+                    "column with that name already exists"
+                )
+            occupied.add(new_name)
+
+        for name, value in self.selection.items():
+            new_selection[column_map.get(name, name)] = value
+        return self._with_selection(new_selection)
 
     def select_columns(self, columns: list[str]) -> "Permutation":
         """
@@ -1301,9 +1334,12 @@ class Permutation:
         """
         Iterate over the permutation in batches
 
-        If skip_last_batch is True, the last batch will be skipped if it is not a
-        multiple of batch_size.
+        Every batch except the last one has exactly batch_size rows. If
+        skip_last_batch is True, the last batch will be skipped if it has fewer
+        than batch_size rows.
         """
+        if batch_size <= 0:
+            raise ValueError("batch_size must be greater than 0")
         self._ensure_open()
 
         async def get_iter():
@@ -1314,13 +1350,15 @@ class Permutation:
         async def get_next():
             return await async_iter.__anext__()
 
-        try:
-            while True:
-                batch = LOOP.run(get_next())
-                if batch.num_rows == batch_size or not skip_last_batch:
-                    yield self.transform_fn(batch)
-        except StopAsyncIteration:
-            return
+        def reader_batches():
+            try:
+                while True:
+                    yield LOOP.run(get_next())
+            except StopAsyncIteration:
+                return
+
+        for batch in _rebatch(reader_batches(), batch_size, skip_last_batch):
+            yield self.transform_fn(batch)
 
     def with_format(
         self,
@@ -1470,9 +1508,11 @@ class Permutation:
         returned dict is not merged into the row: return every column to keep.
 
         A mapped permutation always yields a list of dicts (one per row) for each
-        batch, which is the same shape as the default "python" format.  ``batched``
-        only controls what ``fn`` receives.  Rows keep their position, so a callback
-        cannot add, drop, or reorder rows.
+        batch, which is the same shape as the default "python" format.  An integer
+        index unwraps that list and returns the one dict.  ``take_offsets`` and
+        ``__getitems__`` still return the list.  ``batched`` only controls what
+        ``fn`` receives.  Rows keep their position, so a callback cannot add, drop,
+        or reorder rows.
 
         Since ``map`` decides the output format it cannot be combined with
         [with_format][lancedb.permutation.Permutation.with_format] or
@@ -1548,7 +1588,12 @@ class Permutation:
 
         The returned value is passed through the permutation's current transform,
         so `with_format`, `with_transform`, and `map` affect this method in the
-        same way they affect iteration.
+        same way they affect iteration. Offsets are positions in the current
+        permutation, including any `with_skip` or `with_take` window, for both an
+        identity permutation and one backed by a permutation table. An offset
+        outside that window raises an error. The batch is returned as-is,
+        including a one-element list. For a single row, use
+        [__getitem__][lancedb.permutation.Permutation.__getitem__].
         """
         self._ensure_open()
 
@@ -1560,13 +1605,57 @@ class Permutation:
 
     def __getitem__(self, index: int) -> Any:
         """
-        Returns a single row from the permutation by offset
+        Return the row at `index`.
+
+        `index` follows Python sequence indexing. `0` is the first row and a
+        negative value counts from the end. An index past either end raises
+        `IndexError`. A non-integer, such as a slice or a list, raises
+        `TypeError`.
+
+        The row is read with
+        [take_offsets][lancedb.permutation.Permutation.take_offsets] and passed
+        through the current transform
+        ([with_format][lancedb.permutation.Permutation.with_format],
+        [with_transform][lancedb.permutation.Permutation.with_transform], or
+        [map][lancedb.permutation.Permutation.map]).
+
+        A transform that returns a `list` is treated as one item per row, and
+        this method returns that single item. The default `"python"` format and
+        [map][lancedb.permutation.Permutation.map] therefore return one `dict`.
+        `"torch"` returns one per-row dict of tensors and `"torch_row"` returns
+        one tensor. If the list length is not one, the list is returned
+        unchanged. That keeps a custom transform which does not emit one value
+        per row intact.
+
+        Every other return type is returned as the transform produced it, for
+        the one requested row. `"arrow"` stays a one-row RecordBatch.
+        `"pandas"` and `"polars"` stay one-row frames. `"numpy"` stays a
+        one-row ndarray. `"python_col"`, `"torch_dict"`, and `"torch_col"`
+        stay a dict or tensor covering that single row.
+
+        [__getitems__][lancedb.permutation.Permutation.__getitems__] and
+        `take_offsets` still return the transformed batch. A list-producing
+        transform stays a list there, including when only one offset is
+        requested, and negative offsets are not accepted.
         """
-        return self.take_offsets([index])
+        resolved = operator.index(index)
+        length = len(self)
+        if resolved < 0:
+            resolved += length
+        if resolved < 0 or resolved >= length:
+            raise IndexError(f"permutation index {index} is out of range")
+
+        result = self.take_offsets([resolved])
+        if isinstance(result, list) and len(result) == 1:
+            return result[0]
+        return result
 
     def __getitems__(self, indices: list[int]) -> Any:
         """
-        Returns rows from the permutation by offset
+        Return rows for `indices` as one transformed batch.
+
+        Unlike [__getitem__][lancedb.permutation.Permutation.__getitem__], this
+        does not unwrap a one-element list into a single row.
         """
         return self.take_offsets(indices)
 
@@ -1636,3 +1725,50 @@ class Permutation:
         Repeat the permutation `times` times
         """
         raise Exception("with_repeat is not yet implemented")
+
+
+def _rebatch(
+    batches: Iterator[pa.RecordBatch], batch_size: int, skip_last_batch: bool = False
+) -> Iterator[pa.RecordBatch]:
+    """Regroup batches so every batch except the last has batch_size rows.
+
+    The permutation reader only bounds batches by batch_size; a filtered
+    split read can yield short batches before the end of the stream. With
+    skip_last_batch, a final batch shorter than batch_size is dropped
+    without being built.
+    """
+    if batch_size <= 0:
+        raise ValueError("batch_size must be greater than 0")
+    pending: list[pa.RecordBatch] = []
+    pending_rows = 0
+    for batch in batches:
+        if batch.num_rows == 0:
+            continue
+        if not pending and batch.num_rows == batch_size:
+            yield batch
+            continue
+        pending.append(batch)
+        pending_rows += batch.num_rows
+        if pending_rows < batch_size:
+            continue
+        table = pa.Table.from_batches(pending)
+        offset = 0
+        while pending_rows - offset >= batch_size:
+            yield _single_batch(table.slice(offset, batch_size))
+            offset += batch_size
+        rest = table.slice(offset)
+        pending = rest.to_batches() if rest.num_rows else []
+        pending_rows = rest.num_rows
+    if pending_rows and not skip_last_batch:
+        yield _single_batch(pa.Table.from_batches(pending))
+
+
+def _single_batch(table: pa.Table) -> pa.RecordBatch:
+    batches = table.combine_chunks().to_batches()
+    if len(batches) != 1 or batches[0].num_rows != table.num_rows:
+        raise ValueError(
+            f"A batch of {table.num_rows} rows cannot be represented as a single "
+            "Arrow record batch (column data exceeds Arrow's size limits); "
+            "use a smaller batch_size"
+        )
+    return batches[0]
