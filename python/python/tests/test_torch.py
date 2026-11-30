@@ -191,6 +191,31 @@ class _DatasetHoldingConnectionAndTable(torch.utils.data.Dataset):
         return row
 
 
+def test_tbl_to_tensor_record_batch():
+    batch = pa.record_batch({"id": [1, 2], "label": [3, 4]}).slice(1)
+    expected = torch.tensor([[2], [4]])
+
+    assert torch.equal(tbl_to_tensor(batch), expected)
+    assert torch.equal(tbl_to_tensor(pa.Table.from_batches([batch])), expected)
+
+
+def test_tbl_to_tensor_empty_table():
+    schema = pa.schema([("x", pa.float32()), ("y", pa.float32())])
+    table = pa.Table.from_batches([], schema=schema)
+
+    tensor = tbl_to_tensor(table)
+
+    assert tensor.shape == (2, 0)
+    assert tensor.dtype == torch.float32
+
+
+def test_tbl_to_tensor_rejects_multiple_chunks():
+    table = pa.table({"id": pa.chunked_array([[1], [2]])})
+
+    with pytest.raises(Exception, match="one-chunk table"):
+        tbl_to_tensor(table)
+
+
 def test_table_dataloader(mem_db):
     table = mem_db.create_table("test_table", pa.table({"a": range(1000)}))
     dataloader = torch.utils.data.DataLoader(

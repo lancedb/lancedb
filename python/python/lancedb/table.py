@@ -11,7 +11,7 @@ import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from functools import cached_property
 from typing import (
     TYPE_CHECKING,
@@ -35,7 +35,7 @@ from urllib.parse import urlparse
 from lancedb.scannable import _hf_batches, _register_optional_converters, to_scannable
 
 from . import __version__
-from ._lancedb import FunctionColumnStatus, _parse_field_path
+from ._lancedb import FunctionColumnStatus, _parse_field_path, _uses_sql_subquery_filter
 from ._blob import (
     BlobFile,
     _normalize_blob_descriptor,
@@ -145,7 +145,8 @@ def _should_push_down_query_table(
 def _requires_local_namespace_execution(query: Query) -> bool:
     # The namespace QueryTable request does not support these query options.
     return (
-        query.take_offsets is not None
+        (isinstance(query.filter, str) and _uses_sql_subquery_filter(query.filter))
+        or query.take_offsets is not None
         or query.take_row_ids is not None
         or query.search_effort is not None
         or query.approx_mode is not None
@@ -669,11 +670,11 @@ def _iterator_to_reader(
             if table.schema != schema:
                 try:
                     table = table.cast(schema)
-                except pa.lib.ArrowInvalid:
+                except (ValueError, pa.ArrowNotImplementedError, pa.ArrowTypeError):
                     raise ValueError(
                         f"Input iterator yielded a batch with schema that "
                         f"does not match the schema of other batches.\n"
-                        f"Expected:\n{schema}\nGot:\n{batch.schema}"
+                        f"Expected:\n{schema}\nGot:\n{table.schema}"
                     )
             yield from table.to_batches()
 
@@ -788,6 +789,47 @@ def _cast_to_target_schema(
                 )
 
     return pa.RecordBatchReader.from_batches(reordered_schema, gen())
+
+
+_PRIMARY_KEY_METADATA_KEYS = (
+    b"lance-schema:unenforced-primary-key",
+    b"lance-schema:unenforced-primary-key:position",
+)
+
+
+def _drop_nullable_primary_key(reader: pa.RecordBatchReader) -> pa.RecordBatchReader:
+    """Remove the table's primary key markers from source fields that allow nulls.
+
+    Casting to the table schema copies the table's field metadata but keeps the
+    source's nullability, and Lance rejects a schema with a nullable primary key.
+    merge_insert reads the key from the table, and the write still rejects null
+    keys.
+    """
+    schema = pa.schema(
+        [_drop_primary_key(field, False) for field in reader.schema],
+        metadata=reader.schema.metadata,
+    )
+    if schema.equals(reader.schema, check_metadata=True):
+        return reader
+    return pa.RecordBatchReader.from_batches(
+        schema,
+        (pa.RecordBatch.from_arrays(batch.columns, schema=schema) for batch in reader),
+    )
+
+
+def _drop_primary_key(field: pa.Field, nullable_ancestor: bool) -> pa.Field:
+    nullable = nullable_ancestor or field.nullable
+    if pa.types.is_struct(field.type):
+        field = field.with_type(
+            pa.struct([_drop_primary_key(child, nullable) for child in field.type])
+        )
+    metadata = field.metadata or {}
+    if nullable and any(key in metadata for key in _PRIMARY_KEY_METADATA_KEYS):
+        kept = {
+            k: v for k, v in metadata.items() if k not in _PRIMARY_KEY_METADATA_KEYS
+        }
+        field = field.with_metadata(kept) if kept else field.remove_metadata()
+    return field
 
 
 def _preserve_blob_v2_fields(
@@ -1409,6 +1451,7 @@ def _append_vector_columns(
     if not functions:
         return reader
 
+    target_schema = schema
     fields = list(reader.schema)
     for vector_column, conf in functions.items():
         if vector_column not in reader.schema.names:
@@ -1434,7 +1477,19 @@ def _append_vector_columns(
                     # _handle_bad_vectors can process them according to the
                     # on_bad_vectors policy instead of crashing when PyArrow
                     # tries to cast them into a fixed-size list array.
-                    expected_ndims = conf.function.ndims()
+                    # A fixed-size column already records the width, so only ask
+                    # the function when it doesn't. Tables can use models whose
+                    # dimension the function doesn't know.
+                    field = schema.field(vector_column)
+                    if (
+                        target_schema is not None
+                        and vector_column in target_schema.names
+                    ):
+                        field = target_schema.field(vector_column)
+                    if pa.types.is_fixed_size_list(field.type):
+                        expected_ndims = field.type.list_size
+                    else:
+                        expected_ndims = conf.function.ndims()
                     col_data = [
                         v if v is not None and len(v) == expected_ndims else None
                         for v in col_data
@@ -1598,7 +1653,11 @@ class Table(ABC):
         raise NotImplementedError("branches is not supported for this table type")
 
     def current_branch(self) -> Optional[str]:
-        """The branch this table handle is scoped to, or ``None`` for ``main``."""
+        """The branch of the visible snapshot, or ``None`` for ``main``.
+
+        During Embedded tag time travel, this can differ from the original
+        branch that ``checkout_latest()`` returns to.
+        """
         raise NotImplementedError("current_branch is not supported for this table type")
 
     def delta(
@@ -2256,6 +2315,11 @@ class Table(ABC):
 
         Use [list_indices][lancedb.table.Table.list_indices] to find the names of
         the indices.
+
+        Remote tables reject empty names, ``.`` and ``..`` to prevent URL path
+        normalization. Existing indices named ``.`` or ``..`` require server-side
+        cleanup on managed tables, or a native connection with direct access to
+        the dataset. Other existing and generated names remain addressable.
         """
         raise NotImplementedError("drop_index is not supported for this table type")
 
@@ -2887,11 +2951,11 @@ class Table(ABC):
         ``table.take_offsets(offsets, with_row_id=True)`` first and pass the
         resulting ``_rowid`` values.
 
-        On Enterprise clusters that enable direct Blob reads, large values and
-        ranges may be fetched from short-lived object-store URLs. The client then
-        needs network access to the object-store endpoint, including private
-        endpoint routing, DNS, TLS trust and egress rules, in addition to the
-        LanceDB endpoint. Small reads stay on the LanceDB proxy.
+        On Enterprise clusters that enable direct Blob reads, eligible Blob V2
+        values of at least 32 MiB may use short-lived object-store URLs.
+        Smaller values go through LanceDB. Direct reads also require
+        network access to the object store, including endpoint routing, DNS,
+        TLS trust, and egress rules.
         Blobs inside lists cannot be fetched by row id yet.
 
         LanceDB Enterprise limits each request to 1024 row IDs and 64 MiB of blob
@@ -2926,11 +2990,11 @@ class Table(ABC):
         One missing or deleted row ID rejects the entire batch; no partial
         results are returned.
 
-        On Enterprise clusters that enable direct Blob reads, large values and
-        ranges may be fetched from short-lived object-store URLs. The client then
-        needs network access to the object-store endpoint, including private
-        endpoint routing, DNS, TLS trust and egress rules, in addition to the
-        LanceDB endpoint. Small reads stay on the LanceDB proxy.
+        On Enterprise clusters that enable direct Blob reads, eligible Blob V2
+        ranges of at least 32 MiB may use short-lived object-store URLs.
+        Smaller ranges go through LanceDB. Direct reads also require
+        network access to the object store, including endpoint routing, DNS,
+        TLS trust, and egress rules.
         Row IDs can be obtained from a query with ``with_row_id(True)``.
         LanceDB Enterprise uses the batched endpoint when the server advertises
         support, partitioning at 1024 ranges and 64 MiB, including individual
@@ -2959,11 +3023,11 @@ class Table(ABC):
         ``buffer_size`` controls sequential read-ahead in bytes (default 512 KiB).
         Set it to 0 for sparse reads. Explicit range reads bypass this buffer.
 
-        On Enterprise clusters that enable direct Blob reads, large values and
-        ranges may be fetched from short-lived object-store URLs. The client then
-        needs network access to the object-store endpoint, including private
-        endpoint routing, DNS, TLS trust and egress rules, in addition to the
-        LanceDB endpoint. Small reads stay on the LanceDB proxy.
+        On Enterprise clusters that enable direct Blob reads, eligible Blob V2
+        reads of at least 32 MiB may use short-lived object-store URLs.
+        Smaller reads go through LanceDB. Direct reads also require
+        network access to the object store, including endpoint routing, DNS,
+        TLS trust, and egress rules.
         ``_rowid`` values stay valid after compaction when the table has stable
         row ids.
         One missing or deleted row ID rejects the entire batch; no partial
@@ -3411,6 +3475,10 @@ class Table(ABC):
         """
         List all indices that have been created with
         [Table.create_index][lancedb.table.Table.create_index]
+
+        On older Enterprise servers, this method omits indices named ``.``,
+        ``..`` or the empty string because their statistics cannot be requested
+        safely.
 
         On LanceDB Enterprise tables, an index whose build hasn't finished may
         be missing (vector indices) or listed with 0 indexed rows (scalar and
@@ -4231,7 +4299,7 @@ class Table(ABC):
         """
 
     @abstractmethod
-    def checkout(self, version: Union[int, str]):
+    def checkout(self, version: Union[int, str, datetime]):
         """
         Checks out a specific version of the Table
 
@@ -4239,19 +4307,59 @@ class Table(ABC):
         version. As a consequence, calling this method will disable any read consistency
         interval that was previously set.
 
+        In LanceDB Embedded, a tag can select a read-only snapshot on another
+        branch. `checkout_latest()` returns to this handle's original branch.
+        Restoring a snapshot from another branch raises `ValueError` before writing.
+        Use [branches.checkout()][lancedb.table.Branches.checkout] to open a
+        handle on that branch before restoring its tag.
+
         This is a read-only operation that turns the table into a sort of "view"
         or "detached head".  Other table instances will not be affected.  To make the
-        change permanent you can use the `[Self::restore]` method.
+        change permanent you can use [restore][lancedb.table.Table.restore].
 
         Any operation that modifies the table will fail while the table is in a checked
         out state. To return the table to a normal state use
-        `[Self::checkout_latest]`.
+        [checkout_latest][lancedb.table.Table.checkout_latest].
+
+        For Enterprise tables, a tag must belong to this handle's current branch.
+        To read a tag on another branch, first obtain that branch's handle with
+        `table.branches.checkout("branch_name")`, then call `checkout(tag)` on
+        that handle. A tag on another branch raises an error without changing
+        the current selection.
 
         Parameters
         ----------
-        version: int | str,
-            The version to check out. A version number (`int`) or a tag
-            (`str`) can be provided.
+        version: int | str | datetime
+            A version number, tag, or timestamp. For a timestamp, checkout uses
+            the commit times reported by the backend in this branch's version
+            history. It selects the highest retained version whose reported
+            time is at or before the cutoff. A naive datetime uses the
+            system's local time zone.
+
+            Some Enterprise servers report commit times in whole milliseconds.
+            A commit later in the same millisecond as the cutoff can qualify.
+            To reproduce a report exactly, record each input table's branch
+            and version number after checkout. Reopen each table with
+            `db.open_table(name, branch=branch, version=version)` on later runs.
+
+        Raises
+        ------
+        ValueError
+            If no retained version exists at or before the timestamp.
+
+        Examples
+        --------
+        Capture a cutoff before opening the tables needed for a report.
+
+        ```python
+        from datetime import datetime, timezone
+
+        cutoff = datetime.now(timezone.utc)
+        orders = db.open_table("orders")
+        items = db.open_table("items")
+        orders.checkout(cutoff)
+        items.checkout(cutoff)
+        ```
         """
 
     @abstractmethod
@@ -4270,6 +4378,10 @@ class Table(ABC):
 
         This creates a new version where the data is equivalent to the
         specified previous version. Data is not copied (as of python-v0.2.1).
+
+        In LanceDB Embedded, a snapshot on another branch cannot be restored
+        through this handle. Open that branch with `branches.checkout()` first;
+        an ambiguous cross-branch restore raises `ValueError` before writing.
 
         Parameters
         ----------
@@ -4519,10 +4631,19 @@ class LanceTable(Table):
         )
 
         version = state["checkout_version"]
-        if state["branch"] is not None:
-            table = table.branches.checkout(state["branch"], version)
-        elif version is not None:
-            table.checkout(version)
+        # Older pickle states recorded only the visible snapshot branch.
+        tracking_branch = state.get("tracking_branch", state["branch"])
+        if tracking_branch is not None:
+            table = table.branches.checkout(tracking_branch)
+        if version is not None:
+            LOOP.run(table._table._checkout_snapshot(state["branch"], version))
+            table._branch = state["branch"]
+            table._checkout_version = version
+        # Apply after checkout so a foreign snapshot remains readable even if
+        # the original branch was replaced while the handle was serialized.
+        identifier = state.get("tracking_branch_identifier")
+        if identifier is not None:
+            LOOP.run(table._table._set_tracking_branch_identifier(identifier))
         return table
 
     def __getstate__(self) -> dict[str, Any]:
@@ -4541,9 +4662,8 @@ class LanceTable(Table):
 
     def _reopen_state(self) -> dict[str, Any]:
         """Arguments for ``_open_from_pickle_state``, minus the connection."""
-        # The native handle is authoritative: a tag checkout can move this
-        # wrapper onto another branch, so never trust the branch captured at
-        # construction time.
+        # Preserve the snapshot branch separately from the branch that
+        # checkout_latest() reattaches to after cross-branch time travel.
         self._branch = self.current_branch()
         return {
             "name": self.name,
@@ -4558,6 +4678,10 @@ class LanceTable(Table):
             "pushdown_operations": set(self._pushdown_operations),
             "route_pushdown_to_rust": self._route_pushdown_to_rust,
             "branch": self._branch,
+            "tracking_branch": self._table._inner._tracking_branch(),
+            "tracking_branch_identifier": LOOP.run(
+                self._table._tracking_branch_identifier()
+            ),
             "checkout_version": self._checkout_version,
         }
 
@@ -4734,6 +4858,9 @@ class LanceTable(Table):
             ds = ds.checkout_version((branch, self.version))
         return ds
 
+    def __datafusion_table_provider__(self, session: object) -> object:
+        return self._inner.__datafusion_table_provider__(session)
+
     @property
     def schema(self) -> pa.Schema:
         """Return the schema of the table.
@@ -4875,7 +5002,11 @@ class LanceTable(Table):
         return Branches(self)
 
     def current_branch(self) -> Optional[str]:
-        """The branch this table handle is scoped to, or ``None`` for ``main``."""
+        """The branch of the visible snapshot, or ``None`` for ``main``.
+
+        During Embedded tag time travel, this can differ from the original
+        branch that ``checkout_latest()`` returns to.
+        """
         return self._table.current_branch()
 
     def _pin_current_snapshot(self) -> "LanceTable":
@@ -4909,7 +5040,7 @@ class LanceTable(Table):
         table._checkout_version = version
         return table
 
-    def checkout(self, version: Union[int, str]):
+    def checkout(self, version: Union[int, str, datetime]):
         """Checkout a version of the table. This is an in-place operation.
 
         This allows viewing previous versions of the table. If you wish to
@@ -4919,11 +5050,18 @@ class LanceTable(Table):
         Calling this method will set the table into time-travel mode. If you
         wish to return to standard mode, call `checkout_latest`.
 
+        A tag can select a read-only snapshot on another branch.
+        `checkout_latest()` returns to this handle's original branch. Restoring
+        a snapshot from another branch raises `ValueError` before writing. Use
+        [branches.checkout()][lancedb.table.Branches.checkout] to open a handle
+        on that branch before restoring its tag.
+
         Parameters
         ----------
-        version: int | str,
-            The version to check out. A version number (`int`) or a tag
-            (`str`) can be provided.
+        version: int | str | datetime
+            A version number, tag, or timestamp. See
+            [Table.checkout][lancedb.table.Table.checkout] for timestamp semantics
+            and Enterprise timestamp precision.
 
         Examples
         --------
@@ -4959,11 +5097,24 @@ class LanceTable(Table):
         self._checkout_version = None
         self._branch = self.current_branch()
 
+    def _ensure_mutable(self):
+        # Writes routed through pylance bypass the native pinned-version check,
+        # so reject them here with the same error the Rust write paths raise.
+        if self._checkout_version is not None:
+            raise ValueError(
+                "Invalid input, table cannot be modified when a specific version "
+                "is checked out"
+            )
+
     def restore(self, version: Optional[Union[int, str]] = None):
         """Restore a version of the table. This is an in-place operation.
 
         This creates a new version where the data is equivalent to the
         specified previous version. Data is not copied (as of python-v0.2.1).
+
+        In LanceDB Embedded, a snapshot on another branch cannot be restored
+        through this handle. Open that branch with `branches.checkout()` first;
+        an ambiguous cross-branch restore raises `ValueError` before writing.
 
         Parameters
         ----------
@@ -5004,7 +5155,7 @@ class LanceTable(Table):
         4
         """
         if version is not None:
-            LOOP.run(self._table.checkout(version))
+            self.checkout(version)
         LOOP.run(self._table.restore())
         self._checkout_version = None
         self._branch = self.current_branch()
@@ -5281,6 +5432,7 @@ class LanceTable(Table):
 
             # Handle accelerator through pylance
             if accelerator is not None:
+                self._ensure_mutable()
                 dataset = self.to_lance()
                 _create_accelerated_index(
                     dataset,
@@ -5310,6 +5462,7 @@ class LanceTable(Table):
                 acc = getattr(config, "accelerator", None)
                 if acc is not None:
                     # Dispatch to pylance for GPU acceleration
+                    self._ensure_mutable()
                     dataset = self.to_lance()
                     index_type_map = {
                         "IvfFlat": "IVF_FLAT",
@@ -5832,6 +5985,7 @@ class LanceTable(Table):
         1  2  b  e
         2  3  c  f
         """
+        self._ensure_mutable()
         if isinstance(other_table, LanceTable):
             other_table = other_table.to_lance()
         else:
@@ -6387,6 +6541,7 @@ class LanceTable(Table):
             The stats of the cleanup operation, including how many bytes were
             freed.
         """
+        self._ensure_mutable()
         return self.to_lance().cleanup_old_versions(
             older_than, delete_unverified=delete_unverified
         )
@@ -6407,6 +6562,7 @@ class LanceTable(Table):
          (see Lance documentation for more details) For most cases, the default
         should be fine.
         """
+        self._ensure_mutable()
         stats = self.to_lance().optimize.compact_files(*args, **kwargs)
         self.checkout_latest()
         return stats
@@ -7291,7 +7447,10 @@ def _infer_target_schema(
 
         if _name_suggests_vector_column(field.name) and is_list_type:
             if peeked is None:
-                peeked, reader = peek_reader(reader)
+                try:
+                    peeked, reader = peek_reader(reader)
+                except StopIteration:
+                    return schema, reader
             # Use the most common length of the list as the dimensions
             dim = _modal_list_size(peeked.column(i))
 
@@ -7781,6 +7940,9 @@ class AsyncTable:
         """
         return AsyncQuery(self._inner.query(), self)
 
+    def __datafusion_table_provider__(self, session: object) -> object:
+        return self._inner.__datafusion_table_provider__(session)
+
     async def to_lance(self, **kwargs) -> lance.LanceDataset:
         """Return the Lance dataset backing a LanceDB Embedded table.
 
@@ -8099,6 +8261,11 @@ class AsyncTable:
 
         Use [list_indices][lancedb.table.AsyncTable.list_indices] to find the names
         of the indices.
+
+        Remote tables reject empty names, ``.`` and ``..`` to prevent URL path
+        normalization. Existing indices named ``.`` or ``..`` require server-side
+        cleanup on managed tables, or a native connection with direct access to
+        the dataset. Other existing and generated names remain addressable.
         """
         await self._inner.drop_index(name)
 
@@ -8959,6 +9126,7 @@ class AsyncTable:
         )
         if isinstance(data, pa.Table):
             data = pa.RecordBatchReader.from_batches(data.schema, data.to_batches())
+        data = _drop_nullable_primary_key(data)
         return await self._inner.execute_merge_insert(
             data,
             dict(
@@ -9991,6 +10159,18 @@ class AsyncTable:
         """Return an independent handle pinned to the currently selected snapshot."""
         return AsyncTable(await self._inner._checkout_current())
 
+    async def _checkout_snapshot(self, branch: Optional[str], version: int) -> None:
+        """Reopen a snapshot while retaining the handle's original branch."""
+        await self._inner._checkout_snapshot(branch, version)
+
+    async def _tracking_branch_identifier(self) -> Optional[str]:
+        """Serialize the original branch identity for reopening."""
+        return await self._inner._tracking_branch_identifier()
+
+    async def _set_tracking_branch_identifier(self, identifier: str) -> None:
+        """Restore branch identity after reopening a serialized snapshot."""
+        await self._inner._set_tracking_branch_identifier(identifier)
+
     async def list_versions(self):
         """
         List all versions of the table
@@ -10020,7 +10200,7 @@ class AsyncTable:
         """
         return AsyncTableDelta(await self._inner.delta(from_version, to_version))
 
-    async def checkout(self, version: int | str):
+    async def checkout(self, version: int | str | datetime):
         """
         Checks out a specific version of the Table
 
@@ -10028,22 +10208,38 @@ class AsyncTable:
         version. As a consequence, calling this method will disable any read consistency
         interval that was previously set.
 
+        In LanceDB Embedded, a tag can select a read-only snapshot on another
+        branch. `checkout_latest()` returns to this handle's original branch.
+        Restoring a snapshot from another branch raises `ValueError` before writing.
+        Use [branches.checkout()][lancedb.table.AsyncBranches.checkout] to open a
+        handle on that branch before restoring its tag.
+
         This is a read-only operation that turns the table into a sort of "view"
         or "detached head".  Other table instances will not be affected.  To make the
-        change permanent you can use the `[Self::restore]` method.
+        change permanent you can use [restore][lancedb.table.AsyncTable.restore].
 
         Any operation that modifies the table will fail while the table is in a checked
         out state. To return the table to a normal state use
-        `[Self::checkout_latest]`.
+        [checkout_latest][lancedb.table.AsyncTable.checkout_latest].
+
+        For Enterprise tables, a tag must belong to this handle's current branch.
+        To read a tag on another branch, first obtain that branch's handle with
+        `await table.branches.checkout("branch_name")`, then call
+        `await branch_table.checkout(tag)` on that handle. A tag on another
+        branch raises an error without changing the current selection.
 
         Parameters
         ----------
-        version: int | str,
-            The version to check out. A version number (`int`) or a tag
-            (`str`) can be provided.
+        version: int | str | datetime
+            A version number, tag, or timestamp. See
+            [Table.checkout][lancedb.table.Table.checkout] for timestamp semantics
+            and Enterprise timestamp precision.
         """
         try:
-            await self._inner.checkout(version)
+            if isinstance(version, datetime):
+                await self._inner.checkout_as_of(version.astimezone(timezone.utc))
+            else:
+                await self._inner.checkout(version)
         except RuntimeError as e:
             if "not found" in str(e):
                 raise ValueError(
@@ -10065,6 +10261,10 @@ class AsyncTable:
     async def restore(self, version: Optional[int | str] = None):
         """
         Restore the table to the currently checked out version
+
+        In LanceDB Embedded, a snapshot on another branch cannot be restored
+        through this handle. Open that branch with `branches.checkout()` first;
+        an ambiguous cross-branch restore raises `ValueError` before writing.
 
         This operation will fail if checkout has not been called previously
 
@@ -10277,7 +10477,11 @@ class AsyncTable:
         return AsyncBranches(self._inner)
 
     def current_branch(self) -> Optional[str]:
-        """The branch this table handle is scoped to, or ``None`` for ``main``."""
+        """The branch of the visible snapshot, or ``None`` for ``main``.
+
+        During Embedded tag time travel, this can differ from the original
+        branch that ``checkout_latest()`` returns to.
+        """
         return self._inner.current_branch()
 
     async def explain_cleanup(
@@ -10408,6 +10612,10 @@ class AsyncTable:
     async def list_indices(self) -> Iterable[IndexConfig]:
         """
         List all indices that have been created with Self::create_index
+
+        On older Enterprise servers, this method omits indices named ``.``,
+        ``..`` or the empty string because their statistics cannot be requested
+        safely.
 
         On LanceDB Enterprise tables, an index whose build hasn't finished may
         be missing (vector indices) or listed with 0 indexed rows (scalar and

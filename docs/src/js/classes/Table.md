@@ -191,6 +191,11 @@ the `restore` function.
 Calling this method will set the table into time-travel mode. If you
 wish to return to standard mode, call `checkoutLatest`.
 
+In LanceDB Embedded, a tag can select a read-only snapshot on another branch.
+`checkoutLatest()` returns to this handle's original branch. Restoring a
+snapshot from another branch is rejected before writing. Use
+[Branches.checkout](Branches.md#checkout) to open that branch before restoring its tag.
+
 #### Parameters
 
 * **version**: `string` \| `number`
@@ -420,8 +425,9 @@ Indices on vector columns will speed up vector searches.
 Indices on scalar columns will speed up filtering (in both
 vector and non-vector searches)
 
-We currently don't support custom named indexes.
-The index name will always be `${column}_idx`.
+The index name defaults to `${column}_idx`. Set [IndexOptions.name](../interfaces/IndexOptions.md#name)
+to use a custom name.
+See [IndexOptions.name](../interfaces/IndexOptions.md#name) for legacy-name cleanup guidance.
 
 On LanceDB Embedded tables the index is built before the returned promise
 resolves. On LanceDB Enterprise tables it resolves once the build is
@@ -520,10 +526,10 @@ account for the replacement caveat described in [Table.createIndex](Table.md#cre
 abstract currentBranch(): null | string
 ```
 
-The branch this table handle is scoped to, or `null` for the main branch.
+The branch of the visible snapshot, or `null` for the main branch.
 
-A handle returned by [Branches.create](Branches.md#create) or [Branches.checkout](Branches.md#checkout)
-reports the branch it targets; a handle opened normally reports `null`.
+During Embedded tag time travel, this can differ from the handle's original
+branch, which `checkoutLatest()` returns to.
 
 #### Returns
 
@@ -1180,6 +1186,9 @@ abstract listIndices(): Promise<IndexConfig[]>
 
 List all indices that have been created with [Table.createIndex](Table.md#createindex)
 
+On older Enterprise servers, this method omits indices named `.`, `..` or
+the empty string because their statistics cannot be requested safely.
+
 On LanceDB Enterprise tables, an index whose build hasn't finished may be
 missing (vector indices) or listed with 0 indexed rows (scalar and FTS
 indices), and `numUnindexedRows` may be undefined. Use
@@ -1226,6 +1235,67 @@ rows depending on how they match.
 #### Returns
 
 [`MergeInsertBuilder`](MergeInsertBuilder.md)
+
+***
+
+### openBlobFile()
+
+```ts
+openBlobFile(_descriptor, _options?): Promise<null | BlobFile>
+```
+
+Opens a lazy handle from a source-bearing SQL `blob_descriptor` result.
+
+The descriptor's source pins the table version, branch, column and row
+identity, so opening does not change this table's checkout. Null
+descriptors return `null`. Payload bytes load only when the returned
+handle is read. Pass BlobReadOptions.signal to cancel the open.
+
+#### Parameters
+
+* **\_descriptor**: `null` \| [`BlobDescriptor`](../interfaces/BlobDescriptor.md)
+
+* **\_options?**: [`BlobReadOptions`](../type-aliases/BlobReadOptions.md)
+
+#### Returns
+
+`Promise`&lt;`null` \| [`BlobFile`](BlobFile.md)&gt;
+
+#### Example
+
+```ts
+const rows = await table
+  .query()
+  .select({ video: "blob_descriptor(video)" })
+  .toArray();
+const handle = await table.openBlobFile(rows[0].video);
+if (handle) {
+  const header = await handle.readRange(0n, 16n);
+  await handle.close();
+}
+```
+
+***
+
+### openBlobFiles()
+
+```ts
+openBlobFiles(descriptors, options?): AsyncGenerator<null | BlobFile, any, unknown>
+```
+
+Opens source-bearing descriptors in iteration order, preserving nulls.
+Handles open lazily as the iterable advances. Close each non-null handle
+after use.
+
+#### Parameters
+
+* **descriptors**: `Iterable`&lt;`null` \| [`BlobDescriptor`](../interfaces/BlobDescriptor.md)&gt;
+
+* **options?**: [`BlobReadOptions`](../type-aliases/BlobReadOptions.md)
+
+#### Returns
+
+`AsyncGenerator`&lt;`null` \| [`BlobFile`](BlobFile.md), `any`, `unknown`&gt;
 
 ***
 
@@ -1606,6 +1676,9 @@ abstract restore(): Promise<void>
 ```
 
 Restore the table to the currently checked out version
+
+LanceDB Embedded rejects a snapshot on another branch before writing.
+Open that branch with [Branches.checkout](Branches.md#checkout) before restoring its tag.
 
 This operation will fail if checkout has not been called previously
 

@@ -582,9 +582,9 @@ def add_note(base_exception: BaseException, note: str):
         raise ValueError("Cannot add note to exception")
 
 
-def tbl_to_tensor(tbl: pa.Table):
+def tbl_to_tensor(tbl: Union[pa.Table, pa.RecordBatch]):
     """
-    Convert a PyArrow Table to a PyTorch Tensor.
+    Convert a PyArrow Table or RecordBatch to a PyTorch Tensor.
 
     Each column is converted to a tensor (using zero-copy via DLPack)
     and the columns are then stacked into a single tensor.
@@ -604,10 +604,14 @@ def tbl_to_tensor(tbl: pa.Table):
     """
     torch = attempt_import_or_raise("torch", "torch")
 
-    def to_tensor(col: pa.ChunkedArray):
-        if col.num_chunks > 1:
-            raise Exception("Single batch was too large to fit into a one-chunk table")
-        return torch.from_dlpack(col.chunk(0))
+    def to_tensor(col: Union[pa.Array, pa.ChunkedArray]):
+        if isinstance(col, pa.ChunkedArray):
+            if col.num_chunks > 1:
+                raise Exception(
+                    "Single batch was too large to fit into a one-chunk table"
+                )
+            col = col.chunk(0) if col.num_chunks else pa.array([], type=col.type)
+        return torch.from_dlpack(col)
 
     return torch.stack([to_tensor(tbl.column(i)) for i in range(tbl.num_columns)])
 
