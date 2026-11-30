@@ -40,6 +40,7 @@ pub mod query;
 pub mod runtime;
 pub mod session;
 pub mod sql;
+mod sync_stream;
 pub mod table;
 pub mod util;
 
@@ -75,6 +76,11 @@ fn _append_doc_url(message: &str, campaign: &str) -> PyResult<String> {
     Ok(link.append_to(message))
 }
 
+#[pyfunction]
+fn _uses_sql_subquery_filter(sql: &str) -> bool {
+    lancedb::table::query::uses_sql_subquery_filter(sql)
+}
+
 #[pymodule]
 pub fn _lancedb(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     lancedb::docs::set_sdk_ident("python", env!("CARGO_PKG_VERSION"));
@@ -97,6 +103,7 @@ pub fn _lancedb(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(catalog::connect_catalog, m)?)?;
     m.add_class::<Session>()?;
     m.add_class::<Table>()?;
+    m.add_class::<table::TableDelta>()?;
     m.add_class::<crate::oauth::PyOAuthSession>()?;
     m.add_class::<crate::oauth::PySessionStatus>()?;
     m.add_class::<crate::oauth::PySessionLogout>()?;
@@ -108,11 +115,14 @@ pub fn _lancedb(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::sql::QueryDescription>()?;
     m.add_class::<PyBlobFile>()?;
     m.add_class::<IndexConfig>()?;
+    m.add_function(wrap_pyfunction!(_uses_sql_subquery_filter, m)?)?;
+    m.add_function(wrap_pyfunction!(query::_share_hybrid_subquery_filter, m)?)?;
     m.add_class::<Query>()?;
     m.add_class::<FTSQuery>()?;
     m.add_class::<HybridQuery>()?;
     m.add_class::<VectorQuery>()?;
     m.add_class::<RecordBatchStream>()?;
+    m.add_class::<sync_stream::SyncRecordBatchStream>()?;
     m.add_class::<AddColumnsResult>()?;
     m.add_class::<RefreshColumnResult>()?;
     m.add_class::<FunctionErrors>()?;

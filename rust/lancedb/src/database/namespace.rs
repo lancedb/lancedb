@@ -9,7 +9,10 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
-use lance_io::object_store::{ObjectStoreParams, StorageOptionsAccessor};
+use lance_io::object_store::{
+    LanceNamespaceStorageOptionsProvider, ObjectStoreParams, StorageOptionsAccessor,
+    StorageOptionsProvider,
+};
 use lance_namespace::{
     LanceNamespace,
     error::{ErrorCode, NamespaceError},
@@ -25,7 +28,9 @@ use lance_table::io::commit::CommitHandler;
 use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
 
 use crate::blob::ensure_blob_storage_version;
-use crate::connection::NamespaceClientPushdownOperation;
+use crate::connection::{
+    LayeredStorageOptionsProvider, NamespaceClientPushdownOperation, merge_storage_options,
+};
 use crate::database::ReadConsistency;
 use crate::database::listing::{NewTableConfig, take_request_creation_overrides};
 use crate::database::read_freshness::{
@@ -465,13 +470,29 @@ impl Database for LanceNamespaceDatabase {
             params.mode = WriteMode::Overwrite;
         }
 
-        // Set up storage options if provided
+        // Set up storage options if provided. Namespace options take
+        // precedence for overlapping keys, but must not discard caller-only
+        // options supplied with the create request.
+        let store_params = params
+            .store_params
+            .get_or_insert_with(ObjectStoreParams::default);
+        let caller_storage_options = store_params.storage_options().cloned().unwrap_or_default();
         if let Some(storage_opts) = initial_storage_options {
-            let store_params = params
-                .store_params
-                .get_or_insert_with(ObjectStoreParams::default);
+            merge_storage_options(store_params, storage_opts);
+        }
+        if let Some(initial_options) = store_params
+            .storage_options()
+            .cloned()
+            .filter(|options| !options.is_empty())
+        {
+            let namespace_provider: Arc<dyn StorageOptionsProvider> = Arc::new(
+                LanceNamespaceStorageOptionsProvider::new(self.namespace.clone(), table_id.clone()),
+            );
+            let provider: Arc<dyn StorageOptionsProvider> = Arc::new(
+                LayeredStorageOptionsProvider::new(caller_storage_options, namespace_provider),
+            );
             store_params.storage_options_accessor = Some(Arc::new(
-                StorageOptionsAccessor::with_static_options(storage_opts),
+                StorageOptionsAccessor::with_initial_and_provider(initial_options, provider),
             ));
         }
 
@@ -556,8 +577,12 @@ impl Database for LanceNamespaceDatabase {
         self.namespace
             .rename_table(rename_request)
             .await
-            .map_err(|e| Error::Runtime {
-                message: format!("Failed to rename table: {}", e),
+            .map_err(|e| match map_namespace_lance_error(e, cur_name) {
+                // A conflict here means the destination name is taken.
+                Error::TableAlreadyExists { .. } => Error::TableAlreadyExists {
+                    name: new_name.to_string(),
+                },
+                other => other,
             })?;
 
         Ok(())
@@ -618,6 +643,7 @@ mod tests {
     use arrow_array::{Int32Array, RecordBatch, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use futures::TryStreamExt;
+    use lance_io::object_store::StorageOptionsAccessor;
     use tempfile::tempdir;
 
     #[derive(Debug)]
@@ -1669,6 +1695,79 @@ mod tests {
         // Verify: Cannot open dropped table
         let open_result = conn.open_table("drop_test").execute().await;
         assert!(open_result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_namespace_rename_missing_table_returns_not_found() {
+        let tmp_dir = tempdir().unwrap();
+        let mut properties = HashMap::new();
+        properties.insert(
+            "root".to_string(),
+            tmp_dir.path().to_str().unwrap().to_string(),
+        );
+        let conn = connect_namespace("dir", properties)
+            .execute()
+            .await
+            .expect("Failed to connect to namespace");
+
+        conn.create_namespace(CreateNamespaceRequest {
+            id: Some(vec!["test_ns".into()]),
+            ..Default::default()
+        })
+        .await
+        .expect("Failed to create namespace");
+
+        let error = conn
+            .rename_table(
+                "missing",
+                "renamed",
+                &["test_ns".into()],
+                &["test_ns".into()],
+            )
+            .await
+            .expect_err("renaming a missing table should fail");
+        assert!(
+            matches!(error, Error::TableNotFound { ref name, .. } if name == "missing"),
+            "expected TableNotFound, got: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_namespace_rename_to_existing_table_returns_already_exists() {
+        let tmp_dir = tempdir().unwrap();
+        let mut properties = HashMap::new();
+        properties.insert(
+            "root".to_string(),
+            tmp_dir.path().to_str().unwrap().to_string(),
+        );
+        let conn = connect_namespace("dir", properties)
+            .execute()
+            .await
+            .expect("Failed to connect to namespace");
+
+        conn.create_namespace(CreateNamespaceRequest {
+            id: Some(vec!["test_ns".into()]),
+            ..Default::default()
+        })
+        .await
+        .expect("Failed to create namespace");
+
+        for name in ["source", "taken"] {
+            conn.create_table(name, create_test_data())
+                .namespace(vec!["test_ns".into()])
+                .execute()
+                .await
+                .expect("Failed to create table");
+        }
+
+        let error = conn
+            .rename_table("source", "taken", &["test_ns".into()], &["test_ns".into()])
+            .await
+            .expect_err("renaming onto an existing table should fail");
+        assert!(
+            matches!(error, Error::TableAlreadyExists { ref name } if name == "taken"),
+            "expected TableAlreadyExists for the destination, got: {error:?}"
+        );
     }
 
     #[tokio::test]

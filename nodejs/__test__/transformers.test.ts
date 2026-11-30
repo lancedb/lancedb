@@ -24,3 +24,11 @@ describe("Transformers embedding tokenizer selection", () => {
     );
   });
 });
+
+test("Transformers embeddings ignore padding from longer texts in a batch", () => {
+  execFileSync(
+    process.execPath,
+    [resolve(__dirname, "fixtures", "transformers_pooling.cjs")],
+    { stdio: "pipe", timeout: 15_000 },
+  );
+});
