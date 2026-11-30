@@ -78,13 +78,15 @@ class RRFReranker(Reranker):
         self,
         vector_results: Union[List[pa.Table], List["LanceVectorQueryBuilder"]],
         query: str = None,
-        deduplicate: bool = True,  # noqa: F821 # TODO: automatically deduplicates
+        deduplicate: bool = True,
     ):
         """
         Overridden method to rerank the results from multiple vector searches.
         This leverages the RRF hybrid reranking algorithm to combine the
         results from multiple vector searches as it doesn't support reranking
         vector results individually.
+
+        Set `deduplicate=False` to keep all result rows with their fused scores.
         """
         if not vector_results:
             raise ValueError("vector_results must not be empty")
@@ -119,7 +121,8 @@ class RRFReranker(Reranker):
                 rrf_score_map[result_id] += 1 / (i + self.K)
 
         combined = pa.concat_tables(vector_results, **self._concat_tables_args)
-        combined = self._deduplicate(combined)
+        if deduplicate:
+            combined = self._deduplicate(combined)
         relevance_scores = [
             rrf_score_map[row_id] for row_id in combined["_rowid"].to_pylist()
         ]

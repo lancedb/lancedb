@@ -15,6 +15,8 @@ terminology from [Distributed Training](/training/distributed-training#paralleli
 
 A stored `StreamingDataset` state reflects only round-robin cycles that have been completed across all splits; samples completed partway through a cycle at the time of saving can be replayed. To ensure efficient saving, make sure `global_batch_size` is a multiple of `num_splits`, as in the example below.
 
+Each rank saves its own dataset state to a separate file. Keep the files from every rank at the same checkpoint step to resume across different topologies.
+
 <CodeGroup>
 ```py Python icon=Python
 import torch
@@ -43,7 +45,7 @@ for step, batch in enumerate(dataloader):
     if (step + 1) % checkpoint_interval == 0:
         torch.save(
             {"model": model.state_dict(), "dataset": dataset.state_dict()},
-            f"checkpoint_{step + 1}.pt",
+            f"checkpoint_{step + 1}_rank_{rank}.pt",
         )
 ```
 </CodeGroup>
@@ -53,6 +55,8 @@ for step, batch in enumerate(dataloader):
 Python's built-in `torch.utils.data.DataLoader` produces a safe checkpoint when `num_workers = 0`. With `num_workers > 0`, calling `state_dict()` often raises `RuntimeError`. In this case, use `StreamingDataLoader` for multi-worker prefetch and exact resumability. It carries a state snapshot
 alongside every internal batch and commits it to the parent `StreamingDataset` only when that batch is returned to the
 trainer. The trainer receives the same collated batch it would receive from a standard `DataLoader`.
+
+With `num_workers > 0` and `multiprocessing_context` omitted or `None`, `StreamingDataLoader` uses `forkserver` where the platform provides it and falls back to `spawn`. Callback functions and worker state must be picklable under that start method. Multi-worker scripts should keep their entry point behind the standard `if __name__ == "__main__":` guard so spawned workers can import the module safely.
 
 <CodeGroup>
 ```py Python icon=Python
@@ -78,7 +82,7 @@ for step, batch in enumerate(dataloader):
     if (step + 1) % checkpoint_interval == 0:
         torch.save(
             {"model": model.state_dict(), "dataset": dataset.state_dict()},
-            f"checkpoint_{step + 1}.pt",
+            f"checkpoint_{step + 1}_rank_{rank}.pt",
         )
 ```
 </CodeGroup>
