@@ -46,7 +46,7 @@ lance-io = { workspace = true }
 lance-index = { workspace = true, features = ["tokenizer-jieba", "tokenizer-lindera"] }
 lance-table = { workspace = true }
 # Keep the upstream source for downstream SDKs, where workspace patches do not apply.
-lance-linalg = { "version" = "=16.0.0-beta.5", "tag" = "v16.0.0-beta.5", "git" = "https://github.com/lance-format/lance.git" }
+lance-linalg = { "version" = "=16.0.0-beta.5", "rev" = "83f649405efe897800b91b82561120a3961241f7", "git" = "https://github.com/lance-format/lance.git" }
 lance-encoding = { workspace = true }
 lance-arrow = { workspace = true }
 lance-namespace = { workspace = true }
@@ -89,6 +89,7 @@ reqwest = { workspace = true, features = [
 ], optional = true }
 tonic = { workspace = true, optional = true }
 http = { workspace = true, optional = true } # Matching what is in reqwest
+hyper = { version = "1", default-features = false, optional = true }
 oauth2 = { workspace = true, optional = true }
 urlencoding = { version = "2", optional = true }
 base64 = { workspace = true, optional = true }
@@ -180,6 +181,7 @@ remote = [
     "dep:prost",
     "dep:reqwest",
     "dep:http",
+    "dep:hyper",
     "dep:oauth2",
     "dep:tonic",
     "dep:urlencoding",

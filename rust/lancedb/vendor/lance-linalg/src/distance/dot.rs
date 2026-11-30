@@ -206,6 +206,15 @@ pub trait Dot: Num {
             *product = Self::dot(x, y);
         }
     }
+
+    /// Score a batch with the rounding of the pair kernel, including on hosts
+    /// where the throughput-oriented batch kernel selects another SIMD tier.
+    fn dot_pair_batch_into(x: &[Self], batch: &[Self], dimension: usize, output: &mut [f32]) {
+        assert_batch_output_layout(x.len(), batch.len(), dimension, output.len());
+        for (distance, y) in output.iter_mut().zip(batch.chunks_exact(dimension)) {
+            *distance = Self::dot(x, y);
+        }
+    }
 }
 
 impl Dot for bf16 {
@@ -421,6 +430,14 @@ impl Dot for f32 {
     fn dot_batch_into(x: &[Self], batch: &[Self], dimension: usize, output: &mut [f32]) {
         assert_batch_output_layout(x.len(), batch.len(), dimension, output.len());
         DOT_F32_BATCH.get().call(x, batch, dimension, output);
+    }
+
+    fn dot_pair_batch_into(x: &[Self], batch: &[Self], dimension: usize, output: &mut [f32]) {
+        assert_batch_output_layout(x.len(), batch.len(), dimension, output.len());
+        let kernel = DOT_F32.get();
+        for (distance, y) in output.iter_mut().zip(batch.chunks_exact(dimension)) {
+            *distance = kernel.call(x, y);
+        }
     }
 }
 

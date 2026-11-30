@@ -215,6 +215,21 @@ pub fn l2_u8_u64(a: &[u8], b: &[u8]) -> u64 {
         .sum()
 }
 
+/// Apply the exact u8 pair kernel to a batch, resolving the SIMD tier once.
+pub(super) fn l2_u8_batch_into(query: &[u8], batch: &[u8], dim: usize, out: &mut [f32]) {
+    super::assert_batch_output_layout(query.len(), batch.len(), dim, out.len());
+    if dim > U8_U32_ACCUMULATOR_MAX_LEN {
+        for (row, score) in batch.chunks_exact(dim).zip(out) {
+            *score = l2_u8_u64(query, row) as f32;
+        }
+    } else {
+        let kernel = L2_U8.get();
+        for (row, score) in batch.chunks_exact(dim).zip(out) {
+            *score = kernel.call(query, row) as f32;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
