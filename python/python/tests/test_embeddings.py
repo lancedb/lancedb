@@ -1241,13 +1241,31 @@ def test_jina_generate_image_input_dict_local_path(tmp_path):
     Image = pytest.importorskip("PIL.Image")
     from lancedb.embeddings.jinaai import JinaEmbeddings
 
-    image_path = tmp_path / "test.png"
+    image_path = tmp_path / "test image #1.png"
     Image.new("RGB", (4, 4), color="red").save(image_path, format="PNG")
 
     for image in (str(image_path), image_path):
         image_dict = JinaEmbeddings._generate_image_input_dict(image)
         assert "image" in image_dict
         assert isinstance(image_dict["image"], str) and len(image_dict["image"]) > 0
+
+
+def test_jina_embeds_a_file_uri_as_an_image(tmp_path):
+    image_module = pytest.importorskip("PIL.Image")
+    from lancedb.embeddings.jinaai import JinaEmbeddings
+
+    image_path = tmp_path / "photo \u2603 #1%.png"
+    image = image_module.new("RGB", (4, 4), color="red")
+    image.save(image_path)
+    image_uri = image_path.as_uri()
+    expected_input = JinaEmbeddings._generate_image_input_dict(image)
+    embedding = JinaEmbeddings()
+
+    with patch.object(
+        JinaEmbeddings, "_generate_embeddings", return_value=[[0.0]]
+    ) as embed:
+        assert embedding.generate_image_embedding(image_uri) == [0.0]
+        embed.assert_called_once_with(input=[expected_input])
 
 
 def test_jina_embeddings_use_their_own_api_key(monkeypatch):
