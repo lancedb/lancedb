@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+﻿# SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import json
@@ -590,6 +590,19 @@ def test_lance_model():
 
     t = TestModel()
     assert t == TestModel(vec=[0.0] * 16, li=[1, 2, 3])
+
+
+def test_lance_model_with_json_schema_callback(mem_db):
+    def remove_default(schema):
+        del schema["default"]
+
+    class Document(LanceModel):
+        text: str = Field(default="", json_schema_extra=remove_default)
+
+    table = mem_db.create_table("documents", schema=Document)
+    assert table.schema == pa.schema([pa.field("text", pa.string(), nullable=False)])
+    field_schema = Document.model_json_schema()["properties"]["text"]
+    assert "default" not in field_schema
 
 
 def test_optional_nested_model():
@@ -1302,3 +1315,5 @@ def test_tz_aware_time_is_rejected_before_write(mem_db, container):
     with pytest.raises(ValueError, match="timezone-naive wall-clock.*tzinfo"):
         mem_db.create_table(table_name, data=[row])
     assert table_name not in mem_db.table_names()
+
+
