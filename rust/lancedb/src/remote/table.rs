@@ -778,6 +778,12 @@ impl<S: HttpSend> RemoteTable<S> {
 
     async fn submit_create_index(&self, mut index: IndexBuilder) -> Result<Option<String>> {
         self.check_mutable().await?;
+        if index.progress.is_some() {
+            return Err(Error::NotSupported {
+                message: "IndexBuilder::progress is only supported for LanceDB Embedded tables. For LanceDB Enterprise, use execute_async() and Job::wait_with_progress()."
+                    .into(),
+            });
+        }
         let mut request = self
             .client
             .post(&format!("/v1/table/{}/create_index/", self.identifier));
@@ -9279,6 +9285,28 @@ mod tests {
         // We don't guarantee order.
         assert!(query_index.values().contains(&0));
         assert!(query_index.values().contains(&1));
+    }
+
+    #[rstest::rstest]
+    #[case::execute(false)]
+    #[case::execute_async(true)]
+    #[tokio::test]
+    async fn test_create_index_progress_not_supported(#[case] background: bool) {
+        let table = Table::new_with_handler("my_table", |_| -> http::Response<String> {
+            panic!("unsupported index progress callbacks must not send requests to the server");
+        });
+        let builder = table
+            .create_index(&["vector"], Index::Auto)
+            .progress(Arc::new(lance::index::NoopIndexBuildProgress));
+        let result = if background {
+            builder.execute_async().await.map(|_| ())
+        } else {
+            builder.execute().await
+        };
+        assert_not_supported_error(
+            result.unwrap_err(),
+            "IndexBuilder::progress is only supported for LanceDB Embedded tables. For LanceDB Enterprise, use execute_async() and Job::wait_with_progress().",
+        );
     }
 
     #[tokio::test]

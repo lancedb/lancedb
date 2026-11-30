@@ -785,8 +785,11 @@ mod tests {
         assert_eq!(table.list_indices().await.unwrap().len(), 0);
     }
 
+    #[rstest::rstest]
+    #[case::execute(false)]
+    #[case::execute_async(true)]
     #[tokio::test]
-    async fn test_create_index_progress() {
+    async fn test_create_index_progress(#[case] background: bool) {
         use async_trait::async_trait;
         use lance::index::IndexBuildProgress;
         use lance_core::Result;
@@ -861,12 +864,15 @@ mod tests {
         let progress = Arc::new(TestProgress {
             calls: Mutex::new(Vec::new()),
         });
-        table
+        let builder = table
             .create_index(&["embeddings"], Index::Auto)
-            .progress(progress.clone())
-            .execute()
-            .await
-            .unwrap();
+            .progress(progress.clone());
+        if background {
+            let job = builder.execute_async().await.unwrap();
+            job.wait().await.unwrap();
+        } else {
+            builder.execute().await.unwrap();
+        }
 
         let calls = progress.calls.lock().unwrap();
         for stage in [

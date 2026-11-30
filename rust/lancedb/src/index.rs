@@ -401,6 +401,23 @@ impl IndexBuilder {
     }
 
     /// Progress callback for index building and distributed index finalization.
+    ///
+    /// LanceDB Embedded only. Supplying this callback to a LanceDB Enterprise table returns
+    /// [`Error::NotSupported`](crate::Error::NotSupported) when executed. For Enterprise job
+    /// progress, use [`Self::execute_async`] and [`Job::wait_with_progress`] instead.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance::index::IndexBuildProgress;
+    /// # use lancedb::{Table, index::Index};
+    /// # async fn example(table: &Table, progress: Arc<dyn IndexBuildProgress>) -> lancedb::Result<()> {
+    /// table.create_index(&["vector"], Index::Auto)
+    ///     .progress(progress)
+    ///     .execute_async().await?
+    ///     .wait().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn progress(mut self, progress: Arc<dyn IndexBuildProgress>) -> Self {
         self.progress = Some(progress);
         self
