@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import copy
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 import http.server
 import io
 import inspect
@@ -1069,6 +1069,34 @@ async def test_async_checkout():
         assert await table.count_rows() == 200
         await table.checkout_latest()
         assert await table.count_rows() == 300
+
+
+def test_remote_checkout_timestamp():
+    def handler(request):
+        if request.path == "/v1/table/test/version/list/":
+            # Two versions share the cutoff. The next commit is one nanosecond later.
+            payload = {
+                "versions": [
+                    {"version": 5, "timestamp": "2024-01-02T03:04:05.123456001Z"},
+                    {"version": 4, "timestamp": "2024-01-02T03:04:05.123456Z"},
+                    {"version": 3, "timestamp": "2024-01-02T03:04:05.123456Z"},
+                ]
+            }
+        else:
+            assert request.path == "/v1/table/test/describe/"
+            body = json.loads(request.rfile.read() or b"{}")
+            payload = {"version": body.get("version") or 5, "schema": {"fields": []}}
+        request.send_response(200)
+        request.end_headers()
+        request.wfile.write(json.dumps(payload).encode())
+
+    with mock_lancedb_connection(handler) as db:
+        table = db.open_table("test")
+        cutoff = datetime.fromisoformat("2024-01-02T04:04:05.123456+01:00")
+        table.checkout(cutoff)
+        assert table.version == 4
+        table.checkout(cutoff + timedelta(microseconds=1))
+        assert table.version == 5
 
 
 def _branch_open_handler(request):
@@ -5193,6 +5221,9 @@ def test_query_sync_fts_document_granularity():
 
 
 def test_query_sync_hybrid():
+    # With the default RRF reranker each side fetches at least
+    # DEFAULT_HYBRID_RANK_WINDOW (50) rows before fusion (#4758), so a
+    # limit of 42 sends k=50 on both requests.
     def handler(body):
         if "full_text_query" in body:
             # FTS query
@@ -5201,7 +5232,7 @@ def test_query_sync_hybrid():
                     "query": "puppy",
                     "columns": [],
                 },
-                "k": 42,
+                "k": 50,
                 "vector": [],
                 "prefilter": True,
                 "with_row_id": True,
@@ -5211,7 +5242,7 @@ def test_query_sync_hybrid():
         else:
             # Vector query
             assert body == {
-                "k": 42,
+                "k": 50,
                 "prefilter": True,
                 "refine_factor": None,
                 "vector": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
@@ -5241,6 +5272,7 @@ def test_query_sync_hybrid():
     "case,expected_fused,expected_legs",
     [
         ("enabled", 1, 0),
+        ("small-rrf-page", 0, 2),
         ("linear", 1, 0),
         ("no-advertisement", 0, 2),
         ("missing-ack", 1, 2),
@@ -5357,8 +5389,10 @@ async def test_remote_experimental_hybrid_negotiation(
         request.end_headers()
         request.wfile.write(_arrow_stream([pa.record_batch(data)]))
 
+    page_size = 1 if case in ("linear", "small-rrf-page") else 50
+
     def configure(query):
-        query = query.select(["text"]).where("text IS NOT NULL").limit(1)
+        query = query.select(["text"]).where("text IS NOT NULL").limit(page_size)
         if case == "large-window":
             return query.limit(8193)
         if case == "custom":
@@ -5436,15 +5470,95 @@ async def test_remote_experimental_hybrid_negotiation(
     if fused:
         method, body = fused[0]
         assert method == ("linear" if case == "linear" else "rrf")
-        assert body["k"] == 1 and body["offset"] == 0
+        assert body["k"] == page_size and body["offset"] == 0
         assert body["vector"] == [1, 2, 3] and body["full_text_query"]
         assert body["columns"] == ["text"] and body["filter"] == "text IS NOT NULL"
+    if case == "small-rrf-page":
+        assert [body["k"] for body in legs] == [50, 50]
     if legs:
         vector_attempts = 2 if case == "retry-leg" else 1
         assert (
             sorted(bool(body["vector"]) for body in legs)
             == [False] + [True] * vector_attempts
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offset", [0, 2])
+async def test_async_hybrid_zero_limit_sends_no_query(offset):
+    # An explicit limit(0) is rejected before schema discovery or retrieval,
+    # so the remote client never sends a /query/ request for an empty page.
+    query_ks = []
+
+    def handler(request):
+        if request.path.endswith("/describe/"):
+            data = json.dumps(
+                {
+                    "version": 1,
+                    "schema": {
+                        "fields": [
+                            {
+                                "name": "text",
+                                "type": {"type": "string"},
+                                "nullable": True,
+                            },
+                            {
+                                "name": "vector",
+                                "type": {
+                                    "type": "fixed_size_list",
+                                    "length": 2,
+                                    "fields": [
+                                        {
+                                            "name": "item",
+                                            "type": {"type": "float"},
+                                            "nullable": True,
+                                        }
+                                    ],
+                                },
+                                "nullable": True,
+                            },
+                        ]
+                    },
+                }
+            ).encode()
+            content_type = "application/json"
+        elif request.path.endswith("/query/"):
+            length = int(request.headers["Content-Length"])
+            body = json.loads(request.rfile.read(length))
+            query_ks.append(body["k"])
+            score = "_score" if "full_text_query" in body else "_distance"
+            table = pa.table(
+                {
+                    "_rowid": pa.array([1], type=pa.uint64()),
+                    score: pa.array([1.0], type=pa.float32()),
+                }
+            )
+            sink = pa.BufferOutputStream()
+            with pa.ipc.new_file(sink, table.schema) as writer:
+                writer.write_table(table)
+            data = sink.getvalue().to_pybytes()
+            content_type = "application/vnd.apache.arrow.file"
+        else:
+            request.send_response(404)
+            request.end_headers()
+            return
+        request.send_response(200)
+        request.send_header("Content-Type", content_type)
+        request.end_headers()
+        request.wfile.write(data)
+
+    async with mock_lancedb_connection_async(handler) as db:
+        table = await db.open_table("test")
+        query = (
+            table.query()
+            .nearest_to([0.5, 0.5])
+            .nearest_to_text("match")
+            .offset(offset)
+            .limit(0)
+        )
+        with pytest.raises(ValueError, match="k must be positive"):
+            await query.to_arrow()
+    assert query_ks == []
 
 
 def test_create_client():
