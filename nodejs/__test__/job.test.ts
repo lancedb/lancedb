@@ -34,6 +34,36 @@ describe("Job attempt contract", () => {
     expect(wait).toHaveBeenCalledWith(undefined, 1);
     expect(cancel).not.toHaveBeenCalled();
   });
+
+  test("logs rejected progress observers without waiting for them", async () => {
+    const error = new Error("observer failed");
+    let reject!: (reason: Error) => void;
+    const pending = new Promise<void>((_resolve, rejectPromise) => {
+      reject = rejectPromise;
+    });
+    // Keep Jest running on the old implementation so the missing warning
+    // is the regression assertion, not an unrelated unhandled rejection.
+    pending.catch(() => undefined);
+    const onProgress = jest.fn().mockReturnValue(pending);
+    const wait = jest.fn(async (observe: (progress: object) => void) => {
+      observe({ state: "in_progress" });
+    });
+    const job = new Job({ wait } as unknown as NativeJob);
+    const warn = jest
+      .spyOn(console, "warn")
+      .mockImplementation(() => undefined);
+
+    try {
+      await expect(job.wait({ onProgress })).resolves.toBeUndefined();
+      expect(onProgress).toHaveBeenCalledWith({ state: "in_progress" });
+      reject(error);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(warn).toHaveBeenCalledWith("Job progress callback threw:", error);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   test("retry retains the typed result decoder", async () => {
     const successor = {
       waitResult: jest.fn().mockResolvedValue({ value: 7 }),
