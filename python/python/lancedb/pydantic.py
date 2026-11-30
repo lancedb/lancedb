@@ -9,6 +9,7 @@ import inspect
 import sys
 import types
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from datetime import date, datetime, time, timedelta
 from enum import Enum
 from typing import (
@@ -570,10 +571,9 @@ class LanceModel(pydantic.BaseModel):
 
 
 def get_extras(field_info: FieldInfo, key: str) -> Any:
-    """
-    Get the extra metadata from a Pydantic FieldInfo.
-    """
-    return (field_info.json_schema_extra or {}).get(key)
+    """Read LanceDB metadata from the mapping form of Pydantic's JSON Schema extras."""
+    extras = field_info.json_schema_extra
+    return extras.get(key) if isinstance(extras, Mapping) else None
 
 
 def model_to_dict(model: pydantic.BaseModel) -> dict[str, Any]:
