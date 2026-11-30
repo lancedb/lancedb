@@ -189,6 +189,41 @@ def test_create_trusts_its_own_config(tmp_path):
     assert restored.trust_remote_code is True
 
 
+def test_create_trusts_safe_function_with_validators(monkeypatch, tmp_path):
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_functions", registry._functions.copy())
+    monkeypatch.setattr(registry, "_safe_to_restore", registry._safe_to_restore.copy())
+
+    @registry.register("safe-with-validator", safe_to_restore=True)
+    class SafeWithValidator(TextEmbeddingFunction):
+        name: str = "default"
+
+        @model_validator(mode="after")
+        def check(self):
+            return self
+
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts):
+            return [[1.0, 2.0] for _ in texts]
+
+    func = registry.get("safe-with-validator").create(name="custom")
+    table = lancedb.connect(tmp_path).create_table(
+        "t",
+        data=[{"text": "hello"}],
+        embedding_functions=[
+            EmbeddingFunctionConfig(
+                source_column="text", vector_column="vector", function=func
+            )
+        ],
+    )
+    assert table.to_arrow()["vector"].to_pylist() == [[1.0, 2.0]]
+    # Only the config created here is trusted.
+    other = restore("safe-with-validator", {"name": "other"})
+    assert isinstance(other, UntrustedEmbeddingFunction)
+
+
 def test_create_trusts_its_config_under_every_alias(monkeypatch, tmp_path):
     registry = get_registry()
     monkeypatch.setattr(registry, "_functions", registry._functions.copy())

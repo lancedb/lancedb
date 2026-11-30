@@ -412,12 +412,11 @@ class EmbeddingFunctionRegistry:
         for url in func.endpoints():
             self.allow_endpoint(url)
         # Trust the name function_to_metadata writes, since a class registered
-        # under several aliases is restored by that one.
+        # under several aliases is restored by that one. Classes marked
+        # safe_to_restore are recorded too, since one whose validators can't be
+        # inspected is only restored for approved configs.
         name = _registered_name(func)
-        if (
-            self._functions.get(name) is type(func)
-            and name not in self._safe_to_restore
-        ):
+        if self._functions.get(name) is type(func):
             self._trusted_configs.add((name, _canonical_config(func._original_args)))
 
     def function_to_metadata(self, conf: "EmbeddingFunctionConfig"):
