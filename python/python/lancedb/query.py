@@ -30,9 +30,14 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pydantic
+from pydantic_core import PydanticUndefined
 from typing_extensions import Annotated
 
-from lancedb._lancedb import fts_query_to_json
+from lancedb._lancedb import (
+    _share_hybrid_subquery_filter,
+    _uses_sql_subquery_filter,
+    fts_query_to_json,
+)
 from lancedb.background_loop import LOOP
 from . import __version__
 from .arrow import AsyncRecordBatchReader
@@ -90,71 +95,86 @@ def _top_level_alias_key(alias: Any) -> str | None:
     return None
 
 
-def _top_level_alias_keys(alias: Any) -> set[str]:
-    options = alias.choices if isinstance(alias, pydantic.AliasChoices) else (alias,)
-    return {
-        key for option in options if (key := _top_level_alias_key(option)) is not None
-    }
+def _alias_choices(alias: Any) -> tuple[Any, ...]:
+    return (
+        tuple(alias.choices) if isinstance(alias, pydantic.AliasChoices) else (alias,)
+    )
 
 
 def _single_component_alias(alias: Any) -> str | None:
-    # AliasChoices validates against the first matching source, so only use
-    # its first option as a field-name fallback.
-    option = alias.choices[0] if isinstance(alias, pydantic.AliasChoices) else alias
-    if isinstance(option, pydantic.AliasPath) and len(option.path) != 1:
+    if isinstance(alias, pydantic.AliasPath) and len(alias.path) != 1:
         # A nested path needs a structured payload; do not infer one here.
         return None
-    return _top_level_alias_key(option)
+    return _top_level_alias_key(alias)
+
+
+def _has_alias_value(alias: Any, row: dict) -> bool:
+    if isinstance(alias, pydantic.AliasPath):
+        return alias.search_dict_for_path(row) is not PydanticUndefined
+    return isinstance(alias, str) and alias in row
 
 
 def _rows_to_models(model: type[T], rows: List[dict]) -> List[T]:
     """Build ``model`` instances from result rows.
 
-    A table created from a LanceModel stores each field under its name, while
-    pydantic validates an aliased field by its alias. Pass a row's value under
-    the alias when the row has the field name but none of the aliases, so a
-    model with aliases can read the tables it wrote; rows keyed by any alias
-    still work.
+    A table created from a LanceModel stores each field under its name. Use a
+    flat validation alias for a stored value when no supplied alias resolves.
     """
     if model.model_config.get("validate_by_alias", True) is False:
         # Name-only validation: pydantic reads field names and ignores aliases.
         return [model(**row) for row in rows]
+    # populate_by_name is the pre-2.11 spelling; an explicit new flag wins.
+    if model.model_config.get(
+        "validate_by_name", model.model_config.get("populate_by_name", False)
+    ):
+        return [model(**row) for row in rows]
+
     aliases = {
-        name: field.validation_alias or field.alias
+        name: _alias_choices(field.validation_alias or field.alias)
         for name, field in model.model_fields.items()
     }
-    # populate_by_name is the pre-2.11 spelling; an explicit new flag wins.
-    accepts_by_name = model.model_config.get(
-        "validate_by_name",
-        model.model_config.get("populate_by_name", False),
-    )
     # Every top-level key some field reads, including the first step of an
     # AliasPath and each choice of an AliasChoices.
-    alias_keys = {}
-    for name, alias in aliases.items():
-        keys = _top_level_alias_keys(alias)
-        if not keys or accepts_by_name:
-            keys.add(name)
-        alias_keys[name] = keys
     readers = {}
-    for name, keys in alias_keys.items():
-        for key in keys:
+    for name, choices in aliases.items():
+        keys = {
+            key for alias in choices if (key := _top_level_alias_key(alias)) is not None
+        }
+        for key in keys or {name}:
             readers.setdefault(key, set()).add(name)
-    renames = {
-        name: target
-        for name, alias in aliases.items()
-        if (target := _single_component_alias(alias)) is not None
+
+    renames = {}
+    for name, choices in aliases.items():
         # Do not move a source that another field reads.
-        and target != name
-        and not (readers.get(name, set()) - {name})
-        # Do not add a source that another field accepts. Introducing a shared
-        # alias key could change that field's Pydantic selection.
-        and not (readers.get(target, set()) - {name})
-    }
+        if readers.get(name, set()) - {name}:
+            continue
+        targets = []
+        for index, alias in enumerate(choices):
+            target = _single_component_alias(alias)
+            if target is None:
+                continue
+            # Do not add a key that another field accepts.
+            if target == name or readers.get(target, set()) - {name}:
+                break
+            targets.append((target, index))
+        if targets:
+            renames[name] = targets
+
     for row in rows:
-        for name, target in renames.items():
-            if name in row and not any(key in row for key in alias_keys[name]):
+        for name, targets in renames.items():
+            choices = aliases[name]
+            if name not in row or any(
+                _has_alias_value(alias, row) for alias in choices
+            ):
+                continue
+            for target, index in targets:
+                candidate = {target: row[name]}
+                # Adding a flat alias can make an earlier path under the same
+                # root point inside the stored value instead of to the value.
+                if any(_has_alias_value(alias, candidate) for alias in choices[:index]):
+                    continue
                 row[target] = row.pop(name)
+                break
     return [model(**row) for row in rows]
 
 
@@ -164,6 +184,29 @@ _SYNC_VECTOR_QUERY_TYPES = (list, tuple, np.ndarray, pa.Array, pa.ChunkedArray)
 # Number of rows a hybrid query returns when no limit was set on it. This
 # mirrors the default the Rust query builder applies to its sub-queries.
 DEFAULT_HYBRID_LIMIT = 10
+
+# Minimum number of rows each side of a hybrid query fetches before rank
+# fusion. Fusion needs a candidate window larger than the page it returns:
+# with only `limit + offset` rows per side, asking for fewer results can
+# return a different top result instead of just a shorter list (#4758).
+DEFAULT_HYBRID_RANK_WINDOW = 50
+
+
+def _hybrid_sub_query_limit(
+    limit: int, offset: int, reranker: Optional[Reranker]
+) -> int:
+    """Number of rows each side of a hybrid query fetches before reranking.
+
+    Each side always fetches the skipped prefix plus the page itself. For the
+    default RRF reranker the window is raised to DEFAULT_HYBRID_RANK_WINDOW so
+    that a smaller page does not change the fused ranking (#4758). Custom and
+    model rerankers keep the caller's `limit + offset` budget, since every
+    candidate is sent to them, and an empty page never gets the floor.
+    """
+    window = limit + offset
+    if limit > 0 and (reranker is None or type(reranker) is RRFReranker):
+        return max(window, DEFAULT_HYBRID_RANK_WINDOW)
+    return window
 
 
 @runtime_checkable
@@ -3146,6 +3189,16 @@ class LanceFtsQueryBuilder(LanceQueryBuilder):
 
 
 class LanceEmptyQueryBuilder(LanceQueryBuilder):
+    def limit(self, limit: Union[int, None]) -> Self:
+        """Set the maximum rows for a plain scan. Zero returns no rows.
+
+        Pass ``None`` to scan without a limit.
+        """
+        if limit == 0:
+            self._limit = 0
+            return self
+        return super().limit(limit)
+
     def to_arrow(
         self,
         *,
@@ -3321,8 +3374,8 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         # WAL-PK-FUSION: delete both, and the `with_row_id` override below.
         # Set by `_create_query_builders` when the legs are fused on the key.
         self._pk_fusion: Optional[_wal_hybrid.PkFusion] = None
-        # `_with_row_id` is also turned on by `rerank(return_score="all")` for
-        # the reranker's own use, so it cannot answer "did the caller ask?".
+        # Whether the caller asked for `_rowid`. Distinct from the row ids
+        # `_run_hybrid` always requests on both legs for fusion/reranking.
         self._caller_requested_row_id = False
 
     def order_by(self, ordering: _OrderingInput = None) -> Self:
@@ -3379,9 +3432,10 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
     def with_row_id(self, with_row_id: bool) -> Self:  # WAL-PK-FUSION: delete.
         """Set whether to return row ids.
 
-        Recorded separately from `_with_row_id`, which `rerank(return_score=
-        "all")` also sets for its own use — on an RTE table only a caller who
-        asked is refused, and the reranker still falls back to the primary key.
+        Recorded separately from the row ids `_run_hybrid` requests on both
+        search legs for fusion and reranking — on an RTE table only a caller
+        who asked is refused, and the reranker still falls back to the primary
+        key.
         """
         self._caller_requested_row_id = with_row_id
         return super().with_row_id(with_row_id)
@@ -3459,11 +3513,26 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         if self._pk_fusion is None:
             fts_query = fts_query.with_row_id(True)
             vector_query = vector_query.with_row_id(True)
-        with ThreadPoolExecutor() as executor:
-            fts_future = executor.submit(fts_query.to_arrow, timeout=timeout)
-            vector_future = executor.submit(vector_query.to_arrow, timeout=timeout)
-            fts_results = fts_future.result()
-            vector_results = vector_future.result()
+        if (
+            isinstance(self._where, str)
+            and _uses_sql_subquery_filter(self._where)
+            and not _is_remote_query_table(self._table)
+        ):
+            # Keep the existing Python reranker, but prepare the two native
+            # legs together so they use the same snapshot and eligibility mask.
+            self._table._ensure_no_legacy_fts_index()
+            async_table = self._table._table
+            fts = async_table._sync_query_to_async(fts_query.to_query_object())
+            vec = async_table._sync_query_to_async(vector_query.to_query_object())
+            fts_results, vector_results = LOOP.run(
+                _execute_hybrid_subquery_legs(fts, vec, timeout)
+            )
+        else:
+            with ThreadPoolExecutor() as executor:
+                fts_future = executor.submit(fts_query.to_arrow, timeout=timeout)
+                vector_future = executor.submit(vector_query.to_arrow, timeout=timeout)
+                fts_results = fts_future.result()
+                vector_results = vector_future.result()
         if self._pk_fusion is not None:  # WAL-PK-FUSION: delete.
             vector_results, fts_results = self._pk_fusion.stamp(
                 vector_results, fts_results
@@ -3638,8 +3707,12 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         sort_indices = np.argsort(scores)
         if not ascending:
             sort_indices = sort_indices[::-1]
-        ranks = np.empty_like(sort_indices)
+        ranks = np.empty(len(scores))
         ranks[sort_indices] = np.arange(len(scores)) + 1
+        # Equal scores share the average of their ranks, so the order argsort
+        # happens to put them in does not decide which one counts as better.
+        _, groups, counts = np.unique(scores, return_inverse=True, return_counts=True)
+        ranks = (np.bincount(groups, weights=ranks) / counts)[groups]
         # replace the _score column with the ranks
         _score_idx = results.column_names.index(column)
         results = results.set_column(
@@ -3698,11 +3771,6 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
 
         self._norm = normalize
         self._reranker = reranker
-        if reranker.score == "all":
-            # WAL-PK-FUSION: without the fallback, `self.with_row_id(True)`.
-            # Not through `with_row_id`, which records caller intent: the
-            # reranker's need for row ids must not refuse an RTE table.
-            self._with_row_id = True
 
         return self
 
@@ -4061,9 +4129,15 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         # Apply common configurations
         # The final offset/limit window is sliced out of the combined,
         # reranked results, so each sub-query must fetch enough rows to
-        # cover the skipped prefix as well as the window itself.
+        # cover the skipped prefix as well as the window itself. Default RRF
+        # fusion additionally needs a candidate window larger than the
+        # returned page (#4758): with only `limit + offset` rows per side, a
+        # smaller limit can return a different top result instead of just a
+        # shorter list.
         limit = self._limit or DEFAULT_HYBRID_LIMIT
-        sub_query_limit = limit + (self._offset or 0)
+        sub_query_limit = _hybrid_sub_query_limit(
+            limit, self._offset or 0, self._reranker
+        )
         self._vector_query.limit(sub_query_limit)
         self._fts_query.limit(sub_query_limit)
         # WAL-PK-FUSION: without the fallback, select `self._columns` as is.
@@ -5860,6 +5934,18 @@ class AsyncVectorQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         return AsyncRecordBatchReader(results, max_batch_length=max_batch_length)
 
 
+async def _execute_hybrid_subquery_legs(
+    fts: AsyncFTSQuery, vector: AsyncVectorQuery, timeout: Optional[timedelta]
+) -> tuple[pa.Table, pa.Table]:
+    fts._inner, vector._inner = await _share_hybrid_subquery_filter(
+        fts._inner, vector._inner
+    )
+    fts_results, vector_results = await asyncio.gather(
+        fts.to_arrow(timeout=timeout), vector.to_arrow(timeout=timeout)
+    )
+    return fts_results, vector_results
+
+
 class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
     """
     A query builder that performs hybrid vector and full text search.
@@ -5935,7 +6021,30 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
     def get_wand_factor(self) -> Optional[float]:
         return self._inner.get_wand_factor()
 
+    def _reject_explicit_zero_limit(self) -> None:
+        """Reject an explicit zero limit before any work runs for this query.
+
+        `_run_hybrid` checks the limit that `_create_child_queries`
+        derives, but Blob schema discovery and plan analysis do not go
+        through it, so they call this first instead. The effective limit
+        can sit on either sub-query (see `_create_child_queries`), so look
+        at both.
+        """
+        fts_req = self._inner.to_fts_query().to_query_request()
+        vec_req = self._inner.to_vector_query().to_query_request()
+        limit = fts_req.limit if fts_req.limit is not None else vec_req.limit
+        if limit is None:
+            limit = DEFAULT_HYBRID_LIMIT
+        if limit == 0:
+            raise ValueError(
+                "k must be positive: a hybrid query needs limit(1) or more"
+            )
+
     async def _blob_output_schema(self) -> pa.Schema:
+        # Schema discovery calls output_schema() on the vector leg, which
+        # on a remote table sends the query itself, so an explicit zero
+        # limit has to be rejected before it runs.
+        self._reject_explicit_zero_limit()
         vector_query = AsyncVectorQuery(self._inner.to_vector_query(), self._table)
         return await vector_query.output_schema()
 
@@ -6000,9 +6109,13 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         # offset() pushes the offset down into both sub-queries, which would make
         # each of them skip its own first `offset` rows. The window has to be
         # taken out of the combined, reranked results instead, so fetch the
-        # skipped prefix here too and slice it off afterwards.
-        fts_query.limit(limit + offset)
-        vec_query.limit(limit + offset)
+        # skipped prefix here too and slice it off afterwards. Default RRF
+        # fusion additionally needs a candidate window larger than the
+        # returned page (#4758), so with that reranker never fetch fewer than
+        # DEFAULT_HYBRID_RANK_WINDOW rows per side.
+        sub_query_limit = _hybrid_sub_query_limit(limit, offset, self._reranker)
+        fts_query.limit(sub_query_limit)
+        vec_query.limit(sub_query_limit)
         fts_query.offset(0)
         vec_query.offset(0)
 
@@ -6044,6 +6157,14 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         blob_sources: Optional[dict[str, str]] = None,
     ) -> AsyncRecordBatchReader:
         fts_query, vec_query, limit, offset = await self._create_child_queries()
+        if limit == 0:
+            # An empty page needs no candidates. Reject it before anything
+            # runs, whatever the offset: building an empty result would need
+            # the output schema, and on a remote table output_schema() itself
+            # sends the vector and full-text queries.
+            raise ValueError(
+                "k must be positive: a hybrid query needs limit(1) or more"
+            )
 
         req = fts_query._inner.to_query_request()
         blob_auto_row_id = bool(blob_sources)
@@ -6061,10 +6182,15 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         self._blob_auto_row_id = blob_auto_row_id
         self._blob_paths = blob_paths
 
-        fts_results, vector_results = await asyncio.gather(
-            fts_query.to_arrow(timeout=timeout),
-            vec_query.to_arrow(timeout=timeout),
-        )
+        if isinstance(req.filter, str) and _uses_sql_subquery_filter(req.filter):
+            fts_results, vector_results = await _execute_hybrid_subquery_legs(
+                fts_query, vec_query, timeout
+            )
+        else:
+            fts_results, vector_results = await asyncio.gather(
+                fts_query.to_arrow(timeout=timeout),
+                vec_query.to_arrow(timeout=timeout),
+            )
         if self._pk_fusion is not None:  # WAL-PK-FUSION: delete.
             vector_results, fts_results = self._pk_fusion.stamp(
                 vector_results, fts_results
@@ -6112,14 +6238,14 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         RRFReranker(K=60)
             ProjectionExec: expr=[vector@0 as vector, text@3 as text, _distance@2 as _distance, _rowid@1 as _rowid]
               LanceRead: uri=..., projection=[text], source=stream(_rowid)
-                GlobalLimitExec: skip=0, fetch=10
+                GlobalLimitExec: skip=0, fetch=50
                   FilterExec: _distance@2 IS NOT NULL
                     SortExec: TopK(fetch=1), expr=[_distance@2 ASC NULLS LAST, _rowid@1 ASC NULLS LAST], preserve_partitioning=[false]
                       KNNVectorDistance: metric=l2
                         LanceRead: uri=..., projection=[vector], num_fragments=..., ...
             ProjectionExec: expr=[vector@2 as vector, text@3 as text, _score@1 as _score, _rowid@0 as _rowid]
               LanceRead: uri=..., projection=[vector, text], source=stream(_rowid)
-                GlobalLimitExec: skip=0, fetch=10
+                GlobalLimitExec: skip=0, fetch=50
                   MatchQuery: column=text, query=[hello]
 
         Parameters
@@ -6161,6 +6287,9 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         -------
         plan : str
         """
+        # Plan analysis executes both legs, so an explicit zero limit has
+        # to be rejected before either of them runs.
+        self._reject_explicit_zero_limit()
         fts_query, vec_query, _, _ = await self._create_child_queries()
 
         results = ["Vector Search Query:"]
