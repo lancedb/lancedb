@@ -1284,7 +1284,14 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
 
     async fn open_job(&self, job_id: &str) -> Result<Job> {
         let handle = super::job::RemoteJob::new(self.client.clone(), job_id.to_string());
-        match handle.open(self.sql_client.as_ref()).await {
+        let sql = self.sql_client.as_ref();
+        let lookup = handle.open(sql);
+        // Discovery and the first authorized description share the caller's deadline.
+        let result = match sql {
+            Some(client) => client.with_request_timeout("open_job", lookup).await,
+            None => lookup.await,
+        };
+        match result {
             Ok(job) => Ok(job),
             Err(
                 error @ Error::Http {

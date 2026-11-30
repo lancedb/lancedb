@@ -125,6 +125,7 @@ type ReceivedExchanges = Arc<std::sync::Mutex<Vec<(String, Option<RecordBatch>)>
 #[derive(Clone)]
 struct TestSqlService {
     registry_job_details: bool,
+    delay_next_sql_info: Arc<AtomicBool>,
     adaptive: bool,
     defer: bool,
     invalid_decision: bool,
@@ -333,6 +334,7 @@ impl Default for TestSqlService {
             optimize_error: None,
             prewarm_error: None,
             registry_job_details: false,
+            delay_next_sql_info: Default::default(),
             prewarm_azure_supported: false,
             exchange_drops: Arc::new(AtomicUsize::new(0)),
             result,
@@ -382,6 +384,9 @@ impl FlightService for TestSqlService {
             })
             .is_some()
         {
+            if self.delay_next_sql_info.swap(false, Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
             let mut response = Response::new(FlightInfo::new());
             if self.registry_job_details {
                 response
@@ -4964,6 +4969,35 @@ async fn maintenance_sql_monitor_preserves_failures_and_rejects_other_handles() 
             .to_string()
             .contains("does not match")
     );
+    shutdown.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn reopen_job_timeout_during_discovery_can_be_retried() {
+    let service = TestSqlService {
+        adaptive: true,
+        registry_job_details: true,
+        delay_next_sql_info: Arc::new(AtomicBool::new(true)),
+        result: status_row(serde_json::json!({
+            "job_id": "saved", "job_type": "cleanup", "job_state": "DONE"
+        })),
+        ..Default::default()
+    };
+    let statements = service.statements.clone();
+    let mut config = ClientConfig::default();
+    config.timeout_config.timeout = Some(Duration::from_millis(500));
+    let (sql, shutdown) = start_sql_service(service, config).await;
+    let db = RemoteDatabase::new_mock(|_| -> http::Response<String> {
+        panic!("a timed-out probe must not select REST")
+    })
+    .with_sql_client(sql);
+    let first = tokio::time::timeout(Duration::from_secs(3), db.open_job("saved"))
+        .await
+        .expect("open_job exceeded the configured overall timeout");
+    assert!(matches!(first, Err(Error::Runtime { message }) if message == "open_job timed out"));
+    assert!(statements.lock().unwrap().is_empty());
+    let job = db.open_job("saved").await.unwrap();
+    assert_eq!(job.job_type().as_deref(), Some("cleanup"));
     shutdown.send(()).unwrap();
 }
 

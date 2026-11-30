@@ -228,6 +228,14 @@ impl SqlClient {
         }
     }
 
+    pub(super) async fn with_request_timeout<T>(
+        &self,
+        operation: &str,
+        request: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        with_overall_timeout(self.inner.overall_timeout()?, operation, request).await
+    }
+
     /// Discover the server contract before looking up an opaque job ID. Only the
     /// protocol version is cached; each description is authorized by the server.
     pub(super) async fn supports_registry_job_details(&self) -> Result<bool> {
