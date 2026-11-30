@@ -5,6 +5,7 @@ import base64
 import io
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -265,6 +266,30 @@ def test_local_images_still_work_when_downloads_disabled(
     for source in (str(image_path), image_bytes, Image.open(io.BytesIO(image_bytes))):
         with prepare_image(provider, source) as image:
             assert image.size == (4, 4)
+
+
+@pytest.mark.parametrize("cls", [OpenClipEmbeddings, SigLipEmbeddings])
+@pytest.mark.parametrize(
+    "path", [r"C:\images\photo #1%.png", "D:/images/photo #1%.png", r"C:photo.png"]
+)
+@pytest.mark.parametrize("allow_image_downloads", [True, False])
+def test_windows_image_paths_do_not_download(
+    cls, path, allow_image_downloads, monkeypatch
+):
+    Image = pytest.importorskip("PIL.Image")
+    provider = cls.model_construct(allow_image_downloads=allow_image_downloads)
+    # Simulate Windows without changing os.name for pytest or pathlib.
+    monkeypatch.setattr(f"{cls.__module__}.os", SimpleNamespace(name="nt"))
+    open_image = Mock(return_value=Image.new("RGB", (4, 4), color="red"))
+    monkeypatch.setattr(Image, "open", open_image)
+    fetch = Mock(side_effect=AssertionError("Local paths must not be downloaded"))
+    monkeypatch.setattr(cls, "_fetch_image_url", fetch)
+
+    with provider._to_pil(path) as image:
+        assert image.size == (4, 4)
+
+    open_image.assert_called_once_with(path)
+    fetch.assert_not_called()
 
 
 @pytest.mark.parametrize(

@@ -144,7 +144,8 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
             parsed = urlparse.urlparse(image)
             if parsed.scheme == "file":
                 return PIL_Image.open(parsed.path).convert("RGB")
-            elif parsed.scheme == "":
+            elif parsed.scheme == "" or (os.name == "nt" and len(parsed.scheme) == 1):
+                # A Windows drive letter parses as a one-character URL scheme.
                 path = image if os.name == "nt" else parsed.path
                 return PIL_Image.open(path).convert("RGB")
             elif parsed.scheme in ("http", "https"):

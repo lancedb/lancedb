@@ -156,10 +156,10 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
             return image
         elif isinstance(image, str):
             parsed = urlparse.urlparse(image)
-            # TODO handle drive letter on windows.
             if parsed.scheme == "file":
                 return PIL_Image.open(url2pathname(parsed.path))
-            elif parsed.scheme == "":
+            elif parsed.scheme == "" or (os.name == "nt" and len(parsed.scheme) == 1):
+                # A Windows drive letter parses as a one-character URL scheme.
                 return PIL_Image.open(image if os.name == "nt" else parsed.path)
             elif parsed.scheme in ("http", "https"):
                 return PIL_Image.open(io.BytesIO(self._fetch_image_url(image)))
