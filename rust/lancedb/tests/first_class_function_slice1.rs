@@ -115,6 +115,29 @@ fn application_and_binding_match_shared_remote_goldens() {
     );
 }
 
+/// Initialization values travel as JSON on the application, including
+/// floats, and as the validated Arrow row on the binding.
+#[test]
+fn initialized_application_and_binding_match_shared_remote_goldens() {
+    let application =
+        FunctionApplication::from_json(&fixture("remote_initialized_function_application.json"))
+            .expect("application fixture");
+    assert!(!application.has_unknown_fields());
+    assert_eq!(application.initialization()["temperature"], 0.25);
+    assert_eq!(
+        application.to_canonical_json().expect("canonical JSON"),
+        fixture("remote_initialized_function_application.canonical.json").trim()
+    );
+
+    let binding = FunctionBinding::from_json(&fixture("remote_initialized_function_binding.json"))
+        .expect("binding fixture");
+    assert!(binding.initialization().is_some());
+    assert_eq!(
+        binding.to_canonical_json().expect("canonical JSON"),
+        fixture("remote_initialized_function_binding.canonical.json").trim()
+    );
+}
+
 #[test]
 fn refresh_job_result_matches_shared_canonical_golden() {
     let result = job_result("remote_refresh_job.json");
@@ -159,13 +182,17 @@ fn unknown_fields_and_discriminators_are_forward_decodable() {
     let version = FunctionVersion::from_json(&result.to_string()).expect("future remote value");
     assert_eq!(version.image().descriptor["future_interface"]["version"], 2);
     assert_eq!(version.signature().output.kind, "future_output_shape");
-    assert_eq!(
-        serde_json::from_str::<Value>(
-            &version.to_canonical_json().expect("canonical future value")
-        )
-        .expect("canonical JSON")["image"]["descriptor"]["future_interface"],
-        serde_json::json!({"version": 2})
-    );
+    let canonical: Value =
+        serde_json::from_str(&version.to_canonical_json().expect("canonical future value"))
+            .expect("canonical JSON");
+
+    let mut expected: Value =
+        serde_json::from_str(fixture("remote_function_version.canonical.json").trim())
+            .expect("canonical FunctionVersion fixture");
+    expected["image"]["descriptor"]["future_interface"] = serde_json::json!({"version": 2});
+    expected["signature"]["output"]["kind"] = Value::String("future_output_shape".to_string());
+    assert_eq!(canonical, expected);
+    assert!(canonical.get("future_version_metadata").is_none());
 }
 
 #[test]

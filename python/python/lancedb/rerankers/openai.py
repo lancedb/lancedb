@@ -21,7 +21,7 @@ class OpenaiReranker(Reranker):
 
     Parameters
     ----------
-    model_name : str, default "gpt-4-turbo-preview"
+    model_name : str, default "gpt-5.6-sol"
         The name of the cross encoder model to use.
     column : str, default "text"
         The name of the column to use as input to the cross encoder model.
@@ -33,7 +33,7 @@ class OpenaiReranker(Reranker):
 
     def __init__(
         self,
-        model_name: str = "gpt-4-turbo-preview",
+        model_name: str = "gpt-5.6-sol",
         column: str = "text",
         return_score="relevance",
         api_key: Optional[str] = None,
@@ -50,35 +50,45 @@ class OpenaiReranker(Reranker):
         result_set = self._handle_empty_results(result_set)
         if len(result_set) == 0:
             return result_set
-        docs = result_set[self.column].to_pylist()
+        docs = [
+            {"index": index, "content": content}
+            for index, content in enumerate(result_set[self.column].to_pylist())
+        ]
         response = self._client.chat.completions.create(
             model=self.model_name,
             response_format={"type": "json_object"},
-            temperature=0,
             messages=[
                 {
                     "role": "system",
-                    "content": "You are an expert relevance ranker. Given a list of\
-                        documents and a query, your job is to determine the relevance\
-                        each document is for answering the query. Your output is JSON,\
-                        which is a list of documents. Each document has two fields,\
-                        content and relevance_score.  relevance_score is from 0.0 to\
-                        1.0 indicating the relevance of the text to the given query.\
-                        Make sure to include all documents in the response.",
+                    "content": (
+                        "Rank each document's relevance to the query. Return a JSON "
+                        "object with a documents array containing one entry per input. "
+                        "Each entry must contain the original integer index and a "
+                        "relevance_score from 0.0 to 1.0."
+                    ),
                 },
-                {"role": "user", "content": f"Query: {query} Docs: {docs}"},
+                {
+                    "role": "user",
+                    "content": json.dumps({"query": str(query), "documents": docs}),
+                },
             ],
         )
         results = json.loads(response.choices[0].message.content)["documents"]
-        docs, scores = list(
-            zip(*[(result["content"], result["relevance_score"]) for result in results])
-        )  # tuples
-        # replace the self.column column with the docs
-        result_set = result_set.drop(self.column)
-        result_set = result_set.append_column(
-            self.column, pa.array(docs, type=pa.string())
-        )
-        # add the scores
+        scores_by_index = {}
+        for result in results:
+            index = result.get("index")
+            if type(index) is not int or not 0 <= index < len(docs):
+                raise ValueError("The model returned an invalid document index")
+            if index in scores_by_index:
+                raise ValueError("The model returned a duplicate document index")
+            scores_by_index[index] = result["relevance_score"]
+        missing = len(docs) - len(scores_by_index)
+        if missing:
+            raise ValueError(
+                f"The model returned no relevance_score for {missing} of "
+                f"{len(docs)} documents"
+            )
+        scores = [scores_by_index[index] for index in range(len(docs))]
         result_set = result_set.append_column(
             "_relevance_score", pa.array(scores, type=pa.float32())
         )
@@ -129,4 +139,4 @@ class OpenaiReranker(Reranker):
                 "OPENAI_API_KEY not set. Either set it in your environment or \
                 pass it as `api_key` argument to the CohereReranker."
             )
-        return openai.OpenAI(api_key=os.environ.get("OPENAI_API_KEY") or self.api_key)
+        return openai.OpenAI(api_key=self.api_key or os.environ.get("OPENAI_API_KEY"))

@@ -35,6 +35,10 @@ optional name: string;
 Optional custom name for the index.
 
 If not provided, a default name will be generated based on the column name.
+Existing and generated names remain addressable through index operations,
+except that remote tables reject empty names, `.` and `..` to prevent URL
+path normalization. Existing `.` or `..` indices on managed tables require
+server-side cleanup, or a native connection with direct dataset access.
 
 ***
 
@@ -77,4 +81,7 @@ optional waitTimeoutSeconds: number;
 
 Timeout in seconds to wait for index creation to complete.
 
-If not specified, the method will return immediately after starting the index creation.
+Only applies to LanceDB Enterprise tables, which build the index in the
+background.
+If not specified, `createIndex` returns once the build is scheduled.
+LanceDB Embedded tables always build the index before `createIndex` returns.

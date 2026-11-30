@@ -14,7 +14,10 @@ use lance::index::vector::VectorIndexParams;
 use lance::index::vector::utils::infer_vector_dim;
 use lance_arrow::json::is_json_field;
 use lance_index::IndexType;
-use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
+use lance_index::scalar::{
+    BuiltinIndexType, ScalarIndexParams, bitmap::BitmapIndexPlugin, fmindex::FMIndexPlugin,
+    label_list::LabelListIndexPlugin,
+};
 use lance_index::vector::bq::RQBuildParams;
 use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_index::vector::ivf::IvfBuildParams;
@@ -25,12 +28,11 @@ use crate::error::{Error, Result};
 
 /// Resolved column, index parameters and index type for one build.
 pub(super) type PreparedIndex = (String, Box<dyn lance::index::IndexParams>, IndexType);
-use crate::index::Index;
 use crate::index::vector::{VectorIndex, suggested_num_sub_vectors};
+use crate::index::{AutoIndex, Index};
 use crate::utils::{
-    resolve_lance_fts_field_path, supported_bitmap_data_type, supported_btree_data_type,
-    supported_fm_data_type, supported_fts_data_type, supported_label_list_data_type,
-    supported_vector_data_type, supported_zonemap_data_type,
+    resolve_lance_fts_field_path, supported_vector_data_type, supports_btree_field,
+    supports_scalar_index, supports_zonemap_field, validate_fts_field,
 };
 
 use super::NativeTable;
@@ -115,14 +117,24 @@ impl NativeTable {
     pub(super) async fn prepare_index(
         &self,
         opts: &crate::index::IndexBuilder,
-    ) -> Result<PreparedIndex> {
+    ) -> Result<Option<PreparedIndex>> {
+        self.dataset.ensure_mutable()?;
+        let dataset = self.dataset.get().await?;
+        if opts.exist_ok
+            && let Some(name) = &opts.name
+            && dataset
+                .load_indices()
+                .await?
+                .iter()
+                .any(|index| &index.name == name)
+        {
+            return Ok(None);
+        }
         if opts.columns.len() != 1 {
             return Err(Error::Schema {
                 message: "Multi-column (composite) indices are not yet supported".to_string(),
             });
         }
-        self.dataset.ensure_mutable()?;
-        let dataset = self.dataset.get().await?;
         let (column, field) = if let Index::FTS(params) = &opts.index {
             let resolved = resolve_lance_fts_field_path(dataset.schema(), &opts.columns[0])?;
             if params.get_document_granularity().is_list_element() && resolved.list_depth == 0 {
@@ -137,9 +149,48 @@ impl NativeTable {
         } else {
             Self::resolve_index_field(dataset.schema(), &opts.columns[0])?
         };
-        let params = self.make_index_params(&field, opts.index.clone()).await?;
-        let index_type = self.get_index_type_for_field(&field, &opts.index);
-        Ok((column, params, index_type))
+        if let Some(name) = Self::guarded_index_name(opts, &column)?
+            && dataset
+                .load_indices()
+                .await?
+                .iter()
+                .any(|index| index.name == name)
+        {
+            return Ok(None);
+        }
+        let index_type = Self::get_index_type_for_field(&field, &opts.index)?;
+        let params = Self::make_index_params(&field, opts.index.clone(), index_type)?;
+        Ok(Some((column, params, index_type)))
+    }
+
+    fn guarded_index_name(
+        opts: &crate::index::IndexBuilder,
+        column: &str,
+    ) -> Result<Option<String>> {
+        let name = if opts.exist_ok {
+            Some(if let Some(name) = &opts.name {
+                name.clone()
+            } else {
+                let names = lance_core::datatypes::parse_field_path(column)?;
+                let default_name = if matches!(&opts.index, Index::FTS(_))
+                    || names.iter().any(|name| name.contains('.'))
+                {
+                    column.to_string()
+                } else {
+                    names.join(".")
+                };
+                let suffix = if matches!(&opts.index, Index::FTS(params) if params.get_document_granularity().is_list_element())
+                {
+                    "_list_element_idx"
+                } else {
+                    "_idx"
+                };
+                format!("{default_name}{suffix}")
+            })
+        } else {
+            None
+        };
+        Ok(name)
     }
 
     /// Builds a prepared index and publishes the new dataset version.
@@ -150,19 +201,51 @@ impl NativeTable {
     ) -> Result<()> {
         let (column, lance_idx_params, index_type) = prepared;
         let mut dataset = (*self.dataset.get().await?).clone();
+        let guarded_name = Self::guarded_index_name(&opts, &column)?;
+        if let Some(name) = &guarded_name
+            && dataset
+                .load_indices()
+                .await?
+                .iter()
+                .any(|index| &index.name == name)
+        {
+            return Ok(());
+        }
         let columns = [column.as_str()];
         let mut builder = dataset
             .create_index_builder(&columns, index_type, lance_idx_params.as_ref())
             .train(opts.train)
-            .replace(opts.replace);
+            .replace(opts.replace && !opts.exist_ok);
 
-        if let Some(name) = opts.name {
+        if let Some(name) = guarded_name.clone().or(opts.name) {
             builder = builder.name(name);
         }
         if let Some(progress) = opts.progress {
             builder = builder.progress(progress);
         }
-        builder.await?;
+        if let Err(error) = builder.await {
+            if let Some(name) = guarded_name {
+                self.dataset.reload().await?;
+                if self
+                    .dataset
+                    .get()
+                    .await?
+                    .load_indices()
+                    .await?
+                    .iter()
+                    .any(|index| index.name == name)
+                {
+                    return Ok(());
+                }
+            }
+            return Err(error.into());
+        }
+        // A writer already open was built before this index existed, so it has
+        // to pick it up here or a read needing it is refused until it reopens.
+        self.dataset
+            .shard_writer()
+            .refresh_maintained_indexes(&dataset)
+            .await;
         self.dataset.update(dataset);
         Ok(())
     }
@@ -195,14 +278,14 @@ impl NativeTable {
     }
 
     // Convert LanceDB Index to Lance IndexParams
-    pub(super) async fn make_index_params(
-        &self,
+    fn make_index_params(
         field: &Field,
         index_opts: Index,
+        index_type: IndexType,
     ) -> Result<Box<dyn lance::index::IndexParams>> {
         match index_opts {
             Index::Auto => {
-                if supported_vector_data_type(field.data_type()) {
+                if index_type == IndexType::Vector {
                     // Use IvfPq as the default for auto vector indices
                     let dim = Self::get_vector_dimension(field)?;
                     let ivf_params = lance_index::vector::ivf::IvfBuildParams::default();
@@ -216,26 +299,18 @@ impl NativeTable {
                             pq_params,
                         );
                     Ok(Box::new(lance_idx_params))
-                } else if supported_btree_data_type(field.data_type()) {
+                } else {
                     Ok(Box::new(ScalarIndexParams::for_builtin(
                         BuiltinIndexType::BTree,
                     )))
-                } else {
-                    Err(Error::InvalidInput {
-                        message: format!(
-                            "there are no indices supported for the field `{}` with the data type {}",
-                            field.name(),
-                            field.data_type()
-                        ),
-                    })?
                 }
             }
-            Index::BTree(_) => {
-                Self::validate_index_type(field, "BTree", supported_btree_data_type)?;
-                Ok(Box::new(ScalarIndexParams::for_builtin(
-                    BuiltinIndexType::BTree,
-                )))
-            }
+            Index::BTree(_) => Self::scalar_index_params(
+                field,
+                "BTree",
+                BuiltinIndexType::BTree,
+                supports_btree_field(field),
+            ),
             Index::Bitmap(_) => {
                 if is_json_field(field) {
                     return Err(Error::Schema {
@@ -245,29 +320,31 @@ impl NativeTable {
                         ),
                     });
                 }
-                Self::validate_index_type(field, "Bitmap", supported_bitmap_data_type)?;
-                Ok(Box::new(ScalarIndexParams::for_builtin(
+                Self::scalar_index_params(
+                    field,
+                    "Bitmap",
                     BuiltinIndexType::Bitmap,
-                )))
+                    supports_scalar_index(&BitmapIndexPlugin, field),
+                )
             }
-            Index::LabelList(_) => {
-                Self::validate_index_type(field, "LabelList", supported_label_list_data_type)?;
-                Ok(Box::new(ScalarIndexParams::for_builtin(
-                    BuiltinIndexType::LabelList,
-                )))
-            }
-            Index::Fm(_) => {
-                Self::validate_index_type(field, "FM", supported_fm_data_type)?;
-                Ok(Box::new(ScalarIndexParams::for_builtin(
-                    BuiltinIndexType::Fm,
-                )))
-            }
-            Index::ZoneMap(_) => {
-                Self::validate_index_type(field, "ZoneMap", supported_zonemap_data_type)?;
-                Ok(Box::new(ScalarIndexParams::for_builtin(
-                    BuiltinIndexType::ZoneMap,
-                )))
-            }
+            Index::LabelList(_) => Self::scalar_index_params(
+                field,
+                "LabelList",
+                BuiltinIndexType::LabelList,
+                supports_scalar_index(&LabelListIndexPlugin, field),
+            ),
+            Index::Fm(_) => Self::scalar_index_params(
+                field,
+                "FM",
+                BuiltinIndexType::Fm,
+                supports_scalar_index(&FMIndexPlugin, field),
+            ),
+            Index::ZoneMap(_) => Self::scalar_index_params(
+                field,
+                "ZoneMap",
+                BuiltinIndexType::ZoneMap,
+                supports_zonemap_field(field),
+            ),
             Index::NGram(_) => Ok(Box::new(ScalarIndexParams::for_builtin(
                 BuiltinIndexType::NGram,
             ))),
@@ -288,8 +365,17 @@ impl NativeTable {
                     ScalarIndexParams::for_builtin(BuiltinIndexType::RTree).with_params(&params),
                 ))
             }
+            // Lance resolves the plugin by name and the plugin checks the column
+            // and the parameters, so there is nothing to validate here.
+            Index::Plugin(plugin) => {
+                let mut params = ScalarIndexParams::new(plugin.index_type);
+                params.params = plugin
+                    .params
+                    .map(|params| serde_json::Value::Object(params).to_string());
+                Ok(Box::new(params))
+            }
             Index::FTS(fts_opts) => {
-                Self::validate_index_type(field, "FTS", supported_fts_data_type)?;
+                validate_fts_field(field)?;
                 Ok(Box::new(fts_opts))
             }
             Index::IvfFlat(index) => {
@@ -352,7 +438,10 @@ impl NativeTable {
                     index.sample_rate,
                     index.max_iterations,
                 );
-                let rq_params = RQBuildParams::new(index.num_bits.unwrap_or(1) as u8);
+                let rq_params = index
+                    .num_bits
+                    .map(|num_bits| RQBuildParams::new(num_bits as u8))
+                    .unwrap_or_default();
                 let lance_idx_params = VectorIndexParams::with_ivf_rq_params(
                     index.distance_type.into(),
                     ivf_params,
@@ -430,19 +519,28 @@ impl NativeTable {
         }
     }
 
+    fn scalar_index_params(
+        field: &Field,
+        index_name: &str,
+        index_type: BuiltinIndexType,
+        supported: bool,
+    ) -> Result<Box<dyn lance::index::IndexParams>> {
+        Self::validate_index_type(field, index_name, |_| supported)?;
+        Ok(Box::new(ScalarIndexParams::for_builtin(index_type)))
+    }
+
     // Helper method to get the correct IndexType based on the Index variant and field data type
-    pub(super) fn get_index_type_for_field(&self, field: &Field, index: &Index) -> IndexType {
-        match index {
-            Index::Auto => {
-                if supported_vector_data_type(field.data_type()) {
-                    IndexType::Vector
-                } else if supported_btree_data_type(field.data_type()) {
-                    IndexType::BTree
-                } else {
-                    // This should not happen since make_index_params would have failed
-                    IndexType::BTree
+    fn get_index_type_for_field(field: &Field, index: &Index) -> Result<IndexType> {
+        let index_type = match index {
+            Index::Auto => match AutoIndex::resolve(field) {
+                Some(AutoIndex::IvfPq) => IndexType::Vector,
+                Some(AutoIndex::BTree) => IndexType::BTree,
+                None => {
+                    return Err(Error::InvalidInput {
+                        message: AutoIndex::unsupported_message(field),
+                    });
                 }
-            }
+            },
             Index::BTree(_) => IndexType::BTree,
             Index::Bitmap(_) => IndexType::Bitmap,
             Index::LabelList(_) => IndexType::LabelList,
@@ -451,6 +549,7 @@ impl NativeTable {
             Index::NGram(_) => IndexType::NGram,
             Index::BloomFilter(_) => IndexType::BloomFilter,
             Index::RTree(_) => IndexType::RTree,
+            Index::Plugin(_) => IndexType::Scalar,
             Index::FTS(_) => IndexType::Inverted,
             Index::IvfFlat(_)
             | Index::IvfSq(_)
@@ -459,7 +558,8 @@ impl NativeTable {
             | Index::IvfHnswPq(_)
             | Index::IvfHnswSq(_)
             | Index::IvfHnswFlat(_) => IndexType::Vector,
-        }
+        };
+        Ok(index_type)
     }
 }
 
@@ -473,8 +573,8 @@ mod tests {
     use arrow_array::record_batch;
     use arrow_array::{
         Array, ArrayRef, BinaryArray, BooleanArray, FixedSizeListArray, Float32Array, Int32Array,
-        LargeBinaryArray, LargeStringArray, ListArray, RecordBatch, StringArray, StructArray,
-        UInt32Array,
+        LargeBinaryArray, LargeStringArray, ListArray, NullArray, RecordBatch, StringArray,
+        StructArray, UInt32Array, UInt64Array,
     };
     use arrow_data::ArrayDataBuilder;
     use arrow_schema::{DataType, Field, Schema};
@@ -496,6 +596,55 @@ mod tests {
     use lance_index::scalar::FullTextSearchQuery;
     use lance_index::scalar::inverted::query::{FtsQuery, MatchQuery};
 
+    struct OrderPreservingShuffler;
+
+    struct SinglePartitionReader {
+        batches: Vec<RecordBatch>,
+    }
+
+    #[async_trait::async_trait]
+    impl lance_index::vector::v3::shuffler::Shuffler for OrderPreservingShuffler {
+        async fn shuffle(
+            &self,
+            data: Box<dyn lance_io::stream::RecordBatchStream + Unpin + 'static>,
+        ) -> lance_core::Result<Box<dyn lance_index::vector::v3::shuffler::ShuffleReader>> {
+            Ok(Box::new(SinglePartitionReader {
+                batches: data.try_collect().await?,
+            }))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl lance_index::vector::v3::shuffler::ShuffleReader for SinglePartitionReader {
+        async fn read_partition(
+            &self,
+            partition_id: usize,
+        ) -> lance_core::Result<
+            Option<Box<dyn lance_io::stream::RecordBatchStream + Unpin + 'static>>,
+        > {
+            if partition_id != 0 || self.batches.is_empty() {
+                return Ok(None);
+            }
+            let schema = self.batches[0].schema();
+            let stream = futures::stream::iter(self.batches.clone().into_iter().map(Ok));
+            Ok(Some(Box::new(
+                lance_io::stream::RecordBatchStreamAdapter::new(schema, stream),
+            )))
+        }
+
+        fn partition_size(&self, partition_id: usize) -> lance_core::Result<usize> {
+            Ok(if partition_id == 0 {
+                self.batches.iter().map(RecordBatch::num_rows).sum()
+            } else {
+                0
+            })
+        }
+
+        fn total_loss(&self) -> Option<f64> {
+            Some(0.0)
+        }
+    }
+
     fn create_fixed_size_list<T: Array>(
         values: T,
         list_size: i32,
@@ -511,6 +660,63 @@ mod tests {
             .unwrap();
 
         Ok(FixedSizeListArray::from(data))
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_index_exist_ok_preserves_single_identity() {
+        let dir = tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let batch = record_batch!(("id", Int32, (0..512).collect::<Vec<_>>())).unwrap();
+        let table = db.create_table("t", batch).execute().await.unwrap();
+        let second = db.open_table("t").execute().await.unwrap();
+        let (left, right) = tokio::join!(
+            table
+                .create_index(&["id"], Index::BTree(Default::default()))
+                .exist_ok(true)
+                .execute(),
+            second
+                .create_index(&["id"], Index::BTree(Default::default()))
+                .exist_ok(true)
+                .execute()
+        );
+        left.unwrap();
+        right.unwrap();
+        table.checkout_latest().await.unwrap();
+        let indices = table
+            .as_native()
+            .unwrap()
+            .dataset
+            .get()
+            .await
+            .unwrap()
+            .load_indices()
+            .await
+            .unwrap();
+        assert_eq!(indices.len(), 1);
+        let original_uuid = indices[0].uuid;
+        let version = table.version().await.unwrap();
+        table
+            .create_index(&["id"], Index::BTree(Default::default()))
+            .replace(true)
+            .exist_ok(true)
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(table.version().await.unwrap(), version);
+        let indices = table
+            .as_native()
+            .unwrap()
+            .dataset
+            .get()
+            .await
+            .unwrap()
+            .load_indices()
+            .await
+            .unwrap();
+        assert_eq!(indices[0].uuid, original_uuid);
     }
 
     #[tokio::test]
@@ -1112,6 +1318,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_ivf_hnsw_sq_merge_preserves_shuffled_row_order() {
+        use lance::index::vector::builder::IvfIndexBuilder;
+        use lance_core::{ROW_ID, ROW_ID_FIELD, cache::LanceCache};
+        use lance_encoding::decoder::{DecoderPlugins, FilterExpression};
+        use lance_file::reader::{FileReader, FileReaderOptions};
+        use lance_index::INDEX_AUXILIARY_FILE_NAME;
+        use lance_index::vector::hnsw::{HNSW, builder::HnswBuildParams};
+        use lance_index::vector::ivf::IvfBuildParams;
+        use lance_index::vector::sq::{ScalarQuantizer, builder::SQBuildParams};
+        use lance_io::ReadBatchParams;
+        use lance_io::object_store::ObjectStore;
+        use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+        use lance_io::stream::RecordBatchStreamAdapter;
+        use lance_io::utils::CachedFileSize;
+
+        const NUM_ROWS: usize = 64;
+        const DIMENSION: i32 = 16;
+
+        let tmp_dir = tempdir().unwrap();
+        let conn = connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let vector_field = Field::new(
+            "embeddings",
+            DataType::FixedSizeList(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                DIMENSION,
+            ),
+            false,
+        );
+        let values = Float32Array::from_iter_values(
+            (0..NUM_ROWS * DIMENSION as usize).map(|value| (value % 97) as f32),
+        );
+        let vectors = Arc::new(create_fixed_size_list(values, DIMENSION).unwrap());
+        let table_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![vector_field.clone()])),
+            vec![vectors.clone()],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("test", table_batch)
+            .execute()
+            .await
+            .unwrap();
+
+        let dataset_guard = table.as_native().unwrap().dataset.get().await.unwrap();
+        let dataset = (*dataset_guard).clone();
+        drop(dataset_guard);
+
+        // Descending row IDs are a small sentinel for the removed merge-time
+        // sort. The old sort reordered this batch and used FixedSizeList::take,
+        // which overflowed for the large partitions reported in #3126.
+        let expected_row_ids = (0..NUM_ROWS as u64).rev().collect::<Vec<_>>();
+        let input_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![ROW_ID_FIELD.clone(), vector_field])),
+            vec![
+                Arc::new(UInt64Array::from(expected_row_ids.clone())),
+                vectors,
+            ],
+        )
+        .unwrap();
+        let input = RecordBatchStreamAdapter::new(
+            input_batch.schema(),
+            futures::stream::iter(vec![Ok(input_batch)]),
+        );
+
+        let index_dir = dataset.indices_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut builder = IvfIndexBuilder::<HNSW, ScalarQuantizer>::new(
+            dataset,
+            "embeddings".to_string(),
+            index_dir.clone(),
+            lance_linalg::distance::DistanceType::L2,
+            Box::new(OrderPreservingShuffler),
+            Some(IvfBuildParams::new(1)),
+            Some(SQBuildParams::default()),
+            HnswBuildParams::default(),
+            None,
+        )
+        .unwrap();
+        builder.shuffle_data_input(Some(input));
+        builder.build().await.unwrap();
+
+        let object_store = Arc::new(ObjectStore::local());
+        let scheduler = ScanScheduler::new(object_store, SchedulerConfig::default_for_testing());
+        let auxiliary_path = index_dir.join(INDEX_AUXILIARY_FILE_NAME);
+        let reader = FileReader::try_open(
+            scheduler
+                .open_file(&auxiliary_path, &CachedFileSize::unknown())
+                .await
+                .unwrap(),
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &LanceCache::no_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let batches = reader
+            .read_stream(
+                ReadBatchParams::RangeFull,
+                u32::MAX,
+                1,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let stored_row_ids = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column_by_name(ROW_ID)
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(stored_row_ids, expected_row_ids);
+    }
+
+    #[tokio::test]
     async fn test_create_index_ivf_hnsw_pq() {
         use std::iter::repeat_with;
 
@@ -1215,6 +1550,172 @@ mod tests {
         assert_eq!(stats.num_indexed_rows, 512);
         assert_eq!(stats.num_unindexed_rows, 0);
         assert_eq!(stats.distance_type, Some(crate::DistanceType::L2));
+    }
+
+    #[rstest::rstest]
+    #[case("Customer lookup", false)]
+    #[case("Customer lookup", true)]
+    #[case("café_idx", false)]
+    #[case("café_idx", true)]
+    #[tokio::test]
+    async fn test_custom_index_names_preserve_exist_ok(
+        #[case] name: &str,
+        #[case] background: bool,
+    ) {
+        let conn = connect("memory://").execute().await.unwrap();
+        let batch = record_batch!(("i", Int32, [1])).unwrap();
+        let table = conn
+            .create_table("my_table", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        let builder = table
+            .create_index(&["i"], Index::Auto)
+            .name(name.to_string())
+            .exist_ok(true);
+        if background {
+            builder.execute_async().await.unwrap().wait().await.unwrap();
+        } else {
+            builder.execute().await.unwrap();
+        }
+        let indices = table.list_indices().await.unwrap();
+        assert_eq!(indices.len(), 1);
+        assert_eq!(indices[0].name, name);
+        let version = table.version().await.unwrap();
+        let identity = indices[0].index_uuid.clone();
+        // A second call with a different definition must preserve the index.
+        let builder = table
+            .create_index(&["i"], Index::Bitmap(Default::default()))
+            .name(name.to_string())
+            .exist_ok(true);
+        if background {
+            builder.execute_async().await.unwrap().wait().await.unwrap();
+        } else {
+            builder.execute().await.unwrap();
+        }
+        assert_eq!(table.version().await.unwrap(), version);
+        let indices = table.list_indices().await.unwrap();
+        assert_eq!(indices[0].index_uuid, identity);
+        assert_eq!(indices[0].index_type, crate::index::IndexType::BTree);
+        assert!(table.index_stats(name).await.unwrap().is_some());
+        table.drop_index(name).await.unwrap();
+        assert!(table.list_indices().await.unwrap().is_empty());
+        assert_eq!(table.count_rows(None).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_drop_index_with_legacy_index_names() {
+        let conn = connect("memory://").execute().await.unwrap();
+        let batch = record_batch!(("i", Int32, [1])).unwrap();
+        let table = conn
+            .create_table("my_table", batch)
+            .execute()
+            .await
+            .unwrap();
+        let native = table.as_native().unwrap();
+        let params = lance_index::scalar::ScalarIndexParams::for_builtin(
+            lance_index::scalar::BuiltinIndexType::BTree,
+        );
+
+        for name in [".", "..", "old/index", "old\\index"] {
+            // Simulate an index written before LanceDB validated custom names.
+            let mut dataset = (*native.dataset.get().await.unwrap()).clone();
+            dataset
+                .create_index_builder(&["i"], lance_index::IndexType::Scalar, &params)
+                .name(name.to_string())
+                .await
+                .unwrap();
+            native.dataset.update(dataset);
+
+            assert_eq!(table.list_indices().await.unwrap()[0].name, name);
+            table.drop_index(name).await.unwrap();
+            assert!(table.list_indices().await.unwrap().is_empty());
+            assert_eq!(table.count_rows(None).await.unwrap(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_create_btree_on_binary() {
+        let conn = connect("memory://").execute().await.unwrap();
+        let batch = RecordBatch::try_from_iter([
+            (
+                "bytes",
+                Arc::new(BinaryArray::from(vec![b"aa".as_slice(), b"zz".as_slice()])) as ArrayRef,
+            ),
+            (
+                "large_bytes",
+                Arc::new(LargeBinaryArray::from(vec![
+                    b"aa".as_slice(),
+                    b"zz".as_slice(),
+                ])) as ArrayRef,
+            ),
+            (
+                "large_text",
+                Arc::new(LargeStringArray::from(vec!["aa", "zz"])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let table = conn
+            .create_table("binary_table", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        for (column, filter) in [
+            ("bytes", "bytes = X'6161'"),
+            ("large_bytes", "large_bytes = X'6161'"),
+            ("large_text", "large_text = 'aa'"),
+        ] {
+            for index in [Index::BTree(Default::default()), Index::Auto] {
+                table
+                    .create_index(&[column.to_uppercase()], index)
+                    .execute()
+                    .await
+                    .unwrap();
+                let stats = table
+                    .index_stats(&format!("{column}_idx"))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(stats.index_type, crate::index::IndexType::BTree);
+                assert_eq!(stats.num_indexed_rows, 2);
+            }
+            assert_eq!(table.count_rows(Some(filter.to_string())).await.unwrap(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_create_btree_and_zonemap_reject_null_type() {
+        let conn = connect("memory://").execute().await.unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("value", DataType::Null, true)]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(NullArray::new(2))]).unwrap();
+        let table = conn
+            .create_table("null_values", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        for index in [
+            Index::BTree(Default::default()),
+            Index::ZoneMap(Default::default()),
+            Index::Auto,
+        ] {
+            let error = table
+                .create_index(&["value"], index)
+                .execute()
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("data type Null"), "{error}");
+        }
+
+        assert_eq!(
+            table
+                .count_rows(Some("value IS NULL".into()))
+                .await
+                .unwrap(),
+            2
+        );
     }
 
     #[tokio::test]
@@ -1454,6 +1955,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_create_btree_index_on_large_utf8() {
+        let conn = connect("memory://").execute().await.unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("explicit", DataType::LargeUtf8, true),
+            Field::new("auto", DataType::LargeUtf8, true),
+        ]));
+        let values = || {
+            Arc::new(LargeStringArray::from(vec![
+                Some("alpha"),
+                None,
+                Some("omega"),
+                Some("alpha"),
+            ])) as ArrayRef
+        };
+        let batch = RecordBatch::try_new(schema, vec![values(), values()]).unwrap();
+        let table = conn
+            .create_table("large_utf8_btree_table", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        table
+            .create_index(&["explicit"], Index::BTree(BTreeIndexBuilder::default()))
+            .execute()
+            .await
+            .unwrap();
+        // Auto picks BTree for string columns, so LargeUtf8 must get one too.
+        table
+            .create_index(&["auto"], Index::Auto)
+            .execute()
+            .await
+            .unwrap();
+        table
+            .wait_for_index(&["explicit_idx", "auto_idx"], Duration::from_millis(10))
+            .await
+            .unwrap();
+
+        let index_configs = table.list_indices().await.unwrap();
+        assert_eq!(index_configs.len(), 2);
+        for index in index_configs {
+            assert_eq!(index.index_type, crate::index::IndexType::BTree);
+        }
+
+        for column in ["explicit", "auto"] {
+            for (filter, expected_rows) in [
+                (format!("{column} = 'alpha'"), 2),
+                (format!("{column} > 'beta'"), 1),
+                (format!("{column} IS NULL"), 1),
+            ] {
+                let query = table.query().only_if(filter.as_str());
+                let plan = query.explain_plan(false).await.unwrap();
+                assert!(plan.contains("ScalarIndexQuery"), "{filter}: {plan}");
+                let num_rows = query
+                    .execute()
+                    .await
+                    .unwrap()
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|b| b.num_rows())
+                    .sum::<usize>();
+                assert_eq!(num_rows, expected_rows, "{filter}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_create_builtin_scalar_index() {
         for (index, index_type, predicate, invalid_column) in [
             (
@@ -1569,6 +2138,191 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    /// Lance's built-in plugins, created by name through the generic path, are
+    /// listed with the same type as their dedicated builders and serve filters.
+    #[tokio::test]
+    async fn test_create_plugin_index() {
+        use crate::index::IndexType;
+        use crate::index::scalar::PluginIndexBuilder;
+
+        for (name, params, column, index_type, predicate, expected_rows) in [
+            (
+                "ZoneMap",
+                None,
+                "id",
+                IndexType::ZoneMap,
+                "id >= 2 AND id < 4",
+                2,
+            ),
+            (
+                "bloomfilter",
+                Some(serde_json::json!({"number_of_items": 2, "probability": 0.01})),
+                "text",
+                IndexType::BloomFilter,
+                "text = 'abc'",
+                1,
+            ),
+            ("BTREE", None, "id", IndexType::BTree, "id = 3", 1),
+        ] {
+            let conn = connect("memory://").execute().await.unwrap();
+            let batch = record_batch!(
+                ("id", Int32, [1, 2, 3, 4]),
+                ("text", Utf8, [Some("abc"), Some("xyz"), None, Some("")])
+            )
+            .unwrap();
+            let table = conn.create_table("plugin", batch).execute().await.unwrap();
+
+            let mut plugin = PluginIndexBuilder::new(name).unwrap();
+            if let Some(params) = params.clone() {
+                plugin = plugin.params(params).unwrap();
+            }
+            table
+                .create_index(&[column], Index::Plugin(plugin))
+                .name("plugin_idx".into())
+                .execute()
+                .await
+                .unwrap();
+
+            let indices = table.list_indices().await.unwrap();
+            assert_eq!(indices.len(), 1);
+            assert_eq!(indices[0].index_type, index_type, "{name}");
+            assert_eq!(indices[0].columns, [column]);
+            let stats = table.index_stats("plugin_idx").await.unwrap().unwrap();
+            assert_eq!(stats.index_type, index_type);
+            assert_eq!(stats.num_indexed_rows, 4);
+
+            // Lance trained the plugin with the given params, not its defaults.
+            if let Some(params) = params {
+                let dataset = table.as_native().unwrap().dataset.get().await.unwrap();
+                let stats: serde_json::Value =
+                    serde_json::from_str(&dataset.index_statistics("plugin_idx").await.unwrap())
+                        .unwrap();
+                for (key, value) in params.as_object().unwrap() {
+                    assert_eq!(&stats["indices"][0][key], value, "{key}");
+                }
+            }
+
+            let query = table.query().only_if(predicate);
+            let plan = query.explain_plan(false).await.unwrap();
+            assert!(plan.contains("ScalarIndexQuery"), "{name}: {plan}");
+            let batches = query
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(
+                batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                expected_rows,
+                "{name}"
+            );
+        }
+    }
+
+    /// A plugin LanceDB has no type for is listed as `Custom` with the name
+    /// the plugin reports.
+    #[tokio::test]
+    async fn test_create_plugin_index_without_lancedb_type_is_listed_as_custom() {
+        use crate::index::IndexType;
+        use crate::index::scalar::PluginIndexBuilder;
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let batch = record_batch!((
+            "value",
+            Utf8,
+            ["alpha beta", "beta gamma", "gamma delta", "delta alpha"]
+        ))
+        .unwrap();
+        let table = conn.create_table("custom", batch).execute().await.unwrap();
+        table
+            .create_index(
+                &["value"],
+                Index::Plugin(PluginIndexBuilder::new("MinHashLSH").unwrap()),
+            )
+            .execute()
+            .await
+            .unwrap();
+
+        let indices = table.list_indices().await.unwrap();
+        assert_eq!(indices.len(), 1);
+        assert_eq!(
+            indices[0].index_type,
+            IndexType::Custom("MinHashLsh".into())
+        );
+        assert_eq!(indices[0].index_type.to_string(), "MinHashLsh");
+        assert_eq!(indices[0].columns, ["value"]);
+    }
+
+    /// Lance's errors for an unknown plugin, a column the plugin cannot index
+    /// and params the plugin rejects reach the caller, through both execute
+    /// paths, and leave no index behind.
+    #[tokio::test]
+    async fn test_create_plugin_index_errors() {
+        use crate::index::scalar::PluginIndexBuilder;
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let batch =
+            record_batch!(("id", Int32, [1, 2, 3]), ("text", Utf8, ["a", "b", "c"])).unwrap();
+        let table = conn.create_table("errors", batch).execute().await.unwrap();
+
+        let plugin = |name: &str| PluginIndexBuilder::new(name).unwrap();
+        for (column, index, expected) in [
+            (
+                "id",
+                plugin("NoSuchPlugin"),
+                "No scalar index plugin found for name 'nosuchplugin'",
+            ),
+            ("id", plugin("ngram"), "ngram"),
+            (
+                "text",
+                plugin("bloomfilter")
+                    .params(serde_json::json!({"number_of_items": "many"}))
+                    .unwrap(),
+                "invalid type: string \"many\", expected u64",
+            ),
+        ] {
+            let error = table
+                .create_index(&[column], Index::Plugin(index.clone()))
+                .execute()
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .to_lowercase()
+                    .contains(&expected.to_lowercase()),
+                "{error}"
+            );
+
+            let error = table
+                .create_index(&[column], Index::Plugin(index))
+                .execute_async()
+                .await
+                .unwrap()
+                .wait()
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .to_lowercase()
+                    .contains(&expected.to_lowercase()),
+                "{error}"
+            );
+        }
+        assert!(table.list_indices().await.unwrap().is_empty());
+
+        // A missing column is still caught before any build starts.
+        assert!(
+            table
+                .create_index(&["missing"], Index::Plugin(plugin("zonemap")))
+                .execute_async()
+                .await
+                .is_err()
+        );
     }
 
     #[cfg(feature = "geo")]
@@ -2184,6 +2938,50 @@ mod tests {
         let index = index_configs.into_iter().next().unwrap();
         assert_eq!(index.index_type, crate::index::IndexType::LabelList);
         assert_eq!(index.columns, vec!["tags".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn test_list_indices_with_missing_fts_index_files() {
+        let tmp_dir = tempdir().unwrap();
+        let uri = tmp_dir.path().to_str().unwrap();
+        let conn = connect(uri).execute().await.unwrap();
+        let batch = record_batch!(
+            ("id", Int32, [1, 2, 3]),
+            ("text", Utf8, ["alpha", "beta", "gamma"])
+        )
+        .unwrap();
+        let table = conn.create_table("t", batch).execute().await.unwrap();
+        table
+            .create_index(&["text"], Index::FTS(FtsIndexBuilder::default()))
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["id"], Index::BTree(BTreeIndexBuilder::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let fts_uuid = table
+            .list_indices()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|index| index.name == "text_idx")
+            .and_then(|index| index.index_uuid)
+            .unwrap();
+        std::fs::remove_dir_all(tmp_dir.path().join("t.lance/_indices").join(fts_uuid)).unwrap();
+
+        // A new connection, so the index cache cannot serve the deleted files.
+        let conn = connect(uri).execute().await.unwrap();
+        let table = conn.open_table("t").execute().await.unwrap();
+        let mut indices = table.list_indices().await.unwrap();
+        indices.sort_by(|a, b| a.name.cmp(&b.name));
+        let names = indices.iter().map(|i| i.name.as_str()).collect::<Vec<_>>();
+        assert_eq!(names, vec!["id_idx", "text_idx"]);
+        assert_eq!(indices[1].index_type, crate::index::IndexType::FTS);
+        assert_eq!(indices[1].index_details, None);
+        assert!(indices[0].index_details.is_some());
     }
 
     #[tokio::test]

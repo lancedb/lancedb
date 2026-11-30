@@ -4,7 +4,10 @@
 use std::sync::Mutex;
 
 use lancedb::index::Index as LanceDbIndex;
-use lancedb::index::scalar::{BTreeIndexBuilder, FmIndexBuilder, FtsIndexBuilder};
+use lancedb::index::scalar::{
+    BTreeIndexBuilder, BloomFilterIndexBuilder, FmIndexBuilder, FtsIndexBuilder,
+    PluginIndexBuilder, RTreeIndexBuilder, ZoneMapIndexBuilder,
+};
 use lancedb::index::vector::{
     IvfFlatIndexBuilder, IvfHnswPqIndexBuilder, IvfHnswSqIndexBuilder, IvfPqIndexBuilder,
     IvfRqIndexBuilder,
@@ -104,6 +107,7 @@ impl Index {
         num_bits: Option<u32>,
         max_iterations: Option<u32>,
         sample_rate: Option<u32>,
+        target_partition_size: Option<u32>,
     ) -> napi::Result<Self> {
         let mut ivf_pq_builder = IvfPqIndexBuilder::default();
         if let Some(distance_type) = distance_type {
@@ -112,6 +116,9 @@ impl Index {
         }
         if let Some(num_partitions) = num_partitions {
             ivf_pq_builder = ivf_pq_builder.num_partitions(num_partitions);
+        }
+        if let Some(target_partition_size) = target_partition_size {
+            ivf_pq_builder = ivf_pq_builder.target_partition_size(target_partition_size);
         }
         if let Some(num_sub_vectors) = num_sub_vectors {
             ivf_pq_builder = ivf_pq_builder.num_sub_vectors(num_sub_vectors);
@@ -137,6 +144,7 @@ impl Index {
         num_bits: Option<u32>,
         max_iterations: Option<u32>,
         sample_rate: Option<u32>,
+        target_partition_size: Option<u32>,
     ) -> napi::Result<Self> {
         let mut ivf_rq_builder = IvfRqIndexBuilder::default();
         if let Some(distance_type) = distance_type {
@@ -145,6 +153,9 @@ impl Index {
         }
         if let Some(num_partitions) = num_partitions {
             ivf_rq_builder = ivf_rq_builder.num_partitions(num_partitions);
+        }
+        if let Some(target_partition_size) = target_partition_size {
+            ivf_rq_builder = ivf_rq_builder.target_partition_size(target_partition_size);
         }
         if let Some(num_bits) = num_bits {
             ivf_rq_builder = ivf_rq_builder.num_bits(num_bits);
@@ -166,6 +177,7 @@ impl Index {
         num_partitions: Option<u32>,
         max_iterations: Option<u32>,
         sample_rate: Option<u32>,
+        target_partition_size: Option<u32>,
     ) -> napi::Result<Self> {
         let mut ivf_flat_builder = IvfFlatIndexBuilder::default();
         if let Some(distance_type) = distance_type {
@@ -174,6 +186,9 @@ impl Index {
         }
         if let Some(num_partitions) = num_partitions {
             ivf_flat_builder = ivf_flat_builder.num_partitions(num_partitions);
+        }
+        if let Some(target_partition_size) = target_partition_size {
+            ivf_flat_builder = ivf_flat_builder.target_partition_size(target_partition_size);
         }
         if let Some(max_iterations) = max_iterations {
             ivf_flat_builder = ivf_flat_builder.max_iterations(max_iterations);
@@ -214,6 +229,65 @@ impl Index {
         }
     }
 
+    /// `params_json`, if set, must be a string holding a JSON object.
+    #[napi(factory)]
+    pub fn plugin(index_type: String, params_json: Option<String>) -> napi::Result<Self> {
+        let mut builder = PluginIndexBuilder::new(index_type).default_error()?;
+        if let Some(params_json) = params_json {
+            builder = builder.params_json(params_json).default_error()?;
+        }
+        Ok(Self {
+            inner: Mutex::new(Some(LanceDbIndex::Plugin(builder))),
+        })
+    }
+
+    #[napi(factory)]
+    pub fn rtree(page_size: Option<u32>) -> napi::Result<Self> {
+        let mut builder = RTreeIndexBuilder::default();
+        if let Some(page_size) = page_size {
+            builder = builder.page_size(page_size).default_error()?;
+        }
+        Ok(Self {
+            inner: Mutex::new(Some(LanceDbIndex::RTree(builder))),
+        })
+    }
+
+    /// Create a ZoneMap index using the defaults in [`ZoneMapIndexBuilder`].
+    #[napi(factory)]
+    pub fn zone_map() -> Self {
+        Self {
+            inner: Mutex::new(Some(LanceDbIndex::ZoneMap(ZoneMapIndexBuilder::default()))),
+        }
+    }
+
+    /// Create a Bloom filter index with validated [`BloomFilterIndexBuilder`] options.
+    #[napi(factory)]
+    pub fn bloom_filter(
+        number_of_items: Option<f64>,
+        probability: Option<f64>,
+    ) -> napi::Result<Self> {
+        let mut opts = BloomFilterIndexBuilder::default();
+        if let Some(number_of_items) = number_of_items {
+            // JavaScript numbers must be losslessly representable before conversion to u64.
+            if number_of_items.fract() != 0.0
+                || !(1.0..=9_007_199_254_740_991.0).contains(&number_of_items)
+            {
+                return Err(napi::Error::from_reason(
+                    "BloomFilter numberOfItems must be a positive safe integer",
+                ));
+            }
+            opts = opts
+                .number_of_items(number_of_items as u64)
+                .default_error()?;
+        }
+        if let Some(probability) = probability {
+            opts = opts.probability(probability).default_error()?;
+        }
+        Ok(Self {
+            inner: Mutex::new(Some(LanceDbIndex::BloomFilter(opts))),
+        })
+    }
+
     #[napi(factory)]
     #[allow(clippy::too_many_arguments)]
     pub fn fts(
@@ -239,7 +313,12 @@ impl Index {
             opts = opts.base_tokenizer(base_tokenizer);
         }
         if let Some(language) = language {
-            opts = opts.language(&language).unwrap();
+            opts = opts.language(&language).map_err(|_| {
+                napi::Error::from_reason(format!(
+                    "LanceDB does not support the requested language: '{}'",
+                    language
+                ))
+            })?;
         }
         if let Some(max_token_length) = max_token_length {
             opts = opts.max_token_length(Some(max_token_length as usize));
@@ -278,6 +357,7 @@ impl Index {
     }
 
     #[napi(factory)]
+    #[allow(clippy::too_many_arguments)]
     pub fn hnsw_pq(
         distance_type: Option<String>,
         num_partitions: Option<u32>,
@@ -286,6 +366,7 @@ impl Index {
         sample_rate: Option<u32>,
         m: Option<u32>,
         ef_construction: Option<u32>,
+        target_partition_size: Option<u32>,
     ) -> napi::Result<Self> {
         let mut hnsw_pq_builder = IvfHnswPqIndexBuilder::default();
         if let Some(distance_type) = distance_type {
@@ -294,6 +375,9 @@ impl Index {
         }
         if let Some(num_partitions) = num_partitions {
             hnsw_pq_builder = hnsw_pq_builder.num_partitions(num_partitions);
+        }
+        if let Some(target_partition_size) = target_partition_size {
+            hnsw_pq_builder = hnsw_pq_builder.target_partition_size(target_partition_size);
         }
         if let Some(num_sub_vectors) = num_sub_vectors {
             hnsw_pq_builder = hnsw_pq_builder.num_sub_vectors(num_sub_vectors);
@@ -323,6 +407,7 @@ impl Index {
         sample_rate: Option<u32>,
         m: Option<u32>,
         ef_construction: Option<u32>,
+        target_partition_size: Option<u32>,
     ) -> napi::Result<Self> {
         let mut hnsw_sq_builder = IvfHnswSqIndexBuilder::default();
         if let Some(distance_type) = distance_type {
@@ -331,6 +416,9 @@ impl Index {
         }
         if let Some(num_partitions) = num_partitions {
             hnsw_sq_builder = hnsw_sq_builder.num_partitions(num_partitions);
+        }
+        if let Some(target_partition_size) = target_partition_size {
+            hnsw_sq_builder = hnsw_sq_builder.target_partition_size(target_partition_size);
         }
         if let Some(max_iterations) = max_iterations {
             hnsw_sq_builder = hnsw_sq_builder.max_iterations(max_iterations);

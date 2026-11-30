@@ -36,7 +36,7 @@ __all__ = [
 
 @dataclass
 class TimeoutConfig:
-    """Timeout configuration for remote HTTP client.
+    """Timeout configuration for the Enterprise HTTP client.
 
     Attributes
     ----------
@@ -52,12 +52,17 @@ class TimeoutConfig:
         `LANCE_CLIENT_CONNECT_TIMEOUT`, as an integer number of seconds.
     read_timeout: Optional[timedelta]
         The timeout for reading data from the server. Default is 300 seconds
-        (5 minutes). This can also be set via the environment variable
+        (5 minutes). This also applies while waiting for response headers during
+        an upload. Increase it for large or slowly produced inputs to
+        `create_table`, even if data is still being uploaded. This can also be
+        set via the environment variable
         `LANCE_CLIENT_READ_TIMEOUT`, as an integer number of seconds.
     pool_idle_timeout: Optional[timedelta]
-        The timeout for keeping idle connections in the connection pool. Default
-        is 300 seconds (5 minutes). This can also be set via the environment variable
-        `LANCE_CLIENT_CONNECTION_TIMEOUT`, as an integer number of seconds.
+        How long idle connections stay in the pool. The default is 300 seconds
+        for Enterprise requests and 30 seconds for presigned object-store requests.
+        A configured value applies to both pools. The
+        `LANCE_CLIENT_CONNECTION_TIMEOUT` environment variable accepts a value
+        in whole seconds.
     """
 
     timeout: Optional[timedelta] = None
@@ -121,7 +126,7 @@ class RetryConfig:
         `LANCE_CLIENT_RETRY_BACKOFF_JITTER`.
     statuses: Optional[List[int]
         The HTTP status codes for which to retry the request. Default is
-        [429, 500, 502, 503].
+        [409, 429, 500, 502, 503, 504].
 
         You can also set this via the environment variable
         `LANCE_CLIENT_RETRY_STATUSES`. Use a comma-separated list of integers.
@@ -160,7 +165,7 @@ class TlsConfig:
 
 @dataclass
 class ClientConfig:
-    """Configuration for the LanceDB Cloud HTTP client.
+    """Configuration for the HTTP client used to connect to LanceDB Enterprise.
 
     Attributes
     ----------
@@ -170,6 +175,10 @@ class ClientConfig:
         Configuration for retrying failed requests.
     timeout_config: Optional[TimeoutConfig]
         Configuration for request timeouts.
+    blob_request_concurrency: Optional[int]
+        Maximum concurrent blob HTTP requests across all handles on this
+        connection. Defaults to 8. Set a positive integer here or via
+        `LANCE_CLIENT_BLOB_REQUEST_CONCURRENCY`.
     extra_headers: Optional[dict]
         Additional headers to include in requests.
     id_delimiter: Optional[str]
@@ -183,7 +192,7 @@ class ClientConfig:
         Provider for dynamic headers to be added to each request.
     user_id: Optional[str]
         User identifier for tracking purposes. This is sent as the
-        `x-lancedb-user-id` header in requests to LanceDB Cloud/Enterprise.
+        `x-lancedb-user-id` header in requests to LanceDB Enterprise.
 
         This can also be set via the `LANCEDB_USER_ID` environment variable.
         Alternatively, set `LANCEDB_USER_ID_ENV_KEY` to specify another
@@ -193,6 +202,7 @@ class ClientConfig:
     user_agent: str = f"LanceDB-Python-Client/{__version__}"
     retry_config: RetryConfig = field(default_factory=RetryConfig)
     timeout_config: Optional[TimeoutConfig] = field(default_factory=TimeoutConfig)
+    blob_request_concurrency: Optional[int] = None
     extra_headers: Optional[dict] = None
     id_delimiter: Optional[str] = None
     tls_config: Optional[TlsConfig] = None

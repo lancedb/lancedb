@@ -39,8 +39,8 @@ preview: CherryPickPreview;
 ```ts
 status:
   | "failed"
-  | "unknown"
   | "ready"
   | "notImplemented"
-  | "cherryPicked";
+  | "cherryPicked"
+  | "unknown";
 ```
