@@ -197,8 +197,9 @@ export interface AddDataOptions {
    * asynchronously to the JS event loop and never block the write — a slow
    * callback will queue events rather than back-pressure the writer.
    *
-   * Errors thrown from the callback are logged with `console.warn` and
-   * swallowed — they do not abort the write.
+   * If a callback throws or returns a rejected promise, the error is logged
+   * with `console.warn`. The write neither awaits the callback nor fails
+   * because of it.
    *
    * @example
    * ```ts
@@ -1809,12 +1810,18 @@ export class LocalTable extends Table {
     // unhandled exception (the callback fires from a napi threadsafe
     // function — exceptions there crash the process).
     const userProgress = options?.progress;
+    const reportProgressError = (error: unknown) => {
+      console.warn("Table.add progress callback threw:", error);
+    };
     const progress = userProgress
       ? (p: WriteProgress) => {
           try {
-            userProgress(p);
+            const result = userProgress(p);
+            if (result !== undefined) {
+              void Promise.resolve(result).catch(reportProgressError);
+            }
           } catch (e) {
-            console.warn("Table.add progress callback threw:", e);
+            reportProgressError(e);
           }
         }
       : undefined;
