@@ -78,6 +78,20 @@ describe("Query outputSchema", () => {
     expect(schema.fields[1].type.toString()).toBe("Float32");
   });
 
+  it.each([false, true])(
+    "reports a rejected vector when outputSchema is called later (with filters: %s)",
+    async (withFilters) => {
+      const failure = new Error("vector preparation failed");
+      const query = table.query().nearestTo(Promise.reject(failure));
+      if (withFilters) {
+        query.where("a > 1").limit(1);
+      }
+
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await expect(query.outputSchema()).rejects.toBe(failure);
+    },
+  );
+
   it("should return schema for FTS search", async () => {
     await table.createIndex("text", { config: Index.fts() });
 
@@ -107,6 +121,49 @@ describe("Query outputSchema", () => {
 
     // Should return all columns
     expect(schema.fields.length).toBe(3);
+  });
+});
+
+describe("vectorSearch with promised additional vectors", () => {
+  let tmpDir: tmp.DirResult;
+  let table: Table;
+
+  beforeEach(async () => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connect(tmpDir.name);
+    table = await db.createTable("vectors", [
+      { label: "first", vector: [1, 2] },
+      { label: "second", vector: [3, 4] },
+    ]);
+  });
+
+  afterEach(() => {
+    tmpDir.removeCallback();
+  });
+
+  it("rejects with the original error when the promised vector fails", async () => {
+    const failure = new Error("additional vector rejected");
+    const query = table.vectorSearch([[1, 2], Promise.reject(failure)]);
+
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await expect(query.toArray()).rejects.toBe(failure);
+  });
+
+  it("returns results for both vectors when the promised vector resolves", async () => {
+    const results = await table
+      .vectorSearch([[1, 2], Promise.resolve([3, 4])])
+      .limit(1)
+      .toArray();
+
+    expect(results).toHaveLength(2);
+    expect(
+      results.map(({ query_index, label }) => [query_index, label]),
+    ).toEqual(
+      expect.arrayContaining([
+        [0, "first"],
+        [1, "second"],
+      ]),
+    );
   });
 });
 

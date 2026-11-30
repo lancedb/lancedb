@@ -2113,9 +2113,9 @@ export class LocalTable extends Table {
 
   vectorSearch(vector: IntoVector | MultiVector): VectorQuery {
     if (isMultiVector(vector)) {
-      const query = this.query().nearestTo(vector[0]);
+      let query = this.query().nearestTo(vector[0]);
       for (const v of vector.slice(1)) {
-        query.addQueryVector(v);
+        query = query.addQueryVector(v);
       }
       return query;
     }
