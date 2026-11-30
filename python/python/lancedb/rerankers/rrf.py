@@ -18,6 +18,9 @@ class RRFReranker(Reranker):
     Fusion (RRF). Each list contributes `1 / (K + rank)` per row, with ranks
     starting at 1. A single list keeps its input order.
 
+    For vector reranking, run independent searches one query vector at a time.
+    Multiple query vectors against a multivector column form one ranked list.
+
     Parameters
     ----------
     K : int, default 60

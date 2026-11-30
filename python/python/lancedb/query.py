@@ -31,7 +31,7 @@ import pyarrow.compute as pc
 import pydantic
 from typing_extensions import Annotated
 
-from lancedb._lancedb import fts_query_to_json
+from lancedb._lancedb import _parse_field_path, fts_query_to_json
 from lancedb.background_loop import LOOP
 from . import __version__
 from .arrow import AsyncRecordBatchReader
@@ -41,7 +41,13 @@ from .rerankers.base import Reranker
 from .rerankers.rrf import RRFReranker
 from .rerankers.util import check_reranker_result
 from .schema import blob_column_paths, is_blob_like_field, schema_has_blob_field
-from .util import _validate_query_vector, add_note, flatten_columns, get_uri_scheme
+from .util import (
+    _validate_query_vector,
+    add_note,
+    flatten_columns,
+    get_uri_scheme,
+    inf_vector_column_query,
+)
 from . import _wal_hybrid  # WAL-PK-FUSION: delete.
 from ._blob import (
     BLOB_MODE_TO_HANDLING,
@@ -159,6 +165,32 @@ def _rows_to_models(model: type[T], rows: List[dict]) -> List[T]:
 
 AnalyzePlanDistributedMetrics = Literal["aggregate", "per_worker", "full"]
 _SYNC_VECTOR_QUERY_TYPES = (list, tuple, np.ndarray, pa.Array, pa.ChunkedArray)
+
+
+def _uses_single_list_rrf(reranker: Optional[Reranker]) -> bool:
+    # A subclass can supply its own vector callback with batch semantics.
+    return (
+        isinstance(reranker, RRFReranker)
+        and getattr(reranker.rerank_vector, "__func__", None)
+        is RRFReranker.rerank_vector
+    )
+
+
+def _check_rrf_multivector_column(
+    schema: Optional[pa.Schema], column: Optional[str], dimension: int
+) -> None:
+    if schema is not None:
+        if column is None:
+            column = inf_vector_column_query(schema, dim=dimension)
+        column_type = schema
+        for name in _parse_field_path(column):
+            column_type = column_type.field(name).type
+        if pa.types.is_list(column_type):
+            return
+    raise NotImplementedError(
+        "RRF does not support batched vector searches. Run one query per vector."
+    )
+
 
 # Number of rows a hybrid query returns when no limit was set on it. This
 # mirrors the default the Rust query builder applies to its sub-queries.
@@ -2688,6 +2720,24 @@ class LanceVectorQueryBuilder(LanceQueryBuilder):
             blob_sources=blob_sources,
             schema=schema,
         )
+
+    def _query_for_scan(
+        self,
+        blob_sources: Optional[dict[str, str]] = None,
+        schema: Optional[pa.Schema] = None,
+    ) -> Query:
+        query = super()._query_for_scan(blob_sources, schema)
+        vectors = query.vector
+        if (
+            _uses_single_list_rrf(self._reranker)
+            and vectors
+            and len(vectors) > 1
+            and isinstance(vectors[0], list)
+        ):
+            if schema is None:
+                schema = self._table.schema
+            _check_rrf_multivector_column(schema, query.vector_column, len(vectors[0]))
+        return query
 
     def to_query_object(self) -> Query:
         """
@@ -5666,11 +5716,25 @@ class AsyncVectorQuery(AsyncStandardQuery, AsyncVectorQueryBase):
             AsyncHybridQuery(self._inner.nearest_to_text({"query": query}), self._table)
         )
 
+    def _rrf_multivector_input(self) -> Optional[tuple[Optional[str], int]]:
+        if _uses_single_list_rrf(self._reranker):
+            request = self._inner.to_query_request()
+            vectors = request.query_vector
+            if vectors and len(vectors) > 1:
+                return request.column, len(vectors[0])
+        return None
+
+    async def _check_rrf_vector_query(self) -> None:
+        if (vector_input := self._rrf_multivector_input()) is not None:
+            schema = await self._table.schema() if self._table is not None else None
+            _check_rrf_multivector_column(schema, *vector_input)
+
     async def _execute_eager(
         self,
         *,
         timeout: Optional[timedelta] = None,
     ) -> pa.Table:
+        await self._check_rrf_vector_query()
         results = await super()._execute_eager(timeout=timeout)
         if self._reranker:
             source = results
@@ -5683,6 +5747,9 @@ class AsyncVectorQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         *,
         timeout: Optional[timedelta] = None,
     ) -> pa.Table:
+        if (vector_input := self._rrf_multivector_input()) is not None:
+            schema = self._table._schema_sync() if self._table is not None else None
+            _check_rrf_multivector_column(schema, *vector_input)
         results = super()._execute_eager_sync(timeout=timeout)
         if self._reranker:
             source = results
@@ -5697,6 +5764,7 @@ class AsyncVectorQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         timeout: Optional[timedelta] = None,
         blob_sources: Optional[dict[str, str]] = None,
     ) -> AsyncRecordBatchReader:
+        await self._check_rrf_vector_query()
         reader = await super()._execute_batches(
             max_batch_length=max_batch_length,
             timeout=timeout,

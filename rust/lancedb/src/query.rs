@@ -33,7 +33,7 @@ use half::f16;
 /// Re-export Lance ColumnOrdering type for use in query ordering
 pub use lance::dataset::scanner::ColumnOrdering;
 use lance::dataset::{ROW_ID, scanner::DatasetRecordBatchStream};
-use lance::io::exec::QUERY_INDEX_COL;
+use lance::index::vector::utils::get_vector_type;
 use lance_arrow::{RecordBatchExt, SchemaExt};
 use lance_datafusion::exec::{execute_plan, format_plan as format_analyzed_plan};
 use lance_index::scalar::FullTextSearchQuery;
@@ -46,7 +46,7 @@ use crate::rerankers::{
     NormalizeMethod, RELEVANCE_SCORE, Reranker, check_reranker_result, relevance_score_field,
 };
 use crate::table::{BaseTable, NativeTableExt};
-use crate::utils::{MaxBatchLengthStream, TimeoutStream};
+use crate::utils::{MaxBatchLengthStream, TimeoutStream, default_vector_column};
 use crate::{ApproxMode, DistanceType};
 use crate::{
     arrow::{SendableRecordBatchStream, SimpleRecordBatchStream},
@@ -1199,12 +1199,25 @@ impl Query {
         })
     }
 
+    fn candidate_request(&self) -> AnyQuery {
+        let mut request = self.request.clone();
+        if request.full_text_search.is_some() {
+            // The SDK applies the reranker after reading the candidates,
+            // including when the namespace service runs the search.
+            request.reranker = None;
+        }
+        AnyQuery::Query(request)
+    }
+
     async fn inner_execute_with_options(
         &self,
         options: QueryExecutionOptions,
     ) -> Result<SendableRecordBatchStream> {
-        let query = AnyQuery::Query(self.request.clone());
-        Ok(self.parent.query(&query, options).await?.into())
+        Ok(self
+            .parent
+            .query(&self.candidate_request(), options)
+            .await?
+            .into())
     }
 }
 
@@ -1216,8 +1229,9 @@ impl HasQuery for Query {
 
 impl ExecutableQuery for Query {
     async fn create_plan(&self, options: QueryExecutionOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        let req = AnyQuery::Query(self.request.clone());
-        self.parent.clone().create_plan(&req, options).await
+        self.parent
+            .create_plan(&self.candidate_request(), options)
+            .await
     }
 
     async fn execute_with_options(
@@ -1322,6 +1336,32 @@ impl Default for VectorQueryRequest {
 }
 
 impl VectorQueryRequest {
+    pub(crate) fn resolve_vector_column(
+        &self,
+        schema: &lance_core::datatypes::Schema,
+        dimension: usize,
+    ) -> Result<(String, DataType, DataType)> {
+        let column = match &self.column {
+            Some(column) => column.clone(),
+            None => {
+                default_vector_column(&arrow_schema::Schema::from(schema), Some(dimension as i32))?
+            }
+        };
+        let (vector_type, element_type) = get_vector_type(schema, &column)?;
+        Ok((column, vector_type, element_type))
+    }
+
+    pub(crate) fn validate_rerank_batch(&self, is_batch: bool) -> Result<()> {
+        if is_batch && self.base.reranker.is_some() && self.base.full_text_search.is_none() {
+            return Err(Error::NotSupported {
+                message:
+                    "reranking batched vector searches is unsupported. Run one query per vector"
+                        .into(),
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_search_effort(&self) -> Result<()> {
         if let Some(effort) = self.search_effort
             && (!effort.is_finite() || !(0.0..=1.0).contains(&effort))
@@ -1396,9 +1436,7 @@ impl VectorQuery {
         }
         Some(SingleSearchRerank {
             reranker: base.reranker.as_deref()?,
-            search: SingleSearch::Vector {
-                multiple_vectors: self.request.query_vector.len() > 1,
-            },
+            search: SingleSearch::Vector,
             limit: Some(base.limit.unwrap_or(DEFAULT_TOP_K)),
         })
     }
@@ -1702,6 +1740,7 @@ impl VectorQuery {
         }
 
         vector_query.request.base.full_text_search = None;
+        vector_query.request.base.reranker = None;
         let (fts_results, vec_results) = try_join!(
             fts_query.inner_execute_with_options(internal_options.clone()),
             vector_query.inner_execute_with_options(internal_options)
@@ -1818,7 +1857,7 @@ impl VectorQuery {
 }
 
 enum SingleSearch<'a> {
-    Vector { multiple_vectors: bool },
+    Vector,
     FullText(&'a FullTextSearchQuery),
 }
 
@@ -1830,22 +1869,6 @@ struct SingleSearchRerank<'a> {
 
 impl SingleSearchRerank<'_> {
     async fn output_schema(&self, input: &SchemaRef) -> Result<SchemaRef> {
-        // Multiple query vectors can also form one multivector search. Only
-        // independent searches produce the query_index column.
-        if matches!(
-            self.search,
-            SingleSearch::Vector {
-                multiple_vectors: true
-            }
-        ) && input.column_with_name(QUERY_INDEX_COL).is_some()
-        {
-            return Err(Error::NotSupported {
-                message:
-                    "reranking batched vector searches is unsupported. Run one query per vector"
-                        .into(),
-            });
-        }
-
         let mut output = match self.reranker.output_schema(input).await? {
             Some(schema) => schema,
             None => Arc::new(input.try_with_column(relevance_score_field())?),
@@ -1883,7 +1906,7 @@ impl SingleSearchRerank<'_> {
             let batches = candidates.try_collect::<Vec<_>>().await?;
             let candidates = concat_batches(&input_schema, &batches)?;
             let mut results = match self.search {
-                SingleSearch::Vector { .. } => self.reranker.rerank_vector("", candidates).await?,
+                SingleSearch::Vector => self.reranker.rerank_vector("", candidates).await?,
                 SingleSearch::FullText(fts) => {
                     self.reranker
                         .rerank_fts(&fts.query.query(), candidates)

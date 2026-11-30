@@ -477,6 +477,87 @@ async def test_rrf_single_mode_query(
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_rrf_rejects_independent_vector_batches(tmp_path, asynchronous):
+    rows = [
+        {"id": index, "vector": [x, 0.0]}
+        for index, x in enumerate([0.0, 1.0, 3.0, 4.0])
+    ]
+    vectors = [[0.0, 0.0], [4.0, 0.0]]
+    if asynchronous:
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.create_table("docs", rows)
+        query = table.query().nearest_to(vectors)
+    else:
+        db = lancedb.connect(tmp_path)
+        table = db.create_table("docs", rows)
+        query = table.search(vectors)
+
+    query = query.select(["id"]).limit(2)
+    raw = await query.to_arrow() if asynchronous else query.to_arrow()
+    assert sorted(zip(raw["query_index"].to_pylist(), raw["id"].to_pylist())) == [
+        (0, 0),
+        (0, 1),
+        (1, 2),
+        (1, 3),
+    ]
+
+    reranked = query.rerank(RRFReranker(), query_string="dog")
+    with pytest.raises(NotImplementedError, match="RRF does not support batched"):
+        if asynchronous:
+            await reranked.to_arrow()
+        else:
+            reranked.to_arrow()
+    with pytest.raises(NotImplementedError, match="RRF does not support batched"):
+        if asynchronous:
+            await reranked.to_batches()
+        else:
+            reranked.to_batches()
+
+    class CustomReranker(RRFReranker):
+        def rerank_vector(self, query, results):
+            return results.append_column(
+                "_relevance_score", pa.array([1.0] * len(results), type=pa.float32())
+            )
+
+    custom = query.rerank(CustomReranker(), query_string="dog")
+    result = await custom.to_arrow() if asynchronous else custom.to_arrow()
+    assert result["_relevance_score"].to_pylist() == [1.0] * 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_rrf_multivector_projected_query_index(tmp_path, asynchronous):
+    tokens = pa.FixedSizeListArray.from_arrays(
+        pa.array([1.0, 0.0, 0.0, 1.0], type=pa.float32()), 2
+    )
+    data = pa.table(
+        {
+            "vector": pa.ListArray.from_arrays([0, 2], tokens),
+            "query_index": ["user data"],
+        }
+    )
+    vectors = [[1.0, 0.0], [0.0, 1.0]]
+    if asynchronous:
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.create_table("docs", data)
+        query = table.query().nearest_to(vectors).column("vector")
+    else:
+        db = lancedb.connect(tmp_path)
+        table = db.create_table("docs", data)
+        query = table.search(vectors, vector_column_name="vector")
+
+    query = (
+        query.distance_type("cosine")
+        .select(["query_index"])
+        .rerank(RRFReranker(), query_string="dog")
+    )
+    result = await query.to_arrow() if asynchronous else query.to_arrow()
+    assert result["query_index"].to_pylist() == ["user data"]
+    assert result["_relevance_score"].to_pylist() == pytest.approx([1 / 61])
+
+
 def test_rrf_multivector_ranks_each_result_list():
     # RRF scores a document by its rank *within each* result list. The top hit
     # of the second list must score the same as the top hit of the first list,

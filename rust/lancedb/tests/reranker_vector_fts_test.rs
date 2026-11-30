@@ -7,7 +7,9 @@ use std::time::Duration;
 use arrow::buffer::OffsetBuffer;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Int32Type};
-use arrow_array::{Array, FixedSizeListArray, Int32Array, ListArray, RecordBatch, StringArray};
+use arrow_array::{
+    Array, ArrayRef, FixedSizeListArray, Int32Array, ListArray, RecordBatch, StringArray,
+};
 use arrow_schema::{DataType, Field, Schema};
 use async_trait::async_trait;
 use futures::TryStreamExt;
@@ -259,7 +261,14 @@ async fn vector_rerank_accepts_a_multivector_list_but_rejects_independent_querie
         Arc::new(vectors),
         None,
     );
-    let batch = RecordBatch::try_from_iter([("vector", Arc::new(column) as _)]).unwrap();
+    let batch = RecordBatch::try_from_iter([
+        ("vector", Arc::new(column) as ArrayRef),
+        (
+            "query_index",
+            Arc::new(StringArray::from(vec!["user data"])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
     let table = db
         .create_table("multivector", batch)
         .execute()
@@ -270,12 +279,22 @@ async fn vector_rerank_accepts_a_multivector_list_but_rejects_independent_querie
         .unwrap()
         .add_query_vector(&[0.0, 1.0])
         .unwrap()
+        .column("vector")
         .distance_type(DistanceType::Cosine)
+        .select(Select::columns(&["query_index"]))
         .rerank(reranker);
     let schema = query.output_schema().await.unwrap();
+    assert_eq!(
+        schema.field_with_name("query_index").unwrap().data_type(),
+        &DataType::Utf8
+    );
     let mut results = query.execute().await.unwrap();
     assert_eq!(results.schema(), schema);
     let result = results.try_next().await.unwrap().unwrap();
+    assert_eq!(
+        result["query_index"].as_string::<i32>().value(0),
+        "user data"
+    );
     assert_eq!(
         result[SCORE]
             .as_primitive::<Float32Type>()

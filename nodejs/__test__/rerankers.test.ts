@@ -181,6 +181,49 @@ describe("rerankers", function () {
     expect(rerankHybrid).not.toHaveBeenCalled();
   });
 
+  it("reports a rejected rerankVector callback to the query caller", async function () {
+    const rerankVector = jest.fn(async () => {
+      throw new Error("vector scoring failed");
+    });
+    const rerankHybrid = jest.fn(async () => {
+      throw new Error("unexpected hybrid callback");
+    });
+    const query = table
+      .vectorSearch([0.1, 0.1])
+      .rerank({ rerankVector, rerankHybrid });
+
+    await expect(query.toArrow()).rejects.toThrow("vector scoring failed");
+    expect(rerankVector).toHaveBeenCalledTimes(1);
+    expect(rerankHybrid).not.toHaveBeenCalled();
+  });
+
+  it("applies the query timeout while rerankVector is pending", async function () {
+    let rejectPending: ((error: Error) => void) | undefined;
+    const rerankVector = jest.fn(
+      () =>
+        new Promise<RecordBatch>((_resolve, reject) => {
+          rejectPending = reject;
+        }),
+    );
+    const rerankHybrid = jest.fn(async () => {
+      throw new Error("unexpected hybrid callback");
+    });
+    const query = table
+      .vectorSearch([0.1, 0.1])
+      .rerank({ rerankVector, rerankHybrid });
+
+    try {
+      await expect(query.toArrow({ timeoutMs: 500 })).rejects.toThrow(
+        "Query timeout after 500 ms",
+      );
+      expect(rerankVector).toHaveBeenCalledTimes(1);
+      expect(rerankHybrid).not.toHaveBeenCalled();
+    } finally {
+      rejectPending?.(new Error("callback rejected after query timeout"));
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  });
+
   it("does not keep process alive after rerank query", async function () {
     const script = `
 import * as lancedb from "./dist/index.js";
