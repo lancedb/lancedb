@@ -10,7 +10,7 @@ jobs:
     timeout-minutes: 75
     env:
       PIP_EXTRA_INDEX_URL: https://pypi.fury.io/lance-format/ https://pypi.fury.io/lancedb/
-      SDK_SHA: c3f005f7ffda207523ce8a9c109d066d07bffda4
+      SDK_SHA: 7b361ddab5caed0099abbac1b418027e4ae7e4a0
     steps:
       - uses: actions/checkout@v6
       - name: Set up Python
