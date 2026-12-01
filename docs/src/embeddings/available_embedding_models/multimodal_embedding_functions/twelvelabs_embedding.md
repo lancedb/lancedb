@@ -1,29 +1,19 @@
-# TwelveLabs Embeddings : Multimodal
+# TwelveLabs Marengo embeddings
 
-[TwelveLabs](https://twelvelabs.io) Marengo is a multimodal model that maps
-text, images, audio and video into a single shared embedding space. That means
-you can store image (or other media) embeddings as the source column and query
-them with plain text, or vice-versa.
+This provider uses Marengo 3.0 through Embed API v2 to generate
+512-dimensional text and image embeddings in a shared space.
+See the [TwelveLabs API reference](https://docs.twelvelabs.io/v1.3/api-reference/create-embeddings-v2).
 
-Set the `TWELVELABS_API_KEY` environment variable with your API key. You can
-grab a free key at [https://twelvelabs.io](https://twelvelabs.io) — there's a
-generous free tier.
+Set the `TWELVELABS_API_KEY` environment variable before embedding. The `name`
+parameter of `create()` defaults to `"marengo3.0"`.
 
-Supported models:
+Source and query inputs may be text (`str`), a public HTTP(S) image URL (`str`),
+a local image path (`pathlib.Path`), image `bytes`, or a `PIL.Image.Image`. Use
+JPEG or PNG for URLs, paths, and bytes. The provider encodes Pillow images as
+PNG and preserves transparency. See the
+[Marengo 3.0 image requirements](https://docs.twelvelabs.io/v1.3/docs/concepts/models/marengo/marengo-3-0#image-file-requirements).
 
-- `marengo3.0` - 512 dimensions (default)
-- `Marengo-retrieval-2.7` - 1024 dimensions
-
-Supported parameters (to be passed in the `create` method):
-
-| Parameter | Type | Default Value | Description |
-|---|---|---|---|
-| `name` | `str` | `"marengo3.0"` | The Marengo model to use |
-
-Source and query inputs may be text (`str`), an image URL (`str`), a local
-image path (`pathlib.Path`), raw image `bytes`, or a `PIL.Image.Image`.
-
-Usage Example:
+## Example
 
 ```python
 import os

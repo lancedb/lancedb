@@ -1,113 +1,148 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-"""Tests for the TwelveLabs Marengo embedding function.
-
-The unit tests mock the SDK and require no network access. The integration
-test is gated on TWELVELABS_API_KEY and marked ``slow``.
-"""
-
-import os
-from unittest.mock import MagicMock, patch
+import base64
+from functools import partial
+import io
+import json
 
 import lancedb
+import numpy as np
 import pytest
 
 from lancedb.embeddings import get_registry
 from lancedb.pydantic import LanceModel, Vector
 
 
-@pytest.fixture(autouse=True)
-def reset_twelvelabs_client():
-    """Reset the cached client before and after each test."""
-    from lancedb.embeddings.twelvelabs import TwelveLabsEmbeddingFunction
-
-    TwelveLabsEmbeddingFunction.client = None
-    yield
-    TwelveLabsEmbeddingFunction.client = None
+CAT_URL = "https://example.test/cat.jpg"
+CAR_URL = "https://example.test/car.jpg"
 
 
-def _mock_client():
-    """Return a mock TwelveLabs client whose embed.create yields a 512-dim vector."""
-    segment = MagicMock()
-    segment.float_ = [0.1] * 512
-    resp = MagicMock()
-    resp.text_embedding.segments = [segment]
-    resp.image_embedding.segments = [segment]
-    client = MagicMock()
-    client.embed.create.return_value = resp
-    return client
+@pytest.fixture
+def provider(monkeypatch):
+    provider = get_registry().get("twelvelabs")
+    monkeypatch.setattr(provider, "client", None)
+    monkeypatch.delenv("TWELVELABS_API_KEY", raising=False)
+    return provider
 
 
-class TestTwelveLabsRegistration:
-    def test_registered(self):
-        assert get_registry().get("twelvelabs") is not None
+@pytest.fixture
+def mock_transport(monkeypatch, provider):
+    twelvelabs = pytest.importorskip("twelvelabs")
+    import httpx
 
-    @pytest.mark.parametrize(
-        "model_name,expected_dims",
-        [("marengo3.0", 512), ("Marengo-retrieval-2.7", 1024)],
-    )
-    def test_model_dimensions(self, model_name, expected_dims):
-        func = get_registry().get("twelvelabs").create(name=model_name)
-        assert func.ndims() == expected_dims
+    requests = []
 
-    def test_default_model(self):
-        func = get_registry().get("twelvelabs").create()
-        assert func.name == "marengo3.0"
-        assert func.ndims() == 512
-
-    def test_unsupported_model_raises(self):
-        func = get_registry().get("twelvelabs").create(name="not-a-model")
-        with pytest.raises(ValueError, match="not supported"):
-            func.ndims()
-
-    def test_api_key_is_sensitive(self):
-        func = get_registry().get("twelvelabs").create()
-        assert "api_key" in func.sensitive_keys()
-
-    def test_missing_api_key_raises(self):
-        func = get_registry().get("twelvelabs").create(name="marengo3.0")
-        with patch.dict(os.environ, {}, clear=True):
-            with pytest.raises(ValueError, match="TWELVELABS_API_KEY"):
-                func.compute_query_embeddings("hello")
-
-    def test_text_embedding_uses_text_field(self):
-        client = _mock_client()
-        func = get_registry().get("twelvelabs").create(name="marengo3.0")
-        with patch.object(type(func), "_get_client", return_value=client):
-            out = func.compute_source_embeddings(["hello world"])
-        assert len(out) == 1 and len(out[0]) == 512
-        client.embed.create.assert_called_once_with(
-            model_name="marengo3.0", text="hello world"
+    def respond(request):
+        assert request.method == "POST"
+        assert request.url.path == "/v1.3/embed-v2"
+        payload = json.loads(request.content)
+        requests.append(payload)
+        text = payload.get("text", {}).get("input_text")
+        url = payload.get("image", {}).get("media_source", {}).get("url")
+        leading_values = (
+            [0.0, 1.0] if text == "automobile" or url == CAR_URL else [1.0, 0.0]
+        )
+        return httpx.Response(
+            200, json={"data": [{"embedding": leading_values + [0.0] * 510}]}
         )
 
-    def test_url_input_uses_image_url_field(self):
-        client = _mock_client()
-        func = get_registry().get("twelvelabs").create(name="marengo3.0")
-        with patch.object(type(func), "_get_client", return_value=client):
-            func.compute_query_embeddings("https://example.com/cat.jpg")
-        client.embed.create.assert_called_once_with(
-            model_name="marengo3.0", image_url="https://example.com/cat.jpg"
+    with httpx.Client(
+        transport=httpx.MockTransport(respond), trust_env=False
+    ) as client:
+        monkeypatch.delenv("TWELVELABS_BASE_URL", raising=False)
+        monkeypatch.setenv("TWELVELABS_API_KEY", "offline-fixture")
+        monkeypatch.setattr(
+            twelvelabs,
+            "TwelveLabs",
+            partial(twelvelabs.TwelveLabs, httpx_client=client),
         )
+        yield requests
 
 
-@pytest.mark.slow
-@pytest.mark.skipif(
-    os.environ.get("TWELVELABS_API_KEY") is None,
-    reason="TWELVELABS_API_KEY not set",
-)
-def test_twelvelabs_embedding_function(tmp_path):
-    """Integration test against the real TwelveLabs Marengo API."""
-    func = get_registry().get("twelvelabs").create(name="marengo3.0", max_retries=0)
+def test_default_model_and_dimensions(provider):
+    func = provider.create()
+    assert func.name == "marengo3.0"
+    assert func.ndims() == 512
 
-    class TextModel(LanceModel):
-        text: str = func.SourceField()
+
+@pytest.mark.parametrize("model", ["not-a-model", "Marengo-retrieval-2.7"])
+def test_unsupported_models_raise(provider, model):
+    func = provider.create(name=model)
+    with pytest.raises(ValueError, match="not supported"):
+        func.ndims()
+    with pytest.raises(ValueError, match="not supported"):
+        func.compute_query_embeddings("hello")
+
+
+def test_api_key_is_sensitive(provider):
+    assert "api_key" in provider.sensitive_keys()
+
+
+@pytest.mark.parametrize("api_key", [None, ""])
+def test_missing_api_key_raises(provider, monkeypatch, api_key):
+    if api_key is not None:
+        monkeypatch.setenv("TWELVELABS_API_KEY", api_key)
+    with pytest.raises(ValueError, match="TWELVELABS_API_KEY"):
+        provider.create().compute_query_embeddings("hello")
+
+
+def test_image_sources_and_text_query(provider, mock_transport, tmp_path):
+    func = provider.create(max_retries=0)
+
+    class ImageRow(LanceModel):
+        url: str = func.SourceField()
         vector: Vector(func.ndims()) = func.VectorField()
 
-    db = lancedb.connect(tmp_path)
-    tbl = db.create_table("test", schema=TextModel, mode="overwrite")
-    tbl.add([{"text": "a red sports car"}, {"text": "a fluffy cat"}])
+    table = lancedb.connect(tmp_path).create_table("images", schema=ImageRow)
+    table.add([{"url": CAT_URL}, {"url": CAR_URL}])
+    assert table.schema.field("vector").type.list_size == 512
+    [result] = table.search("automobile").limit(1).to_list()
+    assert result["url"] == CAR_URL
+    assert mock_transport == [
+        {
+            "model_name": "marengo3.0",
+            "input_type": "image",
+            "image": {"media_source": {"url": CAT_URL}},
+        },
+        {
+            "model_name": "marengo3.0",
+            "input_type": "image",
+            "image": {"media_source": {"url": CAR_URL}},
+        },
+        {
+            "model_name": "marengo3.0",
+            "input_type": "text",
+            "text": {"input_text": "automobile"},
+        },
+    ]
 
-    assert len(tbl.to_pandas()["vector"][0]) == func.ndims() == 512
-    result = tbl.search("automobile").limit(1).to_pandas()
-    assert result["text"][0] == "a red sports car"
+
+@pytest.mark.parametrize("kind", ["path", "bytes", "pillow"])
+def test_local_images(provider, mock_transport, tmp_path, kind):
+    if kind == "pillow":
+        image_module = pytest.importorskip("PIL.Image")
+        value = image_module.new("RGBA", (128, 128), (100, 200, 50, 127))
+    else:
+        # The transport treats an already encoded image as opaque bytes.
+        encoded = b"image bytes"
+        if kind == "path":
+            value = tmp_path / "sample.png"
+            value.write_bytes(encoded)
+        else:
+            value = encoded
+
+    [vector] = provider.create(max_retries=0).compute_query_embeddings(value)
+    np.testing.assert_array_equal(vector, [1.0] + [0.0] * 511)
+    [request] = mock_transport
+    assert request["model_name"] == "marengo3.0"
+    assert request["input_type"] == "image"
+    source = request["image"]["media_source"]
+    assert set(source) == {"base64_string"}
+    uploaded = base64.b64decode(source["base64_string"], validate=True)
+    if kind == "pillow":
+        with image_module.open(io.BytesIO(uploaded)) as image:
+            assert image.format == "PNG"
+            assert image.getpixel((0, 0)) == (100, 200, 50, 127)
+    else:
+        assert uploaded == encoded

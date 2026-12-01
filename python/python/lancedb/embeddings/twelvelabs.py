@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
+from base64 import b64encode
 import io
 import os
+import sys
 from pathlib import Path
 from typing import ClassVar, List, TYPE_CHECKING, Union
 from urllib.parse import urlparse
@@ -12,45 +14,44 @@ import pyarrow as pa
 from ..util import attempt_import_or_raise
 from .base import EmbeddingFunction
 from .registry import register
-from .utils import IMAGES, TEXT, api_key_not_found_help
+from .utils import api_key_not_found_help
 
 if TYPE_CHECKING:
-    import PIL
+    import PIL.Image
 
-# Marengo embedding models and their output dimensions.
-TWELVELABS_MODEL_DIMS = {
-    "marengo3.0": 512,
-    "Marengo-retrieval-2.7": 1024,
-}
+_Input = Union[str, bytes, Path, "PIL.Image.Image"]
+_SourceInput = Union[_Input, List[_Input], pa.Array, pa.ChunkedArray, np.ndarray]
 
 
 def _is_url(text: str) -> bool:
     try:
         parsed = urlparse(text)
-        return bool(parsed.scheme) and bool(parsed.netloc)
-    except Exception:
+    except ValueError:
         return False
+    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+
+def _is_pil_image(value: object) -> bool:
+    # Callers that pass a Pillow image have already loaded this module.
+    image = sys.modules.get("PIL.Image")
+    return image is not None and isinstance(value, image.Image)
 
 
 @register("twelvelabs")
 class TwelveLabsEmbeddingFunction(EmbeddingFunction):
     """
-    An embedding function that uses the TwelveLabs Marengo multimodal model.
+    Embed text and images with Marengo 3.0 using the TwelveLabs Embed API v2.
 
-    Marengo produces embeddings that live in a single space shared across text,
-    image, audio, and video, so a text query can be matched directly against
-    image or audio source columns. See https://docs.twelvelabs.io/ for details.
+    Text and images share an embedding space, so a text query can be matched
+    against image source columns. Text strings, public HTTP(S) image URLs,
+    local image paths, image bytes, and Pillow images are supported.
 
-    The TwelveLabs API key is read from the ``TWELVELABS_API_KEY`` environment
-    variable. You can grab a free key at https://twelvelabs.io.
+    The API key is read from the ``TWELVELABS_API_KEY`` environment variable.
 
     Parameters
     ----------
     name: str, default "marengo3.0"
-        The name of the Marengo model to use. Supported models:
-
-            * marengo3.0 (512 dims)
-            * Marengo-retrieval-2.7 (1024 dims)
+        Marengo 3.0 is the supported model and returns 512-dimensional vectors.
 
     Examples
     --------
@@ -76,80 +77,84 @@ class TwelveLabsEmbeddingFunction(EmbeddingFunction):
     client: ClassVar = None
 
     def ndims(self) -> int:
-        if self.name not in TWELVELABS_MODEL_DIMS:
-            raise ValueError(
-                f"Model {self.name} not supported. "
-                f"Supported models: {list(TWELVELABS_MODEL_DIMS)}"
-            )
-        return TWELVELABS_MODEL_DIMS[self.name]
+        if self.name != "marengo3.0":
+            raise ValueError(f"Model {self.name} not supported. Use 'marengo3.0'.")
+        return 512
 
     @staticmethod
     def sensitive_keys() -> List[str]:
         return ["api_key"]
 
     def compute_query_embeddings(
-        self, query: Union[str, "PIL.Image.Image", bytes, Path], *args, **kwargs
+        self, query: _Input, *args, **kwargs
     ) -> List[np.ndarray]:
         """Compute the embedding for a single text or image query."""
         return [self._embed_one(query)]
 
     def compute_source_embeddings(
-        self, inputs: Union[TEXT, IMAGES], *args, **kwargs
+        self, inputs: _SourceInput, *args, **kwargs
     ) -> List[np.ndarray]:
         """Compute embeddings for a column of text and/or image inputs."""
         return [self._embed_one(i) for i in self._sanitize(inputs)]
 
-    def _sanitize(self, inputs: Union[TEXT, IMAGES]) -> List:
-        PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
-        if isinstance(inputs, (str, bytes, Path, PIL_Image.Image)):
+    def _sanitize(self, inputs: _SourceInput) -> List[_Input]:
+        if isinstance(inputs, (str, bytes, Path)) or _is_pil_image(inputs):
             return [inputs]
-        if isinstance(inputs, pa.Array):
+        if isinstance(inputs, (pa.Array, pa.ChunkedArray)):
             return inputs.to_pylist()
-        if isinstance(inputs, pa.ChunkedArray):
-            return inputs.combine_chunks().to_pylist()
         if isinstance(inputs, (list, np.ndarray)):
             return list(inputs)
         raise ValueError(f"Input type {type(inputs)} not allowed.")
 
-    def _embed_one(
-        self, item: Union[str, bytes, Path, "PIL.Image.Image"]
-    ) -> np.ndarray:
+    def _embed_one(self, item: _Input) -> np.ndarray:
+        dimensions = self.ndims()
         client = self._get_client()
-        PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
+        from twelvelabs import ImageInputRequest, MediaSource, TextInputRequest
 
         if isinstance(item, str) and not _is_url(item):
-            resp = client.embed.create(model_name=self.name, text=item)
-            result = resp.text_embedding
-        elif isinstance(item, str):
-            resp = client.embed.create(model_name=self.name, image_url=item)
-            result = resp.image_embedding
-        else:
-            # Local image: Path, raw bytes, or a PIL image.
-            if isinstance(item, Path):
-                image_file = item.read_bytes()
-            elif isinstance(item, bytes):
-                image_file = item
-            elif isinstance(item, PIL_Image.Image):
-                buf = io.BytesIO()
-                item.save(buf, format="JPEG")
-                image_file = buf.getvalue()
-            else:
-                raise ValueError("Each input should be str, bytes, Path or PIL.Image.")
-            resp = client.embed.create(model_name=self.name, image_file=image_file)
-            result = resp.image_embedding
-
-        if result is None or not result.segments:
-            raise ValueError(
-                f"TwelveLabs returned no embedding for input "
-                f"(error: {getattr(result, 'error_message', None)})"
+            response = client.embed.v_2.create(
+                model_name=self.name,
+                input_type="text",
+                text=TextInputRequest(input_text=item),
             )
-        return np.array(result.segments[0].float_)
+        else:
+            if isinstance(item, str):
+                source = MediaSource(url=item)
+            else:
+                if isinstance(item, Path):
+                    image_bytes = item.read_bytes()
+                elif isinstance(item, bytes):
+                    image_bytes = item
+                elif _is_pil_image(item):
+                    buffer = io.BytesIO()
+                    mode = "RGBA" if item.has_transparency_data else "RGB"
+                    item.convert(mode).save(buffer, format="PNG")
+                    image_bytes = buffer.getvalue()
+                else:
+                    raise ValueError(
+                        "Each input must be str, bytes, Path or PIL.Image."
+                    )
+                source = MediaSource(
+                    base_64_string=b64encode(image_bytes).decode("ascii")
+                )
+            response = client.embed.v_2.create(
+                model_name=self.name,
+                input_type="image",
+                image=ImageInputRequest(media_source=source),
+            )
+
+        if len(response.data) != 1 or len(response.data[0].embedding) != dimensions:
+            raise ValueError(
+                f"TwelveLabs returned no usable {dimensions}-dimensional embedding."
+            )
+        return np.array(response.data[0].embedding)
 
     @classmethod
     def _get_client(cls):
         if cls.client is None:
-            twelvelabs = attempt_import_or_raise("twelvelabs")
-            if os.environ.get("TWELVELABS_API_KEY") is None:
+            api_key = os.environ.get("TWELVELABS_API_KEY")
+            if not api_key:
                 api_key_not_found_help("twelvelabs")
-            cls.client = twelvelabs.TwelveLabs(api_key=os.environ["TWELVELABS_API_KEY"])
+            twelvelabs = attempt_import_or_raise("twelvelabs")
+            cls.client = twelvelabs.TwelveLabs(api_key=api_key)
         return cls.client
