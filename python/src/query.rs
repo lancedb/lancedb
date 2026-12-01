@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use crate::expr::PyExpr;
 use crate::runtime::future_into_py;
+use crate::sync_stream::SyncRecordBatchStream;
 use crate::util::parse_distance_type;
 use crate::{arrow::RecordBatchStream, util::PyLanceDB};
 use crate::{error::PythonErrorExt, index::class_name};
@@ -16,22 +17,24 @@ use arrow::array::make_array;
 use arrow::pyarrow::FromPyArrow;
 use arrow::pyarrow::IntoPyArrow;
 use arrow::pyarrow::ToPyArrow;
+use futures::TryStreamExt;
 use lancedb::ApproxMode;
 use lancedb::index::scalar::{
     BooleanQuery, BoostQuery, CombinedFieldsQuery, DocumentGranularity, FtsQuery,
     FullTextSearchQuery, MatchQuery, MultiMatchQuery, Occur, Operator, PhraseQuery,
 };
 use lancedb::query::AnalyzePlanDistributedMetrics;
-use lancedb::query::QueryBase;
 use lancedb::query::QueryExecutionOptions;
 use lancedb::query::QueryFilter;
 use lancedb::query::{
     ColumnOrdering, ExecutableQuery, Query as LanceDbQuery, Select, TakeQuery as LanceDbTakeQuery,
     VectorQuery as LanceDbVectorQuery,
 };
+use lancedb::query::{HasQuery, QueryBase};
 use lancedb::table::AnyQuery;
 use pyo3::Bound;
 use pyo3::IntoPyObject;
+use pyo3::Py;
 use pyo3::PyAny;
 use pyo3::PyRef;
 use pyo3::PyResult;
@@ -62,6 +65,51 @@ fn analyze_plan_options(distributed_metrics: Option<&str>) -> PyResult<QueryExec
     let mut options = QueryExecutionOptions::default();
     options.analyze_plan_distributed_metrics = analyze_plan_distributed_metrics;
     Ok(options)
+}
+
+fn validate_wand_factor(wand_factor: Option<f32>) -> PyResult<Option<f32>> {
+    if let Some(value) = wand_factor {
+        if !value.is_finite() || value < 0.0 {
+            return Err(PyValueError::new_err(
+                "wand_factor must be finite and non-negative",
+            ));
+        }
+        if value != 1.0 {
+            return Err(PyValueError::new_err(format!(
+                "wand_factor must be None or 1.0 (got {value}); non-default factors are currently unsupported",
+            )));
+        }
+    }
+
+    Ok(wand_factor)
+}
+
+fn execute_to_reader_sync<Q>(
+    py: Python<'_>,
+    query: Q,
+    max_batch_length: Option<u32>,
+    timeout: Option<Duration>,
+) -> PyResult<Py<PyAny>>
+where
+    Q: ExecutableQuery + Send + 'static,
+{
+    let reader =
+        py.detach(move || crate::arrow::execute_to_reader_sync(query, max_batch_length, timeout))?;
+    Python::attach(|py| reader.into_pyarrow(py).map(|obj| obj.unbind()))
+}
+
+fn query_execution_options(
+    max_batch_length: Option<u32>,
+    timeout: Option<Duration>,
+) -> QueryExecutionOptions {
+    let mut options = QueryExecutionOptions::default();
+    if let Some(max_batch_length) = max_batch_length {
+        options.max_batch_length = max_batch_length;
+    }
+    if let Some(timeout) = timeout {
+        options.timeout = Some(timeout);
+    }
+    options
 }
 
 impl<'a, 'py> FromPyObject<'a, 'py> for PyLanceDB<FtsQuery> {
@@ -355,8 +403,11 @@ pub struct PyQueryRequest {
     pub limit: Option<usize>,
     pub offset: Option<usize>,
     pub take_offsets: Option<Vec<u64>>,
+    pub take_row_ids: Option<Vec<u64>>,
+    pub preserve_order: Option<bool>,
     pub filter: Option<PyQueryFilter>,
     pub full_text_search: Option<PyLanceDB<FtsQuery>>,
+    pub wand_factor: Option<f32>,
     pub select: PySelect,
     pub select_source_columns: Option<HashMap<String, String>>,
     pub fast_search: Option<bool>,
@@ -378,6 +429,7 @@ pub struct PyQueryRequest {
     pub postfilter: Option<bool>,
     pub norm: Option<String>,
     pub order_by: Option<Vec<PyColumnOrdering>>,
+    pub scan_in_order: Option<bool>,
 }
 
 impl From<AnyQuery> for PyQueryRequest {
@@ -387,10 +439,17 @@ impl From<AnyQuery> for PyQueryRequest {
                 limit: query_request.limit,
                 offset: query_request.offset,
                 take_offsets: query_request.take_offsets,
+                take_row_ids: query_request.take_row_ids,
+                preserve_order: query_request.preserve_order.then_some(true),
                 filter: query_request.filter.map(PyQueryFilter),
                 full_text_search: query_request
                     .full_text_search
-                    .map(|fts| PyLanceDB(fts.query)),
+                    .as_ref()
+                    .map(|fts| PyLanceDB(fts.query.clone())),
+                wand_factor: query_request
+                    .full_text_search
+                    .as_ref()
+                    .and_then(|fts| fts.wand_factor),
                 select_source_columns: PySelect::source_columns(&query_request.select),
                 select: PySelect(query_request.select),
                 fast_search: Some(query_request.fast_search),
@@ -414,13 +473,25 @@ impl From<AnyQuery> for PyQueryRequest {
                 order_by: query_request
                     .order_by
                     .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
+                scan_in_order: query_request.scan_in_order,
             },
             AnyQuery::VectorQuery(vector_query) => Self {
                 limit: vector_query.base.limit,
                 offset: vector_query.base.offset,
                 take_offsets: vector_query.base.take_offsets,
+                take_row_ids: vector_query.base.take_row_ids,
+                preserve_order: vector_query.base.preserve_order.then_some(true),
                 filter: vector_query.base.filter.map(PyQueryFilter),
-                full_text_search: None,
+                full_text_search: vector_query
+                    .base
+                    .full_text_search
+                    .as_ref()
+                    .map(|fts| PyLanceDB(fts.query.clone())),
+                wand_factor: vector_query
+                    .base
+                    .full_text_search
+                    .as_ref()
+                    .and_then(|fts| fts.wand_factor),
                 select_source_columns: PySelect::source_columns(&vector_query.base.select),
                 select: PySelect(vector_query.base.select),
                 fast_search: Some(vector_query.base.fast_search),
@@ -445,6 +516,7 @@ impl From<AnyQuery> for PyQueryRequest {
                     .base
                     .order_by
                     .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
+                scan_in_order: vector_query.base.scan_in_order,
             },
         }
     }
@@ -597,7 +669,12 @@ impl Query {
                 "Query text is required for nearest_to_text",
             ))?;
 
-        let query = if let Ok(query_text) = fts_query.cast::<PyString>() {
+        let wand_factor = query
+            .get_item("wand_factor")?
+            .map(|wf| wf.extract::<f32>())
+            .transpose()?;
+
+        let mut query = if let Ok(query_text) = fts_query.cast::<PyString>() {
             let mut query_text = query_text.to_string();
             let columns = query
                 .get_item("columns")?
@@ -613,8 +690,18 @@ impl Query {
                 query_text = query_text[1..query_text.len() - 1].to_string();
             }
 
+            let operator = query
+                .get_item("operator")?
+                .filter(|operator| !operator.is_none())
+                .map(|operator| {
+                    let operator = operator.extract::<String>()?;
+                    Operator::try_from(operator.as_str())
+                        .map_err(|err| PyValueError::new_err(err.to_string()))
+                })
+                .transpose()?
+                .unwrap_or(Operator::Or);
             let query: FtsQuery = match (is_phrase, is_multi_match) {
-                (false, _) => MatchQuery::new(query_text).into(),
+                (false, _) => MatchQuery::new(query_text).with_operator(operator).into(),
                 (true, false) => PhraseQuery::new(query_text).into(),
                 (true, true) => {
                     return Err(PyValueError::new_err(
@@ -640,6 +727,10 @@ impl Query {
             FullTextSearchQuery::new_query(query.0)
         };
 
+        if let Some(wf) = validate_wand_factor(wand_factor)? {
+            query.wand_factor = Some(wf);
+        }
+
         Ok(FTSQuery {
             inner: self.inner.clone(),
             fts_query: query,
@@ -651,6 +742,10 @@ impl Query {
             ordering.map(|ordering| ordering.into_iter().map(ColumnOrdering::from).collect());
         self.inner = self.inner.clone().order_by(ordering);
         Ok(())
+    }
+
+    pub fn scan_in_order(&mut self, ordered: bool) {
+        self.inner = self.inner.clone().scan_in_order(ordered);
     }
 
     #[pyo3(signature = ())]
@@ -670,16 +765,56 @@ impl Query {
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
         future_into_py(self_.py(), async move {
-            let mut opts = QueryExecutionOptions::default();
-            if let Some(max_batch_length) = max_batch_length {
-                opts.max_batch_length = max_batch_length;
-            }
-            if let Some(timeout) = timeout {
-                opts.timeout = Some(timeout);
-            }
+            let opts = query_execution_options(max_batch_length, timeout);
             let inner_stream = inner.execute_with_options(opts).await.infer_error()?;
             Ok(RecordBatchStream::new(inner_stream))
         })
+    }
+
+    /// Execute this local query and return a pull-driven synchronous iterator.
+    ///
+    /// The query is started once. Each `__next__` fetches exactly one batch
+    /// from the caller's thread while the GIL is released. `None` keeps the
+    /// core's default 1024-row output cap, `0` lets the engine choose, and a
+    /// positive value caps each returned batch.
+    #[pyo3(signature = (max_batch_length=None, timeout=None))]
+    pub fn execute_sync(
+        self_: PyRef<'_, Self>,
+        py: Python<'_>,
+        max_batch_length: Option<u32>,
+        timeout: Option<Duration>,
+    ) -> PyResult<SyncRecordBatchStream> {
+        let inner = self_.inner.clone();
+        let opts = query_execution_options(max_batch_length, timeout);
+        let stream = py.detach(move || {
+            crate::runtime::block_on_interruptible(async move {
+                inner.execute_with_options(opts).await.infer_error()
+            })
+        })?;
+        Ok(SyncRecordBatchStream::new(stream))
+    }
+
+    /// Execute this query eagerly and return an Arrow C Stream reader.
+    ///
+    /// The returned reader exposes batches already collected in Rust, so
+    /// `pyarrow` can build a table without a Python future per batch. `None`
+    /// leaves out the core's default 1024-row output slicing.
+    #[pyo3(signature = (max_batch_length=None, timeout=None))]
+    pub fn execute_to_reader(
+        self_: PyRef<'_, Self>,
+        max_batch_length: Option<u32>,
+        timeout: Option<Duration>,
+    ) -> PyResult<Bound<'_, PyAny>> {
+        crate::arrow::execute_to_reader(self_.py(), self_.inner.clone(), max_batch_length, timeout)
+    }
+
+    #[pyo3(signature = (max_batch_length=None, timeout=None))]
+    pub fn execute_to_reader_sync(
+        self_: PyRef<'_, Self>,
+        max_batch_length: Option<u32>,
+        timeout: Option<Duration>,
+    ) -> PyResult<Py<PyAny>> {
+        execute_to_reader_sync(self_.py(), self_.inner.clone(), max_batch_length, timeout)
     }
 
     pub fn explain_plan(self_: PyRef<'_, Self>, verbose: bool) -> PyResult<Bound<'_, PyAny>> {
@@ -737,6 +872,10 @@ impl TakeQuery {
         self.inner = self.inner.clone().with_row_id();
     }
 
+    pub fn preserve_order(&mut self) {
+        self.inner = self.inner.clone().preserve_order();
+    }
+
     pub fn use_rte(&mut self, enable: bool) {
         self.inner = self.inner.clone().use_rte(enable);
     }
@@ -768,6 +907,20 @@ impl TakeQuery {
             let inner_stream = inner.execute_with_options(opts).await.infer_error()?;
             Ok(RecordBatchStream::new(inner_stream))
         })
+    }
+
+    /// Execute this query eagerly and return an Arrow C Stream reader.
+    ///
+    /// The returned reader exposes batches already collected in Rust, so
+    /// `pyarrow` can build a table without a Python future per batch. `None`
+    /// leaves out the core's default 1024-row output slicing.
+    #[pyo3(signature = (max_batch_length=None, timeout=None))]
+    pub fn execute_to_reader(
+        self_: PyRef<'_, Self>,
+        max_batch_length: Option<u32>,
+        timeout: Option<Duration>,
+    ) -> PyResult<Bound<'_, PyAny>> {
+        crate::arrow::execute_to_reader(self_.py(), self_.inner.clone(), max_batch_length, timeout)
     }
 
     pub fn explain_plan(self_: PyRef<'_, Self>, verbose: bool) -> PyResult<Bound<'_, PyAny>> {
@@ -805,6 +958,19 @@ impl TakeQuery {
 pub struct FTSQuery {
     inner: LanceDbQuery,
     fts_query: FullTextSearchQuery,
+}
+
+impl FTSQuery {
+    fn fts_query_for_execution(&self) -> FullTextSearchQuery {
+        let mut fts_query = self.fts_query.clone();
+        // Normalize the default WAND factor for execution so explicit 1.0
+        // follows the same execution path as None, without mutating the
+        // original query configuration.
+        if fts_query.wand_factor == Some(1.0) {
+            fts_query.wand_factor = None;
+        }
+        fts_query
+    }
 }
 
 #[pymethods]
@@ -880,7 +1046,7 @@ impl FTSQuery {
         let inner = self_
             .inner
             .clone()
-            .full_text_search(self_.fts_query.clone());
+            .full_text_search(self_.fts_query_for_execution());
 
         future_into_py(self_.py(), async move {
             let mut opts = QueryExecutionOptions::default();
@@ -892,6 +1058,67 @@ impl FTSQuery {
             }
             let inner_stream = inner.execute_with_options(opts).await.infer_error()?;
             Ok(RecordBatchStream::new(inner_stream))
+        })
+    }
+
+    /// Execute this query eagerly and return an Arrow C Stream reader.
+    ///
+    /// The returned reader exposes batches already collected in Rust, so
+    /// `pyarrow` can build a table without a Python future per batch. `None`
+    /// leaves out the core's default 1024-row output slicing.
+    #[pyo3(signature = (max_batch_length=None, timeout=None))]
+    pub fn execute_to_reader(
+        self_: PyRef<'_, Self>,
+        max_batch_length: Option<u32>,
+        timeout: Option<Duration>,
+    ) -> PyResult<Bound<'_, PyAny>> {
+        crate::arrow::execute_to_reader(
+            self_.py(),
+            self_
+                .inner
+                .clone()
+                .full_text_search(self_.fts_query_for_execution()),
+            max_batch_length,
+            timeout,
+        )
+    }
+
+    #[pyo3(signature = (max_batch_length=None, timeout=None))]
+    pub fn execute_to_reader_sync(
+        self_: PyRef<'_, Self>,
+        max_batch_length: Option<u32>,
+        timeout: Option<Duration>,
+    ) -> PyResult<Py<PyAny>> {
+        execute_to_reader_sync(
+            self_.py(),
+            self_
+                .inner
+                .clone()
+                .full_text_search(self_.fts_query_for_execution()),
+            max_batch_length,
+            timeout,
+        )
+    }
+
+    pub fn count_rows(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let mut fts_query = self_.fts_query.clone();
+        fts_query.wand_factor = None;
+
+        let mut inner = self_.inner.clone().full_text_search(fts_query);
+        let request = inner.mut_query();
+        request.limit = None;
+        request.offset = None;
+        request.select = Select::columns(&["_score"]);
+        request.order_by = None;
+        request.with_row_id = false;
+        request.reranker = None;
+        future_into_py(self_.py(), async move {
+            let mut stream = inner.execute().await.infer_error()?;
+            let mut count = 0_u64;
+            while let Some(batch) = stream.try_next().await.infer_error()? {
+                count += batch.num_rows() as u64;
+            }
+            Ok(count)
         })
     }
 
@@ -907,7 +1134,7 @@ impl FTSQuery {
         let inner = self_
             .inner
             .clone()
-            .full_text_search(self_.fts_query.clone());
+            .full_text_search(self_.fts_query_for_execution());
         future_into_py(self_.py(), async move {
             inner
                 .explain_plan(verbose)
@@ -924,7 +1151,7 @@ impl FTSQuery {
         let inner = self_
             .inner
             .clone()
-            .full_text_search(self_.fts_query.clone());
+            .full_text_search(self_.fts_query_for_execution());
         let options = analyze_plan_options(distributed_metrics.as_deref())?;
         future_into_py(self_.py(), async move {
             inner
@@ -936,6 +1163,15 @@ impl FTSQuery {
 
     pub fn get_query(&self) -> String {
         self.fts_query.query.query().clone()
+    }
+
+    pub fn wand_factor(&mut self, wand_factor: Option<f32>) -> PyResult<()> {
+        self.fts_query.wand_factor = validate_wand_factor(wand_factor)?;
+        Ok(())
+    }
+
+    pub fn get_wand_factor(&self) -> Option<f32> {
+        self.fts_query.wand_factor
     }
 
     pub fn to_query_request(&self) -> PyQueryRequest {
@@ -1110,6 +1346,29 @@ impl VectorQuery {
             let inner_stream = inner.execute_with_options(opts).await.infer_error()?;
             Ok(RecordBatchStream::new(inner_stream))
         })
+    }
+
+    /// Execute this query eagerly and return an Arrow C Stream reader.
+    ///
+    /// The returned reader exposes batches already collected in Rust, so
+    /// `pyarrow` can build a table without a Python future per batch. `None`
+    /// leaves out the core's default 1024-row output slicing.
+    #[pyo3(signature = (max_batch_length=None, timeout=None))]
+    pub fn execute_to_reader(
+        self_: PyRef<'_, Self>,
+        max_batch_length: Option<u32>,
+        timeout: Option<Duration>,
+    ) -> PyResult<Bound<'_, PyAny>> {
+        crate::arrow::execute_to_reader(self_.py(), self_.inner.clone(), max_batch_length, timeout)
+    }
+
+    #[pyo3(signature = (max_batch_length=None, timeout=None))]
+    pub fn execute_to_reader_sync(
+        self_: PyRef<'_, Self>,
+        max_batch_length: Option<u32>,
+        timeout: Option<Duration>,
+    ) -> PyResult<Py<PyAny>> {
+        execute_to_reader_sync(self_.py(), self_.inner.clone(), max_batch_length, timeout)
     }
 
     pub fn explain_plan(self_: PyRef<'_, Self>, verbose: bool) -> PyResult<Bound<'_, PyAny>> {
@@ -1294,6 +1553,16 @@ impl HybridQuery {
         self.inner_fts.inner.current_request().with_row_id
     }
 
+    pub fn wand_factor(&mut self, wand_factor: Option<f32>) -> PyResult<()> {
+        let validated = validate_wand_factor(wand_factor)?;
+        self.inner_fts.wand_factor(validated)?;
+        Ok(())
+    }
+
+    pub fn get_wand_factor(&self) -> Option<f32> {
+        self.inner_fts.get_wand_factor()
+    }
+
     pub fn to_query_request(&self) -> PyQueryRequest {
         let mut req = self.inner_fts.to_query_request();
         let vec_req = self.inner_vec.to_query_request();
@@ -1313,6 +1582,23 @@ impl HybridQuery {
     }
 }
 
+/// Share a fresh eligibility plan without changing Python's reranking path.
+#[pyfunction]
+pub fn _share_hybrid_subquery_filter(
+    py: Python<'_>,
+    mut fts: FTSQuery,
+    mut vector: VectorQuery,
+) -> PyResult<Bound<'_, PyAny>> {
+    future_into_py(py, async move {
+        vector
+            .inner
+            .share_subquery_filter_with(&mut fts.inner)
+            .await
+            .infer_error()?;
+        Ok((fts, vector))
+    })
+}
+
 /// Convert a Python FTS query to JSON string
 #[pyfunction]
 pub fn fts_query_to_json(query_obj: &Bound<'_, PyAny>) -> PyResult<String> {
@@ -1323,4 +1609,21 @@ pub fn fts_query_to_json(query_obj: &Bound<'_, PyAny>) -> PyResult<String> {
             e
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_count_rows_cloned_fts_query_clears_wand_factor() {
+        let mut original_fts_query = FullTextSearchQuery::new("machine learning".to_string());
+        original_fts_query.wand_factor = Some(0.8);
+
+        let mut count_fts_query = original_fts_query.clone();
+        count_fts_query.wand_factor = None;
+
+        assert_eq!(original_fts_query.wand_factor, Some(0.8));
+        assert_eq!(count_fts_query.wand_factor, None);
+    }
 }

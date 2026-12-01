@@ -24,6 +24,7 @@ from lancedb.table import (
     has_nan_values,
     sanitize_create_table,
 )
+import numpy as np
 import pyarrow as pa
 import polars as pl
 import pytest
@@ -271,6 +272,35 @@ def test_value_to_sql_time_and_timedelta(tmp_path):
         assert table.search().where(where).to_arrow()["id"].to_pylist() == [1]
 
 
+@pytest.mark.parametrize(
+    "value,count,unit",
+    [
+        (np.timedelta64(3_000_000, "ns"), 3_000_000, "Nanosecond"),
+        (np.timedelta64(3, "ms"), 3, "Millisecond"),
+        (np.timedelta64(-2, "s"), -2, "Second"),
+        (np.timedelta64(1, "D"), 86400, "Second"),
+        (np.timedelta64(-2, "W"), -1209600, "Second"),
+        (np.timedelta64(2, "h"), 7200, "Second"),
+        (np.timedelta64(2, "m"), 120, "Second"),
+        (np.timedelta64(3, "2ms"), 6, "Millisecond"),
+    ],
+)
+def test_value_to_sql_numpy_timedelta(value, count, unit):
+    assert value_to_sql(value) == f"arrow_cast({count}, 'Duration({unit})')"
+
+
+def test_value_to_sql_numpy_timedelta_special_values():
+    assert value_to_sql(np.timedelta64("NaT")) == "NULL"
+    with pytest.raises(ValueError, match="NumPy timedelta64 unit"):
+        value_to_sql(np.timedelta64(5))
+
+
+@pytest.mark.parametrize("count", [2**62, -(2**62)])
+def test_value_to_sql_numpy_timedelta_overflow(count):
+    with pytest.raises(ValueError, match="out of range"):
+        value_to_sql(np.timedelta64(count, "D"))
+
+
 def test_value_to_sql_keeps_nanoseconds(tmp_path):
     # Arrow scalars and pandas.Timedelta values can hold nanoseconds, which a
     # Python timedelta or time would round to microseconds.
@@ -405,6 +435,33 @@ def test_value_to_sql_nan_and_infinity(tmp_path):
     assert rows[2]["f64"] == math.inf and rows[2]["f32"] == math.inf
     assert rows[3]["f64"] == -math.inf and rows[3]["f32"] == -math.inf
     assert rows[4]["f64"] == 4.0 and rows[4]["f32"] == 4.0
+
+
+def test_value_to_sql_enum_members(tmp_path):
+    # str() of an int- or float-valued Enum member is its name, which SQL reads
+    # as a field access, and a plain Enum member raised NotImplementedError.
+    import enum
+
+    class Priority(int, enum.Enum):
+        LOW = 1
+        HIGH = 2
+
+    class Weight(float, enum.Enum):
+        HALF = 0.5
+
+    class Color(enum.Enum):
+        RED = "red"
+
+    assert value_to_sql(Priority.HIGH) == "2"
+    assert value_to_sql(Weight.HALF) == "0.5"
+    assert value_to_sql(Color.RED) == "'red'"
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "test", pa.table({"id": [1], "p": [1], "w": [1.0], "c": ["blue"]})
+    )
+    table.update(values={"p": Priority.HIGH, "w": Weight.HALF, "c": Color.RED})
+    assert table.to_arrow().to_pylist() == [{"id": 1, "p": 2, "w": 0.5, "c": "red"}]
 
 
 def test_append_vector_columns():
@@ -888,6 +945,23 @@ def test_infer_target_schema():
     expected = example
     output, _ = _infer_target_schema(data.to_reader())
     assert output == expected
+
+
+@pytest.mark.parametrize(
+    ("name", "data_type"),
+    [
+        ("vector", pa.list_(pa.float32())),
+        ("embedding", pa.large_list(pa.float64())),
+        ("vector", pa.list_(pa.int32())),
+    ],
+)
+def test_infer_target_schema_empty_reader(name, data_type):
+    data = pa.table({name: pa.array([], type=data_type)})
+
+    schema, reader = _infer_target_schema(data.to_reader())
+
+    assert schema == data.schema
+    assert sum(batch.num_rows for batch in reader) == 0
 
 
 def test_infer_target_schema_with_vector_embedding_names():

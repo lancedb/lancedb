@@ -100,17 +100,35 @@ class LanceMergeInsertBuilder(object):
 
     def use_index(self, use_index: bool) -> LanceMergeInsertBuilder:
         """
-        Controls whether to use indexes for the merge operation.
+        Controls the join and write strategy for the merge operation.
 
-        When set to `True` (the default), the operation will use an index if available
-        on the join key for improved performance. When set to `False`, it forces a full
-        table scan even if an index exists. This can be useful for benchmarking or when
-        the query optimizer chooses a suboptimal path.
+        When ``True`` (the default), the operation can use scalar indexes on the
+        join keys when the operation supports the indexed path and all join keys
+        have usable indexes. When a partial-column update actually takes this path,
+        it patches the supplied non-key columns, rewriting those columns for every
+        row in each fragment containing a match.
+
+        An indexed partial update preserves index coverage on the join keys, but indexes
+        on the rewritten non-key columns, including vector indexes, lose coverage in the
+        patched fragments. Newly written rows, including inserted rows and full-row
+        replacements, are not covered by existing indexes until the indexes are
+        optimized.
+
+        When ``False``, the operation performs a full-scan join and rewrites matched
+        rows by deleting and appending them. This can also happen with ``True``, for
+        example when a join key lacks a usable index or a partial-column update
+        includes a blob column. Any full-scan plan can materialize the entire target
+        table on the hash-join build side and exhaust the server on large tables.
+        The default flag alone is not a memory safeguard. Do not treat ``False`` as
+        a general-purpose row-rewrite switch.
+
+        See [How merge insert executes](https://docs.lancedb.com/ingestion/merge-insert#how-merge-insert-executes)
+        for the performance and index-coverage tradeoffs.
 
         Parameters
         ----------
         use_index: bool
-            Whether to use indices for the merge operation. Defaults to `True`.
+            Whether to allow index use for the merge. Defaults to ``True``.
         """
         self._use_index = use_index
         return self
@@ -161,6 +179,8 @@ class LanceMergeInsertBuilder(object):
         on_bad_vectors: str = "error",
         fill_value: float = 0.0,
         timeout: Optional[timedelta] = None,
+        *,
+        retries: Optional[int] = None,
     ) -> MergeInsertResult:
         """
         Executes the merge insert operation
@@ -189,7 +209,22 @@ class LanceMergeInsertBuilder(object):
             first attempt will not be cancelled.
 
             When this is set, the timeout is enforced on all attempts, including
-            the first.
+            the first. For remote tables it is sent as a server execution timeout;
+            it does not extend HTTP read or proxy idle timeouts, or prove that a
+            failed request did not commit.
+        retries: int, optional
+            Override the remote retry budget for this execution only (0 to 255).
+            Use ``execute(new_data, retries=0)`` to disable even retries after
+            precommit conflicts (409) or rate limits (429). This does not change
+            connection-wide/read budgets or local transaction conflict retries.
+
+            By default, remote calls use the connection's
+            [RetryConfig][lancedb.remote.RetryConfig]. Its ``statuses`` (also set
+            through ``LANCE_CLIENT_RETRY_STATUSES``) selects candidates within
+            the retry budget; it never permits replay of ambiguous merge outcomes.
+            In particular, 502, ordinary 503, and 504 are never replayed, even if
+            configured. Reconcile table contents before manually repeating a merge
+            whose commit outcome is unknown.
 
         Returns
         -------
@@ -198,4 +233,6 @@ class LanceMergeInsertBuilder(object):
         """
         if timeout is not None:
             self._timeout = timeout
-        return self._table._do_merge(self, new_data, on_bad_vectors, fill_value)
+        return self._table._do_merge(
+            self, new_data, on_bad_vectors, fill_value, retries=retries
+        )

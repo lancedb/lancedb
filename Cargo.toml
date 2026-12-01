@@ -16,24 +16,24 @@ repository = "https://github.com/lancedb/lancedb"
 description = "Serverless, low-latency vector database for AI applications"
 keywords = ["lancedb", "lance", "database", "vector", "search"]
 categories = ["database-implementations"]
-rust-version = "1.95.0"
+rust-version = "1.98.0"
 
 [workspace.dependencies]
-lance = { "version" = "=15.0.0-beta.10", default-features = false, "tag" = "v15.0.0-beta.10", "git" = "https://github.com/lance-format/lance.git" }
-lance-core = { "version" = "=15.0.0-beta.10", "tag" = "v15.0.0-beta.10", "git" = "https://github.com/lance-format/lance.git" }
-lance-datagen = { "version" = "=15.0.0-beta.10", "tag" = "v15.0.0-beta.10", "git" = "https://github.com/lance-format/lance.git" }
-lance-file = { "version" = "=15.0.0-beta.10", "tag" = "v15.0.0-beta.10", "git" = "https://github.com/lance-format/lance.git" }
-lance-io = { "version" = "=15.0.0-beta.10", default-features = false, "tag" = "v15.0.0-beta.10", "git" = "https://github.com/lance-format/lance.git" }
-lance-index = { "version" = "=15.0.0-beta.10", "tag" = "v15.0.0-beta.10", "git" = "https://github.com/lance-format/lance.git" }
-lance-jsonb = { "version" = "=15.0.0-beta.10", "tag" = "v15.0.0-beta.10", "git" = "https://github.com/lance-format/lance.git" }
-lance-linalg = { "version" = "=15.0.0-beta.10", "tag" = "v15.0.0-beta.10", "git" = "https://github.com/lance-format/lance.git" }
-lance-namespace = { "version" = "=15.0.0-beta.10", "tag" = "v15.0.0-beta.10", "git" = "https://github.com/lance-format/lance.git" }
-lance-namespace-impls = { "version" = "=15.0.0-beta.10", default-features = false, "tag" = "v15.0.0-beta.10", "git" = "https://github.com/lance-format/lance.git" }
-lance-table = { "version" = "=15.0.0-beta.10", "tag" = "v15.0.0-beta.10", "git" = "https://github.com/lance-format/lance.git" }
-lance-testing = { "version" = "=15.0.0-beta.10", "tag" = "v15.0.0-beta.10", "git" = "https://github.com/lance-format/lance.git" }
-lance-datafusion = { "version" = "=15.0.0-beta.10", "tag" = "v15.0.0-beta.10", "git" = "https://github.com/lance-format/lance.git" }
-lance-encoding = { "version" = "=15.0.0-beta.10", "tag" = "v15.0.0-beta.10", "git" = "https://github.com/lance-format/lance.git" }
-lance-arrow = { "version" = "=15.0.0-beta.10", "tag" = "v15.0.0-beta.10", "git" = "https://github.com/lance-format/lance.git" }
+lance = { "version" = "=16.0.0-beta.6", default-features = false, "tag" = "v16.0.0-beta.6", "git" = "https://github.com/lance-format/lance.git" }
+lance-core = { "version" = "=16.0.0-beta.6", "tag" = "v16.0.0-beta.6", "git" = "https://github.com/lance-format/lance.git" }
+lance-datagen = { "version" = "=16.0.0-beta.6", "tag" = "v16.0.0-beta.6", "git" = "https://github.com/lance-format/lance.git" }
+lance-file = { "version" = "=16.0.0-beta.6", "tag" = "v16.0.0-beta.6", "git" = "https://github.com/lance-format/lance.git" }
+lance-io = { "version" = "=16.0.0-beta.6", default-features = false, "tag" = "v16.0.0-beta.6", "git" = "https://github.com/lance-format/lance.git" }
+lance-index = { "version" = "=16.0.0-beta.6", "tag" = "v16.0.0-beta.6", "git" = "https://github.com/lance-format/lance.git" }
+lance-jsonb = { "version" = "=16.0.0-beta.6", "tag" = "v16.0.0-beta.6", "git" = "https://github.com/lance-format/lance.git" }
+lance-linalg = { "version" = "=16.0.0-beta.6", "tag" = "v16.0.0-beta.6", "git" = "https://github.com/lance-format/lance.git" }
+lance-namespace = { "version" = "=16.0.0-beta.6", "tag" = "v16.0.0-beta.6", "git" = "https://github.com/lance-format/lance.git" }
+lance-namespace-impls = { "version" = "=16.0.0-beta.6", default-features = false, "tag" = "v16.0.0-beta.6", "git" = "https://github.com/lance-format/lance.git" }
+lance-table = { "version" = "=16.0.0-beta.6", "tag" = "v16.0.0-beta.6", "git" = "https://github.com/lance-format/lance.git" }
+lance-testing = { "version" = "=16.0.0-beta.6", "tag" = "v16.0.0-beta.6", "git" = "https://github.com/lance-format/lance.git" }
+lance-datafusion = { "version" = "=16.0.0-beta.6", "tag" = "v16.0.0-beta.6", "git" = "https://github.com/lance-format/lance.git" }
+lance-encoding = { "version" = "=16.0.0-beta.6", "tag" = "v16.0.0-beta.6", "git" = "https://github.com/lance-format/lance.git" }
+lance-arrow = { "version" = "=16.0.0-beta.6", "tag" = "v16.0.0-beta.6", "git" = "https://github.com/lance-format/lance.git" }
 lancedb = { path = "rust/lancedb", default-features = false }
 ahash = "0.8"
 anyhow = "1"
@@ -49,8 +49,7 @@ arrow-select = "59.2.0"
 arrow-cast = "59.2.0"
 arrow-flight = { version = "59.2.0", features = ["flight-sql-experimental"] }
 async-trait = "0"
-# Smithy JSON 0.63 requires the pre-1.7 Document representation; allow the MSRV pin.
-aws-smithy-types = ">=1.3.6, <1.7"
+aws-smithy-types = "1.9.1"
 base64 = "0.22"
 bytes = "1"
 datafusion = { version = "55.0.0", default-features = false }
@@ -58,6 +57,7 @@ datafusion-catalog = "55.0.0"
 datafusion-common = { version = "55.0.0", default-features = false }
 datafusion-execution = "55.0.0"
 datafusion-expr = "55.0.0"
+datafusion-ffi = { version = "55.0.0", default-features = false }
 datafusion-functions = "55.0.0"
 datafusion-physical-plan = "55.0.0"
 datafusion-physical-expr = "55.0.0"
@@ -73,6 +73,7 @@ log = "0.4"
 metrics = "0.24"
 metrics-util = "0.19"
 moka = { version = "0.12", features = ["future"] }
+napi = { version = "3.15.0", default-features = false }
 object_store = "0.14.1"
 pin-project = "1.0.7"
 prost = "0.14"

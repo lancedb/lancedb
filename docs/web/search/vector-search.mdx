@@ -74,7 +74,7 @@ an embedding model. The temporary table is removed when the program finishes.
 
 - **Python:** Install with `pip install lancedb`, save as `vector_search.py`, then run `python vector_search.py`.
 - **TypeScript:** Install with `npm install @lancedb/lancedb`, save as `vector_search.mts`, then run `node vector_search.mts` with Node.js 22.18 or later.
-- **Rust:** Download and extract the [complete Rust examples](/static/code/search-rust.zip), then run `cargo run --locked --bin vector_search` from the extracted directory.
+- **Rust:** Download and extract the [complete Rust examples](https://raw.githubusercontent.com/lancedb/lancedb/2af85bea8999c8cd23ec01ff62ba110c54652c10/docs/web/static/code/search-rust.zip), then run `cargo run --locked --bin vector_search` from the extracted directory.
 
 <CodeGroup>
 <CodeBlock filename="Python" language="python" icon="python">
@@ -126,7 +126,8 @@ For indexed search, supported distance metrics vary by index type:
 ### Configure Distance Metric
 
 Without a vector index, searches use `l2` by default. You can specify `cosine` or
-`dot` instead (`hamming` is supported for `IVF_FLAT` indexes only).
+`dot` instead. For binary vectors, specify `hamming` even without an index. If
+you build an index for Hamming search, use `IVF_FLAT`.
 
 When a vector index exists, the search metric must match the metric used to build
 the index. If you explicitly request a different metric, LanceDB cannot use that
@@ -268,6 +269,24 @@ Use `search_effort` to tune how much work a search does. It accepts values from
 too low, or decrease it when you can trade some recall for lower latency.
 `search_effort(0.95)` does **not** mean 95% recall.
 
+SDK builds using Lance 15.0.0-beta.11 or later provide these calibrated tiers:
+
+| Effort | Empirical mean partition-routing target |
+| :--- | :--- |
+| `0.1` | 80% |
+| `0.25` | 90% |
+| `0.5` (default) | Approximately 95%; existing Auto behavior |
+
+The probe budget adapts to the distance metric and requested `k`, so you can
+keep the same effort when changing the result count. The lower tiers were
+calibrated for `l2`, `cosine` and `dot` through `k=100000`. This is the tested
+range, not a limit on `k`; Hamming and larger requests remain uncalibrated.
+
+These are average routing objectives, not guarantees for each query or final
+Recall@k. Quantization, filtering and explicit probe bounds can lower final
+recall. Remote queries require a server with the corresponding Lance version;
+upgrading only the client does not change server-side routing.
+
 <CodeBlock filename="Python" language="python" icon="python">
 {PyVectorIndexSearchEffort}
 </CodeBlock>
@@ -303,6 +322,28 @@ too few results, raise or remove that cap; see the
 Prefer choosing either effort or a fixed count. If both are set, explicit
 `search_effort` overrides `nprobes`. Explicit min/max bounds still apply;
 setting them equal fixes the count.
+
+#### Set partition-search concurrency {#partition-search-concurrency}
+
+In Rust, use `VectorQuery::query_parallelism` to control how many selected IVF
+partitions can be searched concurrently within each Embedded IVF index segment.
+Separate segments may be searched at the same time:
+
+```rust
+let results = table.query().nearest_to(query_vector)?
+    .query_parallelism(4)?.limit(10).execute().await?;
+```
+
+The default is unset, preserving Lance's automatic policy. `0` explicitly selects
+Auto, `1` searches partitions sequentially, `-1` uses the available CPU pool, and
+larger positive values cap concurrency at that count and the execution CPU budget.
+Values below `-1` are invalid. Pass `None` to reset the setting.
+
+This setting changes concurrency, not the probe budget. It does not control
+brute-force scans without an IVF index. Benchmark latency and throughput together:
+giving one query more CPU can reduce capacity for concurrent queries. Enterprise, shared batch IVF search, and RTE vector search return
+`NotSupported` for any explicit value, including `0`. Leave the option unset
+to use their default scheduling.
 
 #### Check result quality {#measure-auto-probe-recall}
 

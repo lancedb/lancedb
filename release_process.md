@@ -138,6 +138,17 @@ Select `bump-minor` according to the version and breaking-change check below.
 > is needed and fail the `Create Release Commit` job. To fix, select the
 > "bump minor version" option.
 
+### Retrying Java publication
+
+If the original Java publishing workflow can no longer be rerun, dispatch it
+from `main` with the existing release tag. The workflow checks out that tag,
+verifies the Maven versions, and uses the same destination and signing steps
+as a tag-triggered run. Check the destination for the version before retrying.
+
+```bash
+gh workflow run java-publish.yml --repo lancedb/lancedb --ref main -f tag=v0.42.1
+```
+
 ### CLI release packages
 
 The GitHub Release workflow calls **CLI release packages** before creating the
@@ -169,6 +180,72 @@ run independently. Fix the failure and rerun the failed GitHub Release jobs;
 the publishing job replaces assets with matching names on an existing release.
 Verify beta releases remain marked as prereleases and do not take the latest
 release designation.
+
+### Python CLI wheels
+
+When **GitHub Release** finishes, **CLI Python wheels** runs from `main` for the
+stable tag if that attempt published the CLI archives. It verifies the archives
+against `SHA256SUMS`, bundles the native executable and its notices, and saves the three wheels as
+the `lancedb-tools-wheels` Actions artifact. Python package versions follow
+PEP 440 (for example, CLI `v0.42.0-beta.30` becomes `0.42.0b30`).
+
+The workflow tests `uvx` and `pipx` against the artifact on each supported
+platform. To try a downloaded wheel on a matching machine, substitute its
+local path for `"$wheel"`:
+
+```sh
+uvx --from "$wheel" lancedb --version
+pipx install "$wheel"
+lancedb profile list
+```
+
+To recover a missed automatic run, first check the **CLI Python wheels** run
+history for the tag. If the release archives are published and the tag has no
+wheel run, dispatch it from `main`:
+
+```sh
+gh workflow run cli-wheels.yml --repo lancedb/lancedb --ref main -f tag=v0.42.0 -f publish=true
+```
+
+After all three native install jobs pass, a member of the `release` team checks
+the tag and install results and approves the `pypi-cli` deployment in the workflow run.
+The upload job publishes the tested wheels and verifies their SHA-256 digests
+against PyPI. If an upload stops partway, rerun the failed job in the same run
+to finish uploading the original wheels. To verify the public install:
+
+```sh
+uvx --from lancedb-tools==0.42.0 lancedb --version
+```
+
+Before the first upload, a repository admin creates the `pypi-cli` Actions
+environment with a required reviewer and permits deployments only from the
+`main` branch. A PyPI maintainer registers a pending GitHub Trusted Publisher
+for the `lancedb-tools` project with owner `lancedb`, repository `lancedb`,
+workflow `cli-wheels.yml`, and environment `pypi-cli`.
+
+### Homebrew tap updates
+
+After a stable GitHub release publishes, the `homebrew` job reads its
+`SHA256SUMS` and opens a PR against `lancedb/homebrew-tap`. Review the
+version and three checksums, wait for the tap's install tests, then merge the
+PR manually. Rerunning the failed job reuses the release-specific branch.
+
+Before enabling the job, land the initial `Formula/lancedb.rb` on the tap's
+`main` branch and configure the release credentials:
+
+1. Register a private GitHub App under the LanceDB organization. Grant repository
+   permissions **Contents** and **Pull requests** (both read and write). Leave
+   webhooks disabled. Install the App on the selected repository
+   `lancedb/homebrew-tap`.
+2. In `lancedb/lancedb`, create a GitHub Actions environment named
+   `homebrew-tap`. Under deployment branches and tags, select tags matching
+   `v*`. Add the App's **Client ID** as the environment variable
+   `HOMEBREW_TAP_APP_CLIENT_ID` and its generated PEM private key as the
+   environment secret `HOMEBREW_TAP_APP_PRIVATE_KEY`.
+
+The release job exchanges the key for a short-lived tap installation token.
+If opening the tap PR fails, fix the configuration and rerun the failed job
+against the already published release.
 
 ## Breaking changes
 
