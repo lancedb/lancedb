@@ -4,9 +4,12 @@
 import json
 from types import SimpleNamespace
 
+import lancedb
 import pyarrow as pa
 import pytest
 
+from lancedb.index import FTS
+from lancedb.query import MatchQuery
 from lancedb.rerankers import OpenaiReranker
 
 
@@ -18,6 +21,10 @@ def reranker_replying(documents):
         message = SimpleNamespace(content=reply)
         return SimpleNamespace(choices=[SimpleNamespace(message=message)])
 
+    return reranker_with_completion(create)
+
+
+def reranker_with_completion(create):
     reranker = OpenaiReranker(api_key="test-key")
     reranker.__dict__["_client"] = SimpleNamespace(
         chat=SimpleNamespace(completions=SimpleNamespace(create=create))
@@ -38,9 +45,9 @@ def vector_results():
 def test_scores_stay_with_their_rows_when_the_model_reorders():
     reranker = reranker_replying(
         [
-            {"content": "cats purr", "relevance_score": 0.9},
-            {"content": "birds sing", "relevance_score": 0.5},
-            {"content": "dogs bark", "relevance_score": 0.1},
+            {"index": 1, "relevance_score": 0.9},
+            {"index": 2, "relevance_score": 0.5},
+            {"index": 0, "relevance_score": 0.1},
         ]
     )
 
@@ -57,10 +64,51 @@ def test_scores_stay_with_their_rows_when_the_model_reorders():
 def test_a_row_the_model_leaves_out_raises():
     reranker = reranker_replying(
         [
-            {"content": "cats purr", "relevance_score": 0.9},
-            {"content": "dogs bark", "relevance_score": 0.1},
+            {"index": 1, "relevance_score": 0.9},
+            {"index": 0, "relevance_score": 0.1},
         ]
     )
 
     with pytest.raises(ValueError, match="1 of 3"):
         reranker.rerank_vector("which animal purrs?", vector_results())
+
+
+@pytest.mark.parametrize("query_type", ["fts", "hybrid"])
+def test_structured_fts_query_keeps_openai_reranking_scores(tmp_path, query_type):
+    table = lancedb.connect(tmp_path).create_table(
+        "dogs",
+        [
+            {"id": 1, "text": "dog plays", "vector": [1.0, 0.0]},
+            {"id": 2, "text": "dog sleeps", "vector": [0.0, 1.0]},
+        ],
+    )
+    table.create_index("text", config=FTS())
+    query = MatchQuery("dog", "text")
+    scores = {"dog plays": 0.2, "dog sleeps": 0.9}
+
+    def create(**kwargs):
+        payload = json.loads(kwargs["messages"][1]["content"])
+        assert payload["query"] == str(query)
+        documents = payload["documents"]
+        assert {doc["content"] for doc in documents} == set(scores)
+        assert [doc["index"] for doc in documents] == [0, 1]
+        response = {
+            "documents": [
+                {
+                    "index": doc["index"],
+                    "relevance_score": scores[doc["content"]],
+                }
+                for doc in reversed(documents)
+            ]
+        }
+        message = SimpleNamespace(content=json.dumps(response))
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    if query_type == "fts":
+        search = table.search(query, query_type="fts")
+    else:
+        search = table.search(query_type="hybrid").vector([1.0, 0.0]).text(query)
+    result = search.rerank(reranker_with_completion(create)).to_arrow()
+
+    assert result["id"].to_pylist() == [2, 1]
+    assert result["_relevance_score"].to_pylist() == pytest.approx([0.9, 0.2])

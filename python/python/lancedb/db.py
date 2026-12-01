@@ -1136,6 +1136,8 @@ class DBConnection(EnforceOverrides):
             Display lifecycle state and elapsed time, or receive structured
             snapshots through a callback. See [Job.wait][lancedb.job.Job.wait].
 
+        Notes
+        -----
         When the registration job resolves, each resolved-environment warning
         reported by the server is emitted as a Python ``UserWarning``. Catalog
         reads do not replay those registration warnings.
@@ -2373,7 +2375,7 @@ class LanceDBConnection(DBConnection):
         ``experimental-functions`` Cargo feature. Published packages leave it
         disabled; LanceDB Enterprise operations remain available.
         See
-        [DBConnection.create_materialized_view][lancedb.DBConnection.create_materialized_view].
+        [DBConnection.create_materialized_view][lancedb.db.DBConnection.create_materialized_view].
 
         Examples
         --------
@@ -3800,7 +3802,7 @@ class AsyncConnection(object):
         ``experimental-functions`` Cargo feature. Published packages leave it
         disabled; LanceDB Enterprise operations remain available.
         See
-        [DBConnection.create_materialized_view][lancedb.DBConnection.create_materialized_view].
+        [DBConnection.create_materialized_view][lancedb.db.DBConnection.create_materialized_view].
         """
         _resource_options(
             total_cpu_millis,
@@ -4561,7 +4563,7 @@ class AsyncConnection(object):
         """Create a view: a named query the database plans on every read.
 
         See
-        [DBConnection.create_view][lancedb.DBConnection.create_view].
+        [DBConnection.create_view][lancedb.db.DBConnection.create_view].
         """
         return _view_description(
             await self._inner.create_view(
@@ -4638,7 +4640,7 @@ class AsyncConnection(object):
         """Create a property graph over tables in its namespace.
 
         See
-        [DBConnection.create_property_graph][lancedb.DBConnection.create_property_graph].
+        [DBConnection.create_property_graph][lancedb.db.DBConnection.create_property_graph].
         """
         definition = _definition_json(nodes, edges)
         graph = AsyncPropertyGraph(self._inner, name, namespace_path)
@@ -4652,7 +4654,7 @@ class AsyncConnection(object):
         it exists.
 
         See
-        [DBConnection.open_property_graph][lancedb.DBConnection.open_property_graph].
+        [DBConnection.open_property_graph][lancedb.db.DBConnection.open_property_graph].
         """
         graph = AsyncPropertyGraph(self._inner, name, namespace_path)
         await graph.describe()

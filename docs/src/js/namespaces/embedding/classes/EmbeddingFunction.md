@@ -81,7 +81,7 @@ Creates a vector representation for the given values.
 
 #### Returns
 
-`Promise`&lt;`number`[][] \| `Float32Array`[] \| `Float64Array`[]&gt;
+`Promise`&lt;`number`[]&#91;&#93; \| `Float32Array`[] \| `Float64Array`[]&gt;
 
 ***
 
