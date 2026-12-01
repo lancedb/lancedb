@@ -3371,7 +3371,7 @@ async def _try_server_hybrid(vector, fts, limit, offset, method, *, diagnostic=F
     result = pa.Table.from_batches(await reader.read_all(), schema=reader.schema)
     # Empty legs and an offset past nonempty legs produce different Python
     # schemas. A fused empty page doesn't tell us which one to return.
-    return result if result.num_rows else None
+    return _merge_query_snapshot(result, result) if result.num_rows else None
 
 
 class LanceHybridQueryBuilder(LanceQueryBuilder):

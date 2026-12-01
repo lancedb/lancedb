@@ -5504,7 +5504,7 @@ async def test_remote_experimental_hybrid_negotiation(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
 @pytest.mark.parametrize(
-    "method,vector,fts,fused,offset",
+    "method,vector,fts,fused,offset,snapshot_case",
     [
         pytest.param(
             "weighted-linear",
@@ -5512,6 +5512,7 @@ async def test_remote_experimental_hybrid_negotiation(
             [],
             [(3, 0), (2, 0.7), (8, 0.35)],
             0,
+            "pinned",
             id="vector-only",
         ),
         pytest.param(
@@ -5520,6 +5521,7 @@ async def test_remote_experimental_hybrid_negotiation(
             [(3, 4), (2, 6), (8, 4)],
             [(3, 0), (2, 0.3), (8, 0)],
             0,
+            "pinned",
             id="fts-only",
         ),
         pytest.param(
@@ -5528,21 +5530,52 @@ async def test_remote_experimental_hybrid_negotiation(
             [(7, 1), (6, 0)],
             [(9, 0.7), (4, 0.7), (7, 0.65), (5, 0), (6, 0)],
             0,
+            "pinned",
             id="float32-tie",
         ),
-        pytest.param("weighted-linear", [], [], [], 0, id="empty-legs"),
-        pytest.param("weighted-linear", [(7, 0)], [(7, 1)], [], 4, id="past-end"),
-        pytest.param("rrf", [], [], [], 0, id="rrf-empty-legs"),
-        pytest.param("rrf", [(7, 0)], [(7, 1)], [], 4, id="rrf-past-end"),
+        pytest.param(
+            "weighted-linear",
+            [(7, 0)],
+            [],
+            [(7, 0.7)],
+            0,
+            "pinned-version-only",
+            id="pinned-version-only",
+        ),
+        pytest.param(
+            "weighted-linear",
+            [(7, 0)],
+            [],
+            [(7, 0.7)],
+            0,
+            "latest-version-only",
+            id="latest-version-only",
+        ),
+        pytest.param("weighted-linear", [], [], [], 0, "pinned", id="empty-legs"),
+        pytest.param(
+            "weighted-linear", [(7, 0)], [(7, 1)], [], 4, "pinned", id="past-end"
+        ),
+        pytest.param("rrf", [], [], [], 0, "pinned", id="rrf-empty-legs"),
+        pytest.param("rrf", [(7, 0)], [(7, 1)], [], 4, "pinned", id="rrf-past-end"),
     ],
 )
 async def test_remote_experimental_hybrid_matches_python(
-    monkeypatch, hybrid_test_schema, sync, method, vector, fts, fused, offset
+    monkeypatch,
+    hybrid_test_schema,
+    sync,
+    method,
+    vector,
+    fts,
+    fused,
+    offset,
+    snapshot_case,
 ):
     from lancedb.rerankers import LinearCombinationReranker, RRFReranker
 
     header = "x-lancedb-unstable-hybrid"
     snapshot = "v1:" + "a" * 64
+    has_identity = snapshot_case == "pinned"
+    pinned = snapshot_case != "latest-version-only"
     calls = []
 
     def handler(request):
@@ -5557,7 +5590,9 @@ async def test_remote_experimental_hybrid_matches_python(
             return
 
         body = json.loads(request.rfile.read(int(request.headers["Content-Length"])))
-        assert request.path.endswith("/query/") and body["version"] == 7
+        assert request.path.endswith("/query/") and body.get("version") == (
+            7 if pinned else None
+        )
         assert body["columns"] == ["text"] and body["with_row_id"]
         negotiated = request.headers.get(header)
         if negotiated:
@@ -5582,7 +5617,8 @@ async def test_remote_experimental_hybrid_matches_python(
         request.send_response(200)
         request.send_header("Content-Type", "application/vnd.apache.arrow.stream")
         request.send_header("x-lancedb-query-version", "7")
-        request.send_header("x-lancedb-query-snapshot", snapshot)
+        if has_identity:
+            request.send_header("x-lancedb-query-snapshot", snapshot)
         if negotiated:
             request.send_header(header, "v1")
         request.end_headers()
@@ -5610,13 +5646,19 @@ async def test_remote_experimental_hybrid_matches_python(
             .equals(pa.array([s for _, s in fused], type=pa.float32()))
         )
         assert actual.schema.field("text").nullable == (not vector and not fts)
-        assert actual.schema.metadata[b"lancedb:query_version"] == b"7"
-        assert actual.schema.metadata[b"lancedb:query_snapshot"] == snapshot.encode()
+        metadata = actual.schema.metadata or {}
+        if has_identity:
+            assert metadata[b"lancedb:query_version"] == b"7"
+            assert metadata[b"lancedb:query_snapshot"] == snapshot.encode()
+        else:
+            assert b"lancedb:query_version" not in metadata
+            assert b"lancedb:query_snapshot" not in metadata
 
     if sync:
         with mock_lancedb_connection(handler) as db:
             table = db.open_table("test")
-            table.checkout(7)
+            if pinned:
+                table.checkout(7)
 
             async def run():
                 query = table.search(query_type="hybrid", vector_column_name="vector")
@@ -5630,7 +5672,8 @@ async def test_remote_experimental_hybrid_matches_python(
     else:
         async with mock_lancedb_connection_async(handler) as db:
             table = await db.open_table("test")
-            await table.checkout(7)
+            if pinned:
+                await table.checkout(7)
 
             async def run():
                 query = (
