@@ -19,7 +19,7 @@ statements supported by your deployment.
 ## Install
 
 On Apple Silicon macOS or Linux (x86-64 or ARM64), install the CLI with
-Homebrew or the hosted shell installer.
+Homebrew, the hosted shell installer, or Python tools.
 
 ### Homebrew
 
@@ -46,6 +46,22 @@ specific release, pass the tag to `sh`, for example
 If you already use the Enterprise CLI, set `LANCEDB_INSTALL_DIR` to a separate
 absolute directory and invoke the public CLI by its full path. To upgrade, move
 the existing executable first.
+
+### Python (uvx or pipx)
+
+The [`lancedb-tools` package on PyPI](https://pypi.org/project/lancedb-tools/) provides the `lancedb` command.
+To run the CLI once with uv, use:
+
+```sh
+uvx --from lancedb-tools lancedb --version
+```
+
+To keep the CLI on your `PATH`, install it with pipx:
+
+```sh
+pipx install lancedb-tools
+lancedb --version
+```
 
 ### Manual download
 
