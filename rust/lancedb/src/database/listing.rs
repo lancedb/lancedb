@@ -3,6 +3,7 @@
 
 //! Provides the `ListingDatabase`, a simple database where tables are folders in a directory
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::create_dir_all;
 use std::path::Path;
@@ -678,22 +679,27 @@ impl ListingDatabase {
 
     /// Try to create a local directory to store the lancedb dataset
     fn try_create_dir(path: &str) -> core::result::Result<(), std::io::Error> {
-        // Strip file:// or file:/ scheme if present to get the actual filesystem path
-        // Note: file:///path becomes file:/path after url.to_string(), so we need to handle both
-        let fs_path = if let Some(stripped) = path.strip_prefix("file://") {
-            // file:///path or file://host/path format
-            stripped
-        } else if let Some(stripped) = path.strip_prefix("file:") {
-            // file:/path format (from url.to_string() on file:///path)
-            // The path after "file:" should already start with "/" for absolute paths
-            stripped
+        let fs_path = if cfg!(windows)
+            && let Ok(url) = url::Url::parse(path)
+            && url.scheme() == "file"
+        {
+            // Preserve the UNC authority and resolve drive letters and escapes.
+            Cow::Owned(url.to_file_path().map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("Unable to convert URL '{url}' to a filesystem path"),
+                )
+            })?)
         } else {
-            path
+            let path = path
+                .strip_prefix("file://")
+                .or_else(|| path.strip_prefix("file:"))
+                .unwrap_or(path);
+            Cow::Borrowed(Path::new(path))
         };
 
-        let path = Path::new(fs_path);
-        if !path.try_exists()? {
-            create_dir_all(path)?;
+        if !fs_path.try_exists()? {
+            create_dir_all(fs_path.as_ref())?;
         }
         Ok(())
     }
@@ -3395,18 +3401,12 @@ mod tests {
     /// as `path=<base table>` + `query=/_mem_wal/...`, causing
     /// `Dataset::write` to find the base table dataset and falsely
     /// report `Dataset already exists`.
-    ///
-    /// Skipped on Windows: `try_create_dir` does not understand
-    /// `file:///C:/…` paths so `connect_with_options` fails before
-    /// even reaching the URL-mutation logic. The pure URL-mutation
-    /// invariant is covered by
-    /// `test_capture_query_treats_empty_as_none` above, which runs
-    /// on all platforms.
-    #[cfg(not(windows))]
     #[tokio::test]
     async fn test_table_uri_url_path_has_no_trailing_question_mark() {
         let tempdir = tempdir().unwrap();
-        let uri = format!("file://{}", tempdir.path().to_str().unwrap());
+        let uri = url::Url::from_file_path(tempdir.path())
+            .unwrap()
+            .to_string();
 
         let request = ConnectRequest {
             uri: uri.clone(),

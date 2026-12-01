@@ -1911,7 +1911,15 @@ class LanceDBConnection(DBConnection):
         if not isinstance(uri, Path):
             scheme = get_uri_scheme(uri)
         is_local = isinstance(uri, Path) or scheme == "file"
-        if is_local:
+        # Keep the authority of Windows file URIs for the native connection.
+        # The legacy four-slash spelling already becomes a raw UNC path below.
+        is_windows_file_uri = (
+            sys.platform == "win32"
+            and isinstance(uri, str)
+            and uri.lower().startswith("file:")
+            and not uri.startswith("file:////")
+        )
+        if is_local and not is_windows_file_uri:
             if isinstance(uri, str):
                 # Strip file:// or file:/ scheme if present
                 # file:///path becomes file:/path after URL normalization
