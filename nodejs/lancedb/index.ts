@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import "./errors_install";
+
 import {
   type Connection,
   LocalConnection,
@@ -52,7 +54,6 @@ export {
   FragmentSummaryStats,
   Tags,
   TagContents,
-  BranchContents,
   MergeResult,
   AddResult,
   AddColumnsResult,
@@ -63,8 +64,13 @@ export {
   RefreshColumnResult,
   FunctionErrors,
   FunctionErrorsOptions,
+  FunctionErrorGroup,
   FunctionErrorRecord,
   FunctionErrorFragment,
+  FunctionProvenance,
+  FunctionProvenanceOptions,
+  FunctionQuarantineOptions,
+  FunctionValueProvenance,
   RefreshMaterializedViewResult,
   AlterColumnsResult,
   UpdateFieldMetadataResult,
@@ -79,6 +85,8 @@ export {
   OAuthConfig as NativeOAuthConfig,
 } from "./native.js";
 
+export { BranchContents, ListedBranchContents } from "./table";
+
 export {
   makeArrowTable,
   makeJsonField,
@@ -88,6 +96,7 @@ export {
 } from "./arrow";
 
 export { blob, isBlobField, BlobFile } from "./blob";
+export type { BlobDescriptor, BlobDescriptorSource } from "./blob";
 export type {
   BlobData,
   BlobInput,
@@ -110,6 +119,15 @@ export {
   DescribeNamespaceResponse,
   RenameTableOptions,
 } from "./connection";
+
+export type {
+  FunctionErrorRowsOptions,
+  FunctionFailedRow,
+  FunctionRecompute,
+  RefreshColumnJobResult,
+  RetryFailedOptions,
+  UpgradeColumnOptions,
+} from "./function_recovery";
 
 export { JobFailureInfo, JobInfo, Session } from "./native.js";
 
@@ -163,6 +181,7 @@ export {
   IvfFlatOptions,
   HnswPqOptions,
   HnswSqOptions,
+  BloomFilterOptions,
   FtsOptions,
   RTreeOptions,
   BaseTokenizer,
@@ -239,6 +258,43 @@ export {
   IntoVector,
   MultiVector,
 } from "./arrow";
+export {
+  ColumnAlreadyExistsError,
+  ColumnNotFoundError,
+  CreateDirError,
+  DatabaseAlreadyExistsError,
+  DatabaseNotFoundError,
+  EmbeddingFunctionNotFoundError,
+  ExternalError,
+  FieldNotFoundError,
+  HttpError,
+  IndexNotFoundError,
+  InvalidExpressionError,
+  InvalidInputError,
+  InvalidTableNameError,
+  JobCancelledError,
+  JobFailedError,
+  JobNotFoundError,
+  LanceArrowError,
+  LanceError,
+  LanceFormatError,
+  LanceRuntimeError,
+  NotAComputedColumnError,
+  NotAMaterializedViewError,
+  NotSupportedError,
+  ObjectStoreError,
+  OtherError,
+  RetryError,
+  SchemaError,
+  SqlError,
+  TableAlreadyExistsError,
+  TableCorruptedError,
+  TableNotFoundError,
+  TimeoutError,
+  isAlreadyExistsError,
+  isLanceError,
+} from "./errors";
+export type { LanceErrorOptions } from "./errors";
 export { IntoSql, packBits } from "./util";
 export { Expr, col, lit, litBool, litInt, func } from "./expr";
 export type { ExprLike } from "./expr";
@@ -288,6 +344,23 @@ export interface TokenizeOptions {
 
   /** Whether to only emit token prefixes for the n-gram tokenizer. */
   prefixOnly?: boolean;
+
+  /**
+   * The analyzer family to use. See {@link FtsOptions.analyzer}.
+   */
+  analyzer?: "text" | "code";
+
+  /** Split code identifiers into subwords. See {@link FtsOptions.splitIdentifiers}. */
+  splitIdentifiers?: boolean;
+
+  /** Split identifier subwords at letter and number boundaries. */
+  splitOnNumerics?: boolean;
+
+  /** Also emit the complete identifier next to its subwords. */
+  preserveOriginal?: boolean;
+
+  /** Emit code operators such as `::`, `->` and `!=`. */
+  indexOperators?: boolean;
 }
 
 /**
@@ -313,6 +386,11 @@ export async function tokenize(
     options?.ngramMinLength,
     options?.ngramMaxLength,
     options?.prefixOnly,
+    options?.analyzer,
+    options?.splitIdentifiers,
+    options?.splitOnNumerics,
+    options?.preserveOriginal,
+    options?.indexOperators,
   );
 }
 

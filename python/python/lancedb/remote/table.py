@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import timedelta
+from datetime import datetime, timedelta
 import deprecation
 import logging
 from functools import cached_property, wraps
@@ -331,7 +331,20 @@ class RemoteTable(Table):
             "Use table.search().to_polars() instead."
         )
 
-    def checkout(self, version: Union[int, str]):
+    def checkout(self, version: Union[int, str, datetime]):
+        """Check out a version number, tag, or timestamp as a read-only view in place.
+
+        A timestamp selects the highest retained version on this branch whose
+        reported commit time is at or before the cutoff.
+
+        A tag must belong to this handle's current branch. To read a tag on
+        another branch, first obtain that branch's handle with
+        `table.branches.checkout("branch_name")`, then call `checkout(tag)` on
+        that handle. A tag on another branch raises an error without changing
+        the current selection.
+
+        Call `checkout_latest()` to return to the latest version of this branch.
+        """
         result = LOOP.run(self._table.checkout(version))
         self._checkout_version = self.version
         return result
@@ -619,7 +632,7 @@ class RemoteTable(Table):
         config : IndexConfigType, optional
             The index configuration object. If provided, uses the new unified API.
             Can be one of: IvfFlat, IvfPq, IvfSq, IvfRq, HnswPq, HnswSq,
-            BTree, Bitmap, LabelList, Fm, NGram, ZoneMap, RTree, FTS.
+            BTree, Bitmap, LabelList, Fm, NGram, ZoneMap, RTree, ScalarPlugin, FTS.
         replace : bool, default True
             Whether to replace an existing index on this column.
         wait_timeout : timedelta, optional

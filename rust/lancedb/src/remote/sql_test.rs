@@ -100,7 +100,8 @@ fn assert_overall_timeout<T>(result: Result<T>, operation: &str) {
         Err(Error::Runtime { message }) => {
             assert_eq!(message, format!("SQL query {operation} timed out"));
         }
-        _ => panic!("SQL query {operation} did not honor the overall timeout"),
+        Err(error) => panic!("SQL query {operation} did not honor the overall timeout: {error:?}"),
+        Ok(_) => panic!("SQL query {operation} succeeded when a timeout was expected"),
     }
 }
 
@@ -143,6 +144,7 @@ struct TestSqlService {
     gate_refresh_release: Arc<Notify>,
     exchanges: ReceivedExchanges,
     result_overrides: Arc<std::sync::Mutex<HashMap<String, RecordBatch>>>,
+    submission_errors: HashMap<&'static str, Status>,
     materialized_view_job_handle_supported: bool,
     optimize_error: Option<Status>,
     prewarm_error: Option<Status>,
@@ -150,6 +152,8 @@ struct TestSqlService {
     /// How many exchange responses have been dropped, finished or not.
     exchange_drops: Arc<AtomicUsize>,
     result: RecordBatch,
+    result_tail: Vec<std::result::Result<RecordBatch, Status>>,
+    result_frames: Option<Vec<FlightData>>,
     large_result: RecordBatch,
     dictionary_result: RecordBatch,
 }
@@ -324,12 +328,15 @@ impl Default for TestSqlService {
             gate_refresh_release: Arc::new(Notify::new()),
             exchanges: Arc::new(std::sync::Mutex::new(Vec::new())),
             result_overrides: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            submission_errors: HashMap::new(),
             materialized_view_job_handle_supported: false,
             optimize_error: None,
             prewarm_error: None,
             prewarm_azure_supported: false,
             exchange_drops: Arc::new(AtomicUsize::new(0)),
             result,
+            result_tail: vec![],
+            result_frames: None,
             large_result,
             dictionary_result,
         }
@@ -534,6 +541,9 @@ impl FlightService for TestSqlService {
                 return Err(Status::invalid_argument("invalid statement"));
             }
             self.capture_headers(request.metadata());
+            if let Some(error) = self.submission_errors.get(command.query.as_str()) {
+                return Err(error.clone());
+            }
             assert_eq!(
                 request.metadata().get(PROTOCOL_HEADER).unwrap(),
                 PROTOCOL_VERSION
@@ -569,16 +579,28 @@ impl FlightService for TestSqlService {
             }
             (!empty).then_some(Ok(result))
         })
-        .filter_map(futures::future::ready);
+        .filter_map(futures::future::ready)
+        .chain(
+            futures::stream::iter(self.result_tail.clone()).then(|item| async {
+                // Let tonic flush the preceding batch before sending an error trailer.
+                if item.is_err() {
+                    tokio::task::yield_now().await;
+                }
+                item.map_err(|status| FlightError::Tonic(Box::new(status)))
+            }),
+        );
         let mut encoder = FlightDataEncoderBuilder::new().with_schema(schema);
         if large {
             encoder = encoder.with_max_flight_data_size(8 * 1024 * 1024);
         }
-        let stream = encoder.build(input).map_err(Status::from);
+        let stream = match &self.result_frames {
+            Some(frames) => futures::stream::iter(frames.clone()).map(Ok).boxed(),
+            None => encoder.build(input).map_err(Status::from).boxed(),
+        };
         if let Some(initial) = initial {
-            Ok(self.adaptive_response(&initial.query, stream.boxed()))
+            Ok(self.adaptive_response(&initial.query, stream))
         } else {
-            Ok(Response::new(stream.boxed()))
+            Ok(Response::new(stream))
         }
     }
 
@@ -711,6 +733,13 @@ impl FlightService for TestSqlService {
         }
         let rows =
             parameters.ok_or_else(|| Status::invalid_argument("exchange without parameters"))?;
+        let rows = self
+            .result_overrides
+            .lock()
+            .unwrap()
+            .get(&query)
+            .cloned()
+            .unwrap_or(rows);
         let schema = rows.schema();
         let rest: BoxStream<'static, arrow_flight::error::Result<RecordBatch>> =
             if query == "SELECT exchange slow" {
@@ -740,6 +769,17 @@ impl FlightService for TestSqlService {
             });
         Ok(self.adaptive_response(&query, stream.boxed()))
     }
+}
+
+fn description_batch(document: serde_json::Value) -> RecordBatch {
+    let schema = Schema::new(vec![Field::new("description", DataType::Utf8, false)]).with_metadata(
+        HashMap::from([("lancedb.describe.format".into(), "json".into())]),
+    );
+    RecordBatch::try_new(
+        Arc::new(schema),
+        vec![Arc::new(StringArray::from(vec![document.to_string()]))],
+    )
+    .unwrap()
 }
 
 fn parameter_row() -> RecordBatch {
@@ -1465,6 +1505,96 @@ async fn remote_create_if_not_exists_accepts_a_completed_noop_without_a_registry
     }
 }
 
+#[rstest::rstest]
+#[case::submitted("submitted", " job-1 ", Ok(Some(" job-1 ")), Ok(Some(" job-1 ")))]
+#[case::blank_id("submitted", " \t ", Err("blank job_id"), Err("blank job_id"))]
+#[case::missing_id("submitted", "", Err("returned no job_id"), Err("returned no job_id"))]
+#[case::already_exists("already_exists", "", Ok(None), Err("create-only already_exists"))]
+#[case::malformed_noop("already_exists", " \t ", Err("blank job_id"), Err("blank job_id"))]
+#[tokio::test]
+async fn remote_materialized_view_receipt_with_empty_batches(
+    #[case] status: &str,
+    #[case] job_id: &str,
+    #[case] expected_create: std::result::Result<Option<&str>, &str>,
+    #[case] expected_refresh: std::result::Result<Option<&str>, &str>,
+) {
+    let row = RecordBatch::try_from_iter([
+        (
+            "status",
+            Arc::new(StringArray::from(vec![status])) as ArrayRef,
+        ),
+        (
+            "job_id",
+            Arc::new(StringArray::from(vec![job_id])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let empty = row.slice(0, 0);
+    // FlightDataEncoderBuilder skips zero-row batches. Encode them explicitly on the wire.
+    let frames =
+        arrow_flight::utils::batches_to_flight_data(&row.schema(), vec![empty.clone(), row, empty])
+            .unwrap();
+    let service = TestSqlService {
+        adaptive: true,
+        defer: true,
+        materialized_view_job_handle_supported: true,
+        result_frames: Some(frames),
+        ..Default::default()
+    };
+    let statements = service.statements.clone();
+    let (sql, shutdown) = start_sql_service(service, ClientConfig::default()).await;
+    let db = RemoteDatabase::new_mock(|r| -> http::Response<String> {
+        panic!("unexpected HTTP request during create: {}", r.url())
+    })
+    .with_sql_client(sql.clone());
+    let table = receipt_test_table(sql);
+    let create = db
+        .create_materialized_view_async(CreateMaterializedViewRequest {
+            name: "events".into(),
+            namespace_path: vec!["team".into()],
+            query: "SELECT * FROM people".into(),
+            exist_ok: true,
+            with_no_data: false,
+            auto_refresh_enabled: None,
+            auto_refresh_interval_seconds: None,
+            total_cpu_millis: None,
+            total_memory_bytes: None,
+            total_gpu_count: None,
+            gpu_class: None,
+            gpu_count: None,
+        })
+        .await;
+    let refresh = table.refresh_materialized_view_async(None, false).await;
+    for (operation, actual, expected) in [
+        (
+            "CREATE",
+            create.as_ref().map(|job| job.id()),
+            expected_create,
+        ),
+        (
+            "REFRESH",
+            refresh.as_ref().map(|job| job.id()),
+            expected_refresh,
+        ),
+    ] {
+        match expected {
+            Ok(id) => assert_eq!(actual.unwrap(), id, "{operation}"),
+            Err(message) => {
+                let err = actual.unwrap_err().to_string();
+                assert!(err.contains(message), "{operation}: {err}");
+            }
+        }
+    }
+    assert_eq!(
+        *statements.lock().unwrap(),
+        [
+            r#"CREATE MATERIALIZED VIEW IF NOT EXISTS "events" AS SELECT * FROM people"#,
+            r#"REFRESH MATERIALIZED VIEW "events""#,
+        ]
+    );
+    shutdown.send(()).unwrap();
+}
+
 #[tokio::test]
 async fn remote_create_registry_handle_reopens_describes_and_cancels() {
     let service = TestSqlService {
@@ -1688,17 +1818,8 @@ async fn remote_refresh_omits_unknown_metrics_and_forwards_full() {
         let (socket, _) = listener.accept().await?;
         Ok::<_, std::io::Error>(Some((socket, listener)))
     });
-    let result = RecordBatch::try_from_iter(vec![
-        (
-            "name",
-            Arc::new(StringArray::from(vec!["view"])) as ArrayRef,
-        ),
-        (
-            "query",
-            Arc::new(StringArray::from(vec!["SELECT * FROM source"])) as ArrayRef,
-        ),
-    ])
-    .unwrap();
+    let result =
+        description_batch(serde_json::json!({"name":"view", "query":"SELECT * FROM source"}));
     let service = TestSqlService {
         result,
         ..Default::default()
@@ -1808,7 +1929,7 @@ async fn remote_refresh_omits_unknown_metrics_and_forwards_full() {
     assert_eq!(
         *statements.lock().unwrap(),
         [
-            "DESCRIBE MATERIALIZED VIEW \"view\"",
+            "DESCRIBE MATERIALIZED VIEW \"view\" FORMAT JSON",
             "REFRESH MATERIALIZED VIEW \"view\"",
             "REFRESH MATERIALIZED VIEW \"view\" WITH (full = true)",
             "REFRESH MATERIALIZED VIEW \"view\" WITH (full = true, total_cpu_millis = 8000, total_memory_bytes = 17179869184, total_gpu_count = 2, gpu_class = 'h100', gpu_count = 2)",
@@ -3103,11 +3224,8 @@ async fn remote_mv_listing_uses_server_continuation_tokens() {
 async fn remote_describe_materialized_view_preserves_the_sql_definition() {
     for defer in [false, true] {
         let definition = "SELECT s.x, d.label FROM source s JOIN dim d ON s.id = d.id";
-        let result = RecordBatch::try_from_iter(vec![(
-            "query",
-            Arc::new(StringArray::from(vec![definition])) as ArrayRef,
-        )])
-        .unwrap();
+        let result =
+            description_batch(serde_json::json!({"name":"daily_sales", "query":definition}));
         let service = TestSqlService {
             adaptive: true,
             defer,
@@ -3132,7 +3250,7 @@ async fn remote_describe_materialized_view_preserves_the_sql_definition() {
         assert!(info.parsed_definition.is_none());
         assert_eq!(
             *statements.lock().unwrap(),
-            ["DESCRIBE MATERIALIZED VIEW \"daily_sales\""]
+            ["DESCRIBE MATERIALIZED VIEW \"daily_sales\" FORMAT JSON"]
         );
         shutdown.send(()).unwrap();
     }
@@ -3170,6 +3288,10 @@ async fn storage_integration_methods_use_sql_with_namespace_and_typed_metadata()
             result: RecordBatch::try_from_iter(columns.clone()).unwrap(),
             adaptive: true,
             defer,
+            result_overrides: Arc::new(std::sync::Mutex::new(HashMap::from([(
+                "DESCRIBE STORAGE INTEGRATION \"raw\" FORMAT JSON".into(),
+                description_batch(info.clone()),
+            )]))),
             ..Default::default()
         };
         let statements = service.statements.clone();
@@ -3197,13 +3319,14 @@ async fn storage_integration_methods_use_sql_with_namespace_and_typed_metadata()
             created.trust_policy["Statement"][0]["Condition"]["StringEquals"]["sts:ExternalId"],
             created.aws_external_id
         );
+        let described = database
+            .describe_storage_integration("raw", &namespace)
+            .await
+            .unwrap();
+        assert_eq!(described.aws_external_id, created.aws_external_id);
         assert_eq!(
-            database
-                .describe_storage_integration("raw", &namespace)
-                .await
-                .unwrap()
-                .aws_external_id,
-            created.aws_external_id
+            serde_json::to_value(&described).unwrap(),
+            serde_json::to_value(&created).unwrap()
         );
         assert_eq!(
             database
@@ -3234,7 +3357,10 @@ async fn storage_integration_methods_use_sql_with_namespace_and_typed_metadata()
             .unwrap();
         let statements = statements.lock().unwrap();
         assert!(statements[0].contains("STORAGE_AWS_REGION = 'us-east-1'"));
-        assert_eq!(statements[1], "DESCRIBE STORAGE INTEGRATION \"raw\"");
+        assert_eq!(
+            statements[1],
+            "DESCRIBE STORAGE INTEGRATION \"raw\" FORMAT JSON"
+        );
         assert_eq!(
             statements[2],
             "SHOW STORAGE INTEGRATIONS IN \"platform$aws\" LIMIT 1000"
@@ -3293,6 +3419,11 @@ async fn function_creation_and_description_use_sql_query_handles() {
         version_json["row_timeout_seconds"] = serde_json::json!(8.0);
         version_json["result_stability"] = serde_json::json!("input_and_context");
         version_json["runtime"] = request_json["runtime"].clone();
+        let requested_index_url = "https://requested.example/simple/";
+        version_json["runtime"]["environment"]["build"] = serde_json::json!({
+            "index_url": requested_index_url,
+            "find_links": ["https://downloads.example/wheels"],
+        });
         version_json["resolved_environment"] = serde_json::json!({
             "packages": [
                 {
@@ -3349,6 +3480,16 @@ async fn function_creation_and_description_use_sql_query_handles() {
             adaptive: true,
             defer,
             result,
+            result_overrides: Arc::new(std::sync::Mutex::new(HashMap::from([
+                (
+                    "DESCRIBE FUNCTION \"embed\" WITH (version = '1') FORMAT JSON".into(),
+                    description_batch(version_json.clone()),
+                ),
+                (
+                    "DESCRIBE FUNCTION \"embed\" FORMAT JSON".into(),
+                    description_batch(version_json.clone()),
+                ),
+            ]))),
             ..Default::default()
         };
         let statements = service.statements.clone();
@@ -3438,6 +3579,7 @@ async fn function_creation_and_description_use_sql_query_handles() {
         assert_eq!(described.row_timeout_seconds(), Some(8.0));
         assert_eq!(described.result_stability(), Some("input_and_context"));
         assert_eq!(described.runtime().unwrap().kind(), "python");
+        assert_eq!(described.requested_index_url(), Some(requested_index_url));
         assert_eq!(
             described
                 .resolved_environment()
@@ -3457,6 +3599,14 @@ async fn function_creation_and_description_use_sql_query_handles() {
         assert_eq!(described_json["max_concurrency"], 4);
         assert_eq!(described_json["row_timeout_seconds"], 8.0);
         assert_eq!(described_json["result_stability"], "input_and_context");
+        assert_eq!(
+            described_json["runtime"]["environment"]["build"],
+            serde_json::json!({"index_url": requested_index_url})
+        );
+        assert_eq!(
+            described_json["resolved_environment"]["provenance"]["configured_index_urls"],
+            serde_json::json!(["https://packages.example/simple"])
+        );
         let latest = db
             .get_function_latest("embed", &["team".into()])
             .await
@@ -3494,8 +3644,11 @@ async fn function_creation_and_description_use_sql_query_handles() {
         assert_eq!(listed_json["row_timeout_seconds"], 8.0);
         assert_eq!(listed_json["result_stability"], "input_and_context");
         let seen = statements.lock().unwrap();
-        assert_eq!(seen[1], "DESCRIBE FUNCTION \"embed\" WITH (version = '1')");
-        assert_eq!(seen[2], "DESCRIBE FUNCTION \"embed\"");
+        assert_eq!(
+            seen[1],
+            "DESCRIBE FUNCTION \"embed\" WITH (version = '1') FORMAT JSON"
+        );
+        assert_eq!(seen[2], "DESCRIBE FUNCTION \"embed\" FORMAT JSON");
         shutdown.send(()).unwrap();
     }
 }
@@ -3761,27 +3914,16 @@ async fn secret_writes_bind_credentials_and_never_put_them_in_sql() {
 }
 #[tokio::test]
 async fn secret_description_uses_the_sql_metadata_projection() {
-    let result = RecordBatch::try_from_iter(vec![
-        (
-            "name",
-            Arc::new(StringArray::from(vec!["api-key"])) as ArrayRef,
-        ),
-        (
-            "created_at_millis",
-            Arc::new(arrow_array::Int64Array::from(vec![1])) as ArrayRef,
-        ),
-        (
-            "updated_at_millis",
-            Arc::new(arrow_array::Int64Array::from(vec![2])) as ArrayRef,
-        ),
-    ])
-    .unwrap();
+    let result = description_batch(
+        serde_json::json!({"name":"api-key", "created_at_millis":1, "updated_at_millis":2, "history":[]}),
+    );
     let service = TestSqlService {
         adaptive: true,
         defer: true,
         result,
         ..Default::default()
     };
+    let statements = service.statements.clone();
     let (client, shutdown) = start_sql_service(service, ClientConfig::default()).await;
     let db = RemoteDatabase::new_mock(|_| -> http::Response<String> {
         panic!("unexpected REST request");
@@ -3790,6 +3932,10 @@ async fn secret_description_uses_the_sql_metadata_projection() {
     let info = db.describe_secret("api-key", &[]).await.unwrap();
     assert_eq!(info.name, "api-key");
     assert_eq!(info.updated_at_millis, 2);
+    assert_eq!(
+        *statements.lock().unwrap(),
+        ["DESCRIBE SECRET \"api-key\" FORMAT JSON"]
+    );
     shutdown.send(()).unwrap();
 }
 
@@ -3999,6 +4145,105 @@ async fn secret_listing_preserves_empty_continuations_and_validates_page_options
 }
 
 #[tokio::test]
+async fn function_catalog_reports_pairing_for_rejected_clauses() {
+    const FORMAT: &str = "unexpected trailing input after the statement: FORMAT";
+    const LIMIT: &str = "unexpected trailing input after the statement: LIMIT";
+    const DESCRIBE: &str = "DESCRIBE FUNCTION \"embed\" FORMAT JSON";
+    const DESCRIBE_VERSION: &str = "DESCRIBE FUNCTION \"embed\" WITH (version = '1') FORMAT JSON";
+    const LIST: &str = "SHOW FUNCTIONS HISTORY IN \"public\" LIMIT 1000";
+    const CONTINUATION: &str = "SHOW FUNCTIONS HISTORY IN \"public\" LIMIT 1 FROM 'cursor'";
+
+    let mut describe_version_error = Status::invalid_argument(FORMAT);
+    describe_version_error.metadata_mut().insert_bin(
+        "x-lancedb-server-build-bin",
+        tonic::metadata::MetadataValue::from_bytes(
+            br#"{"release":"1.2.3","git_sha":"0123456789ab","build_date":"2024-01-01T00:00:00Z"}"#,
+        ),
+    );
+    let service = TestSqlService {
+        submission_errors: HashMap::from([
+            (DESCRIBE, Status::invalid_argument(FORMAT)),
+            (DESCRIBE_VERSION, describe_version_error),
+            (LIST, Status::invalid_argument(LIMIT)),
+            (CONTINUATION, Status::invalid_argument(LIMIT)),
+        ]),
+        ..Default::default()
+    };
+    let statements = service.statements.clone();
+    let headers = service.headers.clone();
+    let (client, shutdown) = start_sql_service(service, ClientConfig::default()).await;
+    let db = RemoteDatabase::new_mock(|_| -> http::Response<String> {
+        panic!("unexpected REST request");
+    })
+    .with_sql_client(client);
+    let connection = Connection::new(Arc::new(db), Arc::new(MemoryRegistry::new()));
+    let errors = [
+        connection
+            .get_function_latest("embed", &[])
+            .await
+            .unwrap_err(),
+        connection
+            .get_function("embed", "1", &[])
+            .await
+            .unwrap_err(),
+        connection
+            .list_functions(&[], Default::default())
+            .next_page()
+            .await
+            .unwrap_err(),
+        connection
+            .list_functions(
+                &[],
+                crate::listing::ListingOptions::default()
+                    .page_limit(1)
+                    .page_token("cursor"),
+            )
+            .next_page()
+            .await
+            .unwrap_err(),
+    ];
+    assert_eq!(
+        *statements.lock().unwrap(),
+        [DESCRIBE, DESCRIBE_VERSION, LIST, CONTINUATION]
+    );
+    let headers = headers.lock().unwrap();
+    for (index, (error, diagnostic)) in errors
+        .into_iter()
+        .zip([FORMAT, FORMAT, LIMIT, LIMIT])
+        .enumerate()
+    {
+        let Error::Sql {
+            message,
+            request_id,
+            grpc_code,
+            metadata,
+        } = error
+        else {
+            panic!("unexpected catalog error: {error}")
+        };
+        assert_eq!(grpc_code, tonic::Code::InvalidArgument as i32);
+        assert_eq!(request_id, headers[index].request_id);
+        assert_eq!(metadata.error_code, None);
+        let original = if let Some(server) = &metadata.server {
+            assert_eq!(index, 1);
+            assert_eq!(server.release, "1.2.3");
+            format!("{diagnostic} [server: {server}]")
+        } else {
+            assert_ne!(index, 1);
+            diagnostic.to_owned()
+        };
+        assert!(message.starts_with(&format!("{original}. ")), "{message}");
+        assert!(message.contains("lancedb==0.42.0b8"), "{message}");
+        assert!(message.contains("lancedb==0.42.0b38"), "{message}");
+        assert!(
+            message.contains("LanceDB Enterprise build that pins b38"),
+            "{message}"
+        );
+    }
+    shutdown.send(()).unwrap();
+}
+
+#[tokio::test]
 async fn function_listing_uses_server_tokens_for_numeric_revision_pages() {
     const VERSION: &str = include_str!(
         "../../tests/fixtures/first_class_functions/v1/remote_function_version.canonical.json"
@@ -4093,6 +4338,12 @@ async fn view_create_and_describe_return_metadata_through_sql() {
             adaptive: true,
             defer,
             result,
+            result_overrides: Arc::new(std::sync::Mutex::new(HashMap::from([(
+                "DESCRIBE VIEW \"adults\" FORMAT JSON".into(),
+                description_batch(
+                    serde_json::json!({"name":"adults", "query":"SELECT name FROM people", "schema":serde_json::from_str::<serde_json::Value>(schema).unwrap()}),
+                ),
+            )]))),
             ..Default::default()
         };
         let statements = service.statements.clone();
@@ -4129,7 +4380,7 @@ async fn view_create_and_describe_return_metadata_through_sql() {
             [
                 "CREATE VIEW \"adults\" AS SELECT name FROM people",
                 "CREATE VIEW IF NOT EXISTS \"adults\" AS SELECT replacement FROM other_people",
-                "DESCRIBE VIEW \"adults\""
+                "DESCRIBE VIEW \"adults\" FORMAT JSON"
             ]
         );
         assert!(
@@ -4561,6 +4812,188 @@ fn prewarm_result() -> RecordBatch {
         ),
     ])
     .unwrap()
+}
+
+fn receipt_test_table(
+    sql: SqlClient,
+) -> RemoteTable<crate::remote::client::test_utils::MockSender> {
+    RemoteTable::new_with_sql_client(
+        client_with_handler(|r| -> http::Response<String> {
+            panic!(
+                "unexpected HTTP request while reading a job receipt: {}",
+                r.url()
+            )
+        }),
+        "analytics".into(),
+        "events".into(),
+        vec!["team".into()],
+        "team$events".into(),
+        Default::default(),
+        Some(sql),
+    )
+}
+
+#[tokio::test]
+async fn remote_maintenance_job_receipts_require_one_row_and_a_complete_stream() {
+    let receipt = prewarm_result();
+    let empty = receipt.slice(0, 0);
+    let with_ids = |ids: ArrayRef| {
+        let versions = arrow_array::UInt64Array::from(vec![42; ids.len()]);
+        RecordBatch::try_from_iter([
+            ("job_id", ids),
+            ("table_version", Arc::new(versions) as ArrayRef),
+        ])
+        .unwrap()
+    };
+    let ids = |values: Vec<Option<&str>>| with_ids(Arc::new(StringArray::from(values)));
+    let invalid = "inspect jobs before retrying";
+    // All three commands receive the same wire response.
+    for (first, tail, expected) in [
+        (
+            empty.clone(),
+            vec![Ok(receipt.clone()), Ok(empty.clone())],
+            Ok("warming-job"),
+        ),
+        (ids(vec![Some(" id ")]), vec![], Ok(" id ")),
+        (empty, vec![], Err(invalid)),
+        (ids(vec![None]), vec![], Err(invalid)),
+        (ids(vec![Some("")]), vec![], Err(invalid)),
+        (ids(vec![Some(" \t ")]), vec![], Err(invalid)),
+        (
+            with_ids(Arc::new(Int64Array::from(vec![7]))),
+            vec![],
+            Err(invalid),
+        ),
+        (receipt.project(&[1]).unwrap(), vec![], Err(invalid)),
+        (ids(vec![Some("one"), Some("two")]), vec![], Err(invalid)),
+        (receipt.clone(), vec![Ok(receipt.clone())], Err(invalid)),
+        (
+            receipt,
+            vec![Err(Status::data_loss("receipt stream interrupted"))],
+            Err("receipt stream interrupted"),
+        ),
+    ] {
+        let service = TestSqlService {
+            adaptive: true,
+            result: first,
+            result_tail: tail,
+            ..Default::default()
+        };
+        let statements = service.statements.clone();
+        let (sql, shutdown) = start_sql_service(service, ClientConfig::default()).await;
+        let table = receipt_test_table(sql);
+        let compact = table.compact_async(Default::default()).await;
+        let prewarm = table.prewarm_data_async(Default::default()).await;
+        let cleanup = table.cleanup_async(Default::default()).await;
+        for (result, command) in [
+            (compact.as_ref().map(|j| j.id()), "OPTIMIZE"),
+            (prewarm.as_ref().map(|j| j.id()), "PREWARM"),
+            (cleanup.as_ref().map(|j| j.id()), "VACUUM"),
+        ] {
+            match expected {
+                Ok(id) => assert_eq!(result.unwrap(), Some(id), "{command}"),
+                Err(message) => {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains(message), "{command}: {error}");
+                    if message == invalid {
+                        assert!(error.contains(command), "{error}");
+                    }
+                }
+            }
+        }
+        let commands: Vec<_> = statements
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|sql| sql.split_whitespace().next().unwrap().to_owned())
+            .collect();
+        assert_eq!(commands, ["OPTIMIZE", "PREWARM", "VACUUM"]);
+        shutdown.send(()).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn remote_prewarm_receipt_requires_a_non_null_uint64_version() {
+    let id = prewarm_result().project(&[0]).unwrap();
+    for version in [
+        None,
+        Some(Arc::new(Int64Array::from(vec![42])) as ArrayRef),
+        Some(Arc::new(arrow_array::UInt64Array::from(vec![None])) as ArrayRef),
+    ] {
+        let result = match version {
+            None => id.clone(),
+            Some(version) => RecordBatch::try_from_iter([
+                ("job_id", id.column(0).clone()),
+                ("table_version", version),
+            ])
+            .unwrap(),
+        };
+        let service = TestSqlService {
+            adaptive: true,
+            result,
+            ..Default::default()
+        };
+        let statements = service.statements.clone();
+        let (sql, shutdown) = start_sql_service(service, ClientConfig::default()).await;
+        let table = receipt_test_table(sql);
+        let error = table
+            .prewarm_data_async(Default::default())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("table_version") && error.contains("inspect jobs before retrying"),
+            "{error}"
+        );
+        assert_eq!(statements.lock().unwrap().len(), 1);
+        shutdown.send(()).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn remote_prewarm_accepts_a_receipt_for_a_bound_filter() {
+    let statement = r#"PREWARM WITH (branch = 'exp') AS SELECT * FROM "events" WHERE tag = $tag"#;
+    let parameters = RecordBatch::try_from_iter([(
+        "tag",
+        Arc::new(StringArray::from(vec!["train's data"])) as ArrayRef,
+    )])
+    .unwrap();
+    let service = TestSqlService {
+        adaptive: true,
+        ..Default::default()
+    };
+    service
+        .result_overrides
+        .lock()
+        .unwrap()
+        .insert(statement.to_owned(), prewarm_result());
+    let exchanges = service.exchanges.clone();
+    let statements = service.statements.clone();
+    let headers = service.headers.clone();
+    let (sql, shutdown) = start_sql_service(service, ClientConfig::default()).await;
+    let table = receipt_test_table(sql).with_branch(Some("exp".into()));
+    let job = table
+        .prewarm_data_async(
+            crate::table::PrewarmDataOptions::new()
+                .filter("tag = $tag")
+                .parameters(parameters.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(job.id(), Some("warming-job"));
+    assert_eq!(
+        *exchanges.lock().unwrap(),
+        [(statement.to_owned(), Some(parameters))]
+    );
+    assert!(statements.lock().unwrap().is_empty());
+    assert!(
+        headers
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|h| h.database == "analytics" && h.namespace_path == "team")
+    );
+    shutdown.send(()).unwrap();
 }
 
 #[tokio::test]
@@ -5191,13 +5624,29 @@ async fn a_deferred_result_timeout_sends_cancellation() {
         ..TestSqlService::default()
     };
     let cancellations = service.cancel_count.clone();
-    let (client, _shutdown) = start_sql_service(service, ClientConfig::default()).await;
-    let mut request = ExecuteQueryRequest::new("SELECT slow get");
+    let header_provider = Arc::new(DelayedHeaderProvider::default());
+    let client_config = ClientConfig {
+        header_provider: Some(header_provider.clone()),
+        ..Default::default()
+    };
+    let (client, _shutdown) = start_sql_service(service, client_config).await;
+    let mut request = ExecuteQueryRequest::new("SELECT 1");
     request.options.timeout = Some(Duration::from_secs(3));
     let query = client.execute(request).await.unwrap();
+
+    // Leave less than the header delay in the query budget before the reader starts.
+    // The SDK deadline then expires while preparing headers, before DoGet starts.
     tokio::time::pause();
-    tokio::time::advance(Duration::from_millis(2_900)).await;
-    let result = query.reader().await;
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    header_provider.delay_next.store(true, Ordering::SeqCst);
+    let reader = query.reader();
+    tokio::pin!(reader);
+    assert!(futures::poll!(reader.as_mut()).is_pending());
+    assert!(
+        !header_provider.delay_next.load(Ordering::SeqCst),
+        "the deferred reader must be preparing a result request"
+    );
+    let result = reader.await;
     tokio::time::resume();
     assert_overall_timeout(result, "result");
     wait_for(

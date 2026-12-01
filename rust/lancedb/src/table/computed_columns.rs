@@ -40,7 +40,9 @@ use lance_namespace::models::{JsonArrowDataType, JsonArrowField, JsonArrowSchema
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::function::{FUNCTION_BLOB_V2_TYPE, FunctionApplication, FunctionBinding, OutputMapping};
+#[cfg(any(feature = "remote", test))]
+use crate::function::FunctionApplication;
+use crate::function::{FUNCTION_BLOB_V2_TYPE, FunctionBinding, OutputMapping};
 use crate::materialized_view::without_declarations;
 use crate::utils::resolve_arrow_field_path;
 use crate::{Error, Result};
@@ -853,6 +855,7 @@ pub fn computed_columns(schema: &ArrowSchema) -> Vec<ComputedColumn> {
         .collect()
 }
 
+#[cfg(any(feature = "remote", test))]
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct FunctionOutputTarget {
     pub result_field: String,
@@ -860,6 +863,7 @@ pub(crate) struct FunctionOutputTarget {
     pub output_ordinal: u32,
 }
 
+#[cfg(any(feature = "remote", test))]
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct FunctionInputTarget {
     pub parameter: String,
@@ -868,6 +872,7 @@ pub(crate) struct FunctionInputTarget {
     pub nullable: bool,
 }
 
+#[cfg(any(feature = "remote", test))]
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct FunctionDeclarationPlan {
     pub application: FunctionApplication,
@@ -1059,6 +1064,7 @@ pub fn function_input_is_computed(root: &ArrowField, path: &str) -> Result<bool>
 /// Nullability of the parameter a Function input binds: the source field's,
 /// except that a computed source never passes a null (see
 /// [`function_input_is_computed`]).
+#[cfg(any(feature = "remote", test))]
 fn function_input_nullability(resolved: &ResolvedFieldPath<'_>, path: &str) -> Result<bool> {
     Ok(!function_input_is_computed(resolved.root, path)? && resolved.leaf.is_nullable())
 }
@@ -1623,12 +1629,65 @@ fn ensure_binding_matches_schema(schema: &ArrowSchema, binding: &FunctionBinding
 /// Resolve a Function application against a table schema before any request is
 /// serialized. Input paths and the complete sibling output schema are fixed in
 /// one plan.
+#[cfg(any(feature = "remote", test))]
 pub(crate) fn plan_function_application(
     schema: &ArrowSchema,
     application: &FunctionApplication,
     output_name: Option<&str>,
 ) -> Result<FunctionDeclarationPlan> {
     ensure_supported_function_metadata(schema)?;
+    let (outputs, output_schema) = plan_function_outputs(schema, application, output_name)?;
+    plan_function_inputs(schema, &HashSet::new(), application, outputs, output_schema)
+}
+
+/// All output types are known from the registered signatures. Resolve inputs
+/// against the complete set so an application can read a later sibling.
+#[cfg(any(feature = "remote", test))]
+pub(crate) fn plan_function_bindings(
+    schema: &ArrowSchema,
+    bindings: &[(FunctionApplication, Option<String>)],
+) -> Result<Vec<FunctionDeclarationPlan>> {
+    ensure_supported_function_metadata(schema)?;
+    let mut fields = schema.fields().to_vec();
+    let mut destinations = HashSet::new();
+    let mut plans = Vec::with_capacity(bindings.len());
+    for (application, name) in bindings {
+        let (outputs, output_schema) = plan_function_outputs(schema, application, name.as_deref())?;
+        for field in &output_schema.fields {
+            if !destinations.insert(field.name.clone()) {
+                return Err(Error::ColumnAlreadyExists {
+                    name: field.name.clone(),
+                });
+            }
+            let field =
+                lance_namespace::schema::convert_json_arrow_field(field).map_err(|error| {
+                    invalid_function(format!("invalid Function output schema: {error}"))
+                })?;
+            fields.push(Arc::new(field));
+        }
+        plans.push((application, outputs, output_schema));
+    }
+    let candidate = ArrowSchema::new(fields);
+    plans
+        .into_iter()
+        .map(|(application, outputs, output_schema)| {
+            plan_function_inputs(
+                &candidate,
+                &destinations,
+                application,
+                outputs,
+                output_schema,
+            )
+        })
+        .collect()
+}
+
+#[cfg(any(feature = "remote", test))]
+fn plan_function_outputs(
+    schema: &ArrowSchema,
+    application: &FunctionApplication,
+    output_name: Option<&str>,
+) -> Result<(Vec<FunctionOutputTarget>, JsonArrowSchema)> {
     if application.has_unknown_fields() {
         return Err(Error::NotSupported {
             message: "Function application contains fields from a newer contract".into(),
@@ -1640,76 +1699,11 @@ pub(crate) fn plan_function_application(
         ));
     }
 
-    let mut parameters = BTreeSet::new();
-    let mut input_bindings = Vec::with_capacity(application.inputs().len());
-    let mut input_fields = Vec::with_capacity(application.inputs().len());
-    for input in application.inputs() {
-        if !parameters.insert(input.parameter.as_str()) {
-            return Err(invalid_function(format!(
-                "duplicate Function parameter '{}'",
-                input.parameter
-            )));
-        }
-        if input.kind == "literal" {
-            crate::function::validate_literal(&input.value)?;
-            continue;
-        }
-        if input.kind != "column" {
-            return Err(Error::NotSupported {
-                message: format!(
-                    "Function input kind '{}' is not supported for column declaration",
-                    input.kind
-                ),
-            });
-        }
-        let source = input.value.as_object().ok_or_else(|| {
-            invalid_function(format!(
-                "Function parameter '{}' has an invalid column source",
-                input.parameter
-            ))
-        })?;
-        if source.len() != 1 {
-            return Err(Error::NotSupported {
-                message: format!(
-                    "Function parameter '{}' uses a newer column source contract",
-                    input.parameter
-                ),
-            });
-        }
-        let path = source.get("path").and_then(Value::as_str).ok_or_else(|| {
-            invalid_function(format!(
-                "Function parameter '{}' requires a column path",
-                input.parameter
-            ))
-        })?;
-        let resolved = resolve_field_path(schema, path)?;
-        let nullable = function_input_nullability(&resolved, path)?;
-        let field = resolved.leaf;
-        let parameter_field =
-            ArrowField::new(input.parameter.clone(), field.data_type().clone(), nullable)
-                .with_metadata(function_input_metadata(field));
-        let input_schema = lance_namespace::schema::arrow_schema_to_json(&ArrowSchema::new(vec![
-            parameter_field.clone(),
-        ]))
-        .map_err(|e| invalid_function(format!("invalid Function input schema: {e}")))?;
-        let json_field = input_schema.fields.into_iter().next().unwrap();
-        input_bindings.push(FunctionInputTarget {
-            parameter: input.parameter.clone(),
-            field_path: path.to_string(),
-            arrow_type: canonical_input_arrow_type(&json_field)?,
-            nullable,
-        });
-        input_fields.push(parameter_field);
-    }
-    let input_schema =
-        lance_namespace::schema::arrow_schema_to_json(&ArrowSchema::new(input_fields))
-            .map_err(|e| invalid_function(format!("invalid Function input schema: {e}")))?;
-
     let output = application.output();
     let mut outputs = Vec::new();
     let mut output_fields = Vec::new();
     match output.kind.as_str() {
-        "scalar" => {
+        "scalar" | "scalar_blob_writer" => {
             if !application.columns().is_empty() {
                 return Err(invalid_function(
                     "scalar Function applications cannot rename result fields",
@@ -1738,7 +1732,7 @@ pub(crate) fn plan_function_application(
             });
             output_fields.push(function_output_field(name, true, arrow_type)?);
         }
-        "named_struct" => {
+        "named_struct" | "named_struct_blob_writer" => {
             if output.fields.is_empty() {
                 return Err(invalid_function(
                     "named-struct Function output requires at least one field",
@@ -1830,6 +1824,83 @@ pub(crate) fn plan_function_application(
         }
     }
 
+    Ok((outputs, JsonArrowSchema::new(output_fields)))
+}
+
+#[cfg(any(feature = "remote", test))]
+fn plan_function_inputs(
+    schema: &ArrowSchema,
+    new_outputs: &HashSet<String>,
+    application: &FunctionApplication,
+    outputs: Vec<FunctionOutputTarget>,
+    output_schema: JsonArrowSchema,
+) -> Result<FunctionDeclarationPlan> {
+    let mut parameters = BTreeSet::new();
+    let mut input_bindings = Vec::with_capacity(application.inputs().len());
+    let mut input_fields = Vec::with_capacity(application.inputs().len());
+    for input in application.inputs() {
+        if !parameters.insert(input.parameter.as_str()) {
+            return Err(invalid_function(format!(
+                "duplicate Function parameter '{}'",
+                input.parameter
+            )));
+        }
+        if input.kind == "literal" {
+            crate::function::validate_literal(&input.value)?;
+            continue;
+        }
+        if input.kind != "column" {
+            return Err(Error::NotSupported {
+                message: format!(
+                    "Function input kind '{}' is not supported for column declaration",
+                    input.kind
+                ),
+            });
+        }
+        let source = input.value.as_object().ok_or_else(|| {
+            invalid_function(format!(
+                "Function parameter '{}' has an invalid column source",
+                input.parameter
+            ))
+        })?;
+        if source.len() != 1 {
+            return Err(Error::NotSupported {
+                message: format!(
+                    "Function parameter '{}' uses a newer column source contract",
+                    input.parameter
+                ),
+            });
+        }
+        let path = source.get("path").and_then(Value::as_str).ok_or_else(|| {
+            invalid_function(format!(
+                "Function parameter '{}' requires a column path",
+                input.parameter
+            ))
+        })?;
+        let resolved = resolve_field_path(schema, path)?;
+        let nullable = !new_outputs.contains(resolved.root.name())
+            && function_input_nullability(&resolved, path)?;
+        let field = resolved.leaf;
+        let parameter_field =
+            ArrowField::new(input.parameter.clone(), field.data_type().clone(), nullable)
+                .with_metadata(function_input_metadata(field));
+        let input_schema = lance_namespace::schema::arrow_schema_to_json(&ArrowSchema::new(vec![
+            parameter_field.clone(),
+        ]))
+        .map_err(|e| invalid_function(format!("invalid Function input schema: {e}")))?;
+        let json_field = input_schema.fields.into_iter().next().unwrap();
+        input_bindings.push(FunctionInputTarget {
+            parameter: input.parameter.clone(),
+            field_path: path.to_string(),
+            arrow_type: canonical_input_arrow_type(&json_field)?,
+            nullable,
+        });
+        input_fields.push(parameter_field);
+    }
+    let input_schema =
+        lance_namespace::schema::arrow_schema_to_json(&ArrowSchema::new(input_fields))
+            .map_err(|e| invalid_function(format!("invalid Function input schema: {e}")))?;
+
     Ok(FunctionDeclarationPlan {
         application: application.clone(),
         binding_metadata_version: if application
@@ -1843,7 +1914,7 @@ pub(crate) fn plan_function_application(
         },
         input_bindings,
         input_schema,
-        output_schema: JsonArrowSchema::new(output_fields),
+        output_schema,
         outputs,
     })
 }
@@ -5197,17 +5268,53 @@ mod tests {
     #[test]
     fn test_blob_function_plans_semantic_input_and_scalar_output() {
         let schema = ArrowSchema::new(vec![crate::blob("image", false)]);
-        let application =
-            blob_application(r#"{"kind":"scalar","arrow_type":"blob_v2","nullable":false}"#);
-        let plan = plan_function_application(&schema, &application, Some("thumbnail")).unwrap();
+        for output in [
+            r#"{"kind":"scalar","arrow_type":"blob_v2","nullable":false}"#,
+            r#"{"kind":"scalar_blob_writer","arrow_type":"blob_v2","nullable":false,"blob_writer_paths":[[]]}"#,
+        ] {
+            let application = blob_application(output);
+            let plan = plan_function_application(&schema, &application, Some("thumbnail")).unwrap();
 
-        assert_eq!(plan.input_bindings[0].arrow_type, FUNCTION_BLOB_V2_TYPE);
-        let input_schema =
-            lance_namespace::schema::convert_json_arrow_schema(&plan.input_schema).unwrap();
-        assert!(input_schema.field(0).is_blob_v2());
-        let output_schema =
-            lance_namespace::schema::convert_json_arrow_schema(&plan.output_schema).unwrap();
-        assert!(output_schema.field(0).is_blob_v2());
+            assert_eq!(plan.input_bindings[0].arrow_type, FUNCTION_BLOB_V2_TYPE);
+            let input_schema =
+                lance_namespace::schema::convert_json_arrow_schema(&plan.input_schema).unwrap();
+            assert!(input_schema.field(0).is_blob_v2());
+            let output_schema =
+                lance_namespace::schema::convert_json_arrow_schema(&plan.output_schema).unwrap();
+            assert!(output_schema.field(0).is_blob_v2());
+        }
+    }
+
+    #[test]
+    fn test_named_blob_writer_plan_preserves_logical_output_columns() {
+        let schema = ArrowSchema::new(vec![crate::blob("image", false)]);
+        let application = blob_application(
+            r#"{
+                "kind":"named_struct_blob_writer",
+                "fields":[
+                    {"name":"item","arrow_type":"blob_v2","nullable":true},
+                    {"name":"checksum","arrow_type":"binary","nullable":false}
+                ],
+                "blob_writer_paths":[[{"field":"item"}]]
+            }"#,
+        );
+        let expanded = plan_function_application(&schema, &application, None).unwrap();
+        let expanded_schema =
+            lance_namespace::schema::convert_json_arrow_schema(&expanded.output_schema).unwrap();
+        assert_eq!(expanded_schema.field(0).name(), "item");
+        assert!(expanded_schema.field(0).is_blob_v2());
+        assert_eq!(expanded_schema.field(1).data_type(), &DataType::Binary);
+
+        let whole = plan_function_application(&schema, &application, Some("rendered")).unwrap();
+        let whole_schema =
+            lance_namespace::schema::convert_json_arrow_schema(&whole.output_schema).unwrap();
+        let DataType::Struct(fields) = whole_schema.field(0).data_type() else {
+            panic!("named writer output must bind as a struct");
+        };
+        assert!(fields[0].is_blob_v2());
+        assert!(fields[0].is_nullable());
+        assert_eq!(fields[1].data_type(), &DataType::Binary);
+        assert!(!fields[1].is_nullable());
     }
 
     #[test]
@@ -5333,15 +5440,20 @@ mod tests {
 
     #[test]
     fn test_non_blob_input_does_not_require_json_round_trip() {
-        let json = lance_namespace::schema::arrow_schema_to_json(&ArrowSchema::new(vec![
-            ArrowField::new("event_time", DataType::Time64(TimeUnit::Microsecond), false),
-        ]))
-        .unwrap();
+        for (unit, expected) in [
+            (TimeUnit::Microsecond, "time64:us"),
+            (TimeUnit::Nanosecond, "time64:ns"),
+        ] {
+            let json = lance_namespace::schema::arrow_schema_to_json(&ArrowSchema::new(vec![
+                ArrowField::new("event_time", DataType::Time64(unit), false),
+            ]))
+            .unwrap();
 
-        assert_eq!(
-            canonical_input_arrow_type(&json.fields[0]).unwrap(),
-            "time64"
-        );
+            assert_eq!(
+                canonical_input_arrow_type(&json.fields[0]).unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]
