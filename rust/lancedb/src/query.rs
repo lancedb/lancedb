@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::{future::Future, time::Duration};
@@ -33,17 +34,21 @@ use half::f16;
 /// Re-export Lance ColumnOrdering type for use in query ordering
 pub use lance::dataset::scanner::ColumnOrdering;
 use lance::dataset::{ROW_ID, scanner::DatasetRecordBatchStream};
-use lance_arrow::RecordBatchExt;
+use lance::index::vector::utils::get_vector_type;
+use lance_arrow::{RecordBatchExt, SchemaExt};
 use lance_datafusion::exec::{execute_plan, format_plan as format_analyzed_plan};
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::SCORE_COL;
 use lance_index::vector::DIST_COL;
 
+use crate::database::Database;
 use crate::error::{Error, Result};
 use crate::rerankers::rrf::RRFReranker;
-use crate::rerankers::{NormalizeMethod, Reranker, check_reranker_result};
-use crate::table::BaseTable;
-use crate::utils::{MaxBatchLengthStream, TimeoutStream};
+use crate::rerankers::{
+    NormalizeMethod, RELEVANCE_SCORE, Reranker, check_reranker_result, relevance_score_field,
+};
+use crate::table::{BaseTable, NativeTableExt};
+use crate::utils::{MaxBatchLengthStream, TimeoutStream, default_vector_column};
 use crate::{ApproxMode, DistanceType};
 use crate::{
     arrow::{SendableRecordBatchStream, SimpleRecordBatchStream},
@@ -422,6 +427,10 @@ pub trait QueryBase {
     /// Identifiers may be delimited with SQL-standard double quotes or
     /// backticks. String literals must use single quotes.
     ///
+    /// Embedded prefilters support positive `IN (SELECT ...)` predicates
+    /// alone or combined with other conditions using `AND`. Use unqualified
+    /// table names in the same namespace inside the subquery.
+    ///
     /// Filtering performance can often be improved by creating a scalar index
     /// on the filter column(s).
     ///
@@ -534,13 +543,48 @@ pub trait QueryBase {
 
     /// Rerank the results using the specified reranker.
     ///
-    /// This is currently only supported for Hybrid Search.
+    /// Vector, full-text, and hybrid queries each invoke their corresponding
+    /// [`Reranker`] method. A vector query must produce one ranked list.
+    /// Independent vector queries batched into one request are unsupported.
+    /// Reranking a single list uses the requested projection, including row IDs
+    /// when selected. Use [`ExecutableQuery::execute`] to collect candidates
+    /// and apply the reranker.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use lancedb::{Table, Result, query::{ExecutableQuery, QueryBase}};
+    /// use lancedb::rerankers::rrf::RRFReranker;
+    ///
+    /// async fn search(table: &Table) -> Result<()> {
+    ///     let _results = table.vector_search(&[1.0_f32, 2.0])?
+    ///         .limit(10)
+    ///         .rerank(Arc::new(RRFReranker::default()))
+    ///         .execute().await?;
+    ///     Ok(())
+    /// }
+    /// ```
     fn rerank(self, reranker: Arc<dyn Reranker>) -> Self;
 
     /// The method to normalize the scores. Can be "rank" or "Score". If "Rank",
     /// the scores are converted to ranks and then normalized. If "Score", the
     /// scores are normalized directly.
     fn norm(self, norm: NormalizeMethod) -> Self;
+
+    /// Control whether vector and full-text search results must be returned in rank order.
+    ///
+    /// The default is true. With false, the same selected rows and scores may be
+    /// delivered in any order. Explicit ordering and rank-dependent operations,
+    /// including pagination and hybrid fusion, take precedence.
+    ///
+    /// For example, use `table.vector_search(&[1.0_f32, 2.0])?.ordered_results(false)`
+    /// when processing every hit without consuming the ranking.
+    fn ordered_results(mut self, ordered: bool) -> Self
+    where
+        Self: HasQuery + Sized,
+    {
+        self.mut_query().ordered_results = ordered;
+        self
+    }
 
     /// Sort the results by the specified column(s).
     ///
@@ -613,6 +657,7 @@ impl<T: HasQuery> QueryBase for T {
     }
 
     fn postfilter(mut self) -> Self {
+        self.mut_query().prepared_subquery = None;
         self.mut_query().prefilter = false;
         self
     }
@@ -661,6 +706,10 @@ pub struct QueryExecutionOptions {
     /// By default, this is 1024
     pub max_batch_length: u32,
     /// Max duration to wait for the query to execute before timing out.
+    ///
+    /// The timeout also covers reading the results, so a caller that consumes
+    /// the stream slowly can exceed it. For a remote table it counts from when
+    /// the query is sent, and the server is given the same timeout.
     pub timeout: Option<Duration>,
     /// How distributed worker metrics should be displayed by
     /// [`ExecutableQuery::analyze_plan`].
@@ -702,6 +751,7 @@ pub enum AnalyzePlanDistributedMetrics {
 }
 
 impl AnalyzePlanDistributedMetrics {
+    #[cfg(feature = "remote")]
     pub(crate) fn as_query_param(self) -> &'static str {
         match self {
             Self::Aggregate => "aggregate",
@@ -738,14 +788,25 @@ pub trait ExecutableQuery {
     /// an Stream of Arrow [`arrow_array::RecordBatch`] (and you can also independently
     /// access the [`arrow_schema::Schema`] without polling the stream).
     ///
-    /// Note: The size of the returned batches and the order of individual rows is
-    /// not deterministic.
+    /// Note: The size of the returned batches is not deterministic. Row order
+    /// depends on the query shape: an ordinary unfiltered base-only scan of a
+    /// fixed table version in Embedded returns manifest order unless
+    /// [`Query::scan_in_order`] is set to `false` or a nonempty
+    /// [`QueryBase::order_by`] adds a sort. RTE
+    /// tables scan the LSM by default; use `use_rte(false)` for the base-only
+    /// guarantee. Ranked searches return rank order, while Enterprise and
+    /// namespace-pushed scans have no order guarantee.
     ///
     /// LanceDb will use many threads to calculate results and, when
     /// the result set is large, multiple batches will be processed at one time.
     /// This readahead is limited however and backpressure will be applied if this
     /// stream is consumed slowly (this constrains the maximum memory used by a
     /// single query.
+    ///
+    /// A remote table decodes batches as they arrive when the server streams
+    /// query results. If the response stops partway, the stream ends with
+    /// `Error::ResponseInterrupted`. The batches already returned are valid but
+    /// incomplete, and the query is not retried.
     ///
     /// For simpler access or row-based access we recommend creating extension traits
     /// to convert Arrow data into your internal data model.
@@ -858,6 +919,13 @@ pub struct QueryRequest {
     #[doc(hidden)]
     pub take_row_ids: Option<Vec<u64>>,
 
+    /// Restore `take_offsets` occurrences in the exact requested input order.
+    ///
+    /// This is client-side execution metadata and is not sent to remote
+    /// services. It cannot be combined with an explicit `order_by`.
+    #[doc(hidden)]
+    pub preserve_order: bool,
+
     /// Apply filter to the returned rows.
     pub filter: Option<QueryFilter>,
 
@@ -867,6 +935,12 @@ pub struct QueryRequest {
     /// because the builder methods that set filters return `Self` rather than a
     /// `Result`.
     pub(crate) filter_error: Option<String>,
+
+    /// Resolves tables referenced by Embedded SQL query filters.
+    pub(crate) database: Option<QueryDatabase>,
+
+    /// Per-execution eligibility plan and snapshot shared by the two hybrid legs.
+    pub(crate) prepared_subquery: Option<Arc<crate::table::query::PreparedSubquery>>,
 
     /// Perform a full text search on the table.
     pub full_text_search: Option<FullTextSearchQuery>,
@@ -906,6 +980,14 @@ pub struct QueryRequest {
     /// This allows ordering query results by one or more columns in either ascending or descending order.
     pub order_by: Option<Vec<ColumnOrdering>>,
 
+    /// Require rank order when delivering search results. Defaults to true.
+    pub ordered_results: bool,
+
+    /// Require (`Some(true)`), allow (`Some(false)`), or leave unchanged (`None`)
+    /// the scan order. See [`Query::scan_in_order`] for the contract and its
+    /// boundaries.
+    pub scan_in_order: Option<bool>,
+
     /// Controls RTE read routing. When unset (the default), a query against a
     /// table that carries an RTE write spec (see
     /// [`crate::Table::enable_rte`]) is routed through the LSM scanner so
@@ -921,6 +1003,16 @@ pub struct QueryRequest {
     pub use_rte: Option<bool>,
 }
 
+#[derive(Clone)]
+pub(crate) struct QueryDatabase(pub(crate) Arc<dyn Database>);
+
+impl fmt::Debug for QueryDatabase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Connection options may contain credentials.
+        f.debug_struct("QueryDatabase").finish_non_exhaustive()
+    }
+}
+
 impl Default for QueryRequest {
     fn default() -> Self {
         Self {
@@ -928,8 +1020,11 @@ impl Default for QueryRequest {
             offset: None,
             take_offsets: None,
             take_row_ids: None,
+            preserve_order: false,
             filter: None,
             filter_error: None,
+            database: None,
+            prepared_subquery: None,
             full_text_search: None,
             select: Select::All,
             fast_search: false,
@@ -939,6 +1034,8 @@ impl Default for QueryRequest {
             norm: None,
             disable_scoring_autoprojection: false,
             order_by: None,
+            ordered_results: true,
+            scan_in_order: None,
             use_rte: None,
         }
     }
@@ -955,6 +1052,7 @@ impl QueryRequest {
     /// use different representations) the error is recorded and surfaced later
     /// by [`Self::check_filter`].
     pub(crate) fn add_filter(&mut self, new: QueryFilter) {
+        self.prepared_subquery = None;
         let new = match new {
             QueryFilter::Sql(filter) => match crate::expr::canonicalize_sql_predicate(&filter) {
                 Ok(filter) => QueryFilter::Sql(filter),
@@ -1020,11 +1118,74 @@ impl Query {
         }
     }
 
+    pub(crate) fn with_database(mut self, database: Option<Arc<dyn Database>>) -> Self {
+        self.request.database = database.map(QueryDatabase);
+        self
+    }
+
     /// Helper method to convert the query to a VectorQuery with a `query_vector`
     /// of None.  This retrofits to some existing inner paths that work with a
     /// single query object for both vector and plain queries.
     pub(crate) fn into_vector(self) -> VectorQuery {
         VectorQuery::new(self)
+    }
+
+    /// Require the results to follow storage order instead of allowing an
+    /// unordered scan.
+    ///
+    /// An unfiltered plain base-only scan of an Embedded table, pinned to one
+    /// dataset version, returns rows in that version's manifest order:
+    /// fragments in manifest order, then rows in fragment order. Ordinary
+    /// unfiltered base-only scans already use Lance's ordered scan by default,
+    /// so leaving this unset preserves that behavior. RTE tables scan the LSM
+    /// by default and do not provide this guarantee unless `use_rte(false)`
+    /// selects the base table. Use `true` when a caller assigns meaning to row
+    /// positions and must fail instead of silently receiving a different order.
+    ///
+    /// Explicit `true` also disables scalar-index filter planning. Legacy
+    /// scalar-index plans can materialize index rows in a different sequence,
+    /// so filters are evaluated over the manifest-ordered scan instead. Default
+    /// filtered scans can still use those plans and may not preserve manifest
+    /// order. The filter result is unchanged, but the scan can read more data.
+    ///
+    /// Leaving this unset preserves the backend default. In particular, a
+    /// namespace-backed native table configured for `QueryTable` pushdown may
+    /// not preserve order because the request has no order field; request
+    /// `true` to execute against Embedded storage.
+    ///
+    /// The order is fixed only for the dataset version being scanned.
+    /// Compaction, updates, or opening a newer version can change it, so pin a
+    /// version when positions must remain stable across executions. A latest
+    /// handle can also observe a different version between two executions.
+    ///
+    /// - `true` requires manifest order without adding a sort. A nonempty
+    ///   [`QueryBase::order_by`], take query, vector, full-text, hybrid, or
+    ///   reranked query conflicts with storage order and fails with
+    ///   [`Error::InvalidInput`].
+    ///   Enterprise tables and RTE/LSM reads fail with [`Error::NotSupported`]
+    ///   because they cannot uphold the requirement; set `use_rte(false)` to
+    ///   read the RTE base table in storage order. Namespace-backed native
+    ///   tables execute against Embedded storage instead of using `QueryTable`
+    ///   pushdown, which has no order field, and fail if that storage cannot be
+    ///   read.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use lancedb::query::ExecutableQuery;
+    /// # async fn example(table: &lancedb::Table) -> lancedb::Result<()> {
+    /// let rows = table.query().scan_in_order(true).execute().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    /// - `false` allows the backend to scan without preserving order. An
+    ///   explicit nonempty `order_by` still applies its sort.
+    ///
+    /// A nonempty `order_by` replaces manifest order with a global sort. Vector
+    /// and full-text searches return ranked results regardless of this option.
+    pub fn scan_in_order(mut self, ordered: bool) -> Self {
+        self.request.scan_in_order = Some(ordered);
+        self
     }
 
     /// Find the nearest vectors to the given query vector.
@@ -1081,6 +1242,36 @@ impl Query {
     pub fn current_request(&self) -> &QueryRequest {
         &self.request
     }
+
+    fn single_search_rerank(&self) -> Option<SingleSearchRerank<'_>> {
+        Some(SingleSearchRerank {
+            reranker: self.request.reranker.as_deref()?,
+            search: SingleSearch::FullText(self.request.full_text_search.as_ref()?),
+            limit: self.request.limit,
+        })
+    }
+
+    fn candidate_request(&self) -> AnyQuery {
+        let mut request = self.request.clone();
+        if self.single_search_rerank().is_some() {
+            // The SDK reranks these candidates after backend dispatch. Rerankers
+            // can use input rank to compute relevance, so preserve it here.
+            request.ordered_results = true;
+            request.reranker = None;
+        }
+        AnyQuery::Query(request)
+    }
+
+    async fn inner_execute_with_options(
+        &self,
+        options: QueryExecutionOptions,
+    ) -> Result<SendableRecordBatchStream> {
+        Ok(self
+            .parent
+            .query(&self.candidate_request(), options)
+            .await?
+            .into())
+    }
 }
 
 impl HasQuery for Query {
@@ -1091,18 +1282,32 @@ impl HasQuery for Query {
 
 impl ExecutableQuery for Query {
     async fn create_plan(&self, options: QueryExecutionOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        let req = AnyQuery::Query(self.request.clone());
-        self.parent.clone().create_plan(&req, options).await
+        self.parent
+            .create_plan(&self.candidate_request(), options)
+            .await
     }
 
     async fn execute_with_options(
         &self,
         options: QueryExecutionOptions,
     ) -> Result<SendableRecordBatchStream> {
-        let query = AnyQuery::Query(self.request.clone());
-        Ok(SendableRecordBatchStream::from(
-            self.parent.clone().query(&query, options).await?,
-        ))
+        if let Some(rerank) = self.single_search_rerank() {
+            let candidates =
+                self.inner_execute_with_options(options.without_output_batch_length_limit());
+            return rerank.execute(candidates, options).await;
+        }
+        self.inner_execute_with_options(options).await
+    }
+
+    async fn output_schema(&self) -> Result<SchemaRef> {
+        let input = self
+            .create_plan(QueryExecutionOptions::default())
+            .await?
+            .schema();
+        match self.single_search_rerank() {
+            Some(rerank) => rerank.output_schema(&input).await,
+            None => Ok(input),
+        }
     }
 
     async fn explain_plan(&self, verbose: bool) -> Result<String> {
@@ -1145,6 +1350,9 @@ pub struct VectorQueryRequest {
     /// None preserves Auto and fixed `nprobes`; any explicit value overrides
     /// `nprobes` while retaining explicit minimum and maximum bounds.
     pub search_effort: Option<f64>,
+    /// IVF partition-search concurrency. None preserves Lance's default.
+    /// See [`VectorQuery::query_parallelism`] for supported values.
+    pub query_parallelism: Option<i32>,
     /// The lower bound (inclusive) of the distance to search for.
     pub lower_bound: Option<f32>,
     /// The upper bound (exclusive) of the distance to search for.
@@ -1172,6 +1380,7 @@ impl Default for VectorQueryRequest {
             minimum_nprobes: None,
             maximum_nprobes: None,
             search_effort: None,
+            query_parallelism: None,
             lower_bound: None,
             upper_bound: None,
             ef: None,
@@ -1184,6 +1393,43 @@ impl Default for VectorQueryRequest {
 }
 
 impl VectorQueryRequest {
+    pub(crate) fn resolve_vector_column(
+        &self,
+        schema: &lance_core::datatypes::Schema,
+        dimension: usize,
+    ) -> Result<(String, DataType, DataType)> {
+        let column = match &self.column {
+            Some(column) => column.clone(),
+            None => {
+                default_vector_column(&arrow_schema::Schema::from(schema), Some(dimension as i32))?
+            }
+        };
+        let (vector_type, element_type) = get_vector_type(schema, &column)?;
+        Ok((column, vector_type, element_type))
+    }
+
+    pub(crate) fn validate_rerank_batch(&self, is_batch: bool) -> Result<()> {
+        if is_batch && self.base.reranker.is_some() && self.base.full_text_search.is_none() {
+            return Err(Error::NotSupported {
+                message:
+                    "reranking batched vector searches is unsupported. Run one query per vector"
+                        .into(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_query_parallelism(&self) -> Result<()> {
+        if let Some(parallelism) = self.query_parallelism
+            && parallelism < -1
+        {
+            return Err(Error::InvalidInput {
+                message: format!("query_parallelism must be >= -1, got {parallelism}"),
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_search_effort(&self) -> Result<()> {
         if let Some(effort) = self.search_effort
             && (!effort.is_finite() || !(0.0..=1.0).contains(&effort))
@@ -1249,6 +1495,18 @@ impl VectorQuery {
 
     pub fn current_request(&self) -> &VectorQueryRequest {
         &self.request
+    }
+
+    fn single_search_rerank(&self) -> Option<SingleSearchRerank<'_>> {
+        let base = &self.request.base;
+        if base.full_text_search.is_some() || self.request.query_vector.is_empty() {
+            return None;
+        }
+        Some(SingleSearchRerank {
+            reranker: base.reranker.as_deref()?,
+            search: SingleSearch::Vector,
+            limit: Some(base.limit.unwrap_or(DEFAULT_TOP_K)),
+        })
     }
 
     pub fn into_plain(self) -> Query {
@@ -1442,6 +1700,35 @@ impl VectorQuery {
         self
     }
 
+    /// Set partition-search concurrency within each Embedded IVF index segment.
+    ///
+    /// `None` preserves Lance's default. `0` selects its automatic policy, which
+    /// may choose sequential execution depending on the index. `-1` uses the CPU
+    /// pool size; `1` selects sequential partition search; values greater than
+    /// `1` enable partition-parallel search, capped by the execution CPU budget.
+    /// Values below `-1` are rejected.
+    ///
+    /// This controls how selected IVF partitions are searched, not how many are
+    /// probed. It does not set the thread count for a brute-force scan without an
+    /// index. More concurrency may reduce latency but increase resource use.
+    /// Separate index segments can run concurrently. Enterprise, the shared batch IVF
+    /// plan, and RTE vector search return `NotSupported` for any explicit value.
+    ///
+    /// ```no_run
+    /// # use lancedb::{Table, Result};
+    /// # use lancedb::query::{QueryBase, ExecutableQuery};
+    /// # async fn search(table: &Table, vector: &[f32]) -> Result<()> {
+    /// let results = table.query().nearest_to(vector)?
+    ///     .query_parallelism(4)?.limit(10).execute().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn query_parallelism(mut self, parallelism: impl Into<Option<i32>>) -> Result<Self> {
+        self.request.query_parallelism = parallelism.into();
+        self.request.validate_query_parallelism()?;
+        Ok(self)
+    }
+
     /// A multiplier to control how many additional rows are taken during the refine step
     ///
     /// This argument is only used when the vector column has an IVF PQ index.
@@ -1514,6 +1801,28 @@ impl VectorQuery {
         self
     }
 
+    /// Share one eligibility plan when a binding executes its hybrid legs separately.
+    #[doc(hidden)]
+    pub async fn share_subquery_filter_with(&mut self, fts_query: &mut Query) -> Result<()> {
+        let Some(table) = self.parent.as_native() else {
+            return Ok(());
+        };
+        let base = &self.request.base;
+        let fts = &fts_query.request;
+        if !Arc::ptr_eq(&self.parent, &fts_query.parent)
+            || base.use_rte != fts.use_rte
+            || base.prefilter != fts.prefilter
+            || !matches!((&base.filter, &fts.filter), (Some(QueryFilter::Sql(a)), Some(QueryFilter::Sql(b))) if a == b)
+        {
+            return Ok(());
+        }
+        fts.check_filter()?;
+        let prepared = crate::table::query::prepare_hybrid_subquery(table, base).await?;
+        fts_query.request.prepared_subquery = prepared.clone();
+        self.request.base.prepared_subquery = prepared;
+        Ok(())
+    }
+
     pub async fn execute_hybrid(
         &self,
         options: QueryExecutionOptions,
@@ -1549,20 +1858,45 @@ impl VectorQuery {
             }
         }
 
+        // RRF and custom rerankers consume each leg in rank order.
+        fts_query.request.ordered_results = true;
+        vector_query.request.base.ordered_results = true;
         vector_query.request.base.full_text_search = None;
+        vector_query.request.base.reranker = None;
+        vector_query
+            .share_subquery_filter_with(&mut fts_query)
+            .await?;
         let (fts_results, vec_results) = try_join!(
-            fts_query.execute_with_options(internal_options.clone()),
+            fts_query.inner_execute_with_options(internal_options.clone()),
             vector_query.inner_execute_with_options(internal_options)
         )?;
+
+        // A reranker can replace schema metadata. Only the two producing
+        // streams can establish the snapshot of a remote hybrid result.
+        let snapshot = |schema: SchemaRef| {
+            schema
+                .metadata()
+                .get("lancedb:query_version")
+                .zip(schema.metadata().get("lancedb:query_snapshot"))
+                .map(|(version, identity)| (version.clone(), identity.clone()))
+        };
+        let stream_schemas = (fts_results.schema(), vec_results.schema());
+        let fts_snapshot = snapshot(stream_schemas.0.clone());
+        let vec_snapshot = snapshot(stream_schemas.1.clone());
+        let query_snapshot = fts_snapshot.filter(|value| Some(value) == vec_snapshot.as_ref());
 
         let (fts_results, vec_results) = try_join!(
             fts_results.try_collect::<Vec<_>>(),
             vec_results.try_collect::<Vec<_>>()
         )?;
 
-        // try to get the schema to use when combining batches.
-        // if either
-        let (fts_schema, vec_schema) = hybrid::query_schemas(&fts_results, &vec_results);
+        // Preserve remote output schemas even when a leg has no batches.
+        // The WAL primary-key fallback retains its synthesized score schema.
+        let (fts_schema, vec_schema) = if self.parent.as_native().is_none() && pk_fusion.is_none() {
+            stream_schemas
+        } else {
+            hybrid::query_schemas(&fts_results, &vec_results)
+        };
 
         // concatenate all the batches together
         let mut fts_results = concat_batches(&fts_schema, fts_results.iter())?;
@@ -1603,6 +1937,16 @@ impl VectorQuery {
 
         check_reranker_result(&results)?;
 
+        if self.parent.as_native().is_none() {
+            let metadata = results.schema_metadata_mut();
+            metadata.remove("lancedb:query_version");
+            metadata.remove("lancedb:query_snapshot");
+            if let Some((version, identity)) = query_snapshot {
+                metadata.insert("lancedb:query_version".into(), version);
+                metadata.insert("lancedb:query_snapshot".into(), identity);
+            }
+        }
+
         let limit = self.request.base.limit.unwrap_or(DEFAULT_TOP_K);
         if results.num_rows() > limit {
             results = results.slice(0, limit);
@@ -1634,6 +1978,99 @@ impl VectorQuery {
             inner
         };
         Ok(DatasetRecordBatchStream::new(inner).into())
+    }
+}
+
+enum SingleSearch<'a> {
+    Vector,
+    FullText(&'a FullTextSearchQuery),
+}
+
+struct SingleSearchRerank<'a> {
+    reranker: &'a dyn Reranker,
+    search: SingleSearch<'a>,
+    limit: Option<usize>,
+}
+
+impl SingleSearchRerank<'_> {
+    async fn output_schema(&self, input: &SchemaRef) -> Result<SchemaRef> {
+        let mut output = match self.reranker.output_schema(input).await? {
+            Some(schema) => schema,
+            None => Arc::new(input.try_with_column(relevance_score_field())?),
+        };
+        let score_fields = output
+            .fields()
+            .iter()
+            .filter(|field| field.name() == RELEVANCE_SCORE);
+        if score_fields.count() != 1 {
+            return Err(Error::Schema {
+                message: format!(
+                    "a single-mode reranker must declare exactly one {RELEVANCE_SCORE} field"
+                ),
+            });
+        }
+        // The candidate stream is authoritative for query metadata, including
+        // the snapshot used for row-addressed blob reads.
+        if output.metadata() != input.metadata() {
+            Arc::make_mut(&mut output)
+                .metadata
+                .clone_from(input.metadata());
+        }
+        Ok(output)
+    }
+
+    async fn execute(
+        &self,
+        candidates: impl Future<Output = Result<SendableRecordBatchStream>> + Send,
+        options: QueryExecutionOptions,
+    ) -> Result<SendableRecordBatchStream> {
+        let rerank = async {
+            let candidates = candidates.await?;
+            let input_schema = candidates.schema();
+            let output_schema = self.output_schema(&input_schema).await?;
+            let batches = candidates.try_collect::<Vec<_>>().await?;
+            let candidates = concat_batches(&input_schema, &batches)?;
+            let mut results = match self.search {
+                SingleSearch::Vector => self.reranker.rerank_vector("", candidates).await?,
+                SingleSearch::FullText(fts) => {
+                    self.reranker
+                        .rerank_fts(&fts.query.query(), candidates)
+                        .await?
+                }
+            };
+            if results.schema().fields() != output_schema.fields() {
+                return Err(Error::Schema {
+                    message: format!(
+                        "reranker returned fields {:?}, but declared {:?}",
+                        results.schema().fields(),
+                        output_schema.fields()
+                    ),
+                });
+            }
+            results
+                .schema_metadata_mut()
+                .clone_from(output_schema.metadata());
+            if let Some(limit) = self.limit
+                && results.num_rows() > limit
+            {
+                results = results.slice(0, limit);
+            }
+            Ok(single_batch_stream(
+                results,
+                options.max_batch_length as usize,
+            ))
+        };
+
+        match options.timeout {
+            Some(timeout) => {
+                tokio::time::timeout(timeout, rerank)
+                    .await
+                    .map_err(|_| Error::Timeout {
+                        message: format!("Query timeout after {} ms", timeout.as_millis()),
+                    })?
+            }
+            None => rerank.await,
+        }
     }
 }
 
@@ -1673,7 +2110,23 @@ impl ExecutableQuery for VectorQuery {
             return Ok(hybrid_result);
         }
 
+        if let Some(rerank) = self.single_search_rerank() {
+            let candidates =
+                self.inner_execute_with_options(options.without_output_batch_length_limit());
+            return rerank.execute(candidates, options).await;
+        }
         self.inner_execute_with_options(options).await
+    }
+
+    async fn output_schema(&self) -> Result<SchemaRef> {
+        let input = self
+            .create_plan(QueryExecutionOptions::default())
+            .await?
+            .schema();
+        match self.single_search_rerank() {
+            Some(rerank) => rerank.output_schema(&input).await,
+            None => Ok(input),
+        }
     }
 
     async fn explain_plan(&self, verbose: bool) -> Result<String> {
@@ -2028,7 +2481,6 @@ impl ExecutionPlan for TakeRestoreExec {
 pub struct TakeQuery {
     parent: Arc<dyn BaseTable>,
     request: QueryRequest,
-    preserve_order: bool,
 }
 
 struct TakeLookup {
@@ -2040,6 +2492,20 @@ struct TakeLookup {
     output_limit: Option<usize>,
     preserve_order: bool,
     output_projection: Option<Vec<(String, String)>>,
+}
+
+/// Take queries restore rows in the requested offset or row-id order, so an
+/// explicit storage-order requirement cannot be honored. Check this before the
+/// lookup strips the take selectors and hands the inner request to a scan.
+pub(crate) fn validate_take_scan_in_order(request: &QueryRequest) -> Result<()> {
+    if request.scan_in_order == Some(true) {
+        return Err(Error::InvalidInput {
+            message: "scan_in_order(true) conflicts with take by row id or offset, which \
+                      defines its own result order"
+                .to_string(),
+        });
+    }
+    Ok(())
 }
 
 impl TakeQuery {
@@ -2063,7 +2529,6 @@ impl TakeQuery {
                 take_offsets: Some(offsets),
                 ..Default::default()
             },
-            preserve_order: false,
         }
     }
 
@@ -2085,16 +2550,17 @@ impl TakeQuery {
                 take_row_ids: Some(row_ids),
                 ..Default::default()
             },
-            preserve_order: false,
         }
     }
 
     /// Preserve the requested offset order when restoring duplicate occurrences.
     ///
-    /// This is reserved for readers whose API explicitly guarantees ordering.
-    pub(crate) fn preserve_order(mut self) -> Self {
+    /// Found rows follow the input order, including repeated offsets. Missing
+    /// non-negative offsets are omitted. This cannot be combined with an
+    /// explicit `order_by`.
+    pub fn preserve_order(mut self) -> Self {
         debug_assert!(self.request.take_offsets.is_some());
-        self.preserve_order = true;
+        self.request.preserve_order = true;
         self
     }
 
@@ -2156,6 +2622,7 @@ impl TakeQuery {
         request: &QueryRequest,
         preserve_order: bool,
     ) -> Result<TakeLookup> {
+        validate_take_scan_in_order(request)?;
         let (indices, by_row_id) = match (&request.take_offsets, &request.take_row_ids) {
             (Some(indices), None) => (indices.clone(), false),
             (None, Some(indices)) => (indices.clone(), true),
@@ -2166,8 +2633,25 @@ impl TakeQuery {
                 });
             }
         };
-        let preserve_order =
-            preserve_order || (by_row_id && request.order_by.as_ref().is_none_or(Vec::is_empty));
+        // The explicit flag only applies to offset takes. Row-id takes retain
+        // their existing implicit ordering behavior: input order when no sort is
+        // requested, and the explicit sort otherwise.
+        let explicit_preserve_order = !by_row_id && (preserve_order || request.preserve_order);
+        if explicit_preserve_order
+            && request
+                .order_by
+                .as_ref()
+                .is_some_and(|order_by| !order_by.is_empty())
+        {
+            return Err(Error::InvalidInput {
+                message: "preserve_order cannot be combined with an explicit order_by".to_string(),
+            });
+        }
+        let preserve_order = if by_row_id {
+            request.order_by.as_ref().is_none_or(Vec::is_empty)
+        } else {
+            explicit_preserve_order
+        };
         let (mut request, ordering_column, drop_ordering_column, output_projection) = if by_row_id {
             let mut request = request.clone();
             let with_row_id = request.with_row_id;
@@ -2490,7 +2974,7 @@ impl ExecutableQuery for TakeQuery {
                 self.parent.as_ref(),
                 &self.request,
                 options,
-                self.preserve_order,
+                self.request.preserve_order,
             )
             .await;
         }
@@ -2527,7 +3011,7 @@ impl ExecutableQuery for TakeQuery {
                 self.parent.as_ref(),
                 &self.request,
                 verbose,
-                self.preserve_order,
+                self.request.preserve_order,
             )
             .await;
         }
@@ -4258,6 +4742,53 @@ mod tests {
         );
     }
 
+    async fn make_preserve_order_test_table(tmp_dir: &tempfile::TempDir) -> Table {
+        let dataset_path = tmp_dir.path().join("preserve_order.lance");
+        let conn = connect(dataset_path.to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let table = conn
+            .create_table(
+                "my_table",
+                RecordBatch::try_from_iter([(
+                    "idx",
+                    Arc::new(Int32Array::from(vec![0, 1, 2, 3])) as Arc<dyn Array>,
+                )])
+                .unwrap(),
+            )
+            .execute()
+            .await
+            .unwrap();
+        table
+            .add(
+                RecordBatch::try_from_iter([(
+                    "idx",
+                    Arc::new(Int32Array::from(vec![4, 5, 6, 7])) as Arc<dyn Array>,
+                )])
+                .unwrap(),
+            )
+            .execute()
+            .await
+            .unwrap();
+        table.delete("idx IN (1, 6)").await.unwrap();
+        table
+    }
+
+    fn collect_ids(batches: &[RecordBatch]) -> Vec<i32> {
+        batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column_by_name("idx")
+                    .unwrap()
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect()
+    }
+
     #[tokio::test]
     async fn test_take_offsets_applies_pagination_after_restoration() {
         let tmp_dir = tempdir().unwrap();
@@ -4309,6 +4840,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_take_offsets_preserve_order_across_fragments_deletes_and_batches() {
+        let tmp_dir = tempdir().unwrap();
+        let table = make_preserve_order_test_table(&tmp_dir).await;
+        let offsets = vec![5, 0, 5, 2, 99, 4, 0];
+        let expected = vec![7, 0, 7, 3, 5, 0];
+
+        let batches = table
+            .take_offsets(offsets.clone())
+            .preserve_order()
+            .select(Select::Columns(vec!["idx".to_string()]))
+            .execute_with_options(QueryExecutionOptions {
+                max_batch_length: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+
+        assert!(batches.iter().all(|batch| batch.num_rows() <= 1));
+        assert_eq!(collect_ids(&batches), expected);
+
+        let converted = table
+            .take_offsets(offsets)
+            .preserve_order()
+            .select(Select::Columns(vec!["idx".to_string()]))
+            .into_request();
+        let batches = table
+            .base_table()
+            .query(
+                &AnyQuery::Query(converted),
+                QueryExecutionOptions::default(),
+            )
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_ids(&batches), expected);
+
+        let batches = table
+            .take_offsets(vec![])
+            .preserve_order()
+            .select(Select::Columns(vec!["idx".to_string()]))
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_take_offsets_preserve_order_paginates_after_restoration() {
+        let tmp_dir = tempdir().unwrap();
+        let table = make_preserve_order_test_table(&tmp_dir).await;
+
+        let batches = table
+            .take_offsets(vec![5, 0, 5, 2, 4, 0])
+            .preserve_order()
+            .select(Select::Columns(vec!["idx".to_string()]))
+            .offset(2)
+            .limit(4)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_ids(&batches), vec![7, 3, 5, 0]);
+    }
+
+    #[tokio::test]
+    async fn test_take_offsets_preserve_order_rejects_order_by() {
+        let tmp_dir = tempdir().unwrap();
+        let table = make_preserve_order_test_table(&tmp_dir).await;
+
+        let error = table
+            .take_offsets(vec![0, 2])
+            .preserve_order()
+            .order_by(Some(vec![ColumnOrdering::asc_nulls_first(
+                "idx".to_string(),
+            )]))
+            .execute()
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("preserve_order cannot be combined with an explicit order_by"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_take_offsets_create_plan_restores_occurrences() {
         let tmp_dir = tempdir().unwrap();
         let table = make_test_table(&tmp_dir).await;
@@ -4356,6 +4985,78 @@ mod tests {
         assert!(analyzed.contains("GlobalLimitExec"));
         assert!(analyzed.contains("TakeRestoreExec"));
         assert!(!analyzed.contains("CoalescePartitionsExec"));
+    }
+
+    #[tokio::test]
+    async fn test_take_scan_in_order_is_rejected_before_lookup() {
+        let tmp_dir = tempdir().unwrap();
+        let table = make_test_table(&tmp_dir).await;
+
+        let mut offsets = table
+            .take_offsets(vec![5, 1, 17])
+            .select(Select::Columns(vec!["id".to_string()]))
+            .limit(2)
+            .offset(1);
+        offsets.mut_query().scan_in_order = Some(true);
+
+        let plan_err = offsets
+            .create_plan(QueryExecutionOptions::default())
+            .await
+            .expect_err("take planning must reject scan_in_order(true)");
+        assert!(
+            matches!(&plan_err, Error::InvalidInput { message }
+                if message.contains("take by row id or offset")),
+            "unexpected error: {plan_err}"
+        );
+
+        let execution_err = offsets
+            .execute()
+            .await
+            .err()
+            .expect("take execution must reject scan_in_order(true)");
+        assert!(
+            matches!(&execution_err, Error::InvalidInput { message }
+                if message.contains("take by row id or offset")),
+            "unexpected error: {execution_err}"
+        );
+
+        let explain_err = offsets
+            .explain_plan(false)
+            .await
+            .expect_err("take explain must reject scan_in_order(true)");
+        assert!(
+            matches!(&explain_err, Error::InvalidInput { message }
+                if message.contains("take by row id or offset")),
+            "unexpected error: {explain_err}"
+        );
+
+        let mut row_ids = table.take_row_ids(vec![5, 1]);
+        row_ids.mut_query().scan_in_order = Some(true);
+        let row_id_err = row_ids
+            .execute()
+            .await
+            .err()
+            .expect("take by row id must reject scan_in_order(true)");
+        assert!(
+            matches!(&row_id_err, Error::InvalidInput { message }
+                if message.contains("take by row id or offset")),
+            "unexpected error: {row_id_err}"
+        );
+
+        // Allowing unordered scans leaves an ordinary take unchanged.
+        let mut allowed = table.take_offsets(vec![5, 1]);
+        allowed.mut_query().scan_in_order = Some(false);
+        let batches = allowed
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            2
+        );
     }
 
     #[rstest::rstest]
@@ -4574,6 +5275,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_take_row_ids_ignores_offset_preserve_flag_with_explicit_sort() {
+        let tmp_dir = tempdir().unwrap();
+        let table = make_test_table(&tmp_dir).await;
+        let mut request = table
+            .take_row_ids(vec![17, 5, 1, 5])
+            .order_by(Some(vec![ColumnOrdering::asc_nulls_first(
+                "id".to_string(),
+            )]))
+            .offset(1)
+            .limit(2)
+            .into_request();
+        request.preserve_order = true;
+
+        let batches = table
+            .base_table()
+            .query(&AnyQuery::Query(request), QueryExecutionOptions::default())
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+        assert_eq!(
+            actual["id"].as_primitive::<Int32Type>().values().as_ref(),
+            &[5, 5]
+        );
     }
 
     #[tokio::test]

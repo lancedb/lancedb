@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-import type { Data as ArrowData } from "apache-arrow";
+import { type Data as ArrowData, tableToIPC } from "apache-arrow";
 import {
   Table as ArrowTable,
   DataType,
@@ -11,14 +11,21 @@ import {
   RecordBatch,
   Schema,
   Struct,
+  createEmptyTable,
   extractVectorBuffer,
   fromBufferToRecordBatch,
   fromRecordBatchToBuffer,
   tableFromIPC,
   vectorFromArray,
 } from "./arrow";
+import { isBlobDescriptorField, isBlobField } from "./blob";
+import { bindErrorTranslator } from "./errors";
 import { Expr } from "./expr";
 import { type IvfPqOptions } from "./indices";
+import {
+  validateNonNegativeInteger,
+  validateU32Integer,
+} from "./materialized_view";
 import {
   JsFullTextQuery,
   RecordBatchIterator as NativeBatchIterator,
@@ -148,6 +155,34 @@ async function readBlobBytes(
   );
 }
 
+// Discover descriptors from the executed query, not the live table's cached
+// schema. Projection names are literal aliases; only source paths use dots.
+function projectedBlobSources(
+  schema: Schema,
+  projection: [string, string][] | undefined,
+): BlobSource[] {
+  const sources: BlobSource[] = [];
+  for (const field of schema.fields) {
+    const source =
+      projection?.find(([output]) => output === field.name)?.[1] ?? field.name;
+    const visit = (child: Field, path: string[]) => {
+      if (isBlobField(child) || isBlobDescriptorField(child)) {
+        sources.push({
+          output: field.name,
+          path,
+          source: [source, ...path].join("."),
+        });
+      } else if (DataType.isStruct(child.type)) {
+        for (const nested of child.type.children) {
+          visit(nested, [...path, nested.name]);
+        }
+      }
+    };
+    visit(field, []);
+  }
+  return sources;
+}
+
 function withBinaryColumns(
   table: ArrowTable,
   replacements: Map<Field, (Buffer | null)[]>,
@@ -237,6 +272,9 @@ export interface QueryExecutionOptions {
 
   /**
    * Timeout for query execution in milliseconds
+   *
+   * The timeout also covers reading the results, so consuming them slowly can
+   * exceed it.
    */
   timeoutMs?: number;
 
@@ -251,11 +289,14 @@ export interface QueryExecutionOptions {
    *   called. All the bytes are held in memory.
    *
    * Selecting a parent struct or directly aliasing a blob or struct also returns
-   * bytes. Blobs inside lists keep their descriptors. Arbitrary projection
-   * expressions are not materialized as bytes.
+   * bytes, including through an `Expr` that only references a column, such as
+   * `col("image")`. Blobs inside lists keep their descriptors. Arbitrary
+   * projection expressions are not materialized as bytes.
    *
-   * The rows and the bytes come from the same table version. If the table
-   * changes while the query runs, the query runs again, up to three times.
+   * The rows and bytes come from the same snapshot. Remote queries require
+   * authoritative query version and snapshot identity headers, verified again
+   * by the blob response. Older servers can still return `"descriptions"`.
+   * Local queries retry up to three times if the table changes while they run.
    *
    * @example
    * ```ts
@@ -339,9 +380,20 @@ export class QueryBase<
     blobContext?: QueryBlobContext,
   ) {
     if (inner !== undefined) {
-      this.inner = inner;
+      this.setInner(
+        inner instanceof Promise ? inner : bindErrorTranslator(inner),
+      );
     }
     this.blobContext = blobContext;
+  }
+
+  private setInner(inner: NativeQueryType | Promise<NativeQueryType>): void {
+    this.inner = inner;
+    if (inner instanceof Promise) {
+      // Preparation can fail before a terminal call. Keep the original
+      // rejection available to that call without leaving it unhandled.
+      void inner.catch(() => undefined);
+    }
   }
 
   // call a function on the inner (either a promise or the actual object)
@@ -350,10 +402,13 @@ export class QueryBase<
    */
   protected doCall(fn: (inner: NativeQueryType) => void) {
     if (this.inner instanceof Promise) {
-      this.inner = this.inner.then((inner) => {
-        fn(inner);
-        return inner;
-      });
+      this.setInner(
+        this.inner.then((inner) => {
+          const bound = bindErrorTranslator(inner);
+          fn(bound);
+          return bound;
+        }),
+      );
     } else {
       fn(this.inner);
     }
@@ -382,34 +437,62 @@ export class QueryBase<
    * For example, you may not care about "a" or "b" but instead simply want "a + b".  This is often
    * seen in the SELECT clause of an SQL query (e.g. `SELECT a+b FROM my_table`).
    *
-   * To create dynamic columns you can pass in a Map<string, string>.  A column will be returned
-   * for each entry in the map.  The key provides the name of the column.  The value is
-   * an SQL string used to specify how the column is calculated.
+   * To create dynamic columns you can pass in a Map<string, string | Expr>.  A column will be
+   * returned for each entry in the map.  The key provides the name of the column.  The value is
+   * an SQL string or an `Expr` that specifies how the column is calculated.  An `Expr` built
+   * with `col` keeps the exact, case-sensitive column name.
    *
    * For example, an SQL query might state `SELECT a + b AS combined, c`.  The equivalent
-   * input to this method would be:
-   * @example
-   * new Map([["combined", "a + b"], ["c", "c"]])
+   * input to this method would be `new Map([["combined", "a + b"], ["c", "c"]])`.
    *
    * Columns will always be returned in the order given, even if that order is different than
    * the order used when adding the data.
    *
-   * Note that you can pass in a `Record<string, string>` (e.g. an object literal). This method
-   * uses `Object.entries` which should preserve the insertion order of the object.  However,
-   * object insertion order is easy to get wrong and `Map` is more foolproof.
+   * Note that you can pass in a `Record<string, string | Expr>` (e.g. an object literal). This
+   * method uses `Object.entries` which should preserve the insertion order of the object.
+   * However, object insertion order is easy to get wrong and `Map` is more foolproof.
+   *
+   * @example
+   * ```ts
+   * table.query().select(new Map([["combined", "a + b"], ["c", "c"]]));
+   * table.query().select({ id: "id", doubled: col("unitPrice").mul(2) });
+   * ```
    */
   select(
-    columns: string[] | Map<string, string> | Record<string, string> | string,
+    columns:
+      | string[]
+      | Map<string, string | Expr>
+      | Record<string, string | Expr>
+      | string,
   ): this {
     const selectColumns = (columnArray: string[]) => {
       this.doCall((inner: NativeQueryType) => {
         inner.selectColumns(columnArray);
       });
     };
-    const selectMapping = (columnTuples: [string, string][]) => {
+    const selectMapping = (entries: [string, string | Expr][]) => {
+      const columnTuples: [string, string][] = [];
+      const sources: [string, string][] = [];
+      for (const [name, value] of entries) {
+        if (value instanceof Expr) {
+          const sql = value.toSql();
+          columnTuples.push([name, sql]);
+          // toSql() quotes camelCase names and SQL keywords, so blobMode
+          // matches a bare column reference by its plain name instead.
+          sources.push([name, value.inner.columnName() ?? sql]);
+        } else if (typeof value === "string") {
+          columnTuples.push([name, value]);
+          sources.push([name, value]);
+        } else {
+          throw new TypeError(
+            `select() values must be SQL strings or Expr objects, got ${typeof value} for "${name}"`,
+          );
+        }
+      }
       this.doCall((inner: NativeQueryType) => {
         inner.select(columnTuples);
       });
+      return sources;
     };
 
     let projection: [string, string][];
@@ -420,11 +503,9 @@ export class QueryBase<
       selectColumns(columns);
       projection = columns.map((column) => [column, column]);
     } else if (columns instanceof Map) {
-      projection = Array.from(columns.entries());
-      selectMapping(projection);
+      projection = selectMapping(Array.from(columns.entries()));
     } else {
-      projection = Object.entries(columns);
-      selectMapping(projection);
+      projection = selectMapping(Object.entries(columns));
     }
     if (this.blobContext !== undefined) {
       this.blobContext = { ...this.blobContext, projection };
@@ -496,6 +577,34 @@ export class QueryBase<
     if (context === undefined) {
       return this.collect(options, false);
     }
+    if (!context.table.isNative()) {
+      // Request row IDs in the same query so newly added Blob columns can be
+      // fetched without rerunning the query against a different snapshot.
+      const addRowId = !context.withRowId;
+      const table = await this.collect(options, addRowId);
+      const sources = projectedBlobSources(table.schema, context.projection);
+      if (sources.length === 0) {
+        return addRowId
+          ? table.select(
+              table.schema.fields
+                .map((field) => field.name)
+                .filter((name) => name !== "_rowid"),
+            )
+          : table;
+      }
+      const version = table.schema.metadata.get("lancedb:query_version");
+      const identity = table.schema.metadata.get("lancedb:query_snapshot");
+      if (version === undefined || identity === undefined) {
+        throw new Error(
+          'blobMode "bytes" requires a trustworthy query snapshot: missing, invalid, or inconsistent x-lancedb-query-version or x-lancedb-query-snapshot. Upgrade every serving node, or use blobMode "descriptions".',
+        );
+      }
+      const snapshot = await context.table.querySnapshotWithIdentity(
+        version,
+        identity,
+      );
+      return readBlobBytes(table, sources, snapshot, addRowId);
+    }
     for (let attempt = 1; ; attempt++) {
       // The snapshot pins the bytes. The query runs on the live table, so an
       // unchanged version afterwards proves it read the snapshot's version.
@@ -530,10 +639,10 @@ export class QueryBase<
     for await (const batch of RecordBatchIterator(iterator)) {
       batches.push(batch);
     }
-    if (batches.length === 0) {
-      return tableFromIPC((await iterator).schema());
-    }
-    return new ArrowTable(batches);
+    // Read metadata from the executed stream, including empty results and
+    // query types whose individual batches do not carry the stream metadata.
+    const schema = tableFromIPC((await iterator).schema()).schema;
+    return new ArrowTable(schema, batches);
   }
 
   private blobBytesContext(
@@ -719,6 +828,9 @@ export class StandardQueryBase<
    * called then every valid row from the table will be returned.
    */
   limit(limit: number): this {
+    // The native side takes a u32; anything fractional or out of range would
+    // be silently truncated or wrapped by the N-API conversion.
+    validateU32Integer(limit, "limit");
     this.doCall((inner: NativeQueryType) => inner.limit(limit));
     return this;
   }
@@ -730,6 +842,16 @@ export class StandardQueryBase<
    */
   offset(offset: number): this {
     this.doCall((inner: NativeQueryType) => inner.offset(offset));
+    return this;
+  }
+
+  /**
+   * Require vector or full-text hits in rank order (the default).
+   * Set false when you only need the selected rows and scores. The engine
+   * may then return the hits in any order. Explicit sort keys take precedence.
+   */
+  orderedResults(ordered: boolean): this {
+    this.doCall((inner) => inner.orderedResults(ordered));
     return this;
   }
 
@@ -846,6 +968,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * or maximum settings can override their respective bounds.
    */
   nprobes(nprobes: number): VectorQuery {
+    validateNonNegativeInteger(nprobes, "nprobes");
     this.doVectorCall((inner) => inner.nprobes(nprobes));
 
     return this;
@@ -886,6 +1009,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * but will also increase latency.
    */
   minimumNprobes(minimumNprobes: number): VectorQuery {
+    validateNonNegativeInteger(minimumNprobes, "minimumNprobes");
     this.doVectorCall((inner) => inner.minimumNprobes(minimumNprobes));
     return this;
   }
@@ -900,6 +1024,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * potential false negatives.
    */
   maximumNprobes(maximumNprobes: number): VectorQuery {
+    validateNonNegativeInteger(maximumNprobes, "maximumNprobes");
     this.doVectorCall((inner) => inner.maximumNprobes(maximumNprobes));
     return this;
   }
@@ -927,6 +1052,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * also increase the latency of your query. The default value is 1.5*limit.
    */
   ef(ef: number): VectorQuery {
+    validateNonNegativeInteger(ef, "ef");
     this.doVectorCall((inner) => inner.ef(ef));
     return this;
   }
@@ -1017,6 +1143,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * distance between the query vector and the actual uncompressed vector.
    */
   refineFactor(refineFactor: number): VectorQuery {
+    validateNonNegativeInteger(refineFactor, "refineFactor");
     this.doVectorCall((inner) => inner.refineFactor(refineFactor));
     return this;
   }
@@ -1095,21 +1222,44 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
     }
   }
 
+  /** Apply a reranker to this vector or hybrid query. */
   rerank(reranker: Reranker): VectorQuery {
-    this.doVectorCall((inner) =>
-      inner.rerank(async (args) => {
-        const vecResults = await fromBufferToRecordBatch(args.vecResults);
-        const ftsResults = await fromBufferToRecordBatch(args.ftsResults);
-        const result = await reranker.rerankHybrid(
-          args.query,
-          vecResults as RecordBatch,
-          ftsResults as RecordBatch,
-        );
-
-        const buffer = fromRecordBatchToBuffer(result);
-        return buffer;
-      }),
-    );
+    this.doVectorCall((inner) => {
+      const rerankVector = reranker.rerankVector?.bind(reranker);
+      const outputSchema = reranker.outputSchema?.bind(reranker);
+      inner.rerank(
+        async (args) => {
+          const vecResults = await fromBufferToRecordBatch(args.vecResults);
+          const ftsResults = await fromBufferToRecordBatch(args.ftsResults);
+          const result = await reranker.rerankHybrid(
+            args.query,
+            vecResults as RecordBatch,
+            ftsResults as RecordBatch,
+          );
+          return fromRecordBatchToBuffer(result);
+        },
+        rerankVector
+          ? async (args) => {
+              const results = await fromBufferToRecordBatch(args.vecResults);
+              if (results === null) {
+                throw new Error(
+                  "Expected an Arrow record batch of vector results",
+                );
+              }
+              return fromRecordBatchToBuffer(
+                await rerankVector(args.query, results),
+              );
+            }
+          : undefined,
+        outputSchema
+          ? async (buffer) => {
+              const inputSchema = tableFromIPC(buffer).schema;
+              const result = await outputSchema(inputSchema);
+              return Buffer.from(tableToIPC(createEmptyTable(result), "file"));
+            }
+          : undefined,
+      );
+    });
 
     return this;
   }

@@ -72,14 +72,32 @@ export class MergeInsertBuilder {
   }
 
   /**
-   * Controls whether to use indexes for the merge operation.
+   * Controls the join and write strategy for the merge operation.
    *
-   * When set to `true` (the default), the operation will use an index if available
-   * on the join key for improved performance. When set to `false`, it forces a full
-   * table scan even if an index exists. This can be useful for benchmarking or when
-   * the query optimizer chooses a suboptimal path.
+   * When `true` (the default), the operation can use scalar indexes on the join
+   * keys when the operation supports the indexed path and all join keys have
+   * usable indexes. When a partial-column update actually takes this path, it
+   * patches the supplied non-key columns, rewriting those columns for every row
+   * in each fragment containing a match.
    *
-   * @param useIndex - Whether to use indices for the merge operation. Defaults to `true`.
+   * An indexed partial update preserves index coverage on the join keys, but indexes
+   * on the rewritten non-key columns, including vector indexes, lose coverage in the
+   * patched fragments. Newly written rows, including inserted rows and full-row
+   * replacements, are not covered by existing indexes until the indexes are
+   * optimized.
+   *
+   * When `false`, the operation performs a full-scan join and rewrites matched rows
+   * by deleting and appending them. This can also happen with `true`, for example
+   * when a join key lacks a usable index or a partial-column update includes a
+   * blob column. Any full-scan plan can materialize the entire target table on the
+   * hash-join build side and exhaust the server on large tables. The default flag
+   * alone is not a memory safeguard. Do not treat `false` as a general-purpose
+   * row-rewrite switch.
+   *
+   * See [How merge insert executes](https://docs.lancedb.com/ingestion/merge-insert#how-merge-insert-executes)
+   * for the performance and index-coverage tradeoffs.
+   *
+   * @param useIndex - Whether to allow index use for the merge. Defaults to `true`.
    */
   useIndex(useIndex: boolean): MergeInsertBuilder {
     return new MergeInsertBuilder(
@@ -127,6 +145,14 @@ export class MergeInsertBuilder {
     data: Data,
     execOptions?: Partial<WriteExecutionOptions>,
   ): Promise<MergeResult> {
+    if (
+      execOptions?.retries !== undefined &&
+      (!Number.isInteger(execOptions.retries) ||
+        execOptions.retries < 0 ||
+        execOptions.retries > 255)
+    ) {
+      throw new Error("retries must be an integer between 0 and 255");
+    }
     let schema: Schema;
     if (this.#schema instanceof Promise) {
       schema = await this.#schema;
@@ -140,7 +166,7 @@ export class MergeInsertBuilder {
     }
 
     const buffer = await fromDataToBuffer(data, undefined, schema);
-    return await this.#native.execute(buffer);
+    return await this.#native.execute(buffer, execOptions?.retries);
   }
 }
 
@@ -156,6 +182,24 @@ export interface WriteExecutionOptions {
    * first attempt will not be cancelled.
    *
    * When this is set, the timeout is enforced on all attempts, including the first.
+   * For remote tables this is sent as a server execution timeout. It does not
+   * extend HTTP read or proxy idle timeouts, or prove that a failed request did
+   * not commit.
    */
   timeoutMs?: number;
+
+  /**
+   * Override the remote retry budget for this execution only (an integer from
+   * 0 to 255). Use `execute(data, { retries: 0 })` to disable even retries after
+   * precommit conflicts (409) or rate limits (429). This does not change
+   * connection-wide/read budgets or local transaction conflict retries.
+   *
+   * By default, remote calls use the connection's `clientConfig.retryConfig`
+   * ({@link RetryConfig}). Its `statuses` (also set through
+   * `LANCE_CLIENT_RETRY_STATUSES`) selects candidates within the retry budget;
+   * it never permits replay of ambiguous merge outcomes. In particular, 502,
+   * ordinary 503, and 504 are never replayed, even if configured. Reconcile table
+   * contents before manually repeating a merge whose commit outcome is unknown.
+   */
+  retries?: number;
 }

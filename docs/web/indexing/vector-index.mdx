@@ -301,7 +301,9 @@ fallback and searches only indexed rows.
 **Operational checks**
 
 In the embedded library, use `optimize()` after appends or other writes to fold new rows into existing indexes.
-A deployment does this in the background, and `optimize()` is not available there.
+LanceDB Enterprise does this in the background. Its
+[manual `optimize()` path](/maintenance/compaction#enterprise-manual-compaction)
+submits compaction only and does not add unindexed rows to the vector index.
 </Info>
 #### Check Index Status
 
@@ -338,6 +340,18 @@ These fields are populated for LanceDB Embedded tables. In LanceDB Enterprise, `
 
 The `{column}_idx` suffix is the default naming convention. 
 Pass `name=...` to `create_index()` to override it. Once set, the custom name will be reflected in `list_indices()`, `index_stats(name)`, and `wait_for_index([name])`.
+
+{/*
+Draft for the Enterprise index-route safety fix (#5007). Publish this guidance
+after the SDK changes ship.
+
+Remote tables reject empty names, `.` and `..` in index operations to prevent
+URL path normalization. Existing indexes named `.` or `..` require
+server-side cleanup on managed tables, or a native connection with direct
+access to the dataset. Other existing names remain usable. On older Enterprise
+servers, index listings omit these unaddressable entries so they do not prevent
+listing or waiting for other indices.
+*/}
 
 <CodeGroup>
     <CodeBlock filename="Python" language="Python" icon="python">
