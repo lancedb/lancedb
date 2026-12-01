@@ -1970,7 +1970,7 @@ describe("remote connection", () => {
     ]);
   });
 
-  it("uses an explicit type and nested params for remote scalar plugin indexes", async () => {
+  it("sends distinct requests for NGram and scalar plugin indexes", async () => {
     const createIndexBodies: Record<string, unknown>[] = [];
 
     await withMockDatabase(
@@ -1984,6 +1984,7 @@ describe("remote connection", () => {
               schema: {
                 fields: [
                   { name: "id", type: { type: "int32" }, nullable: false },
+                  { name: "text", type: { type: "string" }, nullable: false },
                 ],
               },
             }),
@@ -2007,6 +2008,8 @@ describe("remote connection", () => {
       },
       async (db) => {
         const table = await db.openTable("t");
+        await table.createIndex("text", { config: Index.ngram() });
+        await table.createIndex("text", { config: Index.plugin("ngram") });
         await table.createIndex("id", { config: Index.plugin(" ZoneMap ") });
         await table.createIndex("id", {
           config: Index.plugin("bloomfilter", {
@@ -2024,6 +2027,10 @@ describe("remote connection", () => {
     );
 
     expect(createIndexBodies).toEqual([
+      // biome-ignore lint/style/useNamingConvention: wire format
+      { column: "text", index_type: "NGRAM" },
+      // biome-ignore lint/style/useNamingConvention: wire format
+      { column: "text", index_type: "PLUGIN", plugin_type: "NGRAM" },
       // biome-ignore lint/style/useNamingConvention: wire format
       { column: "id", index_type: "PLUGIN", plugin_type: "ZONEMAP" },
       {

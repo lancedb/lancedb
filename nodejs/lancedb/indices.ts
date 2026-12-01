@@ -967,6 +967,26 @@ export class Index {
   }
 
   /**
+   * Create an NGram index.
+   *
+   * An `NGram` index is a scalar index on a UTF-8 string column that accelerates
+   * substring filters such as `contains(col, 'needle')`, along with some `LIKE`
+   * and regular-expression predicates. It tokenizes values into overlapping
+   * character trigrams and narrows a scan to the rows that share the query's
+   * trigrams. The exact predicate is then evaluated on those candidates.
+   * Queries shorter than three characters fall back to a scan.
+   *
+   * @example
+   * ```ts
+   * await table.createIndex("text", { config: Index.ngram() });
+   * const rows = await table.query().where("contains(text, 'needle')").toArray();
+   * ```
+   */
+  static ngram() {
+    return new Index(LanceDbIndex.ngram());
+  }
+
+  /**
    * Create a scalar index of a type recognized by a registered database plugin.
    *
    * Use this for index types without a dedicated factory on `Index`.

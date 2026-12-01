@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use lancedb::index::Index as LanceDbIndex;
 use lancedb::index::scalar::{
-    BTreeIndexBuilder, BloomFilterIndexBuilder, FmIndexBuilder, FtsIndexBuilder,
+    BTreeIndexBuilder, BloomFilterIndexBuilder, FmIndexBuilder, FtsIndexBuilder, NGramIndexBuilder,
     PluginIndexBuilder, RTreeIndexBuilder, ZoneMapIndexBuilder,
 };
 use lancedb::index::vector::{
@@ -375,6 +375,14 @@ impl Index {
         Ok(Self {
             inner: Mutex::new(Some(LanceDbIndex::BloomFilter(opts))),
         })
+    }
+
+    /// Create an NGram index using the defaults in [`NGramIndexBuilder`].
+    #[napi(factory)]
+    pub fn ngram() -> Self {
+        Self {
+            inner: Mutex::new(Some(LanceDbIndex::NGram(NGramIndexBuilder::default()))),
+        }
     }
 
     #[napi(factory)]

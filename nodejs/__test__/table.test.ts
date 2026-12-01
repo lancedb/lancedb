@@ -1303,6 +1303,33 @@ describe("When creating an index", () => {
     expect(indices2.length).toBe(0);
   });
 
+  it.each([
+    ["Index.ngram()", () => Index.ngram()],
+    ['Index.plugin("ngram")', () => Index.plugin("ngram")],
+  ])("uses an NGram index for substring search via %s", async (_, config) => {
+    const db = await connect(tmpDir.name);
+    const ngramTable = await db.createTable("ngram_table", [
+      { id: 0, text: "abcd" },
+      // Contains both trigrams but fails the exact substring predicate.
+      { id: 1, text: "abcXbcd" },
+      { id: 2, text: "prefix abcd suffix" },
+      { id: 3, text: "unrelated" },
+    ]);
+    await ngramTable.createIndex("text", { config: config() });
+
+    const indices = await ngramTable.listIndices();
+    expect(indices).toEqual([
+      expect.objectContaining({ indexType: "NGram", columns: ["text"] }),
+    ]);
+    const stats = await ngramTable.indexStats(indices[0].name);
+    expect(stats?.numIndexedRows).toBe(4);
+
+    const query = ngramTable.query().where("contains(text, 'abcd')");
+    expect(await query.explainPlan(true)).toContain("ScalarIndexQuery");
+    const rows = await query.toArray();
+    expect(rows.map((row) => row.id).sort((a, b) => a - b)).toEqual([0, 2]);
+  });
+
   it("should preserve canonical nested field paths across index lifecycle", async () => {
     const db = await connect(tmpDir.name);
     const nestedSchema = new Schema([
