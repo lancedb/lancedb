@@ -1,0 +1,81 @@
+name: Windows SMB validation for issue 2623
+on:
+  push:
+    branches: [t3/ci-2623-unc-*]
+permissions:
+  contents: read
+jobs:
+  unc:
+    runs-on: windows-latest
+    timeout-minutes: 75
+    env:
+      PIP_EXTRA_INDEX_URL: https://pypi.fury.io/lance-format/ https://pypi.fury.io/lancedb/
+      SDK_SHA: c3f005f7ffda207523ce8a9c109d066d07bffda4
+    steps:
+      - uses: actions/checkout@v6
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Check out exact SDK source
+        shell: pwsh
+        run: |
+          Move-Item ci/unc_probe_2623.py "$env:RUNNER_TEMP/unc_probe_2623.py"
+          git fetch --no-tags https://github.com/lancedb/lancedb.git $env:SDK_SHA
+          if ($LASTEXITCODE -ne 0) { throw 'SDK fetch failed' }
+          git checkout --detach --force $env:SDK_SHA
+          if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD) -ne $env:SDK_SHA) { throw 'Wrong SDK SHA' }
+          git status --porcelain
+          git log -1 --format='%H %s'
+          Select-String -Path Cargo.lock -Pattern '^name = "lance"$' -Context 0,2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - uses: ./.github/workflows/build_windows_wheel
+        with:
+          python-minor-version: "13"
+          args: --profile ci --locked
+      - name: Install SDK from exact source
+        shell: pwsh
+        run: |
+          $wheel = @(Get-ChildItem target/wheels/lancedb-*.whl)
+          if ($wheel.Count -ne 1) { throw 'Expected exactly one wheel' }
+          Get-FileHash $wheel[0].FullName -Algorithm SHA256 | Format-List
+          python -m pip install $wheel[0].FullName
+      - name: Exercise Windows SMB paths
+        shell: pwsh
+        run: |
+          $name = "lancedb2623_" + [guid]::NewGuid().ToString('N').Substring(0, 10)
+          $root = Join-Path $env:RUNNER_TEMP $name
+          $share = "\\$env:COMPUTERNAME\$name"
+          $principal = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+          $mapped = $false
+          try {
+            New-Item -Path $root -ItemType Directory | Out-Null
+            Start-Service LanmanServer
+            New-SmbShare -Name $name -Path $root -FullAccess $principal | Format-List Name, Path
+            Set-Content -LiteralPath "$share\preflight.txt" -Value 'smb-ok'
+            if ((Get-Content -LiteralPath "$root\preflight.txt") -ne 'smb-ok') { throw 'SMB preflight failed' }
+            Get-SmbConnection | Where-Object ShareName -eq $name | Format-List ServerName, ShareName, Dialect
+            try {
+              New-SmbMapping -LocalPath 'Z:' -RemotePath $share -Persistent $false | Out-Null
+              $mapped = $true
+              if ((Get-Content -LiteralPath 'Z:\preflight.txt') -ne 'smb-ok') { throw 'Mapped drive preflight failed' }
+              $env:UNC_MAPPED = 'Z:\'
+            } catch {
+              Write-Warning "Mapped drive unavailable: $_"
+            }
+            Remove-Item -LiteralPath "$root\preflight.txt"
+            $env:UNC_SHARE = $share
+            $env:UNC_PHYSICAL = $root
+            $env:UNC_RESULTS = "$env:RUNNER_TEMP/unc-2623-results.json"
+            python "$env:RUNNER_TEMP/unc_probe_2623.py"
+            if ($LASTEXITCODE -ne 0) { throw "UNC SDK cases failed ($LASTEXITCODE)" }
+          } finally {
+            if ($mapped) { Remove-SmbMapping -LocalPath 'Z:' -Force }
+            if (Get-SmbShare -Name $name -ErrorAction SilentlyContinue) { Remove-SmbShare -Name $name -Force }
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Force -Recurse }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: unc-2623-results
+          path: ${{ runner.temp }}/unc-2623-results.json
