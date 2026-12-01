@@ -101,6 +101,38 @@ AnalyzeExec verbose=true, metrics=[]
 
 ***
 
+### approxMode()
+
+```ts
+approxMode(approxMode): VectorQuery
+```
+
+Set the speed / accuracy tradeoff to use for approximate search
+
+This currently affects RQ-quantized indexes, such as IVF_RQ, and
+prefiltered search on HNSW indexes, where "fast" enables the ACORN
+traversal. Other index types ignore this setting.
+
+"fast" favors lower latency and may reduce recall, "normal" (the default)
+uses the index's default balance, and "accurate" favors higher recall and
+may increase latency.
+
+#### Parameters
+
+* **approxMode**: `"fast"` \| `"normal"` \| `"accurate"`
+
+#### Returns
+
+[`VectorQuery`](VectorQuery.md)
+
+#### Example
+
+```ts
+table.vectorSearch([0.1, 0.2]).approxMode("fast").limit(10);
+```
+
+***
+
 ### bypassVectorIndex()
 
 ```ts
@@ -529,6 +561,30 @@ This query builder.
 
 ***
 
+### orderedResults()
+
+```ts
+orderedResults(ordered): this
+```
+
+Require vector or full-text hits in rank order (the default).
+Set false when you only need the selected rows and scores. The engine
+may then return the hits in any order. Explicit sort keys take precedence.
+
+#### Parameters
+
+* **ordered**: `boolean`
+
+#### Returns
+
+`this`
+
+#### Inherited from
+
+`StandardQueryBase.orderedResults`
+
+***
+
 ### outputSchema()
 
 ```ts
@@ -636,6 +692,8 @@ distance between the query vector and the actual uncompressed vector.
 rerank(reranker): VectorQuery
 ```
 
+Apply a reranker to this vector or hybrid query.
+
 #### Parameters
 
 * **reranker**: [`Reranker`](../namespaces/rerankers/interfaces/Reranker.md)
@@ -654,12 +712,17 @@ searchEffort(searchEffort): VectorQuery
 
 Set the initial IVF search effort to a finite value in [0, 1].
 
+Efforts 0.1 and 0.25 target empirical mean partition-routing recall of
+80% and 90% for L2, cosine and dot through k=100000. The probe budget
+adapts to the metric and k. Hamming and larger k remain uncalibrated;
+100000 is not an API limit. Remote queries also require server support.
+
 The default, null, uses Auto (internally 0.5). Zero starts at the caller
 minimum; one searches all partitions within the caller maximum. Later
 probing may continue when too few candidates are found.
 Any explicit effort, including 0.5, overrides nprobes in either call order.
 Explicit minimum and maximum bounds still apply. This is not a recall
-guarantee and does not change refinement or HNSW ef. The MemWAL LSM
+guarantee and does not change refinement or HNSW ef. The RTE LSM
 scanner does not yet support this option.
 
 #### Parameters
@@ -697,16 +760,24 @@ You can also use this method to create new "dynamic" columns based on your exist
 For example, you may not care about "a" or "b" but instead simply want "a + b".  This is often
 seen in the SELECT clause of an SQL query (e.g. `SELECT a+b FROM my_table`).
 
-To create dynamic columns you can pass in a Map<string, string>.  A column will be returned
-for each entry in the map.  The key provides the name of the column.  The value is
-an SQL string used to specify how the column is calculated.
+To create dynamic columns you can pass in a Map<string, string | Expr>.  A column will be
+returned for each entry in the map.  The key provides the name of the column.  The value is
+an SQL string or an `Expr` that specifies how the column is calculated.  An `Expr` built
+with `col` keeps the exact, case-sensitive column name.
 
 For example, an SQL query might state `SELECT a + b AS combined, c`.  The equivalent
-input to this method would be:
+input to this method would be `new Map([["combined", "a + b"], ["c", "c"]])`.
+
+Columns will always be returned in the order given, even if that order is different than
+the order used when adding the data.
+
+Note that you can pass in a `Record<string, string | Expr>` (e.g. an object literal). This
+method uses `Object.entries` which should preserve the insertion order of the object.
+However, object insertion order is easy to get wrong and `Map` is more foolproof.
 
 #### Parameters
 
-* **columns**: `string` \| `string`[] \| `Map`&lt;`string`, `string`&gt; \| `Record`&lt;`string`, `string`&gt;
+* **columns**: `string` \| `string`[] \| `Map`&lt;`string`, `string` \| [`Expr`](Expr.md)&gt; \| `Record`&lt;`string`, `string` \| [`Expr`](Expr.md)&gt;
 
 #### Returns
 
@@ -715,14 +786,8 @@ input to this method would be:
 #### Example
 
 ```ts
-new Map([["combined", "a + b"], ["c", "c"]])
-
-Columns will always be returned in the order given, even if that order is different than
-the order used when adding the data.
-
-Note that you can pass in a `Record<string, string>` (e.g. an object literal). This method
-uses `Object.entries` which should preserve the insertion order of the object.  However,
-object insertion order is easy to get wrong and `Map` is more foolproof.
+table.query().select(new Map([["combined", "a + b"], ["c", "c"]]));
+table.query().select({ id: "id", doubled: col("unitPrice").mul(2) });
 ```
 
 #### Inherited from
@@ -781,16 +846,16 @@ Empty results retain the query's output schema.
 
 ***
 
-### useMemWal()
+### useRTE()
 
 ```ts
-useMemWal(enable): this
+useRTE(enable): this
 ```
 
-Control MemWAL read routing for this query.
+Control RTE read routing for this query.
 
-By default (unset), when the table carries a MemWAL write spec (see
-[Table#enableMemWal](Table.md#enablememwal)), reads are routed through the LSM scanner so
+By default (unset), when the table carries an RTE write spec (see
+[Table#enableRTE](Table.md#enablerte)), reads are routed through the LSM scanner so
 they also return data written via the `mergeInsert` LSM path that has not yet
 been compacted into the base table (the active/frozen in-memory memtables and
 the SSTables), deduplicated by primary key; a table without a spec
@@ -800,12 +865,12 @@ reads the base table.
 
 * **enable**: `boolean`
     `true` forces the LSM scanner and errors if the table has no
-    MemWAL write spec. `false` bypasses the MemWAL and reads the base table only,
+    RTE write spec. `false` bypasses the RTE and reads the base table only,
     even when a spec is present.
     Note: the LSM scanner does not support every query shape (e.g. reranking,
-    hybrid search, `orderBy`). On a MemWAL table those shapes error unless
-    `useMemWal(false)` is set, because a base-only read would silently exclude
-    un-compacted MemWAL data.
+    hybrid search, `orderBy`). On an RTE table those shapes error unless
+    `useRTE(false)` is set, because a base-only read would silently exclude
+    un-compacted RTE data.
 
 #### Returns
 
@@ -813,7 +878,7 @@ reads the base table.
 
 #### Inherited from
 
-`StandardQueryBase.useMemWal`
+`StandardQueryBase.useRTE`
 
 ***
 
@@ -825,29 +890,34 @@ where(predicate): this
 
 A filter statement to be applied to this query.
 
-The filter should be supplied as an SQL query string.  For example:
+The filter may be an SQL query string or an expression built with `col`,
+which preserves case-sensitive column names. For example:
 
 #### Parameters
 
-* **predicate**: `string`
+* **predicate**: `string` \| [`Expr`](Expr.md)
 
 #### Returns
 
 `this`
 
-#### Example
+#### Examples
 
 ```ts
 x > 10
 y > 0 AND y < 100
 x > 5 OR y = 'test'
+```
+
+```ts
+table.query().where(col("firstName").eq("Alice"));
+```
 
 Filtering performance can often be improved by creating a scalar index
 on the filter column(s).
 
 Calling this multiple times combines the filters with a logical AND rather
 than replacing the previous filter.
-```
 
 #### Inherited from
 

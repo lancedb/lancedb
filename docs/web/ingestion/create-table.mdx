@@ -5,10 +5,8 @@ description: "Create a table from records or a schema and choose input formats."
 icon: table
 keywords: ["create table", "ingest", "arrow", "pandas", "polars", "pydantic", "schema"]
 availability:
-  oss: available
+  embedded: available
   enterprise: available
-  summary: >-
-    Create and open tables in OSS and Enterprise.
 ---
 
 import {
@@ -57,14 +55,11 @@ values, and set the size of your vectors.
 
 ## Create a table with data {#create-a-table-with-data}
 
-The Python input examples below are complete programs. Install `lancedb` and
-any additional libraries imported by the example, save one as a Python file,
-and run it. Each uses its own temporary local database.
-
-The TypeScript and Rust blocks illustrate the corresponding input formats.
-For a complete connection-to-result program in either language, expand
-[the write workflow](#complete-example). Table names follow the
-[naming rules](/basics/naming).
+The Python, TypeScript and Rust blocks below illustrate the corresponding
+input formats; each assumes a `db` connection already open, as in
+[Connect to LanceDB](/basics/catalog). For a complete connection-to-result
+program, expand [the write workflow](#complete-example). Table names
+follow the [naming rules](/basics/naming).
 
 ### From list of objects {#from-list-of-objects}
 
@@ -146,11 +141,14 @@ You can define a custom Arrow schema for the table. This is useful when you want
 An explicit schema also determines which columns accept missing values (`null`). If later writes omit a
 non-nullable column, or provide actual nulls for it, ingestion fails; nullable columns can be
 omitted or written with null values. Without an explicit schema, Python infers list-like vector
-values as fixed-size `float32` vector fields from the observed dimension.
+values as fixed-size `float32` vector fields from the observed dimension. For images, audio, video, or
+other binary columns whose payloads should load on demand, declare a [blob column](/management/table#multimodal-blob-v2) in the schema.
 
-For Python ingest, malformed vector values fail by default. If you expect occasional wrong-length,
-null, or NaN vectors, choose an `on_bad_vectors` policy: `"drop"` removes those rows, `"fill"` writes
-`fill_value`, and `"null"` writes nulls.
+For Python ingestion, malformed vectors fail by default (`on_bad_vectors="error"`). This includes
+vectors with incorrect sizes, NaNs, or null components, including pandas NaNs converted to Arrow
+nulls. Use `"drop"` to remove affected rows, or `"null"` to replace affected vectors with nulls.
+Use `"fill"` to replace NaN or null components with `fill_value` while preserving valid components.
+This also pads short vectors with `fill_value` and truncates long vectors to the expected dimension.
 
 ### From an Arrow Table {#from-an-arrow-table}
 You can also create LanceDB tables directly from Arrow tables.
@@ -348,7 +346,7 @@ Use the `drop_table()` method on the database to remove a table.
 
 Dropping a table removes the table object. Deleting rows keeps the table and
 changes its contents; retained versions and cleanup are described in
-[Cleanup](/maintenance/cleanup).
+[Garbage Collection](/maintenance/cleanup).
 On a local database, dropping a table that does not exist raises an error; in
 Python, pass `ignore_missing=True` to suppress it. A deployment may report
 success instead, depending on how it stores its catalog, so do not rely on the
@@ -368,7 +366,7 @@ prints the result, and removes its temporary data when finished.
   `python ingestion.py`.
 - **TypeScript:** install `@lancedb/lancedb`, save the code as `ingestion.mts`,
   and run `node ingestion.mts` with Node.js 22.18 or later.
-- **Rust:** download the [complete Rust project](/static/code/ingestion-rust.zip),
+- **Rust:** download the [complete Rust project](https://raw.githubusercontent.com/lancedb/lancedb/2af85bea8999c8cd23ec01ff62ba110c54652c10/docs/web/static/code/ingestion-rust.zip),
   extract it, and run `cargo run --locked`. It includes `src/main.rs`, the Cargo
   manifest and a lockfile for the example's dependencies. The code is shown below.
 

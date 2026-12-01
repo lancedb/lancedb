@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::{future::Future, time::Duration};
@@ -17,12 +18,15 @@ use arrow_schema::{DataType, SchemaRef};
 use datafusion_common::{DataFusionError, Result as DataFusionResult};
 use datafusion_execution::TaskContext;
 use datafusion_expr::{Expr, col, lit};
-use datafusion_physical_expr::{EquivalenceProperties, Partitioning};
+use datafusion_physical_expr::{
+    EquivalenceProperties, Partitioning, expressions::col as physical_col,
+};
 use datafusion_physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
     coalesce_partitions::CoalescePartitionsExec,
     execution_plan::{Boundedness, EmissionType},
     limit::GlobalLimitExec,
+    projection::ProjectionExec,
     stream::RecordBatchStreamAdapter,
 };
 use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt, stream, try_join};
@@ -30,17 +34,21 @@ use half::f16;
 /// Re-export Lance ColumnOrdering type for use in query ordering
 pub use lance::dataset::scanner::ColumnOrdering;
 use lance::dataset::{ROW_ID, scanner::DatasetRecordBatchStream};
-use lance_arrow::RecordBatchExt;
+use lance::index::vector::utils::get_vector_type;
+use lance_arrow::{RecordBatchExt, SchemaExt};
 use lance_datafusion::exec::{execute_plan, format_plan as format_analyzed_plan};
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::SCORE_COL;
 use lance_index::vector::DIST_COL;
 
+use crate::database::Database;
 use crate::error::{Error, Result};
 use crate::rerankers::rrf::RRFReranker;
-use crate::rerankers::{NormalizeMethod, Reranker, check_reranker_result};
-use crate::table::BaseTable;
-use crate::utils::{MaxBatchLengthStream, TimeoutStream};
+use crate::rerankers::{
+    NormalizeMethod, RELEVANCE_SCORE, Reranker, check_reranker_result, relevance_score_field,
+};
+use crate::table::{BaseTable, NativeTableExt};
+use crate::utils::{MaxBatchLengthStream, TimeoutStream, default_vector_column};
 use crate::{ApproxMode, DistanceType};
 use crate::{
     arrow::{SendableRecordBatchStream, SimpleRecordBatchStream},
@@ -419,6 +427,10 @@ pub trait QueryBase {
     /// Identifiers may be delimited with SQL-standard double quotes or
     /// backticks. String literals must use single quotes.
     ///
+    /// Embedded prefilters support positive `IN (SELECT ...)` predicates
+    /// alone or combined with other conditions using `AND`. Use unqualified
+    /// table names in the same namespace inside the subquery.
+    ///
     /// Filtering performance can often be improved by creating a scalar index
     /// on the filter column(s).
     ///
@@ -444,8 +456,8 @@ pub trait QueryBase {
     /// # }
     /// ```
     ///
-    /// Note: Expression filters are not supported for remote/server-side queries.
-    /// Use [`QueryBase::only_if`] with SQL strings for remote tables.
+    /// Note: Expression filters are not supported for LanceDB Enterprise queries.
+    /// Use [`QueryBase::only_if`] with SQL strings in LanceDB Enterprise.
     ///
     /// Calling this multiple times combines the expressions with a logical AND
     /// rather than replacing the previous filter.
@@ -531,7 +543,26 @@ pub trait QueryBase {
 
     /// Rerank the results using the specified reranker.
     ///
-    /// This is currently only supported for Hybrid Search.
+    /// Vector, full-text, and hybrid queries each invoke their corresponding
+    /// [`Reranker`] method. A vector query must produce one ranked list.
+    /// Independent vector queries batched into one request are unsupported.
+    /// Reranking a single list uses the requested projection, including row IDs
+    /// when selected. Use [`ExecutableQuery::execute`] to collect candidates
+    /// and apply the reranker.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use lancedb::{Table, Result, query::{ExecutableQuery, QueryBase}};
+    /// use lancedb::rerankers::rrf::RRFReranker;
+    ///
+    /// async fn search(table: &Table) -> Result<()> {
+    ///     let _results = table.vector_search(&[1.0_f32, 2.0])?
+    ///         .limit(10)
+    ///         .rerank(Arc::new(RRFReranker::default()))
+    ///         .execute().await?;
+    ///     Ok(())
+    /// }
+    /// ```
     fn rerank(self, reranker: Arc<dyn Reranker>) -> Self;
 
     /// The method to normalize the scores. Can be "rank" or "Score". If "Rank",
@@ -539,30 +570,46 @@ pub trait QueryBase {
     /// scores are normalized directly.
     fn norm(self, norm: NormalizeMethod) -> Self;
 
+    /// Control whether vector and full-text search results must be returned in rank order.
+    ///
+    /// The default is true. With false, the same selected rows and scores may be
+    /// delivered in any order. Explicit ordering and rank-dependent operations,
+    /// including pagination and hybrid fusion, take precedence.
+    ///
+    /// For example, use `table.vector_search(&[1.0_f32, 2.0])?.ordered_results(false)`
+    /// when processing every hit without consuming the ranking.
+    fn ordered_results(mut self, ordered: bool) -> Self
+    where
+        Self: HasQuery + Sized,
+    {
+        self.mut_query().ordered_results = ordered;
+        self
+    }
+
     /// Sort the results by the specified column(s).
     ///
     /// This allows ordering query results by one or more columns in either ascending or descending order.
     fn order_by(self, ordering: Option<Vec<ColumnOrdering>>) -> Self;
 
-    /// Control MemWAL read routing for this query.
+    /// Control RTE read routing for this query.
     ///
-    /// By default (unset), when the table carries a MemWAL write spec (see
-    /// [`crate::Table::enable_memwal`]), reads are routed through the LSM
+    /// By default (unset), when the table carries an RTE write spec (see
+    /// [`crate::Table::enable_rte`]), reads are routed through the LSM
     /// scanner so they also return data written via the `merge_insert` LSM path
     /// that has not yet been compacted into the base table (active/frozen
     /// memtables and SSTables); a table without a spec reads the base
     /// table.
     ///
-    /// - `use_memwal(true)` forces MemWAL routing and errors if the table has no
-    ///   MemWAL write spec.
-    /// - `use_memwal(false)` bypasses the MemWAL and reads the base table only,
+    /// - `use_rte(true)` forces RTE routing and errors if the table has no
+    ///   RTE write spec.
+    /// - `use_rte(false)` bypasses the RTE and reads the base table only,
     ///   even when a spec is present.
     ///
     /// Note: the LSM scanner does not support every query shape (e.g. reranking,
-    /// hybrid search, `order_by`). On a MemWAL table those shapes error unless
-    /// `use_memwal(false)` is set, because a base-only read would silently
-    /// exclude un-compacted MemWAL data.
-    fn use_memwal(self, enable: bool) -> Self;
+    /// hybrid search, `order_by`). On an RTE table those shapes error unless
+    /// `use_rte(false)` is set, because a base-only read would silently
+    /// exclude un-compacted RTE data.
+    fn use_rte(self, enable: bool) -> Self;
 }
 
 pub trait HasQuery {
@@ -610,6 +657,7 @@ impl<T: HasQuery> QueryBase for T {
     }
 
     fn postfilter(mut self) -> Self {
+        self.mut_query().prepared_subquery = None;
         self.mut_query().prefilter = false;
         self
     }
@@ -634,8 +682,8 @@ impl<T: HasQuery> QueryBase for T {
         self
     }
 
-    fn use_memwal(mut self, enable: bool) -> Self {
-        self.mut_query().use_memwal = Some(enable);
+    fn use_rte(mut self, enable: bool) -> Self {
+        self.mut_query().use_rte = Some(enable);
         self
     }
 }
@@ -658,6 +706,10 @@ pub struct QueryExecutionOptions {
     /// By default, this is 1024
     pub max_batch_length: u32,
     /// Max duration to wait for the query to execute before timing out.
+    ///
+    /// The timeout also covers reading the results, so a caller that consumes
+    /// the stream slowly can exceed it. For a remote table it counts from when
+    /// the query is sent, and the server is given the same timeout.
     pub timeout: Option<Duration>,
     /// How distributed worker metrics should be displayed by
     /// [`ExecutableQuery::analyze_plan`].
@@ -699,6 +751,7 @@ pub enum AnalyzePlanDistributedMetrics {
 }
 
 impl AnalyzePlanDistributedMetrics {
+    #[cfg(feature = "remote")]
     pub(crate) fn as_query_param(self) -> &'static str {
         match self {
             Self::Aggregate => "aggregate",
@@ -735,14 +788,25 @@ pub trait ExecutableQuery {
     /// an Stream of Arrow [`arrow_array::RecordBatch`] (and you can also independently
     /// access the [`arrow_schema::Schema`] without polling the stream).
     ///
-    /// Note: The size of the returned batches and the order of individual rows is
-    /// not deterministic.
+    /// Note: The size of the returned batches is not deterministic. Row order
+    /// depends on the query shape: an ordinary unfiltered base-only scan of a
+    /// fixed table version in Embedded returns manifest order unless
+    /// [`Query::scan_in_order`] is set to `false` or a nonempty
+    /// [`QueryBase::order_by`] adds a sort. RTE
+    /// tables scan the LSM by default; use `use_rte(false)` for the base-only
+    /// guarantee. Ranked searches return rank order, while Enterprise and
+    /// namespace-pushed scans have no order guarantee.
     ///
     /// LanceDb will use many threads to calculate results and, when
     /// the result set is large, multiple batches will be processed at one time.
     /// This readahead is limited however and backpressure will be applied if this
     /// stream is consumed slowly (this constrains the maximum memory used by a
     /// single query.
+    ///
+    /// A remote table decodes batches as they arrive when the server streams
+    /// query results. If the response stops partway, the stream ends with
+    /// `Error::ResponseInterrupted`. The batches already returned are valid but
+    /// incomplete, and the query is not retried.
     ///
     /// For simpler access or row-based access we recommend creating extension traits
     /// to convert Arrow data into your internal data model.
@@ -850,6 +914,18 @@ pub struct QueryRequest {
     #[doc(hidden)]
     pub take_offsets: Option<Vec<u64>>,
 
+    /// Row IDs whose requested order and multiplicity are restored after lookup.
+    /// This is client-side metadata, not part of the remote query protocol.
+    #[doc(hidden)]
+    pub take_row_ids: Option<Vec<u64>>,
+
+    /// Restore `take_offsets` occurrences in the exact requested input order.
+    ///
+    /// This is client-side execution metadata and is not sent to remote
+    /// services. It cannot be combined with an explicit `order_by`.
+    #[doc(hidden)]
+    pub preserve_order: bool,
+
     /// Apply filter to the returned rows.
     pub filter: Option<QueryFilter>,
 
@@ -859,6 +935,12 @@ pub struct QueryRequest {
     /// because the builder methods that set filters return `Self` rather than a
     /// `Result`.
     pub(crate) filter_error: Option<String>,
+
+    /// Resolves tables referenced by Embedded SQL query filters.
+    pub(crate) database: Option<QueryDatabase>,
+
+    /// Per-execution eligibility plan and snapshot shared by the two hybrid legs.
+    pub(crate) prepared_subquery: Option<Arc<crate::table::query::PreparedSubquery>>,
 
     /// Perform a full text search on the table.
     pub full_text_search: Option<FullTextSearchQuery>,
@@ -898,19 +980,37 @@ pub struct QueryRequest {
     /// This allows ordering query results by one or more columns in either ascending or descending order.
     pub order_by: Option<Vec<ColumnOrdering>>,
 
-    /// Controls MemWAL read routing. When unset (the default), a query against a
-    /// table that carries a MemWAL write spec (see
-    /// [`crate::Table::enable_memwal`]) is routed through the LSM scanner so
+    /// Require rank order when delivering search results. Defaults to true.
+    pub ordered_results: bool,
+
+    /// Require (`Some(true)`), allow (`Some(false)`), or leave unchanged (`None`)
+    /// the scan order. See [`Query::scan_in_order`] for the contract and its
+    /// boundaries.
+    pub scan_in_order: Option<bool>,
+
+    /// Controls RTE read routing. When unset (the default), a query against a
+    /// table that carries an RTE write spec (see
+    /// [`crate::Table::enable_rte`]) is routed through the LSM scanner so
     /// it also sees data written via the `merge_insert` LSM path that has not yet
     /// been compacted into the base table — the active and frozen in-memory
     /// memtables and the SSTables, deduplicated by primary key
     /// against the base table (newest generation wins); a table without a spec
     /// reads the base table.
     ///
-    /// - `Some(true)` forces MemWAL routing and errors if the table has no MemWAL
+    /// - `Some(true)` forces RTE routing and errors if the table has no RTE
     ///   write spec.
-    /// - `Some(false)` reads only the base table, bypassing the MemWAL.
-    pub use_memwal: Option<bool>,
+    /// - `Some(false)` reads only the base table, bypassing the RTE.
+    pub use_rte: Option<bool>,
+}
+
+#[derive(Clone)]
+pub(crate) struct QueryDatabase(pub(crate) Arc<dyn Database>);
+
+impl fmt::Debug for QueryDatabase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Connection options may contain credentials.
+        f.debug_struct("QueryDatabase").finish_non_exhaustive()
+    }
 }
 
 impl Default for QueryRequest {
@@ -919,8 +1019,12 @@ impl Default for QueryRequest {
             limit: None,
             offset: None,
             take_offsets: None,
+            take_row_ids: None,
+            preserve_order: false,
             filter: None,
             filter_error: None,
+            database: None,
+            prepared_subquery: None,
             full_text_search: None,
             select: Select::All,
             fast_search: false,
@@ -930,18 +1034,25 @@ impl Default for QueryRequest {
             norm: None,
             disable_scoring_autoprojection: false,
             order_by: None,
-            use_memwal: None,
+            ordered_results: true,
+            scan_in_order: None,
+            use_rte: None,
         }
     }
 }
 
 impl QueryRequest {
+    pub(crate) fn has_take(&self) -> bool {
+        self.take_offsets.is_some() || self.take_row_ids.is_some()
+    }
+
     /// Add a filter, combining it with any existing filter using a logical AND.
     ///
     /// If the new filter cannot be combined with the existing one (because they
     /// use different representations) the error is recorded and surfaced later
     /// by [`Self::check_filter`].
     pub(crate) fn add_filter(&mut self, new: QueryFilter) {
+        self.prepared_subquery = None;
         let new = match new {
             QueryFilter::Sql(filter) => match crate::expr::canonicalize_sql_predicate(&filter) {
                 Ok(filter) => QueryFilter::Sql(filter),
@@ -1007,11 +1118,74 @@ impl Query {
         }
     }
 
+    pub(crate) fn with_database(mut self, database: Option<Arc<dyn Database>>) -> Self {
+        self.request.database = database.map(QueryDatabase);
+        self
+    }
+
     /// Helper method to convert the query to a VectorQuery with a `query_vector`
     /// of None.  This retrofits to some existing inner paths that work with a
     /// single query object for both vector and plain queries.
     pub(crate) fn into_vector(self) -> VectorQuery {
         VectorQuery::new(self)
+    }
+
+    /// Require the results to follow storage order instead of allowing an
+    /// unordered scan.
+    ///
+    /// An unfiltered plain base-only scan of an Embedded table, pinned to one
+    /// dataset version, returns rows in that version's manifest order:
+    /// fragments in manifest order, then rows in fragment order. Ordinary
+    /// unfiltered base-only scans already use Lance's ordered scan by default,
+    /// so leaving this unset preserves that behavior. RTE tables scan the LSM
+    /// by default and do not provide this guarantee unless `use_rte(false)`
+    /// selects the base table. Use `true` when a caller assigns meaning to row
+    /// positions and must fail instead of silently receiving a different order.
+    ///
+    /// Explicit `true` also disables scalar-index filter planning. Legacy
+    /// scalar-index plans can materialize index rows in a different sequence,
+    /// so filters are evaluated over the manifest-ordered scan instead. Default
+    /// filtered scans can still use those plans and may not preserve manifest
+    /// order. The filter result is unchanged, but the scan can read more data.
+    ///
+    /// Leaving this unset preserves the backend default. In particular, a
+    /// namespace-backed native table configured for `QueryTable` pushdown may
+    /// not preserve order because the request has no order field; request
+    /// `true` to execute against Embedded storage.
+    ///
+    /// The order is fixed only for the dataset version being scanned.
+    /// Compaction, updates, or opening a newer version can change it, so pin a
+    /// version when positions must remain stable across executions. A latest
+    /// handle can also observe a different version between two executions.
+    ///
+    /// - `true` requires manifest order without adding a sort. A nonempty
+    ///   [`QueryBase::order_by`], take query, vector, full-text, hybrid, or
+    ///   reranked query conflicts with storage order and fails with
+    ///   [`Error::InvalidInput`].
+    ///   Enterprise tables and RTE/LSM reads fail with [`Error::NotSupported`]
+    ///   because they cannot uphold the requirement; set `use_rte(false)` to
+    ///   read the RTE base table in storage order. Namespace-backed native
+    ///   tables execute against Embedded storage instead of using `QueryTable`
+    ///   pushdown, which has no order field, and fail if that storage cannot be
+    ///   read.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use lancedb::query::ExecutableQuery;
+    /// # async fn example(table: &lancedb::Table) -> lancedb::Result<()> {
+    /// let rows = table.query().scan_in_order(true).execute().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    /// - `false` allows the backend to scan without preserving order. An
+    ///   explicit nonempty `order_by` still applies its sort.
+    ///
+    /// A nonempty `order_by` replaces manifest order with a global sort. Vector
+    /// and full-text searches return ranked results regardless of this option.
+    pub fn scan_in_order(mut self, ordered: bool) -> Self {
+        self.request.scan_in_order = Some(ordered);
+        self
     }
 
     /// Find the nearest vectors to the given query vector.
@@ -1025,7 +1199,7 @@ impl Query {
     /// By default, there is no embedding model, and the input should be
     /// vector/slice of floats.
     /// NaN and infinite components are rejected with [`Error::InvalidInput`]
-    /// after conversion to Float32, for both local and remote tables.
+    /// after conversion to Float32, in both LanceDB Embedded and LanceDB Enterprise.
     ///
     /// If there is only one vector column (a column whose data type is a
     /// fixed size list of floats) then the column does not need to be specified.
@@ -1068,6 +1242,36 @@ impl Query {
     pub fn current_request(&self) -> &QueryRequest {
         &self.request
     }
+
+    fn single_search_rerank(&self) -> Option<SingleSearchRerank<'_>> {
+        Some(SingleSearchRerank {
+            reranker: self.request.reranker.as_deref()?,
+            search: SingleSearch::FullText(self.request.full_text_search.as_ref()?),
+            limit: self.request.limit,
+        })
+    }
+
+    fn candidate_request(&self) -> AnyQuery {
+        let mut request = self.request.clone();
+        if self.single_search_rerank().is_some() {
+            // The SDK reranks these candidates after backend dispatch. Rerankers
+            // can use input rank to compute relevance, so preserve it here.
+            request.ordered_results = true;
+            request.reranker = None;
+        }
+        AnyQuery::Query(request)
+    }
+
+    async fn inner_execute_with_options(
+        &self,
+        options: QueryExecutionOptions,
+    ) -> Result<SendableRecordBatchStream> {
+        Ok(self
+            .parent
+            .query(&self.candidate_request(), options)
+            .await?
+            .into())
+    }
 }
 
 impl HasQuery for Query {
@@ -1078,18 +1282,32 @@ impl HasQuery for Query {
 
 impl ExecutableQuery for Query {
     async fn create_plan(&self, options: QueryExecutionOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        let req = AnyQuery::Query(self.request.clone());
-        self.parent.clone().create_plan(&req, options).await
+        self.parent
+            .create_plan(&self.candidate_request(), options)
+            .await
     }
 
     async fn execute_with_options(
         &self,
         options: QueryExecutionOptions,
     ) -> Result<SendableRecordBatchStream> {
-        let query = AnyQuery::Query(self.request.clone());
-        Ok(SendableRecordBatchStream::from(
-            self.parent.clone().query(&query, options).await?,
-        ))
+        if let Some(rerank) = self.single_search_rerank() {
+            let candidates =
+                self.inner_execute_with_options(options.without_output_batch_length_limit());
+            return rerank.execute(candidates, options).await;
+        }
+        self.inner_execute_with_options(options).await
+    }
+
+    async fn output_schema(&self) -> Result<SchemaRef> {
+        let input = self
+            .create_plan(QueryExecutionOptions::default())
+            .await?
+            .schema();
+        match self.single_search_rerank() {
+            Some(rerank) => rerank.output_schema(&input).await,
+            None => Ok(input),
+        }
     }
 
     async fn explain_plan(&self, verbose: bool) -> Result<String> {
@@ -1132,6 +1350,9 @@ pub struct VectorQueryRequest {
     /// None preserves Auto and fixed `nprobes`; any explicit value overrides
     /// `nprobes` while retaining explicit minimum and maximum bounds.
     pub search_effort: Option<f64>,
+    /// IVF partition-search concurrency. None preserves Lance's default.
+    /// See [`VectorQuery::query_parallelism`] for supported values.
+    pub query_parallelism: Option<i32>,
     /// The lower bound (inclusive) of the distance to search for.
     pub lower_bound: Option<f32>,
     /// The upper bound (exclusive) of the distance to search for.
@@ -1159,6 +1380,7 @@ impl Default for VectorQueryRequest {
             minimum_nprobes: None,
             maximum_nprobes: None,
             search_effort: None,
+            query_parallelism: None,
             lower_bound: None,
             upper_bound: None,
             ef: None,
@@ -1171,6 +1393,43 @@ impl Default for VectorQueryRequest {
 }
 
 impl VectorQueryRequest {
+    pub(crate) fn resolve_vector_column(
+        &self,
+        schema: &lance_core::datatypes::Schema,
+        dimension: usize,
+    ) -> Result<(String, DataType, DataType)> {
+        let column = match &self.column {
+            Some(column) => column.clone(),
+            None => {
+                default_vector_column(&arrow_schema::Schema::from(schema), Some(dimension as i32))?
+            }
+        };
+        let (vector_type, element_type) = get_vector_type(schema, &column)?;
+        Ok((column, vector_type, element_type))
+    }
+
+    pub(crate) fn validate_rerank_batch(&self, is_batch: bool) -> Result<()> {
+        if is_batch && self.base.reranker.is_some() && self.base.full_text_search.is_none() {
+            return Err(Error::NotSupported {
+                message:
+                    "reranking batched vector searches is unsupported. Run one query per vector"
+                        .into(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_query_parallelism(&self) -> Result<()> {
+        if let Some(parallelism) = self.query_parallelism
+            && parallelism < -1
+        {
+            return Err(Error::InvalidInput {
+                message: format!("query_parallelism must be >= -1, got {parallelism}"),
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_search_effort(&self) -> Result<()> {
         if let Some(effort) = self.search_effort
             && (!effort.is_finite() || !(0.0..=1.0).contains(&effort))
@@ -1238,6 +1497,18 @@ impl VectorQuery {
         &self.request
     }
 
+    fn single_search_rerank(&self) -> Option<SingleSearchRerank<'_>> {
+        let base = &self.request.base;
+        if base.full_text_search.is_some() || self.request.query_vector.is_empty() {
+            return None;
+        }
+        Some(SingleSearchRerank {
+            reranker: base.reranker.as_deref()?,
+            search: SingleSearch::Vector,
+            limit: Some(base.limit.unwrap_or(DEFAULT_TOP_K)),
+        })
+    }
+
     pub fn into_plain(self) -> Query {
         Query {
             parent: self.parent,
@@ -1269,7 +1540,7 @@ impl VectorQuery {
     /// result.
     ///
     /// NaN and infinite components are rejected with [`Error::InvalidInput`]
-    /// after conversion to Float32, for both local and remote tables.
+    /// after conversion to Float32, in both LanceDB Embedded and LanceDB Enterprise.
     pub fn add_query_vector(mut self, vector: impl IntoQueryVector) -> Result<Self> {
         self.request.add_query_vector(vector)?;
         Ok(self)
@@ -1316,7 +1587,11 @@ impl VectorQuery {
     ///
     /// None (the default) resolves to 0.5, preserving Auto probing. At 0 the
     /// search starts at the caller minimum; at 1 it searches all partitions
-    /// within the caller maximum. Intermediate values interpolate around Auto.
+    /// within the caller maximum. Efforts 0.1 and 0.25 target empirical mean
+    /// partition-routing recall of 80% and 90%, respectively, for L2, cosine
+    /// and dot with k up to 100,000. The budget adapts to the metric and k;
+    /// this is a calibration boundary, not a limit on k. Hamming and larger k
+    /// retain uncalibrated behavior. Other values interpolate between tiers.
     /// Later probing may continue when too few candidates are found.
     /// Any explicit value, including 0.5, overrides [`Self::nprobes`] regardless
     /// of setter order. Explicit minimum and maximum bounds still apply.
@@ -1425,6 +1700,35 @@ impl VectorQuery {
         self
     }
 
+    /// Set partition-search concurrency within each Embedded IVF index segment.
+    ///
+    /// `None` preserves Lance's default. `0` selects its automatic policy, which
+    /// may choose sequential execution depending on the index. `-1` uses the CPU
+    /// pool size; `1` selects sequential partition search; values greater than
+    /// `1` enable partition-parallel search, capped by the execution CPU budget.
+    /// Values below `-1` are rejected.
+    ///
+    /// This controls how selected IVF partitions are searched, not how many are
+    /// probed. It does not set the thread count for a brute-force scan without an
+    /// index. More concurrency may reduce latency but increase resource use.
+    /// Separate index segments can run concurrently. Enterprise, the shared batch IVF
+    /// plan, and RTE vector search return `NotSupported` for any explicit value.
+    ///
+    /// ```no_run
+    /// # use lancedb::{Table, Result};
+    /// # use lancedb::query::{QueryBase, ExecutableQuery};
+    /// # async fn search(table: &Table, vector: &[f32]) -> Result<()> {
+    /// let results = table.query().nearest_to(vector)?
+    ///     .query_parallelism(4)?.limit(10).execute().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn query_parallelism(mut self, parallelism: impl Into<Option<i32>>) -> Result<Self> {
+        self.request.query_parallelism = parallelism.into();
+        self.request.validate_query_parallelism()?;
+        Ok(self)
+    }
+
     /// A multiplier to control how many additional rows are taken during the refine step
     ///
     /// This argument is only used when the vector column has an IVF PQ index.
@@ -1476,8 +1780,10 @@ impl VectorQuery {
 
     /// Set the speed / accuracy tradeoff for approximate vector search.
     ///
-    /// This setting is currently only used by RQ-quantized indexes, such as
-    /// IVF_RQ. Other index types ignore this setting.
+    /// This setting is currently used by RQ-quantized indexes (such as IVF_RQ)
+    /// and by prefiltered search on HNSW sub-indexes, where
+    /// [`ApproxMode::Fast`] enables the ACORN traversal. Other index types
+    /// ignore this setting.
     pub fn approx_mode(mut self, approx_mode: ApproxMode) -> Self {
         self.request.approx_mode = Some(approx_mode);
         self
@@ -1493,6 +1799,28 @@ impl VectorQuery {
     pub fn bypass_vector_index(mut self) -> Self {
         self.request.use_index = false;
         self
+    }
+
+    /// Share one eligibility plan when a binding executes its hybrid legs separately.
+    #[doc(hidden)]
+    pub async fn share_subquery_filter_with(&mut self, fts_query: &mut Query) -> Result<()> {
+        let Some(table) = self.parent.as_native() else {
+            return Ok(());
+        };
+        let base = &self.request.base;
+        let fts = &fts_query.request;
+        if !Arc::ptr_eq(&self.parent, &fts_query.parent)
+            || base.use_rte != fts.use_rte
+            || base.prefilter != fts.prefilter
+            || !matches!((&base.filter, &fts.filter), (Some(QueryFilter::Sql(a)), Some(QueryFilter::Sql(b))) if a == b)
+        {
+            return Ok(());
+        }
+        fts.check_filter()?;
+        let prepared = crate::table::query::prepare_hybrid_subquery(table, base).await?;
+        fts_query.request.prepared_subquery = prepared.clone();
+        self.request.base.prepared_subquery = prepared;
+        Ok(())
     }
 
     pub async fn execute_hybrid(
@@ -1530,20 +1858,45 @@ impl VectorQuery {
             }
         }
 
+        // RRF and custom rerankers consume each leg in rank order.
+        fts_query.request.ordered_results = true;
+        vector_query.request.base.ordered_results = true;
         vector_query.request.base.full_text_search = None;
+        vector_query.request.base.reranker = None;
+        vector_query
+            .share_subquery_filter_with(&mut fts_query)
+            .await?;
         let (fts_results, vec_results) = try_join!(
-            fts_query.execute_with_options(internal_options.clone()),
+            fts_query.inner_execute_with_options(internal_options.clone()),
             vector_query.inner_execute_with_options(internal_options)
         )?;
+
+        // A reranker can replace schema metadata. Only the two producing
+        // streams can establish the snapshot of a remote hybrid result.
+        let snapshot = |schema: SchemaRef| {
+            schema
+                .metadata()
+                .get("lancedb:query_version")
+                .zip(schema.metadata().get("lancedb:query_snapshot"))
+                .map(|(version, identity)| (version.clone(), identity.clone()))
+        };
+        let stream_schemas = (fts_results.schema(), vec_results.schema());
+        let fts_snapshot = snapshot(stream_schemas.0.clone());
+        let vec_snapshot = snapshot(stream_schemas.1.clone());
+        let query_snapshot = fts_snapshot.filter(|value| Some(value) == vec_snapshot.as_ref());
 
         let (fts_results, vec_results) = try_join!(
             fts_results.try_collect::<Vec<_>>(),
             vec_results.try_collect::<Vec<_>>()
         )?;
 
-        // try to get the schema to use when combining batches.
-        // if either
-        let (fts_schema, vec_schema) = hybrid::query_schemas(&fts_results, &vec_results);
+        // Preserve remote output schemas even when a leg has no batches.
+        // The WAL primary-key fallback retains its synthesized score schema.
+        let (fts_schema, vec_schema) = if self.parent.as_native().is_none() && pk_fusion.is_none() {
+            stream_schemas
+        } else {
+            hybrid::query_schemas(&fts_results, &vec_results)
+        };
 
         // concatenate all the batches together
         let mut fts_results = concat_batches(&fts_schema, fts_results.iter())?;
@@ -1584,6 +1937,16 @@ impl VectorQuery {
 
         check_reranker_result(&results)?;
 
+        if self.parent.as_native().is_none() {
+            let metadata = results.schema_metadata_mut();
+            metadata.remove("lancedb:query_version");
+            metadata.remove("lancedb:query_snapshot");
+            if let Some((version, identity)) = query_snapshot {
+                metadata.insert("lancedb:query_version".into(), version);
+                metadata.insert("lancedb:query_snapshot".into(), identity);
+            }
+        }
+
         let limit = self.request.base.limit.unwrap_or(DEFAULT_TOP_K);
         if results.num_rows() > limit {
             results = results.slice(0, limit);
@@ -1615,6 +1978,99 @@ impl VectorQuery {
             inner
         };
         Ok(DatasetRecordBatchStream::new(inner).into())
+    }
+}
+
+enum SingleSearch<'a> {
+    Vector,
+    FullText(&'a FullTextSearchQuery),
+}
+
+struct SingleSearchRerank<'a> {
+    reranker: &'a dyn Reranker,
+    search: SingleSearch<'a>,
+    limit: Option<usize>,
+}
+
+impl SingleSearchRerank<'_> {
+    async fn output_schema(&self, input: &SchemaRef) -> Result<SchemaRef> {
+        let mut output = match self.reranker.output_schema(input).await? {
+            Some(schema) => schema,
+            None => Arc::new(input.try_with_column(relevance_score_field())?),
+        };
+        let score_fields = output
+            .fields()
+            .iter()
+            .filter(|field| field.name() == RELEVANCE_SCORE);
+        if score_fields.count() != 1 {
+            return Err(Error::Schema {
+                message: format!(
+                    "a single-mode reranker must declare exactly one {RELEVANCE_SCORE} field"
+                ),
+            });
+        }
+        // The candidate stream is authoritative for query metadata, including
+        // the snapshot used for row-addressed blob reads.
+        if output.metadata() != input.metadata() {
+            Arc::make_mut(&mut output)
+                .metadata
+                .clone_from(input.metadata());
+        }
+        Ok(output)
+    }
+
+    async fn execute(
+        &self,
+        candidates: impl Future<Output = Result<SendableRecordBatchStream>> + Send,
+        options: QueryExecutionOptions,
+    ) -> Result<SendableRecordBatchStream> {
+        let rerank = async {
+            let candidates = candidates.await?;
+            let input_schema = candidates.schema();
+            let output_schema = self.output_schema(&input_schema).await?;
+            let batches = candidates.try_collect::<Vec<_>>().await?;
+            let candidates = concat_batches(&input_schema, &batches)?;
+            let mut results = match self.search {
+                SingleSearch::Vector => self.reranker.rerank_vector("", candidates).await?,
+                SingleSearch::FullText(fts) => {
+                    self.reranker
+                        .rerank_fts(&fts.query.query(), candidates)
+                        .await?
+                }
+            };
+            if results.schema().fields() != output_schema.fields() {
+                return Err(Error::Schema {
+                    message: format!(
+                        "reranker returned fields {:?}, but declared {:?}",
+                        results.schema().fields(),
+                        output_schema.fields()
+                    ),
+                });
+            }
+            results
+                .schema_metadata_mut()
+                .clone_from(output_schema.metadata());
+            if let Some(limit) = self.limit
+                && results.num_rows() > limit
+            {
+                results = results.slice(0, limit);
+            }
+            Ok(single_batch_stream(
+                results,
+                options.max_batch_length as usize,
+            ))
+        };
+
+        match options.timeout {
+            Some(timeout) => {
+                tokio::time::timeout(timeout, rerank)
+                    .await
+                    .map_err(|_| Error::Timeout {
+                        message: format!("Query timeout after {} ms", timeout.as_millis()),
+                    })?
+            }
+            None => rerank.await,
+        }
     }
 }
 
@@ -1654,7 +2110,23 @@ impl ExecutableQuery for VectorQuery {
             return Ok(hybrid_result);
         }
 
+        if let Some(rerank) = self.single_search_rerank() {
+            let candidates =
+                self.inner_execute_with_options(options.without_output_batch_length_limit());
+            return rerank.execute(candidates, options).await;
+        }
         self.inner_execute_with_options(options).await
+    }
+
+    async fn output_schema(&self) -> Result<SchemaRef> {
+        let input = self
+            .create_plan(QueryExecutionOptions::default())
+            .await?
+            .schema();
+        match self.single_search_rerank() {
+            Some(rerank) => rerank.output_schema(&input).await,
+            None => Ok(input),
+        }
     }
 
     async fn explain_plan(&self, verbose: bool) -> Result<String> {
@@ -1674,42 +2146,42 @@ impl HasQuery for VectorQuery {
     }
 }
 
-fn take_occurrences(offsets: &[u64]) -> HashMap<u64, usize> {
-    let mut occurrences = HashMap::with_capacity(offsets.len());
-    for offset in offsets {
-        *occurrences.entry(*offset).or_insert(0) += 1;
+fn take_occurrences(indices: &[u64]) -> HashMap<u64, usize> {
+    let mut occurrences = HashMap::with_capacity(indices.len());
+    for index in indices {
+        *occurrences.entry(*index).or_insert(0) += 1;
     }
     occurrences
 }
 
 fn restore_take_batch_with_occurrences(
     batch: RecordBatch,
-    offsets: &[u64],
+    indices: &[u64],
     occurrences: &HashMap<u64, usize>,
     ordering_column: &str,
     drop_ordering_column: bool,
     preserve_order: bool,
 ) -> Result<RecordBatch> {
-    let actual_offsets = batch
+    let actual_indices = batch
         .column_by_name(ordering_column)
         .ok_or_else(|| Error::Schema {
             message: format!(
                 "take query result did not include ordering column '{ordering_column}'"
             ),
         })?;
-    let actual_offsets = match actual_offsets.data_type() {
-        DataType::UInt64 => actual_offsets
+    let actual_indices = match actual_indices.data_type() {
+        DataType::UInt64 => actual_indices
             .as_primitive::<UInt64Type>()
             .values()
             .to_vec(),
-        DataType::Int64 => actual_offsets
+        DataType::Int64 => actual_indices
             .as_primitive::<Int64Type>()
             .values()
             .iter()
-            .map(|offset| {
-                u64::try_from(*offset).map_err(|_| Error::Schema {
+            .map(|index| {
+                u64::try_from(*index).map_err(|_| Error::Schema {
                     message: format!(
-                        "take query ordering column '{ordering_column}' contained a negative offset"
+                        "take query ordering column '{ordering_column}' contained a negative index"
                     ),
                 })
             })
@@ -1723,26 +2195,26 @@ fn restore_take_batch_with_occurrences(
         }
     };
 
-    let mut desired_order = Vec::with_capacity(offsets.len());
+    let mut desired_order = Vec::with_capacity(indices.len());
     if preserve_order {
-        let ordering = actual_offsets
+        let ordering = actual_indices
             .iter()
             .copied()
             .enumerate()
-            .map(|(index, offset)| (offset, index as u64))
+            .map(|(position, index)| (index, position as u64))
             .collect::<HashMap<_, _>>();
-        // Missing offsets retain the filter-based behavior of returning no row.
+        // Missing indices retain the filter-based behavior of returning no row.
         desired_order.extend(
-            offsets
+            indices
                 .iter()
-                .filter_map(|offset| ordering.get(offset).copied()),
+                .filter_map(|index| ordering.get(index).copied()),
         );
     } else {
-        // Public take queries do not guarantee output order. Preserve the lookup's
-        // existing order and only restore the multiplicity of each matching row.
-        for (index, offset) in actual_offsets.iter().enumerate() {
-            if let Some(count) = occurrences.get(offset) {
-                desired_order.extend(std::iter::repeat_n(index as u64, *count));
+        // Unordered offset takes and explicitly sorted queries retain the lookup's
+        // order while restoring the multiplicity of each matching row.
+        for (position, index) in actual_indices.iter().enumerate() {
+            if let Some(count) = occurrences.get(index) {
+                desired_order.extend(std::iter::repeat_n(position as u64, *count));
             }
         }
     }
@@ -1759,7 +2231,15 @@ fn restore_take_batch_with_occurrences(
     };
 
     if drop_ordering_column {
-        ordered_batch = ordered_batch.drop_column(ordering_column)?;
+        // Project preserves the row count even when no user columns were selected.
+        let columns = ordered_batch
+            .schema()
+            .fields()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, field)| (field.name() != ordering_column).then_some(i))
+            .collect::<Vec<_>>();
+        ordered_batch = ordered_batch.project(&columns)?;
     }
 
     Ok(ordered_batch)
@@ -1768,32 +2248,32 @@ fn restore_take_batch_with_occurrences(
 #[cfg(test)]
 fn restore_take_batch(
     batch: RecordBatch,
-    offsets: &[u64],
+    indices: &[u64],
     ordering_column: &str,
     drop_ordering_column: bool,
     preserve_order: bool,
 ) -> Result<RecordBatch> {
     restore_take_batch_with_occurrences(
         batch,
-        offsets,
-        &take_occurrences(offsets),
+        indices,
+        &take_occurrences(indices),
         ordering_column,
         drop_ordering_column,
         preserve_order,
     )
 }
 
-/// Restores the logical offset occurrence sequence above the physical lookup plan.
+/// Restores the logical index occurrence sequence above the physical lookup plan.
 ///
 /// The lookup plan returns each matching row at most once. For ordinary unordered
 /// takes this operator expands each input batch incrementally and preserves the
-/// lookup's partitioning. The explicitly ordered reader path collects one coalesced
+/// lookup's partitioning. Ordered takes collect one coalesced
 /// input before restoring requested order. Pagination must remain above this operator
 /// so it applies to occurrences.
 #[derive(Debug)]
 struct TakeRestoreExec {
     input: Arc<dyn ExecutionPlan>,
-    offsets: Vec<u64>,
+    indices: Vec<u64>,
     occurrences: Arc<HashMap<u64, usize>>,
     ordering_column: String,
     drop_ordering_column: bool,
@@ -1805,15 +2285,20 @@ struct TakeRestoreExec {
 impl TakeRestoreExec {
     fn try_new(
         input: Arc<dyn ExecutionPlan>,
-        offsets: Vec<u64>,
+        indices: Vec<u64>,
         ordering_column: String,
         drop_ordering_column: bool,
         preserve_order: bool,
     ) -> Result<Self> {
         let schema = if drop_ordering_column {
-            RecordBatch::new_empty(input.schema())
-                .drop_column(&ordering_column)?
-                .schema()
+            let schema = input.schema();
+            let columns = schema
+                .fields()
+                .iter()
+                .enumerate()
+                .filter_map(|(i, field)| (field.name() != &ordering_column).then_some(i))
+                .collect::<Vec<_>>();
+            Arc::new(schema.project(&columns)?)
         } else {
             input.schema()
         };
@@ -1836,8 +2321,8 @@ impl TakeRestoreExec {
 
         Ok(Self {
             input,
-            occurrences: Arc::new(take_occurrences(&offsets)),
-            offsets,
+            occurrences: Arc::new(take_occurrences(&indices)),
+            indices,
             ordering_column,
             drop_ordering_column,
             preserve_order,
@@ -1856,12 +2341,22 @@ impl DisplayAs for TakeRestoreExec {
         write!(
             formatter,
             "TakeRestoreExec: occurrences={}",
-            self.offsets.len()
+            self.indices.len()
         )
     }
 }
 
 impl ExecutionPlan for TakeRestoreExec {
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(
+            &Arc<dyn datafusion_physical_expr::PhysicalExpr>,
+        ) -> datafusion_common::Result<
+            datafusion_common::tree_node::TreeNodeRecursion,
+        >,
+    ) -> datafusion_common::Result<datafusion_common::tree_node::TreeNodeRecursion> {
+        Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
+    }
     fn name(&self) -> &str {
         "TakeRestoreExec"
     }
@@ -1895,7 +2390,7 @@ impl ExecutionPlan for TakeRestoreExec {
         let child = children.into_iter().next().unwrap();
         let plan = Self::try_new(
             child,
-            self.offsets.clone(),
+            self.indices.clone(),
             self.ordering_column.clone(),
             self.drop_ordering_column,
             self.preserve_order,
@@ -1918,7 +2413,7 @@ impl ExecutionPlan for TakeRestoreExec {
 
         let input = self.input.execute(partition, context)?;
         let output_schema = self.schema.clone();
-        let offsets = self.offsets.clone();
+        let indices = self.indices.clone();
         let occurrences = self.occurrences.clone();
         let ordering_column = self.ordering_column.clone();
         let drop_ordering_column = self.drop_ordering_column;
@@ -1935,7 +2430,7 @@ impl ExecutionPlan for TakeRestoreExec {
                     };
                     restore_take_batch_with_occurrences(
                         batch,
-                        &offsets,
+                        &indices,
                         &occurrences,
                         &ordering_column,
                         drop_ordering_column,
@@ -1948,7 +2443,7 @@ impl ExecutionPlan for TakeRestoreExec {
                     batch.and_then(|batch| {
                         restore_take_batch_with_occurrences(
                             batch,
-                            &offsets,
+                            &indices,
                             &occurrences,
                             &ordering_column,
                             drop_ordering_column,
@@ -1986,8 +2481,31 @@ impl ExecutionPlan for TakeRestoreExec {
 pub struct TakeQuery {
     parent: Arc<dyn BaseTable>,
     request: QueryRequest,
-    offsets: Option<Vec<u64>>,
+}
+
+struct TakeLookup {
+    request: QueryRequest,
+    indices: Vec<u64>,
+    ordering_column: String,
+    drop_ordering_column: bool,
+    output_offset: usize,
+    output_limit: Option<usize>,
     preserve_order: bool,
+    output_projection: Option<Vec<(String, String)>>,
+}
+
+/// Take queries restore rows in the requested offset or row-id order, so an
+/// explicit storage-order requirement cannot be honored. Check this before the
+/// lookup strips the take selectors and hands the inner request to a scan.
+pub(crate) fn validate_take_scan_in_order(request: &QueryRequest) -> Result<()> {
+    if request.scan_in_order == Some(true) {
+        return Err(Error::InvalidInput {
+            message: "scan_in_order(true) conflicts with take by row id or offset, which \
+                      defines its own result order"
+                .to_string(),
+        });
+    }
+    Ok(())
 }
 
 impl TakeQuery {
@@ -2008,11 +2526,9 @@ impl TakeQuery {
                 filter: Some(QueryFilter::Datafusion(
                     col("_rowoffset").in_list(in_list, false),
                 )),
-                take_offsets: Some(offsets.clone()),
+                take_offsets: Some(offsets),
                 ..Default::default()
             },
-            offsets: Some(offsets),
-            preserve_order: false,
         }
     }
 
@@ -2020,24 +2536,31 @@ impl TakeQuery {
     ///
     /// See [`crate::Table::take_row_ids`] for more details.
     pub fn from_row_ids(parent: Arc<dyn BaseTable>, row_ids: Vec<u64>) -> Self {
-        let in_list: Vec<Expr> = row_ids.iter().map(|id| lit(*id)).collect();
+        let mut seen = HashSet::with_capacity(row_ids.len());
+        let in_list = row_ids
+            .iter()
+            .copied()
+            .filter(|id| seen.insert(*id))
+            .map(lit)
+            .collect();
         Self {
             parent,
             request: QueryRequest {
                 filter: Some(QueryFilter::Datafusion(col(ROW_ID).in_list(in_list, false))),
+                take_row_ids: Some(row_ids),
                 ..Default::default()
             },
-            offsets: None,
-            preserve_order: false,
         }
     }
 
     /// Preserve the requested offset order when restoring duplicate occurrences.
     ///
-    /// This is reserved for readers whose API explicitly guarantees ordering.
-    pub(crate) fn preserve_order(mut self) -> Self {
-        debug_assert!(self.offsets.is_some());
-        self.preserve_order = true;
+    /// Found rows follow the input order, including repeated offsets. Missing
+    /// non-negative offsets are omitted. This cannot be combined with an
+    /// explicit `order_by`.
+    pub fn preserve_order(mut self) -> Self {
+        debug_assert!(self.request.take_offsets.is_some());
+        self.request.preserve_order = true;
         self
     }
 
@@ -2094,29 +2617,142 @@ impl TakeQuery {
         Ok((request, ordering_column, drop_ordering_column))
     }
 
-    async fn prepare_offsets_lookup(
+    async fn prepare_take_lookup(
         parent: &dyn BaseTable,
         request: &QueryRequest,
-    ) -> Result<(QueryRequest, String, bool, usize, Option<usize>)> {
-        let (mut request, ordering_column, drop_ordering_column) =
-            Self::request_with_row_offset(parent, request).await?;
+        preserve_order: bool,
+    ) -> Result<TakeLookup> {
+        validate_take_scan_in_order(request)?;
+        let (indices, by_row_id) = match (&request.take_offsets, &request.take_row_ids) {
+            (Some(indices), None) => (indices.clone(), false),
+            (None, Some(indices)) => (indices.clone(), true),
+            _ => {
+                return Err(Error::InvalidInput {
+                    message: "take lookup requires exactly one of take_offsets or take_row_ids"
+                        .to_string(),
+                });
+            }
+        };
+        // The explicit flag only applies to offset takes. Row-id takes retain
+        // their existing implicit ordering behavior: input order when no sort is
+        // requested, and the explicit sort otherwise.
+        let explicit_preserve_order = !by_row_id && (preserve_order || request.preserve_order);
+        if explicit_preserve_order
+            && request
+                .order_by
+                .as_ref()
+                .is_some_and(|order_by| !order_by.is_empty())
+        {
+            return Err(Error::InvalidInput {
+                message: "preserve_order cannot be combined with an explicit order_by".to_string(),
+            });
+        }
+        let preserve_order = if by_row_id {
+            request.order_by.as_ref().is_none_or(Vec::is_empty)
+        } else {
+            explicit_preserve_order
+        };
+        let (mut request, ordering_column, drop_ordering_column, output_projection) = if by_row_id {
+            let mut request = request.clone();
+            let with_row_id = request.with_row_id;
+            let mut names = match &request.select {
+                Select::All => None,
+                Select::Columns(names) => Some(names.clone()),
+                Select::Dynamic(pairs) => {
+                    Some(pairs.iter().map(|(name, _)| name.clone()).collect())
+                }
+                Select::Expr(pairs) => Some(pairs.iter().map(|(name, _)| name.clone()).collect()),
+            };
+            let selected_row_id = names
+                .as_ref()
+                .is_some_and(|names| names.iter().any(|name| name == ROW_ID));
+            // with_row_id appends the metadata column, but Lance leaves an
+            // existing projection alias named _rowid untouched. Rename that
+            // alias during lookup so it cannot be mistaken for the real ID.
+            let alias = if selected_row_id
+                && matches!(request.select, Select::Dynamic(_) | Select::Expr(_))
+            {
+                let mut alias = "__lancedb_take_row_id".to_string();
+                while names.as_ref().is_some_and(|names| names.contains(&alias)) {
+                    alias.push('_');
+                }
+                Some(alias)
+            } else {
+                None
+            };
+            match &mut request.select {
+                // Remote tables expose metadata through with_row_id, not
+                // through the ordinary selected-column list.
+                Select::Columns(columns) => columns.retain(|name| name != ROW_ID),
+                Select::Dynamic(pairs) => {
+                    if let Some(alias) = &alias {
+                        for (name, _) in pairs.iter_mut().filter(|(name, _)| name == ROW_ID) {
+                            *name = alias.clone();
+                        }
+                    }
+                }
+                Select::Expr(pairs) => {
+                    if let Some(alias) = &alias {
+                        for (name, _) in pairs.iter_mut().filter(|(name, _)| name == ROW_ID) {
+                            *name = alias.clone();
+                        }
+                    }
+                }
+                Select::All => {}
+            }
+            if with_row_id && let Some(names) = &mut names {
+                if let Some(position) = names.iter().position(|name| name == ROW_ID) {
+                    names.remove(position);
+                }
+                names.push(ROW_ID.to_string());
+            }
+            let output_projection = if selected_row_id {
+                names.map(|names| {
+                    names
+                        .into_iter()
+                        .map(|name| {
+                            let input_name = if name == ROW_ID {
+                                alias.as_ref().unwrap_or(&name).clone()
+                            } else {
+                                name.clone()
+                            };
+                            (input_name, name)
+                        })
+                        .collect()
+                })
+            } else {
+                None
+            };
+            let drop_row_id = alias.is_some() || (!with_row_id && !selected_row_id);
+            request.with_row_id = true;
+            (request, ROW_ID.to_string(), drop_row_id, output_projection)
+        } else {
+            let (request, column, drop_column) =
+                Self::request_with_row_offset(parent, request).await?;
+            (request, column, drop_column, None)
+        };
+        request.take_offsets = None;
+        request.take_row_ids = None;
         // The lookup operates on distinct physical rows. Pagination is a logical
         // operation over occurrences and must be applied only after restoration.
         let output_offset = request.offset.take().unwrap_or_default();
         let output_limit = request.limit.take();
 
-        Ok((
+        Ok(TakeLookup {
             request,
+            indices,
             ordering_column,
             drop_ordering_column,
             output_offset,
             output_limit,
-        ))
+            preserve_order,
+            output_projection,
+        })
     }
 
-    fn wrap_offsets_plan(
+    fn wrap_take_plan(
         lookup: Arc<dyn ExecutionPlan>,
-        offsets: &[u64],
+        indices: &[u64],
         ordering_column: String,
         drop_ordering_column: bool,
         output_offset: usize,
@@ -2130,7 +2766,7 @@ impl TakeQuery {
         };
         let restored: Arc<dyn ExecutionPlan> = Arc::new(TakeRestoreExec::try_new(
             lookup,
-            offsets.to_vec(),
+            indices.to_vec(),
             ordering_column,
             drop_ordering_column,
             preserve_order,
@@ -2147,7 +2783,7 @@ impl TakeQuery {
         }
     }
 
-    fn wrap_offsets_explanation(
+    fn wrap_take_explanation(
         lookup: &str,
         occurrence_count: usize,
         output_offset: usize,
@@ -2185,21 +2821,6 @@ impl TakeQuery {
         } else {
             restored
         }
-    }
-
-    async fn create_offsets_plan(
-        &self,
-        offsets: &[u64],
-        options: QueryExecutionOptions,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        create_take_offsets_plan(
-            self.parent.as_ref(),
-            &self.request,
-            offsets,
-            options,
-            self.preserve_order,
-        )
-        .await
     }
 
     /// Convert the `TakeQuery` into a `QueryRequest`.
@@ -2246,15 +2867,22 @@ impl TakeQuery {
     }
 }
 
-pub(crate) async fn create_take_offsets_plan(
+pub(crate) async fn create_take_plan(
     parent: &dyn BaseTable,
     request: &QueryRequest,
-    offsets: &[u64],
     options: QueryExecutionOptions,
     preserve_order: bool,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let (request, ordering_column, drop_ordering_column, output_offset, output_limit) =
-        TakeQuery::prepare_offsets_lookup(parent, request).await?;
+    let TakeLookup {
+        request,
+        indices,
+        ordering_column,
+        drop_ordering_column,
+        output_offset,
+        output_limit,
+        preserve_order,
+        output_projection,
+    } = TakeQuery::prepare_take_lookup(parent, request, preserve_order).await?;
     let lookup_options = if preserve_order {
         options.without_output_batch_length_limit()
     } else {
@@ -2264,43 +2892,73 @@ pub(crate) async fn create_take_offsets_plan(
         .create_plan(&AnyQuery::Query(request), lookup_options)
         .await?;
 
-    TakeQuery::wrap_offsets_plan(
+    let plan = TakeQuery::wrap_take_plan(
         lookup,
-        offsets,
+        &indices,
         ordering_column,
         drop_ordering_column,
         output_offset,
         output_limit,
         preserve_order,
-    )
+    )?;
+    if let Some(projection) = output_projection {
+        let schema = plan.schema();
+        let expressions = projection
+            .into_iter()
+            .map(|(input, output)| Ok((physical_col(&input, &schema)?, output)))
+            .collect::<DataFusionResult<Vec<_>>>()?;
+        Ok(Arc::new(ProjectionExec::try_new(expressions, plan)?))
+    } else {
+        Ok(plan)
+    }
 }
 
-pub(crate) async fn explain_take_offsets_plan(
+pub(crate) async fn explain_take_plan(
     parent: &dyn BaseTable,
     request: &QueryRequest,
-    offsets: &[u64],
     verbose: bool,
+    preserve_order: bool,
 ) -> Result<String> {
-    let (request, _, _, output_offset, output_limit) =
-        TakeQuery::prepare_offsets_lookup(parent, request).await?;
+    let TakeLookup {
+        request,
+        indices,
+        output_offset,
+        output_limit,
+        preserve_order,
+        output_projection,
+        ..
+    } = TakeQuery::prepare_take_lookup(parent, request, preserve_order).await?;
     let lookup = parent
         .explain_plan(&AnyQuery::Query(request), verbose)
         .await?;
-    Ok(TakeQuery::wrap_offsets_explanation(
+    let explanation = TakeQuery::wrap_take_explanation(
         &lookup,
-        offsets.len(),
+        indices.len(),
         output_offset,
         output_limit,
-        false,
-    ))
+        preserve_order,
+    );
+    if output_projection.is_some() {
+        Ok(format!(
+            "ProjectionExec\n{}",
+            explanation
+                .lines()
+                .map(|line| format!("  {line}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ))
+    } else {
+        Ok(explanation)
+    }
 }
 
-pub(crate) async fn prepare_take_offsets_request(
+pub(crate) async fn prepare_take_request(
     parent: &dyn BaseTable,
     request: &QueryRequest,
 ) -> Result<QueryRequest> {
-    let (request, _, _, _, _) = TakeQuery::prepare_offsets_lookup(parent, request).await?;
-    Ok(request)
+    Ok(TakeQuery::prepare_take_lookup(parent, request, false)
+        .await?
+        .request)
 }
 
 impl HasQuery for TakeQuery {
@@ -2311,8 +2969,14 @@ impl HasQuery for TakeQuery {
 
 impl ExecutableQuery for TakeQuery {
     async fn create_plan(&self, options: QueryExecutionOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        if let Some(offsets) = &self.offsets {
-            return self.create_offsets_plan(offsets, options).await;
+        if self.request.has_take() {
+            return create_take_plan(
+                self.parent.as_ref(),
+                &self.request,
+                options,
+                self.request.preserve_order,
+            )
+            .await;
         }
 
         let req = AnyQuery::Query(self.request.clone());
@@ -2323,7 +2987,7 @@ impl ExecutableQuery for TakeQuery {
         &self,
         options: QueryExecutionOptions,
     ) -> Result<SendableRecordBatchStream> {
-        if self.offsets.is_some() {
+        if self.request.has_take() {
             let plan = self.create_plan(options.clone()).await?;
             let inner = execute_plan(plan, Default::default())?;
             let inner = MaxBatchLengthStream::new_boxed(inner, options.max_batch_length as usize);
@@ -2342,23 +3006,14 @@ impl ExecutableQuery for TakeQuery {
     }
 
     async fn explain_plan(&self, verbose: bool) -> Result<String> {
-        if let Some(offsets) = &self.offsets {
-            let (request, _, _, output_offset, output_limit) =
-                Self::prepare_offsets_lookup(self.parent.as_ref(), &self.request).await?;
-            // Ask the backend to explain only the distinct-row lookup. This keeps
-            // remote explanation non-executing while still showing the client-side
-            // operators that create_plan and execution place above that lookup.
-            let lookup = self
-                .parent
-                .explain_plan(&AnyQuery::Query(request), verbose)
-                .await?;
-            return Ok(Self::wrap_offsets_explanation(
-                &lookup,
-                offsets.len(),
-                output_offset,
-                output_limit,
-                self.preserve_order,
-            ));
+        if self.request.has_take() {
+            return explain_take_plan(
+                self.parent.as_ref(),
+                &self.request,
+                verbose,
+                self.request.preserve_order,
+            )
+            .await;
         }
 
         let query = AnyQuery::Query(self.request.clone());
@@ -2366,10 +3021,9 @@ impl ExecutableQuery for TakeQuery {
     }
 
     async fn analyze_plan_with_options(&self, options: QueryExecutionOptions) -> Result<String> {
-        if self.offsets.is_some() {
+        if self.request.has_take() {
             if self.parent.analyze_plan_is_remote() {
-                let (request, _, _, _, _) =
-                    Self::prepare_offsets_lookup(self.parent.as_ref(), &self.request).await?;
+                let request = prepare_take_request(self.parent.as_ref(), &self.request).await?;
                 // Remote analysis is owned by the service. The current wire
                 // request represents only the distinct-row lookup, so return
                 // the service report unchanged instead of fabricating metrics
@@ -2711,6 +3365,159 @@ mod tests {
         while let Some(batch) = stream.next().await {
             // pre filter should return 10 rows
             assert_eq!(batch.expect("should be Ok").num_rows(), 10);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_limit_usize_max() {
+        let conn = connect("memory://foo").execute().await.unwrap();
+        let table = conn
+            .create_table("my_table", make_non_empty_batches())
+            .execute()
+            .await
+            .unwrap();
+        let expected = table.count_rows(None).await.unwrap();
+
+        let batches: Vec<RecordBatch> = table
+            .query()
+            .limit(usize::MAX)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let num_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(num_rows, expected);
+
+        let batches: Vec<RecordBatch> = table
+            .query()
+            .limit(usize::MAX)
+            .offset(1)
+            .nearest_to(&[0.1; 4])
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let num_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(num_rows, expected - 1);
+    }
+
+    #[tokio::test]
+    async fn test_indexed_vector_limit_usize_max() {
+        use crate::index::vector::IvfFlatIndexBuilder;
+
+        let conn = connect("memory://indexed_limit").execute().await.unwrap();
+        let table = conn
+            .create_table("vectors", make_non_empty_batches())
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(
+                &["vector"],
+                Index::IvfFlat(IvfFlatIndexBuilder::default().num_partitions(1)),
+            )
+            .execute()
+            .await
+            .unwrap();
+        let expected = table.count_rows(None).await.unwrap();
+
+        for limit in [expected, i64::MAX as usize, usize::MAX] {
+            for offset in [0, 1, usize::MAX] {
+                for (bypass, refine_factor) in [(false, None), (false, Some(2)), (true, None)] {
+                    let query = table
+                        .query()
+                        .limit(limit)
+                        .offset(offset)
+                        .nearest_to(&[0.1; 4])
+                        .unwrap();
+                    let query = if bypass {
+                        query.bypass_vector_index()
+                    } else {
+                        query
+                    };
+                    let query = if let Some(factor) = refine_factor {
+                        query.refine_factor(factor)
+                    } else {
+                        query
+                    };
+                    let batches: Vec<RecordBatch> =
+                        query.execute().await.unwrap().try_collect().await.unwrap();
+                    assert_eq!(
+                        batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                        expected.saturating_sub(offset),
+                        "limit={limit}, offset={offset}, bypass={bypass}, refine={refine_factor:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_empty_vector_limit_usize_max() {
+        let conn = connect("memory://empty_limit").execute().await.unwrap();
+        let table = conn
+            .create_table("vectors", make_test_batches())
+            .execute()
+            .await
+            .unwrap();
+        let batches: Vec<RecordBatch> = table
+            .query()
+            .limit(usize::MAX)
+            .nearest_to(&[0.1; 128])
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_fts_limit_usize_max_with_offset() {
+        let conn = connect("memory://fts_limit").execute().await.unwrap();
+        let data = RecordBatch::try_from_iter([(
+            "text",
+            Arc::new(StringArray::from_iter_values((0..32).map(|_| "hello")))
+                as arrow_array::ArrayRef,
+        )])
+        .unwrap();
+        let table = conn
+            .create_table("documents", data)
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["text"], Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        for limit in [32, i64::MAX as usize, usize::MAX] {
+            for offset in [0, 1, i64::MAX as usize, usize::MAX] {
+                let batches: Vec<RecordBatch> = table
+                    .query()
+                    .full_text_search(FullTextSearchQuery::new("hello".into()))
+                    .limit(limit)
+                    .offset(offset)
+                    .execute()
+                    .await
+                    .unwrap()
+                    .try_collect()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                    32usize.saturating_sub(offset),
+                    "limit={limit}, offset={offset}"
+                );
+            }
         }
     }
 
@@ -3563,10 +4370,13 @@ mod tests {
         let texts = texts.iter().map(|e| e.unwrap()).collect::<HashSet<_>>();
         assert!(texts.contains("cat")); // should be close by vector search
         assert!(texts.contains("b")); // should be close by fts search
+        // Both rows rank first in one of the two search results.
+        let scores = batch["_relevance_score"].as_primitive::<Float32Type>();
+        assert_eq!(scores.values().as_ref(), &[1.0 / 61.0, 1.0 / 61.0]);
 
         // ensure that this works correctly if there are no matching FTS results
         let fts_query = FullTextSearchQuery::new("z".to_string());
-        table
+        let results = table
             .query()
             .full_text_search(fts_query)
             .limit(2)
@@ -3578,6 +4388,12 @@ mod tests {
             .try_collect::<Vec<_>>()
             .await
             .unwrap();
+        let batch = &results[0];
+        let texts = batch["text"].as_string::<i32>();
+        assert_eq!(texts.value(0), "cat");
+        assert_eq!(texts.value(1), "dog");
+        let scores = batch["_relevance_score"].as_primitive::<Float32Type>();
+        assert_eq!(scores.values().as_ref(), &[1.0 / 61.0, 1.0 / 62.0]);
     }
 
     #[tokio::test]
@@ -3926,6 +4742,53 @@ mod tests {
         );
     }
 
+    async fn make_preserve_order_test_table(tmp_dir: &tempfile::TempDir) -> Table {
+        let dataset_path = tmp_dir.path().join("preserve_order.lance");
+        let conn = connect(dataset_path.to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let table = conn
+            .create_table(
+                "my_table",
+                RecordBatch::try_from_iter([(
+                    "idx",
+                    Arc::new(Int32Array::from(vec![0, 1, 2, 3])) as Arc<dyn Array>,
+                )])
+                .unwrap(),
+            )
+            .execute()
+            .await
+            .unwrap();
+        table
+            .add(
+                RecordBatch::try_from_iter([(
+                    "idx",
+                    Arc::new(Int32Array::from(vec![4, 5, 6, 7])) as Arc<dyn Array>,
+                )])
+                .unwrap(),
+            )
+            .execute()
+            .await
+            .unwrap();
+        table.delete("idx IN (1, 6)").await.unwrap();
+        table
+    }
+
+    fn collect_ids(batches: &[RecordBatch]) -> Vec<i32> {
+        batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column_by_name("idx")
+                    .unwrap()
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect()
+    }
+
     #[tokio::test]
     async fn test_take_offsets_applies_pagination_after_restoration() {
         let tmp_dir = tempdir().unwrap();
@@ -3973,6 +4836,104 @@ mod tests {
                 .values()
                 .iter()
                 .all(|id| [1, 5, 17].contains(id))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_take_offsets_preserve_order_across_fragments_deletes_and_batches() {
+        let tmp_dir = tempdir().unwrap();
+        let table = make_preserve_order_test_table(&tmp_dir).await;
+        let offsets = vec![5, 0, 5, 2, 99, 4, 0];
+        let expected = vec![7, 0, 7, 3, 5, 0];
+
+        let batches = table
+            .take_offsets(offsets.clone())
+            .preserve_order()
+            .select(Select::Columns(vec!["idx".to_string()]))
+            .execute_with_options(QueryExecutionOptions {
+                max_batch_length: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+
+        assert!(batches.iter().all(|batch| batch.num_rows() <= 1));
+        assert_eq!(collect_ids(&batches), expected);
+
+        let converted = table
+            .take_offsets(offsets)
+            .preserve_order()
+            .select(Select::Columns(vec!["idx".to_string()]))
+            .into_request();
+        let batches = table
+            .base_table()
+            .query(
+                &AnyQuery::Query(converted),
+                QueryExecutionOptions::default(),
+            )
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_ids(&batches), expected);
+
+        let batches = table
+            .take_offsets(vec![])
+            .preserve_order()
+            .select(Select::Columns(vec!["idx".to_string()]))
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_take_offsets_preserve_order_paginates_after_restoration() {
+        let tmp_dir = tempdir().unwrap();
+        let table = make_preserve_order_test_table(&tmp_dir).await;
+
+        let batches = table
+            .take_offsets(vec![5, 0, 5, 2, 4, 0])
+            .preserve_order()
+            .select(Select::Columns(vec!["idx".to_string()]))
+            .offset(2)
+            .limit(4)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_ids(&batches), vec![7, 3, 5, 0]);
+    }
+
+    #[tokio::test]
+    async fn test_take_offsets_preserve_order_rejects_order_by() {
+        let tmp_dir = tempdir().unwrap();
+        let table = make_preserve_order_test_table(&tmp_dir).await;
+
+        let error = table
+            .take_offsets(vec![0, 2])
+            .preserve_order()
+            .order_by(Some(vec![ColumnOrdering::asc_nulls_first(
+                "idx".to_string(),
+            )]))
+            .execute()
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("preserve_order cannot be combined with an explicit order_by"),
+            "{error}"
         );
     }
 
@@ -4027,12 +4988,88 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_take_row_ids() {
+    async fn test_take_scan_in_order_is_rejected_before_lookup() {
+        let tmp_dir = tempdir().unwrap();
+        let table = make_test_table(&tmp_dir).await;
+
+        let mut offsets = table
+            .take_offsets(vec![5, 1, 17])
+            .select(Select::Columns(vec!["id".to_string()]))
+            .limit(2)
+            .offset(1);
+        offsets.mut_query().scan_in_order = Some(true);
+
+        let plan_err = offsets
+            .create_plan(QueryExecutionOptions::default())
+            .await
+            .expect_err("take planning must reject scan_in_order(true)");
+        assert!(
+            matches!(&plan_err, Error::InvalidInput { message }
+                if message.contains("take by row id or offset")),
+            "unexpected error: {plan_err}"
+        );
+
+        let execution_err = offsets
+            .execute()
+            .await
+            .err()
+            .expect("take execution must reject scan_in_order(true)");
+        assert!(
+            matches!(&execution_err, Error::InvalidInput { message }
+                if message.contains("take by row id or offset")),
+            "unexpected error: {execution_err}"
+        );
+
+        let explain_err = offsets
+            .explain_plan(false)
+            .await
+            .expect_err("take explain must reject scan_in_order(true)");
+        assert!(
+            matches!(&explain_err, Error::InvalidInput { message }
+                if message.contains("take by row id or offset")),
+            "unexpected error: {explain_err}"
+        );
+
+        let mut row_ids = table.take_row_ids(vec![5, 1]);
+        row_ids.mut_query().scan_in_order = Some(true);
+        let row_id_err = row_ids
+            .execute()
+            .await
+            .err()
+            .expect("take by row id must reject scan_in_order(true)");
+        assert!(
+            matches!(&row_id_err, Error::InvalidInput { message }
+                if message.contains("take by row id or offset")),
+            "unexpected error: {row_id_err}"
+        );
+
+        // Allowing unordered scans leaves an ordinary take unchanged.
+        let mut allowed = table.take_offsets(vec![5, 1]);
+        allowed.mut_query().scan_in_order = Some(false);
+        let batches = allowed
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            2
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::unsorted(vec![5, 1, 17], vec![5, 1, 17])]
+    #[case::duplicate_and_missing(vec![17, 5, 17, u64::MAX, 1], vec![17, 5, 17, 1])]
+    #[case::empty(vec![], vec![])]
+    #[tokio::test]
+    async fn test_take_row_ids(#[case] requested: Vec<u64>, #[case] expected: Vec<i32>) {
         let tmp_dir = tempdir().unwrap();
         let table = make_test_table(&tmp_dir).await;
 
         let results = table
-            .take_row_ids(vec![5, 1, 17])
+            .take_row_ids(requested)
             .execute()
             .await
             .unwrap()
@@ -4041,18 +5078,255 @@ mod tests {
             .unwrap();
 
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].num_rows(), 3);
+        assert_eq!(results[0].num_rows(), expected.len());
         assert_eq!(results[0].num_columns(), 2);
 
-        let mut ids = results[0]
+        let ids = results[0]
             .column_by_name("id")
             .unwrap()
             .as_primitive::<Int32Type>()
             .values()
             .to_vec();
 
-        ids.sort();
+        assert_eq!(ids, expected);
+    }
 
-        assert_eq!(ids, vec![1, 5, 17]);
+    #[rstest::rstest]
+    #[case::stable(true)]
+    #[case::physical(false)]
+    #[tokio::test]
+    async fn test_take_row_ids_deleted_and_pagination(#[case] stable: bool) {
+        let tmp_dir = tempdir().unwrap();
+        let conn = connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let batch = arrow_array::record_batch!(
+            ("id", Int32, [0, 1, 2, 3]),
+            ("label", Utf8, ["a", "b", "c", "d"])
+        )
+        .unwrap();
+        let table = conn
+            .create_table("rows", vec![batch])
+            .write_options(crate::table::WriteOptions {
+                lance_write_params: Some(lance::dataset::WriteParams {
+                    max_rows_per_file: 2,
+                    max_rows_per_group: 2,
+                    enable_stable_row_ids: stable,
+                    ..Default::default()
+                }),
+            })
+            .execute()
+            .await
+            .unwrap();
+        let batches = table
+            .query()
+            .select(Select::columns(&["id"]))
+            .with_row_id()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let batch = concat_batches(&batches[0].schema(), &batches).unwrap();
+        let row_ids: HashMap<_, _> = batch["id"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .copied()
+            .zip(
+                batch[ROW_ID]
+                    .as_primitive::<UInt64Type>()
+                    .values()
+                    .iter()
+                    .copied(),
+            )
+            .collect();
+        table.delete("id = 1").await.unwrap();
+        let take = table
+            .take_row_ids(vec![
+                row_ids[&3],
+                row_ids[&1],
+                row_ids[&3],
+                u64::MAX,
+                row_ids[&0],
+            ])
+            .select(Select::columns(&["label"]))
+            .with_row_id()
+            .offset(1)
+            .limit(2);
+        let batches = take
+            .execute_with_options(QueryExecutionOptions {
+                max_batch_length: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(batches.iter().all(|batch| batch.num_rows() <= 1));
+        let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+        assert_eq!(
+            actual["label"]
+                .as_string::<i32>()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![Some("d"), Some("a")]
+        );
+        assert_eq!(
+            actual[ROW_ID]
+                .as_primitive::<UInt64Type>()
+                .values()
+                .as_ref(),
+            &[row_ids[&3], row_ids[&0]]
+        );
+        let request = take.clone().into_request();
+        let direct = table
+            .base_table()
+            .query(&AnyQuery::Query(request), QueryExecutionOptions::default())
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            concat_batches(&direct[0].schema(), &direct).unwrap(),
+            actual
+        );
+        let plan = take
+            .create_plan(QueryExecutionOptions::default())
+            .await
+            .unwrap();
+        let planned = execute_plan(plan, Default::default())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            concat_batches(&planned[0].schema(), &planned).unwrap(),
+            actual
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::empty(Select::Columns(vec![]), vec![], vec![])]
+    #[case::explicit_row_id(Select::columns(&[ROW_ID, "id"]), vec![ROW_ID, "id"], vec![5, 1, 17])]
+    #[case::dynamic_alias(Select::dynamic(&[(ROW_ID, "20 - id"), ("__lancedb_take_row_id", "id")]), vec![ROW_ID, "__lancedb_take_row_id"], vec![15, 19, 3])]
+    #[case::expr_alias(Select::expr_projection(&[(ROW_ID, lit(20) - col("id"))]), vec![ROW_ID], vec![15, 19, 3])]
+    #[tokio::test]
+    async fn test_take_row_ids_projection(
+        #[case] selection: Select,
+        #[case] names: Vec<&str>,
+        #[case] values: Vec<i32>,
+        #[values(false, true)] with_row_id: bool,
+        #[values(false, true)] order_by: bool,
+    ) {
+        let tmp_dir = tempdir().unwrap();
+        let table = make_test_table(&tmp_dir).await;
+        let mut take = table.take_row_ids(vec![5, 1, 17]).select(selection);
+        if with_row_id {
+            take = take.with_row_id();
+        }
+        if order_by {
+            take = take.order_by(Some(vec![ColumnOrdering::asc_nulls_first(
+                "id".to_string(),
+            )]));
+        }
+        let batches = take
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+        assert_eq!(actual.num_rows(), 3);
+        let mut expected_names = names.clone();
+        if with_row_id {
+            expected_names.retain(|name| *name != ROW_ID);
+            expected_names.push(ROW_ID);
+        }
+        assert_eq!(
+            actual
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| field.name().as_str())
+                .collect::<Vec<_>>(),
+            expected_names
+        );
+        if !values.is_empty() {
+            let row_ids = actual.column_by_name(ROW_ID).unwrap();
+            if row_ids.data_type() == &DataType::UInt64 {
+                assert_eq!(
+                    row_ids.as_primitive::<UInt64Type>().values().as_ref(),
+                    if order_by { &[1, 5, 17] } else { &[5, 1, 17] }
+                );
+            } else {
+                let mut expected = values;
+                if order_by {
+                    expected.swap(0, 1);
+                }
+                assert_eq!(
+                    row_ids.as_primitive::<Int32Type>().values().as_ref(),
+                    expected.as_slice()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_take_row_ids_ignores_offset_preserve_flag_with_explicit_sort() {
+        let tmp_dir = tempdir().unwrap();
+        let table = make_test_table(&tmp_dir).await;
+        let mut request = table
+            .take_row_ids(vec![17, 5, 1, 5])
+            .order_by(Some(vec![ColumnOrdering::asc_nulls_first(
+                "id".to_string(),
+            )]))
+            .offset(1)
+            .limit(2)
+            .into_request();
+        request.preserve_order = true;
+
+        let batches = table
+            .base_table()
+            .query(&AnyQuery::Query(request), QueryExecutionOptions::default())
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+        assert_eq!(
+            actual["id"].as_primitive::<Int32Type>().values().as_ref(),
+            &[5, 5]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_take_row_ids_explicit_order_by() {
+        let tmp_dir = tempdir().unwrap();
+        let table = make_test_table(&tmp_dir).await;
+        let batches = table
+            .take_row_ids(vec![17, 5, 1, 5])
+            .order_by(Some(vec![ColumnOrdering::asc_nulls_first(
+                "id".to_string(),
+            )]))
+            .offset(1)
+            .limit(2)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+        assert_eq!(
+            actual["id"].as_primitive::<Int32Type>().values().as_ref(),
+            &[5, 5]
+        );
     }
 }

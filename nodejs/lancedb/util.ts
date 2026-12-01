@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import { isAnyArrayBuffer } from "node:util/types";
+
 export type IntoSql =
   | string
   | number
@@ -34,7 +36,7 @@ export function toSQL(value: IntoSql): string {
     return `[${value.map(toSQL).join(", ")}]`;
   } else if (Buffer.isBuffer(value)) {
     return `X'${value.toString("hex")}'`;
-  } else if (value instanceof ArrayBuffer) {
+  } else if (isAnyArrayBuffer(value)) {
     return `X'${Buffer.from(value).toString("hex")}'`;
   } else {
     throw new Error(

@@ -20,15 +20,20 @@ How to return blob v2 columns. Applies to `toArrow()` and `toArray()`.
 
 - `"descriptions"` (default): each blob is a descriptor. Read the bytes
   with [Table.fetchBlobs](../classes/Table.md#fetchblobs) or [Table.fetchBlobFiles](../classes/Table.md#fetchblobfiles).
-- `"bytes"`: each top-level blob column holds the blob bytes as
-  `LargeBinary`. The query also reads `_rowid` to fetch the bytes, and
+- `"bytes"`: each blob column, including blobs nested in structs, holds
+  the bytes as `LargeBinary`. The query also reads `_rowid` to fetch them, and
   leaves it out of the result unless [QueryBase.withRowId](../classes/QueryBase.md#withrowid) was
   called. All the bytes are held in memory.
 
-Blobs nested in a struct or a list keep their descriptors.
+Selecting a parent struct or directly aliasing a blob or struct also returns
+bytes, including through an `Expr` that only references a column, such as
+`col("image")`. Blobs inside lists keep their descriptors. Arbitrary
+projection expressions are not materialized as bytes.
 
-The rows and the bytes come from the same table version. If the table
-changes while the query runs, the query runs again, up to three times.
+The rows and bytes come from the same snapshot. Remote queries require
+authoritative query version and snapshot identity headers, verified again
+by the blob response. Older servers can still return `"descriptions"`.
+Local queries retry up to three times if the table changes while they run.
 
 #### Example
 
@@ -62,3 +67,6 @@ optional timeoutMs: number;
 ```
 
 Timeout for query execution in milliseconds
+
+The timeout also covers reading the results, so consuming them slowly can
+exceed it.

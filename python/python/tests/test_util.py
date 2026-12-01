@@ -4,11 +4,11 @@
 
 import os
 import pathlib
+import sys
+from datetime import time, timedelta, timezone
 from decimal import Decimal, localcontext
 from typing import Optional
 
-import lance
-from lance.blob import BlobType as LanceBlobType
 from lancedb.conftest import MockTextEmbeddingFunction
 from lancedb.embeddings.base import EmbeddingFunctionConfig
 from lancedb.embeddings.registry import EmbeddingFunctionRegistry
@@ -21,15 +21,17 @@ from lancedb.table import (
     _infer_target_schema,
     _merge_metadata,
     _sanitize_data,
+    has_nan_values,
     sanitize_create_table,
 )
+import numpy as np
 import pyarrow as pa
-import pandas as pd
 import polars as pl
 import pytest
 import lancedb
 from lancedb.util import (
     flatten_columns,
+    get_uri_location,
     get_uri_scheme,
     inf_vector_column_query,
     join_uri,
@@ -84,6 +86,22 @@ def test_normalize_uri():
     for uri, expected_scheme in zip(uris, schemes):
         parsed_scheme = get_uri_scheme(uri)
         assert parsed_scheme == expected_scheme
+
+
+def test_get_uri_scheme_and_location_pathlib():
+    # Test pathlib.Path instances
+    abs_path = pathlib.Path("/tmp/data")
+    rel_path = pathlib.Path("relative/data")
+
+    assert get_uri_scheme(abs_path) == "file"
+    assert get_uri_scheme(rel_path) == "file"
+
+    assert get_uri_location(abs_path) == str(abs_path)
+    assert get_uri_location(rel_path) == str(rel_path)
+
+    # String URIs still behave identically
+    assert get_uri_scheme("s3://bucket/data") == "s3"
+    assert get_uri_location("s3://bucket/data") == "bucket/data"
 
 
 def test_join_uri_remote():
@@ -161,7 +179,8 @@ def test_value_to_sql_string(tmp_path):
     )
     for value in values:
         table.update(where=f"search = {value_to_sql(value)}", values={"replace": value})
-        assert table.to_pandas().query("search == @value")["replace"].item() == value
+        rows = table.to_arrow().to_pylist()
+        assert next(row["replace"] for row in rows if row["search"] == value) == value
 
 
 @pytest.mark.parametrize(
@@ -197,6 +216,140 @@ def test_value_to_sql_decimal_non_finite(value):
         ValueError, match="^Non-finite Decimal values cannot be converted to SQL$"
     ):
         value_to_sql(Decimal(value))
+
+
+def test_value_to_sql_time_and_timedelta(tmp_path):
+    assert (
+        value_to_sql(time(9, 30, 0, 250))
+        == "arrow_cast('09:30:00.000250', 'Time64(Microsecond)')"
+    )
+    assert (
+        value_to_sql(timedelta(days=1, microseconds=5))
+        == "arrow_cast(86400000005, 'Duration(Microsecond)')"
+    )
+    assert (
+        value_to_sql(timedelta(seconds=-1))
+        == "arrow_cast(-1000000, 'Duration(Microsecond)')"
+    )
+
+    # Round trip through update and a filter, including columns whose unit is not
+    # microseconds.
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "test",
+        pa.table(
+            {
+                "id": [1, 2],
+                "starts": pa.array([time(1, 2, 3), time(4, 5, 6)], pa.time64("us")),
+                "starts_ns": pa.array([time(1, 2, 3), time(4, 5, 6)], pa.time64("ns")),
+                "duration": pa.array([timedelta(0), timedelta(0)], pa.duration("us")),
+                "duration_s": pa.array([timedelta(0), timedelta(0)], pa.duration("s")),
+            }
+        ),
+    )
+    table.update(
+        where="id = 1",
+        values={
+            "starts": time(9, 30, 0, 250),
+            "starts_ns": time(9, 30, 0, 250),
+            "duration": timedelta(minutes=45, microseconds=5),
+            "duration_s": timedelta(hours=2),
+        },
+    )
+    assert table.to_arrow().sort_by("id").slice(0, 1).to_pylist() == [
+        {
+            "id": 1,
+            "starts": time(9, 30, 0, 250),
+            "starts_ns": time(9, 30, 0, 250),
+            "duration": timedelta(minutes=45, microseconds=5),
+            "duration_s": timedelta(hours=2),
+        }
+    ]
+    for where in (
+        f"starts = {value_to_sql(time(9, 30, 0, 250))}",
+        f"duration = {value_to_sql(timedelta(minutes=45, microseconds=5))}",
+    ):
+        assert table.search().where(where).to_arrow()["id"].to_pylist() == [1]
+
+
+@pytest.mark.parametrize(
+    "value,count,unit",
+    [
+        (np.timedelta64(3_000_000, "ns"), 3_000_000, "Nanosecond"),
+        (np.timedelta64(3, "ms"), 3, "Millisecond"),
+        (np.timedelta64(-2, "s"), -2, "Second"),
+        (np.timedelta64(1, "D"), 86400, "Second"),
+        (np.timedelta64(-2, "W"), -1209600, "Second"),
+        (np.timedelta64(2, "h"), 7200, "Second"),
+        (np.timedelta64(2, "m"), 120, "Second"),
+        (np.timedelta64(3, "2ms"), 6, "Millisecond"),
+    ],
+)
+def test_value_to_sql_numpy_timedelta(value, count, unit):
+    assert value_to_sql(value) == f"arrow_cast({count}, 'Duration({unit})')"
+
+
+def test_value_to_sql_numpy_timedelta_special_values():
+    assert value_to_sql(np.timedelta64("NaT")) == "NULL"
+    with pytest.raises(ValueError, match="NumPy timedelta64 unit"):
+        value_to_sql(np.timedelta64(5))
+
+
+@pytest.mark.parametrize("count", [2**62, -(2**62)])
+def test_value_to_sql_numpy_timedelta_overflow(count):
+    with pytest.raises(ValueError, match="out of range"):
+        value_to_sql(np.timedelta64(count, "D"))
+
+
+def test_value_to_sql_keeps_nanoseconds(tmp_path):
+    # Arrow scalars and pandas.Timedelta values can hold nanoseconds, which a
+    # Python timedelta or time would round to microseconds.
+    try:
+        import pandas as pd
+    except ImportError:
+        pd = None
+    if pd is not None:
+        assert (
+            value_to_sql(pd.Timedelta(1001, "ns"))
+            == "arrow_cast(1001, 'Duration(Nanosecond)')"
+        )
+    assert value_to_sql(pa.scalar(None, pa.duration("ns"))) == "NULL"
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "test",
+        pa.table(
+            {
+                "id": [1, 2],
+                "duration": pa.array([0, 1001], pa.duration("ns")),
+                "starts": pa.array([0, 34_200_000_000_250], pa.time64("ns")),
+            }
+        ),
+    )
+    source = table.to_arrow().sort_by("id")
+    table.update(
+        where="id = 1",
+        values={"duration": source["duration"][1], "starts": source["starts"][1]},
+    )
+    updated = table.to_arrow().sort_by("id")
+    assert updated["duration"].cast(pa.int64()).to_pylist() == [1001, 1001]
+    assert updated["starts"].cast(pa.int64()).to_pylist() == [
+        34_200_000_000_250,
+        34_200_000_000_250,
+    ]
+
+
+def test_value_to_sql_keeps_duration_units():
+    for unit, sql_unit in [("s", "Second"), ("ms", "Millisecond")]:
+        assert (
+            value_to_sql(pa.scalar(1500, pa.duration(unit)))
+            == f"arrow_cast(1500, 'Duration({sql_unit})')"
+        )
+
+
+def test_value_to_sql_rejects_time_with_timezone():
+    with pytest.raises(ValueError, match="time values with a timezone"):
+        value_to_sql(time(9, 30, tzinfo=timezone.utc))
 
 
 def test_value_to_sql_dict():
@@ -282,6 +435,33 @@ def test_value_to_sql_nan_and_infinity(tmp_path):
     assert rows[2]["f64"] == math.inf and rows[2]["f32"] == math.inf
     assert rows[3]["f64"] == -math.inf and rows[3]["f32"] == -math.inf
     assert rows[4]["f64"] == 4.0 and rows[4]["f32"] == 4.0
+
+
+def test_value_to_sql_enum_members(tmp_path):
+    # str() of an int- or float-valued Enum member is its name, which SQL reads
+    # as a field access, and a plain Enum member raised NotImplementedError.
+    import enum
+
+    class Priority(int, enum.Enum):
+        LOW = 1
+        HIGH = 2
+
+    class Weight(float, enum.Enum):
+        HALF = 0.5
+
+    class Color(enum.Enum):
+        RED = "red"
+
+    assert value_to_sql(Priority.HIGH) == "2"
+    assert value_to_sql(Weight.HALF) == "0.5"
+    assert value_to_sql(Color.RED) == "'red'"
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "test", pa.table({"id": [1], "p": [1], "w": [1.0], "c": ["blue"]})
+    )
+    table.update(values={"p": Priority.HIGH, "w": Weight.HALF, "c": Color.RED})
+    assert table.to_arrow().to_pylist() == [{"id": 1, "p": 2, "w": 0.5, "c": "red"}]
 
 
 def test_append_vector_columns():
@@ -388,7 +568,7 @@ def test_handle_bad_vectors_jagged(on_bad_vectors):
         ).read_all()
 
     if on_bad_vectors == "drop":
-        expected = pa.array([[1.0, 2.0], [4.0, 5.0], [None, 9.0]])
+        expected = pa.array([[1.0, 2.0], [4.0, 5.0]])
     elif on_bad_vectors == "fill":
         expected = pa.array(
             [
@@ -396,12 +576,12 @@ def test_handle_bad_vectors_jagged(on_bad_vectors):
                 [3.0, 42.0],
                 [4.0, 5.0],
                 [6.0, 7.0],
-                [None, 9.0],
+                [42.0, 9.0],
                 [42.0, 42.0],
             ]
         )
     elif on_bad_vectors == "null":
-        expected = pa.array([[1.0, 2.0], None, [4.0, 5.0], None, [None, 9.0], None])
+        expected = pa.array([[1.0, 2.0], None, [4.0, 5.0], None, None, None])
 
     assert output["vector"].combine_chunks() == expected
 
@@ -412,17 +592,17 @@ def test_handle_bad_vectors_jagged(on_bad_vectors):
         (
             pa.list_(pa.float64()),
             [[1.0, float("nan")], [2.0], None, [None, 3.0], [4.0, 5.0, 6.0]],
-            [[1.0, 42.0], [2.0, 42.0], [42.0, 42.0], [None, 3.0], [4.0, 5.0]],
+            [[1.0, 42.0], [2.0, 42.0], [42.0, 42.0], [42.0, 3.0], [4.0, 5.0]],
         ),
         (
             pa.large_list(pa.float64()),
             [[1.0, float("nan")], [2.0], None, [None, 3.0], [4.0, 5.0, 6.0]],
-            [[1.0, 42.0], [2.0, 42.0], [42.0, 42.0], [None, 3.0], [4.0, 5.0]],
+            [[1.0, 42.0], [2.0, 42.0], [42.0, 42.0], [42.0, 3.0], [4.0, 5.0]],
         ),
         (
             pa.list_(pa.float64(), 2),
             [[1.0, float("nan")], None, [None, 3.0]],
-            [[1.0, 42.0], [42.0, 42.0], [None, 3.0]],
+            [[1.0, 42.0], [42.0, 42.0], [42.0, 3.0]],
         ),
     ],
 )
@@ -449,7 +629,7 @@ def test_handle_bad_vectors_nan(on_bad_vectors):
             ).read_all()
         output = exception_output(e)
         assert output == (
-            "ValueError: Vector column 'vector' has NaNs. Set "
+            "ValueError: Vector column 'vector' has NaNs or null values. Set "
             "on_bad_vectors='drop' to remove them, set on_bad_vectors='fill' "
             "and fill_value=<value> to replace them, or set on_bad_vectors='null' "
             "to replace them with null."
@@ -470,6 +650,60 @@ def test_handle_bad_vectors_nan(on_bad_vectors):
         expected = pa.array([None, [3.0, 4.0]])
 
     assert output["vector"].combine_chunks() == expected
+
+
+@pytest.mark.parametrize("value_type", [pa.float16(), pa.float32(), pa.float64()])
+@pytest.mark.parametrize(
+    "list_type", [pa.list_, pa.large_list, lambda t: pa.list_(t, 2)]
+)
+@pytest.mark.parametrize("chunked", [False, True])
+def test_has_nan_values_with_null_elements(value_type, list_type, chunked):
+    arr = pa.array(
+        [[None, None], [1.0, 2.0], [None, 3.0], None, [4.0, float("nan")], [5.0, 6.0]],
+        type=list_type(value_type),
+    ).slice(1, 5)
+    if chunked:
+        arr = pa.chunked_array([arr.slice(0, 2), arr.slice(2)])
+    # Whole null vectors have no components to inspect. Their handling is
+    # separate from missing or NaN components in a valid vector.
+    assert has_nan_values(arr).to_pylist() == [False, True, False, True, False]
+
+
+@pytest.mark.parametrize("on_bad_vectors", ["error", "drop", "fill", "null"])
+def test_sanitize_vectors_with_only_null_elements(on_bad_vectors):
+    data = pa.table({"vector": [[None, None]]})
+    schema = pa.schema({"vector": pa.list_(pa.float32(), 2)})
+
+    def sanitize():
+        return _sanitize_data(
+            data, schema, on_bad_vectors=on_bad_vectors, fill_value=42.0
+        ).read_all()
+
+    if on_bad_vectors == "error":
+        with pytest.raises(ValueError, match="null"):
+            sanitize()
+        return
+
+    expected = {
+        "drop": [],
+        "fill": [{"vector": [42.0, 42.0]}],
+        "null": [{"vector": None}],
+    }
+    assert sanitize().to_pylist() == expected[on_bad_vectors]
+
+
+@pytest.mark.parametrize("dtype", [pa.float16(), pa.float32(), pa.float64()])
+@pytest.mark.parametrize("large", [False, True])
+@pytest.mark.parametrize("chunked", [False, True])
+def test_has_nan_values_skips_hidden_children_of_null_lists(dtype, large, chunked):
+    array_type = pa.LargeListArray if large else pa.ListArray
+    values = pa.array([float("nan"), None, float("nan"), 3.0, 4.0, 5.0], type=dtype)
+    arr = array_type.from_arrays(
+        [0, 2, 4, 6], values, mask=pa.array([True, False, False])
+    )
+    if chunked:
+        arr = pa.chunked_array([arr.slice(0, 2), arr.slice(2, 1)])
+    assert has_nan_values(arr).to_pylist() == [False, True, False]
 
 
 def test_handle_bad_vectors_noop():
@@ -607,15 +841,20 @@ class TestModel(lancedb.pydantic.LanceModel):
         lambda: pa.table({"a": [1], "b": [2]}),
         lambda: pa.table({"a": [1], "b": [2]}).to_reader(),
         lambda: iter(pa.table({"a": [1], "b": [2]}).to_batches()),
-        lambda: lance.write_dataset(
+        lambda: tuple(pa.table({"a": [1], "b": [2]}).to_batches()),
+        lambda: pytest.importorskip("lance").write_dataset(
             pa.table({"a": [1], "b": [2]}),
             "memory://test",
         ),
-        lambda: lance.write_dataset(
-            pa.table({"a": [1], "b": [2]}),
-            "memory://test",
-        ).scanner(),
-        lambda: pd.DataFrame({"a": [1], "b": [2]}),
+        lambda: (
+            pytest.importorskip("lance")
+            .write_dataset(
+                pa.table({"a": [1], "b": [2]}),
+                "memory://test",
+            )
+            .scanner()
+        ),
+        lambda: pytest.importorskip("pandas").DataFrame({"a": [1], "b": [2]}),
         lambda: pl.DataFrame({"a": [1], "b": [2]}),
         lambda: pl.LazyFrame({"a": [1], "b": [2]}),
         lambda: [TestModel(a=1, b=2)],
@@ -626,6 +865,7 @@ class TestModel(lancedb.pydantic.LanceModel):
         "pa.Table",
         "pa.RecordBatchReader",
         "batch_iter",
+        "batch_tuple",
         "lance.LanceDataset",
         "lance.LanceScanner",
         "pd.DataFrame",
@@ -638,6 +878,12 @@ def test_into_pyarrow_table(data):
     expected = pa.table({"a": [1], "b": [2]})
     output = _into_pyarrow_reader(data()).read_all()
     assert output == expected
+
+
+@pytest.mark.parametrize("data", ["score", ""])
+def test_into_pyarrow_reader_rejects_text(data):
+    with pytest.raises(TypeError, match="Unknown data type"):
+        _into_pyarrow_reader(data)
 
 
 def test_infer_target_schema():
@@ -699,6 +945,23 @@ def test_infer_target_schema():
     expected = example
     output, _ = _infer_target_schema(data.to_reader())
     assert output == expected
+
+
+@pytest.mark.parametrize(
+    ("name", "data_type"),
+    [
+        ("vector", pa.list_(pa.float32())),
+        ("embedding", pa.large_list(pa.float64())),
+        ("vector", pa.list_(pa.int32())),
+    ],
+)
+def test_infer_target_schema_empty_reader(name, data_type):
+    data = pa.table({name: pa.array([], type=data_type)})
+
+    schema, reader = _infer_target_schema(data.to_reader())
+
+    assert schema == data.schema
+    assert sum(batch.num_rows for batch in reader) == 0
 
 
 def test_infer_target_schema_with_vector_embedding_names():
@@ -785,10 +1048,10 @@ def test_infer_target_schema_with_vector_embedding_names():
 @pytest.mark.parametrize(
     "data",
     [
-        [{"id": 1, "text": "hello"}],
-        pa.RecordBatch.from_pylist([{"id": 1, "text": "hello"}]),
-        pd.DataFrame({"id": [1], "text": ["hello"]}),
-        pl.DataFrame({"id": [1], "text": ["hello"]}),
+        lambda: [{"id": 1, "text": "hello"}],
+        lambda: pa.RecordBatch.from_pylist([{"id": 1, "text": "hello"}]),
+        lambda: pytest.importorskip("pandas").DataFrame({"id": [1], "text": ["hello"]}),
+        lambda: pl.DataFrame({"id": [1], "text": ["hello"]}),
     ],
     ids=["rows", "pa.RecordBatch", "pd.DataFrame", "pl.DataFrame"],
 )
@@ -820,6 +1083,7 @@ def test_sanitize_data(
     schema: Optional[pa.Schema],
     with_embedding: bool,
 ):
+    data = data()
     if with_embedding:
         registry = EmbeddingFunctionRegistry.get_instance()
         registry.register("test")(MockTextEmbeddingFunction)
@@ -844,7 +1108,9 @@ def test_sanitize_data(
         # polars uses large_string, pandas 3.0+ uses large_string, others use string
         if isinstance(data, pl.DataFrame):
             text_type = pa.large_utf8()
-        elif isinstance(data, pd.DataFrame):
+        elif (pd := sys.modules.get("pandas")) is not None and isinstance(
+            data, pd.DataFrame
+        ):
             text_type = pandas_string_type()
         else:
             text_type = pa.string()
@@ -1179,6 +1445,8 @@ def test_fixed_size_list_blob_coercion_keeps_null_rows():
 
 
 def test_cast_to_target_schema_accepts_pylance_blob_v2():
+    lance = pytest.importorskip("lance")
+    LanceBlobType = pytest.importorskip("lance.blob").BlobType
     target_type = lancedb.BlobType()
     source = lance.blob_array([b"hello", None])
     assert type(source.type) is LanceBlobType
@@ -1198,6 +1466,8 @@ def test_cast_to_target_schema_accepts_pylance_blob_v2():
 
 
 def test_cast_to_target_schema_rejects_different_blob_v2_class():
+    lance = pytest.importorskip("lance")
+
     class OtherBlobType(pa.ExtensionType):
         def __init__(self):
             super().__init__(lancedb.BlobType().storage_type, "lance.blob.v2")

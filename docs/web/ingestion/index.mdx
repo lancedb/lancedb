@@ -5,10 +5,8 @@ description: "Choose how to create a table, append records or change existing da
 icon: inbox
 keywords: ["ingest", "create table", "add", "insert", "arrow", "pandas", "polars", "pydantic"]
 availability:
-  oss: available
+  embedded: available
   enterprise: available
-  summary: >-
-    Create tables and write records through the SDKs in OSS and Enterprise. Enterprise also provides SQL write statements.
 ---
 
 import { PyWriteWorkflow, TsWriteWorkflowBody, TsWriteWorkflowTail, RsWriteWorkflow } from '/snippets/ingestion_examples.mdx';
@@ -32,7 +30,7 @@ with a stable key when the incoming data should update existing records.
 
 ## Connect and prepare the data {#connect-to-lancedb}
 
-Use the [connection guide](/basics/connect) to connect to OSS or Enterprise.
+Use the [connection guide](/basics/catalog) to connect to Embedded or Enterprise.
 The SDK write operations in this section work with both. Enterprise also
 supports [SQL write statements](/sql#dml); an SDK filter expression does not
 require a separate SQL connection.
@@ -57,7 +55,7 @@ prints the result, and removes its temporary data when finished.
   `python ingestion.py`.
 - **TypeScript:** install `@lancedb/lancedb`, save the code as `ingestion.mts`,
   and run `node ingestion.mts` with Node.js 22.18 or later.
-- **Rust:** download the [complete Rust project](/static/code/ingestion-rust.zip),
+- **Rust:** download the [complete Rust project](https://raw.githubusercontent.com/lancedb/lancedb/2af85bea8999c8cd23ec01ff62ba110c54652c10/docs/web/static/code/ingestion-rust.zip),
   extract it, and run `cargo run --locked`. It includes `src/main.rs`, the Cargo
   manifest and a lockfile for the example's dependencies. The code is shown below.
 

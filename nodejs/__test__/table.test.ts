@@ -11,11 +11,16 @@ import {
   AutoQuery,
   type BlobInput,
   type BlobMode,
+  BranchContents,
+  type CompactionOptions,
   Connection,
   MatchQuery,
   PhraseQuery,
   Query,
   Table,
+  TableDelta,
+  TableDeltaReader,
+  TagContents,
   VectorQuery,
   blob,
   connect,
@@ -46,7 +51,8 @@ import {
   getRegistry,
   register,
 } from "../lancedb/embedding";
-import { Index } from "../lancedb/indices";
+import { type FtsOptions, Index } from "../lancedb/indices";
+import { experimentalFunctionsEnabled } from "../lancedb/native";
 import {
   BooleanQuery,
   Occur,
@@ -388,6 +394,41 @@ describe.each(arrowVersions)(
       }
     });
 
+    it("reports rejected progress promises without interrupting a completed append", async () => {
+      const error = new Error("write observer failed");
+      let reject!: (reason: Error) => void;
+      const pending = new Promise<void>((_resolve, rejectPromise) => {
+        reject = rejectPromise;
+      });
+      // Prevent Jest from treating the baseline's escaped rejection as
+      // a harness error. The missing warning is the regression assertion.
+      pending.catch(() => undefined);
+      const progress = jest.fn(
+        (snapshot: import("../lancedb").WriteProgress) =>
+          snapshot.done ? pending : undefined,
+      );
+      const warn = jest
+        .spyOn(console, "warn")
+        .mockImplementation(() => undefined);
+      try {
+        const initialCount = await table.countRows();
+        const result = await table.add([{ id: 1 }, { id: 2 }], { progress });
+        expect(result.version).toBeGreaterThan(0);
+        expect(progress).toHaveBeenCalledWith(
+          expect.objectContaining({ done: true }),
+        );
+        expect(await table.countRows()).toBe(initialCount + 2);
+        reject(error);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(warn).toHaveBeenCalledWith(
+          "Table.add progress callback threw:",
+          error,
+        );
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
     it("should let me close the table", async () => {
       expect(table.isOpen()).toBe(true);
       table.close();
@@ -458,6 +499,23 @@ describe.each(arrowVersions)(
       expect(await table.countRows("id == 2")).toBe(0);
       expect(await table.countRows("id == 7")).toBe(1);
       expect(await table.countRows("id == 10")).toBe(1);
+    });
+
+    it("updates a binary column from a SharedArrayBuffer", async () => {
+      const db = await connect(tmpDir.name);
+      const binaries = await db.createTable(
+        "binaries",
+        new arrow.Table({
+          bytes: arrow.vectorFromArray([Buffer.from([1])], new arrow.Binary()),
+        }),
+      );
+      const shared = new SharedArrayBuffer(3);
+      new Uint8Array(shared).set([0, 128, 255]);
+
+      await binaries.update({ values: { bytes: shared } });
+
+      const [row] = await binaries.query().toArray();
+      expect(Array.from(row.bytes)).toEqual([0, 128, 255]);
     });
 
     it("should let me update float values to NaN and Infinity", async () => {
@@ -642,11 +700,11 @@ describe.each(arrowVersions)(
       );
     });
 
-    it("should expose useMemWal on takeRowIds as the base-only escape hatch", async () => {
+    it("should expose useRTE on takeRowIds as the base-only escape hatch", async () => {
       await table.add([{ id: 1 }, { id: 2 }, { id: 3 }]);
-      // useMemWal(false) is reachable on TakeQuery (the escape hatch for MemWAL tables,
+      // useRTE(false) is reachable on TakeQuery (the escape hatch for RTE tables,
       // where take-by-row-id auto-routes to the LSM scanner and is rejected).
-      const res = await table.takeRowIds([0, 2]).useMemWal(false).toArray();
+      const res = await table.takeRowIds([0, 2]).useRTE(false).toArray();
       expect(res.map((r) => r.id)).toEqual([1, 3]);
     });
 
@@ -936,7 +994,8 @@ describe("merge insert", () => {
       .mergeInsert("a")
       .whenMatchedUpdateAll()
       .whenNotMatchedInsertAll()
-      .execute(newData, { timeoutMs: 10_000 });
+      .useIndex(false)
+      .execute(newData, { timeoutMs: 10_000, retries: 0 });
     expect(mergeInsertRes).toHaveProperty("version");
     expect(mergeInsertRes.version).toBe(2);
     expect(mergeInsertRes.numInsertedRows).toBe(1);
@@ -1242,6 +1301,33 @@ describe("When creating an index", () => {
     await tbl.dropIndex("vec_idx");
     const indices2 = await tbl.listIndices();
     expect(indices2.length).toBe(0);
+  });
+
+  it.each([
+    ["Index.ngram()", () => Index.ngram()],
+    ['Index.plugin("ngram")', () => Index.plugin("ngram")],
+  ])("uses an NGram index for substring search via %s", async (_, config) => {
+    const db = await connect(tmpDir.name);
+    const ngramTable = await db.createTable("ngram_table", [
+      { id: 0, text: "abcd" },
+      // Contains both trigrams but fails the exact substring predicate.
+      { id: 1, text: "abcXbcd" },
+      { id: 2, text: "prefix abcd suffix" },
+      { id: 3, text: "unrelated" },
+    ]);
+    await ngramTable.createIndex("text", { config: config() });
+
+    const indices = await ngramTable.listIndices();
+    expect(indices).toEqual([
+      expect.objectContaining({ indexType: "NGram", columns: ["text"] }),
+    ]);
+    const stats = await ngramTable.indexStats(indices[0].name);
+    expect(stats?.numIndexedRows).toBe(4);
+
+    const query = ngramTable.query().where("contains(text, 'abcd')");
+    expect(await query.explainPlan(true)).toContain("ScalarIndexQuery");
+    const rows = await query.toArray();
+    expect(rows.map((row) => row.id).sort((a, b) => a - b)).toEqual([0, 2]);
   });
 
   it("should preserve canonical nested field paths across index lifecycle", async () => {
@@ -1625,6 +1711,23 @@ describe("When creating an index", () => {
     // test ef
     rst = await tbl.query().limit(2).nearestTo(queryVec).ef(100).toArrow();
     expect(rst.numRows).toBe(2);
+
+    // test approxMode
+    for (const mode of ["fast", "normal", "accurate"] as const) {
+      rst = await tbl
+        .query()
+        .limit(2)
+        .nearestTo(queryVec)
+        .approxMode(mode)
+        .toArrow();
+      expect(rst.numRows).toBe(2);
+    }
+    expect(() =>
+      tbl
+        .query()
+        .nearestTo(queryVec)
+        .approxMode("turbo" as "fast"),
+    ).toThrow("approx_mode must be one of");
   });
 
   it("should be able to query unindexed data", async () => {
@@ -1706,6 +1809,39 @@ describe("When creating an index", () => {
     });
   });
 
+  it.each([
+    ["IvfPq", Index.ivfPq({ targetPartitionSize: 100 })],
+    ["IvfFlat", Index.ivfFlat({ targetPartitionSize: 100 })],
+    ["IvfRq", Index.ivfRq({ targetPartitionSize: 100 })],
+    ["IvfHnswPq", Index.hnswPq({ targetPartitionSize: 100 })],
+    ["IvfHnswSq", Index.hnswSq({ targetPartitionSize: 100 })],
+  ])("should create %s with targetPartitionSize", async (indexType, config) => {
+    await tbl.createIndex("vec", { config });
+
+    const indices = await tbl.listIndices();
+    expect(indices).toHaveLength(1);
+    expect(indices[0].indexType).toBe(indexType);
+    expect(
+      (indices[0].indexDetails as Record<string, unknown>)[
+        "target_partition_size"
+      ],
+    ).toBe(100);
+  });
+
+  it("should prefer numPartitions over targetPartitionSize", async () => {
+    await tbl.createIndex("vec", {
+      config: Index.ivfFlat({ numPartitions: 2, targetPartitionSize: 100 }),
+    });
+
+    // Lance records the target size the partition count implies: 300 rows / 2.
+    const indices = await tbl.listIndices();
+    expect(
+      (indices[0].indexDetails as Record<string, unknown>)[
+        "target_partition_size"
+      ],
+    ).toBe(150);
+  });
+
   it("should allow me to replace (or not) an existing index", async () => {
     await tbl.createIndex("id");
     // Default is replace=true
@@ -1736,6 +1872,41 @@ describe("When creating an index", () => {
     });
     const indexDir = path.join(tmpDir.name, "test.lance", "_indices");
     expect(fs.readdirSync(indexDir)).toHaveLength(1);
+  });
+
+  test("create a ZoneMap index and use it for range filters", async () => {
+    await tbl.createIndex("id", { config: Index.zoneMap() });
+    expect(await tbl.listIndices()).toEqual([
+      expect.objectContaining({
+        indexType: "ZoneMap",
+        columns: ["id"],
+      }),
+    ]);
+
+    const query = tbl.query().where("id >= 100 AND id < 110").select(["id"]);
+    expect(await query.explainPlan(true)).toContain("ScalarIndexQuery");
+    expect(
+      (await query.toArray()).map((row) => row.id).sort((a, b) => a - b),
+    ).toEqual(Array.from({ length: 10 }, (_, i) => i + 100));
+  });
+
+  test.each([
+    ["default", undefined],
+    ["custom", { numberOfItems: 64, probability: 0.01 }],
+  ])("create a BloomFilter index with %s options", async (_, options) => {
+    await tbl.createIndex("id", { config: Index.bloomFilter(options) });
+    expect(await tbl.listIndices()).toEqual([
+      expect.objectContaining({
+        indexType: "BloomFilter",
+        columns: ["id"],
+      }),
+    ]);
+
+    const query = tbl.query().where("id IN (42, 142, 999)").select(["id"]);
+    expect(await query.explainPlan(true)).toContain("ScalarIndexQuery");
+    expect(
+      (await query.toArray()).map((row) => row.id).sort((a, b) => a - b),
+    ).toEqual([42, 142]);
   });
 
   test("create a hnswPq index", async () => {
@@ -1778,6 +1949,172 @@ describe("When creating an index", () => {
     });
     const indexDir = path.join(tmpDir.name, "fm_table.lance", "_indices");
     expect(fs.readdirSync(indexDir)).toHaveLength(1);
+  });
+
+  describe("on a GeoArrow column", () => {
+    // Row `10 * y + x` sits at (x, y). The triangle's bounding box covers the
+    // 25 points with x <= 4 and y <= 4, but only the 15 with x + y <= 4
+    // intersect the triangle itself.
+    const inTriangle =
+      "ST_Intersects(geom, ST_GeomFromText('POLYGON ((0 0, 4 0, 0 4, 0 0))'))";
+    const triangleIds = [0, 1, 2, 3, 4, 10, 11, 12, 13, 20, 21, 22, 30, 31, 40];
+    let geoTbl: Table;
+
+    beforeEach(async () => {
+      const point = new Struct([
+        new Field("x", new Float64(), false),
+        new Field("y", new Float64(), false),
+      ]);
+      const geoSchema = new Schema([
+        new Field("id", new Int32(), false),
+        new Field(
+          "geom",
+          point,
+          true,
+          new Map([
+            ["ARROW:extension:name", "geoarrow.point"],
+            ["ARROW:extension:metadata", "{}"],
+          ]),
+        ),
+        new Field(
+          "vec",
+          new FixedSizeList(2, new Field("item", new Float32())),
+        ),
+      ]);
+      const data = makeArrowTable(
+        Array.from({ length: 100 }, (_, i) => ({
+          id: i,
+          geom: { x: i % 10, y: Math.floor(i / 10) },
+          vec: [i, i],
+        })),
+        { schema: geoSchema },
+      );
+      const db = await connect(tmpDir.name);
+      geoTbl = await db.createTable("points", data);
+    });
+
+    const ids = (rows: { id: number }[]) => rows.map((row) => row.id);
+
+    test("create an RTree index and filter with it", async () => {
+      await geoTbl.createIndex("geom", { config: Index.rtree() });
+      expect(await geoTbl.listIndices()).toEqual([
+        expect.objectContaining({
+          name: "geom_idx",
+          indexType: "RTree",
+          columns: ["geom"],
+        }),
+      ]);
+      const stats = await geoTbl.indexStats("geom_idx");
+      expect(stats?.indexType).toEqual("RTREE");
+      expect(stats?.numIndexedRows).toEqual(100);
+
+      const query = geoTbl.query().where(inTriangle);
+      expect(await query.explainPlan(true)).toContain("ScalarIndexQuery");
+      expect(ids(await query.toArray()).sort((a, b) => a - b)).toEqual(
+        triangleIds,
+      );
+    });
+
+    test("prefilter a vector search with an RTree index", async () => {
+      await geoTbl.createIndex("geom", {
+        config: Index.rtree({ pageSize: 16 }),
+      });
+      // Row 99 sits outside the triangle; its nearest vectors are 98, 97, ...
+      const prefiltered = geoTbl
+        .query()
+        .nearestTo([99, 99])
+        .where(inTriangle)
+        .limit(5);
+      expect(await prefiltered.explainPlan(true)).toContain("ScalarIndexQuery");
+      expect(ids(await prefiltered.toArray())).toEqual([40, 31, 30, 22, 21]);
+
+      const postfiltered = geoTbl
+        .query()
+        .nearestTo([99, 99])
+        .where(inTriangle)
+        .postfilter()
+        .limit(5);
+      expect(await postfiltered.toArray()).toEqual([]);
+    });
+
+    test("reject invalid RTree options", async () => {
+      for (const pageSize of [1, 0, -1, 2.5, Number.NaN, 2 ** 32]) {
+        expect(() => Index.rtree({ pageSize })).toThrow(
+          "page_size must be at least 2",
+        );
+      }
+      await expect(
+        geoTbl.createIndex("id", { config: Index.rtree() }),
+      ).rejects.toThrow("GeoArrow");
+    });
+  });
+
+  test.each([
+    ["ZoneMap", undefined, "ZoneMap"],
+    ["BTREE", undefined, "BTree"],
+    [
+      "bloomfilter",
+      // biome-ignore lint/style/useNamingConvention: plugin param name
+      { number_of_items: 64, probability: 0.01 },
+      "BloomFilter",
+    ],
+    ["bloomfilter", '{"number_of_items": 64}', "BloomFilter"],
+  ])(
+    "create a scalar plugin index by name (%s, %p)",
+    async (indexType, params, expectedType) => {
+      await tbl.createIndex("id", {
+        config: Index.plugin(indexType, params),
+        name: "id_plugin",
+      });
+
+      const indices = await tbl.listIndices();
+      expect(indices).toHaveLength(1);
+      expect(indices[0].name).toBe("id_plugin");
+      expect(indices[0].indexType).toBe(expectedType);
+      expect(indices[0].columns).toEqual(["id"]);
+
+      const query = tbl.query().where("id = 42");
+      expect(await query.explainPlan()).toContain("ScalarIndexQuery");
+      expect(await query.toArray()).toHaveLength(1);
+    },
+  );
+
+  test("lists a scalar plugin without a LanceDB type by its own name", async () => {
+    const db = await connect(tmpDir.name);
+    const textTbl = await db.createTable("minhash", [
+      { text: "alpha beta" },
+      { text: "beta gamma" },
+    ]);
+    await textTbl.createIndex("text", { config: Index.plugin("minhashlsh") });
+
+    const indices = await textTbl.listIndices();
+    expect(indices).toHaveLength(1);
+    expect(indices[0].indexType).toBe("MinHashLsh");
+  });
+
+  test("rejects invalid scalar plugin configs", async () => {
+    expect(() => Index.plugin("")).toThrow("must not be empty");
+    expect(() => Index.plugin("  ")).toThrow("must not be empty");
+    expect(() => Index.plugin("zonemap", "[1]")).toThrow(
+      "must be a JSON object, got an array",
+    );
+    expect(() => Index.plugin("zonemap", "null")).toThrow(
+      "must be a JSON object, got null",
+    );
+    expect(() => Index.plugin("zonemap", "{not json")).toThrow(
+      "not valid JSON",
+    );
+    expect(() =>
+      Index.plugin("zonemap", [1] as unknown as Record<string, unknown>),
+    ).toThrow("must be a JSON object, got an array");
+
+    await expect(
+      tbl.createIndex("id", { config: Index.plugin("NoSuchPlugin") }),
+    ).rejects.toThrow("No scalar index plugin found for name 'nosuchplugin'");
+    await expect(
+      tbl.createIndex("id", { config: Index.plugin("ngram") }),
+    ).rejects.toThrow(/ngram/i);
+    expect(await tbl.listIndices()).toHaveLength(0);
   });
 
   test("should be able to get index stats", async () => {
@@ -1967,6 +2304,119 @@ describe("When creating an index", () => {
     expect(typeof vectorIdx.indexUuid).toBe("string");
     expect(vectorIdx.numIndexedRows).toBe(300);
     expect(typeof vectorIdx.indexDetails).toBe("object");
+  });
+
+  describe("with the code analyzer", () => {
+    const text = "def parseHTTPRequest(user_id): pass";
+
+    async function codeTable(options: Partial<FtsOptions> & { name?: string }) {
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable(
+        "code_analyzer",
+        [{ text }, { text: "unrelated" }],
+        { mode: "overwrite" },
+      );
+      await table.createIndex("text", {
+        config: Index.fts(options),
+        name: options.name,
+      });
+      return table;
+    }
+
+    async function matches(table: Table, query: string) {
+      const rows = await table.search(query, "fts").toArray();
+      return rows.map((row) => row.text);
+    }
+
+    it("uses a shared code analyzer preset with extra keys", async () => {
+      const preset = {
+        analyzer: "code" as const,
+        splitIdentifiers: true,
+        splitOnNumerics: false,
+        preserveOriginal: false,
+        indexOperators: true,
+        name: "body_fts",
+      };
+      const table = await codeTable(preset);
+
+      for (const query of ["http", "request", "parseHTTPRequest"]) {
+        expect(await matches(table, query)).toEqual([text]);
+      }
+
+      const input = "user_id::utf8";
+      const expected = ["user", "id", "::", "utf8"];
+      const indexedTokens = await table.tokenize(input, {
+        indexName: preset.name,
+      });
+      expect(indexedTokens.map((token) => token.text)).toEqual(expected);
+      const directTokens = await tokenize(input, preset);
+      expect(directTokens.map((token) => token.text)).toEqual(expected);
+    });
+
+    it("keeps identifiers whole when splitting is off", async () => {
+      const table = await codeTable({
+        analyzer: "code",
+        splitIdentifiers: false,
+      });
+
+      expect(await matches(table, "request")).toEqual([]);
+      expect(await matches(table, "parseHTTPRequest")).toEqual([text]);
+    });
+
+    it("treats analyzer code like the code base tokenizer", async () => {
+      const table = await codeTable({ baseTokenizer: "code" });
+
+      expect(await matches(table, "request")).toEqual([]);
+      expect(await matches(table, "parseHTTPRequest")).toEqual([text]);
+    });
+
+    it.each([
+      [{ analyzer: "code", baseTokenizer: "ngram" }, "requires baseTokenizer"],
+      [{ analyzer: "text", baseTokenizer: "code" }, "requires analyzer 'code'"],
+      [{ analyzer: "java" }, "analyzer must be"],
+      [{ splitIdentifiers: true }, "require analyzer 'code'"],
+      [
+        { baseTokenizer: "raw", indexOperators: true },
+        "require analyzer 'code'",
+      ],
+    ])("rejects invalid options %j", async (options, message) => {
+      const ftsOptions = options as Partial<FtsOptions>;
+      expect(() => Index.fts(ftsOptions)).toThrow(message);
+      await expect(tokenize("hello", ftsOptions)).rejects.toThrow(message);
+    });
+
+    it.each([{ analyzer: "code" }, { baseTokenizer: "code" }] as const)(
+      "tokenizes whole identifiers with %j",
+      async (options) => {
+        const tokens = await tokenize("parseHTTPRequest::utf8", options);
+        expect(tokens.map((token) => token.text)).toEqual([
+          "parsehttprequest",
+          "utf8",
+        ]);
+      },
+    );
+
+    it("keeps original tokens and splits numeric subwords by default", async () => {
+      const tokens = await tokenize("parseHTTPRequest::utf8", {
+        analyzer: "code",
+        splitIdentifiers: true,
+      });
+      expect(tokens.map((token) => token.text)).toEqual([
+        "parsehttprequest",
+        "parse",
+        "http",
+        "request",
+        "utf8",
+        "utf",
+        "8",
+      ]);
+    });
+
+    it("allows code flags set to false on a text index", () => {
+      expect(() =>
+        Index.fts({ splitIdentifiers: false, indexOperators: false }),
+      ).not.toThrow();
+    });
   });
 });
 
@@ -2522,6 +2972,32 @@ describe("schema evolution", function () {
       const schema = new Schema([new Field("val", listType, true)]);
       expect(await tableLists.schema()).toEqual(schema);
     }
+
+    // timestamps and durations in another time unit
+    const tableTimes = await con.createTable(
+      "times",
+      [{ ts: new Date(0), dur: 1000n }],
+      {
+        schema: new Schema([
+          new Field("ts", new arrow.TimestampMillisecond(), true),
+          new Field(
+            "dur",
+            new arrow.Duration(arrow.TimeUnit.MILLISECOND),
+            true,
+          ),
+        ]),
+      },
+    );
+    await tableTimes.alterColumns([
+      { path: "ts", dataType: new arrow.TimestampMicrosecond() },
+      { path: "dur", dataType: new arrow.Duration(arrow.TimeUnit.MICROSECOND) },
+    ]);
+    expect(await tableTimes.schema()).toEqual(
+      new Schema([
+        new Field("ts", new arrow.TimestampMicrosecond(null), true),
+        new Field("dur", new arrow.Duration(arrow.TimeUnit.MICROSECOND), true),
+      ]),
+    );
   });
 
   it("can drop a column from the schema", async function () {
@@ -2581,7 +3057,28 @@ describe("when dealing with versioning", () => {
       "checkout before running restore",
     );
   });
+
+  it("rejects a fractional checkout version", async () => {
+    const con = await connect(tmpDir.name);
+    const table = await con.createTable("vectors", [
+      { id: 1n, vector: [0.1, 0.2] },
+    ]);
+    // A fractional version would be silently truncated at the N-API boundary.
+    await expect(table.checkout(1.5)).rejects.toThrow(
+      "version must be a non-negative integer",
+    );
+  });
 });
+
+function legacyBlob(name: string): Field {
+  const field = blob(name);
+  return new Field(
+    name,
+    new Struct((field.type as Struct).children.slice(0, 2)),
+    field.nullable,
+    field.metadata,
+  );
+}
 
 describe("when dealing with blob columns", () => {
   let tmpDir: tmp.DirResult;
@@ -2591,6 +3088,89 @@ describe("when dealing with blob columns", () => {
   afterEach(() => {
     tmpDir.removeCallback();
   });
+
+  it.each([false, true])(
+    "normalizes Arrow blob layouts for append and merge (range target: %s)",
+    async (wide) => {
+      const db = await connect(tmpDir.name);
+      const schema = (full: boolean) =>
+        new Schema([
+          new Field("id", new Int64(), true),
+          full ? blob("image") : legacyBlob("image"),
+        ]);
+      const table = await db.createTable(
+        "layouts",
+        [{ id: 1n, image: Buffer.from("old") }],
+        { schema: schema(wide) },
+      );
+      await table.add(
+        makeArrowTable([{ id: 2n, image: Buffer.from("appended") }], {
+          schema: schema(!wide),
+        }),
+      );
+      await table
+        .mergeInsert("id")
+        .whenMatchedUpdateAll()
+        .whenNotMatchedInsertAll()
+        .execute(
+          makeArrowTable(
+            [
+              { id: 1n, image: Buffer.from("updated") },
+              { id: 3n, image: Buffer.from("inserted") },
+            ],
+            { schema: schema(!wide) },
+          ),
+        );
+      expect(await table.schema()).toEqual(schema(wide));
+      const rows = await table.query().withRowId().toArray();
+      rows.sort((a, b) => Number(a.id - b.id));
+      expect(
+        await table.fetchBlobs(
+          "image",
+          rows.map((row) => row._rowid as bigint),
+        ),
+      ).toEqual([
+        Buffer.from("updated"),
+        Buffer.from("appended"),
+        Buffer.from("inserted"),
+      ]);
+      if (!wide) {
+        const bad = makeArrowTable(
+          [
+            {
+              id: 1n,
+              image: { uri: "s3://registered/file", position: 0, size: 6 },
+            },
+          ],
+          { schema: schema(true) },
+        );
+        const version = await table.version();
+        await expect(table.add(bad)).rejects.toThrow(
+          /cannot store byte ranges/,
+        );
+        await expect(
+          table
+            .mergeInsert("id")
+            .whenMatchedUpdateAll()
+            .whenNotMatchedInsertAll()
+            .execute(bad),
+        ).rejects.toThrow(/cannot store byte ranges/);
+        expect(await table.version()).toBe(version);
+        expect(await table.countRows()).toBe(3);
+      }
+      const replacement = makeArrowTable(
+        [{ id: 4n, image: Buffer.from("replacement") }],
+        { schema: schema(!wide) },
+      );
+      await table.add(replacement, { mode: "overwrite" });
+      expect(await table.schema()).toEqual(schema(!wide));
+      expect(await table.countRows()).toBe(1);
+      const [row] = await table.query().withRowId().toArray();
+      expect(await table.fetchBlobs("image", [row._rowid as bigint])).toEqual([
+        Buffer.from("replacement"),
+      ]);
+    },
+  );
 
   it("rejects unsupported blob values in createTable and add", async () => {
     const db = await connect(tmpDir.name);
@@ -2667,6 +3247,100 @@ describe("when dealing with blob columns", () => {
     const bytes = await table.fetchBlobs("payload", [rows[0]._rowid as bigint]);
     expect(bytes[0]).toEqual(payload);
   });
+
+  it.each([0, 4])(
+    "fetches the exact external range at position %s after reopening",
+    async (position) => {
+      const { db, uri, payload } = await openExternalBlobTable();
+      const schema = new Schema([
+        new Field("id", new Int64(), true),
+        blob("payload"),
+      ]);
+      const rows: { id: bigint; payload: BlobInput }[] = [
+        { id: 1n, payload: Buffer.from("inline") },
+        { id: 2n, payload: { uri: new URL(uri), position, size: 6 } },
+        { id: 3n, payload: uri },
+        { id: 4n, payload: null },
+      ];
+      const table = await db.createTable("ranges", rows.slice(0, 1), {
+        schema,
+      });
+      await table.add(rows.slice(1), { allowExternalBlobOutsideBases: true });
+      table.close();
+      const reopened = await db.openTable("ranges");
+      const results = await reopened.query().withRowId().toArray();
+      results.sort((a, b) => Number(a.id - b.id));
+      expect(results[1].payload.position).toBe(BigInt(position));
+      expect(results[1].payload.size).toBe(6n);
+      expect(
+        await reopened.fetchBlobs(
+          "payload",
+          results.map((r) => r._rowid as bigint),
+        ),
+      ).toEqual([
+        Buffer.from("inline"),
+        payload.subarray(position, position + 6),
+        payload,
+        null,
+      ]);
+    },
+  );
+
+  it.each([0, 4])(
+    "rejects ranges at position %s on reopened minimal tables without writing",
+    async (position) => {
+      const { db, uri, payload } = await openExternalBlobTable();
+      const table = await db.createEmptyTable(
+        "legacy_blobs",
+        new Schema([new Field("id", new Int64(), true), legacyBlob("payload")]),
+      );
+      table.close();
+      const reopened = await db.openTable("legacy_blobs");
+      await expect(
+        reopened.add(
+          [
+            { id: 1n, payload: Buffer.from("inline") },
+            { id: 2n, payload: { uri, position, size: 6 } },
+          ],
+          { allowExternalBlobOutsideBases: true },
+        ),
+      ).rejects.toThrow(/storage schema cannot store byte ranges/);
+      expect(await reopened.countRows()).toBe(0);
+      await reopened.add(
+        [
+          { id: 3n, payload: uri },
+          { id: 4n, payload: Buffer.from("inline") },
+        ],
+        { allowExternalBlobOutsideBases: true },
+      );
+      const rows = await reopened.query().withRowId().toArray();
+      rows.sort((a, b) => Number(a.id - b.id));
+      expect(
+        await reopened.fetchBlobs(
+          "payload",
+          rows.map((r) => r._rowid as bigint),
+        ),
+      ).toEqual([payload, Buffer.from("inline")]);
+    },
+  );
+
+  it.each([{ position: 0 }, { size: 6 }, { position: 0, size: 0 }])(
+    "rejects partial or empty ranges without writing: %p",
+    async (range) => {
+      const { db, uri } = await openExternalBlobTable();
+      const table = await db.createEmptyTable(
+        "invalid_ranges",
+        new Schema([blob("payload")]),
+      );
+      await expect(
+        table.add(
+          [{ payload: Buffer.from("inline") }, { payload: { uri, ...range } }],
+          { allowExternalBlobOutsideBases: true },
+        ),
+      ).rejects.toThrow(/both position and size|size must be positive/);
+      expect(await table.countRows()).toBe(0);
+    },
+  );
 
   it("applies the external blob opt-in only to the current add", async () => {
     const { table, uri } = await openExternalBlobTable();
@@ -2778,6 +3452,43 @@ describe("when dealing with blob columns", () => {
       results.map((row) => row._rowid as bigint),
     );
     expect(bytes.map((b) => b?.toString())).toEqual(["new", "hi"]);
+  });
+
+  it("fetchBlobRanges reads local ranges with order, duplicates, nulls and validation", async () => {
+    const { table, rowIds } = await openBlobTable();
+    const [alphaId, betaId, nullId] = rowIds;
+    const requests = [
+      { rowId: betaId, offset: 1n, length: 3n },
+      { rowId: alphaId, offset: 0n, length: 2n },
+      { rowId: nullId, offset: 0n, length: 1n },
+      { rowId: alphaId, offset: 5n, length: 0n },
+      { rowId: betaId, offset: 1n, length: 3n },
+    ];
+    expect(await table.fetchBlobRanges("image", requests)).toEqual([
+      Buffer.from("eta"),
+      Buffer.from("al"),
+      null,
+      Buffer.alloc(0),
+      Buffer.from("eta"),
+    ]);
+    expect(await table.fetchBlobRanges("image", [])).toEqual([]);
+    await expect(
+      table.fetchBlobRanges("image", [
+        { rowId: alphaId, offset: 4n, length: 2n },
+      ]),
+    ).rejects.toThrow();
+    await expect(
+      table.fetchBlobRanges("image", [
+        { rowId: (1n << 63n) - 1n, offset: 0n, length: 1n },
+      ]),
+    ).rejects.toThrow();
+    const controller = new AbortController();
+    expect(
+      await table.fetchBlobRanges("image", requests, {
+        signal: controller.signal,
+      }),
+    ).toHaveLength(5);
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
   });
 
   it("discovers blob columns", async () => {
@@ -2995,29 +3706,6 @@ describe("when dealing with blob columns", () => {
     expect(await handle!.read()).toEqual(alpha);
   });
 
-  it("cancels an in-flight read", async () => {
-    const db = await connect(tmpDir.name);
-    const schema = new Schema([
-      new Field("id", new Int64(), true),
-      blob("payload", { inlineSizeThreshold: 0, dedicatedSizeThreshold: 1 }),
-    ]);
-    const payload = Buffer.alloc(32 * 1024 * 1024, 7);
-    const table = await db.createTable("large_blobs", [{ id: 1n, payload }], {
-      schema,
-    });
-    const [row] = await table.query().withRowId().toArray();
-    const [handle] = await table.fetchBlobFiles("payload", [
-      row._rowid as bigint,
-    ]);
-    const controller = new AbortController();
-    const pending = handle!.readRange(0n, handle!.size(), {
-      signal: controller.signal,
-    });
-    controller.abort();
-    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
-    expect(await handle!.readRange(0n, 4n)).toEqual(payload.subarray(0, 4));
-  });
-
   it("toArrow returns blob bytes with blobMode bytes", async () => {
     const { table, alpha, beta } = await openBlobTable();
     const result = await table.query().toArrow({ blobMode: "bytes" });
@@ -3127,51 +3815,64 @@ describe("when dealing with blob columns", () => {
     ).rejects.toThrow(/blobMode must be/);
   });
 
-  it("reruns the query when the table changes before the version check", async () => {
-    const { table, native, update } = await openVersionedBlobTable();
-    const liveVersion = native.version.bind(native);
-    native.version = async () => {
-      native.version = liveVersion;
-      await update(2n, "new");
-      return liveVersion();
-    };
-    const [row] = await table.query().toArray({ blobMode: "bytes" });
-    expect(row.generation).toBe(2n);
-    expect(Buffer.from(row.image).toString()).toBe("new");
-  });
+  it.each([false, true])(
+    "reruns the query when the table changes before the version check (nested: %s)",
+    async (nested) => {
+      const { table, native, update } = await openVersionedBlobTable(nested);
+      const liveVersion = native.version.bind(native);
+      native.version = async () => {
+        native.version = liveVersion;
+        await update(2n, "new");
+        return liveVersion();
+      };
+      const [row] = await table.query().toArray({ blobMode: "bytes" });
+      expect(row.generation).toBe(2n);
+      expect(Buffer.from(nested ? row.info.image : row.image).toString()).toBe(
+        "new",
+      );
+    },
+  );
 
-  it("reads bytes from the query's version when a write lands before the fetch", async () => {
-    const { table, native, update } = await openVersionedBlobTable();
-    const liveVersion = native.version.bind(native);
-    native.version = async () => {
-      native.version = liveVersion;
-      const version = await liveVersion();
-      await update(2n, "new");
-      return version;
-    };
-    const [row] = await table.query().toArray({ blobMode: "bytes" });
-    expect(row.generation).toBe(1n);
-    expect(Buffer.from(row.image).toString()).toBe("old");
-  });
+  it.each([false, true])(
+    "reads bytes from the query's version when a write lands before the fetch (nested: %s)",
+    async (nested) => {
+      const { table, native, update } = await openVersionedBlobTable(nested);
+      const liveVersion = native.version.bind(native);
+      native.version = async () => {
+        native.version = liveVersion;
+        const version = await liveVersion();
+        await update(2n, "new");
+        return version;
+      };
+      const [row] = await table.query().toArray({ blobMode: "bytes" });
+      expect(row.generation).toBe(1n);
+      expect(Buffer.from(nested ? row.info.image : row.image).toString()).toBe(
+        "old",
+      );
+    },
+  );
 
-  it("fails when the table changes during every attempt", async () => {
-    const { table, native, update } = await openVersionedBlobTable();
-    const liveVersion = native.version.bind(native);
-    let generation = 1n;
-    native.version = async () => {
-      generation += 1n;
-      await update(generation, `generation ${generation}`);
-      return liveVersion();
-    };
-    try {
-      await expect(
-        table.query().toArray({ blobMode: "bytes" }),
-      ).rejects.toThrow(/changed during each of 3 attempts/);
-      expect(generation).toBe(4n);
-    } finally {
-      native.version = liveVersion;
-    }
-  });
+  it.each([false, true])(
+    "fails when the table changes during every attempt (nested: %s)",
+    async (nested) => {
+      const { table, native, update } = await openVersionedBlobTable(nested);
+      const liveVersion = native.version.bind(native);
+      let generation = 1n;
+      native.version = async () => {
+        generation += 1n;
+        await update(generation, `generation ${generation}`);
+        return liveVersion();
+      };
+      try {
+        await expect(
+          table.query().toArray({ blobMode: "bytes" }),
+        ).rejects.toThrow(/changed during each of 3 attempts/);
+        expect(generation).toBe(4n);
+      } finally {
+        native.version = liveVersion;
+      }
+    },
+  );
 
   it("rejects fetchBlobs on a non-blob column", async () => {
     const { table, rowIds } = await openBlobTable();
@@ -3196,6 +3897,106 @@ describe("when dealing with blob columns", () => {
       rows[0]._rowid as bigint,
     ]);
     expect(bytes[0]!.equals(payload)).toBe(true);
+  });
+
+  it("returns bytes for blobs nested in structs", async () => {
+    const { table, alpha, empty } = await openNestedBlobTable();
+    const rows = await table.query().toArray({ blobMode: "bytes" });
+    const byId = new Map(rows.map((row) => [Number(row.id), row]));
+    expect(Buffer.from(byId.get(1)!.info.image)).toEqual(alpha);
+    expect(byId.get(1)!.info.caption).toBe("one");
+    expect(byId.get(2)!.info.image).toBeNull();
+    expect(byId.get(2)!.info.caption).toBe("two");
+    expect(byId.get(3)!.info).toBeNull();
+    expect(Buffer.from(byId.get(4)!.info.image)).toEqual(empty);
+  });
+
+  it("lines up nested rows and bytes across single-row batches", async () => {
+    const { table, alpha, empty } = await openNestedBlobTable();
+    const result = await table
+      .query()
+      .toArrow({ blobMode: "bytes", maxBatchLength: 1 });
+    expect(result.batches.length).toBe(4);
+    const byId = new Map(result.toArray().map((row) => [Number(row.id), row]));
+    expect(Buffer.from(byId.get(1)!.info.image)).toEqual(alpha);
+    expect(byId.get(1)!.info.caption).toBe("one");
+    expect(byId.get(2)!.info.image).toBeNull();
+    expect(byId.get(2)!.info.caption).toBe("two");
+    expect(byId.get(3)!.info).toBeNull();
+    expect(Buffer.from(byId.get(4)!.info.image)).toEqual(empty);
+  });
+
+  it("handles struct fields named like Object prototypes", async () => {
+    const db = await connect(tmpDir.name);
+    const schema = new Schema([
+      new Field("id", new Int64(), true),
+      new Field(
+        "info",
+        new Struct([
+          new Field("constructor", new Struct([blob("image")]), true),
+        ]),
+        true,
+      ),
+    ]);
+    const payload = Buffer.from("proto");
+    const table = await db.createTable(
+      "prototype_named_blobs",
+      [{ id: 1n, info: { constructor: { image: payload } } }],
+      { schema },
+    );
+    expect(await table.blobColumns()).toEqual(["info.constructor.image"]);
+    const [row] = await table.query().toArray({ blobMode: "bytes" });
+    // Arrow's StructRow shadows the `constructor` property, so read the
+    // field through the JSON form instead of property access.
+    const info = JSON.parse(JSON.stringify(row.info));
+    expect(Buffer.from(Object.values<number>(info.constructor.image))).toEqual(
+      payload,
+    );
+  });
+
+  it("returns nested blob bytes for a struct selection", async () => {
+    const { table, alpha } = await openNestedBlobTable();
+    const [row] = await table
+      .query()
+      .where("id = 1")
+      .select(["info"])
+      .toArray({ blobMode: "bytes" });
+    expect(Object.keys(row)).toEqual(["info"]);
+    expect(Buffer.from(row.info.image)).toEqual(alpha);
+    expect(row.info.caption).toBe("one");
+  });
+
+  it("returns nested blob bytes through aliases", async () => {
+    const { table, alpha } = await openNestedBlobTable();
+    const [row] = await table
+      .query()
+      .where("id = 1")
+      .select(
+        new Map([
+          ["picture", "info.image"],
+          ["details", "info"],
+        ]),
+      )
+      .toArray({ blobMode: "bytes" });
+    expect(Buffer.from(row.picture)).toEqual(alpha);
+    expect(Buffer.from(row.details.image)).toEqual(alpha);
+    expect(row.details.caption).toBe("one");
+  });
+
+  it("returns a nested bytes schema for an empty result", async () => {
+    const { table } = await openNestedBlobTable();
+    const result = await table
+      .query()
+      .where("id > 100")
+      .toArrow({ blobMode: "bytes" });
+    expect(result.numRows).toBe(0);
+    const field = result.schema.fields.find((f) => f.name === "info")!;
+    expect(arrow.DataType.isStruct(field.type)).toBe(true);
+    const image = (field.type as Struct).children.find(
+      (f) => f.name === "image",
+    )!;
+    expect(arrow.DataType.isLargeBinary(image.type)).toBe(true);
+    expect(isBlobField(image)).toBe(false);
   });
 
   it("creates list blobs without advertising unfetchable elements", async () => {
@@ -3355,18 +4156,28 @@ describe("when dealing with blob columns", () => {
     ).map((value) => (value == null ? null : Number(value.size)));
   }
 
-  async function openVersionedBlobTable() {
+  async function openVersionedBlobTable(nested = false) {
     const db = await connect(tmpDir.name, {
       storageOptions: { newTableEnableStableRowIds: "true" },
     });
     const schema = new Schema([
       new Field("id", new Int64(), false),
       new Field("generation", new Int64(), true),
-      blob("image"),
+      nested
+        ? new Field("info", new Struct([blob("image")]), true)
+        : blob("image"),
     ]);
     const table = await db.createTable(
       "versions",
-      [{ id: 1n, generation: 1n, image: Buffer.from("old") }],
+      [
+        {
+          id: 1n,
+          generation: 1n,
+          ...(nested
+            ? { info: { image: Buffer.from("old") } }
+            : { image: Buffer.from("old") }),
+        },
+      ],
       { schema },
     );
     const native = (
@@ -3376,7 +4187,15 @@ describe("when dealing with blob columns", () => {
       await table
         .mergeInsert("id")
         .whenMatchedUpdateAll()
-        .execute([{ id: 1n, generation, image: Buffer.from(image) }]);
+        .execute([
+          {
+            id: 1n,
+            generation,
+            ...(nested
+              ? { info: { image: Buffer.from(image) } }
+              : { image: Buffer.from(image) }),
+          },
+        ]);
     };
     return { table, native, update };
   }
@@ -3404,6 +4223,31 @@ describe("when dealing with blob columns", () => {
     );
     const rowIds = [1, 2, 3].map((id) => rowIdById.get(id)!);
     return { table, rowIds, alpha, beta };
+  }
+
+  async function openNestedBlobTable() {
+    const db = await connect(tmpDir.name);
+    const schema = new Schema([
+      new Field("id", new Int64(), true),
+      new Field(
+        "info",
+        new Struct([blob("image"), new Field("caption", new Utf8(), true)]),
+        true,
+      ),
+    ]);
+    const alpha = Buffer.from("alpha");
+    const empty = Buffer.alloc(0);
+    const table = await db.createTable(
+      "nested_blobs",
+      [{ id: 1n, info: { image: alpha, caption: "one" } }],
+      { schema },
+    );
+    await table.add([
+      { id: 2n, info: { image: null, caption: "two" } },
+      { id: 3n, info: null },
+      { id: 4n, info: { image: empty, caption: "four" } },
+    ]);
+    return { table, alpha, empty };
   }
 
   async function openExternalBlobTable() {
@@ -3512,6 +4356,701 @@ describe("when dealing with tags", () => {
     await table.add([{ id: 3n, vector: [0.5, 0.6] }]);
     expect(await table.countRows()).toBe(2);
   });
+
+  it("defaults create version to the handle's visible version", async () => {
+    const conn = await connect(tmpDir.name, {
+      readConsistencyInterval: 0,
+    });
+    const table = await conn.createTable("my_table", [{ id: 1 }]);
+    await table.add([{ id: 2 }]);
+    const tags = await table.tags();
+
+    await tags.create("live");
+    expect(await tags.getVersion("live")).toBe(2);
+
+    await table.checkout(1);
+    await tags.create("pinned");
+    expect(await tags.getVersion("pinned")).toBe(1);
+
+    // An explicit version is independent of the version this handle shows.
+    await tags.create("explicit", 2);
+    expect(await tags.getVersion("explicit")).toBe(2);
+
+    // A tag checkout is still a visible version, not "latest".
+    await table.checkoutLatest();
+    await table.add([{ id: 3 }]);
+    expect(await table.version()).toBe(3);
+    await table.checkout("live");
+    await tags.create("tag-checkout");
+    expect(await tags.getVersion("tag-checkout")).toBe(2);
+  });
+
+  it("returns serializable TagContents instances from list()", async () => {
+    const conn = await connect(tmpDir.name, {
+      readConsistencyInterval: 0,
+    });
+    const table = await conn.createTable("my_table", [
+      { id: 1n, vector: [0.1, 0.2] },
+    ]);
+    const tagsManager = await table.tags();
+    await tagsManager.create("tag1", 1);
+
+    const list = await tagsManager.list();
+    const tag1 = list["tag1"];
+
+    // The runtime class export and instance identity are preserved.
+    expect(tag1).toBeInstanceOf(TagContents);
+
+    // version and manifestSize are own enumerable properties, so spread
+    // and JSON serialization see them.
+    expect(Object.keys(tag1)).toEqual(
+      expect.arrayContaining(["version", "manifestSize"]),
+    );
+    expect({ ...tag1 }.version).toBe(1);
+
+    const serialized = JSON.parse(JSON.stringify(list));
+    expect(serialized["tag1"].version).toBe(1);
+    expect(serialized["tag1"].manifestSize).toBeGreaterThan(0);
+  });
+
+  it("rejects non-integer tag versions", async () => {
+    const conn = await connect(tmpDir.name, {
+      readConsistencyInterval: 0,
+    });
+    const table = await conn.createTable("my_table", [
+      { id: 1n, vector: [0.1, 0.2] },
+    ]);
+    const tagsManager = await table.tags();
+    // Fractional versions would be silently truncated at the N-API boundary
+    // and negative ones would wrap; they must be rejected instead.
+    await expect(tagsManager.create("bad", 1.5)).rejects.toThrow(
+      "version must be a non-negative integer",
+    );
+    await expect(tagsManager.create("bad", -1)).rejects.toThrow(
+      "version must be a non-negative integer",
+    );
+    await expect(tagsManager.update("bad", 2.9)).rejects.toThrow(
+      "version must be a non-negative integer",
+    );
+  });
+
+  it("keeps create without a version tagging the visible version", async () => {
+    const conn = await connect(tmpDir.name, {
+      readConsistencyInterval: 0,
+    });
+    const table = await conn.createTable("my_table", [{ id: 1 }]);
+    const tagsManager = await table.tags();
+
+    await tagsManager.create("omitted");
+    expect(await tagsManager.getVersion("omitted")).toBe(1);
+    await tagsManager.create("nullable", null);
+    expect(await tagsManager.getVersion("nullable")).toBe(1);
+  });
+});
+
+describe("query option validation", () => {
+  let tmpDir: tmp.DirResult;
+  beforeEach(() => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+  });
+  afterEach(() => {
+    tmpDir.removeCallback();
+  });
+
+  it("rejects non-integer query options", async () => {
+    const conn = await connect(tmpDir.name);
+    const table = await conn.createTable("my_table", [
+      { id: 1n, vector: [0.1, 0.2] },
+    ]);
+    // Integer-contract options would be silently truncated at the N-API
+    // boundary; they must be rejected instead.
+    expect(() => table.query().limit(2.5)).toThrow(
+      "limit must be an integer between 0 and 4294967295",
+    );
+    expect(() => table.vectorSearch([0.1, 0.2]).nprobes(1.5)).toThrow(
+      "nprobes must be a non-negative integer",
+    );
+    expect(() => table.vectorSearch([0.1, 0.2]).minimumNprobes(0.5)).toThrow(
+      "minimumNprobes must be a non-negative integer",
+    );
+    expect(() => table.vectorSearch([0.1, 0.2]).maximumNprobes(2.5)).toThrow(
+      "maximumNprobes must be a non-negative integer",
+    );
+    expect(() => table.vectorSearch([0.1, 0.2]).ef(3.5)).toThrow(
+      "ef must be a non-negative integer",
+    );
+    expect(() => table.vectorSearch([0.1, 0.2]).refineFactor(1.5)).toThrow(
+      "refineFactor must be a non-negative integer",
+    );
+    // searchEffort is legitimately fractional and must keep working.
+    expect(() =>
+      table.vectorSearch([0.1, 0.2]).searchEffort(0.75),
+    ).not.toThrow();
+  });
+
+  it("checks limit against the native u32 range and preserves limit(0)", async () => {
+    const conn = await connect(tmpDir.name);
+    const table = await conn.createTable("my_table", [
+      { id: 1n, vector: [0.1, 0.2] },
+      { id: 2n, vector: [0.3, 0.4] },
+    ]);
+    // The upper u32 boundary is accepted for plain and vector queries...
+    expect(() => table.query().limit(4294967295)).not.toThrow();
+    expect(() =>
+      table.vectorSearch([0.1, 0.2]).limit(4294967295),
+    ).not.toThrow();
+    // ...and one past it is rejected before native conversion.
+    expect(() => table.query().limit(4294967296)).toThrow(
+      "limit must be an integer between 0 and 4294967295",
+    );
+    expect(() => table.vectorSearch([0.1, 0.2]).limit(4294967296)).toThrow(
+      "limit must be an integer between 0 and 4294967295",
+    );
+    // limit(0) still returns no rows from a plain query.
+    expect(await table.query().limit(0).toArray()).toHaveLength(0);
+  });
+});
+
+describe("when dealing with branches", () => {
+  let tmpDir: tmp.DirResult;
+  beforeEach(() => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+  });
+  afterEach(() => {
+    tmpDir.removeCallback();
+  });
+
+  it("returns serializable BranchContents instances from list()", async () => {
+    const conn = await connect(tmpDir.name);
+    const table = await conn.createTable("my_table", [{ i: 0 }]);
+    const branches = await table.branches();
+    await branches.create("exp");
+
+    // No SDK writes branch metadata yet, so give the stored ref file
+    // non-empty metadata and a known creation time in Unix seconds.
+    const refPath = path.join(
+      tmpDir.name,
+      "my_table.lance",
+      "_refs",
+      "branches",
+      "exp.json",
+    );
+    const stored = JSON.parse(fs.readFileSync(refPath, "utf8"));
+    stored.metadata = { owner: "test", ["__proto__"]: "kept" };
+    stored.createAt = 1700000000;
+    fs.writeFileSync(refPath, JSON.stringify(stored));
+
+    const list = await branches.list();
+    const exp = list["exp"];
+
+    // The runtime class export and instance identity are preserved.
+    expect(exp).toBeInstanceOf(BranchContents);
+
+    // All fields are own enumerable properties, so spread and JSON
+    // serialization see them.
+    expect(Object.keys(exp)).toEqual(
+      expect.arrayContaining([
+        "parentBranch",
+        "parentVersion",
+        "createAt",
+        "manifestSize",
+        "metadata",
+      ]),
+    );
+    expect({ ...exp }.createAt).toBe(1700000000);
+
+    const serialized = JSON.parse(JSON.stringify(list));
+    expect(serialized["exp"].createAt).toBe(1700000000);
+    expect(serialized["exp"].metadata).toEqual({
+      owner: "test",
+      ["__proto__"]: "kept",
+    });
+    expect(serialized["exp"].manifestSize).toBeGreaterThan(0);
+    expect(serialized["exp"].parentBranch).toBeNull();
+
+    // `__proto__` survives the binding conversion as an own data property
+    // instead of being swallowed by the prototype setter.
+    const metadata = exp.metadata;
+    // The key did not go through the prototype setter ...
+    expect(Object.getPrototypeOf(metadata)).not.toBe("kept");
+    // ... and exists as an own data property.
+    expect(
+      Object.getOwnPropertyDescriptor(metadata, "__proto__"),
+    ).toMatchObject({ value: "kept", enumerable: true, writable: true });
+    const roundTripped = JSON.parse(JSON.stringify(metadata));
+    expect(
+      Object.getOwnPropertyDescriptor(roundTripped, "__proto__")?.value,
+    ).toBe("kept");
+  });
+
+  it("keeps the BranchContents type assignable from the released shape", async () => {
+    // Compile-time contract: values typed against 0.41.0/0.42.0-beta.x, which
+    // only exposed parentBranch/parentVersion/manifestSize, still satisfy the
+    // exported type.
+    const legacy: BranchContents = {
+      parentVersion: 3,
+      manifestSize: 128,
+    };
+    expect(legacy.parentVersion).toBe(3);
+    expect(legacy.parentBranch).toBeUndefined();
+
+    // Callers may carry extra fields of any type: the released shape has no
+    // createAt/metadata, so nothing constrains them.
+    const view = { parentVersion: 1, manifestSize: 512, createAt: new Date() };
+    const branch: BranchContents = view;
+    expect(branch.manifestSize).toBe(512);
+
+    interface AnnotatedBranch extends BranchContents {
+      metadata: { priority: number };
+    }
+    const annotated: AnnotatedBranch = {
+      parentVersion: 2,
+      manifestSize: 64,
+      metadata: { priority: 1 },
+    };
+    expect(annotated.metadata.priority).toBe(1);
+
+    // The exported constructor's prototype stays typed as BranchContents.
+    const proto: BranchContents = BranchContents.prototype;
+    expect(typeof proto).toBe("object");
+
+    // branches.list() still guarantees both newer fields, in its return type
+    // and at runtime.
+    const conn = await connect(tmpDir.name);
+    const table = await conn.createTable("my_table", [{ i: 0 }]);
+    const branches = await table.branches();
+    await branches.create("exp");
+    const exp = (await branches.list())["exp"];
+    const createAt: number = exp.createAt;
+    const metadata: Record<string, string> = exp.metadata;
+    expect(createAt).toBeGreaterThan(0);
+    expect(metadata).toEqual({});
+  });
+
+  it("reads cross-branch tags without redirecting writes or restores", async () => {
+    const conn = await connect(tmpDir.name, { readConsistencyInterval: 0 });
+    const main = await conn.createTable("tag_branch", [{ i: 0 }]);
+    const exp = await (await main.branches()).create("exp");
+    await main.add([{ i: 100 }]);
+    await exp.add([{ i: 10 }]);
+    await (await main.tags()).create("main-v2", 2);
+    await (await exp.tags()).create("exp-v2", 2);
+
+    for (const [handle, tag, ownBranch, snapshotRow] of [
+      [main, "exp-v2", null, 10],
+      [exp, "main-v2", "exp", 100],
+    ] as const) {
+      await handle.checkout(tag);
+      expect(await handle.version()).toBe(2);
+      expect(await handle.countRows(`i = ${snapshotRow}`)).toBe(1);
+      await expect(handle.restore()).rejects.toThrow("cannot restore");
+      expect(await main.version()).toBe(2);
+      expect(await exp.version()).toBe(2);
+      await handle.checkoutLatest();
+      expect(handle.currentBranch()).toBe(ownBranch);
+    }
+    await main.add([{ i: 101 }]);
+    await exp.add([{ i: 11 }]);
+
+    for (const [branch, expectedRow, unexpectedRow] of [
+      ["main", 101, 11],
+      ["exp", 11, 101],
+    ] as const) {
+      const fresh = await (await main.branches()).checkout(branch);
+      expect(await fresh.version()).toBe(3);
+      expect(await fresh.countRows()).toBe(3);
+      expect(await fresh.countRows(`i = ${expectedRow}`)).toBe(1);
+      expect(await fresh.countRows(`i = ${unexpectedRow}`)).toBe(0);
+    }
+  });
+
+  it("forks from a tag on a branch with the same version as main", async () => {
+    const conn = await connect(tmpDir.name, {
+      readConsistencyInterval: 0,
+    });
+    const table = await conn.createTable("my_table", [{ i: 0 }]);
+    const branches = await table.branches();
+
+    const exp = await branches.create("exp");
+    await exp.add([{ i: 10 }]);
+    const expVersion = await exp.version();
+    await (await exp.tags()).create("exp-v2", expVersion);
+
+    // main reaches the same numeric version with different rows.
+    await table.add([{ i: 100 }]);
+    expect(await table.version()).toBe(expVersion);
+
+    const fromTag = await branches.create("from-tag", {
+      fromTag: "exp-v2",
+    });
+    expect(fromTag.currentBranch()).toBe("from-tag");
+    expect(await fromTag.countRows("i = 10")).toBe(1);
+    expect(await fromTag.countRows("i = 100")).toBe(0);
+
+    // The existing positional branch/version path keeps its ordering.
+    const positional = await branches.create("from-exp", "exp", expVersion);
+    expect(positional.currentBranch()).toBe("from-exp");
+    expect(await positional.countRows("i = 10")).toBe(1);
+    expect(await positional.countRows("i = 100")).toBe(0);
+  });
+
+  it("rejects a fractional source version when creating a branch", async () => {
+    const conn = await connect(tmpDir.name);
+    const table = await conn.createTable("my_table", [{ i: 0 }]);
+    await table.add([{ i: 1 }]);
+    const branches = await table.branches();
+
+    await expect(branches.create("invalid", undefined, 1.5)).rejects.toThrow(
+      "fromVersion must be a non-negative integer",
+    );
+    expect(await branches.list()).not.toHaveProperty("invalid");
+  });
+
+  it("rejects a fractional branch version on checkout and open", async () => {
+    const conn = await connect(tmpDir.name);
+    const table = await conn.createTable("my_table", [{ i: 0 }]);
+    const branches = await table.branches();
+    const branch = await branches.create("exp");
+    await branch.add([{ i: 1 }]);
+    await branch.add([{ i: 2 }]);
+
+    const results = await Promise.allSettled([
+      branches.checkout("exp", 2.5),
+      conn.openTable("my_table", undefined, { branch: "exp", version: 2.5 }),
+    ]);
+    expect(results).toEqual([
+      {
+        status: "rejected",
+        reason: new Error("version must be a non-negative integer"),
+      },
+      {
+        status: "rejected",
+        reason: new Error("version must be a non-negative integer"),
+      },
+    ]);
+  });
+
+  it("rejects fromTag combined with another source before main normalization", async () => {
+    const conn = await connect(tmpDir.name);
+    const table = await conn.createTable("my_table", [{ i: 0 }]);
+    await (await table.tags()).create("baseline");
+    const branches = await table.branches();
+
+    // fromRef="main" must not normalize the conflict away.
+    const mixedSources = { fromTag: "baseline", fromRef: "main" };
+    await expect(branches.create("conflict", mixedSources)).rejects.toThrow(
+      "fromTag cannot be combined",
+    );
+
+    // JavaScript callers can still pass the legacy version position.
+    const createWithLegacyVersion = branches.create.bind(branches) as (
+      name: string,
+      options: { fromTag: string },
+      fromVersion: number,
+    ) => Promise<Table>;
+    await expect(
+      createWithLegacyVersion("conflict", { fromTag: "baseline" }, 1),
+    ).rejects.toThrow("fromTag cannot be combined");
+    expect(await branches.list()).not.toHaveProperty("conflict");
+  });
+
+  it("hints at fromTag only for a missing Embedded branch", async () => {
+    const conn = await connect(tmpDir.name);
+    const table = await conn.createTable("my_table", [{ i: 0 }]);
+    const branches = await table.branches();
+    const base = await branches.create("base");
+    await base.add([{ i: 1 }]);
+    await (await table.tags()).create("baseline");
+
+    // A tag passed through fromRef keeps the original failure and gains a
+    // static hint without probing the ref again.
+    await expect(branches.create("missing", "baseline")).rejects.toThrow(
+      'branches.create("missing", { fromTag: "baseline" })',
+    );
+
+    // A missing version is not an unresolved branch, so it gets no hint.
+    const missingVersion = await branches
+      .create("missing-version", "base", 9999)
+      .then(
+        () => undefined,
+        (error: Error) => error,
+      );
+    expect(missingVersion?.message).toContain("9999");
+    expect(missingVersion?.message).not.toContain("fromTag");
+  });
+});
+
+describe("when dealing with table delta", () => {
+  let tmpDir: tmp.DirResult;
+  // biome-ignore lint/style/useNamingConvention: storage option wire format
+  const stableRowIds = { new_table_enable_stable_row_ids: "true" };
+
+  beforeEach(() => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+  });
+  afterEach(() => {
+    tmpDir.removeCallback();
+  });
+
+  async function readDelta(
+    reader: TableDeltaReader,
+  ): Promise<arrow.RecordBatch[]> {
+    const batches: arrow.RecordBatch[] = [];
+    for await (const batch of reader) {
+      batches.push(batch);
+    }
+    return batches;
+  }
+
+  function deltaColumn(batches: arrow.RecordBatch[], name: string): unknown[] {
+    return batches.flatMap((batch) => batch.getChild(name)?.toJSON() ?? []);
+  }
+
+  it("streams rows, transactions, and empty schemas", async () => {
+    const conn = await connect(tmpDir.name);
+    const table = await conn.createTable(
+      "delta_rows",
+      [
+        { id: 1, value: 0 },
+        { id: 2, value: 0 },
+      ],
+      { mode: "overwrite", storageOptions: stableRowIds },
+    );
+    const tags = await table.tags();
+    await tags.create("baseline", await table.version());
+    await table.add([{ id: 3, value: 0 }]);
+    await table.update({ where: "id = 1", values: { value: 10 } });
+    await table.delete("id = 2");
+
+    const delta = await table.delta("baseline", 4n);
+    expect(delta.beginVersion).toBe(1n);
+    expect(delta.endVersion).toBe(4n);
+
+    const insertedReader = delta.insertedRows();
+    expect(
+      (await insertedReader.schema()).fields.map((field) => field.name),
+    ).toEqual([
+      "id",
+      "value",
+      "_rowid",
+      "_row_created_at_version",
+      "_row_last_updated_at_version",
+    ]);
+    const inserted = await readDelta(insertedReader);
+    expect(deltaColumn(inserted, "id")).toEqual([3]);
+
+    const updated = await readDelta(delta.updatedRows());
+    expect(deltaColumn(updated, "id")).toEqual([1]);
+    const upserted = await readDelta(delta.upsertedRows());
+    expect((deltaColumn(upserted, "id") as number[]).sort()).toEqual([1, 3]);
+
+    const deleted = await readDelta(delta.deletedRowIds());
+    expect(deleted).toHaveLength(1);
+    expect(deleted[0].schema.fields.map((field) => field.name)).toEqual([
+      "_rowid",
+    ]);
+    const deletedIds = deltaColumn(deleted, "_rowid");
+    expect(deletedIds).toHaveLength(1);
+    expect(typeof deletedIds[0]).toBe("bigint");
+
+    const transactions = await delta.listTransactions();
+    expect(transactions.map((tx) => tx.operation)).toEqual([
+      "Append",
+      "Update",
+      "Delete",
+    ]);
+    expect(transactions.map((tx) => tx.readVersion)).toEqual([1n, 2n, 3n]);
+    expect(transactions.every((tx) => typeof tx.readVersion === "bigint")).toBe(
+      true,
+    );
+
+    // Early drop after the first batch must not throw or force the rest of the
+    // stream to materialize.
+    let batchesSeen = 0;
+    for await (const _batch of delta.upsertedRows()) {
+      batchesSeen += 1;
+      break;
+    }
+    expect(batchesSeen).toBe(1);
+
+    const equal = await table.delta(2, 2);
+    const equalReader = equal.insertedRows();
+    expect(
+      (await equalReader.schema()).fields.map((field) => field.name),
+    ).toEqual([
+      "id",
+      "value",
+      "_rowid",
+      "_row_created_at_version",
+      "_row_last_updated_at_version",
+    ]);
+    expect(await readDelta(equalReader)).toEqual([]);
+    expect(
+      (await equal.deletedRowIds().schema()).fields.map((field) => field.name),
+    ).toEqual(["_rowid"]);
+    expect(await equal.listTransactions()).toEqual([]);
+  });
+
+  it("pins the visible target without moving checkout state", async () => {
+    const conn = await connect(tmpDir.name);
+    const table = await conn.createTable("delta_pinned", [{ id: 1 }], {
+      storageOptions: stableRowIds,
+    });
+    await table.add([{ id: 2 }]);
+    await table.update({ where: "id = 1", values: { id: 10 } });
+
+    await table.checkout(2);
+    const pinned = await table.delta(1n);
+    expect(pinned.beginVersion).toBe(1n);
+    expect(pinned.endVersion).toBe(2n);
+    expect(deltaColumn(await readDelta(pinned.insertedRows()), "id")).toEqual([
+      2,
+    ]);
+    expect(await table.version()).toBe(2);
+
+    const explicit = await table.delta(1n, 3n);
+    expect(deltaColumn(await readDelta(explicit.updatedRows()), "id")).toEqual([
+      10,
+    ]);
+    expect(await table.version()).toBe(2);
+    await table.checkoutLatest();
+  });
+
+  it("does not start a rejected reader until it is used", async () => {
+    const conn = await connect(tmpDir.name);
+    const table = await conn.createTable("delta_lazy", [{ id: 1 }]);
+    await table.add([{ id: 2 }]);
+
+    const delta = await table.delta(1);
+    const reader = delta.insertedRows();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(unhandled).toEqual([]);
+      await expect(reader.schema()).rejects.toThrow(/stable row ids/);
+      await expect(reader.next()).rejects.toThrow(/stable row ids/);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("routes schema and Arrow decode failures through terminal cleanup", async () => {
+    let schemaOpens = 0;
+    const schemaFailure = new TableDelta({
+      insertedRows: async () => {
+        schemaOpens += 1;
+        return {
+          schema: async () => {
+            throw new Error("schema export failed");
+          },
+          next: async () => {
+            throw new Error("reader must not poll after schema failure");
+          },
+        };
+      },
+    } as never);
+
+    const schemaReader = schemaFailure.insertedRows();
+    await expect(schemaReader.schema()).rejects.toThrow("schema export failed");
+    await expect(schemaReader.next()).rejects.toThrow("schema export failed");
+    expect(schemaOpens).toBe(1);
+
+    const nextReader = schemaFailure.insertedRows();
+    await expect(nextReader.next()).rejects.toThrow("schema export failed");
+    expect(schemaOpens).toBe(2);
+
+    let decodeOpens = 0;
+    const decodeFailure = new TableDelta({
+      insertedRows: async () => {
+        decodeOpens += 1;
+        return {
+          schema: async () => Buffer.from("not an Arrow IPC schema"),
+          next: async () => {
+            throw new Error("reader must not poll after decode failure");
+          },
+        };
+      },
+    } as never);
+
+    const decodeReader = decodeFailure.insertedRows();
+    await expect(decodeReader.schema()).rejects.toThrow();
+    await expect(decodeReader.next()).rejects.toThrow();
+    expect(decodeOpens).toBe(1);
+  });
+
+  it("uses one reader cursor and releases it on early drop", async () => {
+    const conn = await connect(tmpDir.name);
+    const table = await conn.createTable("delta_reader", [{ id: 1 }], {
+      storageOptions: stableRowIds,
+    });
+    await table.add([{ id: 2 }]);
+    const delta = await table.delta(1);
+
+    const reader = delta.insertedRows();
+    expect(reader[Symbol.asyncIterator]()).toBe(reader);
+    const first = await reader.next();
+    expect(first.done).toBe(false);
+    const [second, third] = await Promise.all([reader.next(), reader.next()]);
+    expect(second.done).toBe(true);
+    expect(third.done).toBe(true);
+    expect((await reader.schema()).fields.map((field) => field.name)).toEqual([
+      "id",
+      "_rowid",
+      "_row_created_at_version",
+      "_row_last_updated_at_version",
+    ]);
+
+    const dropped = delta.insertedRows();
+    for await (const _batch of dropped) {
+      break;
+    }
+    expect(await dropped.next()).toEqual({ done: true, value: undefined });
+    expect((await dropped.schema()).fields.map((field) => field.name)).toEqual([
+      "id",
+      "_rowid",
+      "_row_created_at_version",
+      "_row_last_updated_at_version",
+    ]);
+  });
+
+  it("rejects invalid endpoints and cross-branch tags", async () => {
+    const conn = await connect(tmpDir.name, { readConsistencyInterval: 0 });
+    const table = await conn.createTable("delta_errors", [{ id: 0 }], {
+      storageOptions: stableRowIds,
+    });
+    await table.add([{ id: 1 }]);
+    const forkVersion = await table.version();
+
+    await expect(table.delta(0)).rejects.toThrow(/positive/);
+    await expect(table.delta(0n)).rejects.toThrow(/positive u64/);
+    await expect(table.delta(1n << 64n)).rejects.toThrow(/u64 bigint/);
+    await expect(table.delta(-1)).rejects.toThrow(/positive/);
+    await expect(table.delta("")).rejects.toThrow(/non-empty/);
+    await expect(table.delta(1.5)).rejects.toThrow(/safe integer/);
+    await expect(table.delta(Number.MAX_SAFE_INTEGER + 1)).rejects.toThrow(
+      /safe integer/,
+    );
+    await expect(table.delta(2, 1)).rejects.toThrow(/newer than/);
+    await expect(table.delta(999)).rejects.toThrow(/does not exist/);
+    await expect(table.delta("missing-tag")).rejects.toThrow(/does not exist/);
+
+    const branch = await (await table.branches()).create("exp");
+    await branch.add([{ id: 2 }]);
+    await table.add([{ id: 100 }]);
+    expect(await branch.version()).toBe(await table.version());
+    await (await table.tags()).create("main-tag", await table.version());
+    await (await branch.tags()).create("exp-tag", await branch.version());
+
+    const sameBranch = await branch.delta(BigInt(forkVersion), "exp-tag");
+    expect(sameBranch.endVersion).toBe(3n);
+    expect(
+      deltaColumn(await readDelta(sameBranch.insertedRows()), "id"),
+    ).toEqual([2]);
+    await expect(branch.delta("main-tag")).rejects.toThrow(/branch/i);
+    await expect(table.delta("exp-tag")).rejects.toThrow(/branch/i);
+  });
 });
 
 /** Returns a Date strictly later than every instant observed before the call. */
@@ -3555,6 +5094,21 @@ describe("when optimizing a dataset", () => {
     expect(stats.prune.oldVersionsRemoved).toBe(2);
   });
 
+  it("retains tagged versions older than the cleanup cutoff", async () => {
+    await (await table.tags()).create("keep", 1);
+    await table.add([{ id: 3 }]);
+
+    const cutoff = await nextMillisecond();
+    const stats = await table.optimize({ cleanupOlderThan: cutoff });
+    // Versions 2 and 3 are pruned, tagged version 1 is retained
+    expect(stats.prune.oldVersionsRemoved).toBe(2);
+
+    await table.checkout("keep");
+    expect(await table.countRows()).toBe(1);
+    await table.checkoutLatest();
+    expect(await table.countRows()).toBe(3);
+  });
+
   it("delete unverified", async () => {
     const version = await table.version();
     const versionFile = `${tmpDir.name}/${table.name}.lance/_versions/${String(
@@ -3588,7 +5142,93 @@ it("passes cleanupOlderThan to the native binding as an absolute timestamp", asy
 
   await table.optimize({ cleanupOlderThan: cutoff, deleteUnverified: true });
 
-  expect(optimize).toHaveBeenCalledWith(cutoff.getTime(), true);
+  expect(optimize).toHaveBeenCalledWith(cutoff.getTime(), true, undefined);
+});
+
+it("forwards per-job compaction options to the native binding", async () => {
+  const optimize = jest.fn().mockResolvedValue({});
+  const table = new LocalTable({ optimize } as never);
+  const compactionOptions = {
+    targetRowsPerFragment: 20,
+    maxSourceRows: 25,
+    ioBufferSize: 0,
+    batchSize: 8,
+  };
+  await table.optimize({ compactionOptions });
+  expect(optimize).toHaveBeenCalledWith(
+    undefined,
+    undefined,
+    compactionOptions,
+  );
+});
+
+it("rejects unsupported JavaScript compaction options before native submission", async () => {
+  const optimize = jest.fn();
+  const table = new LocalTable({ optimize } as never);
+  await expect(
+    table.optimize({
+      compactionOptions: {
+        maxSourceBytes: 1024,
+      } as unknown as CompactionOptions,
+    }),
+  ).rejects.toThrow("Unsupported compaction option: maxSourceBytes");
+  expect(optimize).not.toHaveBeenCalled();
+});
+
+describe("per-job compaction options", () => {
+  let tmpDir: tmp.DirResult;
+  let table: Table;
+  beforeEach(async () => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connect(tmpDir.name);
+    table = await db.createTable(
+      "bounded",
+      Array.from({ length: 10 }, (_, id) => ({ id })),
+    );
+    for (let f = 1; f < 8; f++) {
+      await table.add(
+        Array.from({ length: 10 }, (_, id) => ({ id: f * 10 + id })),
+      );
+    }
+  });
+  afterEach(() => {
+    tmpDir.removeCallback();
+  });
+  it("bounds source work and preserves zero I/O buffering", async () => {
+    const stats = await table.optimize({
+      compactionOptions: {
+        targetRowsPerFragment: 20,
+        maxSourceRows: 25,
+        ioBufferSize: 0,
+        batchSize: 8,
+      },
+    });
+    expect(stats.compaction.fragmentsRemoved).toBe(2);
+    expect(stats.compaction.fragmentsAdded).toBe(1);
+    expect(await table.countRows()).toBe(80);
+    const defaults = await table.optimize();
+    expect(defaults.compaction.fragmentsRemoved).toBe(7);
+    expect(defaults.compaction.fragmentsAdded).toBe(1);
+    expect(await table.countRows()).toBe(80);
+  });
+  const invalid: CompactionOptions[] = [
+    { targetRowsPerFragment: 0 },
+    { maxSourceRows: 0 },
+    { batchSize: 0 },
+    { ioBufferSize: -1 },
+    { batchSize: 1.5 },
+    { maxSourceRows: Number.NaN },
+    { ioBufferSize: Number.POSITIVE_INFINITY },
+    { maxSourceRows: Number.MAX_SAFE_INTEGER + 1 },
+    { targetRowsPerFragment: 2 ** 32 },
+    { batchSize: 2 ** 32 },
+  ];
+  it.each(invalid)("rejects invalid settings %p", async (compactionOptions) => {
+    await expect(table.optimize({ compactionOptions })).rejects.toThrow(
+      /safe integer/,
+    );
+    expect(await table.countRows()).toBe(80);
+  });
 });
 
 describe.each(arrowVersions)(
@@ -4167,15 +5807,121 @@ describe.each(arrowVersions)(
       ];
       const table = await db.createTable("prewarm_data_test", data);
 
-      // prewarmData is only supported on remote tables. We verify the call
-      // is wired through napi and surfaces the expected error for both
-      // arg shapes (undefined and string[]).
       await expect(table.prewarmData()).rejects.toThrow(
-        "prewarm_data is currently only supported on remote tables",
+        "only supported on remote tables",
       );
       await expect(table.prewarmData(["text"])).rejects.toThrow(
-        "prewarm_data is currently only supported on remote tables",
+        "only supported on remote tables",
       );
+      await expect(
+        table.prewarmData({
+          columns: ["text"],
+          filter: "text = 'alpha'",
+          concurrency: 2,
+        }),
+      ).rejects.toThrow("only supported on remote tables");
+    });
+
+    test("prewarmData preserves argument forms and returns after submission", async () => {
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable("prewarm_submission", [{ id: 1 }]);
+      const wait = jest.fn();
+      const submit = jest
+        .spyOn(table, "prewarmDataAsync")
+        .mockResolvedValue({ wait } as unknown as Awaited<
+          ReturnType<Table["prewarmDataAsync"]>
+        >);
+      const options = { columns: ["id"], filter: "id > 0", concurrency: 2 };
+      try {
+        await expect(table.prewarmData(options)).resolves.toBeUndefined();
+        expect(submit).toHaveBeenLastCalledWith(options);
+        await expect(table.prewarmData(["id"])).resolves.toBeUndefined();
+        expect(submit).toHaveBeenLastCalledWith({ columns: ["id"] });
+        await expect(table.prewarmData([])).resolves.toBeUndefined();
+        expect(submit).toHaveBeenLastCalledWith({ columns: [] });
+        await expect(table.prewarmData()).resolves.toBeUndefined();
+        expect(submit).toHaveBeenLastCalledWith(undefined);
+        expect(wait).not.toHaveBeenCalled();
+      } finally {
+        submit.mockRestore();
+      }
+    });
+
+    test("prewarmData validates options before submission", async () => {
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable("prewarm_options", [{ id: 1 }]);
+      await expect(
+        table.prewarmData({ unsupported: 1 } as never),
+      ).rejects.toThrow("Unsupported data prewarm option: unsupported");
+      for (const concurrency of [
+        0,
+        -1,
+        1.5,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        4294967296,
+      ]) {
+        await expect(table.prewarmData({ concurrency })).rejects.toThrow(
+          "concurrency must be an integer",
+        );
+      }
+    });
+
+    test("explainPrewarmData validates options and rejects Embedded tables", async () => {
+      const db = await connect(tmp.dirSync().name);
+      const table = await db.createTable("preview", [{ id: 1 }]);
+      await expect(table.explainPrewarmData()).rejects.toThrow(
+        "only supported on remote tables",
+      );
+      await expect(
+        table.explainPrewarmData({ filter: "id > $1", parameters: [1] }),
+      ).rejects.toThrow("only supported on remote tables");
+      await expect(
+        table.explainPrewarmData({ unsupported: true } as never),
+      ).rejects.toThrow("Unsupported data prewarm option");
+      for (const concurrency of [
+        0,
+        -1,
+        1.5,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        2 ** 32,
+      ]) {
+        await expect(table.explainPrewarmData({ concurrency })).rejects.toThrow(
+          "concurrency",
+        );
+      }
+    });
+
+    test("prewarmDataAsync validates options and rejects local tables", async () => {
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable("prewarm_job", [{ id: 1 }]);
+      await expect(table.prewarmDataAsync()).rejects.toThrow(
+        "only supported on remote tables",
+      );
+      await expect(
+        table.prewarmDataAsync({
+          columns: ["id"],
+          filter: "id > $1",
+          concurrency: 2,
+          parameters: [1],
+        }),
+      ).rejects.toThrow("only supported on remote tables");
+      await expect(
+        table.prewarmDataAsync({ unsupported: 1 } as never),
+      ).rejects.toThrow("Unsupported data prewarm option: unsupported");
+      for (const concurrency of [
+        0,
+        -1,
+        1.5,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        4294967296,
+      ]) {
+        await expect(table.prewarmDataAsync({ concurrency })).rejects.toThrow(
+          "concurrency must be an integer",
+        );
+      }
     });
 
     test("full text index on list", async () => {
@@ -4581,6 +6327,44 @@ describe("column name options", () => {
     expect(results[0].camelCase).toBe(1);
   });
 
+  test("can filter on an unquoted camelCase column", async () => {
+    const results = await table.query().where("camelCase = 1").toArray();
+    expect(results[0].camelCase).toBe(1);
+  });
+
+  test("can update and delete by camelCase column", async () => {
+    await table.update({ where: "camelCase = 1", values: { camelCase: 2 } });
+    expect(await table.query().where("camelCase = 2").toArray()).toHaveLength(
+      1,
+    );
+    await table.delete("camelCase = 2");
+    expect(await table.countRows()).toBe(0);
+  });
+
+  test("can mergeInsert on a camelCase join key", async () => {
+    await table
+      .mergeInsert("camelCase")
+      .whenMatchedUpdateAll()
+      .whenNotMatchedInsertAll()
+      .execute([
+        { camelCase: 1, vector: [0.3, 0.4] },
+        { camelCase: 5, vector: [0.5, 0.6] },
+      ]);
+    expect(await table.countRows()).toBe(2);
+    const inserted = await table.query().where("camelCase = 5").toArray();
+    expect(inserted).toHaveLength(1);
+  });
+
+  test("can reference a camelCase column in addColumns sql", async () => {
+    await table.addColumns([{ name: "doubled", valueSql: "camelCase * 2" }]);
+    const results = await table.query().select(["doubled"]).toArray();
+    expect(results[0].doubled).toBe(2);
+  });
+
+  test("can createIndex on a camelCase column", async () => {
+    await table.createIndex("camelCase");
+  });
+
   test("can make multiple vector queries in one go", async () => {
     const results = await table
       .query()
@@ -4811,7 +6595,7 @@ describe("setUnenforcedPrimaryKey", () => {
   });
 });
 
-describe("enableMemWal / disableMemWal", () => {
+describe("enableRTE / disableRTE", () => {
   let tmpDir: tmp.DirResult;
 
   beforeEach(() => {
@@ -4831,16 +6615,16 @@ describe("enableMemWal / disableMemWal", () => {
     const table = await makeTable(conn);
 
     await table.setUnenforcedPrimaryKey("id");
-    await table.enableMemWal({
+    await table.enableRTE({
       specType: "bucket",
       column: "id",
       numBuckets: 4,
     });
-    await table.disableMemWal();
+    await table.disableRTE();
     // A second unset errors — there is no spec left to remove.
-    await expect(table.disableMemWal()).rejects.toThrow();
+    await expect(table.disableRTE()).rejects.toThrow();
     // A fresh spec can be installed after unset.
-    await table.enableMemWal({
+    await table.enableRTE({
       specType: "bucket",
       column: "id",
       numBuckets: 8,
@@ -4852,8 +6636,8 @@ describe("enableMemWal / disableMemWal", () => {
     const table = await makeTable(conn);
 
     await table.setUnenforcedPrimaryKey("id");
-    await table.enableMemWal({ specType: "unsharded" });
-    await table.disableMemWal();
+    await table.enableRTE({ specType: "unsharded" });
+    await table.disableRTE();
   });
 
   it("installs an identity spec", async () => {
@@ -4861,8 +6645,8 @@ describe("enableMemWal / disableMemWal", () => {
     const table = await makeTable(conn);
 
     await table.setUnenforcedPrimaryKey("id");
-    await table.enableMemWal({ specType: "identity", column: "id" });
-    await table.disableMemWal();
+    await table.enableRTE({ specType: "identity", column: "id" });
+    await table.disableRTE();
   });
 
   it("rejects an invalid spec", async () => {
@@ -4872,7 +6656,7 @@ describe("enableMemWal / disableMemWal", () => {
     await table.setUnenforcedPrimaryKey("id");
     // num_buckets out of range.
     await expect(
-      table.enableMemWal({
+      table.enableRTE({
         specType: "bucket",
         column: "id",
         numBuckets: 0,
@@ -4880,7 +6664,7 @@ describe("enableMemWal / disableMemWal", () => {
     ).rejects.toThrow();
     // Column mismatch.
     await expect(
-      table.enableMemWal({
+      table.enableRTE({
         specType: "bucket",
         column: "missing",
         numBuckets: 4,
@@ -4888,13 +6672,40 @@ describe("enableMemWal / disableMemWal", () => {
     ).rejects.toThrow();
   });
 
-  it("reads back the installed spec via getMemWalSpec", async () => {
+  it("validates numBuckets only for the bucket write spec", async () => {
+    const conn = await connect(tmpDir.name);
+    const table = await makeTable(conn);
+    await table.setUnenforcedPrimaryKey("id");
+
+    // A fractional count would be silently truncated at the N-API boundary;
+    // the native range is 1-1024.
+    await expect(
+      table.enableRTE({ specType: "bucket", column: "id", numBuckets: 2.5 }),
+    ).rejects.toThrow("numBuckets must be an integer between 1 and 1024");
+    await expect(
+      table.enableRTE({ specType: "bucket", column: "id", numBuckets: 1025 }),
+    ).rejects.toThrow("numBuckets must be an integer between 1 and 1024");
+    await expect(
+      table.enableRTE({ specType: "bucket", column: "id", numBuckets: 0 }),
+    ).rejects.toThrow("numBuckets must be an integer between 1 and 1024");
+
+    // Identity and unsharded specs ignore numBuckets entirely.
+    await table.enableRTE({
+      specType: "identity",
+      column: "id",
+      numBuckets: 2.5,
+    });
+    await table.disableRTE();
+    await table.enableRTE({ specType: "unsharded", numBuckets: 2.5 });
+  });
+
+  it("reads back the installed spec via getRTESpec", async () => {
     const conn = await connect(tmpDir.name);
     const table = await makeTable(conn);
     await table.setUnenforcedPrimaryKey("id");
 
     // Nothing installed yet.
-    expect(await table.getMemWalSpec()).toBeUndefined();
+    expect(await table.getRTESpec()).toBeUndefined();
 
     // A real scalar index is needed to name it as a maintained index.
     await table.add([{ id: 1 }, { id: 2 }, { id: 3 }]);
@@ -4905,14 +6716,14 @@ describe("enableMemWal / disableMemWal", () => {
     // defaults. Lance writer-config keys are canonically snake_case.
     // biome-ignore lint/style/useNamingConvention: Lance writer-config keys are snake_case
     const writerConfigDefaults = { durable_write: "false" };
-    await table.enableMemWal({
+    await table.enableRTE({
       specType: "bucket",
       column: "id",
       numBuckets: 4,
       maintainedIndexes: [indexName],
       writerConfigDefaults,
     });
-    const spec = await table.getMemWalSpec();
+    const spec = await table.getRTESpec();
     expect(spec).toBeDefined();
     expect(spec?.specType).toBe("bucket");
     expect(spec?.column).toBe("id");
@@ -4921,19 +6732,19 @@ describe("enableMemWal / disableMemWal", () => {
     expect(spec?.writerConfigDefaults).toEqual(writerConfigDefaults);
 
     // After unset, undefined again.
-    await table.disableMemWal();
-    expect(await table.getMemWalSpec()).toBeUndefined();
+    await table.disableRTE();
+    expect(await table.getRTESpec()).toBeUndefined();
 
     // Identity round-trips (column recovered from the schema).
-    await table.enableMemWal({ specType: "identity", column: "id" });
-    const identity = await table.getMemWalSpec();
+    await table.enableRTE({ specType: "identity", column: "id" });
+    const identity = await table.getRTESpec();
     expect(identity?.specType).toBe("identity");
     expect(identity?.column).toBe("id");
-    await table.disableMemWal();
+    await table.disableRTE();
 
     // Unsharded round-trips (no routing column).
-    await table.enableMemWal({ specType: "unsharded" });
-    const unsharded = await table.getMemWalSpec();
+    await table.enableRTE({ specType: "unsharded" });
+    const unsharded = await table.getRTESpec();
     expect(unsharded?.specType).toBe("unsharded");
     expect(unsharded?.column).toBeFalsy();
   });
@@ -4962,7 +6773,7 @@ describe("LSM merge insert", () => {
     ]);
     await table.setUnenforcedPrimaryKey("id");
     // numBuckets = 1: every row routes to the single bucket.
-    await table.enableMemWal({
+    await table.enableRTE({
       specType: "bucket",
       column: "id",
       numBuckets: 1,
@@ -4982,22 +6793,22 @@ describe("LSM merge insert", () => {
         { id: "c", value: 3 },
         { id: "d", value: 4 },
       ]);
-    // LSM path: rows go to the MemWAL, so only numRows is populated.
+    // LSM path: rows go to the RTE, so only numRows is populated.
     expect(res.numRows).toBe(2);
     expect(res.version).toBe(0);
     expect(res.numInsertedRows).toBe(0);
 
-    await table.closeMemWalWriters();
+    await table.closeRTEWriters();
   });
 
-  it("falls back to the standard path with useMemWal(false)", async () => {
+  it("falls back to the standard path with useRTE(false)", async () => {
     const conn = await connect(tmpDir.name);
     const table = await bucketTable(conn);
 
     const res = await table
       .mergeInsert("id")
       .whenNotMatchedInsertAll()
-      .useMemWal(false)
+      .useRTE(false)
       .execute([
         { id: "b", value: 9 },
         { id: "e", value: 5 },
@@ -5020,7 +6831,7 @@ describe("LSM merge insert", () => {
     expect(res.numRows).toBe(1);
   });
 
-  it("rejects a non-upsert merge under a MemWAL spec", async () => {
+  it("rejects a non-upsert merge under an RTE spec", async () => {
     const conn = await connect(tmpDir.name);
     const table = await bucketTable(conn);
 
@@ -5032,7 +6843,7 @@ describe("LSM merge insert", () => {
     ).rejects.toThrow();
   });
 
-  it("auto-routes reads through the MemWAL scanner", async () => {
+  it("auto-routes reads through the RTE scanner", async () => {
     const conn = await connect(tmpDir.name);
     const table = await bucketTable(conn); // base ids "a", "b"
 
@@ -5046,24 +6857,22 @@ describe("LSM merge insert", () => {
     const lsm = await table.query().toArray();
     expect(lsm.map((r) => r.id).sort()).toEqual(["a", "b", "c"]);
 
-    // useMemWal(false) bypasses the MemWAL and reads the base table only.
-    const baseOnly = await table.query().useMemWal(false).toArray();
+    // useRTE(false) bypasses the RTE and reads the base table only.
+    const baseOnly = await table.query().useRTE(false).toArray();
     expect(baseOnly.map((r) => r.id).sort()).toEqual(["a", "b"]);
   });
 
-  it("reads the base table when no MemWAL spec is installed", async () => {
+  it("reads the base table when no RTE spec is installed", async () => {
     const conn = await connect(tmpDir.name);
     const table = await conn.createEmptyTable(
       "plain",
       new arrow.Schema([new arrow.Field("id", new arrow.Utf8(), false)]),
     );
-    // No spec: default read and useMemWal(false) both succeed against the base table.
+    // No spec: default read and useRTE(false) both succeed against the base table.
     await expect(table.query().toArray()).resolves.toBeDefined();
-    await expect(
-      table.query().useMemWal(false).toArray(),
-    ).resolves.toBeDefined();
-    // useMemWal(true) demands MemWAL routing; without a spec it errors.
-    await expect(table.query().useMemWal(true).toArray()).rejects.toThrow();
+    await expect(table.query().useRTE(false).toArray()).resolves.toBeDefined();
+    // useRTE(true) demands RTE routing; without a spec it errors.
+    await expect(table.query().useRTE(true).toArray()).rejects.toThrow();
   });
 });
 
@@ -5081,53 +6890,54 @@ describe("LSM convergence and stats", () => {
       new arrow.Schema([new arrow.Field("id", new arrow.Utf8(), false)]),
     );
     await table.setUnenforcedPrimaryKey("id");
-    await table.enableMemWal({ specType: "unsharded" });
+    await table.enableRTE({ specType: "unsharded" });
     return table;
   }
 
-  // These four route through the server that owns the MemWAL, so a local table
+  // These four route through the server that owns the RTE, so a local table
   // rejects them rather than answering. What is asserted here is that the
   // bindings reach the core at all; the behavior against a real endpoint is
   // covered by the mocked endpoint tests in rust/lancedb/src/remote/table.rs.
-  it("rejects flushMemWal on a local table", async () => {
+  it("rejects flushRTE on a local table", async () => {
     const conn = await connect(tmpDir.name);
     const table = await lsmTable(conn);
 
-    await expect(table.flushMemWal()).rejects.toThrow(/not supported/i);
+    await expect(table.flushRTE()).rejects.toThrow(/not supported/i);
   });
 
-  it("rejects compactMemWal on a local table", async () => {
+  it("rejects compactRTE on a local table", async () => {
     const conn = await connect(tmpDir.name);
     const table = await lsmTable(conn);
 
-    await expect(table.compactMemWal()).rejects.toThrow(/not supported/i);
+    await expect(table.compactRTE()).rejects.toThrow(/not supported/i);
   });
 
-  it("rejects getMemWalStats on a local table", async () => {
+  it("rejects getRTEStats on a local table", async () => {
     const conn = await connect(tmpDir.name);
     const table = await lsmTable(conn);
 
-    await expect(table.getMemWalStats()).rejects.toThrow(/not supported/i);
-    await expect(table.getMemWalStats(true)).rejects.toThrow(/not supported/i);
+    await expect(table.getRTEStats()).rejects.toThrow(/not supported/i);
+    await expect(table.getRTEStats(true)).rejects.toThrow(/not supported/i);
   });
 
-  it("rejects checkpointMemWal on a local table", async () => {
+  it("rejects checkpointRTE on a local table", async () => {
     const conn = await connect(tmpDir.name);
     const table = await lsmTable(conn);
 
-    // checkpointMemWal freezes first, so it surfaces flushMemWal's rejection.
-    await expect(table.checkpointMemWal()).rejects.toThrow(/not supported/i);
+    // checkpointRTE freezes first, so it surfaces flushRTE's rejection.
+    await expect(table.checkpointRTE()).rejects.toThrow(/not supported/i);
   });
 });
 
 describe("computed columns", () => {
+  const experimentalTest = experimentalFunctionsEnabled() ? it : it.skip;
   let tmpDir: tmp.DirResult;
   beforeEach(() => {
     tmpDir = tmp.dirSync({ unsafeCleanup: true });
   });
   afterEach(() => tmpDir.removeCallback());
 
-  it("declares a column and fills it on refresh", async () => {
+  experimentalTest("declares a column and fills it on refresh", async () => {
     const db = await connect(tmpDir.name);
     const table = await db.createTable("computed", [{ x: 1 }, { x: 2 }]);
 
@@ -5144,15 +6954,68 @@ describe("computed columns", () => {
     expect(rows.map((r) => r.doubled).sort()).toEqual([2, 4]);
   });
 
+  it("rejects Enterprise refresh options on local tables", async () => {
+    const db = await connect(tmpDir.name);
+    const table = await db.createTable("refresh_options_local", [{ x: 1 }]);
+    await expect(table.refreshColumn("x", { where: "x > 0" })).rejects.toThrow(
+      "where requires a LanceDB Enterprise refresh",
+    );
+    await expect(
+      table.refreshColumnAsync("x", { errorPolicy: "skip" }),
+    ).rejects.toThrow("error_policy requires a LanceDB Enterprise refresh");
+    for (const refresh of [
+      () => table.refreshColumn("x", { publicationIntervalRows: 60 }),
+      () => table.refreshColumnAsync("x", { publicationIntervalRows: 60 }),
+    ]) {
+      await expect(refresh()).rejects.toThrow(
+        "publication_interval_rows requires a LanceDB Enterprise refresh",
+      );
+    }
+    await expect(
+      table.refreshColumnAsync("x", { maxConcurrency: 4 }),
+    ).rejects.toThrow("max_concurrency requires a LanceDB Enterprise refresh");
+    await expect(
+      table.refreshColumnAsync("x", {
+        totalCpuMillis: 1_000,
+        totalMemoryBytes: 1_024,
+      }),
+    ).rejects.toThrow("total_cpu_millis requires a LanceDB Enterprise refresh");
+    await expect(
+      table.refreshColumn("x", {
+        supervisorResources: {
+          cpuMillis: 1_000,
+          memoryBytes: 1_024,
+          ephemeralStorageBytes: 2_048,
+        },
+      }),
+    ).rejects.toThrow(
+      "supervisor_resources requires a LanceDB Enterprise refresh",
+    );
+    await expect(
+      table.refreshColumnAsync("x", {
+        planningWorkers: {
+          resources: {
+            cpuMillis: 1_000,
+            memoryBytes: 1_024,
+            ephemeralStorageBytes: 2_048,
+          },
+          maxWorkers: 2,
+          rowsPerWorker: 100,
+          fragmentsPerWorker: 1,
+        },
+      }),
+    ).rejects.toThrow("planning_workers requires a LanceDB Enterprise refresh");
+  });
+
   it("records Function errors only on remote tables", async () => {
     const db = await connect(tmpDir.name);
     const table = await db.createTable("errors_local", [{ x: 1 }]);
     await expect(table.functionErrors()).rejects.toThrow(
-      "LanceDB Cloud and Enterprise",
+      "recorded only in LanceDB Enterprise",
     );
   });
 
-  it("returns a job handle from refreshColumnAsync", async () => {
+  experimentalTest("returns a job handle from refreshColumnAsync", async () => {
     const db = await connect(tmpDir.name);
     const table = await db.createTable("computed_job", [{ x: 1 }, { x: 2 }]);
 
@@ -5174,7 +7037,7 @@ describe("computed columns", () => {
     );
   });
 
-  it("fills rows added since the last refresh", async () => {
+  experimentalTest("fills rows added since the last refresh", async () => {
     const db = await connect(tmpDir.name);
     const table = await db.createTable("computed_append", [{ x: 1 }]);
 
@@ -5189,5 +7052,87 @@ describe("computed columns", () => {
 
     const rows = await table.query().toArray();
     expect(rows.map((r) => r.doubled).sort()).toEqual([10, 2]);
+  });
+});
+
+describe("durable compaction validation", () => {
+  test("rejects local tables and unknown options", async () => {
+    const db = await connect(`memory://compaction-job-${Date.now()}`);
+    const table = await db.createTable("test", [{ id: 1 }]);
+    await expect(table.compactAsync()).rejects.toThrow(
+      "only supported on remote tables",
+    );
+    await expect(
+      table.compactAsync({ unrecognizedLimit: 1 } as never),
+    ).rejects.toThrow("Unsupported compaction option");
+    await expect(
+      table.compactAsync({ targetRowsPerFragment: 0 }),
+    ).rejects.toThrow("safe integer");
+  });
+});
+
+describe("Enterprise table overrides", () => {
+  it("keeps added operations optional for existing custom Table subclasses", async () => {
+    // Declare the old Table surface; the new methods must be inherited.
+    // biome-ignore lint/correctness/noUnusedVariables: declaration merging supplies the legacy members
+    interface LegacyTable
+      extends Omit<
+        Table,
+        | "getTableOverrides"
+        | "updateTableOverrides"
+        | "resetTableOverrides"
+        | "functionErrors"
+        | "functionErrorRows"
+        | "retryFailed"
+        | "upgradeColumn"
+        | "quarantineFailed"
+        | "functionProvenance"
+      > {}
+    class LegacyTable extends Table {
+      async functionErrors() {
+        return { records: [], fragments: [], truncated: false };
+      }
+    }
+
+    const table = new LegacyTable();
+    await expect(table.functionErrorRows()).rejects.toThrow(
+      "Function row-failure workflow",
+    );
+    await expect(table.retryFailed("embedding")).rejects.toThrow(
+      "retryFailed is not supported on this table type",
+    );
+    await expect(table.delta(1)).rejects.toThrow(
+      "table.delta is only supported on LanceDB Embedded tables",
+    );
+    await expect(table.getTableOverrides()).rejects.toThrow(
+      "getTableOverrides is not supported on this table type",
+    );
+    await expect(table.updateTableOverrides({ custom: true })).rejects.toThrow(
+      "updateTableOverrides is not supported on this table type",
+    );
+    await expect(table.resetTableOverrides()).rejects.toThrow(
+      "resetTableOverrides is not supported on this table type",
+    );
+  });
+
+  it("rejects get, update, and reset on local tables", async () => {
+    const tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connect(tmpDir.name);
+    const table = await db.createTable("items", [{ id: 1 }]);
+    try {
+      await expect(table.getTableOverrides()).rejects.toThrow(
+        /only on remote Enterprise tables/,
+      );
+      await expect(
+        table.updateTableOverrides({ custom: true }),
+      ).rejects.toThrow(/only on remote Enterprise tables/);
+      await expect(table.resetTableOverrides()).rejects.toThrow(
+        /only on remote Enterprise tables/,
+      );
+    } finally {
+      table.close();
+      db.close();
+      tmpDir.removeCallback();
+    }
   });
 });

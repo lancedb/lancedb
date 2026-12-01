@@ -3,10 +3,11 @@
 
 //! LanceDB Table APIs
 
-use crate::blob::BlobFile;
+use crate::blob::{BlobDescriptor, BlobFile};
 use arrow_array::{LargeBinaryArray, RecordBatch, RecordBatchReader};
 use arrow_schema::{Schema, SchemaRef};
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use datafusion_execution::TaskContext;
 use datafusion_expr::Expr;
 use datafusion_physical_plan::ExecutionPlan;
@@ -19,6 +20,7 @@ pub use lance::dataset::ReadParams;
 pub use lance::dataset::Version;
 use lance::dataset::WriteMode;
 use lance::dataset::builder::DatasetBuilder;
+use lance::dataset::cleanup::RemovalStats;
 pub use lance::dataset::mem_wal::MemIndexRegistry;
 /// The traits a memtable index plugin implements; see [`MemIndexRegistry`].
 pub use lance::dataset::mem_wal::index as mem_index;
@@ -28,7 +30,9 @@ use lance::index::scalar::load_segment_params;
 use lance::io::{ObjectStoreParams, WrappingObjectStore};
 use lance_datafusion::utils::StreamingWriteSource;
 use lance_index::IndexCriteria;
-use lance_io::object_store::{LanceNamespaceStorageOptionsProvider, StorageOptionsAccessor};
+use lance_io::object_store::{
+    LanceNamespaceStorageOptionsProvider, StorageOptionsAccessor, StorageOptionsProvider,
+};
 pub use query::AnyQuery;
 
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
@@ -42,18 +46,20 @@ use lance_table::io::commit::CommitHandler;
 use lance_table::io::commit::ManifestNamingScheme;
 use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
 use serde::{Deserialize, Serialize};
+pub type TableOverrides = serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::format;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::connection::NamespaceClientPushdownOperation;
+use crate::connection::{LayeredStorageOptionsProvider, NamespaceClientPushdownOperation};
 
 use crate::DistanceType;
 use crate::blob::BlobRangeRequest;
 use crate::data::scannable::{PeekedScannable, Scannable, estimate_write_partitions};
 use crate::database::Database;
 use crate::database::read_freshness::TableFreshness;
+use crate::docs::DocLink;
 use crate::embeddings::{EmbeddingDefinition, EmbeddingRegistry, MemoryRegistry};
 use crate::error::{Error, Result};
 use crate::function::FunctionErrorsRequest;
@@ -79,13 +85,20 @@ mod create_index;
 pub mod datafusion;
 pub(crate) mod dataset;
 pub mod delete;
+pub mod delta;
 pub mod freshness;
-pub mod memwal_stats;
+pub mod function_column_status;
 pub mod merge;
 pub mod optimize;
+pub use optimize::CompactionResult;
+mod cleanup;
+pub use cleanup::{CleanupOptions, CleanupPlan, CleanupResult};
+mod prewarm;
+pub use prewarm::{PrewarmDataOptions, PrewarmDataPlan, PrewarmDataResult, PrewarmPruningSummary};
 pub(crate) mod primary_key;
 pub mod query;
 pub mod refresh;
+pub mod rte_stats;
 pub mod schema_evolution;
 pub mod update;
 pub mod write_progress;
@@ -103,13 +116,25 @@ pub use computed_columns::{
     ComputedColumn, ComputedColumnKind, computed_column_from_field, computed_columns,
 };
 pub use delete::DeleteResult;
+pub use delta::{DeltaRef, TableDelta};
+pub use function_column_status::{
+    FunctionColumnAutoRefreshBlockedReason, FunctionColumnAutoRefreshState,
+    FunctionColumnAutoRefreshStatus, FunctionColumnLastRefreshJob, FunctionColumnStatus,
+    FunctionColumnVersionStatus,
+};
 use futures::future::join_all;
 pub use lance::dataset::refs::{BranchContents, Ref, TagContents, Tags as LanceTags};
 pub use lance::dataset::scanner::DatasetRecordBatchStream;
 pub use lance_index::optimize::OptimizeOptions;
-pub use memwal_stats::{MemWalStats, MemtableStats, SsTableStats, TableShardStats};
-pub use optimize::{CompactionOptions, OptimizeAction, OptimizeStats};
-pub use refresh::RefreshColumnResult;
+pub use optimize::{
+    CompactionMode, CompactionOptions, CompactionOverrides, IndexRemapMode, OptimizeAction,
+    OptimizeStats,
+};
+pub use refresh::{
+    FunctionRefreshPlanningConfig, FunctionRefreshPodResources, FunctionWorkerResourceBudget,
+    RefreshColumnOptions, RefreshColumnResult,
+};
+pub use rte_stats::{MemtableStats, RTEStats, SsTableStats, TableShardStats};
 pub use schema_evolution::{
     AddColumnsResult, AlterColumnsResult, DropColumnsResult, FieldMetadataUpdate,
     UpdateFieldMetadataResult,
@@ -263,6 +288,10 @@ pub struct WriteOptions {
     ///
     /// Overlapping `OpenTableBuilder` options (e.g. [AddDataBuilder::mode]) will take
     /// precedence over their counterparts in `WriteOptions` (e.g. [WriteParams::mode]).
+    ///
+    /// In LanceDB Enterprise, `add` returns [`Error::NotSupported`] when
+    /// `max_rows_per_file`, `max_rows_per_group`, or `max_bytes_per_file` is
+    /// non-default, because the remote insert protocol only transmits the write mode.
     pub lance_write_params: Option<WriteParams>,
 }
 
@@ -324,23 +353,23 @@ pub trait Tags: Send + Sync {
 
 pub use self::merge::MergeResult;
 
-/// Specification selecting Lance's MemWAL LSM-style write path for
-/// `merge_insert`.
+/// Specification enabling the realtime engine (RTE), which routes
+/// `merge_insert` through Lance's MemWAL LSM-style write path.
 ///
-/// Construct via [`MemWalWriteSpec::bucket`], [`MemWalWriteSpec::identity`], or
-/// [`MemWalWriteSpec::unsharded`], then optionally chain
-/// [`MemWalWriteSpec::with_maintained_indexes`] (indexes the MemWAL keeps up to
-/// date) and [`MemWalWriteSpec::with_writer_config_defaults`] (default
+/// Construct via [`RTEWriteSpec::bucket`], [`RTEWriteSpec::identity`], or
+/// [`RTEWriteSpec::unsharded`], then optionally chain
+/// [`RTEWriteSpec::with_maintained_indexes`] (indexes the RTE keeps up to
+/// date) and [`RTEWriteSpec::with_writer_config_defaults`] (default
 /// `ShardWriter` configuration recorded in the MemWAL index).
 ///
 /// A fresh spec maintains every index on the table, including ones created
 /// after it is installed.
 ///
-/// Install a spec with [`Table::enable_memwal`] and remove it with
-/// [`Table::disable_memwal`]. The actual `merge_insert` dispatch
-/// onto the MemWAL writer is a follow-up.
+/// Install a spec with [`Table::enable_rte`] and remove it with
+/// [`Table::disable_rte`]. The actual `merge_insert` dispatch
+/// onto the RTE writer is a follow-up.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MemWalWriteSpec {
+pub enum RTEWriteSpec {
     /// Hash-bucket sharding by a scalar column.
     ///
     /// `column` must be a non-nested column with a supported scalar type.
@@ -350,7 +379,7 @@ pub enum MemWalWriteSpec {
     Bucket {
         column: String,
         num_buckets: u32,
-        /// Indexes the MemWAL maintains in-memory as rows are appended.
+        /// Indexes the RTE maintains in-memory as rows are appended.
         ///
         /// `None` means every index the table has, including ones created
         /// later. `Some([])` maintains nothing.
@@ -364,7 +393,7 @@ pub enum MemWalWriteSpec {
     /// distinct value of `column` becomes its own shard.
     Identity {
         column: String,
-        /// Indexes the MemWAL maintains in-memory as rows are appended.
+        /// Indexes the RTE maintains in-memory as rows are appended.
         ///
         /// `None` means every index the table has, including ones created
         /// later. `Some([])` maintains nothing.
@@ -372,9 +401,9 @@ pub enum MemWalWriteSpec {
         /// Default `ShardWriter` configuration recorded in the MemWAL index.
         writer_config_defaults: HashMap<String, String>,
     },
-    /// No sharding — every `merge_insert` call writes to a single MemWAL shard.
+    /// No sharding — every `merge_insert` call writes to a single RTE shard.
     Unsharded {
-        /// Indexes the MemWAL maintains in-memory as rows are appended.
+        /// Indexes the RTE maintains in-memory as rows are appended.
         ///
         /// `None` means every index the table has, including ones created
         /// later. `Some([])` maintains nothing.
@@ -384,7 +413,7 @@ pub enum MemWalWriteSpec {
     },
 }
 
-impl MemWalWriteSpec {
+impl RTEWriteSpec {
     /// Construct a hash-bucket sharding spec maintaining every index on the table.
     pub fn bucket(column: impl Into<String>, num_buckets: u32) -> Self {
         Self::Bucket {
@@ -400,7 +429,7 @@ impl MemWalWriteSpec {
     ///
     /// `column` must be a deterministic function of the unenforced primary
     /// key: every row with a given primary key must always produce the same
-    /// `column` value. MemWAL dedups upserts by primary key but tracks
+    /// `column` value. RTE dedups upserts by primary key but tracks
     /// SSTables per shard, so if the same key is written with two
     /// different `column` values its versions land in different shards and a
     /// stale value can win. Typically `column` is the primary key itself, or
@@ -421,23 +450,23 @@ impl MemWalWriteSpec {
         }
     }
 
-    /// Set which indexes the MemWAL maintains.
+    /// Set which indexes the RTE maintains.
     ///
     /// `None` (the default) is every index on the table, re-read as the table
     /// changes, so an index created later is maintained too; one of a kind the
-    /// MemWAL cannot mirror is skipped rather than failing the table. A list is
+    /// RTE cannot mirror is skipped rather than failing the table. A list is
     /// verbatim: each name must already exist and be maintainable, and an empty
     /// list maintains nothing. The maintainable kinds are Lance's built-ins plus
     /// any added with [`NativeTable::set_mem_index_registry`].
     ///
     /// ```
-    /// # use lancedb::table::MemWalWriteSpec;
+    /// # use lancedb::table::RTEWriteSpec;
     /// // Every index the table has, now and later:
-    /// MemWalWriteSpec::unsharded().with_maintained_indexes(None);
+    /// RTEWriteSpec::unsharded().with_maintained_indexes(None);
     /// // Exactly these:
-    /// MemWalWriteSpec::unsharded().with_maintained_indexes(vec!["id_idx".to_string()]);
+    /// RTEWriteSpec::unsharded().with_maintained_indexes(vec!["id_idx".to_string()]);
     /// // None at all:
-    /// MemWalWriteSpec::unsharded().with_maintained_indexes(Vec::new());
+    /// RTEWriteSpec::unsharded().with_maintained_indexes(Vec::new());
     /// ```
     pub fn with_maintained_indexes(mut self, indexes: impl Into<Option<Vec<String>>>) -> Self {
         let indexes = indexes.into();
@@ -455,7 +484,7 @@ impl MemWalWriteSpec {
         self
     }
 
-    /// Replace the default `ShardWriter` configuration recorded in the MemWAL
+    /// Replace the default `ShardWriter` configuration recorded in the RTE
     /// index, so every writer starts from the same defaults. Keys are
     /// `ShardWriter` config field names (`Duration` knobs use a `_ms` suffix);
     /// values are their string encodings.
@@ -486,7 +515,7 @@ impl MemWalWriteSpec {
         self
     }
 
-    /// Borrow the list of index names this spec asks MemWAL to maintain, or
+    /// Borrow the list of index names this spec asks RTE to maintain, or
     /// `None` when it asks for every index on the table.
     pub fn maintained_indexes(&self) -> Option<&[String]> {
         match self {
@@ -548,8 +577,19 @@ pub fn tokenize(query: &str, params: &InvertedIndexParams) -> Result<Vec<FtsToke
         .collect())
 }
 
+fn version_as_of(versions: Vec<Version>, timestamp: DateTime<Utc>) -> Result<u64> {
+    versions
+        .into_iter()
+        .filter(|v| v.timestamp <= timestamp)
+        .map(|v| v.version)
+        .max()
+        .ok_or_else(|| Error::InvalidInput {
+            message: format!("No table version is available at or before {timestamp}"),
+        })
+}
+
 /// A trait for anything "table-like".  This is used for both native tables (which target
-/// Lance datasets) and remote tables (which target LanceDB cloud)
+/// Lance datasets) and remote tables (which target LanceDB Enterprise)
 ///
 /// This trait is still EXPERIMENTAL and subject to change in the future
 #[async_trait]
@@ -583,10 +623,31 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     async fn refresh_materialized_view_async(
         &self,
         _source_version: Option<u64>,
+        _full: bool,
     ) -> Result<Job<crate::materialized_view::RefreshMaterializedViewResult>> {
         Err(Error::NotSupported {
-            message: "remote materialized-view refresh is not supported on this table type".into(),
+            message: DocLink::MaterializedViews
+                .append_to("remote materialized-view refresh is not supported on this table type"),
         })
+    }
+    /// Submit an Enterprise refresh with aggregate resource caps and GPU placement.
+    #[doc(hidden)]
+    async fn refresh_materialized_view_async_with_options(
+        &self,
+        source_version: Option<u64>,
+        full: bool,
+        options: crate::materialized_view::RefreshMaterializedViewOptions,
+    ) -> Result<Job<crate::materialized_view::RefreshMaterializedViewResult>> {
+        options.validate()?;
+        if !options.is_empty() {
+            return Err(Error::NotSupported {
+                message:
+                    "this table cannot enforce materialized-view resource budgets or GPU placement"
+                        .into(),
+            });
+        }
+        self.refresh_materialized_view_async(source_version, full)
+            .await
     }
     /// Create a read-only handle pinned to the table's current active revision.
     ///
@@ -649,9 +710,26 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     async fn prewarm_index(&self, name: &str) -> Result<()>;
     /// Prewarm data for the table.
     ///
-    /// Currently only supported on remote tables.
+    /// Currently only supported in LanceDB Enterprise.
     /// If `columns` is `None`, all columns are prewarmed.
     async fn prewarm_data(&self, columns: Option<Vec<String>>) -> Result<()>;
+
+    /// Submit a data-cache prewarm and return its durable job handle.
+    async fn prewarm_data_async(
+        &self,
+        _options: PrewarmDataOptions,
+    ) -> Result<Job<PrewarmDataResult>> {
+        Err(Error::NotSupported {
+            message: "data prewarm jobs are only supported on remote tables".into(),
+        })
+    }
+    /// Preview data-cache prewarm without submitting a warming job.
+    async fn explain_prewarm_data(&self, _options: PrewarmDataOptions) -> Result<PrewarmDataPlan> {
+        Err(Error::NotSupported {
+            message: "data prewarm previews are only supported on remote tables".into(),
+        })
+    }
+
     /// Get statistics about the index.
     async fn index_stats(&self, index_name: &str) -> Result<Option<IndexStatistics>>;
     /// Merge insert new records into the table.
@@ -674,46 +752,74 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
             message: "set_unenforced_primary_key is not supported on this table type".into(),
         })
     }
-    /// Install an [`MemWalWriteSpec`] on this table.
+    /// Install an [`RTEWriteSpec`] on this table.
     ///
     /// The spec selects Lance's MemWAL LSM-style write path for future
     /// `merge_insert` calls.
     ///
     /// The default implementation returns `NotSupported`. Implementations
-    /// that support the MemWAL write path must override this.
-    async fn enable_memwal(&self, _spec: MemWalWriteSpec) -> Result<()> {
+    /// that support the RTE write path must override this.
+    async fn enable_rte(&self, _spec: RTEWriteSpec) -> Result<()> {
         Err(Error::NotSupported {
-            message: "enable_memwal is not supported on this table type".into(),
+            message: "enable_rte is not supported on this table type".into(),
         })
     }
-    /// Remove the [`MemWalWriteSpec`] from this table.
+    /// Remove the [`RTEWriteSpec`] from this table.
     ///
     /// This is a no-op if no spec is currently set.
     ///
     /// The default implementation returns `NotSupported`. Implementations
-    /// that support the MemWAL write path must override this.
-    async fn disable_memwal(&self) -> Result<()> {
+    /// that support the RTE write path must override this.
+    async fn disable_rte(&self) -> Result<()> {
         Err(Error::NotSupported {
-            message: "disable_memwal is not supported on this table type".into(),
+            message: "disable_rte is not supported on this table type".into(),
         })
     }
-    /// Read the [`MemWalWriteSpec`] currently installed on this table, returning
-    /// `None` when the MemWAL write path is not enabled.
+    /// Read the [`RTEWriteSpec`] currently installed on this table, returning
+    /// `None` when the RTE write path is not enabled.
     ///
     /// The default implementation returns `NotSupported`. Implementations that
-    /// support the MemWAL write path must override this.
-    async fn get_memwal_spec(&self) -> Result<Option<MemWalWriteSpec>> {
+    /// support the RTE write path must override this.
+    async fn get_rte_spec(&self) -> Result<Option<RTEWriteSpec>> {
         Err(Error::NotSupported {
-            message: "get_memwal_spec is not supported on this table type".into(),
+            message: "get_rte_spec is not supported on this table type".into(),
         })
     }
+    /// Read Enterprise table overrides.
+    ///
+    /// The default implementation returns `NotSupported`; Enterprise remote
+    /// tables override it.
+    async fn get_table_overrides(&self) -> Result<TableOverrides> {
+        Err(Error::NotSupported {
+            message: "get_table_overrides is supported only on remote Enterprise tables".into(),
+        })
+    }
+    /// Merge Enterprise table overrides into the currently stored object.
+    ///
+    /// The default implementation returns `NotSupported`; Enterprise remote
+    /// tables override it.
+    async fn update_table_overrides(&self, _overrides: TableOverrides) -> Result<TableOverrides> {
+        Err(Error::NotSupported {
+            message: "update_table_overrides is supported only on remote Enterprise tables".into(),
+        })
+    }
+    /// Clear Enterprise table overrides.
+    ///
+    /// The default implementation returns `NotSupported`; Enterprise remote
+    /// tables override it.
+    async fn reset_table_overrides(&self) -> Result<TableOverrides> {
+        Err(Error::NotSupported {
+            message: "reset_table_overrides is supported only on remote Enterprise tables".into(),
+        })
+    }
+
     /// Whether a hybrid query on this table has already been told it cannot
     /// join its legs on `_rowid`.
     ///
     /// WAL-PK-FUSION: delete this and `note_hybrid_pk_fusion`.
     ///
     /// Learned, never probed: hybrid optimistically asks for `_rowid` and only
-    /// a MemWAL table refuses, so paying a round trip up front would tax every
+    /// an RTE table refuses, so paying a round trip up front would tax every
     /// table to discover something almost none of them need. Synchronous and
     /// free by construction — an implementation may only answer from what a
     /// previous query already learned.
@@ -732,42 +838,53 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     /// the only cost of being late to notice is a base-only read that is still
     /// correct.
     fn note_hybrid_pk_fusion(&self) {}
+
     /// Freeze every table shard's active memtable into an SSTable.
     ///
     /// The default implementation returns `NotSupported`.
-    async fn flush_memwal(&self) -> Result<()> {
+    async fn flush_rte(&self) -> Result<()> {
         Err(Error::NotSupported {
-            message: "flush_memwal is not supported on this table type".into(),
+            message: "flush_rte is not supported on this table type".into(),
         })
     }
     /// Trigger a background SSTable compaction pass per table shard.
     ///
     /// The default implementation returns `NotSupported`.
-    async fn compact_memwal(&self) -> Result<()> {
+    async fn compact_rte(&self) -> Result<()> {
         Err(Error::NotSupported {
-            message: "compact_memwal is not supported on this table type".into(),
+            message: "compact_rte is not supported on this table type".into(),
         })
     }
-    /// Read live MemWAL state, or `None` when the MemWAL write path is not
+    /// Read live RTE state, or `None` when the RTE write path is not
     /// enabled for this table.
     ///
     /// The default implementation returns `NotSupported`.
-    async fn get_memwal_stats(&self, _include_sstable_rows: bool) -> Result<Option<MemWalStats>> {
+    async fn get_rte_stats(&self, _include_sstable_rows: bool) -> Result<Option<RTEStats>> {
         Err(Error::NotSupported {
-            message: "get_memwal_stats is not supported on this table type".into(),
+            message: "get_rte_stats is not supported on this table type".into(),
         })
     }
-    /// Drain and close any cached MemWAL shard writers for this table.
+    /// Drain and close any cached RTE shard writers for this table.
     ///
     /// The default implementation is a no-op; table types that maintain
-    /// MemWAL shard writers override it.
-    async fn close_memwal_writers(&self) -> Result<()> {
+    /// RTE shard writers override it.
+    async fn close_rte_writers(&self) -> Result<()> {
         Ok(())
     }
-    /// Names of the blob v2 columns in this table, in declaration order.
+    /// Names of the blob v1 and v2 columns in this table, in declaration order.
     async fn blob_columns(&self) -> Result<Vec<String>> {
         Err(Error::NotSupported {
             message: "blob_columns is not supported on this table type".into(),
+        })
+    }
+    /// Bind a remote payload reader to an identity from its producing query.
+    async fn query_snapshot_with_identity(
+        &self,
+        _version: u64,
+        _identity: &str,
+    ) -> Result<Arc<dyn BaseTable>> {
+        Err(Error::NotSupported {
+            message: "query snapshot identities are not supported on this table type".into(),
         })
     }
     /// Materialize blob bytes for the given row ids. See [`Table::fetch_blobs`].
@@ -796,10 +913,46 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
             message: "fetch_blob_files is not supported on this table type".into(),
         })
     }
+    /// Open a descriptor at its pinned source version. See [`Table::open_blob_file`].
+    async fn open_blob_file(&self, _descriptor: &BlobDescriptor) -> Result<BlobFile> {
+        Err(Error::NotSupported {
+            message: "open_blob_file is not supported on this table type".into(),
+        })
+    }
     /// Gets the table tag manager.
     async fn tags(&self) -> Result<Box<dyn Tags + '_>>;
     /// Optimize the dataset.
     async fn optimize(&self, action: OptimizeAction) -> Result<OptimizeStats>;
+    /// Submit Enterprise version cleanup and retain its durable job and outcome.
+    async fn cleanup_async(&self, _options: CleanupOptions) -> Result<Job<CleanupResult>> {
+        Err(Error::NotSupported {
+            message: "durable cleanup jobs are only supported on remote tables".into(),
+        })
+    }
+
+    async fn explain_cleanup(&self, _options: CleanupOptions) -> Result<CleanupPlan> {
+        Err(Error::NotSupported {
+            message: "cleanup previews require LanceDB Enterprise".into(),
+        })
+    }
+
+    /// Submit remote compaction and retain its durable job and actual outcome.
+    async fn compact_async(
+        &self,
+        _options: optimize::CompactionOverrides,
+    ) -> Result<Job<CompactionResult>> {
+        Err(Error::NotSupported {
+            message: "compaction jobs are only supported on remote tables".into(),
+        })
+    }
+    /// Compact with optional fields, preserving remote policy inheritance.
+    async fn compact(&self, options: optimize::CompactionOverrides) -> Result<OptimizeStats> {
+        self.optimize(OptimizeAction::Compact {
+            options: options.into_options(),
+            remap_options: None,
+        })
+        .await
+    }
     /// Add columns to the table.
     async fn add_columns(
         &self,
@@ -808,12 +961,13 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     ) -> Result<AddColumnsResult>;
     /// Declare computed columns, each defined by a SQL expression.
     ///
-    /// Where the declaration is planned depends on the backend: a local table
-    /// validates and types the expression itself, while a remote one sends the
-    /// expression for the server to plan.
+    /// Where the declaration is planned depends on the backend: a LanceDB Embedded
+    /// table validates and types the expression itself, while a LanceDB Enterprise
+    /// table sends the expression for the server to plan.
     async fn add_computed_columns(
         &self,
         _columns: &[(String, String)],
+        _options: computed_columns::ComputedColumnOptions,
     ) -> Result<AddColumnsResult> {
         Err(Error::NotSupported {
             message: "computed columns are not supported on this table type".into(),
@@ -824,9 +978,22 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
         &self,
         _application: &crate::function::FunctionApplication,
         _output_name: Option<&str>,
+        _options: computed_columns::ComputedColumnOptions,
     ) -> Result<AddColumnsResult> {
         Err(Error::NotSupported {
-            message: "Function columns are supported only on LanceDB Cloud and Enterprise".into(),
+            message: DocLink::Functions
+                .append_to("Function columns are supported only in LanceDB Enterprise"),
+        })
+    }
+    /// Declare multiple immutable registered-Function bindings in one schema commit.
+    async fn add_function_bindings(
+        &self,
+        _bindings: &[(crate::function::FunctionApplication, Option<String>)],
+        _options: computed_columns::ComputedColumnOptions,
+    ) -> Result<AddColumnsResult> {
+        Err(Error::NotSupported {
+            message: DocLink::Functions
+                .append_to("Batch Function declarations require LanceDB Enterprise support"),
         })
     }
     /// Fill a computed column's unfilled rows and recompute those whose
@@ -835,8 +1002,23 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     /// The default returns `NotSupported`; Lance-backed tables override it.
     async fn refresh_column(&self, _column: &str) -> Result<RefreshColumnResult> {
         Err(Error::NotSupported {
-            message: "computed columns are supported only on local tables".into(),
+            message: "this operation is only supported on LanceDB Embedded".into(),
         })
+    }
+    /// Refresh with options. A local refresh ignores the Function batch size
+    /// and GPU placement and rejects every other option.
+    async fn refresh_column_with_options(
+        &self,
+        column: &str,
+        options: RefreshColumnOptions,
+    ) -> Result<RefreshColumnResult> {
+        options.validate()?;
+        if let Some(name) = options.enterprise_only_option() {
+            return Err(Error::NotSupported {
+                message: format!("{name} requires a LanceDB Enterprise refresh"),
+            });
+        }
+        self.refresh_column(column).await
     }
     /// Fill a computed column's unfilled rows and recompute those whose
     /// inputs changed, returning a [`Job`] tracking the operation.
@@ -845,7 +1027,30 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
         _column: &str,
     ) -> Result<Job<crate::function::RefreshColumnResult>> {
         Err(Error::NotSupported {
-            message: "computed columns are supported only on local tables".into(),
+            message: "this operation is only supported on LanceDB Embedded".into(),
+        })
+    }
+    /// Start a refresh job with options.
+    async fn refresh_column_async_with_options(
+        &self,
+        column: &str,
+        options: RefreshColumnOptions,
+    ) -> Result<Job<crate::function::RefreshColumnResult>> {
+        options.validate()?;
+        if let Some(name) = options.enterprise_only_option() {
+            return Err(Error::NotSupported {
+                message: format!("{name} requires a LanceDB Enterprise refresh"),
+            });
+        }
+        self.refresh_column_async(column).await
+    }
+    /// Resume a failed Function refresh on this table and branch.
+    async fn resume_refresh(
+        &self,
+        _job_id: &str,
+    ) -> Result<Job<crate::function::RefreshColumnResult>> {
+        Err(Error::NotSupported {
+            message: "resuming a Function refresh requires LanceDB Enterprise".into(),
         })
     }
     /// The per-row errors Function refreshes recorded on this table; see
@@ -855,8 +1060,43 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
         _request: &crate::function::FunctionErrorsRequest,
     ) -> Result<crate::function::FunctionErrors> {
         Err(Error::NotSupported {
-            message: "per-row Function errors are recorded only on LanceDB Cloud and Enterprise"
-                .into(),
+            message: DocLink::FunctionErrors
+                .append_to("per-row Function errors are recorded only in LanceDB Enterprise"),
+        })
+    }
+    /// Change the quarantine state of current failed rows.
+    async fn quarantine_function_errors(
+        &self,
+        _column: &str,
+        _options: &crate::function::FunctionQuarantineOptions,
+    ) -> Result<u64> {
+        Err(Error::NotSupported {
+            message: "Function quarantine requires LanceDB Enterprise".into(),
+        })
+    }
+
+    /// Read per-row producing Function versions from LanceDB Enterprise.
+    async fn function_provenance(
+        &self,
+        _column: &str,
+        _options: &crate::function::FunctionProvenanceOptions,
+    ) -> Result<crate::function::FunctionProvenance> {
+        Err(Error::NotSupported {
+            message: "Function provenance requires LanceDB Enterprise".into(),
+        })
+    }
+
+    /// Exact four-way freshness status for Function-backed output columns.
+    ///
+    /// `column` filters to one user-visible output; `None` returns every
+    /// Function output. The default returns `NotSupported`.
+    async fn function_column_statuses(
+        &self,
+        _column: Option<&str>,
+    ) -> Result<Vec<FunctionColumnStatus>> {
+        Err(Error::NotSupported {
+            message: DocLink::Functions
+                .append_to("exact Function column status is supported only in LanceDB Enterprise"),
         })
     }
     /// Alter columns in the table.
@@ -865,6 +1105,20 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     async fn drop_columns(&self, columns: &[&str]) -> Result<DropColumnsResult>;
     /// Get the version of the table.
     async fn version(&self) -> Result<u64>;
+    /// Compare two persisted versions on this table's current branch.
+    ///
+    /// The default implementation returns [`Error::NotSupported`]; table types
+    /// without a local Lance dataset, such as remote tables, cannot stream row
+    /// changes.
+    async fn delta(
+        &self,
+        _from_version: DeltaRef,
+        _to_version: Option<DeltaRef>,
+    ) -> Result<TableDelta> {
+        Err(Error::NotSupported {
+            message: "table.delta is only supported on LanceDB Embedded tables".into(),
+        })
+    }
     /// Return a new table handle pinned to the exact revision currently visible.
     async fn checkout_current(&self) -> Result<Arc<dyn BaseTable>> {
         Err(Error::NotSupported {
@@ -873,11 +1127,27 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     }
     /// Checkout a specific version of the table.
     async fn checkout(&self, version: u64) -> Result<()>;
+    /// Checkout the highest retained version whose backend-reported commit time is at
+    /// or before the timestamp.
+    /// Backends with a mutable branch must resolve and pin on the same branch.
+    async fn checkout_as_of(&self, timestamp: DateTime<Utc>) -> Result<()> {
+        let version = version_as_of(self.list_versions().await?, timestamp)?;
+        self.checkout(version).await
+    }
     /// Checkout a table version referenced by a tag.
     /// Tags provide a human-readable way to reference specific versions of the table.
     async fn checkout_tag(&self, tag: &str) -> Result<()>;
     /// Checkout the latest version of the table.
     async fn checkout_latest(&self) -> Result<()>;
+    /// Advance a latest handle to the current snapshot before a polling read.
+    ///
+    /// Pinned version, tag, and snapshot handles must remain unchanged. This
+    /// lets a freshness wait observe publications that arrive after it starts
+    /// without changing an explicit time-travel selection.
+    #[doc(hidden)]
+    async fn checkout_latest_if_latest(&self) -> Result<()> {
+        Ok(())
+    }
     /// Return an independent handle pinned to the version currently selected.
     ///
     /// Backends that can advance between requests should override this for
@@ -929,17 +1199,21 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     /// Diff a branch against main. Remote only.
     async fn diff_branch(&self, _from_branch: &str) -> Result<BranchDiff> {
         Err(Error::NotSupported {
-            message: "Branch diffs are only supported on Enterprise tables.".into(),
+            message: DocLink::BranchDiff
+                .append_to("Branch diffs are only supported on Enterprise tables."),
         })
     }
     /// Cherry-pick a branch onto main, or dry-run. Remote only.
     /// HTTP 409 still returns [`Ok`] with [`CherryPickStatus::Failed`].
     async fn cherry_pick(&self, _from_branch: &str, _dry_run: bool) -> Result<CherryPickResult> {
         Err(Error::NotSupported {
-            message: "Cherry-picking branches is only supported on Enterprise tables.".into(),
+            message: DocLink::BranchCherryPick
+                .append_to("Cherry-picking branches is only supported on Enterprise tables."),
         })
     }
-    /// The branch this handle is scoped to, or `None` for `main`.
+    /// The branch of the visible snapshot, or `None` for `main`.
+    /// During Embedded tag time travel this can differ from the original branch
+    /// that `checkout_latest` returns to.
     fn current_branch(&self) -> Option<String>;
     /// Get the table definition.
     async fn table_definition(&self) -> Result<TableDefinition>;
@@ -983,7 +1257,7 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     /// [`FieldMetadataUpdate::remove`] deletes a key and
     /// [`FieldMetadataUpdate::replace`] swaps the field's whole map.
     ///
-    /// The default returns `NotSupported`; Lance-backed and remote tables override it.
+    /// The default returns `NotSupported`; Lance-backed and LanceDB Enterprise tables override it.
     async fn update_field_metadata(
         &self,
         _updates: &[FieldMetadataUpdate],
@@ -1229,6 +1503,19 @@ impl Table {
         })
     }
 
+    /// Create an independent remote handle constrained by a query response.
+    #[doc(hidden)]
+    pub async fn query_snapshot_with_identity(&self, version: u64, identity: &str) -> Result<Self> {
+        Ok(Self {
+            inner: self
+                .inner
+                .query_snapshot_with_identity(version, identity)
+                .await?,
+            database: self.database.clone(),
+            embedding_registry: self.embedding_registry.clone(),
+        })
+    }
+
     /// Count the number of rows in this dataset.
     ///
     /// # Arguments
@@ -1241,7 +1528,7 @@ impl Table {
         self.inner.count_rows(filter).await
     }
 
-    /// Names of the row-addressable blob v2 columns, in declaration order.
+    /// Names of the row-addressable blob v1 and v2 columns, in declaration order.
     ///
     /// Blobs nested in structs use dotted paths (e.g. `info.blob`). Blobs
     /// inside lists are omitted because row ids cannot identify their elements.
@@ -1252,9 +1539,10 @@ impl Table {
 
     /// Materialize blob bytes for the given row ids.
     ///
+    /// Native tables support both legacy blob v1 and blob v2 columns.
     /// Output matches `row_ids` in length and order. Null blobs are null;
-    /// valid empty blobs contain empty byte strings. Cloud limits individual
-    /// requests to 1024 row ids and 64 MiB of blob bytes; the remote client
+    /// valid empty blobs contain empty byte strings. LanceDB Enterprise limits individual
+    /// requests to 1024 row ids and 64 MiB of blob bytes; the client
     /// splits requests and reads a single larger blob through the Range route.
     /// This method still materializes all bytes in memory, so prefer
     /// [`Self::fetch_blob_files`] for large selections.
@@ -1285,9 +1573,14 @@ impl Table {
     /// # }
     /// ```
     ///
+    /// On LanceDB Enterprise clusters that enable direct Blob reads, eligible
+    /// Blob V2 values of at least 32 MiB may use short-lived object-store URLs.
+    /// Smaller values go through LanceDB. Direct reads also require
+    /// network access to the object store, including endpoint routing, DNS,
+    /// TLS trust, and egress rules.
     /// Blobs inside lists cannot be fetched by row id. Returns
     /// [`Error::InvalidInput`] for those paths, when the column does not exist,
-    /// or when it is not a blob v2 column. Returns [`Error::NotSupported`] on
+    /// or when it is not a blob column. Returns [`Error::NotSupported`] on
     /// table types without blob support.
     pub async fn fetch_blobs(
         &self,
@@ -1297,15 +1590,21 @@ impl Table {
         self.inner.fetch_blobs(column.as_ref(), row_ids).await
     }
 
-    /// Materialize row-specific ranges from a blob v2 column.
+    /// Materialize row-specific ranges from a blob column.
     ///
+    /// Native tables support both legacy blob v1 and blob v2 columns.
     /// Each request contains a row id and a blob-local offset and length.
     /// Requests may be duplicated or reordered, including multiple
     /// ranges for the same blob. The output has the same length and order as
     /// the requests. Null blobs produce null output slots; empty ranges on
     /// non-null blobs produce empty byte strings.
-    /// Remote tables read through version-pinned [`BlobFile`] handles using
-    /// HTTP byte-range requests.
+    /// LanceDB Enterprise uses the batched endpoint when the server advertises
+    /// support, splitting calls at 1024 ranges and 64 MiB of requested bytes.
+    /// Individual larger ranges are partitioned and reassembled into one result.
+    /// Older servers use descriptor queries and [`Self::fetch_blob_files`] range
+    /// reads. Both protocols read one exact branch and version without changing
+    /// this handle's checkout. The final materialized output still occupies memory.
+    /// Errors from an advertised endpoint propagate without switching protocols.
     ///
     /// `_rowid` values stay valid after compaction when the table has stable
     /// row ids. One missing or deleted row id rejects the whole request; no
@@ -1330,28 +1629,43 @@ impl Table {
     /// # }
     /// ```
     ///
+    /// On LanceDB Enterprise clusters that enable direct Blob reads, eligible
+    /// Blob V2 ranges of at least 32 MiB may use short-lived object-store URLs.
+    /// Smaller ranges go through LanceDB. Direct reads also require
+    /// network access to the object store, including endpoint routing, DNS,
+    /// TLS trust, and egress rules.
     /// Returns an error when a range is invalid, a requested row id does not
-    /// exist, or the column is not a blob v2 column. Returns
+    /// exist, or the column is not a blob column. Returns
     /// [`Error::NotSupported`] on table types without blob support.
     pub async fn fetch_blob_ranges(
         &self,
         column: impl AsRef<str>,
         requests: impl IntoIterator<Item = BlobRangeRequest>,
     ) -> Result<LargeBinaryArray> {
-        let requests = requests.into_iter().collect::<Vec<_>>();
-        self.inner
-            .fetch_blob_ranges(column.as_ref(), &requests)
-            .await
+        let mut ranges = Vec::new();
+        for request in requests {
+            ranges.try_reserve(1).map_err(|error| Error::InvalidInput {
+                message: format!("cannot allocate blob range requests: {error}"),
+            })?;
+            ranges.push(request);
+        }
+        self.inner.fetch_blob_ranges(column.as_ref(), &ranges).await
     }
 
     /// Open lazy [`BlobFile`] handles for the given row ids.
     ///
+    /// Native tables support both legacy blob v1 and blob v2 columns.
     /// Same length and order as `row_ids`. Null rows are `None`. Bytes are not
     /// read from disk until a call to [`BlobFile::read`].
     /// Remote blob requests share a connection-wide concurrency limit. Set
     /// `ClientConfig::blob_request_concurrency` or the
     /// `LANCE_CLIENT_BLOB_REQUEST_CONCURRENCY` environment variable to tune it.
     ///
+    /// On LanceDB Enterprise clusters that enable direct Blob reads, eligible
+    /// Blob V2 reads of at least 32 MiB may use short-lived object-store URLs.
+    /// Smaller reads go through LanceDB. Direct reads also require
+    /// network access to the object store, including endpoint routing, DNS,
+    /// TLS trust, and egress rules.
     /// `_rowid` values stay valid after compaction when the table has stable
     /// row ids. One missing or deleted row id rejects the whole request; no
     /// partial handles are returned.
@@ -1373,6 +1687,29 @@ impl Table {
         row_ids: &[u64],
     ) -> Result<Vec<Option<BlobFile>>> {
         self.inner.fetch_blob_files(column.as_ref(), row_ids).await
+    }
+
+    /// Open a seekable file from a SQL `blob_descriptor` result.
+    ///
+    /// The descriptor carries its table version, branch, column and row identity.
+    /// Opening does not materialize the payload or change this table's checkout.
+    /// On Enterprise clusters that enable direct Blob reads, eligible Blob V2
+    /// ranges of at least 32 MiB may use a short-lived object-store URL.
+    /// Direct reads require network access to the object-store endpoint.
+    /// Smaller ranges go through the authenticated LanceDB byte-range endpoint.
+    ///
+    /// ```
+    /// use lancedb::{Table, blob::BlobDescriptor};
+    ///
+    /// # async fn read_header(videos: &Table, descriptor: &BlobDescriptor) -> lancedb::Result<()> {
+    /// let video = videos.open_blob_file(descriptor).await?;
+    /// let header = video.read_range(0..video.size().min(4096)).await?;
+    /// video.close().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn open_blob_file(&self, descriptor: &BlobDescriptor) -> Result<BlobFile> {
+        self.inner.open_blob_file(descriptor).await
     }
 
     /// Insert new records into this Table
@@ -1477,9 +1814,8 @@ impl Table {
     ///
     /// There are a variety of indices available.  They are described more in
     /// [`crate::index::Index`].  The simplest thing to do is to use `index::Index::Auto` which
-    /// will attempt to create the most useful index based on the column type and column
-    /// statistics. `BTree` index is created by default for numeric, temporal, and
-    /// string columns.
+    /// selects `IvfPq` for vector columns and `BTree` for scalar columns supported by Lance's
+    /// BTree index, including numeric, temporal, string, and binary columns.
     ///
     /// Once an index is created it will remain until the data is overwritten (e.g. an
     /// add operation with mode overwrite) or the indexed column is dropped.
@@ -1542,7 +1878,7 @@ impl Table {
     }
 
     /// See [Table::create_index]
-    /// For remote tables, this allows an optional wait_timeout to poll until asynchronous indexing is complete
+    /// In LanceDB Enterprise, this allows an optional wait_timeout to poll until asynchronous indexing is complete
     pub fn create_index_with_timeout(
         &self,
         columns: &[impl AsRef<str>],
@@ -1650,9 +1986,16 @@ impl Table {
     /// Create a [`Query`] Builder.
     ///
     /// Queries allow you to search your existing data.  By default the query will
-    /// return all the data in the table in no particular order.  The builder
+    /// return all the data in the table.  The builder
     /// returned by this method can be used to control the query using filtering,
     /// vector similarity, sorting, and more.
+    ///
+    /// An ordinary unfiltered base-only scan of a fixed table version in
+    /// Embedded returns manifest order: fragments in manifest order, then rows
+    /// in fragment order. RTE tables scan the LSM by default; use
+    /// `use_rte(false)` for the base table guarantee. Compaction, updates, and
+    /// newer versions can change that order. Use [`Query::scan_in_order`] to
+    /// require it explicitly and fail on paths that cannot uphold it.
     ///
     /// Note: By default, all columns are returned.  For best performance, you should
     /// only fetch the columns you need.  See [`Query::select_with_projection`] for
@@ -1720,8 +2063,10 @@ impl Table {
     ///
     /// ## Full scan
     ///
-    /// This query will return everything in the table in no particular
-    /// order.
+    /// This query returns everything in the table. On an Embedded table, an
+    /// ordinary unfiltered base-only scan of a fixed version returns manifest
+    /// order. RTE tables scan the LSM by default and need `use_rte(false)` for
+    /// base manifest order.
     ///
     /// ```no_run
     /// # use arrow_array::RecordBatch;
@@ -1736,7 +2081,7 @@ impl Table {
     /// # });
     /// ```
     pub fn query(&self) -> Query {
-        Query::new(self.inner.clone())
+        Query::new(self.inner.clone()).with_database(self.database.clone())
     }
 
     /// Extract rows from the dataset using dataset offsets.
@@ -1775,9 +2120,20 @@ impl Table {
     /// There is an ongoing effort to make row ids stable which is tracked at
     /// https://github.com/lancedb/lancedb/issues/1120
     ///
-    /// No guarantees are made regarding the order in which results are returned.  If you
-    /// desire an output order that matches the order of the given ids, you will need
-    /// to add the row id column to the output and align it yourself.
+    /// Results follow the requested row-id order, including repeated IDs. Missing or
+    /// deleted IDs are omitted. An explicit nonempty [`QueryBase::order_by`] overrides
+    /// the requested order. Limits and offsets apply after restoring occurrences.
+    /// These guarantees also apply to remote tables.
+    ///
+    /// ```rust
+    /// use lancedb::query::ExecutableQuery;
+    /// # async fn example(table: &lancedb::Table, first: u64, second: u64) -> lancedb::Result<()> {
+    /// // If both IDs exist, return second, first, then second again.
+    /// let rows = table.take_row_ids(vec![second, first, second]).execute().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
     /// Parameters
     /// ----------
     /// row_ids: list[int]
@@ -1812,8 +2168,123 @@ impl Table {
     /// optimize should be run frequently.  A good rule of thumb is to run optimize if
     /// you have added or modified 100,000 or more records or run more than 20 data
     /// modification operations.
+    ///
+    /// # LanceDB Enterprise (remote tables)
+    ///
+    /// [`OptimizeAction::Compact`] supports per-job `target_rows_per_fragment`,
+    /// `max_source_rows`, `io_buffer_size`, and `batch_size`, with no custom
+    /// `remap_options`. Other non-default options, `All`, `Prune`, and `Index` return
+    /// [`crate::Error::NotSupported`]. See [`OptimizeAction::Compact`] for
+    /// what a remote call submits and what it does and does not wait for.
     pub async fn optimize(&self, action: OptimizeAction) -> Result<OptimizeStats> {
         self.inner.optimize(action).await
+    }
+
+    /// Compact data files with optional tuning fields. On remote tables,
+    /// omitted fields inherit table tuning, then deployment/built-in defaults.
+    /// Returns after job submission; remote statistics are placeholders.
+    ///
+    /// ```
+    /// use lancedb::{Table, table::optimize::CompactionOverrides};
+    /// # async fn compact(table: &Table) -> lancedb::Result<()> {
+    /// table.compact(CompactionOverrides {
+    ///     io_buffer_size: Some(64 * 1024 * 1024),
+    ///     ..Default::default()
+    /// }).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn compact(&self, options: optimize::CompactionOverrides) -> Result<OptimizeStats> {
+        self.inner.compact(options).await
+    }
+
+    /// Submit remote compaction and return its durable job after acceptance.
+    ///
+    /// Uses SQL `OPTIMIZE ... REWRITE DATA` with the table handle's namespace
+    /// and branch. The four fields of [`optimize::CompactionOverrides`] retain
+    /// server defaults when omitted. Requires a compatible remote SQL server
+    /// and table Ownership plus database/namespace Usage under Standard authorization.
+    /// Historical-version and local handles are unsupported.
+    ///
+    /// Unlike [`Self::optimize`], waiting on this handle waits for compaction
+    /// itself and returns actual [`CompactionResult`] values. Status, progress,
+    /// events, and cancellation use the generic HTTP job APIs. A timeout or
+    /// dropping the handle does not cancel work. Missing result payloads are
+    /// errors, never placeholder zero statistics. An older worker may omit
+    /// file counts, represented as `None`. Reopen with
+    /// `connection.open_job(id).await?.into_typed::<CompactionResult>()?`.
+    ///
+    /// ```no_run
+    /// # async fn compact(table: &lancedb::Table) -> lancedb::Result<()> {
+    /// let job = table.compact_async(Default::default()).await?;
+    /// let result = job.wait().await?;
+    /// println!("Committed {} rows", result.rows_succeeded);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn compact_async(
+        &self,
+        options: optimize::CompactionOverrides,
+    ) -> Result<Job<CompactionResult>> {
+        self.inner.compact_async(options).await
+    }
+
+    /// Submit durable version cleanup through SQL VACUUM and return after acceptance.
+    ///
+    /// Retention resolves invocation > selected table/branch > deployment. Requires
+    /// Ownership and parent Usage. Local and historical handles are unsupported.
+    /// Operators must disable/drain automatic cleanup and prevent other cleanup,
+    /// tag/branch publication and restore until completion, including direct clients.
+    /// The server does not enforce that coordination. Preview is available without deletion.
+    /// Wait, cancel and reopen reuse the shared Job APIs; timeout does not cancel,
+    /// and cancellation cannot undo deletion or prove storage I/O has stopped.
+    ///
+    /// ```
+    /// # async fn example(table: &lancedb::Table) -> lancedb::Result<()> {
+    /// let job = table.cleanup_async(lancedb::table::CleanupOptions::new()
+    ///     .min_age_seconds(604800)).await?;
+    /// let result = job.wait().await?;
+    /// println!("{:?}", result.old_versions);
+    /// # Ok(()) }
+    /// ```
+    pub async fn cleanup_async(&self, options: CleanupOptions) -> Result<Job<CleanupResult>> {
+        self.inner.cleanup_async(options).await
+    }
+
+    /// Explain Enterprise version cleanup without deleting files or submitting a job.
+    /// Requires the same ownership and retention options as [`Self::cleanup_async`].
+    /// Counts are observational estimates, not a reservation for later execution.
+    pub async fn explain_cleanup(&self, options: CleanupOptions) -> Result<CleanupPlan> {
+        self.inner.explain_cleanup(options).await
+    }
+
+    /// Language-binding entry point retaining optional compaction fields.
+    #[doc(hidden)]
+    pub async fn optimize_full_with_overrides(
+        &self,
+        options: optimize::CompactionOverrides,
+        older_than: Option<chrono::Duration>,
+        before_timestamp: Option<chrono::DateTime<chrono::Utc>>,
+        delete_unverified: Option<bool>,
+    ) -> Result<OptimizeStats> {
+        if self.as_native().is_some() {
+            return self
+                .optimize_full(
+                    options.into_options(),
+                    older_than,
+                    before_timestamp,
+                    delete_unverified,
+                )
+                .await;
+        }
+        if older_than.is_some() || before_timestamp.is_some() || delete_unverified == Some(true) {
+            return Err(Error::NotSupported { message: "pruning is not supported in LanceDB Enterprise; omit pruning options to run compaction only".into() });
+        }
+        let stats = self.compact(options).await?;
+        Ok(OptimizeStats {
+            compaction: stats.compaction,
+            prune: Some(RemovalStats::default()),
+        })
     }
 
     /// Prune versions committed before an absolute timestamp.
@@ -1828,7 +2299,7 @@ impl Table {
         error_if_tagged_old_versions: Option<bool>,
     ) -> Result<OptimizeStats> {
         let native = self.as_native().ok_or_else(|| Error::NotSupported {
-            message: "optimize is not supported on LanceDB cloud.".into(),
+            message: "optimize is not supported in LanceDB Enterprise.".into(),
         })?;
         let prune = optimize::cleanup_old_versions_before(
             native,
@@ -1841,6 +2312,77 @@ impl Table {
             compaction: None,
             prune: Some(prune),
         })
+    }
+
+    /// Run the maintenance cycle used by language bindings' `optimize()`
+    /// convenience method: compact, then -- on a local table -- prune and
+    /// optimize indices.
+    ///
+    /// This is an internal entry point for language bindings. On a remote
+    /// table (LanceDB Enterprise) only [`OptimizeAction::Compact`] with its
+    /// supported per-job options is supported. A caller asking for anything pruning-related
+    /// (`older_than`, `before_timestamp`, or `delete_unverified: Some(true)`)
+    /// gets `NotSupported` before anything is submitted, the same way
+    /// unsupported `CompactionOptions` are rejected -- rather than a
+    /// success that silently reports zero bytes pruned when nothing was
+    /// pruned at all. A plain call with none of those set only compacts:
+    /// `Prune` and `Index` are skipped here rather than attempted and
+    /// failed, since by this point the compaction job has already been
+    /// durably submitted and a caller retrying on that failure would
+    /// resubmit it. The returned prune stats are zeroed in that case. See
+    /// [`OptimizeAction::Compact`] for what the submission does and does not
+    /// wait for.
+    #[doc(hidden)]
+    pub async fn optimize_full(
+        &self,
+        compaction_options: CompactionOptions,
+        older_than: Option<chrono::Duration>,
+        before_timestamp: Option<chrono::DateTime<chrono::Utc>>,
+        delete_unverified: Option<bool>,
+    ) -> Result<OptimizeStats> {
+        let is_remote = self.as_native().is_none();
+        if is_remote
+            && (older_than.is_some()
+                || before_timestamp.is_some()
+                || delete_unverified == Some(true))
+        {
+            return Err(Error::NotSupported {
+                message: "pruning (older_than, before_timestamp, or \
+                          delete_unverified) is not supported in LanceDB \
+                          Enterprise; omit those options to run compaction \
+                          only."
+                    .into(),
+            });
+        }
+        let compaction = self
+            .optimize(OptimizeAction::Compact {
+                options: compaction_options,
+                remap_options: None,
+            })
+            .await?
+            .compaction;
+        if is_remote {
+            return Ok(OptimizeStats {
+                compaction,
+                prune: Some(RemovalStats::default()),
+            });
+        }
+        let prune = if let Some(before_timestamp) = before_timestamp {
+            self.optimize_prune_before(before_timestamp, delete_unverified, None)
+                .await?
+                .prune
+        } else {
+            self.optimize(OptimizeAction::Prune {
+                older_than,
+                delete_unverified,
+                error_if_tagged_old_versions: None,
+            })
+            .await?
+            .prune
+        };
+        self.optimize(OptimizeAction::Index(OptimizeOptions::default()))
+            .await?;
+        Ok(OptimizeStats { compaction, prune })
     }
 
     /// Add new columns to the table, providing values to fill in.
@@ -1858,7 +2400,7 @@ impl Table {
     /// [`freshness`](crate::table::freshness)); everything else is left as
     /// it is.
     ///
-    /// Local tables only: a remote refresh runs as a server job, through
+    /// LanceDB Embedded only: in LanceDB Enterprise a refresh runs as a server job, through
     /// [`Table::refresh_column_async`].
     ///
     /// ```
@@ -1873,6 +2415,44 @@ impl Table {
         self.inner.refresh_column(column.as_ref()).await
     }
 
+    /// Like [`Table::refresh_column`], with explicit refresh options.
+    ///
+    /// [`RefreshColumnOptions::batch_size()`] caps rows per Function call in
+    /// LanceDB Enterprise and must be greater than zero when set.
+    /// [`RefreshColumnOptions::publication_interval_rows()`] sets an opt-in
+    /// row-count publication threshold for completed Function outputs; unset
+    /// keeps whole-fragment publication.
+    /// [`RefreshColumnOptions::total_memory_bytes()`] sets the aggregate CPU,
+    /// memory, and GPU budget for a Function refresh.
+    /// [`RefreshColumnOptions::gpu_class()`] selects a GPU pool and
+    /// [`RefreshColumnOptions::total_gpu_count()`] sets the aggregate GPU budget
+    /// without changing the deployment's CPU and memory defaults.
+    /// Batch-size and GPU options have no effect on expression-backed columns
+    /// in LanceDB Embedded; a resource budget and publication threshold are
+    /// rejected there.
+    /// Remote refreshes require
+    /// [`Table::refresh_column_async_with_options`].
+    ///
+    /// ```
+    /// # use lancedb::{Table, table::RefreshColumnOptions};
+    /// # async fn refresh(table: &Table) -> Result<(), Box<dyn std::error::Error>> {
+    /// let result = table.refresh_column_with_options(
+    ///     "doubled", RefreshColumnOptions::default(),
+    /// ).await?;
+    /// println!("filled {} rows", result.rows_filled);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn refresh_column_with_options(
+        &self,
+        column: impl AsRef<str>,
+        options: RefreshColumnOptions,
+    ) -> Result<RefreshColumnResult> {
+        self.inner
+            .refresh_column_with_options(column.as_ref(), options)
+            .await
+    }
+
     /// Like [`Table::refresh_column`], but returns a [`Job`] tracking the
     /// operation instead of blocking until it completes.
     ///
@@ -1881,8 +2461,8 @@ impl Table {
     /// wait returns the durable [`crate::function::RefreshColumnResult`] for
     /// both expression-backed and Function-backed columns. Invalid input
     /// -- an unknown column, or one that is not computed -- is reported by
-    /// this call rather than by the job. On local tables the job runs as an
-    /// in-process task; on LanceDB Cloud and Enterprise it is the server's
+    /// this call rather than by the job. In LanceDB Embedded the job runs as an
+    /// in-process task; in LanceDB Enterprise it is the server's
     /// backfill job.
     ///
     /// ```
@@ -1902,13 +2482,175 @@ impl Table {
         self.inner.refresh_column_async(column.as_ref()).await
     }
 
+    /// Resume a failed Function refresh on this table and its current branch.
+    /// Returns the successor attempt. Its result includes the published table version.
+    ///
+    /// ```
+    /// # use lancedb::Table;
+    /// # async fn resume(table: &Table, failed_job_id: &str) -> lancedb::Result<()> {
+    /// let job = table.resume_refresh(failed_job_id).await?;
+    /// let result = job.wait().await?;
+    /// println!("assigned {} rows", result.rows_assigned);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn resume_refresh(
+        &self,
+        job_id: impl AsRef<str>,
+    ) -> Result<Job<crate::function::RefreshColumnResult>> {
+        self.inner.resume_refresh(job_id.as_ref()).await
+    }
+
+    /// Like [`Table::refresh_column_async`], with explicit refresh options.
+    ///
+    /// Set [`RefreshColumnOptions::batch_size()`] to cap the rows each remote
+    /// Function call receives, for example to keep slow Functions within the
+    /// executor's per-call deadline. Set
+    /// [`RefreshColumnOptions::publication_interval_rows()`] to publish
+    /// completed Function outputs at a row-count threshold; unset keeps
+    /// whole-fragment publication. Set
+    /// [`RefreshColumnOptions::total_memory_bytes()`] to pass a complete aggregate
+    /// CPU, memory, and GPU budget for a Function refresh. The standalone
+    /// [`RefreshColumnOptions::total_gpu_count()`] shorthand and
+    /// [`RefreshColumnOptions::gpu_class()`] placement remain available; a
+    /// resource budget cannot be combined with the gpu-count shorthand. Unset
+    /// values use the Function and server defaults; invalid counts and malformed
+    /// class names are rejected before submitting a job. Embedded expression
+    /// refreshes ignore the batch-size and GPU options, and reject resource
+    /// budgets, publication thresholds, and other Enterprise-only options.
+    ///
+    /// Native failed-row retry and upgrades require Enterprise workflow version
+    /// 1 or later. The SDK checks the server capability before submitting them.
+    /// An upgrade targets an existing immutable version of the same Function.
+    ///
+    /// ```
+    /// # use lancedb::{Table, table::RefreshColumnOptions};
+    /// use lancedb::function::FunctionRecompute;
+    /// # async fn retry_and_upgrade(table: &Table) -> lancedb::Result<()> {
+    /// let retry = table.refresh_column_async_with_options(
+    ///     "embedding",
+    ///     RefreshColumnOptions::default()
+    ///         .retry_errors(true)
+    ///         .retry_error_type("ValueError"),
+    /// ).await?;
+    /// retry.wait().await?;
+    /// let upgrade = table.refresh_column_async_with_options(
+    ///     "embedding",
+    ///     RefreshColumnOptions::default().upgrade("2", FunctionRecompute::Failed),
+    /// ).await?;
+    /// upgrade.wait().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// ```
+    /// # use lancedb::{Table, table::RefreshColumnOptions};
+    /// # async fn refresh(table: &Table) -> Result<(), Box<dyn std::error::Error>> {
+    /// let job = table.refresh_column_async_with_options(
+    ///     "quality",
+    ///     RefreshColumnOptions::default()
+    ///         .batch_size(8)
+    ///         .gpu_class("a10g")
+    ///         .total_gpu_count(2),
+    /// ).await?;
+    /// let result = job.wait().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn refresh_column_async_with_options(
+        &self,
+        column: impl AsRef<str>,
+        options: RefreshColumnOptions,
+    ) -> Result<Job<crate::function::RefreshColumnResult>> {
+        self.inner
+            .refresh_column_async_with_options(column.as_ref(), options)
+            .await
+    }
+
+    /// Return exact freshness status for all Function-backed output columns.
+    ///
+    /// The server evaluates all counts at one table version. Clients never
+    /// derive counts by joining schema, Job, and error listings. A handle
+    /// pinned with `checkout` sends that exact version, while a latest handle
+    /// keeps the existing read-freshness headers.
+    pub async fn function_column_statuses(
+        &self,
+        column: Option<&str>,
+    ) -> Result<Vec<FunctionColumnStatus>> {
+        let statuses = self.inner.function_column_statuses(column).await?;
+        function_column_status::validate_statuses(&statuses)?;
+        Ok(statuses)
+    }
+
+    /// Return exact freshness status for one Function-backed output column.
+    pub async fn function_column_status(&self, column: &str) -> Result<FunctionColumnStatus> {
+        let mut statuses = self.function_column_statuses(Some(column)).await?;
+        if statuses.len() != 1 || statuses[0].column != column {
+            return Err(Error::ColumnNotFound {
+                name: column.to_string(),
+            });
+        }
+        Ok(statuses.remove(0))
+    }
+
+    /// Poll until a Function output has no stale or never-computed rows.
+    ///
+    /// Failed rows do not keep the call pending. A typed
+    /// `function_column_status_finalization_pending` response is retried with
+    /// bounded exponential backoff; every other error is returned immediately.
+    /// Latest handles checkout the current snapshot before each poll so they
+    /// observe publications that happened after the wait started. Pinned
+    /// handles keep their explicit version.
+    pub async fn wait_for_function_column(
+        &self,
+        column: &str,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<FunctionColumnStatus> {
+        let started = std::time::Instant::now();
+        let mut delay = std::time::Duration::from_millis(250);
+        loop {
+            self.inner.checkout_latest_if_latest().await?;
+            let result = self.function_column_status(column).await;
+            match result {
+                Ok(status) if status.stale == 0 && status.never_computed == 0 => return Ok(status),
+                Ok(_) => {}
+                Err(error) if function_column_status::is_finalization_pending(&error) => {}
+                Err(error) => return Err(error),
+            }
+
+            let sleep_for = match timeout {
+                Some(timeout) => {
+                    let remaining = timeout.saturating_sub(started.elapsed());
+                    if remaining.is_zero() {
+                        return Err(Error::Timeout {
+                            message: format!(
+                                "Function column '{column}' did not become fresh before timeout"
+                            ),
+                        });
+                    }
+                    delay.min(remaining)
+                }
+                None => delay,
+            };
+            tokio::time::sleep(sleep_for).await;
+            delay = std::cmp::min(delay * 2, std::time::Duration::from_secs(1));
+        }
+    }
+
     /// The per-row errors Function refreshes recorded on this table: the
     /// rows a refresh skipped under its skip policy, with the failing input
     /// and the error, plus a summary for any fragment whose detail was
     /// capped. Filter by job or column through the request; a listing that
     /// hit its limit reports [`FunctionErrors::truncated`].
     ///
-    /// LanceDB Cloud and Enterprise only, and the caller needs read access
+    /// A record carries a stable `row_id` when the refresh source used stable
+    /// row IDs. Prefer it over the physical `row_address` for retries:
+    /// compaction and rewrite can change the address.
+    /// With Enterprise workflow version 1, the default lists current failures;
+    /// [`FunctionErrorsRequest::history`] selects retained historical attempts.
+    /// Earlier servers retain their existing default behavior.
+    ///
+    /// LanceDB Enterprise only, and the caller needs read access
     /// to the table, since a message carries the value that failed.
     ///
     /// ```
@@ -1932,11 +2674,71 @@ impl Table {
         self.inner.function_errors(&request).await
     }
 
+    /// Quarantine current failures, or release them with `quarantined=false`.
+    /// Normal and automatic Function refreshes skip quarantined rows.
+    /// Requires Enterprise workflow version 1 or later.
+    ///
+    /// ```
+    /// # use lancedb::Table;
+    /// use lancedb::function::FunctionQuarantineOptions;
+    /// # async fn quarantine(table: &Table) -> lancedb::Result<()> {
+    /// let count = table.quarantine_function_errors(
+    ///     "embedding",
+    ///     FunctionQuarantineOptions {
+    ///         after_attempts: Some(3),
+    ///         ..Default::default()
+    ///     },
+    /// ).await?;
+    /// println!("quarantined {count} rows");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn quarantine_function_errors(
+        &self,
+        column: &str,
+        options: crate::function::FunctionQuarantineOptions,
+    ) -> Result<u64> {
+        self.inner
+            .quarantine_function_errors(column, &options)
+            .await
+    }
+
+    /// Read the producing Function version and job for each returned row.
+    /// Inspect `truncated` before treating this as a complete snapshot.
+    /// Requires Enterprise workflow version 1 or later.
+    ///
+    /// ```
+    /// # use lancedb::Table;
+    /// use lancedb::function::FunctionProvenanceOptions;
+    /// # async fn provenance(table: &Table) -> lancedb::Result<()> {
+    /// let values = table.function_provenance(
+    ///     "embedding", FunctionProvenanceOptions::default(),
+    /// ).await?;
+    /// if !values.truncated {
+    ///     for value in values.records {
+    ///         println!("{:?}: {}", value.row_id, value.function_version);
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn function_provenance(
+        &self,
+        column: &str,
+        options: crate::function::FunctionProvenanceOptions,
+    ) -> Result<crate::function::FunctionProvenance> {
+        self.inner.function_provenance(column, &options).await
+    }
+
     /// Change a column's name, data type, or nullability.
     ///
     /// Each alteration must specify at least one of `rename`, `data_type`, or
     /// `nullable`. Returns [`Error::InvalidInput`] before applying any changes
     /// if an alteration does not specify any of these fields.
+    ///
+    /// Local tables reject renaming source or vector columns referenced by
+    /// [`EmbeddingDefinition`] or `embedding_functions` schema metadata to
+    /// preserve the embedding binding.
     pub async fn alter_columns(
         &self,
         alterations: &[ColumnAlteration],
@@ -1969,8 +2771,6 @@ impl Table {
     /// - `lancedb:description`: for a human-readable description of a field.
     /// - `lancedb:tag:<name>`: for a user-defined key-value tag, where the suffix
     ///   names the tag category; e.g. `lancedb:tag:model: "clip"`.
-    /// - `lancedb:logical-column`: for a column grouping; e.g. `feature_v1` and
-    ///   `feature_v2` might be in the same logical column.
     /// - `lancedb:status`: for status options (`production`, `candidate`,
     ///   `deprecated`, `archived`) to designate the current life cycle state of
     ///   this column.
@@ -1982,6 +2782,10 @@ impl Table {
     }
 
     /// Remove columns from the table.
+    ///
+    /// Local tables reject dropping source or vector columns referenced by
+    /// [`EmbeddingDefinition`] or `embedding_functions` schema metadata to
+    /// preserve the embedding binding.
     pub async fn drop_columns(&self, columns: &[&str]) -> Result<DropColumnsResult> {
         self.inner.drop_columns(columns).await
     }
@@ -2008,53 +2812,55 @@ impl Table {
         self.inner.set_unenforced_primary_key(&borrowed).await
     }
 
-    /// Install an [`MemWalWriteSpec`] on this table, selecting Lance's MemWAL
+    /// Install an [`RTEWriteSpec`] on this table, selecting Lance's MemWAL
     /// LSM-style write path for future `merge_insert` calls.
     ///
-    /// [`MemWalWriteSpec`] chooses one of three sharding strategies:
+    /// [`RTEWriteSpec`] chooses one of three sharding strategies:
     ///
-    /// - [`MemWalWriteSpec::bucket`] — hash-bucket writes by a scalar column.
-    /// - [`MemWalWriteSpec::identity`] — shard by the raw value of a scalar column.
-    /// - [`MemWalWriteSpec::unsharded`] — route every write to a single shard.
+    /// - [`RTEWriteSpec::bucket`] — hash-bucket writes by a scalar column.
+    /// - [`RTEWriteSpec::identity`] — shard by the raw value of a scalar column.
+    /// - [`RTEWriteSpec::unsharded`] — route every write to a single shard.
     ///
     /// Every spec requires the table to declare an unenforced primary key
     /// ([`Table::set_unenforced_primary_key`]); otherwise this fails.
     ///
     /// A table carries one spec: this fails while one is installed, since the
     /// SSTables already written were homed under it.
-    /// [`Table::disable_memwal`] removes one.
+    /// [`Table::disable_rte`] removes one.
     ///
     /// # Example
     ///
     /// ```
-    /// # use lancedb::table::{MemWalWriteSpec, Table};
+    /// # use lancedb::table::{RTEWriteSpec, Table};
     /// # async fn example(table: &Table) -> Result<(), Box<dyn std::error::Error>> {
     /// table
-    ///     .enable_memwal(
-    ///         MemWalWriteSpec::bucket("id", 16).with_maintained_indexes(vec!["id_idx".to_string()]),
+    ///     .enable_rte(
+    ///         RTEWriteSpec::bucket("id", 16).with_maintained_indexes(vec!["id_idx".to_string()]),
     ///     )
     ///     .await?;
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn enable_memwal(&self, spec: MemWalWriteSpec) -> Result<()> {
-        self.inner.enable_memwal(spec).await
+    pub async fn enable_rte(&self, spec: RTEWriteSpec) -> Result<()> {
+        self.inner.enable_rte(spec).await
     }
 
-    /// Remove the [`MemWalWriteSpec`] from this table, reverting to the standard
+    /// Remove the [`RTEWriteSpec`] from this table, reverting to the standard
     /// `merge_insert` write path.
     ///
-    /// Errors if no spec is currently set.
-    pub async fn disable_memwal(&self) -> Result<()> {
-        self.inner.disable_memwal().await
+    /// Errors if no spec is currently set, or if the RTE still holds rows that
+    /// have not been merged into the base table, since removing it would drop
+    /// them.
+    pub async fn disable_rte(&self) -> Result<()> {
+        self.inner.disable_rte().await
     }
 
-    /// Read the [`MemWalWriteSpec`] currently installed on this table.
+    /// Read the [`RTEWriteSpec`] currently installed on this table.
     ///
-    /// `Ok(None)` means the MemWAL write path is not enabled at all — no spec has
-    /// been set, or one was removed with [`Table::disable_memwal`]. That
+    /// `Ok(None)` means the RTE write path is not enabled at all — no spec has
+    /// been set, or one was removed with [`Table::disable_rte`]. That
     /// is a different answer from a spec whose
-    /// [`MemWalWriteSpec::maintained_indexes`] is `None`, which is an installed
+    /// [`RTEWriteSpec::maintained_indexes`] is `None`, which is an installed
     /// spec selecting indexes automatically.
     ///
     /// The spec read back is the one that was installed, selection included:
@@ -2067,21 +2873,55 @@ impl Table {
     /// ```
     /// # use lancedb::table::Table;
     /// # async fn example(table: &Table) -> Result<(), Box<dyn std::error::Error>> {
-    /// if let Some(spec) = table.get_memwal_spec().await? {
-    ///     println!("MemWAL write path enabled: {:?}", spec);
+    /// if let Some(spec) = table.get_rte_spec().await? {
+    ///     println!("RTE write path enabled: {:?}", spec);
     /// }
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn get_memwal_spec(&self) -> Result<Option<MemWalWriteSpec>> {
-        self.inner.get_memwal_spec().await
+    pub async fn get_rte_spec(&self) -> Result<Option<RTEWriteSpec>> {
+        self.inner.get_rte_spec().await
     }
 
-    /// Converge this table's MemWAL write path into its base table.
+    /// Read Enterprise table overrides for this table.
+    ///
+    /// Table overrides configure Enterprise-managed background behavior such as
+    /// automatic compaction, cleanup, and reindex execution. Local tables return
+    /// `NotSupported` because they do not have an Enterprise background planner
+    /// consuming these overrides.
+    pub async fn get_table_overrides(&self) -> Result<TableOverrides> {
+        self.inner.get_table_overrides().await
+    }
+
+    /// Merge Enterprise table overrides into the current stored overrides.
+    ///
+    /// Fetches the current overrides, recursively merges nested objects locally,
+    /// then sends the complete replacement using REST PUT. Other values replace
+    /// existing values; unrelated fields from the read snapshot are preserved.
+    /// This read-modify-write is not atomic: concurrent edits can be overwritten,
+    /// even to unrelated fields. Coordinate writers when concurrent edits must
+    /// be preserved. An empty update only reads and returns the current overrides.
+    ///
+    /// Unlike this SDK method, CLI `set` and REST PUT replace the overrides object
+    /// without merging. Use [`Self::reset_table_overrides`] to clear all overrides.
+    /// Supported only on remote Enterprise tables.
+    pub async fn update_table_overrides(
+        &self,
+        overrides: TableOverrides,
+    ) -> Result<TableOverrides> {
+        self.inner.update_table_overrides(overrides).await
+    }
+
+    /// Clear Enterprise table overrides for this table.
+    pub async fn reset_table_overrides(&self) -> Result<TableOverrides> {
+        self.inner.reset_table_overrides().await
+    }
+
+    /// Converge this table's RTE write path into its base table.
     ///
     /// One `flush` to freeze every memtable into an SSTable, then compaction triggers
     /// until every generation that existed at that moment has reached base.
-    /// The loop runs client-side, reading progress from `get_memwal_stats`, so
+    /// The loop runs client-side, reading progress from `get_rte_stats`, so
     /// there is no held socket and nothing to reconcile if you drop this
     /// future partway through.
     ///
@@ -2104,14 +2944,14 @@ impl Table {
     /// ```no_run
     /// # use lancedb::Table;
     /// # async fn example(table: &Table) -> Result<(), Box<dyn std::error::Error>> {
-    /// let before = table.get_memwal_stats(false).await?;
-    /// table.checkpoint_memwal().await?;
-    /// let after = table.get_memwal_stats(false).await?;
+    /// let before = table.get_rte_stats(false).await?;
+    /// table.checkpoint_rte().await?;
+    /// let after = table.get_rte_stats(false).await?;
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn checkpoint_memwal(&self) -> Result<()> {
-        checkpoint::checkpoint_memwal(self).await
+    pub async fn checkpoint_rte(&self) -> Result<()> {
+        checkpoint::checkpoint_rte(self).await
     }
 
     /// Freeze every table shard's active memtable into an SSTable without touching the
@@ -2121,8 +2961,8 @@ impl Table {
     /// a lower per-query cost. On a node that has not claimed this table it
     /// claims it and replays the WAL log first — reporting "nothing to flush"
     /// without replaying would lie about durable data.
-    pub async fn flush_memwal(&self) -> Result<()> {
-        self.inner.flush_memwal().await
+    pub async fn flush_rte(&self) -> Result<()> {
+        self.inner.flush_rte().await
     }
 
     /// Run one bounded SSTable compaction pass per table shard, reporting what
@@ -2130,11 +2970,11 @@ impl Table {
     ///
     /// One pass, not convergence: that bounds each request's cost and gives a
     /// caller driving its own cadence a progress signal per round trip.
-    pub async fn compact_memwal(&self) -> Result<()> {
-        self.inner.compact_memwal().await
+    pub async fn compact_rte(&self) -> Result<()> {
+        self.inner.compact_rte().await
     }
 
-    /// Read live per-table-shard MemWAL state.
+    /// Read live per-table-shard RTE state.
     ///
     /// Answers "how far behind is my fresh tier", "which table shard is hot", and
     /// "why is my fresh-tier vector search brute-force". Mutates no table
@@ -2143,30 +2983,27 @@ impl Table {
     ///
     /// `include_sstable_rows` reports a row count per SSTable. Off by
     /// default: each count opens an uncached Lance dataset, and
-    /// `checkpoint_memwal` polls this needing only generation numbers.
+    /// `checkpoint_rte` polls this needing only generation numbers.
     ///
-    /// `Ok(None)` only when the MemWAL write path is not enabled, matching
-    /// [`Table::get_memwal_spec`]. Stats is fresh-tier only, so with the
+    /// `Ok(None)` only when the RTE write path is not enabled, matching
+    /// [`Table::get_rte_spec`]. Stats is fresh-tier only, so with the
     /// WAL off there is no manifest to report and a struct of zeros would
     /// read as measurements.
     ///
     /// Do not build a checkpoint's termination on this: the completion
     /// predicate lives in the `flush` and `compact` responses.
-    pub async fn get_memwal_stats(
-        &self,
-        include_sstable_rows: bool,
-    ) -> Result<Option<MemWalStats>> {
-        self.inner.get_memwal_stats(include_sstable_rows).await
+    pub async fn get_rte_stats(&self, include_sstable_rows: bool) -> Result<Option<RTEStats>> {
+        self.inner.get_rte_stats(include_sstable_rows).await
     }
 
-    /// Drain and close any cached MemWAL shard writers held for this table.
+    /// Drain and close any cached RTE shard writers held for this table.
     ///
-    /// When an [`MemWalWriteSpec`] is installed, `merge_insert` opens MemWAL shard
+    /// When an [`RTEWriteSpec`] is installed, `merge_insert` opens RTE shard
     /// writers and caches them for reuse across calls. This closes them,
     /// flushing pending data; writers reopen lazily on the next `merge_insert`.
     /// It is a no-op when no writers are cached.
-    pub async fn close_memwal_writers(&self) -> Result<()> {
-        self.inner.close_memwal_writers().await
+    pub async fn close_rte_writers(&self) -> Result<()> {
+        self.inner.close_rte_writers().await
     }
 
     /// Retrieve the version of the table
@@ -2177,6 +3014,48 @@ impl Table {
     /// version to replace the current table with a previous version.
     pub async fn version(&self) -> Result<u64> {
         self.inner.version().await
+    }
+
+    /// Compare two persisted versions of this table on its current branch.
+    ///
+    /// `from_version` is exclusive and `to_version` is inclusive. Both accept
+    /// a version number (starting at 1) or a tag on the current branch.
+    /// Omitting `to_version` uses the version this handle currently sees,
+    /// including a time-travel [`Self::checkout`]. The endpoints are resolved
+    /// once when this method is called, so moving a tag or advancing the table
+    /// later does not change the delta, and the table's own checkout state is
+    /// left untouched.
+    ///
+    /// The returned [`TableDelta`] streams the rows inserted, updated,
+    /// upserted, or deleted between the endpoints. Those row-level readers
+    /// require stable row ids at both endpoints; create the table with
+    /// `storage_options={"new_table_enable_stable_row_ids": "true"}` to enable
+    /// them. [`TableDelta::list_transactions`] works without stable row ids.
+    /// Equal valid versions produce empty streams with the same schemas.
+    ///
+    /// Reversed ranges, version 0, missing versions or tags, and tags from a
+    /// different branch are rejected. A row-level range that contains a
+    /// `Restore`, or whose transaction history is incomplete, is rejected
+    /// because the restored snapshot can retain older row-version metadata that
+    /// the delta readers would omit; recompute the checkpoint with a full
+    /// rescan and reinitialize it at the end version. Remote tables return
+    /// [`Error::NotSupported`].
+    ///
+    /// ```no_run
+    /// # use lancedb::table::DeltaRef;
+    /// # async fn example(table: &lancedb::Table) -> Result<(), Box<dyn std::error::Error>> {
+    /// let delta = table.delta(1u64, Some(DeltaRef::Version(table.version().await?))).await?;
+    /// let _inserted = delta.inserted_rows().await?;
+    /// let transactions = delta.list_transactions().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn delta(
+        &self,
+        from_version: impl Into<DeltaRef>,
+        to_version: Option<DeltaRef>,
+    ) -> Result<TableDelta> {
+        self.inner.delta(from_version.into(), to_version).await
     }
 
     /// Return a new table handle pinned to the exact revision currently visible.
@@ -2211,11 +3090,43 @@ impl Table {
         self.inner.checkout(version).await
     }
 
+    /// Pin this table to the highest retained version on its branch whose commit time
+    /// is at or before `timestamp`. The lookup uses the commit times reported by the
+    /// backend in the branch's version history and returns an error if none qualifies.
+    /// Use [`Self::checkout_latest`] to resume reading the latest version.
+    ///
+    /// Some Enterprise servers report commit times in whole milliseconds. A commit
+    /// later in the cutoff millisecond can qualify. To read the same snapshot again,
+    /// record both [`Self::current_branch`] and [`Self::version`] after checkout
+    /// and reopen that branch at the recorded version.
+    ///
+    /// ```
+    /// use chrono::{DateTime, Utc};
+    /// use lancedb::Table;
+    ///
+    /// # async fn read_as_of(table: &Table, cutoff: DateTime<Utc>) -> lancedb::Result<()> {
+    /// table.checkout_as_of(cutoff).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn checkout_as_of(&self, timestamp: DateTime<Utc>) -> Result<()> {
+        self.inner.checkout_as_of(timestamp).await
+    }
+
     /// Checks out a specific version of the Table by tag
+    ///
+    /// On Enterprise tables, the tag must belong to this handle's branch. Use
+    /// [`Self::checkout_branch`] to obtain a handle for another branch first.
+    /// A failed Enterprise tag checkout leaves the handle unchanged.
     ///
     /// Any read operation on the table will now access the data at the version referenced by the tag.
     /// As a consequence, calling this method will disable any read consistency interval
     /// that was previously set.
+    ///
+    /// On Embedded tables, a tag can select a read-only snapshot on another branch.
+    /// [`Self::checkout_latest`] returns to the handle's original branch. Restoring
+    /// a snapshot from another branch is rejected before writing; open that branch
+    /// with [`Self::checkout_branch`] before restoring its tag.
     ///
     /// This is a read-only operation that turns the table into a sort of "view"
     /// or "detached head".  Other table instances will not be affected.  To make the change
@@ -2239,6 +3150,9 @@ impl Table {
 
     /// Restore the table to the currently checked out version
     ///
+    /// Embedded tables reject a snapshot on another branch before writing. Open
+    /// that branch with [`Self::checkout_branch`] before restoring its tag.
+    ///
     /// This operation will fail if checkout has not been called previously
     ///
     /// This operation will overwrite the latest version of the table with a
@@ -2256,7 +3170,11 @@ impl Table {
         self.inner.list_versions().await
     }
 
-    /// List all indices that have been created with [`Self::create_index`]
+    /// List all indices that have been created with [`Self::create_index`].
+    ///
+    /// On older remote servers, indices named `.`, `..` or the empty string are
+    /// omitted because their statistics cannot be requested safely. Enriched
+    /// listings include these entries without requesting their statistics.
     pub async fn list_indices(&self) -> Result<Vec<IndexConfig>> {
         self.inner.list_indices().await
     }
@@ -2264,8 +3182,12 @@ impl Table {
     /// Tokenize a full-text search query using the tokenizer configured on an FTS index.
     ///
     /// Model-backed tokenizers such as `jieba/*` and `lindera/*` are rebuilt in
-    /// the client process from index metadata. For remote tables, this means the
-    /// same tokenizer model files must also exist locally.
+    /// the client process from index metadata. In LanceDB Enterprise, this means the
+    /// same tokenizer model files must also exist locally, and must match the
+    /// files the server uses: the client cannot detect a mismatch, so it may
+    /// return tokens the server's index never produces. If the model files are
+    /// missing, this returns an error naming the tokenizer and
+    /// `LANCE_LANGUAGE_MODEL_HOME`.
     pub async fn tokenize(&self, query: &str, index_name: &str) -> Result<Vec<FtsToken>> {
         let indices = self.inner.list_indices().await?;
         let matches = indices
@@ -2298,8 +3220,9 @@ impl Table {
     ///
     /// The column must have exactly one FTS index. Model-backed tokenizers such
     /// as `jieba/*` and `lindera/*` are rebuilt in the client process from
-    /// index metadata. For remote tables, this means the same tokenizer model
-    /// files must also exist locally.
+    /// index metadata. In LanceDB Enterprise, this means the same tokenizer model
+    /// files must also exist locally, and must match the files the server uses
+    /// (see [`Self::tokenize`]).
     pub async fn tokenize_with_column(&self, query: &str, column: &str) -> Result<Vec<FtsToken>> {
         let schema = self.inner.schema().await?;
         let (column, _) = resolve_arrow_field_path(schema.as_ref(), column)?;
@@ -2355,13 +3278,30 @@ impl Table {
                 ),
             }
         })?;
+        let model_backed_tokenizer = serde_json::from_str::<serde_json::Value>(details)
+            .ok()
+            .and_then(|details| {
+                let tokenizer = details.get("base_tokenizer")?.as_str()?.to_string();
+                (tokenizer.starts_with("jieba/") || tokenizer.starts_with("lindera/"))
+                    .then_some(tokenizer)
+            });
         tokenize(query, &params).map_err(|err| match err {
-            Error::InvalidInput { message } => Error::InvalidInput {
-                message: format!(
+            Error::InvalidInput { message } => {
+                let mut message = format!(
                     "{} for full text search index '{}' for {}",
                     message, index.name, selector_description
-                ),
-            },
+                );
+                if let Some(tokenizer) = model_backed_tokenizer {
+                    message.push_str(&format!(
+                        ". tokenize() runs on the client: the '{}' tokenizer is rebuilt \
+                         in this process from the index metadata, so its model files must \
+                         be available under LANCE_LANGUAGE_MODEL_HOME and, for remote \
+                         tables, match the files the server uses",
+                        tokenizer
+                    ));
+                }
+                Error::InvalidInput { message }
+            }
             err => err,
         })
     }
@@ -2369,7 +3309,7 @@ impl Table {
     /// Get the table URI (storage location)
     ///
     /// Returns the full storage location of the table (e.g., S3/GCS path).
-    /// For remote tables, this fetches the location from the server via describe.
+    /// In LanceDB Enterprise, this fetches the location from the server via describe.
     pub async fn uri(&self) -> Result<String> {
         self.inner.uri().await
     }
@@ -2405,6 +3345,7 @@ impl Table {
 
     /// Get statistics about an index.
     /// Returns None if the index does not exist.
+    /// Remote tables reject empty names, `.` and `..` to prevent URL normalization.
     pub async fn index_stats(
         &self,
         index_name: impl AsRef<str>,
@@ -2414,7 +3355,11 @@ impl Table {
 
     /// Drop an index from the table.
     ///
-    /// Note: This is not yet available in LanceDB cloud.
+    /// Remote tables reject empty names, `.` and `..` to prevent URL normalization.
+    /// Legacy indices named `.` or `..` can still be dropped through a native
+    /// connection with direct access to the dataset. On managed remote tables,
+    /// these indices require server-side cleanup. Other existing and generated
+    /// names remain addressable.
     ///
     /// This does not delete the index from disk, it just removes it from the table.
     /// To delete the index, run [`Self::optimize()`] after dropping the index.
@@ -2438,6 +3383,7 @@ impl Table {
     /// indices will silently ignore the request.
     ///
     /// Use [`Self::list_indices()`] to find the names of the indices.
+    /// Remote tables reject empty names, `.` and `..` to prevent URL normalization.
     pub async fn prewarm_index(&self, name: &str) -> Result<()> {
         self.inner.prewarm_index(name).await
     }
@@ -2447,11 +3393,12 @@ impl Table {
     /// This is a hint to the database that the given columns will be accessed in
     /// the future and the database should prefetch the data if possible.  This
     /// can reduce cold-start latency for subsequent queries.  Currently only
-    /// supported on remote tables.
+    /// supported in LanceDB Enterprise.
     ///
     /// This call initiates prewarming and returns once the request is accepted.
-    /// It is idempotent and safe to call from multiple clients concurrently —
-    /// calling it on already-prewarmed columns is a no-op on the server.
+    /// Remote tables use SQL PREWARM and require Flight SQL connectivity.
+    /// Use [`Self::prewarm_data_async`] to retain the durable job handle.
+    /// Repeated submissions can create distinct jobs; warming cached data is safe.
     ///
     /// This operation has a large upfront cost but can speed up future queries
     /// that need to fetch the given columns.  Large columns such as embeddings
@@ -2461,6 +3408,64 @@ impl Table {
     /// If `columns` is `None`, all columns are prewarmed.
     pub async fn prewarm_data(&self, columns: Option<Vec<String>>) -> Result<()> {
         self.inner.prewarm_data(columns).await
+    }
+
+    /// Submit a durable data-cache prewarm job through SQL and return when accepted.
+    ///
+    /// The handle tracks the warming job, rather than the SQL submission. Use
+    /// [`Job::wait`] to wait for warming to finish, or save [`Job::id`] and
+    /// reopen it through [`crate::Connection::open_job`]. A wait timeout or
+    /// dropping the handle does not cancel the job. Waiting returns the reported
+    /// [`PrewarmDataResult`]; unavailable measurements remain `None`.
+    ///
+    /// Requires a compatible remote server with SQL PREWARM support and Flight
+    /// SQL connectivity. Under Standard authorization, submission requires
+    /// Select on the table and Usage on its database and namespace hierarchy.
+    /// Status and waiting use the generic HTTP job APIs; events and cancellation
+    /// retain their separate privileges. Unsupported servers are not retried
+    /// through REST or with requested settings removed. Local tables are unsupported.
+    /// Historical-version checkouts are unsupported; use `checkout_latest()` first.
+    /// After [`Job::refresh`], the pinned source version is in [`Job::spec`].
+    ///
+    /// ```no_run
+    /// # async fn warm(table: &lancedb::Table) -> lancedb::Result<()> {
+    /// use lancedb::table::PrewarmDataOptions;
+    /// let job = table.prewarm_data_async(PrewarmDataOptions::new()
+    ///     .columns(["video"])
+    ///     .filter("quality > 0.7")
+    ///     .concurrency(4)).await?;
+    /// job.wait().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn prewarm_data_async(
+        &self,
+        options: PrewarmDataOptions,
+    ) -> Result<Job<PrewarmDataResult>> {
+        self.inner.prewarm_data_async(options).await
+    }
+
+    /// Preview data-cache prewarm using the same options as [`Self::prewarm_data_async`].
+    ///
+    /// Requires LanceDB Enterprise with structured SQL PREWARM previews and
+    /// SELECT permission plus database/namespace usage. Reads metadata without
+    /// submitting a warming job. A later submission plans its own snapshot.
+    /// Historical-version and Embedded handles are unsupported.
+    ///
+    /// ```no_run
+    /// # async fn preview(table: &lancedb::Table) -> lancedb::Result<()> {
+    /// use lancedb::table::PrewarmDataOptions;
+    /// let plan = table.explain_prewarm_data(PrewarmDataOptions::new()
+    ///     .columns(["video"]).filter("quality > 0.7")).await?;
+    /// println!("version={}, selected={}", plan.table_version, plan.pruning.selected_fragments);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn explain_prewarm_data(
+        &self,
+        options: PrewarmDataOptions,
+    ) -> Result<PrewarmDataPlan> {
+        self.inner.explain_prewarm_data(options).await
     }
 
     /// Poll until the columns are fully indexed. Will return Error::Timeout if the columns
@@ -2535,7 +3540,9 @@ impl Table {
         self.inner.cherry_pick(from_branch, dry_run).await
     }
 
-    /// The branch this handle is scoped to, or `None` for `main`.
+    /// The branch of the visible snapshot, or `None` for `main`.
+    /// During Embedded tag time travel this can differ from the original branch
+    /// that `checkout_latest` returns to.
     pub fn current_branch(&self) -> Option<String> {
         self.inner.current_branch()
     }
@@ -2675,6 +3682,43 @@ impl NativeTable {
         .await
     }
 
+    /// Open a native table at a retained version of the dataset at `uri`.
+    ///
+    /// The version is selected during the dataset open. The returned handle is
+    /// read-only until it checks out the latest version. `params` supplies the
+    /// session, storage options, and commit handler for the dataset.
+    ///
+    /// ```
+    /// use lancedb::table::{BaseTable, NativeTable};
+    ///
+    /// async fn count_snapshot(uri: &str, version: u64) -> lancedb::Result<usize> {
+    ///     let table = NativeTable::open_at_version(uri, "events", version, Default::default()).await?;
+    ///     let rows = table.count_rows(None).await?;
+    ///     table.checkout_latest().await?;
+    ///     Ok(rows)
+    /// }
+    /// ```
+    pub async fn open_at_version(
+        uri: &str,
+        name: &str,
+        version: u64,
+        params: ReadParams,
+    ) -> Result<Self> {
+        Self::open_native(
+            uri,
+            name,
+            Vec::new(),
+            None,
+            Some(params),
+            None,
+            None,
+            HashSet::new(),
+            None,
+            Some(version),
+        )
+        .await
+    }
+
     /// Opens an existing Table
     ///
     /// # Arguments
@@ -2701,6 +3745,34 @@ impl NativeTable {
         namespace_client: Option<Arc<dyn LanceNamespace>>,
         pushdown_operations: HashSet<NamespaceClientPushdownOperation>,
         managed_versioning: Option<bool>,
+    ) -> Result<Self> {
+        Self::open_native(
+            uri,
+            name,
+            namespace,
+            write_store_wrapper,
+            params,
+            read_consistency_interval,
+            namespace_client,
+            pushdown_operations,
+            managed_versioning,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_native(
+        uri: &str,
+        name: &str,
+        namespace: Vec<String>,
+        write_store_wrapper: Option<Arc<dyn WrappingObjectStore>>,
+        params: Option<ReadParams>,
+        read_consistency_interval: Option<std::time::Duration>,
+        namespace_client: Option<Arc<dyn LanceNamespace>>,
+        pushdown_operations: HashSet<NamespaceClientPushdownOperation>,
+        managed_versioning: Option<bool>,
+        version: Option<u64>,
     ) -> Result<Self> {
         let params = params.unwrap_or_default();
         // patch the params if we have a write store wrapper
@@ -2739,6 +3811,9 @@ impl NativeTable {
         };
 
         let mut builder = DatasetBuilder::from_uri(uri).with_read_params(params);
+        if let Some(version) = version {
+            builder = builder.with_version(version);
+        }
 
         // Set up commit handler when managed_versioning is enabled
         if managed_versioning && let Some(ref ns_client) = namespace_client {
@@ -2766,7 +3841,12 @@ impl NativeTable {
             Err(e) => return Err(e.into()),
         };
 
-        let dataset = DatasetConsistencyWrapper::new_latest(dataset, read_consistency_interval);
+        let dataset = if version.is_some() {
+            DatasetConsistencyWrapper::new_time_travel(dataset, read_consistency_interval)
+        } else {
+            crate::docs::check_table_maintenance_warnings(&dataset, uri).await;
+            DatasetConsistencyWrapper::new_latest(dataset, read_consistency_interval)
+        };
         let id = Self::build_id(&namespace, name);
 
         Ok(Self {
@@ -2784,19 +3864,19 @@ impl NativeTable {
     }
 
     /// Maintain the memtable index kinds in `registry` when this table writes
-    /// through its [`MemWalWriteSpec`], and accept them when
-    /// [`MemWalWriteSpec::with_maintained_indexes`] names one.
+    /// through its [`RTEWriteSpec`], and accept them when
+    /// [`RTEWriteSpec::with_maintained_indexes`] names one.
     ///
     /// The registry belongs to this handle, its clones and its branch handles,
     /// and is not stored with the table: a handle opened separately starts from
     /// Lance's built-ins. Set it before the handle's first LSM write; writers
-    /// already open keep the registry they were opened with. Local tables only,
+    /// already open keep the registry they were opened with. LanceDB Embedded only,
     /// reached through [`Table::as_native`].
     ///
     /// ```
     /// # use std::sync::Arc;
     /// # use lancedb::Table;
-    /// # use lancedb::table::{MemWalWriteSpec, MemIndexRegistry, mem_index::MemIndexPlugin};
+    /// # use lancedb::table::{RTEWriteSpec, MemIndexRegistry, mem_index::MemIndexPlugin};
     /// # async fn example(
     /// #     table: &Table,
     /// #     plugin: Arc<dyn MemIndexPlugin>,
@@ -2805,8 +3885,8 @@ impl NativeTable {
     /// if let Some(native) = table.as_native() {
     ///     native.set_mem_index_registry(registry);
     /// }
-    /// let spec = MemWalWriteSpec::unsharded().with_maintained_indexes(vec!["region_bitmap".to_string()]);
-    /// table.enable_memwal(spec).await?;
+    /// let spec = RTEWriteSpec::unsharded().with_maintained_indexes(vec!["region_bitmap".to_string()]);
+    /// table.enable_rte(spec).await?;
     /// # Ok(())
     /// # }
     /// ```
@@ -2911,7 +3991,7 @@ impl NativeTable {
         }
 
         // patch the params if we have a write store wrapper
-        let params = match write_store_wrapper.clone() {
+        let mut params = match write_store_wrapper.clone() {
             Some(wrapper) => params.patch_with_store_wrapper(wrapper)?,
             None => params,
         };
@@ -2922,9 +4002,49 @@ impl NativeTable {
 
         // Use DatasetBuilder::from_namespace which automatically fetches location
         // and storage options from the namespace
-        let builder = DatasetBuilder::from_namespace(namespace_client.clone(), table_id)
-            .await
-            .map_err(|e| map_namespace_lance_error(e, name))?;
+        let mut builder =
+            DatasetBuilder::from_namespace(namespace_client.clone(), table_id.clone())
+                .await
+                .map_err(|e| map_namespace_lance_error(e, name))?;
+
+        // A caller-supplied read-params accessor replaces the namespace-backed
+        // accessor in with_read_params. Preserve an explicit provider/accessor;
+        // only layer static caller options onto the live namespace provider so
+        // refresh keeps working and namespace values retain their precedence.
+        if let Some(mut store_options) = params.store_options.take() {
+            if let Some(accessor) = store_options.get_accessor() {
+                if accessor.provider().is_some() {
+                    builder = builder.with_store_params(store_options);
+                } else {
+                    let caller_options = accessor
+                        .initial_storage_options()
+                        .cloned()
+                        .unwrap_or_default();
+                    let namespace_provider: Arc<dyn StorageOptionsProvider> =
+                        Arc::new(LanceNamespaceStorageOptionsProvider::new(
+                            namespace_client.clone(),
+                            table_id,
+                        ));
+                    let provider: Arc<dyn StorageOptionsProvider> =
+                        Arc::new(LayeredStorageOptionsProvider::new(
+                            caller_options.clone(),
+                            namespace_provider,
+                        ));
+                    let accessor = if caller_options.is_empty() {
+                        Arc::new(StorageOptionsAccessor::with_provider(provider))
+                    } else {
+                        Arc::new(StorageOptionsAccessor::with_initial_and_provider(
+                            caller_options,
+                            provider,
+                        ))
+                    };
+                    store_options.storage_options_accessor = Some(accessor);
+                    builder = builder.with_store_params(store_options);
+                }
+            } else {
+                builder = builder.with_store_params(store_options);
+            }
+        }
 
         let dataset = builder
             .with_read_params(params)
@@ -3017,7 +4137,11 @@ impl NativeTable {
         namespace_client: Option<Arc<dyn LanceNamespace>>,
         pushdown_operations: HashSet<NamespaceClientPushdownOperation>,
     ) -> Result<Self> {
-        let batches = computed_columns::admit_create_source(batches)?;
+        let session = params.as_ref().and_then(|p| p.session.as_deref());
+        let batches = computed_columns::admit_create_source(
+            batches,
+            session.and_then(lance::session::Session::datafusion_session),
+        )?;
         // Default params uses format v1.
         let params = params.unwrap_or(WriteParams {
             ..Default::default()
@@ -3118,16 +4242,20 @@ impl NativeTable {
         pushdown_operations: HashSet<NamespaceClientPushdownOperation>,
         session: Option<Arc<lance::session::Session>>,
     ) -> Result<Self> {
-        let batches = computed_columns::admit_create_source(batches)?;
+        let batches = computed_columns::admit_create_source(
+            batches,
+            session
+                .as_deref()
+                .and_then(lance::session::Session::datafusion_session),
+        )?;
         // Build table_id from namespace + name for the storage options provider
         let mut table_id = namespace.clone();
         table_id.push(name.to_string());
 
         // Set up storage options provider from namespace
-        let storage_options_provider = Arc::new(LanceNamespaceStorageOptionsProvider::new(
-            namespace_client.clone(),
-            table_id,
-        ));
+        let namespace_provider: Arc<dyn StorageOptionsProvider> = Arc::new(
+            LanceNamespaceStorageOptionsProvider::new(namespace_client.clone(), table_id),
+        );
 
         // Start with provided params or defaults
         let mut params = params.unwrap_or_default();
@@ -3137,17 +4265,40 @@ impl NativeTable {
             params.session = Some(sess);
         }
 
-        // Ensure store_params exists and set the storage options provider
+        // Ensure store_params exists and preserve an already-layered provider
+        // from create_table, or attach the namespace provider to the caller's
+        // initial options for other callers.
         let store_params = params
             .store_params
             .get_or_insert_with(ObjectStoreParams::default);
-        let accessor = match store_params.storage_options().cloned() {
-            Some(options) => {
-                StorageOptionsAccessor::with_initial_and_provider(options, storage_options_provider)
+        let accessor = match store_params.storage_options_accessor.take() {
+            Some(existing)
+                if existing.provider().is_some()
+                    && existing.initial_storage_options().is_some() =>
+            {
+                existing
             }
-            None => StorageOptionsAccessor::with_provider(storage_options_provider),
+            Some(existing) => {
+                let options = existing
+                    .initial_storage_options()
+                    .cloned()
+                    .unwrap_or_default();
+                let provider: Arc<dyn StorageOptionsProvider> = Arc::new(
+                    LayeredStorageOptionsProvider::new(options.clone(), namespace_provider),
+                );
+                if options.is_empty() {
+                    Arc::new(StorageOptionsAccessor::with_provider(provider))
+                } else {
+                    Arc::new(StorageOptionsAccessor::with_initial_and_provider(
+                        options, provider,
+                    ))
+                }
+            }
+            None => Arc::new(StorageOptionsAccessor::with_provider(Arc::new(
+                LayeredStorageOptionsProvider::new(HashMap::new(), namespace_provider),
+            ))),
         };
-        store_params.storage_options_accessor = Some(Arc::new(accessor));
+        store_params.storage_options_accessor = Some(accessor);
 
         // Patch the params if we have a write store wrapper
         let params = match write_store_wrapper.clone() {
@@ -3331,10 +4482,18 @@ impl BaseTable for NativeTable {
         self
     }
 
-    /// Lance scans fragments in order (`Scanner::ordered` defaults to true, and we
-    /// never clear it), so repeated identical scans agree.
+    /// Lance scans fragments in order at one dataset version (`Scanner::ordered`
+    /// defaults to true, and we never clear it), so repeated scans of a local
+    /// handle agree. A main/latest handle that may push its query to a namespace
+    /// server does not: the QueryTable request carries no order.
     fn scan_order_is_deterministic(&self) -> bool {
-        true
+        let may_push_down_namespace_query = self.namespace_client.is_some()
+            && self
+                .pushdown_operations
+                .contains(&NamespaceClientPushdownOperation::QueryTable)
+            && self.dataset.current_branch().is_none()
+            && self.dataset.time_travel_version().is_none();
+        !may_push_down_namespace_query
     }
 
     fn name(&self) -> &str {
@@ -3364,20 +4523,40 @@ impl BaseTable for NativeTable {
         Ok(self.dataset.get().await?.version().version)
     }
 
+    async fn delta(
+        &self,
+        from_version: DeltaRef,
+        to_version: Option<DeltaRef>,
+    ) -> Result<TableDelta> {
+        let visible = self.dataset.get().await?;
+        TableDelta::from_visible_snapshot(&visible, from_version, to_version).await
+    }
+
     async fn checkout_current(&self) -> Result<Arc<dyn BaseTable>> {
-        let current = self.dataset.get().await?;
-        let dataset = dataset::DatasetConsistencyWrapper::new_time_travel(
-            current.as_ref().clone(),
-            self.read_consistency_interval,
-        );
+        let dataset = self
+            .dataset
+            .new_snapshot(self.read_consistency_interval)
+            .await?;
         Ok(Arc::new(Self {
             dataset,
             ..self.clone()
         }))
     }
 
+    async fn snapshot_at_current_version(&self) -> Result<Option<Arc<dyn BaseTable>>> {
+        // A native handle can advance between requests when read consistency
+        // refreshes, and a namespace-backed handle can answer a query from a
+        // different snapshot than the local count/version. Hand the caller an
+        // independent time-travel handle so one build sees one dataset.
+        Ok(Some(self.checkout_current().await?))
+    }
+
     async fn checkout(&self, version: u64) -> Result<()> {
         self.dataset.as_time_travel(version).await
+    }
+
+    async fn checkout_as_of(&self, timestamp: DateTime<Utc>) -> Result<()> {
+        self.dataset.as_of(timestamp).await
     }
 
     async fn checkout_tag(&self, tag: &str) -> Result<()> {
@@ -3462,18 +4641,10 @@ impl BaseTable for NativeTable {
     }
 
     async fn restore(&self) -> Result<()> {
-        let version = self
-            .dataset
-            .time_travel_version()
-            .ok_or_else(|| Error::InvalidInput {
-                message: "you must run checkout before running restore".to_string(),
-            })?;
-        {
-            // restore is the only "write" operation allowed in time travel mode
-            let mut dataset = (*self.dataset.get().await?).clone();
-            debug_assert_eq!(dataset.version().version, version);
-            dataset.restore().await?;
-        }
+        // Restore is the only write allowed in time travel mode. Validate the
+        // snapshot's branch before Lance can publish any restore transaction.
+        let mut dataset = self.dataset.restore_target().await?.as_ref().clone();
+        dataset.restore().await?;
         // Restore moves "latest", so bump before resolving it (as RemoteTable does).
         self.bump_freshness();
         self.dataset.as_latest().await?;
@@ -3615,14 +4786,18 @@ impl BaseTable for NativeTable {
     }
 
     async fn create_index(&self, opts: IndexBuilder) -> Result<()> {
-        let prepared = self.prepare_index(&opts).await?;
+        let Some(prepared) = self.prepare_index(&opts).await? else {
+            return Ok(());
+        };
         self.build_index(opts, prepared).await
     }
 
     async fn create_index_async(&self, opts: IndexBuilder) -> Result<Job> {
         // Prepare before spawning so bad input is reported by this call rather
         // than only by the job.
-        let prepared = self.prepare_index(&opts).await?;
+        let Some(prepared) = self.prepare_index(&opts).await? else {
+            return Ok(Job::new_done());
+        };
         let table = self.clone();
         Ok(Job::spawned(tokio::spawn(async move {
             table.build_index(opts, prepared).await
@@ -3644,7 +4819,8 @@ impl BaseTable for NativeTable {
 
     async fn prewarm_data(&self, _columns: Option<Vec<String>>) -> Result<()> {
         Err(Error::NotSupported {
-            message: "prewarm_data is currently only supported on remote tables.".into(),
+            message: DocLink::PrewarmData
+                .append_to("prewarm_data is currently only supported in LanceDB Enterprise."),
         })
     }
 
@@ -3684,6 +4860,7 @@ impl BaseTable for NativeTable {
         params: MergeInsertBuilder,
         new_data: Box<dyn RecordBatchReader + Send>,
     ) -> Result<MergeResult> {
+        self.dataset.ensure_mutable()?;
         let source_schema = arrow_array::RecordBatchReader::schema(&new_data);
         self.ensure_not_a_view("merge insert into").await?;
         computed_columns::ensure_not_written(
@@ -3699,20 +4876,20 @@ impl BaseTable for NativeTable {
         primary_key::set_unenforced_primary_key(self, columns).await
     }
 
-    async fn enable_memwal(&self, spec: MemWalWriteSpec) -> Result<()> {
-        merge::lsm::enable_memwal(self, spec).await
+    async fn enable_rte(&self, spec: RTEWriteSpec) -> Result<()> {
+        merge::lsm::enable_rte(self, spec).await
     }
 
-    async fn disable_memwal(&self) -> Result<()> {
-        merge::lsm::disable_memwal(self).await
+    async fn disable_rte(&self) -> Result<()> {
+        merge::lsm::disable_rte(self).await
     }
 
-    async fn get_memwal_spec(&self) -> Result<Option<MemWalWriteSpec>> {
-        merge::lsm::get_memwal_spec(self).await
+    async fn get_rte_spec(&self) -> Result<Option<RTEWriteSpec>> {
+        merge::lsm::get_rte_spec(self).await
     }
 
-    async fn close_memwal_writers(&self) -> Result<()> {
-        merge::lsm::close_memwal_writers(self).await
+    async fn close_rte_writers(&self) -> Result<()> {
+        merge::lsm::close_rte_writers(self).await
     }
 
     async fn blob_columns(&self) -> Result<Vec<String>> {
@@ -3743,6 +4920,11 @@ impl BaseTable for NativeTable {
         crate::blob::take_blob_files_aligned(&dataset, column, row_ids).await
     }
 
+    async fn open_blob_file(&self, descriptor: &BlobDescriptor) -> Result<BlobFile> {
+        let dataset = self.dataset.get().await?;
+        crate::blob::open_native_blob_file(&dataset, descriptor).await
+    }
+
     /// Delete rows from the table
     async fn delete(&self, predicate: Predicate<'_>) -> Result<DeleteResult> {
         let result = delete::execute_delete(self, predicate).await?;
@@ -3771,8 +4953,12 @@ impl BaseTable for NativeTable {
         Ok(result)
     }
 
-    async fn add_computed_columns(&self, columns: &[(String, String)]) -> Result<AddColumnsResult> {
-        let result = schema_evolution::execute_declare(self, columns).await?;
+    async fn add_computed_columns(
+        &self,
+        columns: &[(String, String)],
+        options: computed_columns::ComputedColumnOptions,
+    ) -> Result<AddColumnsResult> {
+        let result = schema_evolution::execute_declare(self, columns, options).await?;
         self.bump_freshness();
         Ok(result)
     }
@@ -3818,10 +5004,7 @@ impl BaseTable for NativeTable {
         let mut indices: Vec<IndexConfig> = descriptions
             .iter()
             .filter_map(|idx_desc| {
-                let index_type: crate::index::IndexType = idx_desc
-                    .index_type()
-                    .parse()
-                    .unwrap_or(crate::index::IndexType::Unknown);
+                let index_type = crate::index::IndexType::from_description(idx_desc.as_ref());
                 if index_type == crate::index::IndexType::Unknown {
                     // Internal or future index types that this version doesn't recognize
                     // (e.g. Lance's internal FragReuseIndex) are silently excluded from
@@ -3957,10 +5140,7 @@ impl BaseTable for NativeTable {
             return Ok(None);
         };
 
-        let index_type: crate::index::IndexType = description
-            .index_type()
-            .parse()
-            .unwrap_or(crate::index::IndexType::Unknown);
+        let index_type = crate::index::IndexType::from_description(description.as_ref());
 
         let is_vector = matches!(
             index_type,
@@ -4067,7 +5247,7 @@ impl BaseTable for NativeTable {
         .await;
         sorted_sizes.sort();
 
-        let small_frag_threshold = 100000;
+        let small_frag_threshold = crate::docs::SMALL_FRAGMENT_ROW_THRESHOLD;
         let num_fragments = sorted_sizes.len();
         let num_small_fragments = sorted_sizes
             .iter()
@@ -4212,9 +5392,10 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+    use lance_io::assert_io_lt;
+
     use crate::connect;
     use crate::connection::ConnectBuilder;
-    use crate::io::object_store::io_tracking::IoTrackingStore;
     use crate::query::Select;
     use crate::query::{ExecutableQuery, QueryBase};
     use crate::test_utils::connection::new_test_connection;
@@ -4258,7 +5439,42 @@ mod tests {
         assert_eq!(table.name, "test")
     }
 
-    /// The per-row error store is a server feature; a local table says so
+    #[tokio::test]
+    async fn opens_a_retained_native_version_with_an_unreadable_latest_manifest() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("events.lance");
+        let uri = path.to_str().unwrap();
+        let batch = make_test_batches();
+        let rows = batch.num_rows();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            uri,
+            None,
+        )
+        .await
+        .unwrap();
+        let retained = dataset.version().version;
+        dataset
+            .append(
+                RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(dataset.count_rows(None).await.unwrap(), rows * 2);
+        let latest = dataset.manifest_location().path.filename().unwrap();
+        std::fs::write(path.join("_versions").join(latest), b"unreadable manifest").unwrap();
+        assert!(NativeTable::open(uri).await.is_err());
+
+        let pinned = NativeTable::open_at_version(uri, "events", retained, ReadParams::default())
+            .await
+            .unwrap();
+        assert_eq!(pinned.version().await.unwrap(), retained);
+        assert_eq!(pinned.count_rows(None).await.unwrap(), rows);
+        assert!(pinned.dataset.ensure_mutable().is_err());
+    }
+
+    /// The per-row error store is a server feature; a LanceDB Embedded table says so
     /// rather than answering with an empty listing.
     #[tokio::test]
     async fn test_function_errors_are_remote_only() {
@@ -4278,7 +5494,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(&err, Error::NotSupported { message } if message.contains("Cloud and Enterprise")),
+            matches!(&err, Error::NotSupported { message } if message.contains("LanceDB Enterprise")),
             "{err:?}"
         );
     }
@@ -4703,6 +5919,263 @@ mod tests {
         assert_eq!(table.version().await.unwrap(), 4);
     }
 
+    #[rstest::rstest]
+    #[case(None)]
+    #[case(Some(Duration::ZERO))]
+    #[case(Some(Duration::from_secs(60)))]
+    #[tokio::test]
+    async fn test_checkout_tag_preserves_handle_branch(#[case] interval: Option<Duration>) {
+        let tmp_dir = tempdir().unwrap();
+        let mut builder = ConnectBuilder::new(tmp_dir.path().to_str().unwrap());
+        if let Some(interval) = interval {
+            builder = builder.read_consistency_interval(interval);
+        }
+        let conn = builder.execute().await.unwrap();
+        let main = conn
+            .create_table("my_table", sample_rows(vec![0]))
+            .execute()
+            .await
+            .unwrap();
+        let exp = main.create_branch("exp", 1u64).await.unwrap();
+        let other = main.create_branch("other", 1u64).await.unwrap();
+        let handles = [
+            (&main, "main", 100),
+            (&exp, "exp", 10),
+            (&other, "other", 20),
+        ];
+        for (handle, tag, row) in handles {
+            handle.add(sample_rows(vec![row])).execute().await.unwrap();
+            // Equal version numbers must still resolve to each branch's own data.
+            assert_eq!(handle.version().await.unwrap(), 2);
+            handle.tags().await.unwrap().create(tag, 2).await.unwrap();
+        }
+
+        for (handle, own_branch, own_row) in handles {
+            for (_, foreign_branch, foreign_row) in handles {
+                if foreign_branch == own_branch {
+                    continue;
+                }
+                handle.checkout_tag(foreign_branch).await.unwrap();
+                assert_eq!(handle.version().await.unwrap(), 2);
+                assert_eq!(
+                    handle.current_branch().as_deref(),
+                    (foreign_branch != "main").then_some(foreign_branch)
+                );
+                assert_eq!(handle.count_rows(None).await.unwrap(), 2);
+                assert_eq!(
+                    handle
+                        .count_rows(Some(format!("i = {foreign_row}")))
+                        .await
+                        .unwrap(),
+                    1
+                );
+                assert!(handle.add(sample_rows(vec![999])).execute().await.is_err());
+                let err = handle.restore().await.unwrap_err();
+                assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+                assert_eq!(
+                    handle
+                        .count_rows(Some(format!("i = {foreign_row}")))
+                        .await
+                        .unwrap(),
+                    1
+                );
+                // A snapshot copy must retain the handle's branch, too.
+                let snapshot = handle.checkout_current().await.unwrap();
+                assert!(snapshot.restore().await.is_err());
+                snapshot.checkout_latest().await.unwrap();
+                assert_eq!(
+                    snapshot.current_branch().as_deref(),
+                    (own_branch != "main").then_some(own_branch)
+                );
+                // Numeric time travel still reads the visible snapshot's branch.
+                handle.checkout(2).await.unwrap();
+                assert_eq!(
+                    handle
+                        .count_rows(Some(format!("i = {foreign_row}")))
+                        .await
+                        .unwrap(),
+                    1
+                );
+                // Explicit branch/version references must resolve the branch
+                // even when both snapshots have the same version number.
+                handle
+                    .dataset()
+                    .unwrap()
+                    .as_time_travel((own_branch, 2u64))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    handle
+                        .count_rows(Some(format!("i = {own_row}")))
+                        .await
+                        .unwrap(),
+                    1
+                );
+                handle.checkout_tag(foreign_branch).await.unwrap();
+                handle.dataset().unwrap().reload().await.unwrap();
+                assert_eq!(
+                    handle
+                        .count_rows(Some(format!("i = {foreign_row}")))
+                        .await
+                        .unwrap(),
+                    1
+                );
+                handle.checkout_latest().await.unwrap();
+                assert_eq!(
+                    handle.current_branch().as_deref(),
+                    (own_branch != "main").then_some(own_branch)
+                );
+            }
+        }
+
+        // Rejected restores must not commit to either the source or destination.
+        for (_, branch, row) in handles {
+            let fresh = conn
+                .open_table("my_table")
+                .branch(branch)
+                .execute()
+                .await
+                .unwrap();
+            assert_eq!(fresh.version().await.unwrap(), 2);
+            assert_eq!(fresh.count_rows(None).await.unwrap(), 2);
+            assert_eq!(
+                fresh.count_rows(Some(format!("i = {row}"))).await.unwrap(),
+                1
+            );
+        }
+        for (handle, _, row) in handles {
+            handle
+                .add(sample_rows(vec![row + 1]))
+                .execute()
+                .await
+                .unwrap();
+        }
+        for (handle, branch, row) in handles {
+            let fresh = conn
+                .open_table("my_table")
+                .branch(branch)
+                .execute()
+                .await
+                .unwrap();
+            assert_eq!(fresh.version().await.unwrap(), 3);
+            assert_eq!(fresh.count_rows(None).await.unwrap(), 3);
+            for (_, _, candidate) in handles {
+                assert_eq!(
+                    fresh
+                        .count_rows(Some(format!("i = {}", candidate + 1)))
+                        .await
+                        .unwrap(),
+                    usize::from(candidate == row)
+                );
+            }
+            handle.checkout_tag(branch).await.unwrap();
+            handle.restore().await.unwrap();
+        }
+        // Same-branch restores must publish only on the handle's own branch.
+        for (_, branch, row) in handles {
+            let fresh = conn
+                .open_table("my_table")
+                .branch(branch)
+                .execute()
+                .await
+                .unwrap();
+            assert_eq!(fresh.version().await.unwrap(), 4);
+            assert_eq!(fresh.count_rows(None).await.unwrap(), 2);
+            assert_eq!(
+                fresh.count_rows(Some(format!("i = {row}"))).await.unwrap(),
+                1
+            );
+        }
+    }
+
+    #[rstest::rstest]
+    #[case(None)]
+    #[case(Some(Duration::ZERO))]
+    #[case(Some(Duration::from_secs(60)))]
+    #[tokio::test]
+    async fn test_branch_identity_after_foreign_snapshot(
+        #[case] interval: Option<Duration>,
+        #[values(false, true)] restore: bool,
+        #[values(false, true)] snapshot_copy: bool,
+    ) {
+        let tmp_dir = tempdir().unwrap();
+        let mut builder = ConnectBuilder::new(tmp_dir.path().to_str().unwrap());
+        if let Some(interval) = interval {
+            builder = builder.read_consistency_interval(interval);
+        }
+        let conn = builder.execute().await.unwrap();
+        let main = conn
+            .create_table("my_table", sample_rows(vec![0]))
+            .execute()
+            .await
+            .unwrap();
+        let stale = main.create_branch("exp", 1u64).await.unwrap();
+        stale.add(sample_rows(vec![10])).execute().await.unwrap();
+        let ordinary_pin = stale.checkout_current().await.unwrap();
+        main.add(sample_rows(vec![100])).execute().await.unwrap();
+        main.tags()
+            .await
+            .unwrap()
+            .create("main-tip", 2)
+            .await
+            .unwrap();
+
+        stale.checkout_tag("main-tip").await.unwrap();
+        let stale = if snapshot_copy {
+            stale.checkout_current().await.unwrap()
+        } else {
+            stale
+        };
+        // Reusing a name must not let the old handle attach or commit to the
+        // replacement, even after its visible snapshot left the original branch.
+        main.delete_branch("exp").await.unwrap();
+        let replacement = main.create_branch("exp", 1u64).await.unwrap();
+        replacement
+            .add(sample_rows(vec![20]))
+            .execute()
+            .await
+            .unwrap();
+        replacement
+            .tags()
+            .await
+            .unwrap()
+            .create("replacement", 1)
+            .await
+            .unwrap();
+
+        let err = if restore {
+            // This tag resolves to the original branch name, but a different
+            // BranchIdentifier. Merely comparing branch names cannot catch it.
+            stale.checkout_tag("replacement").await.unwrap();
+            stale.restore().await.unwrap_err()
+        } else {
+            stale.checkout_latest().await.unwrap_err()
+        };
+        assert!(err.to_string().contains("deleted and recreated"), "{err}");
+        assert_eq!(stale.version().await.unwrap(), if restore { 1 } else { 2 });
+        assert!(stale.add(sample_rows(vec![999])).execute().await.is_err());
+        assert!(ordinary_pin.checkout_latest().await.is_err());
+
+        // Neither rejection may publish a new version or change either tip.
+        for (branch, expected_row) in [("main", 100), ("exp", 20)] {
+            let fresh = conn
+                .open_table("my_table")
+                .branch(branch)
+                .execute()
+                .await
+                .unwrap();
+            assert_eq!(fresh.version().await.unwrap(), 2);
+            assert_eq!(fresh.count_rows(None).await.unwrap(), 2);
+            for row in [0, 10, 20, 100, 999] {
+                assert_eq!(
+                    fresh.count_rows(Some(format!("i = {row}"))).await.unwrap(),
+                    usize::from(row == 0 || row == expected_row),
+                    "unexpected contents on {branch} for row {row}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_branches() {
         let tmp_dir = tempdir().unwrap();
@@ -4788,6 +6261,13 @@ mod tests {
         let exp_fork = branch.version().await.unwrap(); // exp's shallow-clone version
         branch.add(sample_rows(vec![1])).execute().await.unwrap(); // exp: {0, 1}
         let exp_v2 = branch.version().await.unwrap();
+        let exp_v2_time = branch
+            .list_versions()
+            .await
+            .unwrap()
+            .last()
+            .unwrap()
+            .timestamp;
         branch.add(sample_rows(vec![2])).execute().await.unwrap(); // exp HEAD: {0, 1, 2}
 
         // main's own commit reaches the SAME version number with different data
@@ -4833,6 +6313,11 @@ mod tests {
         assert_eq!(pinned_direct.current_branch().as_deref(), Some("exp"));
         assert_eq!(pinned_direct.count_rows(None).await.unwrap(), 2);
 
+        branch.checkout_as_of(exp_v2_time).await.unwrap();
+        assert_eq!(branch.current_branch().as_deref(), Some("exp"));
+        assert_eq!(branch.version().await.unwrap(), exp_v2);
+        assert_eq!(branch.count_rows(None).await.unwrap(), 2);
+
         // the HEADs are unaffected
         let head = conn
             .open_table("my_table")
@@ -4845,6 +6330,22 @@ mod tests {
 
         // a pinned version is a detached head: writes are rejected
         assert!(pinned.add(sample_rows(vec![9])).execute().await.is_err());
+        let exp_head = head.version().await.unwrap();
+        for pinned_table in [&pinned, &pinned_direct] {
+            let mut merge = pinned_table.merge_insert(&["i"]);
+            merge
+                .when_matched_update_all(None)
+                .when_not_matched_insert_all();
+            let err = merge.execute(sample_rows(vec![300])).await.unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { message }
+                if message == "table cannot be modified when a specific version is checked out"));
+            assert_eq!(pinned_table.version().await.unwrap(), exp_v2);
+            assert_eq!(pinned_table.count_rows(None).await.unwrap(), 2);
+        }
+        assert_eq!(head.version().await.unwrap(), exp_head);
+        assert_eq!(head.count_rows(None).await.unwrap(), 3);
+        assert_eq!(table.version().await.unwrap(), main_v2);
+        assert_eq!(table.count_rows(None).await.unwrap(), 4);
 
         // version-only (no branch) time-travels main itself: its fork-point
         // version holds only main's first row, and the shared version number
@@ -4907,6 +6408,68 @@ mod tests {
         assert_eq!(pinned.count_rows(None).await.unwrap(), 4); // writable again
     }
 
+    #[test]
+    fn test_branch_version_checkout_during_timestamp_lookup() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempdir().unwrap();
+            let db = connect(dir.path().to_str().unwrap())
+                .execute()
+                .await
+                .unwrap();
+            let table = db
+                .create_table("items", sample_rows(vec![0]))
+                .execute()
+                .await
+                .unwrap();
+            let branch = table.create_branch("exp", 1u64).await.unwrap();
+            table.add(sample_rows(vec![1])).execute().await.unwrap();
+            let cutoff = table
+                .list_versions()
+                .await
+                .unwrap()
+                .pop()
+                .unwrap()
+                .timestamp;
+            // At the cutoff main was at v2 and exp was at v1.
+            table.add(sample_rows(vec![4])).execute().await.unwrap();
+            branch.add(sample_rows(vec![2])).execute().await.unwrap();
+            branch.add(sample_rows(vec![3])).execute().await.unwrap();
+            branch
+                .tags()
+                .await
+                .unwrap()
+                .create("exp-head", 3)
+                .await
+                .unwrap();
+
+            // Hold the filesystem worker so the first poll snapshots main and
+            // suspends in its version lookup. Keep that future unpolled while
+            // the tag checkout changes the same handle's branch.
+            let (entered, ready) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let worker = tokio::task::spawn_blocking(move || {
+                entered.send(()).unwrap();
+                let _ = wait.recv();
+            });
+            ready.await.unwrap();
+            let mut checkout = std::pin::pin!(table.checkout_as_of(cutoff));
+            assert!(futures::poll!(checkout.as_mut()).is_pending());
+            drop(release);
+            worker.await.unwrap();
+            table.checkout_tag("exp-head").await.unwrap();
+            checkout.await.unwrap();
+
+            assert_eq!(table.current_branch().as_deref(), Some("exp"));
+            assert_eq!(table.version().await.unwrap(), 1);
+            assert_eq!(table.count_rows(None).await.unwrap(), 1);
+        });
+    }
+
     #[tokio::test]
     async fn test_branch_version_two_branches() {
         let tmp_dir = tempdir().unwrap();
@@ -4941,6 +6504,60 @@ mod tests {
         let at2 = table.checkout_branch("exp2", Some(v2)).await.unwrap();
         assert_eq!(at2.count_rows(Some("i = 20".to_string())).await.unwrap(), 1);
         assert_eq!(at2.count_rows(Some("i = 10".to_string())).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_create_branch_from_tag_on_branch_with_same_version_as_main() {
+        let tmp_dir = tempdir().unwrap();
+        let uri = tmp_dir.path().to_str().unwrap();
+        let conn = ConnectBuilder::new(uri)
+            .read_consistency_interval(Duration::from_secs(0))
+            .execute()
+            .await
+            .unwrap();
+
+        let table = conn
+            .create_table("my_table", sample_rows(vec![0]))
+            .execute()
+            .await
+            .unwrap();
+        let fork_point = table.version().await.unwrap();
+
+        // Advance exp and main to the same version number with different rows.
+        let exp = table.create_branch("exp", fork_point).await.unwrap();
+        exp.add(sample_rows(vec![10])).execute().await.unwrap();
+        let exp_version = exp.version().await.unwrap();
+        table.add(sample_rows(vec![100])).execute().await.unwrap();
+        assert_eq!(exp_version, table.version().await.unwrap());
+
+        // Tag exp at that shared version number. The tag must keep exp's branch
+        // identity, so forking from it sees exp's snapshot rather than main's
+        // version with the same number.
+        let mut tags = exp.tags().await.unwrap();
+        tags.create("exp-v2", exp_version).await.unwrap();
+
+        let from_tag = table
+            .create_branch(
+                "from-tag",
+                lance::dataset::refs::Ref::Tag("exp-v2".to_string()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(from_tag.current_branch().as_deref(), Some("from-tag"));
+        assert_eq!(
+            from_tag
+                .count_rows(Some("i = 10".to_string()))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            from_tag
+                .count_rows(Some("i = 100".to_string()))
+                .await
+                .unwrap(),
+            0
+        );
     }
 
     #[tokio::test]
@@ -5176,8 +6793,35 @@ mod tests {
             .unwrap();
         let version = table.version().await.unwrap();
         table.add(some_sample_data()).execute().await.unwrap();
+        let latest_version = table.version().await.unwrap();
+        let opened = conn
+            .open_table("my_table")
+            .version(version)
+            .execute()
+            .await
+            .unwrap();
         table.checkout(version).await.unwrap();
-        assert!(table.add(some_sample_data()).execute().await.is_err())
+        assert!(table.add(some_sample_data()).execute().await.is_err());
+        for pinned_table in [&table, &opened] {
+            let mut merge = pinned_table.merge_insert(&["i"]);
+            merge
+                .when_matched_update_all(None)
+                .when_not_matched_insert_all();
+            let err = merge.execute(sample_rows(vec![300])).await.unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { message }
+                if message == "table cannot be modified when a specific version is checked out"));
+            assert_eq!(pinned_table.version().await.unwrap(), version);
+            assert_eq!(pinned_table.count_rows(None).await.unwrap(), 1);
+        }
+
+        table.checkout_latest().await.unwrap();
+        assert_eq!(table.version().await.unwrap(), latest_version);
+        assert_eq!(table.count_rows(None).await.unwrap(), 2);
+        let mut merge = table.merge_insert(&["i"]);
+        merge.when_not_matched_insert_all();
+        let result = merge.execute(sample_rows(vec![300])).await.unwrap();
+        assert_eq!(result.num_inserted_rows, 1);
+        assert_eq!(table.count_rows(None).await.unwrap(), 3);
     }
 
     #[tokio::test]
@@ -5518,7 +7162,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_enable_memwal() {
+    async fn test_enable_rte() {
         use arrow_array::StringArray;
         use lance::dataset::mem_wal::DatasetMemWalExt;
 
@@ -5551,15 +7195,15 @@ mod tests {
         // Reject num_buckets out of range.
         for bad in [0u32, 1025] {
             let err = table
-                .enable_memwal(MemWalWriteSpec::bucket("id", bad))
+                .enable_rte(RTEWriteSpec::bucket("id", bad))
                 .await
                 .expect_err("should reject");
             assert!(matches!(err, Error::InvalidInput { .. }), "got {:?}", err);
         }
 
-        // Happy path: install spec; verify MemWAL details record it.
+        // Happy path: install spec; verify RTE details record it.
         table
-            .enable_memwal(MemWalWriteSpec::bucket("id", 4))
+            .enable_rte(RTEWriteSpec::bucket("id", 4))
             .await
             .unwrap();
 
@@ -5585,7 +7229,7 @@ mod tests {
 
         // Mutation rejected.
         let err = table
-            .enable_memwal(MemWalWriteSpec::bucket("id", 8))
+            .enable_rte(RTEWriteSpec::bucket("id", 8))
             .await
             .expect_err("mutation should be rejected");
         assert!(matches!(err, Error::InvalidInput { .. }), "got {:?}", err);
@@ -5594,7 +7238,7 @@ mod tests {
     /// A spec is refused on a table without an unenforced primary key, for every
     /// sharding mode, and a refused spec leaves nothing installed.
     #[tokio::test]
-    async fn test_enable_memwal_requires_primary_key() {
+    async fn test_enable_rte_requires_primary_key() {
         use lance::dataset::mem_wal::DatasetMemWalExt;
 
         let tmp_dir = tempdir().unwrap();
@@ -5621,11 +7265,11 @@ mod tests {
         };
 
         for spec in [
-            MemWalWriteSpec::unsharded(),
-            MemWalWriteSpec::bucket("id", 4),
-            MemWalWriteSpec::identity("id"),
+            RTEWriteSpec::unsharded(),
+            RTEWriteSpec::bucket("id", 4),
+            RTEWriteSpec::identity("id"),
         ] {
-            let err = table.enable_memwal(spec).await.unwrap_err();
+            let err = table.enable_rte(spec).await.unwrap_err();
             assert!(
                 matches!(&err, Error::InvalidInput { message } if message.contains("primary key")),
                 "got {err:?}"
@@ -5634,15 +7278,12 @@ mod tests {
         }
 
         table.set_unenforced_primary_key(["id"]).await.unwrap();
-        table
-            .enable_memwal(MemWalWriteSpec::unsharded())
-            .await
-            .unwrap();
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
         assert!(installed(&table).await);
     }
 
     #[tokio::test]
-    async fn test_enable_memwal_unsharded() {
+    async fn test_enable_rte_unsharded() {
         use lance::dataset::mem_wal::DatasetMemWalExt;
 
         let tmp_dir = tempdir().unwrap();
@@ -5664,10 +7305,7 @@ mod tests {
         let table = conn.create_table("t", reader).execute().await.unwrap();
         table.set_unenforced_primary_key(["id"]).await.unwrap();
 
-        table
-            .enable_memwal(MemWalWriteSpec::unsharded())
-            .await
-            .unwrap();
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
 
         let dataset = table.as_native().unwrap().dataset.get().await.unwrap();
         let details = dataset
@@ -5683,7 +7321,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_enable_memwal_identity() {
+    async fn test_enable_rte_identity() {
         use lance::dataset::mem_wal::DatasetMemWalExt;
 
         let tmp_dir = tempdir().unwrap();
@@ -5712,8 +7350,8 @@ mod tests {
         table.set_unenforced_primary_key(["id"]).await.unwrap();
 
         table
-            .enable_memwal(
-                MemWalWriteSpec::identity("region")
+            .enable_rte(
+                RTEWriteSpec::identity("region")
                     .with_writer_config_defaults([("durable_write", "false")]),
             )
             .await
@@ -5741,7 +7379,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_disable_memwal() {
+    async fn test_disable_rte() {
         use lance::dataset::mem_wal::DatasetMemWalExt;
 
         let tmp_dir = tempdir().unwrap();
@@ -5764,11 +7402,11 @@ mod tests {
         table.set_unenforced_primary_key(["id"]).await.unwrap();
 
         // unset errors when no spec is set.
-        table.disable_memwal().await.unwrap_err();
+        table.disable_rte().await.unwrap_err();
 
         // Install a spec, then unset it.
         table
-            .enable_memwal(MemWalWriteSpec::bucket("id", 4))
+            .enable_rte(RTEWriteSpec::bucket("id", 4))
             .await
             .unwrap();
         {
@@ -5776,16 +7414,16 @@ mod tests {
             assert!(dataset.mem_wal_index_details().await.unwrap().is_some());
         }
 
-        table.disable_memwal().await.unwrap();
+        table.disable_rte().await.unwrap();
         {
             let dataset = table.as_native().unwrap().dataset.get().await.unwrap();
             assert!(dataset.mem_wal_index_details().await.unwrap().is_none());
         }
 
         // A second unset errors; a fresh spec can still be installed afterwards.
-        table.disable_memwal().await.unwrap_err();
+        table.disable_rte().await.unwrap_err();
         table
-            .enable_memwal(MemWalWriteSpec::bucket("id", 8))
+            .enable_rte(RTEWriteSpec::bucket("id", 8))
             .await
             .unwrap();
         {
@@ -5795,7 +7433,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_get_memwal_spec() {
+    async fn test_get_rte_spec() {
         let tmp_dir = tempdir().unwrap();
         let uri = tmp_dir.path().to_str().unwrap();
 
@@ -5822,7 +7460,7 @@ mod tests {
         table.set_unenforced_primary_key(["id"]).await.unwrap();
 
         // No spec installed yet.
-        assert_eq!(table.get_memwal_spec().await.unwrap(), None);
+        assert_eq!(table.get_rte_spec().await.unwrap(), None);
 
         // A real scalar index is needed to name it as a maintained index.
         table
@@ -5834,35 +7472,35 @@ mod tests {
 
         // Bucket spec round-trips exactly, including the routing column (recovered
         // from its field id), maintained indexes, and writer config defaults.
-        let spec = MemWalWriteSpec::bucket("id", 4)
+        let spec = RTEWriteSpec::bucket("id", 4)
             .with_maintained_indexes(vec![idx_name.clone()])
             .with_writer_config_defaults([("durable_write", "false")]);
-        table.enable_memwal(spec.clone()).await.unwrap();
-        assert_eq!(table.get_memwal_spec().await.unwrap(), Some(spec));
+        table.enable_rte(spec.clone()).await.unwrap();
+        assert_eq!(table.get_rte_spec().await.unwrap(), Some(spec));
 
         // After unset, no spec is reported.
-        table.disable_memwal().await.unwrap();
-        assert_eq!(table.get_memwal_spec().await.unwrap(), None);
+        table.disable_rte().await.unwrap();
+        assert_eq!(table.get_rte_spec().await.unwrap(), None);
 
         // Identity sharding round-trips (column recovered from the schema).
         // A spec left at its default round-trips as the default: what is stored
         // is the intent to maintain everything, not the set it resolves to now.
-        let spec = MemWalWriteSpec::identity("region");
-        table.enable_memwal(spec.clone()).await.unwrap();
-        assert_eq!(table.get_memwal_spec().await.unwrap(), Some(spec));
-        table.disable_memwal().await.unwrap();
+        let spec = RTEWriteSpec::identity("region");
+        table.enable_rte(spec.clone()).await.unwrap();
+        assert_eq!(table.get_rte_spec().await.unwrap(), Some(spec));
+        table.disable_rte().await.unwrap();
 
         // Unsharded round-trips (no routing column).
-        let spec = MemWalWriteSpec::unsharded();
-        table.enable_memwal(spec.clone()).await.unwrap();
-        assert_eq!(table.get_memwal_spec().await.unwrap(), Some(spec));
+        let spec = RTEWriteSpec::unsharded();
+        table.enable_rte(spec.clone()).await.unwrap();
+        assert_eq!(table.get_rte_spec().await.unwrap(), Some(spec));
     }
 
     /// The maintained set defaults to every index on the table. A named index
     /// the memtable cannot build fails the install, because the caller asked
     /// for it; an unnamed one is skipped, because it arrived by existing.
     #[tokio::test]
-    async fn test_enable_memwal_infers_maintained_indexes() {
+    async fn test_enable_rte_infers_maintained_indexes() {
         let tmp_dir = tempdir().unwrap();
         let uri = tmp_dir.path().to_str().unwrap();
 
@@ -5903,9 +7541,8 @@ mod tests {
 
         // Explicitly naming the bitmap index fails before anything commits.
         let err = table
-            .enable_memwal(
-                MemWalWriteSpec::unsharded()
-                    .with_maintained_indexes(vec!["tag_bitmap".to_string()]),
+            .enable_rte(
+                RTEWriteSpec::unsharded().with_maintained_indexes(vec!["tag_bitmap".to_string()]),
             )
             .await
             .unwrap_err();
@@ -5913,18 +7550,15 @@ mod tests {
             matches!(err, Error::InvalidInput { ref message } if message.contains("tag_bitmap")),
             "expected the bitmap index to be rejected, got {err:?}"
         );
-        assert_eq!(table.get_memwal_spec().await.unwrap(), None);
+        assert_eq!(table.get_rte_spec().await.unwrap(), None);
 
         // The default names nothing, so the bitmap is skipped rather than
         // refusing the table: it is maintained by existing, not by being asked
         // for. The intent is what is stored, not the set it resolves to today.
-        table
-            .enable_memwal(MemWalWriteSpec::unsharded())
-            .await
-            .unwrap();
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
         assert_eq!(
             table
-                .get_memwal_spec()
+                .get_rte_spec()
                 .await
                 .unwrap()
                 .unwrap()
@@ -5935,16 +7569,16 @@ mod tests {
 
         // Narrowing to a named subset: unset first, since an installed spec
         // cannot be set over.
-        table.disable_memwal().await.unwrap();
+        table.disable_rte().await.unwrap();
         table
-            .enable_memwal(
-                MemWalWriteSpec::unsharded().with_maintained_indexes(vec!["id_btree".to_string()]),
+            .enable_rte(
+                RTEWriteSpec::unsharded().with_maintained_indexes(vec!["id_btree".to_string()]),
             )
             .await
             .unwrap();
         assert_eq!(
             table
-                .get_memwal_spec()
+                .get_rte_spec()
                 .await
                 .unwrap()
                 .unwrap()
@@ -5953,14 +7587,14 @@ mod tests {
         );
 
         // Opting out entirely is distinct from the default.
-        table.disable_memwal().await.unwrap();
+        table.disable_rte().await.unwrap();
         table
-            .enable_memwal(MemWalWriteSpec::unsharded().with_maintained_indexes(Vec::new()))
+            .enable_rte(RTEWriteSpec::unsharded().with_maintained_indexes(Vec::new()))
             .await
             .unwrap();
         assert_eq!(
             table
-                .get_memwal_spec()
+                .get_rte_spec()
                 .await
                 .unwrap()
                 .unwrap()
@@ -5971,7 +7605,7 @@ mod tests {
         // An installed spec is never set over, whatever the new one asks for,
         // and the refused call leaves it alone.
         let err = table
-            .enable_memwal(MemWalWriteSpec::bucket("id", 4))
+            .enable_rte(RTEWriteSpec::bucket("id", 4))
             .await
             .unwrap_err();
         assert!(
@@ -5981,7 +7615,7 @@ mod tests {
         );
         assert_eq!(
             table
-                .get_memwal_spec()
+                .get_rte_spec()
                 .await
                 .unwrap()
                 .unwrap()
@@ -6256,34 +7890,31 @@ mod tests {
             table.add(batch.clone()).execute().await.unwrap();
         }
 
-        // Reopen through a tracking store so the counters cover `stats()` alone and
-        // not the writes above.
-        let (wrapper, io_stats) = IoTrackingStore::new_wrapper();
-        let table = conn
-            .open_table("test_stats_io")
-            .lance_read_params(ReadParams {
-                store_options: Some(ObjectStoreParams {
-                    object_store_wrapper: Some(wrapper),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })
-            .execute()
-            .await
-            .unwrap();
-        io_stats.lock().unwrap().read_iops = 0;
+        // Reopen, then count against the store's own tracker so the counters cover
+        // `stats()` alone and not the writes above.
+        let table = conn.open_table("test_stats_io").execute().await.unwrap();
+        let io_tracker = {
+            let dataset = table.as_native().unwrap().dataset.get().await.unwrap();
+            dataset
+                .object_store(None)
+                .await
+                .unwrap()
+                .io_tracker()
+                .clone()
+        };
+        io_tracker.incremental_stats();
 
         let stats = table.stats().await.unwrap();
-        let read_iops = io_stats.lock().unwrap().read_iops;
+        let io_stats = io_tracker.incremental_stats();
 
         assert_eq!(stats.fragment_stats.num_fragments, NUM_APPENDS + 1);
         assert!(stats.total_bytes > 0);
         // Reading the fragments' data files would take at least one IOP each.
-        assert!(
-            read_iops < stats.fragment_stats.num_fragments as u64,
-            "stats() issued {} read IOPs across {} fragments",
+        assert_io_lt!(
+            io_stats,
             read_iops,
-            stats.fragment_stats.num_fragments
+            stats.fragment_stats.num_fragments as u64,
+            "stats() should not read the fragments' data files"
         );
     }
 

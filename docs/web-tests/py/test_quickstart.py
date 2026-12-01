@@ -45,6 +45,7 @@ class OwnedTables:
         self.db = db
         self.suffix = uuid.uuid4().hex[:12]
         self.claimed = []
+        self.claimed_namespaces = []
 
     def claim(self, name, existing, mode):
         owned = f"{name}_{self.suffix}"
@@ -67,11 +68,42 @@ class OwnedTables:
         owned, mode = self.claim(name, self.table_names(), mode)
         return self.db.create_table(owned, *args, mode=mode, **kwargs)
 
+    def claim_namespace(self):
+        """A namespace only this test can see, for SQL text that must show
+        readers a literal, unqualified table name (so suffixing the name
+        itself, as `claim` does, isn't an option). The namespace is created
+        exclusively (no check-then-act): a collision raises instead of
+        silently sharing someone else's. `drop_claimed` cascades through it,
+        so individual tables and views inside never need their own claim.
+        """
+        namespace_path = [f"quickstart_{self.suffix}"]
+        self.db.create_namespace(namespace_path, mode="create")
+        self.claimed_namespaces.append(namespace_path)
+        return NamespacedDB(self.db, namespace_path)
+
     def drop_claimed(self):
         existing = self.table_names()
         for name in self.claimed:
             if name in existing:
                 self.db.drop_table(name)
+        for namespace_path in self.claimed_namespaces:
+            self.db.drop_namespace(namespace_path, mode="skip", behavior="cascade")
+
+
+class NamespacedDB:
+    """A `db.create_table` / `db.execute_query` view scoped to one namespace."""
+
+    def __init__(self, db, namespace_path):
+        self.db = db
+        self.namespace_path = namespace_path
+
+    def create_table(self, name, *args, **kwargs):
+        kwargs.setdefault("namespace_path", self.namespace_path)
+        return self.db.create_table(name, *args, **kwargs)
+
+    def execute_query(self, query, **kwargs):
+        kwargs.setdefault("default_namespace_path", self.namespace_path)
+        return self.db.execute_query(query, **kwargs)
 
 
 class AsyncOwnedTables(OwnedTables):
@@ -119,38 +151,35 @@ async def async_db(request, db_path_factory):
     await owned.drop_claimed()
 
 
-def create_characters(db):
+def create_frames(db):
     # --8<-- [start:quickstart_data]
     data = [
         {
-            "id": "1",
-            "name": "King Arthur",
-            "role": "King",
-            "description": "Leader of Camelot and wielder of Excalibur.",
-            "stats": {"strength": 4, "magic": 1, "leadership": 5, "wisdom": 4},
-            "vector": [0.7, 0.1, 0.9, 0.7],
+            "frame_id": "1",
+            "video_id": "clip-1",
+            "caption": "a robot arm reaching toward a cup",
+            "stats": {"motion": 3, "sharpness": 4, "exposure": 4, "framing": 3},
+            "embedding": [0.7, 0.1, 0.9, 0.7],
         },
         {
-            "id": "2",
-            "name": "Merlin",
-            "role": "Wizard",
-            "description": "Advisor and prophet with deep magical knowledge.",
-            "stats": {"strength": 2, "magic": 5, "leadership": 4, "wisdom": 5},
-            "vector": [0.2, 0.9, 0.4, 0.9],
+            "frame_id": "2",
+            "video_id": "clip-1",
+            "caption": "a two-finger gripper closing on a cup",
+            "stats": {"motion": 5, "sharpness": 4, "exposure": 5, "framing": 2},
+            "embedding": [0.2, 0.9, 0.4, 0.9],
         },
         {
-            "id": "3",
-            "name": "Sir Lancelot",
-            "role": "Knight",
-            "description": "Legendary knight known for courage and combat skill.",
-            "stats": {"strength": 5, "magic": 1, "leadership": 3, "wisdom": 3},
-            "vector": [0.9, 0.1, 0.5, 0.4],
+            "frame_id": "3",
+            "video_id": "clip-2",
+            "caption": "a robot arm holding a cup steady",
+            "stats": {"motion": 2, "sharpness": 3, "exposure": 3, "framing": 4},
+            "embedding": [0.9, 0.1, 0.5, 0.4],
         },
     ]
     # --8<-- [end:quickstart_data]
 
     # --8<-- [start:quickstart_create_table]
-    table = db.create_table("characters", data=data, mode="overwrite")
+    table = db.create_table("frames", data=data, mode="overwrite")
     # --8<-- [end:quickstart_create_table]
     assert table.count_rows() == 3
 
@@ -158,12 +187,11 @@ def create_characters(db):
     table.add(
         [
             {
-                "id": "4",
-                "name": "Morgana",
-                "role": "Sorceress",
-                "description": "Powerful sorceress of Avalon.",
-                "stats": {"strength": 2, "magic": 5, "leadership": 4, "wisdom": 4},
-                "vector": [0.3, 0.9, 0.6, 0.8],
+                "frame_id": "4",
+                "video_id": "clip-2",
+                "caption": "a gripper lowering a cup onto the table",
+                "stats": {"motion": 5, "sharpness": 4, "exposure": 4, "framing": 2},
+                "embedding": [0.3, 0.9, 0.6, 0.8],
             }
         ]
     )
@@ -173,153 +201,210 @@ def create_characters(db):
 
 
 def test_quickstart(db):
-    table = create_characters(db)
+    table = create_frames(db)
 
     # --8<-- [start:quickstart_vector_search_1]
-    # Search for examples similar to a "wise magical advisor"
+    # Search for frames similar to "a gripper closing on an object"
     query_vector = [0.2, 0.8, 0.4, 0.9]
 
     # Ensure you run `pip install polars` beforehand
     result = (
         table.search(query_vector)
-        .select(["name", "role", "description", "_distance"])
+        .select(["frame_id", "video_id", "caption", "_distance"])
         .limit(2)
         .to_polars()
     )
     print(result)
     # --8<-- [end:quickstart_vector_search_1]
-    assert result["name"].to_list() == ["Merlin", "Morgana"]
+    assert result["frame_id"].to_list() == ["2", "4"]
 
     # --8<-- [start:quickstart_output_pandas]
     # Ensure you run `pip install pandas` beforehand
     result = table.search(query_vector).limit(2).to_pandas()
     print(result)
     # --8<-- [end:quickstart_output_pandas]
-    assert result["name"].to_list() == ["Merlin", "Morgana"]
-
-    # --8<-- [start:quickstart_curate_with_metadata]
-    curated = (
-        table.search(query_vector)
-        .where("stats.magic >= 4")
-        .select(["name", "role", "description", "_distance"])
-        .limit(2)
-        .to_polars()
-    )
-    print(curated)
-    # --8<-- [end:quickstart_curate_with_metadata]
-    assert curated["name"].to_list() == ["Merlin", "Morgana"]
-
-    curated = table.search(query_vector).where("stats.magic < 4").limit(2).to_list()
-    assert [row["name"] for row in curated] == ["King Arthur", "Sir Lancelot"]
+    assert result["frame_id"].to_list() == ["2", "4"]
 
 
 @pytest.mark.asyncio
 async def test_quickstart_async_api(async_db):
     data = [
         {
-            "id": "2",
-            "name": "Merlin",
-            "role": "Wizard",
-            "description": "Advisor and prophet with deep magical knowledge.",
-            "stats": {"strength": 2, "magic": 5, "leadership": 4, "wisdom": 5},
-            "vector": [0.2, 0.9, 0.4, 0.9],
+            "frame_id": "2",
+            "video_id": "clip-1",
+            "caption": "a two-finger gripper closing on a cup",
+            "stats": {"motion": 5, "sharpness": 4, "exposure": 5, "framing": 2},
+            "embedding": [0.2, 0.9, 0.4, 0.9],
         }
     ]
 
     # --8<-- [start:quickstart_create_table_async]
     async_table = await async_db.create_table(
-        "characters",
+        "frames",
         data=data,
         mode="overwrite",
     )
     # --8<-- [end:quickstart_create_table_async]
 
     # --8<-- [start:quickstart_vector_search_1_async]
-    # Search for examples similar to a "wise magical advisor"
+    # Search for frames similar to "a gripper closing on an object"
     query_vector = [0.2, 0.8, 0.4, 0.9]
 
     # Ensure you run `pip install polars` beforehand
-    async_result = await (
-        await async_table.search(query_vector)
-    ).select(["name", "role", "description", "_distance"]).limit(2).to_polars()
+    async_result = (
+        await (await async_table.search(query_vector))
+        .select(["frame_id", "video_id", "caption", "_distance"])
+        .limit(2)
+        .to_polars()
+    )
     print(async_result)
     # --8<-- [end:quickstart_vector_search_1_async]
-    assert async_result["name"].to_list() == ["Merlin"]
+    assert async_result["frame_id"].to_list() == ["2"]
 
 
-def test_quickstart_derived_feature(db):
-    table = create_characters(db)
+def test_quickstart_curate_with_sql(deployment):
+    # create_frames and the dedupe statement below name tables directly, to
+    # keep the extracted snippets reading like the quickstart. Run inside a
+    # namespace only this test can see, so a concurrent run can never
+    # overwrite this run's 'frames' or drop it out from under this one.
+    db = deployment.claim_namespace()
+    table = create_frames(db)
 
-    # --8<-- [start:quickstart_add_feature]
+    # --8<-- [start:quickstart_curate_sample]
+    sample = db.execute_query(
+        "SELECT frame_id FROM frames TABLESAMPLE (2 ROWS)"
+    ).read_all()
+    print(sample.to_pylist())
+    # --8<-- [end:quickstart_curate_sample]
+    assert sample.num_rows == 2
+
+    # --8<-- [start:quickstart_curate_dedupe_setup]
+    # Frame 5 is a near-duplicate of frame 2: the gripper is still closing,
+    # one video frame later, with an almost identical embedding.
+    table.add(
+        [
+            {
+                "frame_id": "5",
+                "video_id": "clip-1",
+                "caption": "the two-finger gripper still closing on the cup",
+                "stats": {"motion": 5, "sharpness": 4, "exposure": 5, "framing": 2},
+                "embedding": [0.2, 0.9, 0.4, 0.89],
+            }
+        ]
+    )
+    from lancedb.index import IvfFlat
+
+    table.create_index(
+        "embedding", config=IvfFlat(num_partitions=1, distance_type="l2")
+    )
+    table.wait_for_index(["embedding_idx"])
+    # --8<-- [end:quickstart_curate_dedupe_setup]
+
+    # --8<-- [start:quickstart_curate_dedupe]
+    db.execute_query("""
+        CREATE MATERIALIZED VIEW frames_deduped AS
+        SELECT * FROM dedupe(
+            'frames',
+            'embedding',
+            distance_threshold => 0.03
+        )
+    """)
+    # --8<-- [end:quickstart_curate_dedupe]
+
+    # --8<-- [start:quickstart_curate_dedupe_query]
+    deduped = db.execute_query(
+        "SELECT frame_id FROM frames_deduped ORDER BY frame_id"
+    ).read_all()
+    print(deduped.to_pylist())
+    # --8<-- [end:quickstart_curate_dedupe_query]
+    assert deduped.column("frame_id").to_pylist() in (
+        ["1", "2", "3", "4"],
+        ["1", "3", "4", "5"],
+    )
+
+
+def quality_scores(table):
+    rows = table.search().select(["frame_id", "video_id", "quality_score"]).to_list()
+    return {row["frame_id"]: row["quality_score"] for row in rows}
+
+
+EXPECTED_QUALITY_SCORES = {"1": 3.5, "2": 4.0, "3": 3.0, "4": 3.75}
+
+
+def flatten_stats(table):
+    # --8<-- [start:quickstart_flatten_stats]
     table.add_columns(
         {
-            "power_score": "cast(((stats.strength + stats.magic + stats.leadership + stats.wisdom) / 4.0) as float)"
+            "motion": "cast(stats.motion as float)",
+            "sharpness": "cast(stats.sharpness as float)",
+            "exposure": "cast(stats.exposure as float)",
+            "framing": "cast(stats.framing as float)",
         }
     )
+    # --8<-- [end:quickstart_flatten_stats]
+
+
+def test_quickstart_derived_feature_on_a_deployment(deployment):
+    # Functions need LanceDB Enterprise: LanceDB Embedded has no Function catalog.
+    table = create_frames(deployment)
+    flatten_stats(table)
+    db = deployment.db
+
+    # --8<-- [start:quickstart_add_feature]
+    from lancedb import col, function
+
+    @function
+    def quality_score(
+        motion: float, sharpness: float, exposure: float, framing: float
+    ) -> float:
+        return (motion + sharpness + exposure + framing) / 4.0
+
+    version = db.create_function_async(quality_score).wait()
+    table.add_columns(
+        {
+            "quality_score": version(
+                motion=col("motion"),
+                sharpness=col("sharpness"),
+                exposure=col("exposure"),
+                framing=col("framing"),
+            )
+        }
+    )
+    job = table.refresh_column_async("quality_score")
+    job.wait()
     # --8<-- [end:quickstart_add_feature]
 
     # --8<-- [start:quickstart_query_feature]
-    features = table.search().select(["name", "role", "power_score"]).to_polars()
+    features = (
+        table.search().select(["frame_id", "video_id", "quality_score"]).to_polars()
+    )
     print(features)
     # --8<-- [end:quickstart_query_feature]
-    assert sorted(zip(features["name"], features["power_score"])) == [
-        ("King Arthur", 3.5),
-        ("Merlin", 4.0),
-        ("Morgana", 3.75),
-        ("Sir Lancelot", 3.0),
-    ]
-
-
-def description_lengths(table):
-    rows = table.search().select(["description", "description_length"]).to_list()
-    return {row["description"]: row["description_length"] for row in rows}
-
-
-def test_quickstart_computed_column(db_path_factory):
-    table = create_characters(lancedb.connect(db_path_factory("computed")))
-
-    # --8<-- [start:quickstart_computed_feature]
-    table.add_columns(computed={"description_length": "length(description)"})
-    table.refresh_column("description_length")
-    # --8<-- [end:quickstart_computed_feature]
-    lengths = description_lengths(table)
-    assert lengths == {text: len(text) for text in lengths}
-
-
-def test_quickstart_computed_column_on_a_deployment(deployment):
-    table = create_characters(deployment)
-
-    # --8<-- [start:quickstart_computed_feature_enterprise]
-    table.add_columns(computed={"description_length": "length(description)"})
-    job = table.refresh_column_async("description_length")
-    job.wait()
-    # --8<-- [end:quickstart_computed_feature_enterprise]
-    lengths = description_lengths(table)
-    assert len(lengths) == 4
-    assert lengths == {text: len(text) for text in lengths}
-    with pytest.raises(Exception):
-        table.refresh_column("description_length")
+    assert quality_scores(table) == EXPECTED_QUALITY_SCORES
+    # The blocking form raises on Enterprise, which is why the snippet uses a job.
+    with pytest.raises(NotImplementedError, match="refresh_column_async"):
+        table.refresh_column("quality_score")
 
 
 def test_quickstart_multimodal(db, tmp_path, monkeypatch):
     app = tmp_path / "app"
     (app / "data").mkdir(parents=True)
-    shutil.copy(IMAGE, app / "data/sir-lancelot.jpg")
+    shutil.copy(IMAGE, app / "data/sample-frame.jpg")
     monkeypatch.chdir(app)
 
     # --8<-- [start:quickstart_multimodal_bytes]
     from pathlib import Path
 
-    image_bytes = Path("data/sir-lancelot.jpg").read_bytes()
+    image_bytes = Path("data/sample-frame.jpg").read_bytes()
 
     multimodal_table = db.create_table(
-        "character_images",
+        "frame_images",
         data=[
             {
-                "id": "lancelot",
-                "description": "Portrait of Sir Lancelot",
+                "frame_id": "thumb-1",
+                "caption": "Sample frame thumbnail",
                 "image": image_bytes,
-                "vector": [0.9, 0.1, 0.5, 0.4],
+                "embedding": [0.9, 0.1, 0.5, 0.4],
             }
         ],
         mode="overwrite",
@@ -331,23 +416,21 @@ def test_quickstart_multimodal(db, tmp_path, monkeypatch):
 
 
 def test_quickstart_training(db):
-    table = create_characters(db)
+    table = create_frames(db)
+    # The real walkthrough reaches this step with motion/sharpness already
+    # added back in flatten_stats(); add them here too so this test stands
+    # on its own, without repeating the add_columns call the snippet shows.
+    flatten_stats(table)
 
     # --8<-- [start:quickstart_training]
     import torch
-    from lancedb.permutation import Permutation
+    from lancedb.streaming import StreamingDataset
 
-    table.add_columns(
-        {
-            "magic": "cast(stats.magic as float)",
-            "strength": "cast(stats.strength as float)",
-        }
-    )
-    dataset = Permutation.identity(table).select_columns(["magic", "strength"])
-    dataloader = torch.utils.data.DataLoader(dataset, batch_size=1024, shuffle=True)
+    dataset = StreamingDataset(table, columns=["motion", "sharpness"], shuffle_seed=42)
+    dataloader = torch.utils.data.DataLoader(dataset, batch_size=1024, num_workers=0)
     # --8<-- [end:quickstart_training]
     batches = list(dataloader)
     assert len(batches) == 1
-    assert set(batches[0]) == {"magic", "strength"}
+    assert set(batches[0]) == {"motion", "sharpness"}
     assert all(isinstance(value, torch.Tensor) for value in batches[0].values())
-    assert sorted(batches[0]["magic"].tolist()) == [1.0, 1.0, 5.0, 5.0]
+    assert sorted(batches[0]["motion"].tolist()) == [2.0, 3.0, 5.0, 5.0]

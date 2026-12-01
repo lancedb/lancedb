@@ -28,6 +28,7 @@ import {
   RecordBatchStreamWriter,
   Schema,
   Struct,
+  TimeUnit,
   Timestamp,
   Type,
   Utf8,
@@ -61,6 +62,7 @@ import {
 import { inferSchema } from "./schema";
 
 export * from "apache-arrow";
+export type { Data as ArrowData } from "apache-arrow";
 export type SchemaLike =
   | Schema
   | {
@@ -375,6 +377,7 @@ export class MakeArrowTableOptions {
  *  - bigint => Int64
  *  - String => Utf8
  *  - Buffer => Binary
+ *  - Date => Timestamp (millisecond)
  *  - Record<String, any> => Struct
  *  - Array<any> => List
  * @example
@@ -456,14 +459,29 @@ export function makeArrowTable(
 
   if (schema !== undefined) {
     // Validate blob values up front and give every one the full
-    // `{ data, uri }` shape, so inference sees the same struct whether a row
+    // storage shape, so inference sees the same struct whether a row
     // passed bytes, a URI, or a partial struct.
-    data = mapBlobInputs(data, schema, (value, field, row) => {
+    data = mapBlobInputs(data, schema, (value, field, row, storageField) => {
       if (value === undefined) {
         return value;
       }
       try {
-        return coerceBlobValue(value);
+        const normalized = coerceBlobValue(value, storageField);
+        if (
+          normalized === null ||
+          !(storageField.type instanceof Struct) ||
+          storageField.type.children.length === 2
+        ) {
+          return normalized;
+        }
+        // Keep even unused range children during schema inference. Otherwise
+        // creating a range-capable table with inline data would lose them.
+        return Object.fromEntries(
+          storageField.type.children.map((child) => [
+            child.name,
+            normalized[child.name as keyof typeof normalized] ?? null,
+          ]),
+        );
       } catch (e) {
         throw new Error(
           `Invalid value for blob field ${field} at row ${row}: ${(e as Error).message}`,
@@ -533,7 +551,12 @@ function containsBlobField(field: Field): boolean {
   );
 }
 
-type BlobInputVisitor = (value: unknown, field: string, row: number) => unknown;
+type BlobInputVisitor = (
+  value: unknown,
+  field: string,
+  row: number,
+  storageField: Field,
+) => unknown;
 
 /**
  * Calls `visit` on every value that lands in a blob column of `schema`,
@@ -592,7 +615,7 @@ function mapBlobField(
   visit: BlobInputVisitor,
 ): unknown {
   if (isBlobField(field)) {
-    return visit(value, label, row);
+    return visit(value, label, row, field);
   }
   if (field.type instanceof Struct && isObject(value)) {
     return mapBlobFields(value, field.type.children, `${label}.`, row, visit);
@@ -697,11 +720,11 @@ function transposeData(
   const valuesPath = [...path, field.name];
   if (isBlobField(field) && field.type instanceof Struct) {
     const blobRows = data.map((datum) =>
-      coerceBlobValue(valueAtPath(datum, valuesPath)),
+      coerceBlobValue(valueAtPath(datum, valuesPath), field),
     );
     const childVectors = field.type.children.map((child) => {
       const values = blobRows.map((row) =>
-        row == null ? null : (row[child.name as "data" | "uri"] ?? null),
+        row == null ? null : (row[child.name as keyof typeof row] ?? null),
       );
       return makeVector(values, child.type, undefined, child.nullable);
     });
@@ -824,6 +847,115 @@ function makeListVector(lists: unknown[][]): Vector<unknown> {
   return listBuilder.finish().toVector();
 }
 
+/** True for Timestamp(ms) and for a list, at any depth, of Timestamp(ms). */
+function holdsMillisecondTimestamps(type: DataType): boolean {
+  if (DataType.isTimestamp(type)) {
+    return type.unit === TimeUnit.MILLISECOND;
+  }
+  return isList(type) && holdsMillisecondTimestamps(type.children[0].type);
+}
+
+/**
+ * Build a Timestamp(ms) vector by writing the 64-bit values directly.
+ *
+ * Arrow 15 rounds the high 32 bits of a negative timestamp toward zero, so a
+ * date before 1970 comes back 2^32 ms (about 49.7 days) late.  The bytes
+ * written here are the same in every supported Arrow version.
+ *
+ * Returns undefined when a value is not a Date, an integer or a bigint, so
+ * the caller can leave those inputs to Arrow as before.
+ */
+function makeSignedTimestampVector(
+  values: unknown[],
+  type: DataType,
+): Vector | undefined {
+  const millis = new BigInt64Array(values.length);
+  const validity: boolean[] = [];
+  for (const [i, value] of values.entries()) {
+    if (value === null || value === undefined) {
+      validity.push(false);
+      continue;
+    }
+    if (value instanceof Date) {
+      const time = value.getTime();
+      if (Number.isNaN(time)) {
+        // Arrow 15 would store 1970-01-01; newer versions throw a BigInt
+        // conversion error that does not name the cause.
+        throw new Error("Cannot store an Invalid Date in a timestamp column");
+      }
+      millis[i] = BigInt(time);
+    } else if (typeof value === "bigint") {
+      millis[i] = value;
+    } else if (typeof value === "number" && Number.isInteger(value)) {
+      millis[i] = BigInt(value);
+    } else {
+      return undefined;
+    }
+    validity.push(true);
+  }
+  const nullCount = validity.filter((valid) => !valid).length;
+  return arrowMakeVector(
+    makeData({
+      type: type as Timestamp,
+      length: values.length,
+      nullCount,
+      nullBitmap: nullCount > 0 ? arrowUtil.packBools(validity) : undefined,
+      // Arrow 15 and 16 type this buffer as Int32Array; same bytes.
+      data: millis as unknown as Timestamp["TArray"],
+    }),
+  );
+}
+
+/**
+ * Build a list of Timestamp(ms) so its items go through
+ * `makeSignedTimestampVector`; Arrow's own list builder would skip it.
+ *
+ * Returns undefined when a list is neither an array nor a typed array, so
+ * the caller can leave those inputs to Arrow as before.
+ */
+function makeTimestampListVector(
+  values: unknown[],
+  type: List,
+): Vector | undefined {
+  const childField = type.children[0];
+  const flattened: unknown[] = [];
+  const validity: boolean[] = [];
+  const offsets: number[] = [0];
+  for (const value of values) {
+    if (value === null || value === undefined) {
+      validity.push(false);
+    } else if (Array.isArray(value)) {
+      validity.push(true);
+      for (const item of value) flattened.push(item);
+    } else if (ArrayBuffer.isView(value) && !(value instanceof DataView)) {
+      validity.push(true);
+      for (const item of value as unknown as Iterable<unknown>) {
+        flattened.push(item);
+      }
+    } else {
+      return undefined;
+    }
+    offsets.push(flattened.length);
+  }
+  const child = makeVector(
+    flattened,
+    childField.type,
+    undefined,
+    childField.nullable,
+  );
+  const nullCount = validity.filter((valid) => !valid).length;
+  return arrowMakeVector(
+    makeData({
+      type,
+      length: values.length,
+      nullCount,
+      nullBitmap: nullCount > 0 ? arrowUtil.packBools(validity) : undefined,
+      valueOffsets: Int32Array.from(offsets),
+      child: child.data[0],
+    }),
+  );
+}
+
 /** Helper function to convert an Array of JS values to an Arrow Vector */
 function makeVector(
   values: unknown[],
@@ -850,6 +982,15 @@ function makeVector(
           nullBitmap,
         });
         return arrowMakeVector(data);
+      }
+    }
+
+    if (holdsMillisecondTimestamps(type)) {
+      const vector = isList(type)
+        ? makeTimestampListVector(values, type)
+        : makeSignedTimestampVector(values, type);
+      if (vector !== undefined) {
+        return vector;
       }
     }
 
@@ -1365,7 +1506,9 @@ export async function fromBufferToRecordBatch(
 export async function fromRecordBatchToBuffer(
   batch: RecordBatch,
 ): Promise<Buffer> {
-  const writer = new RecordBatchFileWriter().writeAll([batch]);
+  // Arrow writers require data types from their own library instance.
+  const table = sanitizeTable({ schema: batch.schema, batches: [batch] });
+  const writer = new RecordBatchFileWriter().writeAll(table);
   return Buffer.from(await writer.toUint8Array());
 }
 
@@ -1611,6 +1754,22 @@ interface JsonField {
   metadata: Map<string, string>;
 }
 
+// Lance spells time units as "s", "ms", "us" and "ns", not as arrow's
+// numeric `TimeUnit` enum values.
+function timeUnitToJson(unit: TimeUnit): string {
+  switch (unit) {
+    case TimeUnit.SECOND:
+      return "s";
+    case TimeUnit.MILLISECOND:
+      return "ms";
+    case TimeUnit.MICROSECOND:
+      return "us";
+    case TimeUnit.NANOSECOND:
+      return "ns";
+  }
+  throw new Error(`Unsupported time unit: ${unit}`);
+}
+
 // Matches format of https://github.com/lancedb/lance/blob/main/rust/lance/src/arrow/json.rs
 export function dataTypeToJson(dataType: DataType): JsonDataType {
   switch (dataType.typeId) {
@@ -1694,7 +1853,7 @@ export function dataTypeToJson(dataType: DataType): JsonDataType {
       const timestamp = dataType as Timestamp;
       const timezone = timestamp.timezone || "-";
       return {
-        type: `timestamp:${timestamp.unit}:${timezone}`,
+        type: `timestamp:${timeUnitToJson(timestamp.unit)}:${timezone}`,
       };
     }
     case Type.Decimal: {
@@ -1705,7 +1864,7 @@ export function dataTypeToJson(dataType: DataType): JsonDataType {
     }
     case Type.Duration: {
       const duration = dataType as Duration;
-      return { type: `duration:${duration.unit}` };
+      return { type: `duration:${timeUnitToJson(duration.unit)}` };
     }
     case Type.FixedSizeBinary: {
       const byteWidth = (dataType as FixedSizeBinary).byteWidth;
