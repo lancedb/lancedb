@@ -1634,3 +1634,53 @@ def test_watsonx_reranker(tmp_path):
     table, schema = get_test_table(tmp_path)
     reranker = WatsonxReranker()
     _run_test_reranker(reranker, table, "single player experience", None, schema)
+
+
+@pytest.mark.parametrize(
+    ("texts", "expected_ids"),
+    [
+        (["first document", None, "last document"], [2, 0]),
+        ([None, None, None], []),
+    ],
+)
+def test_watsonx_reranker_nullable_documents(tmp_path, mocker, texts, expected_ids):
+    table = lancedb.connect(tmp_path).create_table(
+        "documents",
+        pa.table(
+            {
+                "id": [0, 1, 2],
+                "text": pa.array(texts, type=pa.string()),
+                "vector": pa.array(
+                    [[0.0, 0.0], [0.5, 0.0], [1.0, 0.0]],
+                    type=pa.list_(pa.float32(), 2),
+                ),
+            }
+        ),
+    )
+    reranker = WatsonxReranker(top_n=2, return_score="all")
+    reranker._client = mocker.Mock()
+
+    def generate(*, inputs, **kwargs):
+        assert inputs == ["first document", "last document"]
+        return {"results": [{"index": 1, "score": 0.9}, {"index": 0, "score": 0.7}]}
+
+    reranker._client.generate.side_effect = generate
+    result = (
+        table.search([0.0, 0.0])
+        .limit(3)
+        .rerank(reranker, query_string="Which document is last?")
+        .to_arrow()
+    )
+
+    assert result["id"].to_pylist() == expected_ids
+    assert result.schema.field("_relevance_score").type == pa.float32()
+    assert "_distance" in result.column_names
+    if expected_ids:
+        assert result["_relevance_score"].to_pylist() == pytest.approx([0.9, 0.7])
+        reranker._client.generate.assert_called_once_with(
+            query="Which document is last?",
+            inputs=["first document", "last document"],
+            params=reranker._build_params(),
+        )
+    else:
+        reranker._client.generate.assert_not_called()
