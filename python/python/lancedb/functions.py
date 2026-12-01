@@ -784,9 +784,8 @@ class FunctionVersion(_RemoteValue):
     unknown fields inside the open ``image.descriptor`` mapping remain
     available.
 
-    ``name`` and ``namespace_path`` are the Function's parts, as a
-    [SecretReference][lancedb.functions.SecretReference] carries a Secret's;
-    they are what [get_function][lancedb.db.DBConnection.get_function] takes.
+    ``name`` and ``namespace_path`` identify the Function. Pass them to
+    [get_function][lancedb.db.DBConnection.get_function] to look up the Function.
     An empty ``namespace_path`` is the root namespace.
 
     ``source_digest`` identifies the registered source artifact, independently
