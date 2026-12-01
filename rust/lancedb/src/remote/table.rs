@@ -20609,7 +20609,7 @@ mod tests {
                         MIN_READ_VERSION_HEADER,
                     ] {
                         assert!(
-                            !request.headers().contains_key(header),
+                            !request.headers().contains_key(&header),
                             "unexpected {header}"
                         );
                     }
