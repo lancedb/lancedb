@@ -3,12 +3,16 @@
 
 //! Namespace-based database implementation that delegates table management to lance-namespace
 
+use lance_datafusion::utils::StreamingWriteSource;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
-use lance_io::object_store::{ObjectStoreParams, StorageOptionsAccessor};
+use lance_io::object_store::{
+    LanceNamespaceStorageOptionsProvider, ObjectStoreParams, StorageOptionsAccessor,
+    StorageOptionsProvider,
+};
 use lance_namespace::{
     LanceNamespace,
     error::{ErrorCode, NamespaceError},
@@ -23,13 +27,12 @@ use lance_namespace_impls::ConnectBuilder;
 use lance_table::io::commit::CommitHandler;
 use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
 
-use crate::blob::{ensure_blob_storage_version, has_blob_columns};
-use crate::connection::NamespaceClientPushdownOperation;
-use crate::database::ReadConsistency;
-use crate::database::listing::{
-    NewTableConfig, OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS, OPT_NEW_TABLE_STORAGE_VERSION,
-    OPT_NEW_TABLE_V2_MANIFEST_PATHS,
+use crate::blob::ensure_blob_storage_version;
+use crate::connection::{
+    LayeredStorageOptionsProvider, NamespaceClientPushdownOperation, merge_storage_options,
 };
+use crate::database::ReadConsistency;
+use crate::database::listing::{NewTableConfig, take_request_creation_overrides};
 use crate::database::read_freshness::{
     FreshnessBaselines, ReadFreshnessContextProvider, TableFreshness,
 };
@@ -197,71 +200,29 @@ impl LanceNamespaceDatabase {
         TableFreshness::new(self.freshness_baselines.clone(), key)
     }
 
-    fn extract_storage_overrides(
-        &self,
-        request: &DbCreateTableRequest,
-    ) -> Result<(
-        Option<lance_encoding::version::LanceFileVersion>,
-        Option<bool>,
-        Option<bool>,
-    )> {
-        let storage_options = request
-            .write_options
-            .lance_write_params
-            .as_ref()
-            .and_then(|p| p.store_params.as_ref())
-            .and_then(|sp| sp.storage_options());
-
-        let storage_version_override = storage_options
-            .and_then(|opts| opts.get(OPT_NEW_TABLE_STORAGE_VERSION))
-            .map(|s| s.parse::<lance_encoding::version::LanceFileVersion>())
-            .transpose()?;
-
-        let v2_manifest_override = storage_options
-            .and_then(|opts| opts.get(OPT_NEW_TABLE_V2_MANIFEST_PATHS))
-            .map(|s| s.parse::<bool>())
-            .transpose()
-            .map_err(|_| Error::InvalidInput {
-                message: "enable_v2_manifest_paths must be a boolean".to_string(),
-            })?;
-
-        let stable_row_ids_override = storage_options
-            .and_then(|opts| opts.get(OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS))
-            .map(|s| s.parse::<bool>())
-            .transpose()
-            .map_err(|_| Error::InvalidInput {
-                message: "enable_stable_row_ids must be a boolean".to_string(),
-            })?;
-
-        Ok((
-            storage_version_override,
-            v2_manifest_override,
-            stable_row_ids_override,
-        ))
-    }
-
     fn apply_new_table_config(
         &self,
         params: &mut lance::dataset::WriteParams,
         request: &DbCreateTableRequest,
     ) -> Result<()> {
-        let (storage_version_override, v2_manifest_override, stable_row_ids_override) =
-            self.extract_storage_overrides(request)?;
+        let overrides = take_request_creation_overrides(params)?;
 
-        params.data_storage_version = storage_version_override
+        params.data_storage_version = overrides
+            .data_storage_version
             .or(params.data_storage_version)
             .or(self.new_table_config.data_storage_version);
 
-        if let Some(enable_v2_manifest_paths) =
-            v2_manifest_override.or(self.new_table_config.enable_v2_manifest_paths)
+        if let Some(enable_v2_manifest_paths) = overrides
+            .enable_v2_manifest_paths
+            .or(self.new_table_config.enable_v2_manifest_paths)
         {
             params.enable_v2_manifest_paths = enable_v2_manifest_paths;
         }
 
         let data_schema = request.data.schema();
-        if let Some(enable_stable_row_ids) = stable_row_ids_override
+        if let Some(enable_stable_row_ids) = overrides
+            .enable_stable_row_ids
             .or(self.new_table_config.enable_stable_row_ids)
-            .or(has_blob_columns(data_schema.as_ref()).then_some(true))
         {
             params.enable_stable_row_ids = enable_stable_row_ids;
         }
@@ -295,11 +256,11 @@ impl Database for LanceNamespaceDatabase {
     }
 
     async fn read_consistency(&self) -> Result<ReadConsistency> {
-        if let Some(read_consistency_inverval) = self.read_consistency_interval {
-            if read_consistency_inverval.is_zero() {
+        if let Some(interval) = self.read_consistency_interval {
+            if interval.is_zero() {
                 Ok(ReadConsistency::Strong)
             } else {
-                Ok(ReadConsistency::Eventual(read_consistency_inverval))
+                Ok(ReadConsistency::Eventual(interval))
             }
         } else {
             Ok(ReadConsistency::Manual)
@@ -332,16 +293,44 @@ impl Database for LanceNamespaceDatabase {
     }
 
     async fn table_names(&self, request: TableNamesRequest) -> Result<Vec<String>> {
-        let ns_request = ListTablesRequest {
-            id: Some(request.namespace_path),
-            page_token: request.start_after,
-            limit: request.limit.map(|l| l as i32),
-            ..Default::default()
-        };
+        if request.limit == Some(0) {
+            return Ok(Vec::new());
+        }
 
-        let response = self.namespace.list_tables(ns_request).await?;
+        // Namespace tokens are opaque, and pages need not arrive in name order.
+        // Collect the listing before applying the name cursor and overall limit.
+        let mut names = Vec::new();
+        let mut page_token = None;
+        let mut seen_tokens = HashSet::new();
+        loop {
+            let response = self
+                .namespace
+                .list_tables(ListTablesRequest {
+                    id: Some(request.namespace_path.clone()),
+                    page_token,
+                    ..Default::default()
+                })
+                .await?;
+            names.extend(response.tables);
+            let Some(token) = response.page_token.filter(|token| !token.is_empty()) else {
+                break;
+            };
+            if !seen_tokens.insert(token.clone()) {
+                return Err(Error::Runtime {
+                    message: "Namespace table listing response repeated a page_token".into(),
+                });
+            }
+            page_token = Some(token);
+        }
 
-        Ok(response.tables)
+        names.sort();
+        if let Some(ref start_after) = request.start_after {
+            names.retain(|name| name > start_after);
+        }
+        if let Some(limit) = request.limit {
+            names.truncate(limit as usize);
+        }
+        Ok(names)
     }
 
     async fn list_tables(&self, request: ListTablesRequest) -> Result<ListTablesResponse> {
@@ -349,11 +338,19 @@ impl Database for LanceNamespaceDatabase {
     }
 
     async fn create_table(&self, request: DbCreateTableRequest) -> Result<Arc<dyn BaseTable>> {
+        // Refuse a bad declaration before the namespace records a table.
+        crate::table::computed_columns::ensure_declarations_are_planned(
+            &request.data.arrow_schema(),
+            self.session
+                .as_deref()
+                .and_then(lance::session::Session::datafusion_session),
+        )?;
         let mut table_id = request.namespace_path.clone();
         table_id.push(request.name.clone());
         let mut existing_table = None;
 
-        match request.mode {
+        let mut request = request;
+        match &request.mode {
             CreateTableMode::Create => {}
             CreateTableMode::Overwrite => {
                 let describe_request = DescribeTableRequest {
@@ -365,24 +362,58 @@ impl Database for LanceNamespaceDatabase {
             CreateTableMode::ExistOk(_) => {
                 let describe_request = DescribeTableRequest {
                     id: Some(table_id.clone()),
+                    check_declared: Some(true),
                     ..Default::default()
                 };
                 let describe_result = self.namespace.describe_table(describe_request).await;
-                if describe_result.is_ok() {
-                    let native_table = NativeTable::open_from_namespace(
-                        self.namespace.clone(),
-                        &request.name,
-                        request.namespace_path.clone(),
-                        None,
-                        None,
-                        self.read_consistency_interval,
-                        self.pushdown_operations.clone(),
-                        self.session.clone(),
+                // A table that was only declared has no data on storage yet, so
+                // fall through and create it instead of trying to open it.
+                let is_realized = describe_result
+                    .as_ref()
+                    .is_ok_and(|r| r.is_only_declared != Some(true));
+                if is_realized {
+                    let CreateTableMode::ExistOk(callback) =
+                        std::mem::replace(&mut request.mode, CreateTableMode::Create)
+                    else {
+                        unreachable!();
+                    };
+                    let req = OpenTableRequest {
+                        name: request.name.clone(),
+                        namespace_path: request.namespace_path.clone(),
+                        index_cache_size: None,
+                        lance_read_params: None,
+                        location: None,
+                        namespace_client: None,
+                        managed_versioning: None,
+                    };
+                    let req = (callback)(req);
+                    let table = self.open_table(req).await?;
+                    let table_schema = table.schema().await?;
+                    let table_lance_schema = lance_core::datatypes::Schema::try_from(
+                        table_schema.as_ref(),
                     )
-                    .await?
-                    .with_freshness(self.table_freshness(&request.namespace_path, &request.name));
-
-                    return Ok(Arc::new(native_table));
+                    .map_err(|e| Error::Schema {
+                        message: e.to_string(),
+                    })?;
+                    let request_lance_schema = lance_core::datatypes::Schema::try_from(
+                        request.data.arrow_schema().as_ref(),
+                    )
+                    .map_err(|e| Error::Schema {
+                        message: e.to_string(),
+                    })?;
+                    let compare_options = lance_core::datatypes::SchemaCompareOptions {
+                        compare_metadata: true,
+                        ..Default::default()
+                    };
+                    if !table_lance_schema
+                        .compare_with_options(&request_lance_schema, &compare_options)
+                    {
+                        return Err(Error::Schema {
+                            message: "Provided schema does not match existing table schema"
+                                .to_string(),
+                        });
+                    }
+                    return Ok(table);
                 }
             }
         }
@@ -419,8 +450,10 @@ impl Database for LanceNamespaceDatabase {
                         (loc, opts, response.managed_versioning)
                     }
                     Err(e)
-                        if matches!(request.mode, CreateTableMode::Create)
-                            && is_table_already_exists_namespace_error(&e) =>
+                        if matches!(
+                            request.mode,
+                            CreateTableMode::Create | CreateTableMode::ExistOk(_)
+                        ) && is_table_already_exists_namespace_error(&e) =>
                     {
                         // A declare conflict can either mean (a) the table was previously
                         // *declared* but never written (in which case we should proceed and
@@ -474,13 +507,29 @@ impl Database for LanceNamespaceDatabase {
             params.mode = WriteMode::Overwrite;
         }
 
-        // Set up storage options if provided
+        // Set up storage options if provided. Namespace options take
+        // precedence for overlapping keys, but must not discard caller-only
+        // options supplied with the create request.
+        let store_params = params
+            .store_params
+            .get_or_insert_with(ObjectStoreParams::default);
+        let caller_storage_options = store_params.storage_options().cloned().unwrap_or_default();
         if let Some(storage_opts) = initial_storage_options {
-            let store_params = params
-                .store_params
-                .get_or_insert_with(ObjectStoreParams::default);
+            merge_storage_options(store_params, storage_opts);
+        }
+        if let Some(initial_options) = store_params
+            .storage_options()
+            .cloned()
+            .filter(|options| !options.is_empty())
+        {
+            let namespace_provider: Arc<dyn StorageOptionsProvider> = Arc::new(
+                LanceNamespaceStorageOptionsProvider::new(self.namespace.clone(), table_id.clone()),
+            );
+            let provider: Arc<dyn StorageOptionsProvider> = Arc::new(
+                LayeredStorageOptionsProvider::new(caller_storage_options, namespace_provider),
+            );
             store_params.storage_options_accessor = Some(Arc::new(
-                StorageOptionsAccessor::with_static_options(storage_opts),
+                StorageOptionsAccessor::with_initial_and_provider(initial_options, provider),
             ));
         }
 
@@ -565,8 +614,12 @@ impl Database for LanceNamespaceDatabase {
         self.namespace
             .rename_table(rename_request)
             .await
-            .map_err(|e| Error::Runtime {
-                message: format!("Failed to rename table: {}", e),
+            .map_err(|e| match map_namespace_lance_error(e, cur_name) {
+                // A conflict here means the destination name is taken.
+                Error::TableAlreadyExists { .. } => Error::TableAlreadyExists {
+                    name: new_name.to_string(),
+                },
+                other => other,
             })?;
 
         Ok(())
@@ -583,9 +636,7 @@ impl Database for LanceNamespaceDatabase {
         self.namespace
             .drop_table(drop_request)
             .await
-            .map_err(|e| Error::Runtime {
-                message: format!("Failed to drop table: {}", e),
-            })?;
+            .map_err(|e| map_namespace_lance_error(e, name))?;
 
         Ok(())
     }
@@ -629,7 +680,137 @@ mod tests {
     use arrow_array::{Int32Array, RecordBatch, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use futures::TryStreamExt;
+    use lance_io::object_store::StorageOptionsAccessor;
     use tempfile::tempdir;
+
+    #[derive(Debug)]
+    struct ScriptedNamespace {
+        pages: Vec<ListTablesResponse>,
+        requests: Mutex<Vec<ListTablesRequest>>,
+    }
+
+    #[async_trait]
+    impl LanceNamespace for ScriptedNamespace {
+        fn namespace_id(&self) -> String {
+            "scripted".into()
+        }
+
+        async fn list_tables(
+            &self,
+            request: ListTablesRequest,
+        ) -> lance_core::Result<ListTablesResponse> {
+            let mut requests = self.requests.lock().unwrap();
+            let page = self.pages[requests.len()].clone();
+            requests.push(request);
+            Ok(page)
+        }
+    }
+
+    fn namespace_with_pages(
+        pages: Vec<ListTablesResponse>,
+    ) -> (LanceNamespaceDatabase, Arc<ScriptedNamespace>) {
+        let namespace = Arc::new(ScriptedNamespace {
+            pages,
+            requests: Mutex::new(Vec::new()),
+        });
+        let db = LanceNamespaceDatabase::from_namespace_client(
+            namespace.clone(),
+            "scripted".into(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            None,
+            HashSet::new(),
+        );
+        (db, namespace)
+    }
+
+    fn listing_page(names: &[&str], token: Option<&str>) -> ListTablesResponse {
+        ListTablesResponse {
+            tables: names.iter().map(|name| (*name).into()).collect(),
+            page_token: token.map(String::from),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn test_table_names_collects_namespace_pages() {
+        for namespace_path in [vec![], vec!["child".into()]] {
+            for (start_after, limit, expected) in [
+                (None, None, vec!["a", "b", "c", "d"]),
+                (Some("a".into()), Some(2), vec!["b", "c"]),
+            ] {
+                let (db, namespace) = namespace_with_pages(vec![
+                    listing_page(&["d", "b"], Some("opaque-1")),
+                    listing_page(&[], Some("opaque-2")),
+                    listing_page(&["c", "a"], None),
+                ]);
+                let names = db
+                    .table_names(TableNamesRequest {
+                        namespace_path: namespace_path.clone(),
+                        start_after,
+                        limit,
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(names, expected);
+
+                let requests = namespace.requests.lock().unwrap();
+                assert_eq!(requests.len(), 3);
+                for request in requests.iter() {
+                    assert_eq!(request.id.as_ref(), Some(&namespace_path));
+                    assert_eq!(request.limit, None);
+                }
+                assert_eq!(requests[0].page_token, None);
+                assert_eq!(requests[1].page_token.as_deref(), Some("opaque-1"));
+                assert_eq!(requests[2].page_token.as_deref(), Some("opaque-2"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn test_table_names_zero_limit_skips_namespace_request() {
+        let (db, namespace) = namespace_with_pages(vec![]);
+        assert!(
+            db.table_names(TableNamesRequest {
+                limit: Some(0),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .is_empty()
+        );
+        assert!(namespace.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn test_table_names_stops_on_empty_namespace_token() {
+        let (db, namespace) = namespace_with_pages(vec![listing_page(&["a"], Some(""))]);
+        assert_eq!(
+            db.table_names(TableNamesRequest::default()).await.unwrap(),
+            vec!["a"]
+        );
+        assert_eq!(namespace.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn test_table_names_rejects_namespace_token_cycle() {
+        let (db, namespace) = namespace_with_pages(vec![
+            listing_page(&["a"], Some("one")),
+            listing_page(&["b"], Some("two")),
+            listing_page(&["c"], Some("one")),
+        ]);
+        let error = db
+            .table_names(TableNamesRequest::default())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("repeated a page_token"));
+        assert_eq!(namespace.requests.lock().unwrap().len(), 3);
+    }
 
     /// Helper function to create test data
     fn create_test_data() -> RecordBatch {
@@ -642,6 +823,146 @@ mod tests {
         let name_array = StringArray::from(vec!["Alice", "Bob", "Charlie", "David", "Eve"]);
 
         RecordBatch::try_new(schema, vec![Arc::new(id_array), Arc::new(name_array)]).unwrap()
+    }
+
+    /// The shared parse-and-sanitize boundary is wired into this path: the
+    /// request-level creation key must act as an override (the strip itself
+    /// is covered by the listing tests).
+    #[tokio::test]
+    async fn request_level_creation_keys_are_taken_as_overrides() {
+        use crate::database::listing::OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS;
+
+        let tmp_dir = tempdir().unwrap();
+        let mut properties = HashMap::new();
+        properties.insert(
+            "root".to_string(),
+            tmp_dir.path().to_str().unwrap().to_string(),
+        );
+        let db = connect_namespace("dir", properties)
+            .execute()
+            .await
+            .unwrap();
+
+        let store_params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                HashMap::from([(
+                    OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS.to_string(),
+                    "true".to_string(),
+                )]),
+            ))),
+            ..Default::default()
+        };
+        let table = db
+            .create_table("t", create_test_data())
+            .write_options(crate::table::WriteOptions {
+                lance_write_params: Some(lance::dataset::WriteParams {
+                    store_params: Some(store_params),
+                    ..Default::default()
+                }),
+            })
+            .execute()
+            .await
+            .unwrap();
+        let native = table.as_native().unwrap();
+        assert!(
+            native
+                .dataset
+                .get()
+                .await
+                .unwrap()
+                .manifest
+                .uses_stable_row_ids(),
+            "the creation key must be honored as an override"
+        );
+
+        let table = db.open_table("t").execute().await.unwrap();
+        let rows: usize = table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .iter()
+            .map(|b| b.num_rows())
+            .sum();
+        assert_eq!(rows, 5);
+    }
+
+    /// Sanitation on this path: apply must strip the creation keys from the
+    /// store options while genuine options and the provider survive.
+    #[tokio::test]
+    async fn apply_new_table_config_sanitizes_request_store_options() {
+        use crate::database::listing::OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS;
+        use lance_io::object_store::StorageOptionsProvider;
+
+        #[derive(Debug)]
+        struct EmptyProvider;
+
+        #[async_trait::async_trait]
+        impl StorageOptionsProvider for EmptyProvider {
+            async fn fetch_storage_options(
+                &self,
+            ) -> lance_core::Result<Option<HashMap<String, String>>> {
+                Ok(Some(HashMap::new()))
+            }
+
+            fn provider_id(&self) -> String {
+                "empty-test-provider".into()
+            }
+        }
+
+        let tmp_dir = tempdir().unwrap();
+        let mut properties = HashMap::new();
+        properties.insert(
+            "root".to_string(),
+            tmp_dir.path().to_str().unwrap().to_string(),
+        );
+        let db = LanceNamespaceDatabase::connect_with_new_table_config(
+            "dir",
+            properties,
+            HashMap::new(),
+            None,
+            None,
+            HashSet::new(),
+            NewTableConfig::default(),
+        )
+        .await
+        .unwrap();
+
+        let request = DbCreateTableRequest::new("t".to_string(), Box::new(create_test_data()));
+        let mut params = lance::dataset::WriteParams {
+            store_params: Some(ObjectStoreParams {
+                storage_options_accessor: Some(Arc::new(
+                    StorageOptionsAccessor::with_initial_and_provider(
+                        HashMap::from([
+                            ("region".to_string(), "us-west-2".to_string()),
+                            (
+                                OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS.to_string(),
+                                "true".to_string(),
+                            ),
+                        ]),
+                        Arc::new(EmptyProvider),
+                    ),
+                )),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        db.apply_new_table_config(&mut params, &request).unwrap();
+
+        assert!(params.enable_stable_row_ids);
+        let store_params = params.store_params.unwrap();
+        let options = store_params.storage_options().cloned().unwrap();
+        assert!(!options.contains_key(OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS));
+        assert_eq!(options.get("region").map(String::as_str), Some("us-west-2"));
+        assert!(
+            store_params
+                .storage_options_accessor
+                .unwrap()
+                .has_provider()
+        );
     }
 
     #[tokio::test]
@@ -1121,6 +1442,347 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_namespace_create_table_exist_ok_mismatched_schema_and_callback() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let tmp_dir = tempdir().unwrap();
+        let mut properties = HashMap::new();
+        properties.insert(
+            "root".to_string(),
+            tmp_dir.path().to_str().unwrap().to_string(),
+        );
+
+        let conn = connect_namespace("dir", properties)
+            .execute()
+            .await
+            .expect("Failed to connect to namespace");
+
+        conn.create_table("exist_ok_schema_test", create_test_data())
+            .execute()
+            .await
+            .expect("Failed to create table");
+
+        // Create a second table with the same schema and a distinct row so we verify
+        // that the handle returned by the ExistOk callback is actually used.
+        let alt_schema = create_test_data().schema();
+        let alt_batch = RecordBatch::try_new(
+            alt_schema,
+            vec![
+                Arc::new(Int32Array::from(vec![99])),
+                Arc::new(StringArray::from(vec!["Alt"])),
+            ],
+        )
+        .unwrap();
+        let alt_table = conn
+            .create_table("exist_ok_alt_table", alt_batch)
+            .execute()
+            .await
+            .expect("Failed to create alt table");
+        let alt_uri = conn
+            .open_table("exist_ok_alt_table")
+            .execute()
+            .await
+            .unwrap()
+            .uri()
+            .await
+            .unwrap();
+        assert_eq!(
+            alt_table.uri().await.unwrap().trim_start_matches("file://"),
+            alt_uri.trim_start_matches("file://")
+        );
+
+        // Matching schema should succeed and return the callback-selected table
+        let callback_called = Arc::new(AtomicBool::new(false));
+        let callback_flag = callback_called.clone();
+        let table = conn
+            .create_table("exist_ok_schema_test", create_test_data())
+            .mode(CreateTableMode::exist_ok(move |mut req| {
+                callback_flag.store(true, Ordering::SeqCst);
+                req.name = "exist_ok_alt_table".to_string();
+                req
+            }))
+            .execute()
+            .await
+            .expect("Expected matching schema exist_ok to succeed");
+        assert!(callback_called.load(Ordering::SeqCst));
+        assert_eq!(table.name(), "exist_ok_alt_table");
+        assert_eq!(table.uri().await.unwrap(), alt_uri);
+        assert_eq!(table.count_rows(None).await.unwrap(), 1);
+        assert_eq!(table.version().await.unwrap(), 1);
+        let rows = table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            rows[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values(),
+            &[99]
+        );
+
+        // Mismatched schema via create_table should return Error::Schema
+        let mismatched_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, false),
+        ]));
+        let mismatched_batch = RecordBatch::try_new(
+            mismatched_schema.clone(),
+            vec![
+                Arc::new(arrow_array::Int64Array::from(vec![1])),
+                Arc::new(StringArray::from(vec!["Alice"])),
+            ],
+        )
+        .unwrap();
+        let err = conn
+            .create_table("exist_ok_schema_test", mismatched_batch)
+            .mode(CreateTableMode::exist_ok(|req| req))
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::Schema { ref message } if message == "Provided schema does not match existing table schema"
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        // Mismatched schema via create_empty_table should also return Error::Schema
+        let err_empty = conn
+            .create_empty_table("exist_ok_schema_test", mismatched_schema)
+            .mode(CreateTableMode::exist_ok(|req| req))
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_empty,
+                Error::Schema { ref message } if message == "Provided schema does not match existing table schema"
+            ),
+            "unexpected error: {err_empty:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_namespace_create_table_exist_ok_fixed_size_list_persistence_rules() {
+        use arrow_array::{FixedSizeListArray, Float32Array, Float64Array};
+
+        let tmp_dir = tempdir().unwrap();
+        let mut properties = HashMap::new();
+        properties.insert(
+            "root".to_string(),
+            tmp_dir.path().to_str().unwrap().to_string(),
+        );
+
+        let conn = connect_namespace("dir", properties)
+            .execute()
+            .await
+            .expect("Failed to connect to namespace");
+
+        conn.create_namespace(CreateNamespaceRequest {
+            id: Some(vec!["test_ns".into()]),
+            ..Default::default()
+        })
+        .await
+        .expect("Failed to create child namespace");
+
+        let make_f32_batch = |id_val: i32, coords: [f32; 2]| {
+            let coord_field = Arc::new(Field::new("coordinate", DataType::Float32, false));
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new(
+                    "vec",
+                    DataType::FixedSizeList(coord_field.clone(), 2),
+                    false,
+                ),
+            ]));
+            let values = Float32Array::from(coords.to_vec());
+            let vec_array =
+                FixedSizeListArray::try_new(coord_field, 2, Arc::new(values), None).unwrap();
+            RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(Int32Array::from(vec![id_val])),
+                    Arc::new(vec_array),
+                ],
+            )
+            .unwrap()
+        };
+
+        let created = conn
+            .create_table("fsl_table", make_f32_batch(1, [1.0, 2.0]))
+            .namespace(vec!["test_ns".into()])
+            .execute()
+            .await
+            .expect("Failed to create initial fixed-size-list table");
+        let expected_uri = created.uri().await.unwrap();
+        let expected_version = created.version().await.unwrap();
+
+        // Confirm Lance reopened the FixedSizeList child with normalized name/nullability.
+        let reopened_schema = created.schema().await.unwrap();
+        let DataType::FixedSizeList(reopened_child, 2) =
+            reopened_schema.field_with_name("vec").unwrap().data_type()
+        else {
+            panic!("expected FixedSizeList");
+        };
+        assert_eq!(reopened_child.name(), "item");
+        assert!(reopened_child.is_nullable());
+
+        // Retrying exist_ok with the original non-nullable "coordinate" declaration must succeed
+        // and preserve the selected handle's URI, rows, and version.
+        let retried = conn
+            .create_table("fsl_table", make_f32_batch(2, [3.0, 4.0]))
+            .namespace(vec!["test_ns".into()])
+            .mode(CreateTableMode::exist_ok(|req| req))
+            .execute()
+            .await
+            .expect("Expected exist_ok retry with original FixedSizeList declaration to succeed");
+        assert_eq!(retried.uri().await.unwrap(), expected_uri);
+        assert_eq!(retried.version().await.unwrap(), expected_version);
+        assert_eq!(retried.count_rows(None).await.unwrap(), 1);
+        let rows = retried
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            rows[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values(),
+            &[1]
+        );
+
+        // Materially different element type (Float64 vs Float32) must still be rejected.
+        let coord_f64 = Arc::new(Field::new("coordinate", DataType::Float64, false));
+        let f64_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("vec", DataType::FixedSizeList(coord_f64.clone(), 2), false),
+        ]));
+        let f64_values = Float64Array::from(vec![1.0, 2.0]);
+        let f64_vec =
+            FixedSizeListArray::try_new(coord_f64, 2, Arc::new(f64_values), None).unwrap();
+        let f64_batch = RecordBatch::try_new(
+            f64_schema,
+            vec![Arc::new(Int32Array::from(vec![2])), Arc::new(f64_vec)],
+        )
+        .unwrap();
+
+        let err = conn
+            .create_table("fsl_table", f64_batch)
+            .namespace(vec!["test_ns".into()])
+            .mode(CreateTableMode::exist_ok(|req| req))
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::Schema { ref message } if message == "Provided schema does not match existing table schema"
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_namespace_create_table_exist_ok_embedding_metadata_mismatch() {
+        let tmp_dir = tempdir().unwrap();
+        let mut properties = HashMap::new();
+        properties.insert(
+            "root".to_string(),
+            tmp_dir.path().to_str().unwrap().to_string(),
+        );
+
+        let conn = connect_namespace("dir", properties)
+            .execute()
+            .await
+            .expect("Failed to connect to namespace");
+
+        conn.create_namespace(CreateNamespaceRequest {
+            id: Some(vec!["test_ns".into()]),
+            ..Default::default()
+        })
+        .await
+        .expect("Failed to create child namespace");
+
+        let make_batch = |id_val: i32, axis: i32| {
+            let embedding_meta = serde_json::json!([{
+                "source_column": "name",
+                "vector_column": "vector",
+                "name": "test_embedder",
+                "model": { "axis": axis }
+            }]);
+            let schema = Arc::new(
+                Schema::new(vec![
+                    Field::new("id", DataType::Int32, false),
+                    Field::new("name", DataType::Utf8, false),
+                ])
+                .with_metadata(HashMap::from([(
+                    "embedding_functions".to_string(),
+                    embedding_meta.to_string(),
+                )])),
+            );
+            RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(Int32Array::from(vec![id_val])),
+                    Arc::new(StringArray::from(vec!["Alice"])),
+                ],
+            )
+            .unwrap()
+        };
+
+        let created = conn
+            .create_table("embed_table", make_batch(1, 0))
+            .namespace(vec!["test_ns".into()])
+            .execute()
+            .await
+            .expect("Failed to create table with embedding metadata");
+        let expected_uri = created.uri().await.unwrap();
+        let expected_version = created.version().await.unwrap();
+
+        // Retrying exist_ok with the original embedding configuration should reopen the selected table.
+        let reopened = conn
+            .create_table("embed_table", make_batch(2, 0))
+            .namespace(vec!["test_ns".into()])
+            .mode(CreateTableMode::exist_ok(|req| req))
+            .execute()
+            .await
+            .expect("Expected exist_ok retry with matching embedding metadata to succeed");
+        assert_eq!(reopened.uri().await.unwrap(), expected_uri);
+        assert_eq!(reopened.version().await.unwrap(), expected_version);
+        assert_eq!(reopened.count_rows(None).await.unwrap(), 1);
+
+        // Changing only the embedding configuration must be rejected as a schema mismatch.
+        let err = conn
+            .create_table("embed_table", make_batch(2, 1))
+            .namespace(vec!["test_ns".into()])
+            .mode(CreateTableMode::exist_ok(|req| req))
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::Schema { ref message } if message == "Provided schema does not match existing table schema"
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_namespace_create_multiple_tables() {
         // Setup: Create a temporary directory for the namespace
         let tmp_dir = tempdir().unwrap();
@@ -1399,9 +2061,131 @@ mod tests {
             .expect("Failed to list tables");
         assert!(!table_names_after.contains(&"drop_test".to_string()));
 
+        let error = conn
+            .drop_table("drop_test", &["test_ns".into()])
+            .await
+            .expect_err("dropping a missing table should fail");
+        assert!(
+            matches!(error, Error::TableNotFound { ref name, .. } if name == "drop_test"),
+            "expected TableNotFound, got: {error:?}"
+        );
+
         // Verify: Cannot open dropped table
         let open_result = conn.open_table("drop_test").execute().await;
         assert!(open_result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_namespace_rename_missing_table_returns_not_found() {
+        let tmp_dir = tempdir().unwrap();
+        let mut properties = HashMap::new();
+        properties.insert(
+            "root".to_string(),
+            tmp_dir.path().to_str().unwrap().to_string(),
+        );
+        let conn = connect_namespace("dir", properties)
+            .execute()
+            .await
+            .expect("Failed to connect to namespace");
+
+        conn.create_namespace(CreateNamespaceRequest {
+            id: Some(vec!["test_ns".into()]),
+            ..Default::default()
+        })
+        .await
+        .expect("Failed to create namespace");
+
+        let error = conn
+            .rename_table(
+                "missing",
+                "renamed",
+                &["test_ns".into()],
+                &["test_ns".into()],
+            )
+            .await
+            .expect_err("renaming a missing table should fail");
+        assert!(
+            matches!(error, Error::TableNotFound { ref name, .. } if name == "missing"),
+            "expected TableNotFound, got: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_namespace_rename_to_existing_table_returns_already_exists() {
+        let tmp_dir = tempdir().unwrap();
+        let mut properties = HashMap::new();
+        properties.insert(
+            "root".to_string(),
+            tmp_dir.path().to_str().unwrap().to_string(),
+        );
+        let conn = connect_namespace("dir", properties)
+            .execute()
+            .await
+            .expect("Failed to connect to namespace");
+
+        conn.create_namespace(CreateNamespaceRequest {
+            id: Some(vec!["test_ns".into()]),
+            ..Default::default()
+        })
+        .await
+        .expect("Failed to create namespace");
+
+        for name in ["source", "taken"] {
+            conn.create_table(name, create_test_data())
+                .namespace(vec!["test_ns".into()])
+                .execute()
+                .await
+                .expect("Failed to create table");
+        }
+
+        let error = conn
+            .rename_table("source", "taken", &["test_ns".into()], &["test_ns".into()])
+            .await
+            .expect_err("renaming onto an existing table should fail");
+        assert!(
+            matches!(error, Error::TableAlreadyExists { ref name } if name == "taken"),
+            "expected TableAlreadyExists for the destination, got: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_namespace_create_table_exist_ok_after_declare_only() {
+        let tmp_dir = tempdir().unwrap();
+        let mut properties = HashMap::new();
+        properties.insert(
+            "root".to_string(),
+            tmp_dir.path().to_str().unwrap().to_string(),
+        );
+        let conn = connect_namespace("dir", properties)
+            .execute()
+            .await
+            .expect("Failed to connect to namespace");
+
+        conn.create_namespace(CreateNamespaceRequest {
+            id: Some(vec!["test_ns".into()]),
+            ..Default::default()
+        })
+        .await
+        .expect("Failed to create namespace");
+
+        // Declared but never written to storage.
+        let namespace_client = conn.namespace_client().await.unwrap();
+        namespace_client
+            .declare_table(DeclareTableRequest {
+                id: Some(vec!["test_ns".into(), "declared_only".into()]),
+                ..Default::default()
+            })
+            .await
+            .expect("Failed to declare table");
+
+        let table = conn
+            .create_table("declared_only", create_test_data())
+            .namespace(vec!["test_ns".into()])
+            .mode(CreateTableMode::exist_ok(|req| req))
+            .execute()
+            .await
+            .expect("exist_ok should create a table that was only declared");
+        assert_eq!(table.count_rows(None).await.unwrap(), 5);
     }
 
     #[tokio::test]

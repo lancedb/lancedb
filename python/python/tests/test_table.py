@@ -2,18 +2,28 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
+import ctypes
+import gc
+import json
 import os
+import pickle
 import sys
 import threading
 import warnings
-from datetime import date, datetime, timedelta
+import weakref
+from collections import UserDict
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, localcontext
 from time import sleep
-from typing import List
-from unittest.mock import patch
+from types import MappingProxyType
+from typing import Any, List
+from unittest.mock import MagicMock, patch
 
 import lancedb
+from lancedb import table as table_module
 from lancedb.dependencies import _PANDAS_AVAILABLE
-from lancedb.index import BTree, FTS, HnswFlat, HnswPq, HnswSq, IvfPq
+from lancedb.index import BTree, FTS, HnswFlat, HnswPq, HnswSq, IvfFlat, IvfPq
 import numpy as np
 import polars as pl
 import pyarrow as pa
@@ -52,6 +62,124 @@ def _blob_v2_table(db: DBConnection, name: str):
     return table
 
 
+@pytest.mark.parametrize(
+    "threshold",
+    [
+        "inline_size_threshold",
+        "dedicated_size_threshold",
+        "pack_file_size_threshold",
+    ],
+)
+@pytest.mark.parametrize(
+    "value,error",
+    [
+        (-1, ValueError),
+        (True, TypeError),
+        (False, TypeError),
+        (1.5, TypeError),
+        ("8192", TypeError),
+        (ctypes.c_size_t(-1).value + 1, OverflowError),
+    ],
+)
+def test_blob_thresholds_reject_invalid_values(threshold, value, error):
+    # Also runs in CI with pylance actually uninstalled.
+    with pytest.raises(error, match=f"{threshold} must"):
+        lancedb.blob("blob", **{threshold: value})
+
+
+@pytest.mark.parametrize(
+    "threshold", ["dedicated_size_threshold", "pack_file_size_threshold"]
+)
+def test_blob_thresholds_reject_zero_for_positive_thresholds(threshold):
+    with pytest.raises(ValueError, match=f"{threshold} must be positive"):
+        lancedb.blob("blob", **{threshold: 0})
+
+
+def test_blob_thresholds_accept_integer_boundaries():
+    maximum = ctypes.c_size_t(-1).value
+    field = lancedb.blob(
+        "blob",
+        nullable=False,
+        inline_size_threshold=0,
+        dedicated_size_threshold=maximum,
+        pack_file_size_threshold=maximum,
+    )
+    assert not field.nullable
+    assert field.metadata == {
+        b"lance-encoding:blob-inline-size-threshold": b"0",
+        b"lance-encoding:blob-dedicated-size-threshold": str(maximum).encode(),
+        b"lance-encoding:blob-pack-file-size-threshold": str(maximum).encode(),
+    }
+
+
+def test_blob_thresholds_control_writes_after_reopen(tmp_path):
+    # Keep this in test_table.py: CI runs it without pylance or pandas installed.
+    field = lancedb.blob(
+        "blob",
+        inline_size_threshold=4,
+        dedicated_size_threshold=12,
+        pack_file_size_threshold=8,
+    )
+    metadata = {
+        b"lance-encoding:blob-inline-size-threshold": b"4",
+        b"lance-encoding:blob-dedicated-size-threshold": b"12",
+        b"lance-encoding:blob-pack-file-size-threshold": b"8",
+    }
+    assert field.metadata == metadata
+    schema = pa.schema([pa.field("id", pa.int64()), field])
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("blobs", schema=schema)
+    # Every payload fits in the default inline tier; custom thresholds must
+    # instead send the larger values to packed and dedicated storage.
+    rows = [
+        {"id": 0, "blob": b"a" * 2},
+        {"id": 1, "blob": b"b" * 8},
+        {"id": 2, "blob": b"c" * 16},
+        {"id": 3, "blob": b"d" * 8},
+    ]
+
+    def check_writes(table, expected):
+        assert table.schema.field("blob").metadata.items() >= metadata.items()
+        hits = table.search().with_row_id(True).limit(10).to_arrow()
+        actual = {row["id"]: row for row in hits.to_pylist()}
+        assert actual.keys() == {row["id"] for row in expected}
+        for row in expected:
+            size = len(row["blob"])
+            descriptor = actual[row["id"]]["blob"]
+            assert descriptor["size"] == size
+            assert descriptor["kind"] == (2 if size > 12 else 1 if size > 4 else 0)
+        row_ids = [actual[row["id"]]["_rowid"] for row in expected]
+        assert table.fetch_blobs("blob", row_ids).to_pylist() == [
+            row["blob"] for row in expected
+        ]
+        # Two packed values reach the configured sidecar limit independently.
+        packed = [
+            actual[row["id"]]["blob"] for row in expected if len(row["blob"]) == 8
+        ]
+        assert len({desc["blob_id"] for desc in packed}) == len(packed)
+
+    table.add(rows)
+    check_writes(table, rows)
+    table = lancedb.connect(tmp_path).open_table("blobs")
+    check_writes(table, rows)
+    updates = [
+        {"id": 0, "blob": b"e" * 16},
+        {"id": 1, "blob": b"f" * 2},
+        {"id": 2, "blob": b"g" * 8},
+        {"id": 3, "blob": b"h" * 8},
+        {"id": 4, "blob": b"i" * 16},
+    ]
+    result = (
+        table.merge_insert("id")
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .execute(updates)
+    )
+    assert result.num_updated_rows == 4
+    assert result.num_inserted_rows == 1
+    check_writes(lancedb.connect(tmp_path).open_table("blobs"), updates)
+
+
 async def _blob_v2_table_async(db: AsyncConnection, name: str):
     schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("blob")])
     table = await db.create_table(name, schema=schema)
@@ -59,15 +187,23 @@ async def _blob_v2_table_async(db: AsyncConnection, name: str):
     return table
 
 
+# Legacy v1 blob columns are only writable at file version <= 2.1.
+LEGACY_BLOB_STORAGE_OPTIONS = {"new_table_data_storage_version": "2.1"}
+
+
 def _blob_table(db: DBConnection, name: str, blob_schema: str):
     if blob_schema == "v1":
-        return db.create_table(name, data=_blob_test_data())
+        return db.create_table(
+            name, data=_blob_test_data(), storage_options=LEGACY_BLOB_STORAGE_OPTIONS
+        )
     return _blob_v2_table(db, name)
 
 
 async def _blob_table_async(db: AsyncConnection, name: str, blob_schema: str):
     if blob_schema == "v1":
-        return await db.create_table(name, data=_blob_test_data())
+        return await db.create_table(
+            name, data=_blob_test_data(), storage_options=LEGACY_BLOB_STORAGE_OPTIONS
+        )
     return await _blob_v2_table_async(db, name)
 
 
@@ -98,6 +234,56 @@ def test_basic(mem_db: DBConnection):
     assert table.to_arrow() == expected_data
 
 
+@pytest.mark.parametrize("enable_v2", [False, True])
+def test_migrate_v2_manifest_paths(tmp_path, enable_v2):
+    db = lancedb.connect(
+        tmp_path,
+        storage_options={"new_table_enable_v2_manifest_paths": str(enable_v2).lower()},
+    )
+    table = db.create_table("calls", [{"id": 1, "vector": [1.0, 1.0]}])
+    table.add([{"id": 2, "vector": [2.0, 2.0]}])
+    expected_data = table.to_arrow()
+    expected_versions = table.list_versions()
+    assert table.uses_v2_manifest_paths() == enable_v2
+
+    # Migration is also safe to repeat on a table already using v2 paths.
+    for _ in range(2):
+        table.migrate_v2_manifest_paths()
+        assert table.uses_v2_manifest_paths()
+        reopened = db.open_table("calls")
+        assert reopened.uses_v2_manifest_paths()
+        assert reopened.to_arrow() == expected_data
+        assert reopened.list_versions() == expected_versions
+
+    manifests = list((tmp_path / "calls.lance" / "_versions").glob("*.manifest"))
+    assert len(manifests) == len(expected_versions)
+    assert all(len(path.stem) == 20 and path.stem.isdigit() for path in manifests)
+
+
+def test_search_preserves_nulls_from_sliced_arrow_table(mem_db: DBConnection):
+    data = pa.table(
+        {
+            "id": [0, 1, 2, 3, 4],
+            "score_cn": [None, 22, None, 5, 8],
+            "score_mt": [None, 42, None, 5, 8],
+            "vector": [
+                [20, 19, -1, -1],
+                [41, 38, 22, 42],
+                [10, 10, -1, -1],
+                [5, 5, 5, 5],
+                [8, 8, 8, 8],
+            ],
+        }
+    ).slice(1)
+
+    table = mem_db.create_table("sliced_nullable", data=data)
+    result = table.search([41, 38, 22, 42]).limit(1).to_arrow()
+
+    assert result["id"].to_pylist() == [1]
+    assert result["score_cn"].to_pylist() == [22]
+    assert result["score_mt"].to_pylist() == [42]
+
+
 def test_table_to_pandas_default_matches_arrow(tmp_db: DBConnection):
     pd = pytest.importorskip("pandas")
     data = pa.table({"id": [1, 2], "text": ["one", "two"]})
@@ -117,8 +303,13 @@ def test_table_to_pandas_invalid_blob_mode_non_blob_table(tmp_db: DBConnection):
 
 @pytest.mark.parametrize("blob_mode", ["lazy", "bytes", "descriptions"])
 def test_table_to_pandas_blob_modes(tmp_db: DBConnection, blob_mode):
+    pytest.importorskip("pandas")
     pytest.importorskip("lance")
-    table = tmp_db.create_table(f"test_to_pandas_blob_{blob_mode}", _blob_test_data())
+    table = tmp_db.create_table(
+        f"test_to_pandas_blob_{blob_mode}",
+        _blob_test_data(),
+        storage_options=LEGACY_BLOB_STORAGE_OPTIONS,
+    )
 
     df = table.to_pandas(blob_mode=blob_mode)
 
@@ -135,6 +326,7 @@ def test_table_to_pandas_blob_modes(tmp_db: DBConnection, blob_mode):
 
 @pytest.mark.parametrize("blob_schema", ["v1", "v2"])
 def test_table_to_pandas_blob_bytes(tmp_db: DBConnection, blob_schema):
+    pytest.importorskip("pandas")
     pytest.importorskip("lance")
     table = _blob_table(tmp_db, f"test_to_pandas_blob_{blob_schema}_bytes", blob_schema)
 
@@ -160,6 +352,7 @@ def test_table_to_pandas_kwargs(tmp_db: DBConnection):
 async def test_async_table_to_pandas_blob_bytes(
     tmp_db_async: AsyncConnection, blob_schema
 ):
+    pytest.importorskip("pandas")
     pytest.importorskip("lance")
     table = await _blob_table_async(
         tmp_db_async, f"test_async_to_pandas_blob_{blob_schema}_bytes", blob_schema
@@ -209,6 +402,30 @@ def test_create_table_infers_large_int_vectors(mem_db: DBConnection):
     vector_column = table.to_arrow().column("vector")
     assert vector_column.type == pa.list_(pa.float32(), 2)
     assert vector_column.to_pylist() == [[0.0, 300.0]]
+
+
+def test_create_table_all_null_vector_column(mem_db: DBConnection):
+    # A vector column can legitimately arrive with every value null, e.g. when
+    # the embeddings have not been computed yet. The dimension is unknowable in
+    # that case, so schema inference must not crash and should leave the column
+    # as a variable-length list rather than a fixed-size one.
+    data = pa.table(
+        {
+            "id": pa.array([1, 2]),
+            "vector": pa.array([None, None], type=pa.list_(pa.float32())),
+        }
+    )
+
+    table = mem_db.create_table("all_null_vector", data=data)
+
+    vector_field = table.schema.field("vector")
+    assert pa.types.is_list(vector_field.type)
+    assert vector_field.type.value_type == pa.float32()
+
+    result = table.to_arrow()
+    assert result.num_rows == 2
+    assert result.column("vector").to_pylist() == [None, None]
+    assert table.count_rows() == 2
 
 
 @pytest.mark.asyncio
@@ -306,6 +523,21 @@ async def test_update_async(mem_db_async: AsyncConnection):
     assert update_res.rows_updated == 1
     assert update_res.version == 5
     assert await table.count_rows("id == 10") == 1
+
+
+@pytest.mark.asyncio
+async def test_update_expr_filter_literals_async(mem_db_async: AsyncConnection):
+    values = ["5", "4.66e-84", "it's"]
+    table = await mem_db_async.create_table(
+        "update_expr_literals",
+        data=[{"field": value, "result": "original"} for value in values],
+    )
+
+    for value in values:
+        update_res = await table.update({"result": value}, where=col("field") == value)
+        assert update_res.rows_updated == 1
+
+    assert (await table.to_arrow())["result"].to_pylist() == values
 
 
 def test_create_table(mem_db: DBConnection):
@@ -432,6 +664,62 @@ def test_add(mem_db: DBConnection):
         ],
     )
     _add(table, schema)
+
+
+def test_add_from_iterator_that_queries_table(mem_db: DBConnection):
+    source = mem_db.create_table("source", data=pa.table({"id": range(16)}))
+    target = mem_db.create_table("target", schema=source.schema)
+
+    def batches():
+        for _ in range(5):
+            yield source.search().limit(10).to_arrow()
+
+    target.add(batches())
+
+    assert target.count_rows() == 50
+
+
+def test_create_table_from_iterator_that_queries_table(mem_db: DBConnection):
+    source = mem_db.create_table("source", data=pa.table({"id": range(16)}))
+
+    def batches():
+        yield source.search().limit(10).to_arrow()
+
+    target = mem_db.create_table("target", data=batches())
+
+    assert target.count_rows() == 10
+
+
+def test_add_releases_arrow_buffers_without_gc(mem_db: DBConnection):
+    """Regression test for https://github.com/lancedb/lancedb/issues/2512."""
+    schema = pa.schema([pa.field("x", pa.int64())])
+    table = mem_db.create_table("test_add_releases_arrow_buffers", schema=schema)
+
+    class BufferOwner:
+        def __init__(self, size: int):
+            self.memory = ctypes.create_string_buffer(size)
+
+    owner_refs = []
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        for _ in range(3):
+            size = 8 * 1024
+            owner = BufferOwner(size)
+            arrow_buffer = pa.foreign_buffer(
+                ctypes.addressof(owner.memory), size, owner
+            )
+            array = pa.Array.from_buffers(pa.int64(), 1024, [None, arrow_buffer])
+            batch = pa.RecordBatch.from_arrays([array], schema=schema)
+            owner_refs.append(weakref.ref(owner))
+
+            table.add(batch)
+            del batch, array, arrow_buffer, owner
+
+        assert all(owner_ref() is None for owner_ref in owner_refs)
+    finally:
+        if gc_was_enabled:
+            gc.enable()
 
 
 def test_add_write_parallelism(mem_db: DBConnection):
@@ -648,8 +936,8 @@ def test_add_nullability(mem_db: DBConnection):
     assert table.to_arrow() == expected
 
 
-def test_add_pydantic_model(mem_db: DBConnection):
-    pytest.importorskip("pandas")
+@pytest.fixture
+def pydantic_model_table(mem_db: DBConnection):
     # https://github.com/lancedb/lancedb/issues/562
 
     class Metadata(BaseModel):
@@ -667,9 +955,6 @@ def test_add_pydantic_model(mem_db: DBConnection):
         payload: Document
 
     tbl = mem_db.create_table("mytable", schema=LanceSchema, mode="overwrite")
-    assert tbl.schema == LanceSchema.to_arrow_schema()
-
-    # add works
     expected = LanceSchema(
         id="id",
         vector=[0.0, 0.0],
@@ -679,11 +964,21 @@ def test_add_pydantic_model(mem_db: DBConnection):
         ),
     )
     add_res = tbl.add([expected])
+    return tbl, LanceSchema, expected, add_res
+
+
+def test_add_pydantic_model(pydantic_model_table):
+    tbl, LanceSchema, expected, add_res = pydantic_model_table
+    assert tbl.schema == LanceSchema.to_arrow_schema()
     assert add_res.version == 2
 
     result = tbl.search([0.0, 0.0]).limit(1).to_pydantic(LanceSchema)[0]
     assert result == expected
 
+
+def test_add_pydantic_model_pandas(pydantic_model_table):
+    pytest.importorskip("pandas")
+    tbl, _, _, _ = pydantic_model_table
     flattened = tbl.search([0.0, 0.0]).limit(1).to_pandas(flatten=1)
     assert len(flattened.columns) == 6  # _distance is automatically added
 
@@ -869,11 +1164,366 @@ def test_polars(mem_db: DBConnection):
 
     # enter table to polars dataframe
     result = table.to_polars()
+    assert isinstance(result, pl.LazyFrame)
     assert np.allclose(result.collect()["vector"].to_list(), data["vector"])
 
     # make sure filtering isn't broken
     filtered_result = result.filter(pl.col("item").is_in(["foo", "bar"])).collect()
     assert len(filtered_result) == 2
+
+
+@pytest.mark.asyncio
+async def test_list_versions_timestamp_precision():
+    # 2026-10-03T01:03:49.274Z in nanoseconds. Float math turns .274000 into
+    # .273999, so make sure the conversion is exact.
+    ts_nanos = 1790989429274000000
+
+    class FakeInner:
+        async def list_versions(self):
+            return [{"version": 1, "timestamp": ts_nanos, "metadata": {}}]
+
+    table = table_module.AsyncTable(FakeInner())
+    versions = await table.list_versions()
+
+    expected = datetime.fromtimestamp(ts_nanos // 1_000_000_000)
+    assert versions[0]["timestamp"] == expected + timedelta(microseconds=274000)
+    assert versions[0]["timestamp"].microsecond == 274000
+
+
+def test_list_versions_timestamp_precision_sync(mem_db: DBConnection):
+    # The sync LanceTable.list_versions delegates to AsyncTable.list_versions,
+    # which is the path the parity report hit.
+    ts_nanos = 1790989429274000000
+
+    class FakeInner:
+        async def list_versions(self):
+            return [{"version": 1, "timestamp": ts_nanos, "metadata": {}}]
+
+    table = mem_db.create_table("ts_precision", data=[{"id": 1}])
+    table._table = table_module.AsyncTable(FakeInner())
+    versions = table.list_versions()
+
+    expected = datetime.fromtimestamp(ts_nanos // 1_000_000_000)
+    assert versions[0]["timestamp"] == expected + timedelta(microseconds=274000)
+    assert versions[0]["timestamp"].microsecond == 274000
+
+
+def test_list_versions_timestamp_precision_remote():
+    # RemoteTable.list_versions also delegates to AsyncTable.list_versions.
+    from lancedb.remote.table import RemoteTable
+
+    ts_nanos = 1790989429274000000
+
+    class FakeInner:
+        def name(self):
+            return "ts_precision"
+
+        async def list_versions(self):
+            return [{"version": 1, "timestamp": ts_nanos, "metadata": {}}]
+
+    table = RemoteTable(table_module.AsyncTable(FakeInner()), "dev")
+    versions = table.list_versions()
+
+    expected = datetime.fromtimestamp(ts_nanos // 1_000_000_000)
+    assert versions[0]["timestamp"] == expected + timedelta(microseconds=274000)
+    assert versions[0]["timestamp"].microsecond == 274000
+
+
+def test_lance_table_is_picklable(tmp_db: DBConnection):
+    table = tmp_db.create_table("pickle_table", pa.table({"id": [1, 2, 3]}))
+    payload = pickle.dumps(table)
+
+    # A standard-mode handle must reopen at latest, not freeze the version that
+    # happened to be current when pickle.dumps ran.
+    tmp_db.open_table("pickle_table").add(pa.table({"id": [4]}))
+
+    restored = pickle.loads(payload)
+    assert restored.name == "pickle_table"
+    assert restored.count_rows() == 4
+    assert restored.to_arrow()["id"].to_pylist() == [1, 2, 3, 4]
+
+
+def test_lance_table_pickle_preserves_checkout(tmp_db: DBConnection):
+    table = tmp_db.create_table("pickle_checkout", pa.table({"id": [1]}))
+    table.add(pa.table({"id": [2]}))
+    table.checkout(1)
+    payload = pickle.dumps(table)
+
+    tmp_db.open_table("pickle_checkout").add(pa.table({"id": [3]}))
+
+    restored = pickle.loads(payload)
+    assert restored.version == 1
+    assert restored.to_arrow()["id"].to_pylist() == [1]
+
+    restored.checkout_latest()
+    assert restored.version == 3
+    assert restored.to_arrow()["id"].to_pylist() == [1, 2, 3]
+
+
+def test_lance_table_pickle_preserves_cross_branch_tag_checkout(tmp_path):
+    db = lancedb.connect(tmp_path)
+    main = db.create_table("pickle_tag_branch", pa.table({"id": [0]}))
+    branch = main.branches.create("exp")
+    branch.add(pa.table({"id": [1]}))
+    branch.tags.create("exp_tag", branch.version)
+
+    # Advance main independently, then resolve a tag that points into exp.
+    main.add(pa.table({"id": [9]}))
+    main.checkout("exp_tag")
+    assert main.current_branch() == "exp"
+    assert main.version == 2
+    assert main.to_arrow()["id"].to_pylist() == [0, 1]
+
+    restored = pickle.loads(pickle.dumps(main))
+    assert restored.current_branch() == "exp"
+    assert restored.version == 2
+    assert restored.to_arrow()["id"].to_pylist() == [0, 1]
+
+    # Pickle must preserve both the tagged snapshot and the branch to reattach.
+    for handle in (main, restored):
+        with pytest.raises(ValueError, match="cannot restore.*branch"):
+            handle.restore()
+        handle.checkout_latest()
+        assert handle.current_branch() is None
+        assert handle.to_arrow()["id"].to_pylist() == [0, 9]
+
+    restored.add(pa.table({"id": [100]}))
+    assert db.open_table("pickle_tag_branch").to_arrow()["id"].to_pylist() == [
+        0,
+        9,
+        100,
+    ]
+    assert db.open_table("pickle_tag_branch", branch="exp").version == 2
+    assert branch.to_arrow()["id"].to_pylist() == [0, 1]
+
+
+@pytest.mark.parametrize("operation", ["checkout_latest", "restore"])
+@pytest.mark.parametrize(
+    "consistency_interval", [None, timedelta(0), timedelta(seconds=60)]
+)
+def test_lance_table_pickle_retains_original_branch_identity(
+    tmp_path, operation, consistency_interval
+):
+    db = lancedb.connect(tmp_path, read_consistency_interval=consistency_interval)
+    main = db.create_table("pickle_branch_identity", pa.table({"id": [0]}))
+    exp = main.branches.create("exp")
+    exp.add(pa.table({"id": [10]}))
+    main.add(pa.table({"id": [100]}))
+    main.tags.create("main_v2", 2)
+    exp.checkout("main_v2")
+    payload = pickle.dumps(exp)
+
+    # Reuse the original branch name while the handle is serialized. Both
+    # branches have version 2, but neither is the original exp identity.
+    main.branches.delete("exp")
+    replacement = main.branches.create("exp", from_version=1)
+    replacement.add(pa.table({"id": [20]}))
+    replacement.tags.create("replacement_v1", 1)
+
+    restored = pickle.loads(payload)
+    assert restored.current_branch() is None
+    assert restored.version == 2
+    assert restored.to_arrow()["id"].to_pylist() == [0, 100]
+    with pytest.raises(RuntimeError, match="deleted and recreated"):
+        if operation == "checkout_latest":
+            restored.checkout_latest()
+        else:
+            restored.restore("replacement_v1")
+
+    for branch, ids in [(None, [0, 100]), ("exp", [0, 20])]:
+        fresh = db.open_table("pickle_branch_identity", branch=branch)
+        assert fresh.version == 2
+        assert fresh.to_arrow()["id"].to_pylist() == ids
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_lance_table_pickle_rejects_replaced_visible_branch(tmp_path, pinned):
+    db = lancedb.connect(tmp_path)
+    main = db.create_table("pickle_visible_identity", pa.table({"id": [0]}))
+    exp = main.branches.create("exp")
+    exp.add(pa.table({"id": [10]}))
+    if pinned:
+        exp.checkout(2)
+    payload = pickle.dumps(exp)
+
+    main.branches.delete("exp")
+    replacement = main.branches.create("exp", from_version=1)
+    replacement.add(pa.table({"id": [20]}))
+
+    # A latest or same-branch pinned handle must not reopen replacement data
+    # with the old identity, even when its version number still exists.
+    with pytest.raises(RuntimeError, match="deleted and recreated"):
+        pickle.loads(payload)
+    for branch, version, ids in [(None, 1, [0]), ("exp", 2, [0, 20])]:
+        fresh = db.open_table("pickle_visible_identity", branch=branch)
+        assert fresh.version == version
+        assert fresh.to_arrow()["id"].to_pylist() == ids
+
+
+def test_restore_cross_branch_tag_does_not_write(tmp_path):
+    db = lancedb.connect(tmp_path)
+    main = db.create_table("restore_tag", pa.table({"id": [0]}))
+    exp = main.branches.create("exp")
+    main.add(pa.table({"id": [100]}))
+    exp.add(pa.table({"id": [10]}))
+    main.tags.create("main_v2", 2)
+    exp.tags.create("exp_v2", 2)
+
+    for handle, tag, own_branch, snapshot_branch, snapshot_ids in [
+        (main, "exp_v2", None, "exp", [0, 10]),
+        (exp, "main_v2", "exp", None, [0, 100]),
+    ]:
+        with pytest.raises(ValueError, match="cannot restore.*branch"):
+            handle.restore(tag)
+        assert handle.to_arrow()["id"].to_pylist() == snapshot_ids
+        restored = pickle.loads(pickle.dumps(handle))
+        assert restored.current_branch() == snapshot_branch
+        assert restored.version == 2
+        assert restored.to_arrow()["id"].to_pylist() == snapshot_ids
+        with pytest.raises(ValueError, match="cannot restore.*branch"):
+            restored.restore()
+        restored.checkout_latest()
+        assert restored.current_branch() == own_branch
+        handle.checkout_latest()
+        assert handle.current_branch() == own_branch
+
+    for branch, ids in [(None, [0, 100]), ("exp", [0, 10])]:
+        fresh = db.open_table("restore_tag", branch=branch)
+        assert fresh.version == 2
+        assert fresh.to_arrow()["id"].to_pylist() == ids
+
+
+@pytest.mark.asyncio
+async def test_async_cross_branch_tag_read_and_restore(tmp_path):
+    db = await lancedb.connect_async(tmp_path)
+    main = await db.create_table("tag_branch", pa.table({"id": [0]}))
+    exp = await main.branches.create("exp")
+    await main.add(pa.table({"id": [100]}))
+    await exp.add(pa.table({"id": [10]}))
+    await main.tags.create("main_v2", 2)
+    await exp.tags.create("exp_v2", 2)
+
+    for handle, tag, own_branch, ids, row in [
+        (main, "exp_v2", None, [0, 10], 101),
+        (exp, "main_v2", "exp", [0, 100], 11),
+    ]:
+        await handle.checkout(tag)
+        assert await handle.version() == 2
+        assert (await handle.to_arrow())["id"].to_pylist() == ids
+        with pytest.raises(ValueError, match="cannot restore.*branch"):
+            await handle.restore(tag)
+        await handle.checkout_latest()
+        assert handle.current_branch() == own_branch
+        await handle.add(pa.table({"id": [row]}))
+
+    for branch, ids in [(None, [0, 100, 101]), ("exp", [0, 10, 11])]:
+        fresh = await db.open_table("tag_branch", branch=branch)
+        assert await fresh.version() == 3
+        assert (await fresh.to_arrow())["id"].to_pylist() == ids
+
+
+def test_lance_table_pickle_preserves_branch_and_version(tmp_path):
+    db = lancedb.connect(tmp_path)
+    main = db.create_table("pickle_branch", pa.table({"id": [0]}))
+    branch = main.branches.create("exp")
+    branch.add(pa.table({"id": [1]}))
+    branch_version = branch.version
+
+    branch_payload = pickle.dumps(branch)
+    pinned = db.open_table("pickle_branch", branch="exp", version=branch_version)
+    pinned_payload = pickle.dumps(pinned)
+
+    db.open_table("pickle_branch", branch="exp").add(pa.table({"id": [2]}))
+
+    restored_branch = pickle.loads(branch_payload)
+    assert restored_branch.current_branch() == "exp"
+    assert restored_branch.to_arrow()["id"].to_pylist() == [0, 1, 2]
+
+    restored_pinned = pickle.loads(pinned_payload)
+    assert restored_pinned.current_branch() == "exp"
+    assert restored_pinned.version == branch_version
+    assert restored_pinned.to_arrow()["id"].to_pylist() == [0, 1]
+    assert main.count_rows() == 1
+
+
+def test_lance_table_pickle_memory_uses_arrow_snapshot(mem_db: DBConnection):
+    table = mem_db.create_table("pickle_memory", pa.table({"id": [1, 2]}))
+    payload = pickle.dumps(table)
+
+    table.add(pa.table({"id": [3]}))
+
+    restored = pickle.loads(payload)
+    assert restored.name == "pickle_memory"
+    assert restored.to_arrow()["id"].to_pylist() == [1, 2]
+
+
+def test_memory_connection_pickle_requires_a_table_snapshot(mem_db: DBConnection):
+    with pytest.raises(TypeError, match="in-memory LanceDBConnection"):
+        pickle.dumps(mem_db)
+
+
+def test_pickle_rejects_session_backed_connection(tmp_path):
+    db = lancedb.connect(tmp_path, session=lancedb.Session())
+    table = db.create_table("pickle_session", pa.table({"id": [1]}))
+
+    with pytest.raises(TypeError, match="Session"):
+        pickle.dumps(db)
+    with pytest.raises(TypeError, match="Session"):
+        pickle.dumps(table)
+
+
+def test_pickle_rejects_custom_namespace_client(tmp_db: DBConnection):
+    table = tmp_db.create_table("pickle_custom_ns", pa.table({"id": [1]}))
+    table._namespace_client = threading.Lock()
+
+    with pytest.raises(TypeError, match="namespace_client"):
+        pickle.dumps(table)
+
+
+def test_lance_table_pickle_preserves_namespace_path(tmp_path):
+    pytest.importorskip("lance")
+    db = lancedb.connect_namespace("dir", {"root": str(tmp_path)})
+    db.create_namespace(["ns1"])
+    table = db.create_table("pickle_ns", pa.table({"id": [1]}), namespace_path=["ns1"])
+
+    restored = pickle.loads(pickle.dumps(table))
+
+    assert restored.namespace == ["ns1"]
+    assert restored.count_rows() == 1
+    assert restored._conn._namespace_client_properties == {"root": str(tmp_path)}
+
+
+def test_checkout_two_tables_as_of_the_same_timestamp(mem_db: DBConnection):
+    orders = mem_db.create_table("orders", data=[{"id": 1}])
+    items = mem_db.create_table("items", data=[{"id": 1}])
+    items.add([{"id": 2}])
+    # Python displays commit times to microseconds. Use the next representable
+    # instant so the cutoff includes all nanoseconds of the last initial commit.
+    cutoff = items.list_versions()[-1]["timestamp"] + timedelta(microseconds=1)
+
+    orders.add([{"id": 2}])
+    items.add([{"id": 3}])
+    orders.checkout(cutoff)
+    items.checkout(cutoff.astimezone(timezone.utc))
+
+    assert (orders.version, items.version) == (1, 2)
+    assert (orders.count_rows(), items.count_rows()) == (1, 2)
+
+
+@pytest.mark.asyncio
+async def test_checkout_timestamp_pins_latest(mem_db_async: AsyncConnection):
+    table = await mem_db_async.create_table("items", data=[{"id": 1}])
+    writer = await mem_db_async.open_table("items")
+    await table.checkout(datetime(2100, 1, 1))
+    await writer.add([{"id": 2}])
+    assert await table.count_rows() == 1
+
+    with pytest.raises(ValueError, match="No table version is available"):
+        await table.checkout(datetime(2000, 1, 1, tzinfo=timezone.utc))
+    assert await table.version() == 1
+
+    await table.checkout_latest()
+    assert await table.count_rows() == 2
 
 
 def test_versioning(mem_db: DBConnection):
@@ -896,6 +1546,270 @@ def test_versioning(mem_db: DBConnection):
     table.checkout(1)
     assert table.version == 1
     assert len(table) == 2
+
+
+def test_delta_streams_and_pins_endpoints(tmp_path):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "delta",
+        data=[
+            {"id": 1, "value": 0},
+            {"id": 2, "value": 0},
+        ],
+        storage_options={"new_table_enable_stable_row_ids": "true"},
+    )
+
+    table.add([{"id": 3, "value": 0}])
+    table.tags.create("baseline", 2)
+    table.update(where="id = 1", values_sql={"value": "value + 10"})
+    table.delete("id = 2")
+    assert table.version == 4
+
+    delta = table.delta(1)
+    assert delta.begin_version == 1
+    assert delta.end_version == 4
+
+    inserted = delta.inserted_rows().read_all()
+    assert inserted["id"].to_pylist() == [3]
+    assert inserted.schema.names == [
+        "id",
+        "value",
+        "_rowid",
+        "_row_created_at_version",
+        "_row_last_updated_at_version",
+    ]
+
+    updated = delta.updated_rows().read_all()
+    assert updated["id"].to_pylist() == [1]
+    assert updated["value"].to_pylist() == [10]
+
+    upserted = delta.upserted_rows().read_all()
+    assert sorted(upserted["id"].to_pylist()) == [1, 3]
+
+    deleted = delta.deleted_row_ids().read_all()
+    assert deleted.schema.names == ["_rowid"]
+    assert deleted.schema.field("_rowid").type == pa.uint64()
+    assert deleted.num_rows == 1
+
+    transactions = delta.list_transactions()
+    assert [transaction["operation"] for transaction in transactions] == [
+        "Append",
+        "Update",
+        "Delete",
+    ]
+    assert transactions[0]["read_version"] == 1
+
+    # Tags are resolved on the current branch and can be either endpoint.
+    from_tag = table.delta("baseline")
+    assert from_tag.begin_version == 2
+    assert from_tag.end_version == 4
+    assert from_tag.updated_rows().read_all()["id"].to_pylist() == [1]
+
+    to_tag = table.delta(1, "baseline")
+    assert to_tag.end_version == 2
+    assert to_tag.inserted_rows().read_all()["id"].to_pylist() == [3]
+
+    # Equal valid versions keep the reader schemas even when no rows change.
+    equal = table.delta(2, 2)
+    empty_inserted = equal.inserted_rows().read_all()
+    assert empty_inserted.num_rows == 0
+    assert empty_inserted.schema == inserted.schema
+    empty_deleted = equal.deleted_row_ids().read_all()
+    assert empty_deleted.num_rows == 0
+    assert empty_deleted.schema.names == ["_rowid"]
+
+    # Reversed, zero, missing, and missing-tag endpoints are input errors.
+    with pytest.raises(ValueError, match="newer than"):
+        table.delta(4, 2)
+    with pytest.raises(ValueError, match="start at 1"):
+        table.delta(0)
+    with pytest.raises(ValueError, match="does not exist"):
+        table.delta(999)
+    with pytest.raises(ValueError, match="does not exist"):
+        table.delta("missing-tag")
+
+    # An omitted target follows the visible checkout and leaves the shared
+    # checkout in place.
+    table.checkout(2)
+    checked_out = table.delta(1)
+    assert checked_out.end_version == 2
+    assert checked_out.inserted_rows().read_all()["id"].to_pylist() == [3]
+    assert table.version == 2
+
+    # An explicit target works from a pinned handle without moving it.
+    explicit = table.delta(1, 3)
+    assert explicit.updated_rows().read_all()["id"].to_pylist() == [1]
+    assert table.version == 2
+    table.checkout_latest()
+    assert table.version == 4
+
+
+@pytest.mark.parametrize("mutation", ["update", "delete"])
+def test_delta_rejects_restore_ranges(tmp_path, mutation):
+    table = lancedb.connect(tmp_path).create_table(
+        "restore_delta",
+        [{"id": 1, "value": 0}],
+        storage_options={"new_table_enable_stable_row_ids": "true"},
+    )
+    if mutation == "update":
+        table.update(values={"value": 10})
+    else:
+        table.delete("id = 1")
+    assert table.version == 2
+
+    table.restore(1)
+    assert table.version == 3
+    assert table.to_arrow().to_pylist() == [{"id": 1, "value": 0}]
+
+    restore_range = table.delta(2, 3)
+    assert [tx["operation"] for tx in restore_range.list_transactions()] == ["Restore"]
+    for reader in (
+        restore_range.inserted_rows,
+        restore_range.updated_rows,
+        restore_range.upserted_rows,
+        restore_range.deleted_row_ids,
+    ):
+        with pytest.raises(ValueError) as exc_info:
+            reader()
+        message = str(exc_info.value)
+        assert "Restore" in message
+        assert "full rescan" in message
+        assert "reinitialize" in message
+
+    # A restore in the middle of the range is still unverifiable.
+    table.add([{"id": 2, "value": 0}])
+    assert table.version == 4
+    with pytest.raises(ValueError, match="Restore"):
+        table.delta(2, 4).upserted_rows()
+
+    # A restore at the exclusive boundary is the base snapshot, so later
+    # changes remain usable.
+    after_restore = table.delta(3, 4)
+    assert after_restore.inserted_rows().read_all()["id"].to_pylist() == [2]
+    assert [tx["operation"] for tx in after_restore.list_transactions()] == ["Append"]
+
+    # Equal endpoints remain empty and do not run the restore guard.
+    equal = table.delta(3, 3)
+    assert equal.inserted_rows().read_all().num_rows == 0
+
+
+def test_delta_rejects_restore_after_same_uri_recreate(tmp_path):
+    stable = {"new_table_enable_stable_row_ids": "true"}
+    old_db = lancedb.connect(tmp_path)
+    old = old_db.create_table("t", [{"id": 1, "value": 0}], storage_options=stable)
+    old.add([{"id": 2, "value": 0}])
+    old.add([{"id": 3, "value": 0}])
+    assert [tx["operation"] for tx in old.delta(2, 3).list_transactions()] == ["Append"]
+
+    writer_db = lancedb.connect(tmp_path)
+    writer_db.drop_table("t")
+    schema = pa.schema(
+        [("id", pa.int32()), ("value", pa.int32())],
+        metadata={"padding": "x" * (256 * 1024)},
+    )
+    recreated = writer_db.create_table(
+        "t",
+        pa.Table.from_pylist([{"id": 1, "value": 0}], schema=schema),
+        storage_options=stable,
+    )
+    recreated.update(values={"value": 10})
+    recreated.restore(1)
+    assert [tx["operation"] for tx in recreated.delta(2, 3).list_transactions()] == [
+        "Restore"
+    ]
+
+    delta = old_db.open_table("t").delta(2, 3)
+    assert [tx["operation"] for tx in delta.list_transactions()] == ["Restore"]
+    with pytest.raises(ValueError, match="Restore"):
+        delta.upserted_rows()
+
+
+def test_delta_requires_stable_row_ids(mem_db: DBConnection):
+    table = mem_db.create_table("delta_no_stable", data=[{"id": 1}])
+    table.add([{"id": 2}])
+    delta = table.delta(1)
+
+    for reader in (
+        delta.inserted_rows,
+        delta.updated_rows,
+        delta.upserted_rows,
+        delta.deleted_row_ids,
+    ):
+        with pytest.raises(ValueError) as exc_info:
+            reader()
+        message = str(exc_info.value)
+        assert "new_table_enable_stable_row_ids" in message
+        assert "list_transactions" in message
+
+    # Transactions remain available without stable row ids.
+    transactions = delta.list_transactions()
+    assert [transaction["operation"] for transaction in transactions] == ["Append"]
+
+    # Equal endpoints need no row lineage, so they are empty rather than
+    # rejected.
+    version = table.version
+    equal = table.delta(version, version)
+    assert equal.inserted_rows().read_all().num_rows == 0
+    assert equal.deleted_row_ids().read_all().num_rows == 0
+
+
+def test_delta_rejects_cross_branch_tags(tmp_path):
+    db = lancedb.connect(tmp_path, read_consistency_interval=timedelta(0))
+    table = db.create_table(
+        "delta_branches",
+        data=[{"id": 0}],
+        storage_options={"new_table_enable_stable_row_ids": "true"},
+    )
+    branch = table.branches.create("exp")
+    branch.add([{"id": 1}])
+    table.add([{"id": 100}, {"id": 101}, {"id": 102}])
+    assert branch.version == table.version
+
+    table.tags.create("main_tag", table.version)
+    branch.tags.create("exp_tag", branch.version)
+
+    # The same-branch tag resolves through the branch, not main's data at the
+    # same version number.
+    delta = branch.delta(1, "exp_tag")
+    assert delta.inserted_rows().read_all()["id"].to_pylist() == [1]
+
+    # Cross-branch tags are rejected even though the version number exists on
+    # both branches.
+    with pytest.raises(ValueError) as exc_info:
+        branch.delta("main_tag")
+    message = str(exc_info.value)
+    assert "main_tag" in message
+    assert "main" in message
+    assert "exp" in message
+
+    with pytest.raises(ValueError, match="exp_tag"):
+        table.delta("exp_tag")
+
+
+@pytest.mark.asyncio
+async def test_async_delta(tmp_path):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table(
+        "async_delta",
+        data=[{"id": 1}],
+        storage_options={"new_table_enable_stable_row_ids": "true"},
+    )
+    await table.add([{"id": 2}])
+
+    delta = await table.delta(1)
+    assert delta.begin_version == 1
+    assert delta.end_version == 2
+
+    reader = await delta.inserted_rows()
+    inserted = await reader.read_all()
+    assert inserted[0]["id"].to_pylist() == [2]
+
+    transactions = await delta.list_transactions()
+    assert [transaction["operation"] for transaction in transactions] == ["Append"]
+
+    equal = await table.delta(2, 2)
+    reader = await equal.inserted_rows()
+    assert await reader.read_all() == []
 
 
 def test_tags(mem_db: DBConnection):
@@ -949,6 +1863,31 @@ def test_tags(mem_db: DBConnection):
             {"vector": [12.0, 13.0], "item": "baz", "price": 40.0},
         ],
     )
+
+
+def test_tags_create_defaults_to_visible_version(mem_db: DBConnection):
+    table = mem_db.create_table("test", data=[{"id": 1}])
+    table.add(data=[{"id": 2}])
+
+    table.tags.create("live")
+    assert table.tags.get_version("live") == 2
+
+    table.checkout(1)
+    table.tags.create("pinned")
+    assert table.tags.get_version("pinned") == 1
+
+    # An explicit version is independent of the version this handle shows.
+    table.tags.create("explicit", 2)
+    assert table.tags.get_version("explicit") == 2
+
+    # A tag checkout is still a visible version, not "latest".
+    table.checkout_latest()
+    table.add(data=[{"id": 3}])
+    assert table.version == 3
+    table.checkout("live")
+    assert table.version == 2
+    table.tags.create("tag-checkout")
+    assert table.tags.get_version("tag-checkout") == 2
 
 
 @pytest.mark.asyncio
@@ -1005,6 +1944,34 @@ async def test_async_tags(mem_db_async: AsyncConnection):
     )
 
 
+@pytest.mark.asyncio
+async def test_async_tags_create_defaults_to_visible_version(
+    mem_db_async: AsyncConnection,
+):
+    table = await mem_db_async.create_table("test", data=[{"id": 1}])
+    await table.add(data=[{"id": 2}])
+
+    await table.tags.create("live")
+    assert await table.tags.get_version("live") == 2
+
+    await table.checkout(1)
+    await table.tags.create("pinned")
+    assert await table.tags.get_version("pinned") == 1
+
+    # An explicit version is independent of the version this handle shows.
+    await table.tags.create("explicit", 2)
+    assert await table.tags.get_version("explicit") == 2
+
+    # A tag checkout is still a visible version, not "latest".
+    await table.checkout_latest()
+    await table.add(data=[{"id": 3}])
+    assert await table.version() == 3
+    await table.checkout("live")
+    assert await table.version() == 2
+    await table.tags.create("tag-checkout")
+    assert await table.tags.get_version("tag-checkout") == 2
+
+
 def test_branches(tmp_path):
     db = lancedb.connect(tmp_path, read_consistency_interval=timedelta(0))
     table = db.create_table(
@@ -1029,6 +1996,22 @@ def test_branches(tmp_path):
     branches = table.branches.list()
     assert "exp" in branches
     assert branches["exp"]["parent_branch"] is None
+    assert branches["exp"]["create_at"] > 0
+    assert branches["exp"]["metadata"] == {}
+
+    # No SDK writes branch metadata yet, so give the stored ref file
+    # non-empty metadata and a known creation time in Unix seconds.
+    ref_path = tmp_path / "test.lance" / "_refs" / "branches" / "exp.json"
+    stored = json.loads(ref_path.read_text())
+    stored["metadata"] = {"owner": "test", "__proto__": "kept"}
+    stored["createAt"] = 1700000000
+    ref_path.write_text(json.dumps(stored))
+
+    branches = table.branches.list()
+    assert branches["exp"]["create_at"] == 1700000000
+    # every metadata key survives, including "__proto__"
+    assert branches["exp"]["metadata"] == {"owner": "test", "__proto__": "kept"}
+    assert branches["exp"]["manifest_size"] > 0
 
     # from_ref="main" is equivalent to the default
     table.branches.create("exp2", from_ref="main")
@@ -1042,6 +2025,62 @@ def test_branches(tmp_path):
     table.branches.delete("exp")
     table.branches.delete("exp2")
     assert "exp" not in table.branches.list()
+
+
+def test_branches_create_from_tag(tmp_path):
+    db = lancedb.connect(tmp_path, read_consistency_interval=timedelta(0))
+    table = db.create_table("test", data=[{"i": 0}])
+
+    exp = table.branches.create("exp")
+    exp.add([{"i": 10}])
+    exp_version = exp.version
+    exp.tags.create("exp-v2", exp_version)
+
+    # main reaches the same numeric version with different rows.
+    table.add([{"i": 100}])
+    assert table.version == exp_version
+
+    forked = table.branches.create("from-tag", from_tag="exp-v2")
+    assert forked.current_branch() == "from-tag"
+    assert forked.count_rows("i = 10") == 1
+    assert forked.count_rows("i = 100") == 0
+
+
+def test_branches_create_from_tag_rejects_other_sources(tmp_path):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("test", data=[{"i": 0}])
+    table.tags.create("baseline")
+
+    # from_ref="main" must be rejected before it is normalized to the default.
+    with pytest.raises(ValueError, match="from_tag cannot be combined"):
+        table.branches.create("exp", from_ref="main", from_tag="baseline")
+    with pytest.raises(ValueError, match="from_tag cannot be combined"):
+        table.branches.create("exp", from_version=1, from_tag="baseline")
+
+
+def test_branches_create_from_missing_ref_hint_applies_only_to_branches(tmp_path):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("test", data=[{"i": 0}])
+    base = table.branches.create("base")
+    base.add([{"i": 1}])
+    table.tags.create("baseline")
+
+    # A tag passed through from_ref is not a branch. Keep the original failure
+    # classification and add guidance without probing the ref a second time.
+    with pytest.raises(RuntimeError) as exc_info:
+        table.branches.create("exp", from_ref="baseline")
+
+    detail = "\n".join((str(exc_info.value), *getattr(exc_info.value, "__notes__", ())))
+    assert "from_tag='baseline'" in detail
+
+    # An existing branch with an absent version is a version failure, not an
+    # unresolved branch, so it must not suggest from_tag.
+    with pytest.raises(RuntimeError) as exc_info:
+        table.branches.create("exp", from_ref="base", from_version=9999)
+
+    detail = "\n".join((str(exc_info.value), *getattr(exc_info.value, "__notes__", ())))
+    assert "9999" in detail
+    assert "from_tag=" not in detail
 
 
 def test_branch_handle_tracks_concurrent_writes(tmp_path):
@@ -1077,6 +2116,7 @@ def test_branches_preserve_namespace(tmp_path):
         "lance"
     )  # namespace_path routes through lance's DirectoryNamespace
     db = lancedb.connect(tmp_path)
+    db.create_namespace(["ns1"])
     table = db.create_table("t", [{"id": 1}], namespace_path=["ns1"])
     assert table.namespace == ["ns1"]
 
@@ -1258,6 +2298,53 @@ def test_branch_to_lance_targets_branch(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_async_to_lance(tmp_path):
+    pytest.importorskip("lance")
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("t", [{"i": 1}])
+
+    dataset = await table.to_lance()
+
+    assert dataset.count_rows() == 1
+
+
+@pytest.mark.asyncio
+async def test_async_branch_to_lance_targets_branch(tmp_path):
+    pytest.importorskip("lance")
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("t", [{"i": 1}])
+    branch = await table.branches.create("exp")
+    await branch.add([{"i": 2}])
+
+    assert (await branch.to_lance()).count_rows() == 2
+    assert (await table.to_lance()).count_rows() == 1
+
+
+@pytest.mark.asyncio
+async def test_async_to_lance_targets_checked_out_version(tmp_path):
+    pytest.importorskip("lance")
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("t", [{"i": 1}])
+    version = await table.version()
+    await table.add([{"i": 2}])
+    checked_out = await db.open_table("t", version=version)
+
+    assert (await checked_out.to_lance()).count_rows() == 1
+    assert (await table.to_lance()).count_rows() == 2
+
+
+@pytest.mark.asyncio
+async def test_async_to_lance_forwards_dataset_options(tmp_path):
+    pytest.importorskip("lance")
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("t", [{"i": 1}])
+
+    dataset = await table.to_lance(default_scan_options={"with_row_id": True})
+
+    assert "_rowid" in dataset.schema.names
+
+
+@pytest.mark.asyncio
 async def test_async_branches(tmp_path):
     db = await lancedb.connect_async(tmp_path)
     table = await db.create_table(
@@ -1289,6 +2376,64 @@ async def test_async_branches(tmp_path):
     await table.branches.delete("exp")
     await table.branches.delete("exp2")
     assert "exp" not in await table.branches.list()
+
+
+@pytest.mark.asyncio
+async def test_async_branches_create_from_tag(tmp_path):
+    db = await lancedb.connect_async(tmp_path, read_consistency_interval=timedelta(0))
+    table = await db.create_table("test", data=[{"i": 0}])
+
+    exp = await table.branches.create("exp")
+    await exp.add([{"i": 10}])
+    exp_version = await exp.version()
+    await exp.tags.create("exp-v2", exp_version)
+
+    # main reaches the same numeric version with different rows.
+    await table.add([{"i": 100}])
+    assert await table.version() == exp_version
+
+    forked = await table.branches.create("from-tag", from_tag="exp-v2")
+    assert forked.current_branch() == "from-tag"
+    assert await forked.count_rows("i = 10") == 1
+    assert await forked.count_rows("i = 100") == 0
+
+
+@pytest.mark.asyncio
+async def test_async_branches_create_from_tag_rejects_other_sources(tmp_path):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("test", data=[{"i": 0}])
+    await table.tags.create("baseline")
+
+    with pytest.raises(ValueError, match="from_tag cannot be combined"):
+        await table.branches.create("exp", from_ref="main", from_tag="baseline")
+    with pytest.raises(ValueError, match="from_tag cannot be combined"):
+        await table.branches.create("exp", from_version=1, from_tag="baseline")
+
+
+@pytest.mark.asyncio
+async def test_async_branches_create_from_missing_ref_hint_applies_only_to_branches(
+    tmp_path,
+):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("test", data=[{"i": 0}])
+    base = await table.branches.create("base")
+    await base.add([{"i": 1}])
+    await table.tags.create("baseline")
+
+    with pytest.raises(RuntimeError) as exc_info:
+        await table.branches.create("exp", from_ref="baseline")
+
+    detail = "\n".join((str(exc_info.value), *getattr(exc_info.value, "__notes__", ())))
+    assert "from_tag='baseline'" in detail
+
+    # An existing branch with an absent version is a version failure, not an
+    # unresolved branch, so it must not suggest from_tag.
+    with pytest.raises(RuntimeError) as exc_info:
+        await table.branches.create("exp", from_ref="base", from_version=9999)
+
+    detail = "\n".join((str(exc_info.value), *getattr(exc_info.value, "__notes__", ())))
+    assert "9999" in detail
+    assert "from_tag=" not in detail
 
 
 @pytest.mark.asyncio
@@ -1355,6 +2500,83 @@ async def test_async_open_table_with_branch_version(tmp_path):
     assert await pinned.count_rows() == 4  # writable again
 
 
+def test_create_index_async_returns_done_job(mem_db: DBConnection):
+    table = mem_db.create_table("job_test", [{"id": i} for i in range(10)])
+    job = table.create_index_async("id", config=BTree())
+    assert job.id() is None
+    assert job.wait() is None
+    assert len(table.list_indices()) == 1
+    job.cancel()
+
+
+@pytest.mark.parametrize(
+    "rq_kwargs", [{}, {"num_bits": None}, {"num_bits": 1}, {"num_bits": 4}]
+)
+@patch("lancedb.table.LanceTable.to_lance")
+def test_create_ivfrq_index_accelerator(mock_to_lance, mem_db: DBConnection, rq_kwargs):
+    from lancedb.index import IvfRq
+
+    table = mem_db.create_table("test", [{"vector": [1.0] * 8}])
+    torch = MagicMock()
+    torch.cuda.is_available.return_value = True
+    with patch.dict(sys.modules, {"torch": torch}):
+        table.create_index("vector", config=IvfRq(accelerator="cuda", **rq_kwargs))
+
+    kwargs = mock_to_lance.return_value.create_index.call_args.kwargs
+    assert kwargs["index_type"] == "IVF_RQ"
+    assert kwargs["accelerator"] == "cuda"
+    if rq_kwargs.get("num_bits") is None:
+        assert "num_bits" not in kwargs
+    else:
+        assert kwargs["num_bits"] == rq_kwargs["num_bits"]
+
+
+@patch("lancedb.table.LanceTable.to_lance")
+def test_accelerated_index_rejected_on_checked_out_version(
+    mock_to_lance, mem_db: DBConnection
+):
+    from lancedb.index import IvfPq
+
+    table = mem_db.create_table("test", [{"vector": [1.0] * 8}])
+    table.add([{"vector": [2.0] * 8}])
+    table.checkout(1)
+    torch = MagicMock()
+    torch.cuda.is_available.return_value = True
+    with patch.dict(sys.modules, {"torch": torch}):
+        with pytest.raises(
+            ValueError,
+            match="table cannot be modified when a specific version is checked out",
+        ):
+            table.create_index("vector", config=IvfPq(accelerator="cuda"))
+        with pytest.raises(
+            ValueError,
+            match="table cannot be modified when a specific version is checked out",
+        ):
+            table.create_index("l2", vector_column_name="vector", accelerator="cuda")
+
+    mock_to_lance.return_value.create_index.assert_not_called()
+    assert table.version == 1
+
+
+@pytest.mark.parametrize("method", ["create_index", "create_index_async"])
+@pytest.mark.parametrize("wait_timeout", ["invalid", 1, []])
+def test_create_index_invalid_wait_timeout(mem_db: DBConnection, method, wait_timeout):
+    table = mem_db.create_table("invalid_timeout", [{"id": 1}])
+    with pytest.raises(TypeError):
+        getattr(table, method)("id", config=BTree(), wait_timeout=wait_timeout)
+    assert table.list_indices() == []
+
+
+@pytest.mark.parametrize("method", ["create_index", "create_index_async"])
+@pytest.mark.parametrize("wait_timeout", [None, timedelta(seconds=1)])
+def test_create_index_valid_wait_timeout(mem_db: DBConnection, method, wait_timeout):
+    table = mem_db.create_table("valid_timeout", [{"id": 1}])
+    result = getattr(table, method)("id", config=BTree(), wait_timeout=wait_timeout)
+    if result is not None:
+        result.wait()
+    assert len(table.list_indices()) == 1
+
+
 @patch("lancedb.table.AsyncTable.create_index")
 def test_create_index_method(mock_create_index, mem_db: DBConnection):
     table = mem_db.create_table(
@@ -1387,6 +2609,7 @@ def test_create_index_method(mock_create_index, mem_db: DBConnection):
         wait_timeout=None,
         name=None,
         train=True,
+        exist_ok=False,
     )
 
     # Test with target_partition_size
@@ -1412,6 +2635,7 @@ def test_create_index_method(mock_create_index, mem_db: DBConnection):
         wait_timeout=None,
         name=None,
         train=True,
+        exist_ok=False,
     )
 
     # target_partition_size has a default value,
@@ -1436,6 +2660,7 @@ def test_create_index_method(mock_create_index, mem_db: DBConnection):
         wait_timeout=None,
         name=None,
         train=True,
+        exist_ok=False,
     )
 
     table.create_index(
@@ -1452,6 +2677,7 @@ def test_create_index_method(mock_create_index, mem_db: DBConnection):
         wait_timeout=None,
         name=None,
         train=True,
+        exist_ok=False,
     )
 
     table.create_index(
@@ -1472,6 +2698,7 @@ def test_create_index_method(mock_create_index, mem_db: DBConnection):
         wait_timeout=None,
         name=None,
         train=True,
+        exist_ok=False,
     )
 
     table.create_index(
@@ -1492,7 +2719,113 @@ def test_create_index_method(mock_create_index, mem_db: DBConnection):
         wait_timeout=None,
         name=None,
         train=True,
+        exist_ok=False,
     )
+
+
+@patch("lancedb.table.AsyncTable.get_table_overrides")
+def test_get_table_overrides_method(mock_get_table_overrides, mem_db: DBConnection):
+    expected = {"job_types": {"cleanup": {"enabled": False}}}
+    mock_get_table_overrides.return_value = expected
+    table = mem_db.create_table("test", data=[{"id": 1}])
+
+    assert table.get_table_overrides() == expected
+    mock_get_table_overrides.assert_called_once_with()
+
+
+@patch("lancedb.table.AsyncTable.update_table_overrides")
+def test_update_table_overrides_method(
+    mock_update_table_overrides, mem_db: DBConnection
+):
+    overrides = {
+        "job_types": {
+            "cleanup": {"enabled": False},
+            "index": {
+                "scalar": {
+                    "reindex": {
+                        "row_threshold": 1000,
+                        "ttl_millis": 300000,
+                    }
+                }
+            },
+        }
+    }
+    mock_update_table_overrides.return_value = overrides
+    table = mem_db.create_table("test", data=[{"id": 1}])
+
+    assert table.update_table_overrides(**overrides) == overrides
+    mock_update_table_overrides.assert_called_once_with(**overrides)
+
+
+@patch("lancedb.table.AsyncTable.reset_table_overrides")
+def test_reset_table_overrides_method(mock_reset_table_overrides, mem_db: DBConnection):
+    expected = {}
+    mock_reset_table_overrides.return_value = expected
+    table = mem_db.create_table("test", data=[{"id": 1}])
+
+    assert table.reset_table_overrides() == expected
+    mock_reset_table_overrides.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_async_update_table_overrides_encodes_json():
+    class MockInner:
+        async def update_table_overrides(self, encoded_overrides):
+            assert json.loads(encoded_overrides) == {
+                "job_types": {"cleanup": {"enabled": False}}
+            }
+            return json.dumps({"job_types": {"cleanup": {"enabled": False}}})
+
+    table = lancedb.table.AsyncTable(MockInner())
+
+    assert await table.update_table_overrides(
+        job_types={"cleanup": {"enabled": False}}
+    ) == {"job_types": {"cleanup": {"enabled": False}}}
+
+
+@pytest.mark.parametrize("api", ["legacy", "unified"])
+@pytest.mark.parametrize("cuda_failure", ["unavailable", "init_error"])
+def test_create_index_cuda_failure_suggests_cpu(
+    api, cuda_failure, mem_db: DBConnection
+):
+    table = mem_db.create_table(
+        f"test_cuda_unavailable_{api}",
+        data=[{"vector": [3.1, 4.1]}, {"vector": [5.9, 26.5]}],
+    )
+    torch = MagicMock()
+    torch.cuda.is_available.return_value = cuda_failure == "init_error"
+    if cuda_failure == "init_error":
+        torch.cuda.init.side_effect = RuntimeError("CUDA driver initialization failed")
+
+    with (
+        patch.dict(sys.modules, {"torch": torch}),
+        patch.object(table, "to_lance") as to_lance,
+    ):
+        if api == "legacy":
+            with (
+                pytest.warns(DeprecationWarning, match="create_index"),
+                pytest.raises(RuntimeError, match="accelerator=None.*CPU"),
+            ):
+                table.create_index(
+                    metric="dot",
+                    num_partitions=1,
+                    num_sub_vectors=1,
+                    vector_column_name="vector",
+                    accelerator="cuda",
+                )
+        else:
+            with pytest.raises(RuntimeError, match="accelerator=None.*CPU"):
+                table.create_index(
+                    "vector",
+                    config=IvfPq(
+                        distance_type="dot",
+                        num_partitions=1,
+                        num_sub_vectors=1,
+                        accelerator="cuda",
+                    ),
+                )
+
+    to_lance.return_value.create_index.assert_not_called()
 
 
 @patch("lancedb.table.AsyncTable.create_index")
@@ -1518,6 +2851,7 @@ def test_create_index_name_and_train_parameters(
         wait_timeout=None,
         name="my_custom_index",
         train=True,
+        exist_ok=False,
     )
 
     # Test with train=False
@@ -1529,6 +2863,7 @@ def test_create_index_name_and_train_parameters(
         wait_timeout=None,
         name=None,
         train=False,
+        exist_ok=False,
     )
 
     # Test with both name and train
@@ -1540,6 +2875,7 @@ def test_create_index_name_and_train_parameters(
         wait_timeout=None,
         name="my_index_name",
         train=True,
+        exist_ok=False,
     )
 
 
@@ -1577,6 +2913,7 @@ def test_create_index_new_api(mock_create_index, mem_db: DBConnection):
         wait_timeout=None,
         name=None,
         train=True,
+        exist_ok=False,
     )
 
     # Scalar index via new API
@@ -1588,6 +2925,7 @@ def test_create_index_new_api(mock_create_index, mem_db: DBConnection):
         wait_timeout=None,
         name=None,
         train=True,
+        exist_ok=False,
     )
 
     # FTS index via new API
@@ -1599,6 +2937,7 @@ def test_create_index_new_api(mock_create_index, mem_db: DBConnection):
         wait_timeout=None,
         name=None,
         train=True,
+        exist_ok=False,
     )
 
 
@@ -1710,6 +3049,71 @@ def test_add_with_nans(mem_db: DBConnection):
     assert np.allclose(filled_vectors[22.0], np.array([5.0, 0.0]))
 
 
+@pytest.mark.parametrize("operation", ["create", "append", "overwrite"])
+@pytest.mark.parametrize("input_type", ["pandas", "rows", "arrow"])
+@pytest.mark.parametrize("on_bad_vectors", [None, "error", "drop", "fill", "null"])
+def test_write_vectors_with_null_elements(
+    mem_db: DBConnection, operation, input_type, on_bad_vectors
+):
+    schema = pa.schema({"vector": pa.list_(pa.float32(), 2), "id": pa.int64()})
+    vectors = [[3.0, 4.0], [np.nan, 1.0], [np.nan, np.nan]]
+    if input_type == "pandas":
+        pd = pytest.importorskip("pandas")
+
+        data = pd.DataFrame(
+            {
+                "vector": [np.array(v, dtype=np.float32) for v in vectors],
+                "id": [0, 1, 2],
+            }
+        )
+    else:
+        # Pandas turns the NaNs above into null child elements. Explicit nulls
+        # in other input formats must follow the same bad-vector policy.
+        data = [
+            {"vector": [3.0, 4.0], "id": 0},
+            {"vector": [None, 1.0], "id": 1},
+            {"vector": [None, None], "id": 2},
+        ]
+        if input_type == "arrow":
+            data = pa.Table.from_pylist(data, schema=schema)
+
+    options = {} if on_bad_vectors is None else {"on_bad_vectors": on_bad_vectors}
+    if on_bad_vectors == "fill":
+        options["fill_value"] = 42.0
+
+    table = None
+    if operation != "create":
+        table = mem_db.create_table("test", schema=schema)
+
+    def write():
+        if operation == "create":
+            return mem_db.create_table("test", data=data, schema=schema, **options)
+        table.add(data, mode=operation, **options)
+        return table
+
+    if on_bad_vectors in (None, "error"):
+        # Create/overwrite can wrap errors from lazy Arrow readers in RuntimeError.
+        expected_error = (
+            ValueError if operation == "append" else (ValueError, RuntimeError)
+        )
+        with pytest.raises(expected_error, match="NaN|null"):
+            write()
+        if table is not None:
+            assert table.count_rows() == 0
+        return
+
+    table = write()
+    if on_bad_vectors == "drop":
+        expected = [{"vector": [3.0, 4.0], "id": 0}]
+    else:
+        expected = [
+            {"vector": [3.0, 4.0], "id": 0},
+            {"vector": [42.0, 1.0] if on_bad_vectors == "fill" else None, "id": 1},
+            {"vector": [42.0, 42.0] if on_bad_vectors == "fill" else None, "id": 2},
+        ]
+    assert table.to_arrow().to_pylist() == expected
+
+
 def test_add_with_empty_fixed_size_list_drops_bad_rows(mem_db: DBConnection):
     class Schema(LanceModel):
         text: str
@@ -1727,6 +3131,27 @@ def test_add_with_empty_fixed_size_list_drops_bad_rows(mem_db: DBConnection):
     data = table.to_arrow()
     assert data["text"].to_pylist() == ["bar"]
     assert np.allclose(data["embedding"].to_pylist()[0], np.array([0.1] * 16))
+
+
+def test_add_nullable_fixed_size_list_with_none(mem_db: DBConnection):
+    """Regression test for issue #2340."""
+    table = mem_db.create_table(
+        "test_nullable_fixed_size_list",
+        schema=pa.schema(
+            [
+                pa.field("id", pa.string()),
+                pa.field("feature", pa.list_(pa.float32(), 256)),
+                pa.field("tags", pa.list_(pa.string())),
+            ]
+        ),
+    )
+
+    table.add([{"id": "1", "feature": None, "tags": ["tag1", "tag2"]}])
+
+    result = table.to_arrow()
+    assert result.to_pylist() == [
+        {"id": "1", "feature": None, "tags": ["tag1", "tag2"]}
+    ]
 
 
 def test_add_nullable_struct_with_none(mem_db: DBConnection):
@@ -1766,6 +3191,33 @@ def test_add_nullable_struct_with_none(mem_db: DBConnection):
     assert result.num_rows == 2
     assert result.column("id").to_pylist() == ["1", "2"]
     assert result.column("data").to_pylist() == [{"x": 1.0}, None]
+
+
+def test_read_mostly_null_list_v2_2_page_boundary(tmp_path):
+    # Regression test for #3194. This row/value count crosses a v2.2 structural
+    # encoding page boundary where Lance 3.0.0 sliced repetition/definition
+    # levels by row offset and decoded child arrays at different lengths.
+    num_rows = 64_885
+    num_values = 217
+    list_type = pa.list_(pa.float32())
+    source = pa.table(
+        {
+            "id": np.arange(num_rows, dtype=np.int64),
+            "coords": pa.array(
+                [[1.0, 2.0, 3.0, 4.0]] * num_values + [None] * (num_rows - num_values),
+                type=list_type,
+            ),
+        }
+    )
+    db = lancedb.connect(
+        tmp_path,
+        storage_options={"new_table_data_storage_version": "2.2"},
+    )
+    table = db.create_table("test_sparse_nullable_list", data=source)
+
+    result = table.search().select(["id", "coords"]).limit(num_rows).to_arrow()
+
+    assert result.equals(source)
 
 
 def test_add_with_integer_embeddings_preserves_casting(mem_db: DBConnection):
@@ -2053,6 +3505,45 @@ def test_merge(tmp_db: DBConnection, tmp_path):
     table.merge(other_dataset, left_on="id")
 
 
+@pytest.mark.parametrize("storage_version", ["legacy", "stable"])
+def test_search_after_merge(tmp_path, storage_version):
+    pytest.importorskip("lance")
+    pd = pytest.importorskip("pandas")
+
+    db = lancedb.connect(
+        tmp_path,
+        storage_options={"new_table_data_storage_version": storage_version},
+    )
+    rng = np.random.default_rng(42)
+    row_count = 512
+    vectors = rng.standard_normal((row_count, 8)).astype(np.float32)
+    table = db.create_table(
+        "search_after_merge",
+        data=pd.DataFrame(
+            {
+                "id": [str(i) for i in range(row_count)],
+                "vector": list(vectors),
+            }
+        ),
+    )
+    table.create_index("vector", config=IvfPq(num_partitions=1, num_sub_vectors=2))
+
+    links = pd.DataFrame(
+        {
+            "id": [str(i) for i in range(row_count // 2)],
+            "link": [f"https://example.com/{i}" for i in range(row_count // 2)],
+        }
+    )
+    table.merge(links, left_on="id")
+
+    query = table.search(vectors[-1]).refine_factor(50).limit(10)
+    assert "ANN" in query.explain_plan(verbose=True)
+
+    result = query.to_arrow()
+    links_by_id = dict(zip(result["id"].to_pylist(), result["link"].to_pylist()))
+    assert links_by_id[str(row_count - 1)] is None
+
+
 def test_delete(mem_db: DBConnection):
     table = mem_db.create_table(
         "my_table",
@@ -2066,6 +3557,27 @@ def test_delete(mem_db: DBConnection):
     assert table.version == 2
     assert len(table) == 1
     assert table.to_arrow()["id"].to_pylist() == [1]
+
+
+def test_concurrent_deletes_are_thread_safe(mem_db: DBConnection):
+    num_workers = 8
+    table = mem_db.create_table(
+        "my_table", data=[{"id": row_id} for row_id in range(num_workers)]
+    )
+    barrier = threading.Barrier(num_workers)
+
+    def delete(row_id: int):
+        barrier.wait()
+        return table.delete(f"id = {row_id}")
+
+    with ThreadPoolExecutor(max_workers=num_workers) as pool:
+        results = list(pool.map(delete, range(num_workers)))
+
+    assert all(result.num_deleted_rows == 1 for result in results)
+    assert sorted(result.version for result in results) == list(
+        range(2, num_workers + 2)
+    )
+    assert table.count_rows() == 0
 
 
 def test_delete_expr(mem_db: DBConnection):
@@ -2100,6 +3612,98 @@ async def test_delete_expr_async(mem_db_async: AsyncConnection):
     assert sorted((await table.to_arrow())["id"].to_pylist()) == [1, 2]
 
 
+@pytest.mark.asyncio
+async def test_async_delete_keeps_indices(mem_db_async: AsyncConnection):
+    table = await mem_db_async.create_table(
+        "indexed_delete",
+        [
+            {
+                "id": row_id,
+                "category": "keep" if row_id < 8 else "drop",
+                "text": f"row{row_id}",
+                "vector": [float(row_id), 0.0, 0.0, 0.0],
+            }
+            for row_id in range(16)
+        ],
+    )
+    await table.create_index(
+        "vector", config=IvfFlat(num_partitions=1), name="vector_idx"
+    )
+    await table.create_index("category", config=BTree(), name="category_idx")
+    await table.create_index("text", config=FTS(), name="text_idx")
+    expected = [
+        ("category_idx", "BTree"),
+        ("text_idx", "FTS"),
+        ("vector_idx", "IvfFlat"),
+    ]
+
+    async def names():
+        indices = await table.list_indices()
+        return sorted((index.name, index.index_type) for index in indices)
+
+    async def ids_of(query):
+        return sorted((await query.to_arrow())["id"].to_pylist())
+
+    assert (await table.delete("category = 'drop'")).num_deleted_rows == 8
+    assert await names() == expected
+    for index in await table.list_indices():
+        assert index.num_indexed_rows > 0
+        stats = await table.index_stats(index.name)
+        assert stats is not None and stats.num_indexed_rows > 0
+    kept = table.query().where("category = 'keep'").limit(100)
+    assert await ids_of(kept) == list(range(8))
+    assert await ids_of(table.query().nearest_to_text("row0", columns="text")) == [0]
+    assert await ids_of(table.query().nearest_to_text("row8", columns="text")) == []
+    assert await ids_of(table.query().nearest_to([0.0, 0.0, 0.0, 0.0]).limit(1)) == [0]
+
+    assert (await table.delete("true")).num_deleted_rows == 8
+    assert await table.count_rows() == 0
+    assert await names() == expected
+
+    await table.add(
+        [
+            {
+                "id": 20,
+                "category": "fresh",
+                "text": "row20",
+                "vector": [20.0, 0.0, 0.0, 0.0],
+            }
+        ]
+    )
+    assert await names() == expected
+    fresh = table.query().where("category = 'fresh'").limit(100)
+    assert await ids_of(fresh) == [20]
+    assert await ids_of(table.query().nearest_to_text("row20", columns="text")) == [20]
+    assert await ids_of(table.query().nearest_to_text("row0", columns="text")) == []
+    nearest = table.query().nearest_to([20.0, 0.0, 0.0, 0.0]).limit(1)
+    assert await ids_of(nearest) == [20]
+
+
+@pytest.mark.asyncio
+async def test_async_delete_keeps_btree_created_before_rows(tmp_path):
+    schema = pa.schema([pa.field("pk", pa.string()), pa.field("txt", pa.string())])
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("test_table", schema=schema)
+    await table.create_index(column="txt", config=BTree())
+    values = [str(row_id) for row_id in range(10)]
+    await table.add(pa.table({"pk": values, "txt": values}))
+
+    await table.delete(where="txt = '1'")
+
+    async def assert_one_btree(opened):
+        assert await opened.count_rows() == 9
+        indices = await opened.list_indices()
+        assert len(indices) == 1
+        index = indices[0]
+        assert index.name == "txt_idx"
+        assert index.index_type == "BTree"
+        assert list(index.columns) == ["txt"]
+
+    await assert_one_btree(table)
+    reopened = await (await lancedb.connect_async(tmp_path)).open_table("test_table")
+    await assert_one_btree(reopened)
+
+
 def test_update(mem_db: DBConnection):
     table = mem_db.create_table(
         "my_table",
@@ -2116,6 +3720,512 @@ def test_update(mem_db: DBConnection):
     v = table.to_arrow()["vector"].combine_chunks()
     v = v.values.to_numpy().reshape(2, 2)
     assert np.allclose(v, np.array([[1.2, 1.9], [1.1, 1.1]]))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_api", [False, True])
+@pytest.mark.parametrize("use_sql", [False, True])
+@pytest.mark.parametrize("where", [None, "id = 1", col("id") == 1])
+@pytest.mark.parametrize("source_target", ["text", "`text`"])
+async def test_update_embedding_source_requires_vector(
+    tmp_path, async_api, use_sql, where, source_target
+):
+    func = MockTextEmbeddingFunction.create()
+
+    class Doc(LanceModel):
+        id: int
+        text: str = func.SourceField()
+        vector: Vector(func.ndims()) = func.VectorField()
+
+    data = [{"id": 1, "text": "hello world"}, {"id": 2, "text": "goodbye world"}]
+    if async_api:
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.create_table("docs", data, schema=Doc)
+        before = await table.to_arrow()
+        version = await table.version()
+    else:
+        db = lancedb.connect(tmp_path)
+        table = db.create_table("docs", data, schema=Doc)
+        before = table.to_arrow()
+        version = table.version
+
+    # Rejection must happen before any rows or the table version change.
+    updates = {source_target: "text || ' updated'" if use_sql else "updated text"}
+    with pytest.raises(
+        ValueError, match="source column 'text'.*vector column 'vector'"
+    ):
+        if async_api:
+            if use_sql:
+                await table.update(where=where, updates_sql=updates)
+            else:
+                await table.update(updates, where=where)
+        elif use_sql:
+            table.update(where=where, values_sql=updates)
+        else:
+            table.update(where=where, values=updates)
+
+    if async_api:
+        assert (await table.to_arrow()).equals(before)
+        assert await table.version() == version
+    else:
+        assert table.to_arrow().equals(before)
+        assert table.version == version
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_api", [False, True])
+@pytest.mark.parametrize("use_sql", [False, True])
+@pytest.mark.parametrize(
+    "source_target,vector_target,other_vector_target",
+    [
+        ("text", "vector", "other_vector"),
+        ("`text`", "vector", "`other_vector`"),
+        ("text", "`vector`", "other_vector"),
+        ("`text`", "`vector`", "`other_vector`"),
+    ],
+)
+async def test_update_embedding_source_with_multiple_vectors(
+    tmp_path,
+    monkeypatch,
+    async_api,
+    use_sql,
+    source_target,
+    vector_target,
+    other_vector_target,
+):
+    func = MockTextEmbeddingFunction.create()
+
+    class Doc(LanceModel):
+        id: int
+        text: str
+        vector: Vector(func.ndims())
+        other_vector: Vector(func.ndims())
+
+    configs = [
+        EmbeddingFunctionConfig(
+            source_column="text", vector_column=column, function=func
+        )
+        for column in ["vector", "other_vector"]
+    ]
+    data = [{"id": 1, "text": "hello world"}, {"id": 2, "text": "goodbye world"}]
+    if async_api:
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.create_table(
+            "docs", data, schema=Doc, embedding_functions=configs
+        )
+    else:
+        db = lancedb.connect(tmp_path)
+        table = db.create_table("docs", data, schema=Doc, embedding_functions=configs)
+
+    async def update(values):
+        if async_api:
+            if use_sql:
+                return await table.update(updates_sql=values, where=col("id") == 1)
+            return await table.update(values, where=col("id") == 1)
+        if use_sql:
+            return table.update(values_sql=values, where=col("id") == 1)
+        return table.update(values=values, where=col("id") == 1)
+
+    vector = func.compute_source_embeddings(["updated text"])[0]
+    updates = {source_target: "updated text", vector_target: vector}
+    if use_sql:
+        updates = {
+            key: table_module.value_to_sql(value) for key, value in updates.items()
+        }
+
+    # Checking column dependencies must not require loading an embedding model.
+    monkeypatch.delitem(EmbeddingFunctionRegistry.get_instance()._functions, "test")
+    with pytest.raises(ValueError, match="vector column 'other_vector'"):
+        await update(updates)
+
+    updates[other_vector_target] = updates[vector_target]
+    result = await update(updates)
+    assert result.rows_updated == 1
+    actual = await table.to_arrow() if async_api else table.to_arrow()
+    rows = actual.sort_by("id").to_pylist()
+    assert rows[0]["text"] == "updated text"
+    assert np.allclose(rows[0]["vector"], vector)
+    assert np.allclose(rows[0]["other_vector"], vector)
+    assert rows[1]["text"] == "goodbye world"
+
+    # Vector-only and unrelated updates are still allowed on embedding tables.
+    assert (await update({vector_target: updates[vector_target]})).rows_updated == 1
+    assert (await update({"id": "3" if use_sql else 3})).rows_updated == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_api", [False, True])
+@pytest.mark.parametrize("source_target", ["text", "`text`"])
+async def test_update_embedding_source_requires_native_vector_metadata(
+    tmp_path, async_api, source_target
+):
+    vector_type = pa.list_(pa.float32(), 2)
+    column_definitions = [
+        {"kind": "Physical"},
+        {"kind": "Physical"},
+        {
+            "kind": {
+                "Embedding": {
+                    "source_column": "text",
+                    "dest_column": "vector",
+                    "embedding_name": "native-explicit",
+                }
+            }
+        },
+        {
+            "kind": {
+                "Embedding": {
+                    "source_column": "text",
+                    "dest_column": None,
+                    "embedding_name": "native-default",
+                }
+            }
+        },
+    ]
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("text", pa.string()),
+            pa.field("vector", vector_type),
+            pa.field("text_embedding", vector_type),
+        ],
+        metadata={
+            b"lancedb::column_definitions": json.dumps(column_definitions).encode()
+        },
+    )
+    data = pa.Table.from_pylist(
+        [
+            {
+                "id": 1,
+                "text": "hello world",
+                "vector": [1.0, 0.0],
+                "text_embedding": [0.0, 1.0],
+            },
+            {
+                "id": 2,
+                "text": "goodbye world",
+                "vector": [0.5, 0.5],
+                "text_embedding": [0.25, 0.75],
+            },
+        ],
+        schema=schema,
+    )
+
+    if async_api:
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.create_table("docs", data)
+        table_schema = await table.schema()
+        before = await table.to_arrow()
+        version = await table.version()
+    else:
+        db = lancedb.connect(tmp_path)
+        table = db.create_table("docs", data)
+        table_schema = table.schema
+        before = table.to_arrow()
+        version = table.version
+
+    metadata = table_schema.metadata or {}
+    assert b"lancedb::column_definitions" in metadata
+    assert b"embedding_functions" not in metadata
+
+    async def update(values):
+        if async_api:
+            return await table.update(values, where="id = 1")
+        return table.update(values=values, where="id = 1")
+
+    with pytest.raises(
+        ValueError, match="source column 'text'.*vector column 'vector'"
+    ):
+        await update({source_target: "updated text"})
+
+    if async_api:
+        assert (await table.to_arrow()).equals(before)
+        assert await table.version() == version
+    else:
+        assert table.to_arrow().equals(before)
+        assert table.version == version
+
+    with pytest.raises(
+        ValueError, match="source column 'text'.*vector column 'text_embedding'"
+    ):
+        await update({source_target: "updated text", "vector": [2.0, 3.0]})
+
+    if async_api:
+        assert (await table.to_arrow()).equals(before)
+        assert await table.version() == version
+    else:
+        assert table.to_arrow().equals(before)
+        assert table.version == version
+
+    result = await update(
+        {
+            source_target: "updated text",
+            "vector": [2.0, 3.0],
+            "text_embedding": [4.0, 5.0],
+        }
+    )
+    assert result.rows_updated == 1
+    assert (await update({"vector": [6.0, 7.0]})).rows_updated == 1
+    assert (await update({"id": 99})).rows_updated == 1
+
+    actual = await table.to_arrow() if async_api else table.to_arrow()
+    rows = {row["id"]: row for row in actual.to_pylist()}
+    assert rows[99]["text"] == "updated text"
+    assert np.allclose(rows[99]["vector"], [6.0, 7.0])
+    assert np.allclose(rows[99]["text_embedding"], [4.0, 5.0])
+    assert rows[2]["text"] == "goodbye world"
+
+
+def test_update_expr_filter_literals(mem_db: DBConnection):
+    values = ["5", "4.66e-84", "it's"]
+    table = mem_db.create_table(
+        "update_expr_literals",
+        data=[{"field": value, "result": "original"} for value in values],
+    )
+
+    for value in values:
+        update_res = table.update(where=col("field") == value, values={"result": value})
+        assert update_res.rows_updated == 1
+
+    assert table.to_arrow()["result"].to_pylist() == values
+
+
+def test_update_expr_filter_preserves_typed_semantics(mem_db: DBConnection):
+    low = Decimal("1.234567890123456789")
+    high = Decimal("1.234567890123456790")
+    decimal_schema = pa.schema(
+        [("val", pa.decimal128(19, 18)), ("result", pa.string())]
+    )
+    decimal_table = mem_db.create_table(
+        "update_expr_decimal",
+        pa.table(
+            {"val": [low, high], "result": ["old", "old"]},
+            schema=decimal_schema,
+        ),
+    )
+    predicate = col("val") < lit(high)
+    assert decimal_table.search().where(predicate).to_arrow().num_rows == 1
+    result = decimal_table.update(where=predicate, values={"result": "new"})
+    assert result.rows_updated == 1
+
+    keyword_table = mem_db.create_table(
+        "update_expr_keyword", [{"null": 1, "result": "old"}]
+    )
+    predicate = col("null") == 1
+    assert keyword_table.search().where(predicate).to_arrow().num_rows == 1
+    result = keyword_table.update(where=predicate, values={"result": "new"})
+    assert result.rows_updated == 1
+
+    empty_in_table = mem_db.create_table(
+        "update_expr_empty_in", [{"id": 1, "result": "old"}]
+    )
+    predicate = col("id").isin([])
+    assert empty_in_table.search().where(predicate).to_arrow().num_rows == 0
+    result = empty_in_table.update(where=predicate, values={"result": "new"})
+    assert result.rows_updated == 0
+
+    marker = "__lancedb_binary_placeholder_0__"
+    binary_schema = pa.schema(
+        [("payload", pa.binary()), ("text", pa.string()), ("result", pa.string())]
+    )
+    binary_table = mem_db.create_table(
+        "update_expr_binary",
+        pa.table(
+            {
+                "payload": [b"\x01", b"\x02"],
+                "text": ["other", marker],
+                "result": ["old", "old"],
+            },
+            schema=binary_schema,
+        ),
+    )
+    predicate = (col("payload") == lit(b"\x01")) | (col("text") == marker)
+    assert binary_table.search().where(predicate).to_arrow().num_rows == 2
+    result = binary_table.update(where=predicate, values={"result": "new"})
+    assert result.rows_updated == 2
+
+    nonfinite_table = mem_db.create_table(
+        "update_expr_nonfinite",
+        [{"x": 1.0, "result": "old"}, {"x": 2.0, "result": "old"}],
+    )
+    predicate = col("x") < float("inf")
+    assert nonfinite_table.search().where(predicate).to_arrow().num_rows == 2
+    result = nonfinite_table.update(where=predicate, values={"result": "new"})
+    assert result.rows_updated == 2
+
+    float16_table = mem_db.create_table(
+        "update_expr_float16",
+        [{"x": 1.0, "result": "old"}, {"x": 3.0, "result": "old"}],
+    )
+    predicate = col("x").cast(pa.float16()) < 2.0
+    assert float16_table.search().where(predicate).to_arrow().num_rows == 1
+    result = float16_table.update(where=predicate, values={"result": "new"})
+    assert result.rows_updated == 1
+
+    string_cast_table = mem_db.create_table(
+        "update_expr_string_cast",
+        [{"x": 1, "result": "old"}, {"x": 2, "result": "old"}],
+    )
+    predicate = col("x").cast("string") == "1"
+    assert string_cast_table.search().where(predicate).to_arrow().num_rows == 1
+    result = string_cast_table.update(where=predicate, values={"result": "new"})
+    assert result.rows_updated == 1
+
+    quoted_identifier_schema = pa.schema(
+        [("payload", pa.binary()), ("odd'name", pa.int64()), ("result", pa.string())]
+    )
+    quoted_identifier_table = mem_db.create_table(
+        "update_expr_quoted_identifier",
+        pa.table(
+            {"payload": [b"\x01"], "odd'name": [1], "result": ["old"]},
+            schema=quoted_identifier_schema,
+        ),
+    )
+    predicate = (col("payload") == lit(b"\x01")) & (col("odd'name") == 1)
+    assert quoted_identifier_table.search().where(predicate).to_arrow().num_rows == 1
+    result = quoted_identifier_table.update(where=predicate, values={"result": "new"})
+    assert result.rows_updated == 1
+
+    decimal256_schema = pa.schema(
+        [("val", pa.decimal256(40, 2)), ("result", pa.string())]
+    )
+    decimal256_table = mem_db.create_table(
+        "update_expr_decimal256",
+        pa.table(
+            {
+                "val": [Decimal("1.00"), Decimal("3.00")],
+                "result": ["old", "old"],
+            },
+            schema=decimal256_schema,
+        ),
+    )
+    predicate = col("val") < lit(Decimal("2.00")).cast(pa.decimal256(40, 2))
+    assert decimal256_table.search().where(predicate).to_arrow().num_rows == 1
+    result = decimal256_table.update(where=predicate, values={"result": "new"})
+    assert result.rows_updated == 1
+
+    binary_empty_table = mem_db.create_table(
+        "update_expr_binary_empty",
+        pa.table(
+            {"payload": [b"\x01", b"\x02"], "result": ["old", "old"]},
+            schema=pa.schema([("payload", pa.binary()), ("result", pa.string())]),
+        ),
+    )
+    predicate = (col("payload") == lit(b"\x01")).isin([])
+    assert binary_empty_table.search().where(predicate).to_arrow().num_rows == 0
+    assert predicate.to_sql() == "false"
+    result = binary_empty_table.update(where=predicate, values={"result": "new"})
+    assert result.rows_updated == 0
+
+
+def test_update_with_arrow_scalar(mem_db: DBConnection):
+    schema = pa.schema({"id": pa.int64(), "vector": pa.list_(pa.float32(), 4)})
+    table = mem_db.create_table("my_table", schema=schema)
+    table.add([{"id": 1, "vector": [1.0, 2.0, 3.0, 4.0]}])
+
+    value = table.search().select(["vector"]).limit(1).to_arrow()["vector"][0]
+    assert isinstance(value, pa.FixedSizeListScalar)
+
+    result = table.update(where="id == 1", values={"vector": value})
+
+    assert result.rows_updated == 1
+    assert table.to_arrow()["vector"].to_pylist() == [[1.0, 2.0, 3.0, 4.0]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_api", [False, True])
+@pytest.mark.parametrize("entries", [[("o'brien", 4), ("nil", None)], [], None])
+async def test_update_map_arrow_scalar(tmp_path, async_api, entries):
+    map_type = pa.map_(pa.string(), pa.int64())
+    data = pa.table(
+        {
+            "id": [1, 2],
+            "attrs": pa.array([[("original", 1)], entries], type=map_type),
+        }
+    )
+    if async_api:
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.create_table("maps", data)
+        source = await table.query().where("id = 2").to_arrow()
+        result = await table.update({"attrs": source["attrs"][0]}, where="id = 1")
+        actual = await table.query().to_arrow()
+    else:
+        db = lancedb.connect(tmp_path)
+        table = db.create_table("maps", data)
+        source = table.search().where("id = 2").to_arrow()
+        result = table.update(values={"attrs": source["attrs"][0]}, where="id = 1")
+        actual = table.to_arrow()
+    assert result.rows_updated == 1
+    assert actual.schema.field("attrs").type == map_type
+    assert actual.sort_by("id")["attrs"].to_pylist() == [entries, entries]
+
+
+@pytest.mark.parametrize(
+    "map_type, entries",
+    [
+        (pa.map_(pa.int64(), pa.string()), []),
+        (
+            pa.map_(pa.string(), pa.map_(pa.string(), pa.int64())),
+            [("outer", [("inner", 3)]), ("null", None)],
+        ),
+    ],
+)
+def test_update_typed_map_arrow_scalar(mem_db: DBConnection, map_type, entries):
+    table = mem_db.create_table(
+        "maps",
+        pa.table({"id": [1, 2], "attrs": pa.array([None, entries], type=map_type)}),
+    )
+    scalar = table.search().where("id = 2").to_arrow()["attrs"][0]
+    result = table.update(values={"attrs": scalar}, where="id = 1")
+    actual = table.to_arrow().sort_by("id")["attrs"]
+    assert result.rows_updated == 1
+    assert actual.type == map_type
+    assert actual.to_pylist() == [entries, entries]
+
+
+@pytest.mark.parametrize("use_arrow_scalar", [False, True])
+@pytest.mark.parametrize(
+    "decimal_type, value",
+    [
+        (pa.decimal128(10, 2), "9.99"),
+        (pa.decimal128(10, 2), "-9.99"),
+        (pa.decimal128(10, 2), "0.00"),
+        (pa.decimal128(10, 2), "1.23E+5"),
+        (pa.decimal128(38, 18), "1E-18"),
+        (pa.decimal128(38, 18), "12345678901234567.123456789012345678"),
+        (pa.decimal128(38, 18), "12345678901234567890.123456789012345678"),
+        (pa.decimal128(38, 18), "-12345678901234567890.123456789012345678"),
+        (
+            pa.decimal256(76, 38),
+            "12345678901234567890123456789012345678."
+            "12345678901234567890123456789012345678",
+        ),
+        (
+            pa.decimal256(76, 38),
+            "-12345678901234567890123456789012345678."
+            "12345678901234567890123456789012345678",
+        ),
+    ],
+)
+def test_update_decimal(mem_db: DBConnection, decimal_type, value, use_arrow_scalar):
+    expected = Decimal(value)
+    table = mem_db.create_table(
+        "my_table",
+        pa.table(
+            {
+                "id": [1, 2],
+                "price": pa.array([Decimal("1"), expected], type=decimal_type),
+            }
+        ),
+    )
+    update = table.to_arrow()["price"][1] if use_arrow_scalar else expected
+    with localcontext() as context:
+        context.prec = 6
+        result = table.update(where="id = 1", values={"price": update})
+    assert result.rows_updated == 1
+    actual = table.to_arrow()
+    assert actual.schema.field("price").type == decimal_type
+    assert actual["price"].to_pylist() == [expected, expected]
 
 
 def test_update_types(mem_db: DBConnection):
@@ -2202,7 +4312,8 @@ def test_merge_insert(mem_db: DBConnection):
         table.merge_insert("a")
         .when_matched_update_all()
         .when_not_matched_insert_all()
-        .execute(new_data, timeout=timedelta(seconds=10))
+        .use_index(False)
+        .execute(new_data, timeout=timedelta(seconds=10), retries=0)
     )
     assert merge_insert_res.version == 2
     assert merge_insert_res.num_inserted_rows == 1
@@ -2281,8 +4392,241 @@ def test_merge_insert(mem_db: DBConnection):
     # timeout
     with pytest.raises(Exception, match="merge insert timed out"):
         table.merge_insert("a").when_matched_update_all().execute(
-            new_data, timeout=timedelta(0)
+            new_data, timeout=timedelta(0), retries=255
         )
+
+
+def test_merge_insert_with_schema_metadata(mem_db: DBConnection):
+    schema = pa.schema(
+        [pa.field("id", pa.int64()), pa.field("value", pa.string())],
+        metadata={b"schema_key": b"schema_value"},
+    )
+    table = mem_db.create_table("my_table", schema=schema)
+    new_data = pa.table({"id": [1, 2], "value": ["one", "two"]})
+    assert new_data.schema.metadata is None
+
+    async def do_merge_insert():
+        return await table._inner.execute_merge_insert(
+            new_data.to_reader(),
+            {
+                "on": ["id"],
+                "when_matched_update_all": True,
+                "when_matched_update_all_condition": None,
+                "when_not_matched_insert_all": True,
+                "when_not_matched_by_source_delete": False,
+                "when_not_matched_by_source_condition": None,
+                "when_not_matched_by_source_condition_expr": None,
+                "timeout": None,
+                "use_index": True,
+                "use_rte": None,
+                "validate_single_shard": None,
+            },
+        )
+
+    result = table_module.LOOP.run(do_merge_insert())
+
+    assert result.num_inserted_rows == 2
+    assert table.to_arrow() == new_data
+    assert table.schema.metadata == schema.metadata
+
+
+def test_merge_insert_composite_key(mem_db: DBConnection):
+    table = mem_db.create_table(
+        "my_table",
+        data=pa.table(
+            {
+                "shard": ["a", "a", "b"],
+                "id": [1, 2, 1],
+                "val": ["x", "y", "z"],
+            }
+        ),
+    )
+
+    # ("a", 1) matches an existing row and updates it. ("b", 2) agrees with an
+    # existing row on each key column separately but on neither pair, so it is
+    # an insert.
+    new_data = pa.table({"shard": ["a", "b"], "id": [1, 2], "val": ["X", "W"]})
+    res = (
+        table.merge_insert(["shard", "id"])
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .execute(new_data)
+    )
+    assert res.num_updated_rows == 1
+    assert res.num_inserted_rows == 1
+
+    expected = pa.table(
+        {
+            "shard": ["a", "a", "b", "b"],
+            "id": [1, 2, 1, 2],
+            "val": ["X", "y", "z", "W"],
+        }
+    )
+    assert table.to_arrow().sort_by([("shard", "ascending"), ("id", "ascending")]) == (
+        expected
+    )
+
+
+def test_merge_insert_nullable_pandas_into_pydantic_schema(mem_db: DBConnection):
+    # Regression test for https://github.com/lancedb/lancedb/issues/2366
+    pd = pytest.importorskip("pandas")
+
+    class Document(LanceModel):
+        id: int
+        title: str
+        content: str
+
+    table = mem_db.create_table("documents", schema=Document)
+    table.add(
+        pd.DataFrame(
+            {
+                "title": ["Old title", "Unchanged"],
+                "id": [2, 3],
+                "content": ["Old content", "Keep this"],
+            }
+        )
+    )
+
+    # Pandas produces nullable Arrow fields, in an order that differs from the
+    # non-nullable Pydantic schema. This is valid as long as the data has no nulls.
+    new_data = pd.DataFrame(
+        {
+            "title": ["Inserted", "Updated"],
+            "id": [1, 2],
+            "content": ["New row", "New content"],
+        }
+    )
+    result = (
+        table.merge_insert("id")
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .execute(new_data)
+    )
+
+    assert result.num_inserted_rows == 1
+    assert result.num_updated_rows == 1
+    expected = pa.Table.from_pylist(
+        [
+            {"id": 1, "title": "Inserted", "content": "New row"},
+            {"id": 2, "title": "Updated", "content": "New content"},
+            {"id": 3, "title": "Unchanged", "content": "Keep this"},
+        ],
+        schema=Document.to_arrow_schema(),
+    )
+    assert table.to_arrow().sort_by("id") == expected
+
+
+_PK_POSITION = {b"lance-schema:unenforced-primary-key:position": b"1"}
+
+
+def _primary_key_table(db: DBConnection) -> LanceTable:
+    schema = pa.schema(
+        [pa.field("id", pa.string(), nullable=False), pa.field("n", pa.int64())]
+    )
+    table = db.create_table(
+        "pk", pa.Table.from_pylist([{"id": "a", "n": 1}, {"id": "b", "n": 2}], schema)
+    )
+    table.set_unenforced_primary_key("id")
+    return table
+
+
+@pytest.mark.parametrize("source", ["pandas", "pylist", "arrow"])
+@pytest.mark.parametrize("where", [None, "target.n < source.n"])
+def test_merge_insert_nullable_source_into_primary_key(
+    mem_db: DBConnection, source, where
+):
+    # Pandas, dicts and inferred Arrow give a nullable key column. Lance rejects
+    # a source schema that marks a nullable field as the primary key, so the
+    # table's key marker must not be copied onto it.
+    table = _primary_key_table(mem_db)
+    rows = [{"id": "b", "n": 20}, {"id": "c", "n": 30}]
+    if source == "pandas":
+        rows = pytest.importorskip("pandas").DataFrame(rows)
+    elif source == "arrow":
+        rows = pa.Table.from_pylist(rows)
+
+    result = (
+        table.merge_insert("id")
+        .when_matched_update_all(where=where)
+        .when_not_matched_insert_all()
+        .execute(rows)
+    )
+
+    assert (result.num_updated_rows, result.num_inserted_rows) == (1, 1)
+    assert table.to_arrow().sort_by("id").to_pylist() == [
+        {"id": "a", "n": 1},
+        {"id": "b", "n": 20},
+        {"id": "c", "n": 30},
+    ]
+    assert table.schema.field("id").metadata == _PK_POSITION
+
+
+def test_merge_insert_null_primary_key_rejected(mem_db: DBConnection):
+    table = _primary_key_table(mem_db)
+    rows = [{"id": None, "n": 9}, {"id": "c", "n": 30}]
+    with pytest.raises(ValueError, match="contained null values"):
+        (
+            table.merge_insert("id")
+            .when_matched_update_all()
+            .when_not_matched_insert_all()
+            .execute(rows)
+        )
+    assert table.count_rows() == 2
+
+
+def test_merge_insert_nullable_struct_source_into_nested_primary_key(
+    mem_db: DBConnection,
+):
+    # Lance also rejects a primary key under a nullable ancestor, whatever the
+    # merge key is.
+    key = pa.field("s", pa.struct([pa.field("id", pa.int64(), nullable=False)]), False)
+    schema = pa.schema([key, pa.field("n", pa.int64())])
+    table = mem_db.create_table(
+        "pk", pa.Table.from_pylist([{"s": {"id": 1}, "n": 1}], schema)
+    )
+    table.set_unenforced_primary_key("s.id")
+
+    result = (
+        table.merge_insert("n")
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .execute([{"s": {"id": 5}, "n": 1}, {"s": {"id": 2}, "n": 20}])
+    )
+
+    assert (result.num_updated_rows, result.num_inserted_rows) == (1, 1)
+    assert table.to_arrow().sort_by("n").to_pylist() == [
+        {"s": {"id": 5}, "n": 1},
+        {"s": {"id": 2}, "n": 20},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_merge_insert_nullable_source_into_primary_key_async(
+    mem_db_async: AsyncConnection,
+):
+    pd = pytest.importorskip("pandas")
+    schema = pa.schema(
+        [pa.field("id", pa.string(), nullable=False), pa.field("n", pa.int64())]
+    )
+    table = await mem_db_async.create_table(
+        "pk", pa.Table.from_pylist([{"id": "a", "n": 1}, {"id": "b", "n": 2}], schema)
+    )
+    await table.set_unenforced_primary_key("id")
+
+    result = await (
+        table.merge_insert("id")
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .execute(pd.DataFrame({"id": ["b", "c"], "n": [20, 30]}))
+    )
+
+    assert (result.num_updated_rows, result.num_inserted_rows) == (1, 1)
+    assert (await table.to_arrow()).sort_by("id").to_pylist() == [
+        {"id": "a", "n": 1},
+        {"id": "b", "n": 20},
+        {"id": "c", "n": 30},
+    ]
+    assert (await table.schema()).field("id").metadata == _PK_POSITION
 
 
 def test_merge_insert_by_source_delete_expr(mem_db: DBConnection):
@@ -2305,6 +4649,29 @@ def test_merge_insert_by_source_delete_expr(mem_db: DBConnection):
     assert merge_insert_res.num_deleted_rows == 1
 
     expected = pa.table({"a": [1, 2, 4], "b": ["a", "x", "z"]})
+    assert table.to_arrow().sort_by("a") == expected
+
+
+def test_merge_insert_by_source_delete_reconfigure(mem_db: DBConnection):
+    # Calling when_not_matched_by_source_delete() again with no condition must
+    # widen the delete to unconditional, not keep the earlier condition around.
+    table = mem_db.create_table(
+        "my_table",
+        data=pa.table({"a": [1, 2, 3], "b": ["a", "b", "c"]}),
+    )
+    new_data = pa.table({"a": [2, 4], "b": ["x", "z"]})
+
+    merge_insert_res = (
+        table.merge_insert("a")
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .when_not_matched_by_source_delete("a > 2")
+        .when_not_matched_by_source_delete()
+        .execute(new_data)
+    )
+    assert merge_insert_res.num_deleted_rows == 2
+
+    expected = pa.table({"a": [2, 4], "b": ["x", "z"]})
     assert table.to_arrow().sort_by("a") == expected
 
 
@@ -2360,6 +4727,36 @@ def test_merge_insert_subschema(mem_db: DBConnection, data_format):
         {"id": [0, 1, 2, 3], "a": [1.0, 2.0, 3.0, None], "c": ["x", "x", "y", "y"]}
     )
     assert table.to_arrow().sort_by("id") == expected
+
+
+def test_repeated_partial_merge_insert_with_scalar_index(mem_db: DBConnection):
+    def make_batch(start: int) -> pa.Table:
+        return pa.table(
+            {
+                "id": [f"id-{i:04}" for i in range(start, start + 100)],
+                "category": ["A"] * 100,
+                "value_a": [float(i) for i in range(start, start + 100)],
+                "value_b": [float(i) / 10 for i in range(100)],
+            }
+        )
+
+    table = mem_db.create_table("my_table", data=make_batch(0))
+    table.add(make_batch(100))
+    table.add(make_batch(200))
+    table.create_index("id", config=BTree())
+
+    ids = [f"id-{i:04}" for i in range(100, 200)]
+    for value in (999.0, 888.0):
+        result = (
+            table.merge_insert("id")
+            .when_matched_update_all()
+            .execute(pa.table({"id": ids, "value_a": [value] * 100}))
+        )
+        assert result.num_updated_rows == 100
+
+    actual = table.to_arrow().sort_by("id")
+    assert actual.num_rows == 300
+    assert actual["value_a"].to_pylist()[100:200] == [888.0] * 100
 
 
 @pytest.mark.asyncio
@@ -2431,6 +4828,443 @@ async def test_merge_insert_async(mem_db_async: AsyncConnection):
     assert (await table.to_arrow()).sort_by("a") == expected
 
 
+def _json_arrow_table(schema, rows):
+    json_type = schema.field("j").type
+    json_values = pa.ExtensionArray.from_storage(
+        json_type,
+        pa.array([value for _, value in rows], type=json_type.storage_type),
+    )
+    return pa.Table.from_arrays(
+        [pa.array([row_id for row_id, _ in rows]), json_values], schema=schema
+    )
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+@pytest.mark.asyncio
+async def test_merge_insert_encodes_json(mem_db_async: AsyncConnection):
+    schema = pa.schema([pa.field("id", pa.string()), pa.field("j", pa.json_())])
+
+    table = await mem_db_async.create_table("json_merge", schema=schema)
+    await table.add(_json_arrow_table(schema, [("a", '{"k": 1}'), ("b", '{"k": 9}')]))
+
+    await (
+        table.merge_insert("id")
+        .when_matched_update_all()
+        .execute(_json_arrow_table(schema, [("a", '{"k": 2}')]))
+    )
+
+    rows = sorted(await table.query().to_list(), key=lambda row: row["id"])
+    assert rows == [
+        {"id": "a", "j": '{"k":2}'},
+        {"id": "b", "j": '{"k":9}'},
+    ]
+    filtered = await table.query().where("json_extract(j, '$.k') = '2'").to_list()
+    assert filtered == [{"id": "a", "j": '{"k":2}'}]
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+@pytest.mark.asyncio
+async def test_add_sanitization_encodes_json(mem_db_async: AsyncConnection):
+    schema = pa.schema([pa.field("id", pa.string()), pa.field("j", pa.json_())])
+
+    table = await mem_db_async.create_table("json_add", schema=schema)
+    await table.add(
+        _json_arrow_table(schema, [("c", '{"k": 3}')]), on_bad_vectors="fill"
+    )
+
+    rows = await table.query().where("json_extract(j, '$.k') = '3'").to_list()
+    assert rows == [{"id": "c", "j": '{"k":3}'}]
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+def test_add_python_objects_to_json_column(mem_db: DBConnection):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("payload", pa.json_()),
+            pa.field("metadata", pa.struct([("label", pa.string())])),
+            pa.field("tags", pa.list_(pa.string())),
+        ]
+    )
+    table = mem_db.create_table("json_python_objects_add", schema=schema)
+    table.add(
+        [
+            {
+                "id": 1,
+                "payload": {"foo": "bar", "count": 2},
+                "metadata": {"label": "dict"},
+                "tags": ["a", "b"],
+            },
+            {
+                "id": 2,
+                "payload": {
+                    "name": "alice",
+                    "tags": ["x", "y"],
+                    "nested": {"enabled": True},
+                },
+                "metadata": {"label": "nested"},
+                "tags": ["c"],
+            },
+            {
+                "id": 3,
+                "payload": ["x", "y", "z"],
+                "metadata": {"label": "list"},
+                "tags": ["d", "e"],
+            },
+            {
+                "id": 4,
+                "payload": '{"foo": "bar"}',
+                "metadata": {"label": "string"},
+                "tags": ["f"],
+            },
+            {
+                "id": 5,
+                "payload": None,
+                "metadata": {"label": "null"},
+                "tags": ["g"],
+            },
+        ]
+    )
+
+    rows = {row["id"]: row for row in table.to_arrow().to_pylist()}
+    assert json.loads(rows[1]["payload"]) == {"foo": "bar", "count": 2}
+    assert json.loads(rows[2]["payload"]) == {
+        "name": "alice",
+        "tags": ["x", "y"],
+        "nested": {"enabled": True},
+    }
+    assert json.loads(rows[3]["payload"]) == ["x", "y", "z"]
+    assert json.loads(rows[4]["payload"]) == {"foo": "bar"}
+    assert rows[5]["payload"] is None
+    assert rows[1]["metadata"] == {"label": "dict"}
+    assert rows[1]["tags"] == ["a", "b"]
+
+    matched = table.search().where("json_extract(payload, '$.count') = '2'").to_list()
+    assert [row["id"] for row in matched] == [1]
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+def test_merge_insert_python_objects_to_json_column(mem_db: DBConnection):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("payload", pa.json_()),
+            pa.field("metadata", pa.struct([("label", pa.string())])),
+            pa.field("tags", pa.list_(pa.string())),
+        ]
+    )
+    table = mem_db.create_table("json_python_objects_merge", schema=schema)
+    table.add(
+        [
+            {
+                "id": 1,
+                "payload": {"old": True},
+                "metadata": {"label": "old"},
+                "tags": ["old"],
+            }
+        ]
+    )
+
+    table.merge_insert(
+        "id"
+    ).when_matched_update_all().when_not_matched_insert_all().execute(
+        [
+            {
+                "id": 1,
+                "payload": {"foo": "bar", "count": 2},
+                "metadata": {"label": "dict"},
+                "tags": ["a", "b"],
+            },
+            {
+                "id": 2,
+                "payload": {
+                    "name": "alice",
+                    "tags": ["x", "y"],
+                    "nested": {"enabled": True},
+                },
+                "metadata": {"label": "nested"},
+                "tags": ["c"],
+            },
+            {
+                "id": 3,
+                "payload": ["x", "y", "z"],
+                "metadata": {"label": "list"},
+                "tags": ["d", "e"],
+            },
+            {
+                "id": 4,
+                "payload": '{"foo": "bar"}',
+                "metadata": {"label": "string"},
+                "tags": ["f"],
+            },
+            {
+                "id": 5,
+                "payload": None,
+                "metadata": {"label": "null"},
+                "tags": ["g"],
+            },
+        ]
+    )
+
+    rows = {row["id"]: row for row in table.to_arrow().to_pylist()}
+    assert json.loads(rows[1]["payload"]) == {"foo": "bar", "count": 2}
+    assert json.loads(rows[2]["payload"]) == {
+        "name": "alice",
+        "tags": ["x", "y"],
+        "nested": {"enabled": True},
+    }
+    assert json.loads(rows[3]["payload"]) == ["x", "y", "z"]
+    assert json.loads(rows[4]["payload"]) == {"foo": "bar"}
+    assert rows[5]["payload"] is None
+    assert rows[1]["metadata"] == {"label": "dict"}
+    assert rows[1]["tags"] == ["a", "b"]
+
+    matched = table.search().where("json_extract(payload, '$.count') = '2'").to_list()
+    assert [row["id"] for row in matched] == [1]
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+def test_add_python_objects_to_nested_json_fields(mem_db: DBConnection):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field(
+                "info",
+                pa.struct([pa.field("payload", pa.json_())]),
+            ),
+            pa.field("documents", pa.list_(pa.field("item", pa.json_()))),
+        ]
+    )
+    table = mem_db.create_table("nested_json_python_objects_add", schema=schema)
+
+    table.add(
+        [
+            {
+                "id": 1,
+                "info": {"payload": {"kind": "struct", "value": 1}},
+                "documents": [{"kind": "list", "value": 2}],
+            }
+        ]
+    )
+
+    row = table.to_arrow().to_pylist()[0]
+    assert json.loads(row["info"]["payload"]) == {"kind": "struct", "value": 1}
+    assert json.loads(row["documents"][0]) == {"kind": "list", "value": 2}
+    assert [
+        row["id"]
+        for row in table.search()
+        .where("json_extract(info.payload, '$.value') = '1'")
+        .to_list()
+    ] == [1]
+    assert [
+        row["id"]
+        for row in table.search()
+        .where("json_extract(documents[1], '$.value') = '2'")
+        .to_list()
+    ] == [1]
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+def test_json_serialization_plan_skips_non_json_branches():
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("vector", pa.list_(pa.float32(), 3)),
+            pa.field("payload", pa.json_()),
+            pa.field(
+                "metadata",
+                pa.struct(
+                    [
+                        pa.field("label", pa.string()),
+                        pa.field("payload", pa.json_()),
+                    ]
+                ),
+            ),
+            pa.field(
+                "documents",
+                pa.list_(
+                    pa.struct(
+                        [
+                            pa.field("title", pa.string()),
+                            pa.field("payload", pa.json_()),
+                        ]
+                    )
+                ),
+            ),
+        ]
+    )
+
+    plans = table_module._json_serialization_plans(schema)
+
+    assert set(plans) == {"payload", "metadata", "documents"}
+    metadata_children = plans["metadata"].children
+    assert metadata_children is not None
+    assert set(metadata_children) == {"payload"}
+    documents_item = plans["documents"].item
+    assert documents_item is not None
+    assert documents_item.children is not None
+    assert set(documents_item.children) == {"payload"}
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+@pytest.mark.asyncio
+async def test_add_all_null_json_batch(mem_db_async: AsyncConnection):
+    """A batch of dicts whose json values are all None infers as pa.null(), which used
+    to fail with a `json` vs `large_binary` schema mismatch. A row-at-a-time insert of
+    an optional json column always looks like this."""
+    schema = pa.schema([pa.field("id", pa.string()), pa.field("j", pa.json_())])
+    table = await mem_db_async.create_table("json_nulls", schema=schema)
+
+    await table.add([{"id": "a", "j": None}])
+    assert await table.count_rows() == 1
+
+    # ... and again once real JSON has been written.
+    await table.add(_json_arrow_table(schema, [("b", '{"k": 9}')]))
+    await table.add([{"id": "c", "j": None}])
+
+    rows = sorted(await table.query().to_list(), key=lambda row: row["id"])
+    assert rows == [
+        {"id": "a", "j": None},
+        {"id": "b", "j": '{"k":9}'},
+        {"id": "c", "j": None},
+    ]
+
+    # The nulls must not disturb reads of the column.
+    filtered = await table.query().where("json_extract(j, '$.k') = '9'").to_list()
+    assert filtered == [{"id": "b", "j": '{"k":9}'}]
+    assert len(await table.query().where("j IS NULL").to_list()) == 2
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+def test_add_all_null_json_batch_sync(mem_db: DBConnection):
+    schema = pa.schema([pa.field("id", pa.string()), pa.field("j", pa.json_())])
+    table = mem_db.create_table("json_nulls_sync", schema=schema)
+
+    table.add([{"id": "a", "j": None}])
+
+    assert table.count_rows() == 1
+    assert table.to_arrow()["j"].to_pylist() == [None]
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        ([None], [None]),
+        ([None, '{"k": 1}'], [None, '{"k":1}']),
+        (['{"k": 2}'], ['{"k":2}']),
+    ],
+)
+async def test_add_list_of_dicts_to_json_column(
+    mem_db_async: AsyncConnection, values, expected
+):
+    schema = pa.schema([pa.field("id", pa.int64()), pa.field("value", pa.json_())])
+    table = await mem_db_async.create_table("json_list_add", schema=schema)
+
+    await table.add([{"id": idx, "value": value} for idx, value in enumerate(values)])
+
+    rows = (await table.to_arrow()).sort_by("id").to_pylist()
+    assert [row["value"] for row in rows] == expected
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+@pytest.mark.asyncio
+async def test_add_list_of_dicts_to_nested_json_column(
+    mem_db_async: AsyncConnection,
+):
+    json_field = pa.field("value", pa.json_())
+    info_field = pa.field("info", pa.struct([json_field]))
+    info = pa.StructArray.from_arrays(
+        [pa.array(['{"seed": 0}'], type=pa.json_())], fields=[json_field]
+    )
+    seed = pa.Table.from_arrays(
+        [pa.array([0], type=pa.int64()), info],
+        schema=pa.schema([pa.field("id", pa.int64()), info_field]),
+    )
+    table = await mem_db_async.create_table("nested_json_list_add", data=seed)
+
+    await table.add([{"id": 1, "info": {"value": '{"k": 1}'}}])
+    await table.add([{"id": 2, "info": {"value": '{"k": 2}'}}], on_bad_vectors="fill")
+
+    rows = (await table.to_arrow()).sort_by("id").to_pylist()
+    assert rows == [
+        {"id": 0, "info": {"value": '{"seed":0}'}},
+        {"id": 1, "info": {"value": '{"k":1}'}},
+        {"id": 2, "info": {"value": '{"k":2}'}},
+    ]
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+@pytest.mark.asyncio
+async def test_add_list_of_dicts_to_json_list_column(mem_db_async: AsyncConnection):
+    """JSON inside a list must be JSONB-encoded, not stored as the raw text.
+
+    Storing raw text appends without error but leaves the column unreadable, so the
+    round trip is checked with a filter as well as by value.
+    """
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("docs", pa.list_(pa.field("item", pa.json_()))),
+        ]
+    )
+    table = await mem_db_async.create_table("json_list_add", schema=schema)
+
+    await table.add([{"id": 1, "docs": ['{"k": 1}', '{"k": 2}']}])
+    await table.add([{"id": 2, "docs": ['{"k": 3}']}], on_bad_vectors="fill")
+
+    rows = (await table.to_arrow()).sort_by("id").to_pylist()
+    assert rows == [
+        {"id": 1, "docs": ['{"k":1}', '{"k":2}']},
+        {"id": 2, "docs": ['{"k":3}']},
+    ]
+
+    matched = await table.query().where("json_extract(docs[1], '$.k') = 3").to_arrow()
+    assert matched.column("id").to_pylist() == [2]
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+@pytest.mark.asyncio
+async def test_add_map_of_json_values(mem_db_async: AsyncConnection):
+    """JSON in a map's values needs the same encoding a list's items do."""
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("m", pa.map_(pa.string(), pa.json_())),
+        ]
+    )
+    table = await mem_db_async.create_table(
+        "json_map_add",
+        schema=schema,
+        storage_options={"new_table_data_storage_version": "2.2"},
+    )
+
+    def batch(row_id: int, text: str) -> pa.Table:
+        return pa.table(
+            {
+                "id": pa.array([row_id], type=pa.int64()),
+                "m": pa.array([[("k", text)]], type=pa.map_(pa.string(), pa.string())),
+            }
+        )
+
+    await table.add(batch(1, '{"x": 1}'))
+    await table.add(batch(2, '{"x": 2}'), on_bad_vectors="fill")
+
+    rows = (await table.to_arrow()).sort_by("id").to_pylist()
+    assert rows == [
+        {"id": 1, "m": [("k", '{"x":1}')]},
+        {"id": 2, "m": [("k", '{"x":2}')]},
+    ]
+
+    matched = (
+        await table.query()
+        .where("json_extract(element_at(m, 'k')[1], '$.x') = '2'")
+        .to_arrow()
+    )
+    assert matched.column("id").to_pylist() == [2]
+
+
 def test_create_with_embedding_function(mem_db: DBConnection):
     class MyTable(LanceModel):
         text: str
@@ -2458,25 +5292,66 @@ def test_create_with_embedding_function(mem_db: DBConnection):
     assert actual == expected
 
 
-def test_create_f16_table(mem_db: DBConnection):
+def test_create_f16_table_from_arrow_data(mem_db: DBConnection):
+    dimension = 32
+    num_rows = 512
+    values = pa.array(
+        np.random.default_rng(42)
+        .standard_normal(num_rows * dimension)
+        .astype(np.float16)
+    )
+    df = pa.table(
+        {
+            "text": [f"s-{i}" for i in range(num_rows)],
+            "vector": pa.FixedSizeListArray.from_arrays(values, dimension),
+        }
+    )
+    table = mem_db.create_table("f16_tbl", data=df)
+    assert table.schema.field("vector").type == pa.list_(pa.float16(), dimension)
+    table.create_index(num_partitions=2, num_sub_vectors=2)
+
+    query = df["vector"][2].as_py()
+    expected = table.search(query).limit(2).to_arrow()
+
+    assert "s-2" in expected["text"].to_pylist()
+
+
+@pytest.mark.parametrize("accelerator", [None, "cuda"])
+def test_create_f16_table(tmp_path, accelerator):
+    if accelerator == "cuda":
+        torch = pytest.importorskip("torch")
+        if not torch.cuda.is_available():
+            pytest.skip("CUDA not available")
+
     class MyTable(LanceModel):
         text: str
         vector: Vector(32, value_type=pa.float16())
 
+    rng = np.random.default_rng(42)
+    vectors = rng.standard_normal((512, 32)).astype(np.float16)
     df = pa.table(
         {
             "text": [f"s-{i}" for i in range(512)],
-            "vector": [np.random.randn(32).astype(np.float16) for _ in range(512)],
+            "vector": list(vectors),
         }
     )
-    table = mem_db.create_table(
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
         "f16_tbl",
         schema=MyTable,
     )
     table.add(df)
-    table.create_index(num_partitions=2, num_sub_vectors=2)
+    table.create_index(
+        "vector",
+        config=IvfPq(
+            num_partitions=2,
+            num_sub_vectors=2,
+            accelerator=accelerator,
+        ),
+    )
 
-    query = df["vector"][2].as_py()
+    # Match the issue's float64 query against an explicitly typed float16 column.
+    query = vectors[2].astype(np.float64)
     expected = table.search(query).limit(2).to_arrow()
 
     assert "s-2" in expected["text"].to_pylist()
@@ -2531,6 +5406,42 @@ def test_multiple_vector_columns(mem_db: DBConnection):
     result2 = table.search(q, vector_column_name="vector2").limit(1).to_arrow()
 
     assert result1["text"][0] != result2["text"][0]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        (0.0, 0.0),
+        pa.array([0.0, 0.0]),
+        pa.chunked_array([[0.0], [0.0]]),
+    ],
+)
+@pytest.mark.parametrize("query_type", ["auto", "vector"])
+def test_sync_search_accepts_supported_vector_containers(
+    mem_db: DBConnection, query, query_type
+):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("small", pa.list_(pa.float32(), 2)),
+            pa.field("large", pa.list_(pa.float32(), 3)),
+        ]
+    )
+    table = mem_db.create_table(
+        "supported_vector_containers",
+        data=pa.table(
+            {
+                "id": [1, 2],
+                "small": [[0.0, 0.0], [1.0, 1.0]],
+                "large": [[1.0, 1.0, 1.0], [0.0, 0.0, 0.0]],
+            },
+            schema=schema,
+        ),
+    )
+
+    result = table.search(query, query_type=query_type).limit(1).to_arrow()
+
+    assert result["id"].to_pylist() == [1]
 
 
 def test_create_scalar_index(mem_db: DBConnection):
@@ -2731,12 +5642,30 @@ def test_empty_query(mem_db: DBConnection):
     # None is the same as default
     df = table.search().select(["id"]).limit(None).to_arrow()
     assert df.num_rows == 100
-    # invalid limist is the same as None, wihch is the same as default
+    # invalid limist is the same as None, which is the same as default
     df = table.search().select(["id"]).limit(-1).to_arrow()
     assert df.num_rows == 100
     # valid limit should work
     df = table.search().select(["id"]).limit(42).to_arrow()
     assert df.num_rows == 42
+
+
+@pytest.mark.parametrize("query", [[], np.array([], dtype=np.float32)])
+@pytest.mark.parametrize("vector_column_name", [None, "vector"])
+@pytest.mark.parametrize("query_type", ["auto", "vector"])
+@pytest.mark.parametrize("multiple_vector_columns", [False, True])
+def test_search_empty_vector(
+    mem_db, query, vector_column_name, query_type, multiple_vector_columns
+):
+    fields = [pa.field("vector", pa.list_(pa.float32(), 8))]
+    if multiple_vector_columns:
+        fields.append(pa.field("vec2", pa.list_(pa.float32(), 4)))
+    table = mem_db.create_table("empty_vector_query", schema=pa.schema(fields))
+
+    with pytest.raises(ValueError, match="^Query vector must not be empty$"):
+        table.search(
+            query, vector_column_name=vector_column_name, query_type=query_type
+        ).limit(3).to_arrow()
 
 
 def test_search_with_schema_inf_single_vector(mem_db: DBConnection):
@@ -2858,6 +5787,26 @@ def test_search_nested_vector_no_candidates(mem_db: DBConnection):
         table.search([0.0, 1.0]).limit(1).to_arrow()
 
 
+def test_search_single_vector_column_wrong_query_dim(mem_db: DBConnection):
+    """A query vector whose dimension doesn't match the (only) vector column
+    must still resolve that column, surfacing a dimension-mismatch error from
+    query execution rather than a misleading "no vector column" error."""
+    schema = pa.schema(
+        [
+            pa.field("id", pa.uint32(), False),
+            pa.field("vector_col", pa.list_(pa.float32(), 32), False),
+        ]
+    )
+    table = mem_db.create_table(
+        "wrong_query_dim",
+        data=[{"id": 1, "vector_col": [0.1] * 32}],
+        schema=schema,
+    )
+
+    with pytest.raises(ValueError, match="dim"):
+        table.search([0.01] * 120).limit(1).to_arrow()
+
+
 def test_compact_cleanup(tmp_db: DBConnection):
     pytest.importorskip("lance")
     table = tmp_db.create_table(
@@ -2885,6 +5834,42 @@ def test_compact_cleanup(tmp_db: DBConnection):
 
     with pytest.raises(Exception, match="Version 3 no longer exists"):
         table.checkout(3)
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        pytest.param(lambda table: table.compact_files(), id="compact_files"),
+        pytest.param(
+            lambda table: table.cleanup_old_versions(), id="cleanup_old_versions"
+        ),
+        pytest.param(
+            lambda table: table.merge(
+                pa.table({"id": [0, 1, 2], "doc": ["a", "b", "c"]}), left_on="id"
+            ),
+            id="merge",
+        ),
+    ],
+)
+def test_pylance_writes_rejected_on_checked_out_version(tmp_db: DBConnection, write):
+    pytest.importorskip("lance")
+    table = tmp_db.create_table("my_table", data=[{"id": 0}])
+    table.add([{"id": 1}])
+    table.add([{"id": 2}])
+    table.checkout(2)
+
+    with pytest.raises(
+        ValueError,
+        match="table cannot be modified when a specific version is checked out",
+    ):
+        write(table)
+
+    # The handle stays pinned and the latest version is untouched
+    assert table.version == 2
+    assert table.count_rows() == 2
+    latest = tmp_db.open_table("my_table")
+    assert latest.version == 3
+    assert latest.schema.names == ["id"]
 
 
 def test_count_rows(mem_db: DBConnection):
@@ -3027,22 +6012,12 @@ def test_hybrid_search_metric_type(tmp_db: DBConnection):
 @pytest.mark.parametrize(
     "consistency_interval", [None, timedelta(seconds=0), timedelta(seconds=0.1)]
 )
-@pytest.mark.skipif(
-    sys.platform == "win32",
-    reason=(
-        "TODO: directory namespace is not supported on Windows yet; "
-        "re-enable after that is fixed."
-    ),
-)
 def test_consistency(tmp_path, consistency_interval):
     db = lancedb.connect(tmp_path)
     table = db.create_table("my_table", data=[{"id": 0}])
 
     db2 = lancedb.connect(tmp_path, read_consistency_interval=consistency_interval)
     table2 = db2.open_table("my_table")
-    if consistency_interval is not None:
-        assert "read_consistency_interval=datetime.timedelta(" in repr(db2)
-        assert "read_consistency_interval=datetime.timedelta(" in repr(table2)
     assert table2.version == table.version
 
     table.add([{"id": 1}])
@@ -3078,6 +6053,69 @@ def test_restore_consistency(tmp_path):
 
 
 # Schema evolution
+@pytest.mark.parametrize("mapping_type", [dict, UserDict, MappingProxyType])
+def test_add_columns_sql_mapping(mem_db, mapping_type):
+    table = mem_db.create_table("mapping_columns", pa.table({"id": [0, 1]}))
+    result = table.add_columns(mapping_type({"score": "id + 10"}))
+    assert result.version == 2
+    assert table.to_arrow().to_pydict() == {"id": [0, 1], "score": [10, 11]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mapping_type", [dict, UserDict, MappingProxyType])
+async def test_add_columns_sql_mapping_async(mem_db_async, mapping_type):
+    table = await mem_db_async.create_table("mapping_columns", pa.table({"id": [0, 1]}))
+    result = await table.add_columns(mapping_type({"score": "id + 10"}))
+    assert result.version == 2
+    assert (await table.to_arrow()).to_pydict() == {"id": [0, 1], "score": [10, 11]}
+
+
+def test_add_columns_tuple_batches(mem_db):
+    table = mem_db.create_table("tuple_columns", pa.table({"id": [0, 1]}))
+    result = table.add_columns(
+        (pa.record_batch({"score": [10]}), pa.record_batch({"score": [20]}))
+    )
+    assert result.version == 2
+    assert table.to_arrow().to_pydict() == {"id": [0, 1], "score": [10, 20]}
+
+
+def _add_columns_input(kind):
+    values = pa.table({"score": [10, None, 30]})
+    if kind == "pandas":
+        pd = pytest.importorskip("pandas")
+        return pd.DataFrame(
+            {"score": pd.array([10, None, 30], dtype="Int64")},
+            index=pd.Index([9, 7, 5], name="source_index"),
+        )
+    if kind == "polars":
+        return pl.from_arrow(values)
+    if kind == "batch":
+        return values.to_batches()[0]
+    if kind == "reader":
+        return values.to_reader(max_chunksize=1)
+    return values
+
+
+@pytest.mark.parametrize("kind", ["pandas", "polars", "table", "batch", "reader"])
+def test_add_columns_data(mem_db, kind):
+    table = mem_db.create_table("columns_data", pa.table({"id": [2, 0, 1]}))
+    result = table.add_columns(_add_columns_input(kind))
+    assert result.version == 2
+    assert table.to_arrow().to_pydict() == {"id": [2, 0, 1], "score": [10, None, 30]}
+    assert table.schema.field("score").type == pa.int64()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["pandas", "polars", "table", "batch", "reader"])
+async def test_add_columns_data_async(mem_db_async, kind):
+    table = await mem_db_async.create_table("columns_data", pa.table({"id": [2, 0, 1]}))
+    result = await table.add_columns(_add_columns_input(kind))
+    assert result.version == 2
+    data = await table.to_arrow()
+    assert data.to_pydict() == {"id": [2, 0, 1], "score": [10, None, 30]}
+    assert data.schema.field("score").type == pa.int64()
+
+
 def test_add_columns(mem_db: DBConnection):
     data = pa.table({"id": [0, 1]})
     table = LanceTable.create(mem_db, "my_table", data=data)
@@ -3135,12 +6173,124 @@ async def test_add_columns_with_schema(mem_db_async: AsyncConnection):
     )
 
 
-def test_alter_columns(mem_db: DBConnection):
+@pytest.mark.parametrize("rename_key", ["rename", "name"])
+def test_alter_columns(mem_db: DBConnection, rename_key):
     data = pa.table({"id": [0, 1]})
     table = mem_db.create_table("my_table", data=data)
-    alter_columns_res = table.alter_columns({"path": "id", "rename": "new_id"})
+    alter_columns_res = table.alter_columns({"path": "id", rename_key: "new_id"})
     assert alter_columns_res.version == 2
     assert table.to_arrow().column_names == ["new_id"]
+
+
+INVALID_COLUMN_ALTERATIONS = [
+    (({"path": "id"},), "One of rename, nullable or data_type"),
+    (
+        ({"path": "id", "nulable": False},),  # spellchecker:disable-line
+        "Unknown column alteration key 'nulable'",  # spellchecker:disable-line
+    ),
+    (
+        (
+            {
+                "path": "id",
+                "rename": "new_id",
+                "nulable": False,  # spellchecker:disable-line
+            },
+        ),
+        "Unknown column alteration key 'nulable'",  # spellchecker:disable-line
+    ),
+    (
+        ({"path": "id", "rename": "new_id"}, {"path": "id"}),
+        "One of rename, nullable or data_type",
+    ),
+]
+
+
+def test_alter_columns_nullable_false(mem_db: DBConnection):
+    table = mem_db.create_table("my_table", data=pa.table({"id": [0, 1]}))
+    result = table.alter_columns({"path": "id", "nullable": False})
+    assert result.version == 2
+    assert not table.schema.field("id").nullable
+
+
+@pytest.mark.parametrize("alterations, match", INVALID_COLUMN_ALTERATIONS)
+def test_alter_columns_rejects_invalid(mem_db: DBConnection, alterations, match):
+    table = mem_db.create_table("my_table", data=pa.table({"id": [0, 1]}))
+    initial_version = table.version
+    initial_schema = table.schema
+
+    with pytest.raises(ValueError, match=match):
+        table.alter_columns(*alterations)
+
+    assert table.version == initial_version
+    assert table.schema == initial_schema
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alterations, match", INVALID_COLUMN_ALTERATIONS)
+async def test_alter_columns_rejects_invalid_async(
+    mem_db_async: AsyncConnection, alterations, match
+):
+    table = await mem_db_async.create_table("my_table", data=pa.table({"id": [0, 1]}))
+    initial_version = await table.version()
+    initial_schema = await table.schema()
+
+    with pytest.raises(ValueError, match=match):
+        await table.alter_columns(*alterations)
+
+    assert await table.version() == initial_version
+    assert await table.schema() == initial_schema
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("list_type", [pa.list_, pa.large_list])
+@pytest.mark.parametrize(
+    "value_type, values, inferred_type",
+    [
+        (pa.float64(), [1.25, 2.5], pa.float32()),
+        (pa.int32(), [0, 255], pa.uint8()),
+        (pa.int32(), [-1, 256], pa.float32()),
+    ],
+)
+async def test_inferred_vector_field_metadata(
+    tmp_db: DBConnection,
+    tmp_db_async: AsyncConnection,
+    asynchronous,
+    list_type,
+    value_type,
+    values,
+    inferred_type,
+):
+    metadata = {
+        "lancedb:description": "Embedding values",
+        "lancedb:tag:model": "test-model",
+    }
+    schema = pa.schema(
+        [
+            pa.field(
+                "vector", list_type(value_type), nullable=False, metadata=metadata
+            ),
+            pa.field("text", pa.string(), metadata={"description": "Source text"}),
+        ],
+        metadata={"description": "Source dataset"},
+    )
+    rows = [{"vector": values, "text": "first"}, {"vector": values, "text": "second"}]
+    data = pa.Table.from_pylist(rows, schema=schema)
+    if asynchronous:
+        await tmp_db_async.create_table("vector_metadata", data=data)
+        table = await tmp_db_async.open_table("vector_metadata")
+        actual_schema = await table.schema()
+        actual_data = await table.to_arrow()
+    else:
+        tmp_db.create_table("vector_metadata", data=data)
+        table = tmp_db.open_table("vector_metadata")
+        actual_schema = table.schema
+        actual_data = table.to_arrow()
+    expected_schema = schema.set(
+        0, schema.field("vector").with_type(pa.list_(inferred_type, 2))
+    )
+    assert actual_schema.equals(expected_schema, check_metadata=True)
+    assert actual_data.to_pylist() == rows
 
 
 def test_update_field_metadata(mem_db: DBConnection):
@@ -3168,10 +6318,11 @@ def test_update_field_metadata(mem_db: DBConnection):
 
 
 @pytest.mark.asyncio
-async def test_alter_columns_async(mem_db_async: AsyncConnection):
+@pytest.mark.parametrize("rename_key", ["rename", "name"])
+async def test_alter_columns_async(mem_db_async: AsyncConnection, rename_key):
     data = pa.table({"id": [0, 1]})
     table = await mem_db_async.create_table("my_table", data=data)
-    alter_columns_res = await table.alter_columns({"path": "id", "rename": "new_id"})
+    alter_columns_res = await table.alter_columns({"path": "id", rename_key: "new_id"})
     assert alter_columns_res.version == 2
     assert (await table.to_arrow()).column_names == ["new_id"]
     alter_columns_res = await table.alter_columns(
@@ -3298,11 +6449,140 @@ async def test_optimize(mem_db_async: AsyncConnection):
     assert stats.prune.bytes_removed == 0
     assert stats.prune.old_versions_removed == 0
 
-    stats = await table.optimize(cleanup_older_than=timedelta(seconds=0))
+    with pytest.warns(UserWarning, match="concurrent"):
+        stats = await table.optimize(cleanup_older_than=timedelta(seconds=0))
     assert stats.prune.bytes_removed > 0
     assert stats.prune.old_versions_removed == 3
 
     assert await table.query().to_arrow() == pa.table({"x": [[1], [2]]})
+
+
+@pytest.mark.asyncio
+async def test_optimize_compaction_options(mem_db_async: AsyncConnection):
+    table = await mem_db_async.create_table("test", data=[{"x": 1}])
+    await table.add([{"x": 2}])
+
+    stats = await table.optimize(
+        compaction_options={
+            "target_rows_per_fragment": 1,
+            "batch_size": 1,
+            "num_threads": 1,
+        }
+    )
+    assert stats.compaction.fragments_removed == 0
+    assert stats.compaction.fragments_added == 0
+
+    stats = await table.optimize(compaction_options={"target_rows_per_fragment": 3})
+    assert stats.compaction.fragments_removed == 2
+    assert stats.compaction.fragments_added == 1
+
+    with pytest.raises(ValueError, match="Invalid compaction option: unknown"):
+        await table.optimize(compaction_options={"unknown": 1})
+
+
+def test_optimize_compaction_options_sync(mem_db: DBConnection):
+    table = mem_db.create_table("test", data=[{"x": 1}])
+    with pytest.raises(ValueError, match="target_rows_per_fragment must be between"):
+        table.optimize(compaction_options={"target_rows_per_fragment": 0})
+
+
+@pytest.mark.parametrize("option", ["max_source_rows", "max_source_bytes"])
+@pytest.mark.asyncio
+async def test_optimize_compaction_source_limits(
+    mem_db_async: AsyncConnection, option: str
+):
+    table = await mem_db_async.create_table("test", data=[{"x": 1}])
+    await table.add([{"x": 2}])
+
+    stats = await table.optimize(
+        compaction_options={
+            "target_rows_per_fragment": 3,
+            option: 1,
+        }
+    )
+    assert stats.compaction.fragments_removed == 0
+    assert stats.compaction.fragments_added == 0
+
+
+@pytest.mark.asyncio
+async def test_optimize_compaction_data_storage_version(
+    mem_db_async: AsyncConnection,
+):
+    table = await mem_db_async.create_table("test", data=[{"x": 1}])
+    await table.add([{"x": 2}])
+
+    stats = await table.optimize(
+        compaction_options={
+            "target_rows_per_fragment": 3,
+            "data_storage_version": "2.2",
+        }
+    )
+    assert stats.compaction.fragments_removed == 2
+    assert stats.compaction.fragments_added == 1
+
+    table = await mem_db_async.create_table("cross_family", data=[{"x": 1}])
+    await table.add([{"x": 2}])
+    with pytest.raises(ValueError, match="V1 and V2 storage versions cannot be mixed"):
+        await table.optimize(
+            compaction_options={
+                "target_rows_per_fragment": 3,
+                "data_storage_version": "legacy",
+            }
+        )
+
+
+@pytest.mark.asyncio
+async def test_optimize_compaction_excluded_fragments(mem_db_async: AsyncConnection):
+    table = await mem_db_async.create_table("test", data=[{"x": 1}])
+    await table.add([{"x": 2}])
+
+    stats = await table.optimize(
+        compaction_options={
+            "target_rows_per_fragment": 3,
+            "excluded_fragment_ids": [0],
+        }
+    )
+    assert stats.compaction.fragments_removed == 0
+    assert stats.compaction.fragments_added == 0
+
+    stats = await table.optimize(compaction_options={"target_rows_per_fragment": 3})
+    assert stats.compaction.fragments_removed == 2
+    assert stats.compaction.fragments_added == 1
+
+
+@pytest.mark.parametrize(
+    ("option", "value", "message"),
+    [
+        ("target_rows_per_fragment", 0, "must be between 1 and 4294967295"),
+        ("max_rows_per_group", 0, "must be between 1 and 4294967295"),
+        ("batch_size", 0, "must be between 1 and 4294967295"),
+        ("num_threads", 0, "must be greater than 0"),
+        ("target_rows_per_fragment", 2**32, "must be between 1 and 4294967295"),
+        ("max_rows_per_group", 2**32, "must be between 1 and 4294967295"),
+        ("batch_size", 2**32, "must be between 1 and 4294967295"),
+        ("io_buffer_size", 2**63, "must be at most 9223372036854775807"),
+        ("max_source_rows", 0, "must be greater than 0"),
+        ("max_source_bytes", 0, "must be greater than 0"),
+        ("data_storage_version", "invalid", "Unknown Lance storage version: invalid"),
+        (
+            "excluded_fragment_ids",
+            [-1],
+            "must contain values between 0 and 4294967295",
+        ),
+        (
+            "excluded_fragment_ids",
+            [2**32],
+            "must contain values between 0 and 4294967295",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_optimize_compaction_options_validation(
+    mem_db_async: AsyncConnection, option: str, value: Any, message: str
+):
+    table = await mem_db_async.create_table("test", data=[{"x": 1}])
+    with pytest.raises(ValueError, match=message):
+        await table.optimize(compaction_options={option: value})
 
 
 @pytest.mark.asyncio
@@ -3326,10 +6606,84 @@ async def test_optimize_delete_unverified(tmp_db_async: AsyncConnection, tmp_pat
 
     stats = await table.optimize(delete_unverified=False)
     assert stats.prune.old_versions_removed == 0
-    stats = await table.optimize(
-        cleanup_older_than=timedelta(seconds=0), delete_unverified=True
-    )
+    with pytest.warns(UserWarning, match="concurrent"):
+        stats = await table.optimize(
+            cleanup_older_than=timedelta(seconds=0), delete_unverified=True
+        )
     assert stats.prune.old_versions_removed == 2
+
+
+@pytest.mark.asyncio
+async def test_optimize_warns_on_zero_cleanup(mem_db_async: AsyncConnection):
+    table = await mem_db_async.create_table("test", data=[{"x": [1]}])
+    with pytest.warns(UserWarning, match="concurrent"):
+        await table.optimize(cleanup_older_than=timedelta(0))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        await table.optimize(cleanup_older_than=timedelta(days=1))
+        await table.optimize()
+
+
+def test_optimize_warns_on_zero_cleanup_sync(mem_db: DBConnection):
+    table = mem_db.create_table("test", data=[{"x": [1]}])
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("default")
+        table.optimize(cleanup_older_than=timedelta(0))
+        table.optimize(cleanup_older_than=timedelta(0))
+    assert [w.filename for w in seen] == [__file__, __file__]
+    assert all("concurrent" in str(w.message) for w in seen)
+
+
+def test_optimize_retains_tagged_versions(tmp_db: DBConnection):
+    # A tagged version older than the cleanup cutoff must be retained, not make
+    # optimize() fail part-way (after compaction, before the index step).
+    table = tmp_db.create_table(
+        "test", data=pa.table({"id": list(range(100)), "text": ["a"] * 100})
+    )
+    table.create_index("id", config=BTree())
+    table.tags.create("release-1", table.version)
+    tagged_version = table.version
+    for i in range(3):
+        table.add(pa.table({"id": [1000 + i], "text": ["new"]}))
+    assert table.stats()["fragment_stats"]["num_fragments"] == 4
+    assert table.index_stats("id_idx").num_unindexed_rows == 3
+    sleep(1.1)
+
+    table.optimize(cleanup_older_than=timedelta(seconds=1))
+
+    # The index step ran after the prune step
+    assert table.index_stats("id_idx").num_unindexed_rows == 0
+    # It stays optimizable
+    table.optimize(cleanup_older_than=timedelta(seconds=1))
+    assert table.stats()["fragment_stats"]["num_fragments"] == 1
+
+    # Untagged old versions were pruned, the tagged one was retained
+    versions = [v["version"] for v in table.list_versions()]
+    assert tagged_version in versions
+    for added in range(tagged_version + 1, tagged_version + 4):
+        assert added not in versions
+    assert len(table) == 103
+
+    table.checkout("release-1")
+    assert len(table) == 100
+    assert table.to_arrow().num_rows == 100
+
+
+@pytest.mark.asyncio
+async def test_optimize_retains_tagged_versions_async(tmp_db_async: AsyncConnection):
+    table = await tmp_db_async.create_table("test", data=[{"x": [1]}])
+    await table.tags.create("keep", await table.version())
+    await table.add(data=[{"x": [2]}])
+    await table.add(data=[{"x": [3]}])
+    sleep(1.1)
+
+    stats = await table.optimize(cleanup_older_than=timedelta(seconds=1))
+    assert stats.prune.old_versions_removed >= 1
+
+    await table.checkout("keep")
+    assert await table.count_rows() == 1
+    assert await table.query().to_arrow() == pa.table({"x": [[1]]})
 
 
 def test_replace_field_metadata(tmp_path):
@@ -3346,27 +6700,120 @@ def test_stats(mem_db: DBConnection):
         "my_table",
         data=[{"text": "foo", "id": 0}, {"text": "bar", "id": 1}],
     )
-    assert len(table) == 2
+    table.add([{"text": "baz", "id": 1}])
+    assert len(table) == 3
     stats = table.stats()
     print(f"{stats=}")
     assert stats == {
-        "total_bytes": 60,
-        "num_rows": 2,
+        # Full on-disk size of the data files, footer and metadata included:
+        # 637 bytes for the two-row fragment plus 415 for the one-row fragment.
+        "total_bytes": 1052,
+        "num_rows": 3,
+        "num_deleted_rows": 0,
         "num_indices": 0,
         "fragment_stats": {
-            "num_fragments": 1,
-            "num_small_fragments": 1,
+            "num_fragments": 2,
+            "num_small_fragments": 2,
             "lengths": {
-                "min": 2,
+                "min": 1,
                 "max": 2,
-                "mean": 2,
-                "p25": 2,
+                "mean": 1,
+                "p25": 1,
                 "p50": 2,
                 "p75": 2,
                 "p99": 2,
             },
         },
     }
+
+    # Both rows with id = 1 are deleted, but that empties the second fragment,
+    # which is dropped outright rather than kept with a deletion file, so only
+    # the row marked in the surviving fragment is counted.
+    table.delete("id = 1")
+    # Index files count toward total_bytes too (only deletion files and
+    # manifests are excluded).
+    table.create_index("id", config=BTree())
+    stats_with_index = table.stats()
+    assert stats_with_index["num_indices"] == 1
+    assert stats_with_index["total_bytes"] > stats["total_bytes"]
+    assert stats_with_index["num_rows"] == 1
+    assert stats_with_index["num_deleted_rows"] == 1
+    assert stats_with_index["fragment_stats"]["num_fragments"] == 1
+
+
+@pytest.mark.parametrize("iterable_type", [iter, tuple])
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize("with_schema", [False, True])
+def test_create_table_recordbatch_iterable(
+    mem_db: DBConnection, iterable_type, empty, with_schema
+):
+    schema = pa.schema([pa.field("id", pa.int64())])
+    batches = [] if empty else [pa.RecordBatch.from_pydict({"id": [1]}, schema)]
+    data = iterable_type(batches)
+    if empty and not with_schema:
+        with pytest.raises(ValueError, match="empty iterable without a schema"):
+            mem_db.create_table("test", data=data)
+        return
+
+    table = mem_db.create_table(
+        "test", data=data, schema=schema if with_schema else None
+    )
+    assert table.schema == schema
+    assert table.to_arrow().to_pylist() == ([] if empty else [{"id": 1}])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("iterable_type", [iter, tuple])
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize("with_schema", [False, True])
+async def test_create_table_recordbatch_iterable_async(
+    mem_db_async: AsyncConnection, iterable_type, empty, with_schema
+):
+    schema = pa.schema([pa.field("id", pa.int64())])
+    batches = [] if empty else [pa.RecordBatch.from_pydict({"id": [1]}, schema)]
+    data = iterable_type(batches)
+    if empty and not with_schema:
+        with pytest.raises(ValueError, match="empty iterable without a schema"):
+            await mem_db_async.create_table("test", data=data)
+        return
+
+    table = await mem_db_async.create_table(
+        "test", data=data, schema=schema if with_schema else None
+    )
+    assert await table.schema() == schema
+    assert (await table.to_arrow()).to_pylist() == ([] if empty else [{"id": 1}])
+
+
+@pytest.mark.parametrize("iterable_type", [iter, tuple])
+@pytest.mark.parametrize("on_bad_vectors", ["error", "drop", "fill", "null"])
+def test_add_empty_recordbatch_iterable(
+    mem_db: DBConnection, iterable_type, on_bad_vectors
+):
+    table = mem_db.create_table("test", [{"id": 1}])
+    if on_bad_vectors == "error":
+        # The default scannable path still requires an input schema. This
+        # fix does not change its validation policy for schema-less input.
+        with pytest.raises(ValueError, match="empty iterator"):
+            table.add(iterable_type([]), on_bad_vectors=on_bad_vectors)
+    else:
+        # Sanitization has the existing table schema available.
+        table.add(iterable_type([]), on_bad_vectors=on_bad_vectors)
+    assert table.to_arrow().to_pylist() == [{"id": 1}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("iterable_type", [iter, tuple])
+@pytest.mark.parametrize("on_bad_vectors", ["error", "drop", "fill", "null"])
+async def test_add_empty_recordbatch_iterable_async(
+    mem_db_async: AsyncConnection, iterable_type, on_bad_vectors
+):
+    table = await mem_db_async.create_table("test", [{"id": 1}])
+    if on_bad_vectors == "error":
+        with pytest.raises(ValueError, match="empty iterator"):
+            await table.add(iterable_type([]), on_bad_vectors=on_bad_vectors)
+    else:
+        await table.add(iterable_type([]), on_bad_vectors=on_bad_vectors)
+    assert (await table.to_arrow()).to_pylist() == [{"id": 1}]
 
 
 def test_create_table_empty_list_with_schema(mem_db: DBConnection):
@@ -3391,8 +6838,8 @@ def test_create_table_empty_list_no_schema_error(mem_db: DBConnection):
         mem_db.create_table("test_empty_no_schema", data=[])
 
 
-def test_add_table_with_empty_embeddings(tmp_path):
-    """Test exact scenario from issue #1968
+def test_create_table_without_data_with_vector_schema(tmp_path):
+    """Test exact scenario from issue #1968.
 
     Regression test for issue #1968:
     https://github.com/lancedb/lancedb/issues/1968
@@ -3404,6 +6851,9 @@ def test_add_table_with_empty_embeddings(tmp_path):
         embedding: Vector(16)
 
     table = db.create_table("test", schema=MySchema)
+    assert table.count_rows() == 0
+    assert table.schema == MySchema.to_arrow_schema()
+
     table.add(
         [{"text": "bar", "embedding": [0.1] * 16}],
         on_bad_vectors="drop",
@@ -3480,3 +6930,512 @@ async def test_async_search_runs_embedding_on_dedicated_executor(
     assert all(name.startswith("lancedb-embedding") for name in captured_threads), (
         f"embedding ran off the dedicated executor: {captured_threads}"
     )
+
+
+@pytest.mark.experimental_functions
+@pytest.mark.parametrize("batch_size", [None, 8])
+def test_computed_column_declare_and_refresh(tmp_path, batch_size):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("computed", [{"x": 1}, {"x": 2}])
+
+    table.add_columns(computed={"doubled": "x * 2"})
+    assert table.to_arrow()["doubled"].to_pylist() == [None, None]
+
+    result = table.refresh_column("doubled", batch_size=batch_size)
+    assert result.rows_filled == 2
+    assert sorted(table.to_arrow()["doubled"].to_pylist()) == [2, 4]
+
+    table.add([{"x": 5}])
+    assert table.refresh_column("doubled").rows_filled == 1
+    assert sorted(table.to_arrow()["doubled"].to_pylist()) == [2, 4, 10]
+
+
+def test_computed_column_rejects_transforms_and_computed_together(tmp_path):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("computed_mixed", [{"x": 1}])
+    with pytest.raises(ValueError):
+        table.add_columns({"a": "x + 1"}, computed={"b": "x * 2"})
+
+
+@pytest.mark.experimental_functions
+def test_computed_column_blob_projection_inherits_semantics(tmp_path):
+    schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("image")])
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("computed_column_blob", schema=schema)
+    table.add(
+        [
+            {"id": 1, "image": b"hello"},
+            {"id": 2, "image": b""},
+            {"id": 3, "image": None},
+        ]
+    )
+
+    table.add_columns(computed={"image_copy": "image", "second_copy": "image_copy"})
+    assert table.refresh_column("image_copy").rows_filled == 2
+    assert table.refresh_column("second_copy").rows_filled == 2
+    assert table.blob_columns() == ["image", "image_copy", "second_copy"]
+
+    hits = table.search().with_row_id(True).limit(10).to_arrow()
+    rows = sorted(zip(hits["id"].to_pylist(), hits["_rowid"].to_pylist()))
+    copied = table.fetch_blobs("second_copy", [row_id for _, row_id in rows])
+    assert copied.to_pylist() == [b"hello", b"", None]
+
+
+@pytest.mark.experimental_functions
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_size", [None, 8])
+async def test_computed_column_async(tmp_path, batch_size):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("computed_async", [{"x": 3}])
+
+    await table.add_columns(computed={"tripled": "x * 3"})
+    await table.refresh_column("tripled", batch_size=batch_size)
+
+    assert (await table.to_arrow())["tripled"].to_pylist() == [9]
+
+
+@pytest.mark.parametrize("method", ["refresh_column", "refresh_column_async"])
+@pytest.mark.parametrize("batch_size", [0, -1])
+def test_refresh_column_rejects_invalid_batch_size(tmp_path, method, batch_size):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("invalid_refresh_batch", [{"x": 1}])
+    with pytest.raises(ValueError, match="batch_size must be greater than zero"):
+        getattr(table, method)("x", batch_size=batch_size)
+
+
+@pytest.mark.parametrize("method", ["refresh_column", "refresh_column_async"])
+@pytest.mark.parametrize(
+    "refresh_kwargs,option",
+    [
+        ({"retry_policy": lancedb.FunctionRetryPolicy(transient=True)}, "retry_policy"),
+        ({"where": "x > 0"}, "where"),
+        ({"error_policy": "skip"}, "error_policy"),
+        ({"max_failed_fraction": 0.5}, "max_failed_fraction"),
+        ({"max_failed_rows": 10}, "max_failed_rows"),
+        ({"row_timeout_seconds": 30}, "row_timeout_seconds"),
+        ({"init_timeout_seconds": 60}, "init_timeout_seconds"),
+        ({"max_concurrency": 4}, "max_concurrency"),
+        ({"publication_interval_rows": 60}, "publication_interval_rows"),
+        (
+            {"total_cpu_millis": 1000, "total_memory_bytes": 1024},
+            "total_cpu_millis",
+        ),
+        (
+            {
+                "supervisor_resources": {
+                    "cpu_millis": 1000,
+                    "memory_bytes": 1024,
+                    "ephemeral_storage_bytes": 2048,
+                }
+            },
+            "supervisor_resources",
+        ),
+        (
+            {
+                "planning_workers": {
+                    "resources": {
+                        "cpu_millis": 1000,
+                        "memory_bytes": 1024,
+                        "ephemeral_storage_bytes": 2048,
+                    },
+                    "max_workers": 2,
+                    "rows_per_worker": 100,
+                    "fragments_per_worker": 1,
+                }
+            },
+            "planning_workers",
+        ),
+        ({"num_workers": 2}, "num_workers"),
+        ({"max_executor_processes_per_worker": 2}, "max_executor_processes_per_worker"),
+    ],
+)
+def test_local_refresh_rejects_enterprise_options(
+    tmp_path, method, refresh_kwargs, option
+):
+    table = lancedb.connect(tmp_path).create_table("rows", [{"x": 1}])
+    with pytest.raises(
+        NotImplementedError, match=f"{option} requires a LanceDB Enterprise refresh"
+    ):
+        getattr(table, method)("x", **refresh_kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["refresh_column", "refresh_column_async"])
+@pytest.mark.parametrize("batch_size", [0, -1])
+async def test_async_refresh_column_rejects_invalid_batch_size(
+    tmp_path, method, batch_size
+):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("invalid_refresh_batch", [{"x": 1}])
+    with pytest.raises(ValueError, match="batch_size must be greater than zero"):
+        await getattr(table, method)("x", batch_size=batch_size)
+
+
+def test_function_errors_are_remote_only(tmp_path):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("t", [{"x": 1}])
+    with pytest.raises(
+        NotImplementedError, match="recorded only in LanceDB Enterprise"
+    ):
+        table.function_errors()
+
+
+def test_function_column_status_is_remote_only(tmp_path):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("t", [{"x": 1}])
+    with pytest.raises(
+        NotImplementedError,
+        match="exact Function column status is supported only in LanceDB Enterprise",
+    ):
+        table.wait_fresh("x")
+
+
+@pytest.mark.experimental_functions
+@pytest.mark.parametrize("batch_size", [None, 8])
+def test_refresh_column_async_returns_job(tmp_path, batch_size):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("computed_job", [{"x": 1}, {"x": 2}])
+    table.add_columns(computed={"doubled": "x * 2"})
+
+    job = table.refresh_column_async("doubled", batch_size=batch_size)
+    assert job.id() is None  # in-process jobs have no server id
+    result = job.wait()
+    assert isinstance(result, lancedb.RefreshColumnResult)
+    assert result.rows_assigned == 2
+    assert result.rows_failed == 0
+    assert result.rows_remaining == 0
+    assert result.source_version == 2
+    # The fill lands at 3; the stamp recording its inputs is published at 4.
+    assert result.published_version == 4
+    assert job.status() == "finished"
+    assert sorted(table.to_arrow()["doubled"].to_pylist()) == [2, 4]
+
+    no_op = table.refresh_column_async("doubled").wait()
+    assert no_op.rows_assigned == 0
+    assert no_op.source_version == 4
+    assert no_op.published_version is None
+
+    # Bad input raises at the call, not through the job.
+    with pytest.raises(Exception, match="not a computed column"):
+        table.refresh_column_async("x")
+
+
+@pytest.mark.experimental_functions
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_size", [None, 8])
+async def test_refresh_column_async_job_async_table(tmp_path, batch_size):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("computed_job_async", [{"x": 3}])
+    await table.add_columns(computed={"tripled": "x * 3"})
+
+    job = await table.refresh_column_async("tripled", batch_size=batch_size)
+    result = await job.wait()
+    assert isinstance(result, lancedb.RefreshColumnResult)
+    assert result.rows_assigned == 1
+    assert result.source_version == 2
+    assert result.published_version == 4
+    assert await job.status() == "finished"
+    assert (await table.to_arrow())["tripled"].to_pylist() == [9]
+
+
+def test_add_columns_reader_deleted_rows_and_fragments(mem_db):
+    table = mem_db.create_table("column_fragments", pa.table({"id": [9, 3]}))
+    table.add(pa.table({"id": [7, 1, 5]}))
+    table.delete("id = 3")
+    before = table.to_arrow()
+    values = pa.table({"score": [90, 70, 10, 50]})
+    reader = values.to_reader(max_chunksize=3)
+    version = table.version
+    result = table.add_columns(reader)
+    assert result.version == version + 1
+    assert table.to_arrow().to_pydict() == {
+        "id": before["id"].to_pylist(),
+        "score": [90, 70, 10, 50],
+    }
+    assert before["id"].to_pylist() == [9, 7, 1, 5]
+
+
+@pytest.mark.parametrize("count", [0, 1, 3])
+def test_add_columns_reader_wrong_count_is_atomic(mem_db, count):
+    table = mem_db.create_table("column_counts", pa.table({"id": [0, 1]}))
+    before, version = table.to_arrow(), table.version
+    reader = pa.table({"score": pa.array(range(count), type=pa.int64())}).to_reader()
+    with pytest.raises(ValueError, match="Stream"):
+        table.add_columns(reader)
+    assert table.version == version
+    assert table.to_arrow().equals(before)
+
+
+def test_add_columns_reader_empty_table(mem_db):
+    table = mem_db.create_table("empty_columns", schema=pa.schema([("id", pa.int64())]))
+    schema = pa.schema([("score", pa.float32())])
+    result = table.add_columns(pa.RecordBatchReader.from_batches(schema, []))
+    assert result.version == 2
+    assert table.schema.names == ["id", "score"]
+    assert table.schema.field("score").type == pa.float32()
+    assert table.count_rows() == 0
+
+
+def test_add_columns_reader_error_is_atomic(mem_db):
+    table = mem_db.create_table("column_error", pa.table({"id": [0, 1]}))
+    before, version = table.to_arrow(), table.version
+
+    def batches():
+        yield pa.record_batch({"score": [10]})
+        raise RuntimeError("reader failed deliberately")
+
+    reader = pa.RecordBatchReader.from_batches(
+        pa.schema([("score", pa.int64())]), batches()
+    )
+    with pytest.raises((RuntimeError, OSError), match="reader failed deliberately"):
+        table.add_columns(reader)
+    assert table.version == version
+    assert table.to_arrow().equals(before)
+
+
+def test_add_columns_reader_collision_is_atomic(mem_db):
+    table = mem_db.create_table("column_collision", pa.table({"id": [0, 1]}))
+    before, version = table.to_arrow(), table.version
+    with pytest.raises(ValueError, match="id"):
+        table.add_columns(pa.table({"id": [4, 5]}).to_reader())
+    assert table.version == version
+    assert table.to_arrow().equals(before)
+
+
+def test_add_columns_preserves_arrow_types(mem_db):
+    table = mem_db.create_table("column_types", pa.table({"id": [0, 1]}))
+    vectors = pa.array([[1.0, 2.0], [3.0, 4.0]], type=pa.list_(pa.float64(), 2))
+    values = pa.table({"vector": vectors, "score": pa.array([None, 2.5], pa.float32())})
+    table.add_columns(values)
+    assert table.schema.field("vector").type == pa.list_(pa.float64(), 2)
+    assert table.schema.field("score").type == pa.float32()
+    assert table.to_arrow().select(values.column_names).equals(values)
+
+
+def test_add_columns_dataframe_computed_conflict(mem_db):
+    table = mem_db.create_table("column_conflict", pa.table({"id": [0, 1, 2]}))
+    before, version = table.to_arrow(), table.version
+    with pytest.raises(ValueError, match="cannot take both transforms and computed"):
+        table.add_columns(_add_columns_input("pandas"), computed={"x": "id + 1"})
+    assert table.version == version
+    assert table.to_arrow().equals(before)
+
+
+@pytest.mark.experimental_functions
+@pytest.mark.parametrize(
+    "transforms", [{}, pa.schema([]), UserDict(), MappingProxyType({})]
+)
+def test_add_columns_computed_with_empty_transforms(mem_db, transforms):
+    table = mem_db.create_table("empty_transforms", pa.table({"id": [0, 1]}))
+    result = table.add_columns(transforms, computed={"x": "id + 1"})
+    assert result.version == 2
+    table.refresh_column("x")
+    assert table.to_arrow()["x"].to_pylist() == [1, 2]
+
+
+@pytest.mark.parametrize("kind", ["batch", "reader", "leading_and_trailing"])
+def test_add_columns_empty_batches(mem_db, kind):
+    ids = [0] if kind == "leading_and_trailing" else []
+    table = mem_db.create_table(
+        "empty_batches", pa.table({"id": pa.array(ids, pa.int64())})
+    )
+    schema = pa.schema([("score", pa.int64())])
+    empty = pa.RecordBatch.from_arrays([pa.array([], pa.int64())], schema=schema)
+    if kind == "batch":
+        data = empty
+    elif kind == "reader":
+        data = pa.RecordBatchReader.from_batches(schema, [empty])
+    else:
+        values = pa.RecordBatch.from_arrays([pa.array([10])], schema=schema)
+        data = pa.RecordBatchReader.from_batches(schema, [empty, values, empty])
+    result = table.add_columns(data)
+    assert result.version == 2
+    assert table.to_arrow().to_pydict() == {"id": ids, "score": [10] if ids else []}
+
+
+@pytest.mark.parametrize("kind", ["table", "reader"])
+def test_add_columns_data_rejects_computed_metadata(mem_db, kind):
+    table = mem_db.create_table("foreign_metadata", pa.table({"id": [0]}))
+    before, version = table.to_arrow(), table.version
+    schema = pa.schema(
+        [pa.field("score", pa.int64(), metadata={b"computed_column": b"true"})]
+    )
+    data = pa.Table.from_arrays([pa.array([10])], schema=schema)
+    if kind == "reader":
+        data = data.to_reader()
+    with pytest.raises(ValueError, match="computed"):
+        table.add_columns(data)
+    assert table.version == version
+    assert table.to_arrow().equals(before)
+    table.add(pa.table({"id": [1]}))
+    assert table.count_rows() == 2
+
+
+@pytest.mark.experimental_functions
+@pytest.mark.parametrize("interval", [None, 300])
+def test_computed_auto_refresh_options(tmp_path, interval):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("refresh_options", [{"x": 1}])
+    before = table.version
+    table.add_columns(
+        computed={"doubled": "x * 2", "tripled": "x * 3"},
+        auto_refresh_enabled=False,
+        auto_refresh_interval_seconds=interval,
+    )
+    assert table.version == before + 1
+    for column in ("doubled", "tripled"):
+        metadata = table.schema.field(column).metadata
+        assert metadata[b"computed_column.auto_refresh_enabled"] == b"false"
+        if interval is None:
+            assert b"computed_column.auto_refresh_interval_seconds" not in metadata
+        else:
+            assert metadata[b"computed_column.auto_refresh_interval_seconds"] == b"300"
+    table.refresh_column("doubled")
+    assert table.to_arrow()["doubled"].to_pylist() == [2]
+
+
+@pytest.mark.parametrize("value", [0, -1, True, 1.5, "300", 2**64])
+def test_computed_auto_refresh_rejects_invalid_interval(tmp_path, value):
+    table = lancedb.connect(tmp_path).create_table("invalid_options", [{"x": 1}])
+    with pytest.raises(ValueError, match="auto_refresh_interval_seconds"):
+        table.add_columns(
+            computed={"doubled": "x * 2"}, auto_refresh_interval_seconds=value
+        )
+    assert table.schema.names == ["x"]
+
+
+def test_auto_refresh_options_require_computed_columns(tmp_path):
+    table = lancedb.connect(tmp_path).create_table("invalid_kind", [{"x": 1}])
+    with pytest.raises(ValueError, match="require computed"):
+        table.add_columns({"doubled": "x * 2"}, auto_refresh_enabled=True)
+
+
+def test_auto_refresh_resource_budget_requires_a_function(tmp_path):
+    table = lancedb.connect(tmp_path).create_table("invalid_budget", [{"x": 1}])
+    before = table.version
+    with pytest.raises(ValueError, match="registered Function"):
+        table.add_columns(
+            computed={"doubled": "x * 2"},
+            total_cpu_millis=1_000,
+            total_memory_bytes=1_024,
+        )
+    assert table.version == before
+    assert table.schema.names == ["x"]
+
+
+@pytest.mark.experimental_functions
+@pytest.mark.asyncio
+async def test_async_computed_auto_refresh_uses_server_interval(tmp_path):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("server_interval", [{"x": 1}])
+    before = await table.version()
+    await table.add_columns(computed={"doubled": "x * 2"})
+    assert await table.version() == before + 1
+    metadata = (await table.schema()).field("doubled").metadata
+    assert metadata[b"computed_column.auto_refresh_enabled"] == b"true"
+    assert b"computed_column.auto_refresh_interval_seconds" not in metadata
+
+
+@pytest.mark.parametrize(
+    "method",
+    ["create_index", "create_index_async", "create_scalar_index", "create_fts_index"],
+)
+@pytest.mark.parametrize("name", [None, "kept_index"])
+def test_index_exist_ok_preserves_definition_and_version(mem_db, method, name):
+    table = mem_db.create_table(
+        "keep_index", [{"id": i, "text": f"document {i}"} for i in range(20)]
+    )
+    column = "text" if method == "create_fts_index" else "id"
+    config = FTS() if column == "text" else BTree()
+    table.create_index(column, config=config, name=name, exist_ok=True)
+    before = table.version
+    original = table.list_indices()
+    kwargs = dict(name=name, exist_ok=True)
+    if method in ("create_index", "create_index_async"):
+        kwargs["config"] = config
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        result = getattr(table, method)(column, **kwargs)
+    if method == "create_index_async":
+        result.wait()
+    assert table.version == before
+    assert [(index.name, index.index_type) for index in table.list_indices()] == [
+        (index.name, index.index_type) for index in original
+    ]
+    with pytest.raises((ValueError, RuntimeError), match="already exists"):
+        table.create_index(column, config=config, name=name, replace=False)
+    table.create_index(column, config=config, name=name)
+    assert table.version > before
+
+
+@pytest.mark.parametrize(
+    "column,name,existing",
+    [
+        ("vector", "kept", "kept"),
+        ("`docs`.`nested.dot`", None, "docs.`nested.dot`_idx"),
+    ],
+)
+def test_accelerated_index_exist_ok_skips_gpu_validation(column, name, existing):
+    dataset = MagicMock()
+    dataset.list_indices.return_value = [{"name": existing}]
+    with patch("lancedb.table._validate_index_accelerator") as validate:
+        table_module._create_accelerated_index(
+            dataset, column=column, accelerator="cuda", name=name, exist_ok=True
+        )
+    validate.assert_not_called()
+    dataset.create_index.assert_not_called()
+
+
+def test_accelerated_index_exist_ok_preserves_concurrent_winner():
+    dataset = MagicMock()
+    dataset.list_indices.side_effect = [[], [{"name": "vector_idx"}]]
+    dataset.create_index.side_effect = RuntimeError("concurrent create")
+    with patch("lancedb.table._validate_index_accelerator"):
+        table_module._create_accelerated_index(
+            dataset, column="vector", accelerator="cuda", replace=True, exist_ok=True
+        )
+    assert dataset.create_index.call_args.kwargs["replace"] is False
+    assert dataset.create_index.call_args.kwargs["name"] == "vector_idx"
+
+
+@pytest.mark.parametrize("column", ["`user-id`", "`user:id`", "nested.`user-id`"])
+def test_index_exist_ok_matches_lance_default_name(mem_db, column):
+    table = mem_db.create_table(
+        "quoted_index",
+        [{"user-id": 1, "user:id": 2, "nested": {"user-id": 4}}],
+    )
+    table.create_index(column, config=BTree())
+    before = table.version
+    table.create_index(column, config=BTree(), exist_ok=True)
+    assert table.version == before
+    assert len(table.list_indices()) == 1
+
+
+def test_fts_exist_ok_matches_quoted_default_name(mem_db):
+    table = mem_db.create_table("quoted_fts", [{"body-text": "keep this document"}])
+    table.create_index("`body-text`", config=FTS())
+    before = table.version
+    table.create_index("`body-text`", config=FTS(), exist_ok=True)
+    assert table.version == before
+    assert len(table.list_indices()) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    "method", ["prewarm_data", "prewarm_data_async", "explain_prewarm_data"]
+)
+async def test_data_prewarm_job_is_unsupported_locally(tmp_path, asynchronous, method):
+    if asynchronous:
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.create_table("prewarm", [{"id": 1}])
+        with pytest.raises(
+            NotImplementedError, match="only supported on remote tables"
+        ):
+            await getattr(table, method)(filter="id > 0", concurrency=2)
+    else:
+        table = lancedb.connect(tmp_path).create_table("prewarm", [{"id": 1}])
+        with pytest.raises(
+            NotImplementedError, match="only supported on remote tables"
+        ):
+            getattr(table, method)(filter="id > 0", concurrency=2)

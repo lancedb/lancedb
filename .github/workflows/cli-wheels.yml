@@ -1,0 +1,156 @@
+name: CLI Python wheels
+run-name: ${{ github.event.pull_request.title || format('CLI Python wheels for {0}', github.event.workflow_run.head_branch || inputs.tag) }}
+
+on:
+  workflow_run:
+    workflows: [GitHub Release]
+    types: [completed]
+  pull_request:
+    paths:
+      - ci/cli_wheel/**
+      - ci/build_cli_wheels.py
+      - ci/package_cli.py
+      - .github/workflows/cli-wheels.yml
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published CLI release to package
+        required: true
+        default: v0.42.0-beta.30
+      publish:
+        description: Request approval to publish these stable wheels to PyPI
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CLI_TAG: ${{ github.event.workflow_run.head_branch || inputs.tag || 'v0.42.0-beta.30' }}
+
+jobs:
+  select-release:
+    if: >-
+      github.event_name != 'workflow_run' || (
+      github.repository == 'lancedb/lancedb' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.event == 'push' &&
+      startsWith(github.event.workflow_run.head_branch, 'v') &&
+      !contains(github.event.workflow_run.head_branch, '-'))
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+    outputs:
+      published: ${{ steps.release.outputs.published }}
+    steps:
+      - name: Check that this attempt published the CLI archives
+        id: release
+        if: github.event_name == 'workflow_run'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          # Homebrew runs independently. A retry of just that job should not start another wheel build.
+          published=$(gh api --paginate --slurp \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" |
+            jq --argjson attempt "$ATTEMPT" 'any(.[].jobs[];
+              .name == "gh-release" and .run_attempt == $attempt and .conclusion == "success")')
+          echo "published=$published" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: select-release
+    if: github.event_name != 'workflow_run' || needs.select-release.outputs.published == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Test stable publishing checks
+        run: bash ci/cli_wheel/test_publish_checks.sh
+      - run: python -m pip install wheel==0.48.0
+      - name: Build wheels from published release archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo lancedb/lancedb --dir archives \
+            --pattern 'lancedb-*.tar.gz' --pattern SHA256SUMS -- "$CLI_TAG"
+          python -m ci.build_cli_wheels "$CLI_TAG" archives wheels
+      - uses: actions/upload-artifact@v7
+        with:
+          name: lancedb-tools-wheels
+          path: wheels/*.whl
+          if-no-files-found: error
+          compression-level: 0
+
+  install:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@v8
+        with:
+          name: lancedb-tools-wheels
+          path: wheels
+      - run: python -m pip install uv==0.13.9 pipx==1.19.0
+      - name: Install and exercise the native CLI with uvx and pipx
+        run: bash ci/cli_wheel/test_install.sh "$CLI_TAG" "$PWD/wheels"
+
+  check-publish:
+    needs: build
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_run' || inputs.publish)
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify stable release and required environment approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash ci/cli_wheel/check_publish.sh "$CLI_TAG"
+
+  publish:
+    name: Publish ${{ github.event.workflow_run.head_branch || inputs.tag }} to PyPI
+    needs: [install, check-publish]
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi-cli
+      url: https://pypi.org/project/lancedb-tools/
+    concurrency: pypi-lancedb-tools-${{ github.event.workflow_run.head_branch || inputs.tag }}
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: lancedb-tools-wheels
+          path: dist
+      - name: Upload tested wheels
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          # A retry of this job can finish a partially uploaded release.
+          skip-existing: true
+      - name: Verify the published wheel checksums
+        working-directory: dist
+        run: |
+          curl --fail --silent --show-error --retry 5 --retry-all-errors \
+            "https://pypi.org/pypi/lancedb-tools/${CLI_TAG#v}/json" -o "$RUNNER_TEMP/pypi.json"
+          for wheel in *.whl; do
+            digest=$(jq -er --arg wheel "$wheel" '.urls[] | select(.filename == $wheel) | .digests.sha256' "$RUNNER_TEMP/pypi.json")
+            echo "$digest  $wheel" | sha256sum --check
+          done
