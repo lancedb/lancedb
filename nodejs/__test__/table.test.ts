@@ -2282,14 +2282,17 @@ describe("When creating an index", () => {
   describe("with the code analyzer", () => {
     const text = "def parseHTTPRequest(user_id): pass";
 
-    async function codeTable(options: Partial<FtsOptions>) {
+    async function codeTable(options: Partial<FtsOptions> & { name?: string }) {
       const db = await connect(tmpDir.name);
       const table = await db.createTable(
         "code_analyzer",
         [{ text }, { text: "unrelated" }],
         { mode: "overwrite" },
       );
-      await table.createIndex("text", { config: Index.fts(options) });
+      await table.createIndex("text", {
+        config: Index.fts(options),
+        name: options.name,
+      });
       return table;
     }
 
@@ -2298,16 +2301,29 @@ describe("When creating an index", () => {
       return rows.map((row) => row.text);
     }
 
-    it("matches subwords when identifiers are split", async () => {
-      const table = await codeTable({
-        analyzer: "code",
+    it("uses a shared code analyzer preset with extra keys", async () => {
+      const preset = {
+        analyzer: "code" as const,
         splitIdentifiers: true,
-        preserveOriginal: true,
-      });
+        splitOnNumerics: false,
+        preserveOriginal: false,
+        indexOperators: true,
+        name: "body_fts",
+      };
+      const table = await codeTable(preset);
 
       for (const query of ["http", "request", "parseHTTPRequest"]) {
         expect(await matches(table, query)).toEqual([text]);
       }
+
+      const input = "user_id::utf8";
+      const expected = ["user", "id", "::", "utf8"];
+      const indexedTokens = await table.tokenize(input, {
+        indexName: preset.name,
+      });
+      expect(indexedTokens.map((token) => token.text)).toEqual(expected);
+      const directTokens = await tokenize(input, preset);
+      expect(directTokens.map((token) => token.text)).toEqual(expected);
     });
 
     it("keeps identifiers whole when splitting is off", async () => {
@@ -2336,33 +2352,37 @@ describe("When creating an index", () => {
         { baseTokenizer: "raw", indexOperators: true },
         "require analyzer 'code'",
       ],
-    ])("rejects invalid options %j", (options, message) => {
-      expect(() => Index.fts(options as Partial<FtsOptions>)).toThrow(message);
+    ])("rejects invalid options %j", async (options, message) => {
+      const ftsOptions = options as Partial<FtsOptions>;
+      expect(() => Index.fts(ftsOptions)).toThrow(message);
+      await expect(tokenize("hello", ftsOptions)).rejects.toThrow(message);
     });
 
-    it("tokenizes with the code analyzer flags", async () => {
-      const texts = async (options: Partial<FtsOptions>) =>
-        (await tokenize("parseHTTPRequest utf8", options)).map((t) => t.text);
+    it.each([{ analyzer: "code" }, { baseTokenizer: "code" }] as const)(
+      "tokenizes whole identifiers with %j",
+      async (options) => {
+        const tokens = await tokenize("parseHTTPRequest::utf8", options);
+        expect(tokens.map((token) => token.text)).toEqual([
+          "parsehttprequest",
+          "utf8",
+        ]);
+      },
+    );
 
-      expect(await texts({ analyzer: "code" })).toEqual(
-        await texts({ baseTokenizer: "code" }),
-      );
-      expect(await texts({ analyzer: "code", splitIdentifiers: true })).toEqual(
-        expect.arrayContaining(["parse", "http", "request", "utf"]),
-      );
-      expect(
-        await texts({ analyzer: "code", splitIdentifiers: false }),
-      ).not.toContain("parse");
-      expect(
-        await texts({
-          analyzer: "code",
-          splitIdentifiers: true,
-          splitOnNumerics: false,
-        }),
-      ).toContain("utf8");
-      await expect(tokenize("x", { splitIdentifiers: true })).rejects.toThrow(
-        "require analyzer 'code'",
-      );
+    it("keeps original tokens and splits numeric subwords by default", async () => {
+      const tokens = await tokenize("parseHTTPRequest::utf8", {
+        analyzer: "code",
+        splitIdentifiers: true,
+      });
+      expect(tokens.map((token) => token.text)).toEqual([
+        "parsehttprequest",
+        "parse",
+        "http",
+        "request",
+        "utf8",
+        "utf",
+        "8",
+      ]);
     });
 
     it("allows code flags set to false on a text index", () => {
