@@ -164,7 +164,7 @@ jobs:
         NODE_OPTIONS: "--experimental-vm-modules"
       # Invoke the installed jest binary directly; the pnpm shim is set up
       # against the build-phase Node, not the version selected above.
-      run: node_modules/.bin/jest --verbose
+      run: node_modules/.bin/jest --verbose --runInBand
     - name: Test examples
       working-directory: ./
       env:

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import "./errors_install";
+
 import {
   type Connection,
   LocalConnection,
@@ -63,8 +65,13 @@ export {
   RefreshColumnResult,
   FunctionErrors,
   FunctionErrorsOptions,
+  FunctionErrorGroup,
   FunctionErrorRecord,
   FunctionErrorFragment,
+  FunctionProvenance,
+  FunctionProvenanceOptions,
+  FunctionQuarantineOptions,
+  FunctionValueProvenance,
   RefreshMaterializedViewResult,
   AlterColumnsResult,
   UpdateFieldMetadataResult,
@@ -88,6 +95,7 @@ export {
 } from "./arrow";
 
 export { blob, isBlobField, BlobFile } from "./blob";
+export type { BlobDescriptor, BlobDescriptorSource } from "./blob";
 export type {
   BlobData,
   BlobInput,
@@ -110,6 +118,15 @@ export {
   DescribeNamespaceResponse,
   RenameTableOptions,
 } from "./connection";
+
+export type {
+  FunctionErrorRowsOptions,
+  FunctionFailedRow,
+  FunctionRecompute,
+  RefreshColumnJobResult,
+  RetryFailedOptions,
+  UpgradeColumnOptions,
+} from "./function_recovery";
 
 export { JobFailureInfo, JobInfo, Session } from "./native.js";
 
@@ -163,6 +180,7 @@ export {
   IvfFlatOptions,
   HnswPqOptions,
   HnswSqOptions,
+  BloomFilterOptions,
   FtsOptions,
   RTreeOptions,
   BaseTokenizer,
@@ -239,6 +257,43 @@ export {
   IntoVector,
   MultiVector,
 } from "./arrow";
+export {
+  ColumnAlreadyExistsError,
+  ColumnNotFoundError,
+  CreateDirError,
+  DatabaseAlreadyExistsError,
+  DatabaseNotFoundError,
+  EmbeddingFunctionNotFoundError,
+  ExternalError,
+  FieldNotFoundError,
+  HttpError,
+  IndexNotFoundError,
+  InvalidExpressionError,
+  InvalidInputError,
+  InvalidTableNameError,
+  JobCancelledError,
+  JobFailedError,
+  JobNotFoundError,
+  LanceArrowError,
+  LanceError,
+  LanceFormatError,
+  LanceRuntimeError,
+  NotAComputedColumnError,
+  NotAMaterializedViewError,
+  NotSupportedError,
+  ObjectStoreError,
+  OtherError,
+  RetryError,
+  SchemaError,
+  SqlError,
+  TableAlreadyExistsError,
+  TableCorruptedError,
+  TableNotFoundError,
+  TimeoutError,
+  isAlreadyExistsError,
+  isLanceError,
+} from "./errors";
+export type { LanceErrorOptions } from "./errors";
 export { IntoSql, packBits } from "./util";
 export { Expr, col, lit, litBool, litInt, func } from "./expr";
 export type { ExprLike } from "./expr";

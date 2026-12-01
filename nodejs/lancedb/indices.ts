@@ -581,6 +581,28 @@ export type BaseTokenizer =
   | `lindera/${string}`;
 
 /**
+ * Options to create a Bloom filter index.
+ */
+export interface BloomFilterOptions {
+  /**
+   * The number of rows covered by each Bloom filter. Must be a positive safe integer.
+   *
+   * Defaults to 8192, unless overridden by Lance's
+   * `LANCE_BLOOMFILTER_DEFAULT_NUMBER_OF_ITEMS` environment variable.
+   */
+  numberOfItems?: number;
+
+  /**
+   * The desired false-positive probability. Must be finite and strictly between zero and one.
+   * Lower values use more space.
+   *
+   * Defaults to 0.00057, unless overridden by Lance's
+   * `LANCE_BLOOMFILTER_DEFAULT_PROBABILITY` environment variable.
+   */
+  probability?: number;
+}
+
+/**
  * Options to create a full text search index
  */
 export interface FtsOptions {
@@ -894,6 +916,87 @@ export class Index {
   }
 
   /**
+   * Create a scalar index of a type recognized by a registered database plugin.
+   *
+   * Use this for index types without a dedicated factory on `Index`.
+   * Prefer a dedicated factory when one is available.
+   *
+   * An unknown plugin name or invalid parameters cause `createIndex` to fail.
+   *
+   * @param indexType - The index type, case-insensitive.
+   *   Surrounding whitespace is ignored. Must not be empty.
+   * @param params - The index parameters, as an object or as a string
+   *   holding a JSON object. They are passed as given. Each plugin defines
+   *   its parameters and defaults; refer to the plugin's documentation
+   *   for guidance.
+   * @throws If `indexType` is empty, or `params` is not a JSON object.
+   *
+   * @example
+   * ```ts
+   * await table.createIndex("id", {
+   *   config: Index.plugin("bloomfilter", { number_of_items: 4096 }),
+   * });
+   * ```
+   */
+  static plugin(indexType: string, params?: Record<string, unknown> | string) {
+    const paramsJson =
+      params === undefined || typeof params === "string"
+        ? params
+        : JSON.stringify(params);
+    return new Index(LanceDbIndex.plugin(indexType, paramsJson));
+  }
+
+  /**
+   * Create a ZoneMap index.
+   *
+   * This index stores min/max summaries for ranges of rows and skips ranges that
+   * cannot match a filter. It works best for numeric or temporal columns whose
+   * values are correlated with row order, such as timestamps or sequential IDs.
+   *
+   * For strings, binary data, and supported types wider than eight bytes, this
+   * index uses per-fragment write seeds. By default, these use version 0 and do
+   * not activate the version 1 table capability.
+   *
+   * A commit that explicitly sets the table configuration key
+   * `lance.zone_write_seeds.version` to `"1"` activates a persistent reader and
+   * writer capability. Upgrade all readers and writers before opting in: clients
+   * that do not support this capability cannot access the resulting snapshots.
+   * Dropping the index or restoring an older version does not remove the
+   * capability from subsequent snapshots.
+   *
+   * @example
+   * ```ts
+   * await table.createIndex("timestamp", { config: Index.zoneMap() });
+   * ```
+   */
+  static zoneMap() {
+    return new Index(LanceDbIndex.zoneMap());
+  }
+
+  /**
+   * Create a Bloom filter index.
+   *
+   * Bloom filters accelerate equality and membership filters by skipping groups
+   * of rows that cannot match. Candidate rows are checked to remove false
+   * positives. This index uses less space than a btree or bitmap index, but does
+   * not accelerate range filters. Unset options use Lance's defaults.
+   *
+   * @example
+   * Tuning a Bloom filter on an Embedded table:
+   *
+   * ```ts
+   * await table.createIndex("id", {
+   *   config: Index.bloomFilter({ numberOfItems: 4096, probability: 0.01 }),
+   * });
+   * ```
+   */
+  static bloomFilter(options?: BloomFilterOptions) {
+    return new Index(
+      LanceDbIndex.bloomFilter(options?.numberOfItems, options?.probability),
+    );
+  }
+
+  /**
    * Create a full text search index
    *
    * A full text search index is an index on a string column, so that you can conduct full
@@ -1009,6 +1112,10 @@ export interface IndexOptions {
    * Optional custom name for the index.
    *
    * If not provided, a default name will be generated based on the column name.
+   * Existing and generated names remain addressable through index operations,
+   * except that remote tables reject empty names, `.` and `..` to prevent URL
+   * path normalization. Existing `.` or `..` indices on managed tables require
+   * server-side cleanup, or a native connection with direct dataset access.
    */
   name?: string;
 
