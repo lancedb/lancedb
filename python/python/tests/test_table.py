@@ -13,7 +13,7 @@ import warnings
 import weakref
 from collections import UserDict
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, localcontext
 from time import sleep
 from types import MappingProxyType
@@ -23,7 +23,7 @@ from unittest.mock import MagicMock, patch
 import lancedb
 from lancedb import table as table_module
 from lancedb.dependencies import _PANDAS_AVAILABLE
-from lancedb.index import BTree, FTS, HnswFlat, HnswPq, HnswSq, IvfPq
+from lancedb.index import BTree, FTS, HnswFlat, HnswPq, HnswSq, IvfFlat, IvfPq
 import numpy as np
 import polars as pl
 import pyarrow as pa
@@ -1279,6 +1279,148 @@ def test_lance_table_pickle_preserves_cross_branch_tag_checkout(tmp_path):
     assert restored.version == 2
     assert restored.to_arrow()["id"].to_pylist() == [0, 1]
 
+    # Pickle must preserve both the tagged snapshot and the branch to reattach.
+    for handle in (main, restored):
+        with pytest.raises(ValueError, match="cannot restore.*branch"):
+            handle.restore()
+        handle.checkout_latest()
+        assert handle.current_branch() is None
+        assert handle.to_arrow()["id"].to_pylist() == [0, 9]
+
+    restored.add(pa.table({"id": [100]}))
+    assert db.open_table("pickle_tag_branch").to_arrow()["id"].to_pylist() == [
+        0,
+        9,
+        100,
+    ]
+    assert db.open_table("pickle_tag_branch", branch="exp").version == 2
+    assert branch.to_arrow()["id"].to_pylist() == [0, 1]
+
+
+@pytest.mark.parametrize("operation", ["checkout_latest", "restore"])
+@pytest.mark.parametrize(
+    "consistency_interval", [None, timedelta(0), timedelta(seconds=60)]
+)
+def test_lance_table_pickle_retains_original_branch_identity(
+    tmp_path, operation, consistency_interval
+):
+    db = lancedb.connect(tmp_path, read_consistency_interval=consistency_interval)
+    main = db.create_table("pickle_branch_identity", pa.table({"id": [0]}))
+    exp = main.branches.create("exp")
+    exp.add(pa.table({"id": [10]}))
+    main.add(pa.table({"id": [100]}))
+    main.tags.create("main_v2", 2)
+    exp.checkout("main_v2")
+    payload = pickle.dumps(exp)
+
+    # Reuse the original branch name while the handle is serialized. Both
+    # branches have version 2, but neither is the original exp identity.
+    main.branches.delete("exp")
+    replacement = main.branches.create("exp", from_version=1)
+    replacement.add(pa.table({"id": [20]}))
+    replacement.tags.create("replacement_v1", 1)
+
+    restored = pickle.loads(payload)
+    assert restored.current_branch() is None
+    assert restored.version == 2
+    assert restored.to_arrow()["id"].to_pylist() == [0, 100]
+    with pytest.raises(RuntimeError, match="deleted and recreated"):
+        if operation == "checkout_latest":
+            restored.checkout_latest()
+        else:
+            restored.restore("replacement_v1")
+
+    for branch, ids in [(None, [0, 100]), ("exp", [0, 20])]:
+        fresh = db.open_table("pickle_branch_identity", branch=branch)
+        assert fresh.version == 2
+        assert fresh.to_arrow()["id"].to_pylist() == ids
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_lance_table_pickle_rejects_replaced_visible_branch(tmp_path, pinned):
+    db = lancedb.connect(tmp_path)
+    main = db.create_table("pickle_visible_identity", pa.table({"id": [0]}))
+    exp = main.branches.create("exp")
+    exp.add(pa.table({"id": [10]}))
+    if pinned:
+        exp.checkout(2)
+    payload = pickle.dumps(exp)
+
+    main.branches.delete("exp")
+    replacement = main.branches.create("exp", from_version=1)
+    replacement.add(pa.table({"id": [20]}))
+
+    # A latest or same-branch pinned handle must not reopen replacement data
+    # with the old identity, even when its version number still exists.
+    with pytest.raises(RuntimeError, match="deleted and recreated"):
+        pickle.loads(payload)
+    for branch, version, ids in [(None, 1, [0]), ("exp", 2, [0, 20])]:
+        fresh = db.open_table("pickle_visible_identity", branch=branch)
+        assert fresh.version == version
+        assert fresh.to_arrow()["id"].to_pylist() == ids
+
+
+def test_restore_cross_branch_tag_does_not_write(tmp_path):
+    db = lancedb.connect(tmp_path)
+    main = db.create_table("restore_tag", pa.table({"id": [0]}))
+    exp = main.branches.create("exp")
+    main.add(pa.table({"id": [100]}))
+    exp.add(pa.table({"id": [10]}))
+    main.tags.create("main_v2", 2)
+    exp.tags.create("exp_v2", 2)
+
+    for handle, tag, own_branch, snapshot_branch, snapshot_ids in [
+        (main, "exp_v2", None, "exp", [0, 10]),
+        (exp, "main_v2", "exp", None, [0, 100]),
+    ]:
+        with pytest.raises(ValueError, match="cannot restore.*branch"):
+            handle.restore(tag)
+        assert handle.to_arrow()["id"].to_pylist() == snapshot_ids
+        restored = pickle.loads(pickle.dumps(handle))
+        assert restored.current_branch() == snapshot_branch
+        assert restored.version == 2
+        assert restored.to_arrow()["id"].to_pylist() == snapshot_ids
+        with pytest.raises(ValueError, match="cannot restore.*branch"):
+            restored.restore()
+        restored.checkout_latest()
+        assert restored.current_branch() == own_branch
+        handle.checkout_latest()
+        assert handle.current_branch() == own_branch
+
+    for branch, ids in [(None, [0, 100]), ("exp", [0, 10])]:
+        fresh = db.open_table("restore_tag", branch=branch)
+        assert fresh.version == 2
+        assert fresh.to_arrow()["id"].to_pylist() == ids
+
+
+@pytest.mark.asyncio
+async def test_async_cross_branch_tag_read_and_restore(tmp_path):
+    db = await lancedb.connect_async(tmp_path)
+    main = await db.create_table("tag_branch", pa.table({"id": [0]}))
+    exp = await main.branches.create("exp")
+    await main.add(pa.table({"id": [100]}))
+    await exp.add(pa.table({"id": [10]}))
+    await main.tags.create("main_v2", 2)
+    await exp.tags.create("exp_v2", 2)
+
+    for handle, tag, own_branch, ids, row in [
+        (main, "exp_v2", None, [0, 10], 101),
+        (exp, "main_v2", "exp", [0, 100], 11),
+    ]:
+        await handle.checkout(tag)
+        assert await handle.version() == 2
+        assert (await handle.to_arrow())["id"].to_pylist() == ids
+        with pytest.raises(ValueError, match="cannot restore.*branch"):
+            await handle.restore(tag)
+        await handle.checkout_latest()
+        assert handle.current_branch() == own_branch
+        await handle.add(pa.table({"id": [row]}))
+
+    for branch, ids in [(None, [0, 100, 101]), ("exp", [0, 10, 11])]:
+        fresh = await db.open_table("tag_branch", branch=branch)
+        assert await fresh.version() == 3
+        assert (await fresh.to_arrow())["id"].to_pylist() == ids
+
 
 def test_lance_table_pickle_preserves_branch_and_version(tmp_path):
     db = lancedb.connect(tmp_path)
@@ -1349,6 +1491,39 @@ def test_lance_table_pickle_preserves_namespace_path(tmp_path):
     assert restored.namespace == ["ns1"]
     assert restored.count_rows() == 1
     assert restored._conn._namespace_client_properties == {"root": str(tmp_path)}
+
+
+def test_checkout_two_tables_as_of_the_same_timestamp(mem_db: DBConnection):
+    orders = mem_db.create_table("orders", data=[{"id": 1}])
+    items = mem_db.create_table("items", data=[{"id": 1}])
+    items.add([{"id": 2}])
+    # Python displays commit times to microseconds. Use the next representable
+    # instant so the cutoff includes all nanoseconds of the last initial commit.
+    cutoff = items.list_versions()[-1]["timestamp"] + timedelta(microseconds=1)
+
+    orders.add([{"id": 2}])
+    items.add([{"id": 3}])
+    orders.checkout(cutoff)
+    items.checkout(cutoff.astimezone(timezone.utc))
+
+    assert (orders.version, items.version) == (1, 2)
+    assert (orders.count_rows(), items.count_rows()) == (1, 2)
+
+
+@pytest.mark.asyncio
+async def test_checkout_timestamp_pins_latest(mem_db_async: AsyncConnection):
+    table = await mem_db_async.create_table("items", data=[{"id": 1}])
+    writer = await mem_db_async.open_table("items")
+    await table.checkout(datetime(2100, 1, 1))
+    await writer.add([{"id": 2}])
+    assert await table.count_rows() == 1
+
+    with pytest.raises(ValueError, match="No table version is available"):
+        await table.checkout(datetime(2000, 1, 1, tzinfo=timezone.utc))
+    assert await table.version() == 1
+
+    await table.checkout_latest()
+    assert await table.count_rows() == 2
 
 
 def test_versioning(mem_db: DBConnection):
@@ -2354,6 +2529,33 @@ def test_create_ivfrq_index_accelerator(mock_to_lance, mem_db: DBConnection, rq_
         assert "num_bits" not in kwargs
     else:
         assert kwargs["num_bits"] == rq_kwargs["num_bits"]
+
+
+@patch("lancedb.table.LanceTable.to_lance")
+def test_accelerated_index_rejected_on_checked_out_version(
+    mock_to_lance, mem_db: DBConnection
+):
+    from lancedb.index import IvfPq
+
+    table = mem_db.create_table("test", [{"vector": [1.0] * 8}])
+    table.add([{"vector": [2.0] * 8}])
+    table.checkout(1)
+    torch = MagicMock()
+    torch.cuda.is_available.return_value = True
+    with patch.dict(sys.modules, {"torch": torch}):
+        with pytest.raises(
+            ValueError,
+            match="table cannot be modified when a specific version is checked out",
+        ):
+            table.create_index("vector", config=IvfPq(accelerator="cuda"))
+        with pytest.raises(
+            ValueError,
+            match="table cannot be modified when a specific version is checked out",
+        ):
+            table.create_index("l2", vector_column_name="vector", accelerator="cuda")
+
+    mock_to_lance.return_value.create_index.assert_not_called()
+    assert table.version == 1
 
 
 @pytest.mark.parametrize("method", ["create_index", "create_index_async"])
@@ -3410,6 +3612,98 @@ async def test_delete_expr_async(mem_db_async: AsyncConnection):
     assert sorted((await table.to_arrow())["id"].to_pylist()) == [1, 2]
 
 
+@pytest.mark.asyncio
+async def test_async_delete_keeps_indices(mem_db_async: AsyncConnection):
+    table = await mem_db_async.create_table(
+        "indexed_delete",
+        [
+            {
+                "id": row_id,
+                "category": "keep" if row_id < 8 else "drop",
+                "text": f"row{row_id}",
+                "vector": [float(row_id), 0.0, 0.0, 0.0],
+            }
+            for row_id in range(16)
+        ],
+    )
+    await table.create_index(
+        "vector", config=IvfFlat(num_partitions=1), name="vector_idx"
+    )
+    await table.create_index("category", config=BTree(), name="category_idx")
+    await table.create_index("text", config=FTS(), name="text_idx")
+    expected = [
+        ("category_idx", "BTree"),
+        ("text_idx", "FTS"),
+        ("vector_idx", "IvfFlat"),
+    ]
+
+    async def names():
+        indices = await table.list_indices()
+        return sorted((index.name, index.index_type) for index in indices)
+
+    async def ids_of(query):
+        return sorted((await query.to_arrow())["id"].to_pylist())
+
+    assert (await table.delete("category = 'drop'")).num_deleted_rows == 8
+    assert await names() == expected
+    for index in await table.list_indices():
+        assert index.num_indexed_rows > 0
+        stats = await table.index_stats(index.name)
+        assert stats is not None and stats.num_indexed_rows > 0
+    kept = table.query().where("category = 'keep'").limit(100)
+    assert await ids_of(kept) == list(range(8))
+    assert await ids_of(table.query().nearest_to_text("row0", columns="text")) == [0]
+    assert await ids_of(table.query().nearest_to_text("row8", columns="text")) == []
+    assert await ids_of(table.query().nearest_to([0.0, 0.0, 0.0, 0.0]).limit(1)) == [0]
+
+    assert (await table.delete("true")).num_deleted_rows == 8
+    assert await table.count_rows() == 0
+    assert await names() == expected
+
+    await table.add(
+        [
+            {
+                "id": 20,
+                "category": "fresh",
+                "text": "row20",
+                "vector": [20.0, 0.0, 0.0, 0.0],
+            }
+        ]
+    )
+    assert await names() == expected
+    fresh = table.query().where("category = 'fresh'").limit(100)
+    assert await ids_of(fresh) == [20]
+    assert await ids_of(table.query().nearest_to_text("row20", columns="text")) == [20]
+    assert await ids_of(table.query().nearest_to_text("row0", columns="text")) == []
+    nearest = table.query().nearest_to([20.0, 0.0, 0.0, 0.0]).limit(1)
+    assert await ids_of(nearest) == [20]
+
+
+@pytest.mark.asyncio
+async def test_async_delete_keeps_btree_created_before_rows(tmp_path):
+    schema = pa.schema([pa.field("pk", pa.string()), pa.field("txt", pa.string())])
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("test_table", schema=schema)
+    await table.create_index(column="txt", config=BTree())
+    values = [str(row_id) for row_id in range(10)]
+    await table.add(pa.table({"pk": values, "txt": values}))
+
+    await table.delete(where="txt = '1'")
+
+    async def assert_one_btree(opened):
+        assert await opened.count_rows() == 9
+        indices = await opened.list_indices()
+        assert len(indices) == 1
+        index = indices[0]
+        assert index.name == "txt_idx"
+        assert index.index_type == "BTree"
+        assert list(index.columns) == ["txt"]
+
+    await assert_one_btree(table)
+    reopened = await (await lancedb.connect_async(tmp_path)).open_table("test_table")
+    await assert_one_btree(reopened)
+
+
 def test_update(mem_db: DBConnection):
     table = mem_db.create_table(
         "my_table",
@@ -4220,6 +4514,119 @@ def test_merge_insert_nullable_pandas_into_pydantic_schema(mem_db: DBConnection)
         schema=Document.to_arrow_schema(),
     )
     assert table.to_arrow().sort_by("id") == expected
+
+
+_PK_POSITION = {b"lance-schema:unenforced-primary-key:position": b"1"}
+
+
+def _primary_key_table(db: DBConnection) -> LanceTable:
+    schema = pa.schema(
+        [pa.field("id", pa.string(), nullable=False), pa.field("n", pa.int64())]
+    )
+    table = db.create_table(
+        "pk", pa.Table.from_pylist([{"id": "a", "n": 1}, {"id": "b", "n": 2}], schema)
+    )
+    table.set_unenforced_primary_key("id")
+    return table
+
+
+@pytest.mark.parametrize("source", ["pandas", "pylist", "arrow"])
+@pytest.mark.parametrize("where", [None, "target.n < source.n"])
+def test_merge_insert_nullable_source_into_primary_key(
+    mem_db: DBConnection, source, where
+):
+    # Pandas, dicts and inferred Arrow give a nullable key column. Lance rejects
+    # a source schema that marks a nullable field as the primary key, so the
+    # table's key marker must not be copied onto it.
+    table = _primary_key_table(mem_db)
+    rows = [{"id": "b", "n": 20}, {"id": "c", "n": 30}]
+    if source == "pandas":
+        rows = pytest.importorskip("pandas").DataFrame(rows)
+    elif source == "arrow":
+        rows = pa.Table.from_pylist(rows)
+
+    result = (
+        table.merge_insert("id")
+        .when_matched_update_all(where=where)
+        .when_not_matched_insert_all()
+        .execute(rows)
+    )
+
+    assert (result.num_updated_rows, result.num_inserted_rows) == (1, 1)
+    assert table.to_arrow().sort_by("id").to_pylist() == [
+        {"id": "a", "n": 1},
+        {"id": "b", "n": 20},
+        {"id": "c", "n": 30},
+    ]
+    assert table.schema.field("id").metadata == _PK_POSITION
+
+
+def test_merge_insert_null_primary_key_rejected(mem_db: DBConnection):
+    table = _primary_key_table(mem_db)
+    rows = [{"id": None, "n": 9}, {"id": "c", "n": 30}]
+    with pytest.raises(ValueError, match="contained null values"):
+        (
+            table.merge_insert("id")
+            .when_matched_update_all()
+            .when_not_matched_insert_all()
+            .execute(rows)
+        )
+    assert table.count_rows() == 2
+
+
+def test_merge_insert_nullable_struct_source_into_nested_primary_key(
+    mem_db: DBConnection,
+):
+    # Lance also rejects a primary key under a nullable ancestor, whatever the
+    # merge key is.
+    key = pa.field("s", pa.struct([pa.field("id", pa.int64(), nullable=False)]), False)
+    schema = pa.schema([key, pa.field("n", pa.int64())])
+    table = mem_db.create_table(
+        "pk", pa.Table.from_pylist([{"s": {"id": 1}, "n": 1}], schema)
+    )
+    table.set_unenforced_primary_key("s.id")
+
+    result = (
+        table.merge_insert("n")
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .execute([{"s": {"id": 5}, "n": 1}, {"s": {"id": 2}, "n": 20}])
+    )
+
+    assert (result.num_updated_rows, result.num_inserted_rows) == (1, 1)
+    assert table.to_arrow().sort_by("n").to_pylist() == [
+        {"s": {"id": 5}, "n": 1},
+        {"s": {"id": 2}, "n": 20},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_merge_insert_nullable_source_into_primary_key_async(
+    mem_db_async: AsyncConnection,
+):
+    pd = pytest.importorskip("pandas")
+    schema = pa.schema(
+        [pa.field("id", pa.string(), nullable=False), pa.field("n", pa.int64())]
+    )
+    table = await mem_db_async.create_table(
+        "pk", pa.Table.from_pylist([{"id": "a", "n": 1}, {"id": "b", "n": 2}], schema)
+    )
+    await table.set_unenforced_primary_key("id")
+
+    result = await (
+        table.merge_insert("id")
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .execute(pd.DataFrame({"id": ["b", "c"], "n": [20, 30]}))
+    )
+
+    assert (result.num_updated_rows, result.num_inserted_rows) == (1, 1)
+    assert (await table.to_arrow()).sort_by("id").to_pylist() == [
+        {"id": "a", "n": 1},
+        {"id": "b", "n": 20},
+        {"id": "c", "n": 30},
+    ]
+    assert (await table.schema()).field("id").metadata == _PK_POSITION
 
 
 def test_merge_insert_by_source_delete_expr(mem_db: DBConnection):
@@ -5427,6 +5834,42 @@ def test_compact_cleanup(tmp_db: DBConnection):
 
     with pytest.raises(Exception, match="Version 3 no longer exists"):
         table.checkout(3)
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        pytest.param(lambda table: table.compact_files(), id="compact_files"),
+        pytest.param(
+            lambda table: table.cleanup_old_versions(), id="cleanup_old_versions"
+        ),
+        pytest.param(
+            lambda table: table.merge(
+                pa.table({"id": [0, 1, 2], "doc": ["a", "b", "c"]}), left_on="id"
+            ),
+            id="merge",
+        ),
+    ],
+)
+def test_pylance_writes_rejected_on_checked_out_version(tmp_db: DBConnection, write):
+    pytest.importorskip("lance")
+    table = tmp_db.create_table("my_table", data=[{"id": 0}])
+    table.add([{"id": 1}])
+    table.add([{"id": 2}])
+    table.checkout(2)
+
+    with pytest.raises(
+        ValueError,
+        match="table cannot be modified when a specific version is checked out",
+    ):
+        write(table)
+
+    # The handle stays pinned and the latest version is untouched
+    assert table.version == 2
+    assert table.count_rows() == 2
+    latest = tmp_db.open_table("my_table")
+    assert latest.version == 3
+    assert latest.schema.names == ["id"]
 
 
 def test_count_rows(mem_db: DBConnection):

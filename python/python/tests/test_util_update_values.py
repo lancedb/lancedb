@@ -40,6 +40,32 @@ async def test_update_array_values_async(tmp_path, value, expected):
     assert (await table.to_arrow())["array"].to_pylist() == [expected]
 
 
+@pytest.mark.parametrize(
+    "value,unit,expected",
+    [
+        (np.timedelta64(3_000_000, "ns"), "ms", 3),
+        (np.timedelta64(1001, "ns"), "ns", 1001),
+        (np.timedelta64(-3, "2ms"), "us", -6000),
+        (np.timedelta64(2, "D"), "s", 172800),
+        (np.timedelta64("NaT", "ms"), "ms", None),
+    ],
+)
+def test_update_numpy_timedelta(mem_db, value, unit, expected):
+    data = pa.table({"elapsed": pa.array([0], type=pa.duration(unit))})
+    table = mem_db.create_table("measurements", data)
+    table.update(values={"elapsed": value})
+    assert table.to_arrow()["elapsed"].cast(pa.int64()).to_pylist() == [expected]
+
+
+@pytest.mark.parametrize("unit", ["Y", "M", "ps"])
+def test_update_rejects_unsupported_numpy_timedelta_unit(mem_db, unit):
+    data = pa.table({"elapsed": pa.array([0], type=pa.duration("ns"))})
+    table = mem_db.create_table("measurements", data)
+    with pytest.raises(ValueError, match="NumPy timedelta64 unit"):
+        table.update(values={"elapsed": np.timedelta64(1, unit)})
+    assert table.to_arrow()["elapsed"].cast(pa.int64()).to_pylist() == [0]
+
+
 TIME_VALUES = [
     np.datetime64("2025", "Y"),
     np.datetime64("2025-01", "M"),
