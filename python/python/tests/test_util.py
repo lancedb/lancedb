@@ -24,6 +24,7 @@ from lancedb.table import (
     has_nan_values,
     sanitize_create_table,
 )
+import numpy as np
 import pyarrow as pa
 import polars as pl
 import pytest
@@ -269,6 +270,36 @@ def test_value_to_sql_time_and_timedelta(tmp_path):
         f"duration = {value_to_sql(timedelta(minutes=45, microseconds=5))}",
     ):
         assert table.search().where(where).to_arrow()["id"].to_pylist() == [1]
+
+
+def test_value_to_sql_numpy_timedelta64(tmp_path):
+    # np.timedelta64 is an np.integer subclass: it must keep its unit instead of
+    # being written as a bare integer in the column's own unit.
+    assert (
+        value_to_sql(np.timedelta64(3_000_000, "ns"))
+        == "arrow_cast(3000000, 'Duration(Nanosecond)')"
+    )
+    assert (
+        value_to_sql(np.timedelta64(3, "ms"))
+        == "arrow_cast(3, 'Duration(Millisecond)')"
+    )
+    assert value_to_sql(np.timedelta64(-2, "s")) == "arrow_cast(-2, 'Duration(Second)')"
+    assert (
+        value_to_sql(np.timedelta64(1, "D")) == "arrow_cast(86400, 'Duration(Second)')"
+    )
+    assert value_to_sql(np.timedelta64("NaT")) == "NULL"
+    for unit in ("M", "Y"):
+        with pytest.raises(ValueError, match="timedelta64 unit"):
+            value_to_sql(np.timedelta64(1, unit))
+    with pytest.raises(ValueError, match="timedelta64 unit"):
+        value_to_sql(np.timedelta64(5))
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "test", pa.table({"elapsed": pa.array([0], type=pa.duration("ms"))})
+    )
+    table.update(values={"elapsed": np.timedelta64(3_000_000, "ns")})
+    assert table.to_arrow()["elapsed"].cast(pa.int64()).to_pylist() == [3]
 
 
 def test_value_to_sql_keeps_nanoseconds(tmp_path):
