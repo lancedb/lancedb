@@ -5294,6 +5294,7 @@ def hybrid_test_schema():
     "case,expected_fused,expected_legs",
     [
         ("enabled", 1, 0),
+        ("default-wand", 2, 0),
         ("small-rrf-page", 0, 2),
         ("linear", 1, 0),
         ("legacy-linear-server", 1, 2),
@@ -5443,6 +5444,15 @@ async def test_remote_experimental_hybrid_negotiation(
             expected = [] if expected_fused else [(op, "vector"), (op, "fts")]
             assert plan_requests[before_plans:] == expected
 
+    async def execute(query):
+        result = query.to_arrow() if sync else await query.to_arrow()
+        if case == "default-wand":
+            query = query.wand_factor(1.0)
+            explicit = query.to_arrow() if sync else await query.to_arrow()
+            assert explicit.equals(result, check_metadata=True)
+            assert len(requests) == 2 and requests[0] == requests[1]
+        return result
+
     ctx = (
         pytest.raises((HttpError, RetryError))
         if case == "error"
@@ -5455,7 +5465,7 @@ async def test_remote_experimental_hybrid_negotiation(
                 query = table.search(query_type="hybrid", vector_column_name="vector")
                 query = configure(query.vector([1, 2, 3]).text("dog"))
                 await check_diagnostics(query)
-                result = query.to_arrow()
+                result = await execute(query)
                 await check_diagnostics(query)
         else:
             async with mock_lancedb_connection_async(
@@ -5470,7 +5480,7 @@ async def test_remote_experimental_hybrid_negotiation(
                 )
                 query = configure(query)
                 await check_diagnostics(query)
-                result = await query.to_arrow()
+                result = await execute(query)
                 await check_diagnostics(query)
         assert result["text"].to_pylist() == ["dog"]
         assert result["_relevance_score"].to_pylist()[0] == pytest.approx(

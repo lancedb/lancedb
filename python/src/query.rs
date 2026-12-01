@@ -1206,7 +1206,10 @@ impl VectorQuery {
         diagnostic: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let vector = self_.inner.clone();
-        let fts = fts.inner.clone().full_text_search(fts.fts_query.clone());
+        let fts = fts
+            .inner
+            .clone()
+            .full_text_search(fts.fts_query_for_execution());
         future_into_py(self_.py(), async move {
             let stream = vector
                 .try_python_hybrid(&fts, limit, offset, &method, diagnostic)
