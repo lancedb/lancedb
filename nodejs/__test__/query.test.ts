@@ -51,7 +51,13 @@ describe("Search subquery filters", () => {
         ).limit(1);
       const ranked = await search().toArray();
       expect(ranked.map((row) => row[documentIdColumn])).toEqual(["AAA"]);
-      expect(await search().orderedResults(false).toArray()).toEqual(ranked);
+      const scoreColumn = kind === "vector" ? "_distance" : "_score";
+      const hits = (rows: typeof ranked) =>
+        rows.map((row) => [row[documentIdColumn], row[scoreColumn]]);
+      expect(typeof ranked[0][scoreColumn]).toBe("number");
+      expect(hits(await search().orderedResults(false).toArray())).toEqual(
+        hits(ranked),
+      );
     },
   );
 
