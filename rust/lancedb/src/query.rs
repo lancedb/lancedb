@@ -570,6 +570,22 @@ pub trait QueryBase {
     /// scores are normalized directly.
     fn norm(self, norm: NormalizeMethod) -> Self;
 
+    /// Control whether vector and full-text search results must be returned in rank order.
+    ///
+    /// The default is true. With false, the same selected rows and scores may be
+    /// delivered in any order. Explicit ordering and rank-dependent operations,
+    /// including pagination and hybrid fusion, take precedence.
+    ///
+    /// For example, use `table.vector_search(&[1.0_f32, 2.0])?.ordered_results(false)`
+    /// when processing every hit without consuming the ranking.
+    fn ordered_results(mut self, ordered: bool) -> Self
+    where
+        Self: HasQuery + Sized,
+    {
+        self.mut_query().ordered_results = ordered;
+        self
+    }
+
     /// Sort the results by the specified column(s).
     ///
     /// This allows ordering query results by one or more columns in either ascending or descending order.
@@ -964,6 +980,9 @@ pub struct QueryRequest {
     /// This allows ordering query results by one or more columns in either ascending or descending order.
     pub order_by: Option<Vec<ColumnOrdering>>,
 
+    /// Require rank order when delivering search results. Defaults to true.
+    pub ordered_results: bool,
+
     /// Require (`Some(true)`), allow (`Some(false)`), or leave unchanged (`None`)
     /// the scan order. See [`Query::scan_in_order`] for the contract and its
     /// boundaries.
@@ -1015,6 +1034,7 @@ impl Default for QueryRequest {
             norm: None,
             disable_scoring_autoprojection: false,
             order_by: None,
+            ordered_results: true,
             scan_in_order: None,
             use_rte: None,
         }
@@ -1837,6 +1857,9 @@ impl VectorQuery {
             }
         }
 
+        // RRF and custom rerankers consume each leg in rank order.
+        fts_query.request.ordered_results = true;
+        vector_query.request.base.ordered_results = true;
         vector_query.request.base.full_text_search = None;
         vector_query.request.base.reranker = None;
         vector_query

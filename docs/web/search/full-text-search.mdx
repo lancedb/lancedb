@@ -25,6 +25,12 @@ text columns. Create an FTS index on the column before running a query.
 You can also combine keyword matches with vector similarity using
 [hybrid search](/search/hybrid-search).
 
+To process every selected match in any order, use
+`table.search("road", query_type="fts").limit(100).ordered_results(False)`
+in Python, or `.orderedResults(false)` in TypeScript. BM25 scores and top-k
+selection follow the same rules as the default ranked query. The engine may
+still return ranked rows. Explicit sort keys and hybrid reranking take precedence.
+
 <span id="create-an-index-and-run-a-text-query"></span>
 
 <Accordion title="Run a complete full-text search example">

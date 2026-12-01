@@ -846,6 +846,16 @@ export class StandardQueryBase<
   }
 
   /**
+   * Require vector or full-text hits in rank order (the default).
+   * Set false when you only need the selected rows and scores. The engine
+   * may then return the hits in any order. Explicit sort keys take precedence.
+   */
+  orderedResults(ordered: boolean): this {
+    this.doCall((inner) => inner.orderedResults(ordered));
+    return this;
+  }
+
+  /**
    * Sort the results by the specified column(s).
    * @returns This query builder.
    */

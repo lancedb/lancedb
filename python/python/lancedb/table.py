@@ -9048,6 +9048,10 @@ class AsyncTable:
         if getattr(query, "_force_local_namespace", False):
             async_query._force_local_namespace = True
 
+        if query.ordered is False and isinstance(
+            async_query, (AsyncFTSQuery, AsyncVectorQuery)
+        ):
+            async_query.ordered_results(False)
         return async_query
 
     async def _execute_query(
