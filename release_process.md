@@ -138,6 +138,17 @@ Select `bump-minor` according to the version and breaking-change check below.
 > is needed and fail the `Create Release Commit` job. To fix, select the
 > "bump minor version" option.
 
+### Retrying Java publication
+
+If the original Java publishing workflow can no longer be rerun, dispatch it
+from `main` with the existing release tag. The workflow checks out that tag,
+verifies the Maven versions, and uses the same destination and signing steps
+as a tag-triggered run. Check the destination for the version before retrying.
+
+```bash
+gh workflow run java-publish.yml --repo lancedb/lancedb --ref main -f tag=v0.42.1
+```
+
 ### CLI release packages
 
 The GitHub Release workflow calls **CLI release packages** before creating the
