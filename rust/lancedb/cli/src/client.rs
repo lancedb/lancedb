@@ -278,28 +278,6 @@ fn connection_failure_message(endpoint: &str, protocol: &str, error: &anyhow::Er
     format!("lancedb: connection failed: {endpoint} ({protocol}): {error:#}")
 }
 
-/// HTTP failures are fatal; SQL-only failures allow metadata commands.
-fn report_connection_failures(
-    sql: Option<(&str, &anyhow::Error)>,
-    http: Option<(&str, &anyhow::Error)>,
-) {
-    for (protocol, failure) in [("sql", sql), ("http", http)] {
-        if let Some((endpoint, error)) = failure {
-            eprintln!("{}", connection_failure_message(endpoint, protocol, error));
-        }
-    }
-
-    if sql.is_none() && http.is_none() {
-        return;
-    }
-
-    if http.is_some() {
-        std::process::exit(1);
-    }
-
-    eprintln!("lancedb: SQL queries will not work, but metadata commands are available");
-}
-
 // Helper function to run async operations with Ctrl+C cancellation
 async fn run_with_cancellation<F, T>(operation: F) -> Result<Option<T>>
 where
@@ -764,14 +742,12 @@ where
         // Build the database URI
         let db_name = self.current_database.as_deref().unwrap_or("test");
 
-        // Try both connections and report failures together
         let (flight_server, sql_err) =
             connect_sql_endpoint(&mut self.sql_executor, sql_addr, db_name).await?;
 
         let db_uri = format!("db://{}", db_name);
 
-        // lancedb::connect() is lazy, so we create the connection then probe it
-        // with a table_names call to verify the HTTP endpoint is reachable.
+        // Metadata commands use this lazy HTTP connection when invoked.
         let mut builder = lancedb::connect(&db_uri)
             .region("self-hosted")
             .host_override(&lancedb_uri);
@@ -790,29 +766,32 @@ where
             .await
             .map_err(|e| anyhow!("Failed to connect to LanceDB: {}", e))?;
 
-        let http_err = connection
-            .list_tables(&[], ListingOptions::default().page_limit(1))
-            .next_page()
-            .await
-            .err()
-            .map(anyhow::Error::from);
-
-        report_connection_failures(
-            sql_err.as_ref().map(|err| (flight_server.as_str(), err)),
-            http_err.as_ref().map(|err| (lancedb_uri.as_str(), err)),
-        );
+        if let Some(error) = &sql_err {
+            let message = connection_failure_message(&flight_server, "sql", error);
+            // With SQL down, verify that the CLI can still serve metadata commands.
+            connection
+                .list_tables(&[], ListingOptions::default().page_limit(1))
+                .next_page()
+                .await
+                .map_err(|error| {
+                    anyhow!(
+                        "{message}\n{}",
+                        connection_failure_message(&lancedb_uri, "http", &error.into())
+                    )
+                })?;
+            eprintln!("{message}\nlancedb: SQL queries will not work, but metadata commands are available");
+        }
 
         self.connection = Some(Arc::new(connection));
         self.sql_connected = sql_err.is_none();
         self.connection_info = Some(conn.clone());
 
-        // Only print connection message in interactive mode and when requested
-        if self.interactive_mode && show_message {
-            println!("Connected to SQL: {}, HTTP: {}", sql_addr, http_addr);
+        if self.interactive_mode {
+            if show_message && self.sql_connected {
+                println!("Connected to SQL: {sql_addr}");
+            }
+            self.update_completions().await;
         }
-
-        // Update table name completions
-        self.update_completions().await;
 
         Ok(())
     }
