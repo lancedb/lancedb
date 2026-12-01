@@ -1,9 +1,9 @@
 ---
 title: "Job"
 sidebarTitle: "Job"
-description: "SHOW JOBS, SHOW JOB EVENTS, DESCRIBE JOB, SHOW ERRORS, and controlling a running job with PAUSE, RESUME and CANCEL."
+description: "List and inspect jobs, collect job events for metering, archive completed jobs, check the archive backlog, and control running jobs."
 icon: hourglass-half
-keywords: ["show jobs", "show job events", "describe job", "show errors", "pause job", "resume job", "cancel job", "sql"]
+keywords: ["show jobs", "show job events", "collect job events", "archive completed jobs", "show job archive backlog", "describe job", "show errors", "pause job", "resume job", "cancel job", "sql"]
 availability:
   embedded: unavailable
   enterprise: available
@@ -52,13 +52,9 @@ NULL when unfinished or unavailable. `EXTENDED` does not apply to `FOR JOB`.
 */}
 
 <Note>
-A job you completed weeks ago eventually stops appearing here -- it was
-archived, not deleted. Two deployment-scheduled jobs sweep the registry on a
-per-database schedule: `job_registry_archive` moves terminal jobs out of the
-active registry into archival storage, and `job_events_export` separately
-copies terminal jobs' event histories into a curated system table for
-metering, where the deployment enables it. A job's events can survive in
-that exported table after the job itself is archived.
+The listing includes retained jobs in both live and archive storage. After
+archival you can still describe a parent job and read its events. Collect any
+child diagnostics you need before archival clears the job's scratch data.
 </Note>
 
 ## SHOW JOB EVENTS {#events}
@@ -92,6 +88,76 @@ progress describes observed work, while its result describes committed work.
 Data prewarm results include the pinned table version and executor work.
 See [DESCRIBE formats](/sql/describe). Detailed retained timelines remain
 available through the REST/SDK export API and are not loaded by DESCRIBE.
+
+## COLLECT JOB EVENTS {#collect-job-events}
+
+Use this cluster-wide command to refresh job metering on demand, including
+when periodic collection is disabled. It requires system `OPERATE` and a
+configured metering destination. One pass copies retained events from
+terminal jobs in live and archive storage into `system.public.job_events_curated`.
+
+```sql
+COLLECT JOB EVENTS;
+```
+
+To tune one pass, supply either or both positive integer options.
+
+```sql
+COLLECT JOB EVENTS WITH (max_jobs_per_run = 100, max_event_rows_per_run = 10000);
+```
+
+These are processing budgets. A pass can exceed a budget to make progress
+in both tiers or to keep a job's event history together.
+The receipt returns `job_id` and `outcome`. A new collection returns
+`submitted`. A compatible active collection returns `already_running` and
+the same ID. If the destination or an explicitly requested limit conflicts,
+the error identifies the active job.
+
+Use the returned ID to check completion with system `USAGE`.
+
+```sql
+DESCRIBE JOB '<job_id>' FORMAT JSON;
+```
+
+When `job_state` is `DONE`, `result.event_rows_exported` counts the rows this
+pass wrote. To read usage totals, query `system.public.job_metering` with
+system `USAGE` and `SELECT` on the view.
+
+## ARCHIVE COMPLETED JOBS {#archive-completed-jobs}
+
+Run one cluster-wide sweep to move eligible terminal jobs into archive
+storage. Submission requires system `OPERATE` and a deployment policy that
+allows manual sweeps. The sweep uses the configured retention period and
+batch size. Optionally set `max_jobs_per_run` from 1 to 10,000 for this run.
+
+```sql
+ARCHIVE COMPLETED JOBS WITH (max_jobs_per_run = 500);
+```
+
+The receipt returns `job_id`, `outcome`, `max_jobs_per_run`, and
+`archive_after_millis` (the retention period). If a sweep is active, the
+request joins it and returns `already_running` with that sweep's effective
+settings. A new sweep returns `submitted`. Use
+`DESCRIBE JOB '<job_id>' FORMAT JSON` with system `USAGE` to follow the returned ID.
+After success, `result.archived_jobs` counts the jobs moved in that sweep.
+
+## SHOW JOB ARCHIVE BACKLOG {#show-job-archive-backlog}
+
+Use system `USAGE` to inspect the cluster's eligible work before or after a
+sweep. The result includes `active_job_id` for a current sweep and
+`last_job_id` and `last_result` for the previous sweep when available.
+
+```sql
+SHOW JOB ARCHIVE BACKLOG;
+-- When scan_complete is false, use the token from the preceding result.
+SHOW JOB ARCHIVE BACKLOG AFTER '<next_page_token>';
+```
+
+Each page inspects up to 256 live objects. Sum `eligible_jobs` across pages
+until `scan_complete` is true. Track `eligible_legacy_entries` and
+`eligible_unknown_entries` separately. Some `unreadable_jobs` also count in
+`eligible_jobs`. The token keeps the age cutoff fixed while the registry can
+change. Use it on the same registry and start a new walk if retention changes.
 
 ## SHOW ERRORS {#errors}
 
