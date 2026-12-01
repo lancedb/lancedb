@@ -1533,6 +1533,9 @@ impl<S: HttpSend> RemoteTable<S> {
             });
         }
         body["prefilter"] = params.prefilter.into();
+        if !params.ordered_results {
+            body["ordered"] = serde_json::Value::Bool(false);
+        }
         // Only forward use_rte when explicitly set; a server that predates it
         // ignores the field and routes as it would by default.
         if let Some(use_rte) = params.use_rte {
@@ -8406,6 +8409,41 @@ mod tests {
             .execute()
             .await
             .unwrap();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_ranked_result_order_on_wire(
+        #[values(false, true)] fts: bool,
+        #[values(false, true)] ordered: bool,
+        #[values(0, 1)] offset: usize,
+    ) {
+        let table = Table::new_with_handler("my_table", move |request| {
+            let body: serde_json::Value =
+                serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+            let expected = (!ordered && offset == 0).then_some(serde_json::Value::Bool(false));
+            assert_eq!(body.get("ordered"), expected.as_ref());
+            let data = RecordBatch::new_empty(Arc::new(Schema::new(vec![Field::new(
+                "id",
+                DataType::Int32,
+                false,
+            )])));
+            http::Response::builder()
+                .status(200)
+                .header(CONTENT_TYPE, ARROW_FILE_CONTENT_TYPE)
+                .body(write_ipc_file(&data))
+                .unwrap()
+        });
+        let query = table.query().ordered_results(ordered).offset(offset);
+        let stream = if fts {
+            query
+                .full_text_search(FullTextSearchQuery::new("dog".into()))
+                .execute()
+                .await
+        } else {
+            query.nearest_to(vec![1.0, 2.0]).unwrap().execute().await
+        };
+        stream.unwrap().try_collect::<Vec<_>>().await.unwrap();
     }
 
     #[tokio::test]

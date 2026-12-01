@@ -430,6 +430,7 @@ pub struct PyQueryRequest {
     pub norm: Option<String>,
     pub order_by: Option<Vec<PyColumnOrdering>>,
     pub scan_in_order: Option<bool>,
+    pub ordered_results: bool,
 }
 
 impl From<AnyQuery> for PyQueryRequest {
@@ -474,6 +475,7 @@ impl From<AnyQuery> for PyQueryRequest {
                     .order_by
                     .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
                 scan_in_order: query_request.scan_in_order,
+                ordered_results: query_request.ordered_results,
             },
             AnyQuery::VectorQuery(vector_query) => Self {
                 limit: vector_query.base.limit,
@@ -517,6 +519,7 @@ impl From<AnyQuery> for PyQueryRequest {
                     .order_by
                     .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
                 scan_in_order: vector_query.base.scan_in_order,
+                ordered_results: vector_query.base.ordered_results,
             },
         }
     }
@@ -975,6 +978,10 @@ impl FTSQuery {
 
 #[pymethods]
 impl FTSQuery {
+    pub fn ordered_results(&mut self, ordered: bool) {
+        self.inner = self.inner.clone().ordered_results(ordered);
+    }
+
     pub fn r#where(&mut self, predicate: String) {
         self.inner = self.inner.clone().only_if(predicate);
     }
@@ -1189,6 +1196,10 @@ pub struct VectorQuery {
 
 #[pymethods]
 impl VectorQuery {
+    pub fn ordered_results(&mut self, ordered: bool) {
+        self.inner = self.inner.clone().ordered_results(ordered);
+    }
+
     pub fn r#where(&mut self, predicate: String) {
         self.inner = self.inner.clone().only_if(predicate);
     }
@@ -1530,13 +1541,13 @@ impl HybridQuery {
 
     pub fn to_vector_query(&mut self) -> PyResult<VectorQuery> {
         Ok(VectorQuery {
-            inner: self.inner_vec.inner.clone(),
+            inner: self.inner_vec.inner.clone().ordered_results(true),
         })
     }
 
     pub fn to_fts_query(&mut self) -> PyResult<FTSQuery> {
         Ok(FTSQuery {
-            inner: self.inner_fts.inner.clone(),
+            inner: self.inner_fts.inner.clone().ordered_results(true),
             fts_query: self.inner_fts.fts_query.clone(),
         })
     }

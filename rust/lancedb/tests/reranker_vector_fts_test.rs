@@ -109,6 +109,37 @@ async fn vector_rrf_matches_output_schema_and_keeps_rank_order() {
 }
 
 #[tokio::test]
+async fn relaxed_fts_delivery_preserves_rrf_relevance_per_hit() {
+    let (_directory, table) = search_table().await;
+    let query = table
+        .query()
+        .full_text_search(FullTextSearchQuery::new("dog garden".into()))
+        .select(Select::columns(&["id"]))
+        .limit(2)
+        .rerank(Arc::new(RRFReranker::default()));
+
+    for ordered in [true, false] {
+        let batches = query
+            .clone()
+            .ordered_results(ordered)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let mut hits = Vec::new();
+        for batch in batches {
+            let ids = batch["id"].as_primitive::<Int32Type>().values();
+            let scores = batch[SCORE].as_primitive::<Float32Type>().values();
+            hits.extend(ids.iter().copied().zip(scores.iter().copied()));
+        }
+        hits.sort_by_key(|&(id, _)| id);
+        assert_eq!(hits, [(1, 1.0 / 62.0), (3, 1.0 / 61.0)]);
+    }
+}
+
+#[tokio::test]
 async fn fts_rrf_preserves_selected_row_ids_and_empty_schema() {
     let (_directory, table) = search_table().await;
     let reranker = Arc::new(RRFReranker::default());

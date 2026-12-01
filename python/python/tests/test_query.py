@@ -13,6 +13,7 @@ from lancedb.embeddings.base import TextEmbeddingFunction
 from lancedb.embeddings.registry import get_registry, register
 from lancedb.expr import col
 from lancedb.index import FTS, IvfPq
+from lancedb.rerankers import RRFReranker
 import lancedb.pydantic
 import numpy as np
 import pandas.testing as tm
@@ -2549,6 +2550,66 @@ def test_query_serialization_sync(table: lancedb.table.Table):
 
     q = table.search("foo", query_type="fts").to_query_object()
     check_set_props(q, full_text_query=FullTextSearchQuery(columns=[], query="foo"))
+
+
+@pytest.mark.parametrize("fts", [False, True])
+def test_ordered_results_sync(tmp_db, fts):
+    table = tmp_db.create_table(
+        "search_order",
+        pa.table(
+            {
+                "id": [0, 1, 2, 3],
+                "vector": pa.array(
+                    [[3], [1], [2], [0]], type=pa.list_(pa.float32(), 1)
+                ),
+                "text": ["cat dog bird", "dog", "robin", "dog dog"],
+            }
+        ),
+    )
+    if fts:
+        table.create_index("text", config=FTS())
+        search = table.search("dog", query_type="fts")
+    else:
+        search = table.search([0.0])
+    search = search.limit(2)
+    ranked = search.to_arrow().sort_by("id")
+    assert ranked["id"].to_pylist() == [1, 3]
+    search.ordered_results(False)
+    assert search.to_query_object().ordered is False
+    assert search.to_arrow().sort_by("id").equals(ranked)
+    assert search.ordered_results(True).to_query_object().ordered is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fts", [False, True])
+async def test_ordered_results_async(table_async, fts):
+    if fts:
+        await table_async.create_index("text", config=FTS())
+        search = table_async.query().nearest_to_text("dog")
+    else:
+        search = table_async.vector_search([0.0, 0.0])
+    search = search.limit(2)
+    ranked = (await search.to_arrow()).sort_by("id")
+    assert ranked.num_rows > 0
+    search.ordered_results(False)
+    assert search.to_query_object().ordered is False
+    assert (await search.to_arrow()).sort_by("id").equals(ranked)
+    if fts:
+        search.rerank(RRFReranker())
+    else:
+        search.rerank(RRFReranker(), query_string="dog")
+    assert search.to_query_object().ordered is None
+    assert search.ordered_results(False).to_query_object().ordered is None
+
+    if fts:
+        text_query = table_async.query().nearest_to_text("dog").ordered_results(False)
+        hybrid = text_query.nearest_to([0.0, 0.0])
+    else:
+        vector_query = table_async.vector_search([0.0, 0.0]).ordered_results(False)
+        hybrid = vector_query.nearest_to_text("dog")
+    fts_leg, vector_leg, _, _ = await hybrid._create_child_queries()
+    assert fts_leg.to_query_object().ordered is None
+    assert vector_leg.to_query_object().ordered is None
 
 
 @pytest.mark.asyncio

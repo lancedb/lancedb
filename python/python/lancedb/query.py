@@ -1319,6 +1319,9 @@ class Query(pydantic.BaseModel):
 
     order_by: Optional[List[ColumnOrdering]] = None
 
+    # False allows a vector or full-text result to arrive in any order.
+    ordered: Optional[bool] = None
+
     # Tri-state storage-order requirement: None preserves the backend default,
     # True requires manifest order, False allows an unordered scan.
     scan_in_order: Optional[bool] = None
@@ -1356,6 +1359,7 @@ class Query(pydantic.BaseModel):
         query.postfilter = req.postfilter
         if req.order_by is not None:
             query.order_by = [ColumnOrdering(**o) for o in req.order_by]
+        query.ordered = None if req.ordered_results else False
         query.scan_in_order = req.scan_in_order
         if req.full_text_search is not None:
             query.full_text_query = FullTextSearchQuery(
@@ -2460,7 +2464,22 @@ class LanceQueryBuilder(ABC):
         raise NotImplementedError
 
 
-class LanceVectorQueryBuilder(LanceQueryBuilder):
+class _RankedResultOrder:
+    _ordered_results: bool = True
+
+    def ordered_results(self, ordered: bool) -> Self:
+        """Require vector or full-text results in rank order (the default).
+
+        With False, the selected rows and their scores may arrive in any order.
+        Explicit sort keys, pagination and rerankers still receive ranked input.
+
+        Example: `table.search([1.0, 2.0]).limit(100).ordered_results(False)`.
+        """
+        self._ordered_results = ordered
+        return self
+
+
+class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
     """
     Examples
     --------
@@ -2861,6 +2880,9 @@ class LanceVectorQueryBuilder(LanceQueryBuilder):
             use_rte=self._use_rte,
             offset=self._offset,
             fast_search=self._fast_search,
+            ordered=False
+            if not self._ordered_results and self._reranker is None
+            else None,
             ef=self._ef,
             approx_mode=self._approx_mode,
             bypass_vector_index=self._bypass_vector_index,
@@ -3033,7 +3055,7 @@ class LanceVectorQueryBuilder(LanceQueryBuilder):
         return self
 
 
-class LanceFtsQueryBuilder(LanceQueryBuilder):
+class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
     """A builder for full text search for LanceDB."""
 
     def __init__(
@@ -3172,6 +3194,9 @@ class LanceFtsQueryBuilder(LanceQueryBuilder):
             ),
             offset=self._offset,
             fast_search=self._fast_search,
+            ordered=False
+            if not self._ordered_results and self._reranker is None
+            else None,
             order_by=self._order_by,
         )
 
@@ -5393,7 +5418,22 @@ class AsyncQuery(AsyncStandardQuery):
         )
 
 
-class AsyncFTSQuery(AsyncStandardQuery):
+class _AsyncRankedResultOrder(_RankedResultOrder):
+    _inner: Union[LanceVectorQuery, LanceFTSQuery]
+    _reranker: Optional[Reranker]
+
+    def ordered_results(self, ordered: bool) -> Self:
+        """Control rank order for vector and full-text query output.
+
+        False permits any output order for the selected rows and scores.
+        Explicit sort keys, pagination and rerankers retain their order.
+        """
+        super().ordered_results(ordered)
+        self._inner.ordered_results(ordered or self._reranker is not None)
+        return self
+
+
+class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
     """A query for full text search for LanceDB."""
 
     def __init__(self, inner: LanceFTSQuery, table: Optional["AsyncTable"] = None):
@@ -5453,6 +5493,7 @@ class AsyncFTSQuery(AsyncStandardQuery):
             raise ValueError("reranker must be an instance of Reranker class.")
 
         self._reranker = reranker
+        self.ordered_results(self._ordered_results)
 
         return self
 
@@ -5828,7 +5869,9 @@ class AsyncVectorQueryBase:
         return self
 
 
-class AsyncVectorQuery(AsyncStandardQuery, AsyncVectorQueryBase):
+class AsyncVectorQuery(
+    _AsyncRankedResultOrder, AsyncStandardQuery, AsyncVectorQueryBase
+):
     def __init__(self, inner: LanceVectorQuery, table: Optional["AsyncTable"] = None):
         """
         Construct an AsyncVectorQuery
@@ -5867,6 +5910,7 @@ class AsyncVectorQuery(AsyncStandardQuery, AsyncVectorQueryBase):
             raise ValueError("reranker must be an instance of Reranker class.")
 
         self._reranker = reranker
+        self.ordered_results(self._ordered_results)
 
         if not self._query_string and not query_string:
             raise ValueError("query_string must be provided to rerank the results.")

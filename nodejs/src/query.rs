@@ -174,6 +174,11 @@ impl Query {
     }
 
     #[napi]
+    pub fn ordered_results(&mut self, ordered: bool) {
+        self.inner = self.inner.clone().ordered_results(ordered);
+    }
+
+    #[napi]
     pub fn order_by(&mut self, ordering: Option<Vec<ColumnOrdering>>) -> napi::Result<()> {
         let ordering = ordering.map(|ordering| {
             ordering
@@ -409,6 +414,11 @@ impl VectorQuery {
         let reranker = Reranker::new(rerank_hybrid, rerank_vector, output_schema)?;
         self.inner = self.inner.clone().rerank(Arc::new(reranker));
         Ok(())
+    }
+
+    #[napi]
+    pub fn ordered_results(&mut self, ordered: bool) {
+        self.inner = self.inner.clone().ordered_results(ordered);
     }
 
     #[napi]

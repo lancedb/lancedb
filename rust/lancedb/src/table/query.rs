@@ -69,9 +69,22 @@ impl AnyQuery {
         }
     }
 
-    /// Canonicalize any raw SQL filter immediately before backend dispatch.
+    /// Canonicalize the query immediately before backend dispatch.
     pub(crate) fn canonicalized(&self) -> Result<Self> {
         let mut query = self.clone();
+        if !query.base().ordered_results {
+            let standalone_search = match &query {
+                Self::Query(base) => base.full_text_search.is_some() && !base.has_take(),
+                Self::VectorQuery(vector) => {
+                    vector.query_vector.len() == 1 && vector.base.full_text_search.is_none()
+                }
+            };
+            let base = query.base_mut();
+            base.ordered_results = !standalone_search
+                || base.reranker.is_some()
+                || base.offset.unwrap_or(0) > 0
+                || base.order_by.as_ref().is_some_and(|keys| !keys.is_empty());
+        }
         if let Some(QueryFilter::Sql(predicate)) = &mut query.base_mut().filter {
             *predicate = crate::expr::canonicalize_sql_predicate(predicate)?;
         }
@@ -387,6 +400,9 @@ pub async fn create_plan(
     }
 
     let mut scanner: Scanner = ds_ref.scan();
+    if !query.base.ordered_results {
+        scanner.ordered_results(false);
+    }
 
     if let (Some(query_vector), Some((column, _, element_type))) = (query_vector, vector_column) {
         let is_binary = matches!(element_type, DataType::UInt8);
