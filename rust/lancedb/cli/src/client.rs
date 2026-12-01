@@ -1580,9 +1580,7 @@ pub async fn run_client_with_writer(
     let _ = writer;
 
     // Create concrete implementations
-    let sql_executor =
-        SdkSqlExecutor::new_with_authentication(String::new(), conn.authentication.clone())
-            .with_tls(conn.tls.clone());
+    let sql_executor = SdkSqlExecutor::from_connection(conn);
 
     let mut client = LanceDBClient::new(
         Some(conn.database.clone()),
@@ -1613,9 +1611,7 @@ pub async fn run_client_command_with_writer(
     let output_format = format.parse::<OutputFormat>()?;
 
     // Create concrete implementations
-    let sql_executor =
-        SdkSqlExecutor::new_with_authentication(String::new(), conn.authentication.clone())
-            .with_tls(conn.tls.clone());
+    let sql_executor = SdkSqlExecutor::from_connection(conn);
     let mut client = LanceDBClient::new(
         Some(conn.database.clone()),
         false,
@@ -1736,9 +1732,7 @@ pub async fn run_client_script_with_writer(
     let output_format = format.parse::<OutputFormat>()?;
 
     // Create concrete implementations
-    let sql_executor =
-        SdkSqlExecutor::new_with_authentication(String::new(), conn.authentication.clone())
-            .with_tls(conn.tls.clone());
+    let sql_executor = SdkSqlExecutor::from_connection(conn);
     let mut client = LanceDBClient::new(
         Some(conn.database.clone()),
         false,

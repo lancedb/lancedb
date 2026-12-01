@@ -93,6 +93,16 @@ impl FlightService for StubFlightService {
         request: Request<Ticket>,
     ) -> Result<Response<Self::DoGetStream>, Status> {
         if let Some(queries) = &self.queries {
+            if request
+                .metadata()
+                .get("x-azure-storage-account-name")
+                .and_then(|v| v.to_str().ok())
+                != Some("cli-profile-account")
+            {
+                return Err(Status::invalid_argument(
+                    "missing configured Azure storage account",
+                ));
+            }
             let ticket = CommandTicket::decode(request.into_inner().ticket).unwrap();
             let command = Any::decode(ticket.command.as_slice())
                 .unwrap()
@@ -295,6 +305,7 @@ async fn run_sql_cli(args: &[&str], script: Option<&str>) -> (std::process::Outp
             http_server_url: Some(http_endpoint),
             database: Some("test".into()),
             api_key: Some("test-key".into()),
+            azure_storage_account_name: Some("cli-profile-account".into()),
             ..Default::default()
         },
     );
