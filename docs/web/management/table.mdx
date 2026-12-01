@@ -1710,6 +1710,24 @@ First, let's see all the versions we've created:
     </CodeBlock>
 </CodeGroup>
 
+{/*
+Draft for the Python timestamp checkout release.
+
+In Python, pass a `datetime` to `table.checkout(cutoff)` to read a table as of
+that instant. The backend reports the commit times in the current branch's
+version history. Checkout selects the highest retained version whose reported
+time is at or before the cutoff. To read several tables as of the same time,
+capture one cutoff with `datetime.now(timezone.utc)` and pass it to each table.
+If no retained version qualifies, `checkout()` raises `ValueError`.
+
+Some Enterprise servers report commit times in whole milliseconds. Two commits
+on opposite sides of the cutoff can then share a timestamp, and `checkout()`
+selects the higher version. For reproducible reports, record
+`table.current_branch()` and `table.version` for each input after checkout.
+To read the same snapshot again, pass both values to
+`db.open_table(name, branch=branch, version=version)`.
+*/}
+
 #### Restore a Version Snapshot {#versioning-restore-a-version-snapshot}
 
 Now let's restore a captured version snapshot:
@@ -1741,10 +1759,20 @@ page).
 The tags API supports the standard CRUD operations (create, list, update, delete),
 plus checking out by tag name.
 
-A tag identifies both a branch and a version. On Enterprise tables, a tag must belong
-to the handle's current branch; checking out a tag on another branch raises an
-error without changing the current selection. Obtain a handle for the tag's
-branch first: in Python, use `branch_table = table.branches.checkout("exp")`, then
+A tag identifies both a branch and a version.
+
+On Embedded tables, checking out a tag on another branch selects a read-only
+snapshot on that branch. `checkout_latest()` (Python and Rust) or
+`checkoutLatest()` (TypeScript) returns to the handle's original branch, so later
+writes stay on that branch. Restoring a snapshot from another branch raises an
+error before writing. To restore the tag's snapshot, first open a handle on its
+branch with `branches.checkout()` (Python and TypeScript) or `checkout_branch()`
+(Rust).
+
+On Enterprise tables, a tag must belong to the handle's current branch;
+checking out a tag on another branch raises an error without changing the
+current selection. Obtain a handle for the tag's branch first: in Python, use
+`branch_table = table.branches.checkout("exp")`, then
 `branch_table.checkout("baseline")` to read a tag named `baseline` on `exp`.
 See [Branches](/tables/branching) for more on branch handles.
 

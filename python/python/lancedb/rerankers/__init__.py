@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 from .base import Reranker
+from .assetfeed import AssetFeedReranker
 from .cohere import CohereReranker
 from .colbert import ColbertReranker
 from .cross_encoder import CrossEncoderReranker
@@ -32,4 +33,5 @@ __all__ = [
     "VoyageAIReranker",
     "MRRReranker",
     "WatsonxReranker",
+    "AssetFeedReranker",
 ]
