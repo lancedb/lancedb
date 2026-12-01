@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: b5b8d67cc946a600021a8cef57000a0dc46f43da
+          ref: 6132fab68ab966190b9a3be4fbb785bfbc6d85b5
           fetch-depth: 0
       - uses: ./.github/workflows/build_linux_wheel
         with:
