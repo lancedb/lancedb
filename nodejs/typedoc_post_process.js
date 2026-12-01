@@ -59,6 +59,11 @@ function processContents(contents) {
           });
         return lines.join("\n") + "\n\n";
       })
+      // Escape array suffixes that MkDocs could read as reference links.
+      // Keep fenced examples and signatures unchanged.
+      .replace(/^```[\s\S]*?^```[ \t]*$|(?<=\])\[\]/gm, (match) =>
+        match === "[]" ? "&#91;&#93;" : match
+      )
       // Also trim trailing whitespace
       .replace(/([^ \t])[ \t]+\n/g, "$1\n")
   );

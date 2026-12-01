@@ -1562,7 +1562,7 @@ class Table(ABC):
     Examples
     --------
 
-    Create using [DBConnection.create_table][lancedb.DBConnection.create_table]
+    Create using [DBConnection.create_table][lancedb.db.DBConnection.create_table]
     (more examples in that method's documentation).
 
     >>> import lancedb
@@ -7562,13 +7562,13 @@ class AsyncTable:
     An AsyncTable is a collection of Records in a LanceDB Database.
 
     An AsyncTable can be obtained from the
-    [AsyncConnection.create_table][lancedb.AsyncConnection.create_table] and
-    [AsyncConnection.open_table][lancedb.AsyncConnection.open_table] methods.
+    [AsyncConnection.create_table][lancedb.db.AsyncConnection.create_table] and
+    [AsyncConnection.open_table][lancedb.db.AsyncConnection.open_table] methods.
 
     An AsyncTable object is expected to be long lived and reused for multiple
     operations. AsyncTable objects will cache a certain amount of index data in memory.
     This cache will be freed when the Table is garbage collected.  To eagerly free the
-    cache you can call the [close][lancedb.AsyncTable.close] method.  Once the
+    cache you can call the [close][lancedb.table.AsyncTable.close] method.  Once the
     AsyncTable is closed, it cannot be used for any further operations.
 
     An AsyncTable can also be used as a context manager, and will automatically close
@@ -7578,7 +7578,7 @@ class AsyncTable:
     Examples
     --------
 
-    Create using [AsyncConnection.create_table][lancedb.AsyncConnection.create_table]
+    Create using [AsyncConnection.create_table][lancedb.db.AsyncConnection.create_table]
     (more examples in that method's documentation).
 
     >>> import lancedb
@@ -7637,8 +7637,8 @@ class AsyncTable:
 
         You should not create AsyncTable objects directly.
 
-        Use [AsyncConnection.create_table][lancedb.AsyncConnection.create_table] and
-        [AsyncConnection.open_table][lancedb.AsyncConnection.open_table] to obtain
+        Use [AsyncConnection.create_table][lancedb.db.AsyncConnection.create_table] and
+        [AsyncConnection.open_table][lancedb.db.AsyncConnection.open_table] to obtain
         Table objects."""
         self._inner = table
         self._namespace_path = namespace_path or []
