@@ -6,8 +6,7 @@ use std::sync::Arc;
 use crate::error::NapiErrorExt;
 use crate::error::convert_error;
 use crate::iterator::RecordBatchIterator;
-use crate::rerankers::RerankHybridCallbackArgs;
-use crate::rerankers::Reranker;
+use crate::rerankers::{RerankHybridCallbackArgs, RerankVectorCallbackArgs, Reranker};
 use crate::util::{parse_distance_type, schema_to_buffer};
 use arrow_array::{
     Array, Float16Array as ArrowFloat16Array, Float32Array as ArrowFloat32Array,
@@ -214,23 +213,16 @@ impl Query {
         let inner_stream = query
             .execute_with_options(execution_opts)
             .await
-            .map_err(|e| {
-                napi::Error::from_reason(format!(
-                    "Failed to execute query stream: {}",
-                    convert_error(&e)
-                ))
-            })?;
+            .map_err(|e| convert_error(&e))?;
         Ok(RecordBatchIterator::new(inner_stream))
     }
 
     #[napi]
     pub async fn explain_plan(&self, verbose: bool) -> napi::Result<String> {
-        self.inner.explain_plan(verbose).await.map_err(|e| {
-            napi::Error::from_reason(format!(
-                "Failed to retrieve the query plan: {}",
-                convert_error(&e)
-            ))
-        })
+        self.inner
+            .explain_plan(verbose)
+            .await
+            .map_err(|e| convert_error(&e))
     }
 
     #[napi(catch_unwind)]
@@ -239,12 +231,7 @@ impl Query {
         self.inner
             .analyze_plan_with_options(options)
             .await
-            .map_err(|e| {
-                napi::Error::from_reason(format!(
-                    "Failed to execute analyze plan: {}",
-                    convert_error(&e)
-                ))
-            })
+            .map_err(|e| convert_error(&e))
     }
 }
 
@@ -416,8 +403,10 @@ impl VectorQuery {
     pub fn rerank(
         &mut self,
         rerank_hybrid: Function<RerankHybridCallbackArgs, Promise<Buffer>>,
+        rerank_vector: Option<Function<RerankVectorCallbackArgs, Promise<Buffer>>>,
+        output_schema: Option<Function<Buffer, Promise<Buffer>>>,
     ) -> napi::Result<()> {
-        let reranker = Reranker::new(rerank_hybrid)?;
+        let reranker = Reranker::new(rerank_hybrid, rerank_vector, output_schema)?;
         self.inner = self.inner.clone().rerank(Arc::new(reranker));
         Ok(())
     }
@@ -462,23 +451,16 @@ impl VectorQuery {
         let inner_stream = query
             .execute_with_options(execution_opts)
             .await
-            .map_err(|e| {
-                napi::Error::from_reason(format!(
-                    "Failed to execute query stream: {}",
-                    convert_error(&e)
-                ))
-            })?;
+            .map_err(|e| convert_error(&e))?;
         Ok(RecordBatchIterator::new(inner_stream))
     }
 
     #[napi]
     pub async fn explain_plan(&self, verbose: bool) -> napi::Result<String> {
-        self.inner.explain_plan(verbose).await.map_err(|e| {
-            napi::Error::from_reason(format!(
-                "Failed to retrieve the query plan: {}",
-                convert_error(&e)
-            ))
-        })
+        self.inner
+            .explain_plan(verbose)
+            .await
+            .map_err(|e| convert_error(&e))
     }
 
     #[napi(catch_unwind)]
@@ -487,12 +469,7 @@ impl VectorQuery {
         self.inner
             .analyze_plan_with_options(options)
             .await
-            .map_err(|e| {
-                napi::Error::from_reason(format!(
-                    "Failed to execute analyze plan: {}",
-                    convert_error(&e)
-                ))
-            })
+            .map_err(|e| convert_error(&e))
     }
 }
 
@@ -555,23 +532,16 @@ impl TakeQuery {
         let inner_stream = query
             .execute_with_options(execution_opts)
             .await
-            .map_err(|e| {
-                napi::Error::from_reason(format!(
-                    "Failed to execute query stream: {}",
-                    convert_error(&e)
-                ))
-            })?;
+            .map_err(|e| convert_error(&e))?;
         Ok(RecordBatchIterator::new(inner_stream))
     }
 
     #[napi]
     pub async fn explain_plan(&self, verbose: bool) -> napi::Result<String> {
-        self.inner.explain_plan(verbose).await.map_err(|e| {
-            napi::Error::from_reason(format!(
-                "Failed to retrieve the query plan: {}",
-                convert_error(&e)
-            ))
-        })
+        self.inner
+            .explain_plan(verbose)
+            .await
+            .map_err(|e| convert_error(&e))
     }
 
     #[napi(catch_unwind)]
@@ -580,12 +550,7 @@ impl TakeQuery {
         self.inner
             .analyze_plan_with_options(options)
             .await
-            .map_err(|e| {
-                napi::Error::from_reason(format!(
-                    "Failed to execute analyze plan: {}",
-                    convert_error(&e)
-                ))
-            })
+            .map_err(|e| convert_error(&e))
     }
 }
 

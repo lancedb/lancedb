@@ -46,7 +46,7 @@ lance-io = { workspace = true }
 lance-index = { workspace = true, features = ["tokenizer-jieba", "tokenizer-lindera"] }
 lance-table = { workspace = true }
 # Keep the upstream source for downstream SDKs, where workspace patches do not apply.
-lance-linalg = { "version" = "=16.0.0-beta.5", "rev" = "83f649405efe897800b91b82561120a3961241f7", "git" = "https://github.com/lance-format/lance.git" }
+lance-linalg = { "version" = "=16.0.0-beta.6", "tag" = "v16.0.0-beta.6", "git" = "https://github.com/lance-format/lance.git" }
 lance-encoding = { workspace = true }
 lance-arrow = { workspace = true }
 lance-namespace = { workspace = true }
@@ -98,6 +98,7 @@ webbrowser = { version = "1", optional = true }
 uuid = { workspace = true, features = ["v5"] }
 polars-arrow = { version = ">=0.37,<0.40.0", optional = true }
 polars = { version = ">=0.37,<0.40.0", optional = true }
+serde_arrow = { version = "0.15.1", features = ["arrow-59"], optional = true }
 hf-hub = { workspace = true, optional = true, features = [
     "rustls-tls",
     "tokio",
@@ -204,6 +205,8 @@ s3-test = []
 bedrock = ["dep:aws-sdk-bedrockruntime", "dep:aws-smithy-types"]
 openai = ["dep:async-openai", "dep:reqwest"]
 polars = ["dep:polars-arrow", "dep:polars"]
+# Convert between Rust structs and Arrow data with serde.
+serde = ["dep:serde_arrow"]
 sentence-transformers = [
     "dep:hf-hub",
     "dep:candle-core",
@@ -236,6 +239,10 @@ name = "simple"
 [[example]]
 name = "polars"
 required-features = ["polars"]
+
+[[example]]
+name = "serde"
+required-features = ["serde"]
 
 [[example]]
 name = "full_text_search"

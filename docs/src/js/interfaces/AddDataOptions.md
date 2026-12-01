@@ -51,8 +51,9 @@ The callback is fired once per batch written and once more with
 asynchronously to the JS event loop and never block the write — a slow
 callback will queue events rather than back-pressure the writer.
 
-Errors thrown from the callback are logged with `console.warn` and
-swallowed — they do not abort the write.
+If a callback throws or returns a rejected promise, the error is logged
+with `console.warn`. The write neither awaits the callback nor fails
+because of it.
 
 #### Parameters
 
