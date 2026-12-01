@@ -543,22 +543,29 @@ def _(value: np.datetime64):
     return value_to_sql(str(np.datetime_as_string(value, unit="ns", timezone="UTC")))
 
 
+_NUMPY_FIXED_UNIT_SECONDS = {"W": 7 * 86400, "D": 86400, "h": 3600, "m": 60}
+
+
 @value_to_sql.register(np.timedelta64)
 def _(value: np.timedelta64):
     # np.timedelta64 is an np.integer subclass; without this handler int() would
     # drop the unit and store the raw count in the column's own unit.
     if np.isnat(value):
         return value_to_sql(None)
-    unit = np.datetime_data(value.dtype)[0]
-    if unit in ("W", "D", "h", "m"):
-        # Calendar-free units that Arrow durations do not have: express as seconds.
-        value = value.astype("timedelta64[s]")
+    # A dtype such as timedelta64[2ms] carries a multiplier next to the unit.
+    unit, multiplier = np.datetime_data(value.dtype)
+    count = int(value.astype(np.int64)) * multiplier
+    if unit in _NUMPY_FIXED_UNIT_SECONDS:
+        # Fixed-length units that Arrow durations do not have: express as seconds.
+        # Plain Python ints, so a huge count cannot wrap around silently.
+        count *= _NUMPY_FIXED_UNIT_SECONDS[unit]
         unit = "s"
     if unit not in _ARROW_TIME_UNITS:
         raise ValueError(
             f"SQL durations cannot be built from timedelta64 unit '{unit}'"
         )
-    count = int(value.astype(np.int64))
+    if not -(2**63) <= count < 2**63:
+        raise ValueError("timedelta64 value is out of range for a SQL duration")
     return f"arrow_cast({count}, 'Duration({_ARROW_TIME_UNITS[unit]})')"
 
 

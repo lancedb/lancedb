@@ -287,7 +287,23 @@ def test_value_to_sql_numpy_timedelta64(tmp_path):
     assert (
         value_to_sql(np.timedelta64(1, "D")) == "arrow_cast(86400, 'Duration(Second)')"
     )
+    assert (
+        value_to_sql(np.timedelta64(-2, "W"))
+        == "arrow_cast(-1209600, 'Duration(Second)')"
+    )
+    assert (
+        value_to_sql(np.timedelta64(2, "h")) == "arrow_cast(7200, 'Duration(Second)')"
+    )
+    assert value_to_sql(np.timedelta64(2, "m")) == "arrow_cast(120, 'Duration(Second)')"
+    # A multiplier in the dtype, as in timedelta64[2ms], scales the count.
+    assert (
+        value_to_sql(np.array(3, dtype="timedelta64[2ms]")[()])
+        == "arrow_cast(6, 'Duration(Millisecond)')"
+    )
     assert value_to_sql(np.timedelta64("NaT")) == "NULL"
+    # Converting a huge count to seconds must fail loudly instead of wrapping.
+    with pytest.raises(ValueError, match="out of range"):
+        value_to_sql(np.timedelta64(2**62, "D"))
     for unit in ("M", "Y"):
         with pytest.raises(ValueError, match="timedelta64 unit"):
             value_to_sql(np.timedelta64(1, unit))
