@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 jobs:
-  unc:
+  windows:
     runs-on: windows-latest
     timeout-minutes: 75
     env:
@@ -29,6 +29,8 @@ jobs:
           git log -1 --format='%H %s'
           Select-String -Path Cargo.lock -Pattern '^name = "lance"$' -Context 0,2
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          save-if: false
       - uses: ./.github/workflows/build_windows_wheel
         with:
           python-minor-version: "13"

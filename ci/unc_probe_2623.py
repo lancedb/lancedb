@@ -47,6 +47,7 @@ def child(sdk, stage, uri, name, cwd, as_path):
         stderr=subprocess.STDOUT,
         text=True,
         check=True,
+        timeout=60,
     )
 
 
@@ -69,6 +70,8 @@ def require(condition, detail):
 def uri_for(form, path):
     if form in {"file-uri", "escaped-file-uri", "local-file-uri"}:
         return path.as_uri()
+    if form == "legacy-file-uri":
+        return f"file://{path.as_posix()}"
     if form == "raw-forward":
         return path.as_posix()
     if form == "local-short-file-uri":
@@ -109,6 +112,7 @@ def main():
             ("raw-backslash", share, physical, False),
             ("raw-forward", share, physical, False),
             ("pathlib", share, physical, False),
+            ("legacy-file-uri", share, physical, False),
             ("file-uri", share, physical, False),
             ("escaped-file-uri", share, physical, False),
             ("raw-backslash", share, physical, True),
@@ -128,7 +132,7 @@ def main():
         run_check(seed_result, "write", lambda: child("sync", "write", seed, "seed", seed_cwd, True))
         run_check(seed_result, "manifest", lambda: check_manifest(physical / "seed", "seed"))
         for index, (form, base, disk, root) in enumerate(forms):
-            for sdk in ("sync", "async"):
+            for sdk in (("sync",) if form == "legacy-file-uri" else ("sync", "async")):
                 identifier = f"{sdk}_{index}"
                 cwd = temp / f"work_{identifier}"
                 cwd.mkdir()
