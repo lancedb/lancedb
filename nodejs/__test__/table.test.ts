@@ -500,6 +500,23 @@ describe.each(arrowVersions)(
       expect(await table.countRows("id == 10")).toBe(1);
     });
 
+    it("updates a binary column from a SharedArrayBuffer", async () => {
+      const db = await connect(tmpDir.name);
+      const binaries = await db.createTable(
+        "binaries",
+        new arrow.Table({
+          bytes: arrow.vectorFromArray([Buffer.from([1])], new arrow.Binary()),
+        }),
+      );
+      const shared = new SharedArrayBuffer(3);
+      new Uint8Array(shared).set([0, 128, 255]);
+
+      await binaries.update({ values: { bytes: shared } });
+
+      const [row] = await binaries.query().toArray();
+      expect(Array.from(row.bytes)).toEqual([0, 128, 255]);
+    });
+
     it("should let me update float values to NaN and Infinity", async () => {
       const db = await connect(tmpDir.name);
       const floats = await db.createTable("floats", [
