@@ -1244,6 +1244,50 @@ def test_rename_columns(some_permutation: Permutation):
         some_permutation.rename_columns({"value": "id"})
 
 
+def test_rename_columns_frees_names_for_the_same_call(some_permutation: Permutation):
+    # `value` is still present when `id` is renamed, but the map is one rename,
+    # so the name is free by the time the whole map has been applied.
+    renamed = some_permutation.rename_columns({"id": "value", "value": "data"})
+    assert renamed.schema == pa.schema([("value", pa.int64()), ("data", pa.int64())])
+    assert some_permutation.schema.names == ["id", "value"]
+
+    swapped = some_permutation.rename_columns({"id": "value", "value": "id"})
+    assert swapped.schema == pa.schema([("value", pa.int64()), ("id", pa.int64())])
+
+    # A source must exist in the input, not be created by an earlier entry:
+    # ordered renames need successive rename_column calls instead.
+    with pytest.raises(ValueError, match="does not exist"):
+        some_permutation.rename_columns({"id": "x", "x": "y"})
+
+    # A target repeated within the map is still a collision.
+    with pytest.raises(ValueError, match="a column with that name already exists"):
+        some_permutation.rename_columns({"id": "x", "value": "x"})
+    assert some_permutation.schema.names == ["id", "value"]
+
+    # None is rejected here instead of failing later on a name that cannot exist.
+    with pytest.raises(ValueError, match="to or from `None`"):
+        some_permutation.rename_columns({"id": None})
+    with pytest.raises(ValueError, match="to or from `None`"):
+        some_permutation.rename_columns({None: "x"})
+
+    # An empty map must stay a no-op so the permutation keeps its pinned version.
+    assert some_permutation.rename_columns({}) is some_permutation
+
+
+def test_rename_columns_empty_map_keeps_pinned_version(tmp_path):
+    db = connect(tmp_path)
+    tbl = db.create_table("base", pa.table({"id": [1, 2], "value": [10, 20]}))
+    permutation_tbl = permutation_builder(tbl).execute()
+    perm = Permutation.from_tables(tbl, permutation_tbl)
+    expected = perm.__getitems__([0, 1])
+
+    # Rebuilding the selection would copy the permutation, which materializes the
+    # base table at its current version and loses the pin.
+    tbl.update(where="id = 1", values={"value": 999})
+    assert perm.__getitems__([0, 1]) == expected
+    assert perm.rename_columns({}).__getitems__([0, 1]) == expected
+
+
 def test_select_columns(some_permutation: Permutation):
     assert some_permutation.select_columns(["id"]).schema == pa.schema(
         [("id", pa.int64())]
@@ -1304,6 +1348,36 @@ def test_iter_skip_last_batch(some_permutation: Permutation):
     # All batches with skip_last_batch should be full size
     for batch in batches_with_skip:
         assert len(batch) == batch_size
+
+
+def test_iter_keeps_rows_from_short_reader_batches(some_table: Table):
+    """A filtered split read can yield short batches before the end."""
+    perm_tbl = (
+        permutation_builder(some_table)
+        .split_hash(["id"], [1, 1], discard_weight=0)
+        .execute()
+    )
+    permutation = Permutation.from_tables(some_table, perm_tbl, 0)
+    num_rows = permutation.num_rows
+    expected_ids = [
+        row["id"] for row in permutation.__getitems__(list(range(num_rows)))
+    ]
+    batch_size = 37
+    assert num_rows % batch_size != 0
+
+    batches = list(permutation.iter(batch_size, skip_last_batch=False))
+    assert [len(batch) for batch in batches[:-1]] == [batch_size] * (len(batches) - 1)
+    assert [row["id"] for batch in batches for row in batch] == expected_ids
+
+    num_full = num_rows // batch_size
+    full_batches = list(permutation.iter(batch_size, skip_last_batch=True))
+    assert [len(batch) for batch in full_batches] == [batch_size] * num_full
+    assert [row["id"] for batch in full_batches for row in batch] == expected_ids[
+        : num_full * batch_size
+    ]
+
+    dunder_batches = list(permutation.with_batch_size(batch_size))
+    assert [len(batch) for batch in dunder_batches] == [batch_size] * num_full
 
 
 def test_iter_different_batch_sizes(some_permutation: Permutation):
@@ -1713,6 +1787,255 @@ def test_getitems_invalid_offset(some_permutation: Permutation):
         some_permutation.__getitems__([999999])
 
 
+def test_getitem_returns_single_row(some_permutation: Permutation):
+    """An integer index returns one row, matching the first batched item."""
+    row = some_permutation[0]
+    batched = some_permutation.__getitems__([0])
+
+    assert isinstance(batched, list)
+    assert len(batched) == 1
+    assert isinstance(row, dict)
+    assert row == batched[0]
+    assert row == some_permutation.take_offsets([0])[0]
+    assert some_permutation.with_format("python")[0] == row
+    assert (
+        some_permutation[-1]
+        == some_permutation.__getitems__([some_permutation.num_rows - 1])[0]
+    )
+
+
+def test_getitems_two_indices_stay_a_list(some_permutation: Permutation):
+    """Batched access still returns one list entry per requested offset."""
+    rows = some_permutation.__getitems__([0, 1])
+
+    assert isinstance(rows, list)
+    assert len(rows) == 2
+    assert rows[0] == some_permutation[0]
+    assert rows[1] == some_permutation[1]
+
+
+def test_getitem_arrow_format_is_one_row_batch(some_permutation: Permutation):
+    batch = some_permutation.with_format("arrow")[0]
+
+    assert isinstance(batch, pa.RecordBatch)
+    assert batch.num_rows == 1
+    assert batch.to_pylist() == [some_permutation[0]]
+
+    several = some_permutation.with_format("arrow").__getitems__([0, 1])
+    assert isinstance(several, pa.RecordBatch)
+    assert several.num_rows == 2
+
+
+def test_getitem_python_col_format(some_permutation: Permutation):
+    np = pytest.importorskip("numpy")
+    row = some_permutation[0]
+
+    columnar = some_permutation.with_format("python_col")[0]
+    assert columnar == {"id": [row["id"]], "value": [row["value"]]}
+    assert some_permutation[np.int64(0)] == row
+
+
+def test_getitem_numpy_format(some_permutation: Permutation):
+    """The numpy format is built with ``batch.to_pandas().to_numpy()``."""
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("pandas")
+    row = some_permutation[0]
+
+    array = some_permutation.with_format("numpy")[0]
+    assert isinstance(array, np.ndarray)
+    assert array.shape == (1, some_permutation.num_columns)
+    assert array[0, 0] == row["id"]
+    assert array[0, 1] == row["value"]
+
+
+def test_getitem_pandas_format(some_permutation: Permutation):
+    pd = pytest.importorskip("pandas")
+
+    frame = some_permutation.with_format("pandas")[0]
+
+    assert isinstance(frame, pd.DataFrame)
+    assert len(frame) == 1
+    assert frame.to_dict(orient="records") == [some_permutation[0]]
+
+
+def test_getitem_polars_format(some_permutation: Permutation):
+    pl = pytest.importorskip("polars")
+
+    frame = some_permutation.with_format("polars")[0]
+
+    assert isinstance(frame, pl.DataFrame)
+    assert frame.shape == (1, some_permutation.num_columns)
+    assert frame.to_dicts() == [some_permutation[0]]
+
+
+def test_getitem_torch_formats(some_permutation: Permutation):
+    torch = pytest.importorskip("torch")
+
+    per_row = some_permutation.with_format("torch")[0]
+    assert isinstance(per_row, dict)
+    assert set(per_row) == {"id", "value"}
+    assert isinstance(per_row["id"], torch.Tensor)
+    assert per_row["id"].shape == ()
+    assert int(per_row["id"]) == some_permutation[0]["id"]
+
+    row_tensor = some_permutation.with_format("torch_row")[0]
+    assert isinstance(row_tensor, torch.Tensor)
+    assert row_tensor.shape == (some_permutation.num_columns,)
+
+    columns = some_permutation.with_format("torch_dict")[0]
+    assert isinstance(columns, dict)
+    assert columns["id"].shape == (1,)
+    assert int(columns["id"][0]) == some_permutation[0]["id"]
+
+    stacked = some_permutation.with_format("torch_col")[0]
+    assert isinstance(stacked, torch.Tensor)
+    assert stacked.shape == (some_permutation.num_columns, 1)
+
+    rows = some_permutation.with_format("torch").__getitems__([0, 1])
+    assert isinstance(rows, list)
+    assert len(rows) == 2
+    assert rows[0]["id"].shape == ()
+
+
+def test_getitem_custom_transform(mem_db):
+    """Lists of one row unwrap; other custom return values stay intact."""
+    table = mem_db.create_table(
+        "getitem_custom", pa.table({"id": range(4), "value": range(4)})
+    )
+    permutation = Permutation.identity(table)
+
+    def ids(batch: pa.RecordBatch) -> list[int]:
+        return batch.column("id").to_pylist()
+
+    listed = permutation.with_transform(ids)
+    assert listed[0] == 0
+    assert listed[-1] == 3
+    assert listed.__getitems__([0, 1]) == [0, 1]
+    assert listed.take_offsets([2, 0]) == [2, 0]
+
+    def as_batch(batch: pa.RecordBatch) -> pa.RecordBatch:
+        return batch
+
+    kept = permutation.with_transform(as_batch)[1]
+    assert isinstance(kept, pa.RecordBatch)
+    assert kept.num_rows == 1
+    assert kept.column("id").to_pylist() == [1]
+
+    def pair(batch: pa.RecordBatch) -> tuple[int, int]:
+        row = batch.to_pylist()[0]
+        return (row["id"], row["value"])
+
+    assert permutation.with_transform(pair)[2] == (2, 2)
+
+    def not_a_row_list(batch: pa.RecordBatch) -> list[int]:
+        return [batch.num_rows, batch.num_columns]
+
+    assert permutation.with_transform(not_a_row_list)[0] == [1, 2]
+
+
+def test_getitem_negative_and_out_of_range(mem_db):
+    table = mem_db.create_table(
+        "getitem_bounds", pa.table({"id": range(5), "value": range(5, 10)})
+    )
+    permutation = Permutation.identity(table)
+
+    assert permutation[0] == {"id": 0, "value": 5}
+    assert permutation[-1] == {"id": 4, "value": 9}
+    assert permutation[-5] == permutation[0]
+    assert permutation[4] == permutation[-1]
+
+    with pytest.raises(IndexError, match="out of range"):
+        permutation[5]
+    with pytest.raises(IndexError, match="out of range"):
+        permutation[-6]
+
+    with pytest.raises(TypeError):
+        permutation["0"]
+    with pytest.raises(TypeError):
+        permutation[0:2]
+    with pytest.raises(TypeError):
+        permutation[[0, 1]]
+
+    # Multi-row reads keep raw offsets and still reject negatives.
+    with pytest.raises(OverflowError):
+        permutation.__getitems__([-1])
+    with pytest.raises(OverflowError):
+        permutation.take_offsets([-1])
+
+
+def _iter_rows(permutation: Permutation) -> list:
+    rows = []
+    for batch in permutation.iter(32, skip_last_batch=False):
+        rows.extend(batch)
+    return rows
+
+
+def test_identity_window_matches_iteration(mem_db):
+    """Identity skip/take uses one index space for reads and iteration."""
+    table = mem_db.create_table(
+        "identity_window", pa.table({"id": range(10), "value": range(10, 20)})
+    )
+    identity = Permutation.identity(table)
+    windows = [
+        identity.with_skip(3).with_take(4),
+        identity.with_skip(3),
+        identity.with_take(4),
+    ]
+
+    for window in windows:
+        iterated = _iter_rows(window)
+        last = len(iterated) - 1
+        assert window.num_rows == len(iterated)
+        assert window[0] == iterated[0]
+        assert window[-1] == iterated[last]
+        assert window.__getitems__([0, last]) == [iterated[0], iterated[last]]
+        assert window.take_offsets([0, last]) == [iterated[0], iterated[last]]
+        assert window.take_offsets([last, 0]) == [iterated[last], iterated[0]]
+        with pytest.raises(Exception):
+            window.take_offsets([len(iterated)])
+        with pytest.raises(Exception):
+            window.__getitems__([0, len(iterated)])
+        with pytest.raises(IndexError, match="out of range"):
+            window[len(iterated)]
+
+    skipped = identity.with_skip(3).with_take(4)
+    assert skipped[0] == {"id": 3, "value": 13}
+    assert skipped[-1] == {"id": 6, "value": 16}
+    assert [row["id"] for row in _iter_rows(skipped)] == [3, 4, 5, 6]
+
+
+def test_identity_window_dataloader(mem_db):
+    torch = pytest.importorskip("torch")
+    table = mem_db.create_table("identity_loader", pa.table({"id": range(10)}))
+    window = Permutation.identity(table).with_skip(3).with_take(4)
+
+    one_at_a_time = list(torch.utils.data.DataLoader(window, batch_size=None))
+    assert [row["id"] for row in one_at_a_time] == [3, 4, 5, 6]
+
+    batches = list(torch.utils.data.DataLoader(window, batch_size=2, shuffle=False))
+    assert [[int(value) for value in batch["id"]] for batch in batches] == [
+        [3, 4],
+        [5, 6],
+    ]
+
+
+def test_getitem_negative_respects_skip_window(some_permutation: Permutation):
+    """Negative indexes count from the end of a skip/take window."""
+    window = some_permutation.with_skip(100).with_take(200)
+    last = window.num_rows - 1
+
+    assert window[0] == window.__getitems__([0])[0]
+    assert window[-1] == window.__getitems__([last])[0]
+    assert window[0] == some_permutation.__getitems__([100])[0]
+    assert window[-1] == some_permutation.__getitems__([100 + last])[0]
+    with pytest.raises(IndexError, match="out of range"):
+        window[window.num_rows]
+    with pytest.raises(IndexError, match="out of range"):
+        window[-window.num_rows - 1]
+    with pytest.raises(Exception):
+        window.take_offsets([window.num_rows])
+
+
 def test_take_offsets(some_permutation: Permutation):
     result = some_permutation.take_offsets([0, 1, 2])
 
@@ -2006,6 +2329,44 @@ def test_map_take_offsets(some_permutation: Permutation):
     assert calls == []
 
 
+def test_getitem_unwraps_mapped_row(some_permutation: Permutation):
+    """map() yields one dict per row, so an integer index unwraps that dict."""
+    last = some_permutation.num_rows - 1
+    source = some_permutation.take_offsets([0, 1, last])
+
+    for mapped in (
+        some_permutation.map(_double_value_row),
+        some_permutation.map(_double_value_batch, batched=True),
+    ):
+        assert mapped[0] == _double_value_row(source[0])
+        assert mapped[-1] == _double_value_row(source[2])
+        assert mapped.take_offsets([0]) == [mapped[0]]
+        assert mapped.__getitems__([0]) == [mapped[0]]
+        assert mapped.__getitems__([0, 1]) == [
+            _double_value_row(source[0]),
+            _double_value_row(source[1]),
+        ]
+        with pytest.raises(IndexError, match="out of range"):
+            mapped[mapped.num_rows]
+        with pytest.raises(IndexError, match="out of range"):
+            mapped[-mapped.num_rows - 1]
+
+    chained = some_permutation.map(_double_value_row).map(
+        _double_value_batch, batched=True
+    )
+    assert chained[1]["value"] == source[1]["value"] * 4
+    assert chained.take_offsets([1]) == [chained[1]]
+
+    window_source = some_permutation.take_offsets([2, 4])
+    for window in (
+        some_permutation.with_skip(2).with_take(3).map(_double_value_row),
+        some_permutation.map(_double_value_row).with_skip(2).with_take(3),
+    ):
+        assert window[0] == _double_value_row(window_source[0])
+        assert window[-1] == _double_value_row(window_source[1])
+        assert window.take_offsets([0, 2]) == [window[0], window[-1]]
+
+
 def test_map_validates_output(some_permutation: Permutation):
     """Test .map() rejects callback output that would break the batch shape."""
     with pytest.raises(ValueError, match="returned 1 values for column `id`"):
@@ -2097,3 +2458,124 @@ def test_map_pickle_round_trip(some_permutation: Permutation, fn, batched):
     explicit = pickle.loads(pickle.dumps(some_permutation.with_format("arrow")))
     with pytest.raises(ValueError, match="map cannot be combined"):
         explicit.map(fn, batched=batched)
+
+
+def test_rebatch_regroups_short_and_empty_batches():
+    """_rebatch fills batches from short, empty and oversized input batches."""
+    from lancedb.permutation import _rebatch
+
+    def make(start, n):
+        return pa.record_batch({"id": pa.array(range(start, start + n), pa.int64())})
+
+    sizes = [3, 0, 4, 10, 1, 2, 4, 0]
+    batches, start = [], 0
+    for n in sizes:
+        batches.append(make(start, n))
+        start += n
+
+    out = list(_rebatch(iter(batches), 4))
+    assert [b.num_rows for b in out] == [4, 4, 4, 4, 4, 4]
+    assert [v for b in out for v in b.column("id").to_pylist()] == list(range(24))
+    assert all(b.schema == batches[0].schema for b in out)
+
+    out = list(_rebatch(iter(batches[:3]), 4))
+    assert [b.num_rows for b in out] == [4, 3]
+
+    assert list(_rebatch(iter([make(0, 0)]), 4)) == []
+    assert list(_rebatch(iter([]), 4)) == []
+
+
+def test_rebatch_rejects_non_positive_batch_size():
+    """_rebatch raises before consuming any input when batch_size <= 0."""
+    from lancedb.permutation import _rebatch
+
+    consumed = []
+
+    def tracking():
+        consumed.append(True)
+        yield pa.record_batch({"id": pa.array([0], pa.int64())})
+
+    for batch_size in (0, -1):
+        with pytest.raises(ValueError, match="batch_size must be greater than 0"):
+            next(_rebatch(tracking(), batch_size))
+    assert consumed == []
+
+
+def test_iter_rejects_non_positive_batch_size(some_permutation: Permutation):
+    for batch_size in (0, -1):
+        with pytest.raises(ValueError, match="batch_size must be greater than 0"):
+            next(some_permutation.iter(batch_size))
+
+
+def test_single_batch_rejects_multi_chunk_combine():
+    """_single_batch raises instead of dropping rows Arrow cannot fit in one batch."""
+    from lancedb.permutation import _single_batch
+
+    parts = [
+        pa.record_batch({"id": pa.array([0], pa.int64())}),
+        pa.record_batch({"id": pa.array([1], pa.int64())}),
+    ]
+
+    class Combined:
+        def to_batches(self):
+            return parts
+
+    class Table:
+        num_rows = 2
+
+        def combine_chunks(self):
+            return Combined()
+
+    with pytest.raises(ValueError, match="smaller batch_size"):
+        _single_batch(Table())
+
+
+def test_rebatch_skip_last_batch_does_not_build_the_tail(monkeypatch):
+    """A short final batch that will be skipped is never passed to _single_batch."""
+    import lancedb.permutation as permutation
+
+    built = []
+    single_batch = permutation._single_batch
+
+    def spy(table):
+        built.append(table.num_rows)
+        return single_batch(table)
+
+    monkeypatch.setattr(permutation, "_single_batch", spy)
+
+    def make(start, n):
+        return pa.record_batch({"id": pa.array(range(start, start + n), pa.int64())})
+
+    out = list(permutation._rebatch(iter([make(0, 1), make(1, 1)]), 3, True))
+    assert out == []
+    assert built == []
+
+    # Short batches before the end still combine; only the tail is dropped.
+    batches = [make(0, 1), make(1, 2), make(3, 1)]
+    out = list(permutation._rebatch(iter(batches), 3, True))
+    assert [b.column("id").to_pylist() for b in out] == [[0, 1, 2]]
+    assert built == [3]
+
+    built.clear()
+    out = list(permutation._rebatch(iter(batches), 3))
+    assert [b.column("id").to_pylist() for b in out] == [[0, 1, 2], [3]]
+    assert built == [3, 1]
+
+
+def test_iter_skip_last_batch_does_not_build_the_tail(
+    some_permutation: Permutation, monkeypatch
+):
+    import lancedb.permutation as permutation
+
+    built = []
+    single_batch = permutation._single_batch
+
+    def spy(table):
+        built.append(table.num_rows)
+        return single_batch(table)
+
+    monkeypatch.setattr(permutation, "_single_batch", spy)
+
+    assert list(some_permutation.iter(1000, skip_last_batch=True)) == []
+    assert built == []
+    assert len(list(some_permutation.iter(1000, skip_last_batch=False))) == 1
