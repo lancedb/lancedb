@@ -50,8 +50,9 @@ class TwelveLabsEmbeddingFunction(EmbeddingFunction):
 
     Parameters
     ----------
-    name: str, default "marengo3.0"
-        Marengo 3.0 is the supported model and returns 512-dimensional vectors.
+    name : str
+        The model name. Defaults to ``"marengo3.0"``, which returns
+        512-dimensional vectors.
 
     Examples
     --------
