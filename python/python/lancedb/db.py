@@ -10,6 +10,7 @@ from datetime import timedelta
 from pathlib import Path
 from dataclasses import asdict
 import json
+import ntpath
 import sys
 import warnings
 from typing import (
@@ -1916,9 +1917,13 @@ class LanceDBConnection(DBConnection):
             if isinstance(uri, str):
                 if uri.startswith("file://"):
                     fs_path = uri[7:]
-                    if sys.platform == "win32" and not fs_path.startswith(("/", "\\")):
+                    if (
+                        sys.platform == "win32"
+                        and not fs_path.startswith(("/", "\\"))
+                        and not ntpath.splitdrive(fs_path)[0]
+                    ):
                         parsed = urlsplit(uri)
-                        if parsed.netloc and not parsed.netloc.endswith(":"):
+                        if parsed.netloc and parsed.path.strip("/"):
                             # Keep the sync connection in native path form for
                             # operations that resolve paths relative to db.uri.
                             fs_path = f"//{parsed.netloc}{unquote(parsed.path)}"

@@ -10,6 +10,7 @@ import re
 from datetime import timedelta
 from importlib import resources
 import os
+import sys
 from types import SimpleNamespace
 
 import lancedb
@@ -23,6 +24,16 @@ from lancedb.pydantic import LanceModel, Vector
 
 def test_package_includes_pep_561_marker():
     assert resources.files(lancedb).joinpath("py.typed").is_file()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows drive path")
+def test_connect_reopens_file_uri_with_native_drive_path(tmp_path):
+    rows = [{"id": 1}]
+    lancedb.connect(tmp_path).create_table("test", rows)
+
+    db = lancedb.connect(f"file://{tmp_path}")
+
+    assert db.open_table("test").to_arrow().to_pylist() == rows
 
 
 def test_basic(tmp_path):
