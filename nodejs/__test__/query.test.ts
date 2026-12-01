@@ -15,6 +15,101 @@ import {
 } from "../lancedb/arrow";
 import { Index } from "../lancedb/indices";
 
+describe("Search subquery filters", () => {
+  const documentIdColumn = "document_id";
+  const teamIdColumn = "team_id";
+  let tmpDir: tmp.DirResult;
+  let chunks: Table;
+  let teamDocuments: Table;
+
+  beforeEach(async () => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connect(tmpDir.name);
+    chunks = await db.createTable("chunks", [
+      { [documentIdColumn]: "AAA", text: "cat cat cat cat", vector: [0, 0] },
+      { [documentIdColumn]: "BBB", text: "cat dog dog dog", vector: [1, 1] },
+    ]);
+    await chunks.createIndex("text", { config: Index.fts() });
+    teamDocuments = await db.createTable("team_documents", [
+      { [teamIdColumn]: "Team 1", [documentIdColumn]: "BBB" },
+      { [teamIdColumn]: "Team 1", [documentIdColumn]: "BBB" },
+      { [teamIdColumn]: "Team 2", [documentIdColumn]: "AAA" },
+    ]);
+  });
+
+  afterEach(() => {
+    tmpDir.removeCallback();
+  });
+
+  it.each(["vector", "fts"])(
+    "%s search prefilters by keys from another table",
+    async (kind) => {
+      const search = () =>
+        (kind === "vector"
+          ? chunks.vectorSearch([0, 0])
+          : chunks.search("cat", "fts")
+        ).limit(1);
+      const ids = async (query: ReturnType<typeof search>) =>
+        (await query.toArray()).map((row) => row[documentIdColumn]);
+
+      expect(await ids(search())).toEqual(["AAA"]);
+      expect(await ids(search().where("document_id IN ('BBB')"))).toEqual([
+        "BBB",
+      ]);
+
+      const predicate = (team: string) =>
+        `document_id IN (SELECT "document_id" FROM team_documents WHERE team_id = '${team}')`;
+      expect(
+        await ids(
+          search().where("document_id IS NOT NULL").where(predicate("Team 1")),
+        ),
+      ).toEqual(["BBB"]);
+      expect(
+        await ids(
+          search().where("document_id = 'AAA'").where(predicate("Team 1")),
+        ),
+      ).toEqual([]);
+      expect(await ids(search().where(predicate("Missing team")))).toEqual([]);
+    },
+  );
+
+  it.each(["flat", "indexed"])(
+    "%s vector search reads current keys on repeated execution",
+    async (kind) => {
+      if (kind === "indexed") {
+        await chunks.createIndex("vector", {
+          config: Index.ivfFlat({ numPartitions: 1 }),
+        });
+      }
+      const query = chunks
+        .vectorSearch([0, 0])
+        .where(
+          "document_id IN (SELECT document_id FROM team_documents WHERE team_id = 'Team 1')",
+        )
+        .limit(1);
+      expect(
+        (await query.toArray()).map((row) => row[documentIdColumn]),
+      ).toEqual(["BBB"]);
+      await teamDocuments.add([
+        { [teamIdColumn]: "Team 1", [documentIdColumn]: "AAA" },
+      ]);
+      expect(
+        (await query.toArray()).map((row) => row[documentIdColumn]),
+      ).toEqual(["AAA"]);
+    },
+  );
+
+  it("rejects a missing lookup table and explicit postfiltering", async () => {
+    const filter = "document_id IN (SELECT document_id FROM missing_table)";
+    await expect(
+      chunks.vectorSearch([0, 0]).where(filter).toArray(),
+    ).rejects.toThrow(/missing_table/);
+    await expect(
+      chunks.vectorSearch([0, 0]).postfilter().where(filter).toArray(),
+    ).rejects.toThrow("SQL subquery filters require prefiltering");
+  });
+});
+
 describe("Query outputSchema", () => {
   let tmpDir: tmp.DirResult;
   let table: Table;
@@ -78,6 +173,20 @@ describe("Query outputSchema", () => {
     expect(schema.fields[1].type.toString()).toBe("Float32");
   });
 
+  it.each([false, true])(
+    "reports a rejected vector when outputSchema is called later (with filters: %s)",
+    async (withFilters) => {
+      const failure = new Error("vector preparation failed");
+      const query = table.query().nearestTo(Promise.reject(failure));
+      if (withFilters) {
+        query.where("a > 1").limit(1);
+      }
+
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await expect(query.outputSchema()).rejects.toBe(failure);
+    },
+  );
+
   it("should return schema for FTS search", async () => {
     await table.createIndex("text", { config: Index.fts() });
 
@@ -107,6 +216,49 @@ describe("Query outputSchema", () => {
 
     // Should return all columns
     expect(schema.fields.length).toBe(3);
+  });
+});
+
+describe("vectorSearch with promised additional vectors", () => {
+  let tmpDir: tmp.DirResult;
+  let table: Table;
+
+  beforeEach(async () => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connect(tmpDir.name);
+    table = await db.createTable("vectors", [
+      { label: "first", vector: [1, 2] },
+      { label: "second", vector: [3, 4] },
+    ]);
+  });
+
+  afterEach(() => {
+    tmpDir.removeCallback();
+  });
+
+  it("rejects with the original error when the promised vector fails", async () => {
+    const failure = new Error("additional vector rejected");
+    const query = table.vectorSearch([[1, 2], Promise.reject(failure)]);
+
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await expect(query.toArray()).rejects.toBe(failure);
+  });
+
+  it("returns results for both vectors when the promised vector resolves", async () => {
+    const results = await table
+      .vectorSearch([[1, 2], Promise.resolve([3, 4])])
+      .limit(1)
+      .toArray();
+
+    expect(results).toHaveLength(2);
+    expect(
+      results.map(({ query_index, label }) => [query_index, label]),
+    ).toEqual(
+      expect.arrayContaining([
+        [0, "first"],
+        [1, "second"],
+      ]),
+    );
   });
 });
 

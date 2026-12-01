@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The LanceDB Authors
+
+const assert = require("node:assert/strict");
+const { mkdtempSync, rmSync } = require("node:fs");
+const { tmpdir } = require("node:os");
+const { join } = require("node:path");
+const { Utf8 } = require("apache-arrow");
+const { connect } = require("../../dist");
+const { LanceSchema } = require("../../dist/embedding");
+const {
+  TransformersEmbeddingFunction,
+} = require("../../dist/embedding/transformers");
+
+async function main() {
+  const transformers = await import("@huggingface/transformers");
+  transformers.env.allowRemoteModels = false;
+  transformers.env.allowLocalModels = false;
+
+  const tokenVectors = [
+    [100, 200],
+    [1, 5],
+    [2, 6],
+    [6, 10],
+  ];
+
+  const tokenizer = new transformers.PreTrainedTokenizer(
+    {
+      version: "1.0",
+      truncation: null,
+      padding: null,
+      normalizer: null,
+      decoder: null,
+      // biome-ignore lint/style/useNamingConvention: tokenizer JSON schema.
+      added_tokens: [],
+      // biome-ignore lint/style/useNamingConvention: tokenizer JSON schema.
+      pre_tokenizer: { type: "Whitespace" },
+      // biome-ignore lint/style/useNamingConvention: tokenizer JSON schema.
+      post_processor: null,
+      model: {
+        type: "WordLevel",
+        vocab: { "[PAD]": 0, short: 1, long: 2, longer: 3, "[UNK]": 4 },
+        // biome-ignore lint/style/useNamingConvention: tokenizer JSON schema.
+        unk_token: "[UNK]",
+      },
+    },
+    {
+      // biome-ignore lint/style/useNamingConvention: tokenizer configuration schema.
+      tokenizer_class: "PreTrainedTokenizer",
+      // biome-ignore lint/style/useNamingConvention: tokenizer configuration schema.
+      unk_token: "[UNK]",
+      // biome-ignore lint/style/useNamingConvention: tokenizer configuration schema.
+      pad_token: "[PAD]",
+    },
+  );
+  transformers.AutoTokenizer.from_pretrained = async () => tokenizer;
+  transformers.AutoModel.from_pretrained = async () => ({
+    config: {
+      // biome-ignore lint/style/useNamingConvention: Transformers model config.
+      hidden_size: 2,
+    },
+    async forward({ input_ids: inputIds }) {
+      const values = Array.from(
+        inputIds.data,
+        (id) => tokenVectors[Number(id)],
+      ).flat();
+      return {
+        // biome-ignore lint/style/useNamingConvention: Transformers model output.
+        last_hidden_state: new transformers.Tensor(
+          "float32",
+          Float32Array.from(values),
+          [...inputIds.dims, 2],
+        ),
+      };
+    },
+  });
+
+  const embedding = new TransformersEmbeddingFunction();
+  await embedding.init();
+  const individual = await embedding.computeQueryEmbeddings("short");
+  assert.deepEqual(individual, [1, 5]);
+  assert.deepEqual(
+    await embedding.computeSourceEmbeddings(["short", "long longer"]),
+    [individual, [4, 8]],
+  );
+
+  const texts = ["", "long longer"];
+  const attentionMask = tokenizer(texts, { padding: true }).attention_mask;
+  assert.deepEqual(attentionMask.tolist(), [
+    [0n, 0n],
+    [1n, 1n],
+  ]);
+
+  const directory = mkdtempSync(join(tmpdir(), "lancedb-embedding-pooling-"));
+  const db = await connect(directory);
+  try {
+    const schema = LanceSchema({
+      text: embedding.sourceField(new Utf8()),
+      vector: embedding.vectorField(),
+    });
+    const table = await db.createEmptyTable("embeddings", schema);
+    const error = /input at index 0 has no valid tokens/;
+    await assert.rejects(embedding.computeSourceEmbeddings(texts), error);
+    await assert.rejects(table.add(texts.map((text) => ({ text }))), error);
+    assert.equal(await table.countRows(), 0);
+    await table.add([{ text: "long longer" }]);
+    const [row] = await table.query().toArray();
+    assert.deepEqual([...row.vector], [4, 8]);
+  } finally {
+    db.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
