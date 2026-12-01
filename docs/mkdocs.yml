@@ -42,7 +42,9 @@ theme:
 
 plugins:
   - search
-  - autorefs
+  # Use mkdocstrings' autorefs integration for API cross-references. Registering
+  # Markdown headings globally can link Python types (such as list or bytes)
+  # to unrelated TypeScript members with the same name.
   - mkdocstrings:
       handlers:
         python:

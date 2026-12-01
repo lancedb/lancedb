@@ -3325,6 +3325,8 @@ class LanceEmptyQueryBuilder(LanceQueryBuilder):
             unordered. Leave the method uncalled to preserve the backend
             default.
 
+        Notes
+        -----
         An unfiltered plain base-only scan of an Embedded table, pinned to one
         dataset version, returns manifest order by default. RTE tables scan the
         LSM by default and do not provide this guarantee unless
@@ -5229,6 +5231,8 @@ class AsyncQuery(AsyncStandardQuery):
             unordered. Leave the method uncalled to preserve the backend
             default.
 
+        Notes
+        -----
         An unfiltered plain base-only scan of an Embedded table, pinned to one
         dataset version, returns manifest order by default. RTE tables scan the
         LSM by default and do not provide this guarantee unless

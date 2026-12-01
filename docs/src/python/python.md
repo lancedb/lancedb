@@ -1343,6 +1343,8 @@ and sample positions.
 ::: lancedb.permutation.PermutationBuilder
 
 ::: lancedb.permutation.Permutation
+    options:
+      filters: ["!^_", "^__getitem__$", "^__getitems__$"]
 
 ::: lancedb.permutation.Transforms
 
