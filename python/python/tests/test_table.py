@@ -1996,6 +1996,22 @@ def test_branches(tmp_path):
     branches = table.branches.list()
     assert "exp" in branches
     assert branches["exp"]["parent_branch"] is None
+    assert branches["exp"]["create_at"] > 0
+    assert branches["exp"]["metadata"] == {}
+
+    # No SDK writes branch metadata yet, so give the stored ref file
+    # non-empty metadata and a known creation time in Unix seconds.
+    ref_path = tmp_path / "test.lance" / "_refs" / "branches" / "exp.json"
+    stored = json.loads(ref_path.read_text())
+    stored["metadata"] = {"owner": "test", "__proto__": "kept"}
+    stored["createAt"] = 1700000000
+    ref_path.write_text(json.dumps(stored))
+
+    branches = table.branches.list()
+    assert branches["exp"]["create_at"] == 1700000000
+    # every metadata key survives, including "__proto__"
+    assert branches["exp"]["metadata"] == {"owner": "test", "__proto__": "kept"}
+    assert branches["exp"]["manifest_size"] > 0
 
     # from_ref="main" is equivalent to the default
     table.branches.create("exp2", from_ref="main")
@@ -5995,13 +6011,6 @@ def test_hybrid_search_metric_type(tmp_db: DBConnection):
 
 @pytest.mark.parametrize(
     "consistency_interval", [None, timedelta(seconds=0), timedelta(seconds=0.1)]
-)
-@pytest.mark.skipif(
-    sys.platform == "win32",
-    reason=(
-        "TODO: directory namespace is not supported on Windows yet; "
-        "re-enable after that is fixed."
-    ),
 )
 def test_consistency(tmp_path, consistency_interval):
     db = lancedb.connect(tmp_path)

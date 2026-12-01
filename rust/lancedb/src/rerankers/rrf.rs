@@ -12,13 +12,17 @@ use arrow_array::{Float32Array, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, SortOptions};
 use async_trait::async_trait;
 use lance::dataset::ROW_ID;
+use lance_arrow::RecordBatchExt;
 
 use crate::error::{Error, Result};
-use crate::rerankers::{RELEVANCE_SCORE, Reranker};
+use crate::rerankers::{RELEVANCE_SCORE, Reranker, relevance_score_field};
 
-/// Reranks the results using Reciprocal Rank Fusion(RRF) algorithm based
-/// on the scores of vector and FTS search.
+/// Reranks search results using Reciprocal Rank Fusion (RRF).
 ///
+/// For a single ranked list, each row keeps its position and receives
+/// `1 / (k + rank)` as its relevance score, with ranks starting at 1.
+/// For hybrid search, RRF sums the contributions from both ranked lists
+/// for each row and sorts by the combined score.
 #[derive(Debug)]
 pub struct RRFReranker {
     k: f32,
@@ -35,6 +39,13 @@ impl RRFReranker {
     pub fn new(k: f32) -> Self {
         Self { k }
     }
+
+    fn rerank_list(&self, results: RecordBatch) -> Result<RecordBatch> {
+        let scores = Float32Array::from_iter_values(
+            (0..results.num_rows()).map(|index| 1.0 / ((index + 1) as f32 + self.k)),
+        );
+        Ok(results.try_with_column(relevance_score_field(), Arc::new(scores))?)
+    }
 }
 
 impl Default for RRFReranker {
@@ -45,6 +56,18 @@ impl Default for RRFReranker {
 
 #[async_trait]
 impl Reranker for RRFReranker {
+    async fn rerank_vector(
+        &self,
+        _query: &str,
+        vector_results: RecordBatch,
+    ) -> Result<RecordBatch> {
+        self.rerank_list(vector_results)
+    }
+
+    async fn rerank_fts(&self, _query: &str, fts_results: RecordBatch) -> Result<RecordBatch> {
+        self.rerank_list(fts_results)
+    }
+
     async fn rerank_hybrid(
         &self,
         _query: &str,

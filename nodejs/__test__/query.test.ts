@@ -42,6 +42,26 @@ describe("Search subquery filters", () => {
   });
 
   it.each(["vector", "fts"])(
+    "%s search preserves the selected rows when delivery order is relaxed",
+    async (kind) => {
+      const search = () =>
+        (kind === "vector"
+          ? chunks.vectorSearch([0, 0])
+          : chunks.search("cat", "fts")
+        ).limit(1);
+      const ranked = await search().toArray();
+      expect(ranked.map((row) => row[documentIdColumn])).toEqual(["AAA"]);
+      const scoreColumn = kind === "vector" ? "_distance" : "_score";
+      const hits = (rows: typeof ranked) =>
+        rows.map((row) => [row[documentIdColumn], row[scoreColumn]]);
+      expect(typeof ranked[0][scoreColumn]).toBe("number");
+      expect(hits(await search().orderedResults(false).toArray())).toEqual(
+        hits(ranked),
+      );
+    },
+  );
+
+  it.each(["vector", "fts"])(
     "%s search prefilters by keys from another table",
     async (kind) => {
       const search = () =>

@@ -561,6 +561,30 @@ This query builder.
 
 ***
 
+### orderedResults()
+
+```ts
+orderedResults(ordered): this
+```
+
+Require vector or full-text hits in rank order (the default).
+Set false when you only need the selected rows and scores. The engine
+may then return the hits in any order. Explicit sort keys take precedence.
+
+#### Parameters
+
+* **ordered**: `boolean`
+
+#### Returns
+
+`this`
+
+#### Inherited from
+
+`StandardQueryBase.orderedResults`
+
+***
+
 ### outputSchema()
 
 ```ts
@@ -667,6 +691,8 @@ distance between the query vector and the actual uncompressed vector.
 ```ts
 rerank(reranker): VectorQuery
 ```
+
+Apply a reranker to this vector or hybrid query.
 
 #### Parameters
 

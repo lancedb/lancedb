@@ -187,7 +187,7 @@ fn render_scalar_sql(mut expr: Expr) -> String {
     expr.to_string()
 }
 
-pub(crate) struct PreparedSubquery {
+pub struct PreparedSubquery {
     pub(super) dataset: Arc<Dataset>,
     plan: Arc<dyn ExecutionPlan>,
     context: Arc<TaskContext>,
