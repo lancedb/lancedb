@@ -362,10 +362,16 @@ impl Database for LanceNamespaceDatabase {
             CreateTableMode::ExistOk(_) => {
                 let describe_request = DescribeTableRequest {
                     id: Some(table_id.clone()),
+                    check_declared: Some(true),
                     ..Default::default()
                 };
                 let describe_result = self.namespace.describe_table(describe_request).await;
-                if describe_result.is_ok() {
+                // A table that was only declared has no data on storage yet, so
+                // fall through and create it instead of trying to open it.
+                let is_realized = describe_result
+                    .as_ref()
+                    .is_ok_and(|r| r.is_only_declared != Some(true));
+                if is_realized {
                     let CreateTableMode::ExistOk(callback) =
                         std::mem::replace(&mut request.mode, CreateTableMode::Create)
                     else {
@@ -444,8 +450,10 @@ impl Database for LanceNamespaceDatabase {
                         (loc, opts, response.managed_versioning)
                     }
                     Err(e)
-                        if matches!(request.mode, CreateTableMode::Create)
-                            && is_table_already_exists_namespace_error(&e) =>
+                        if matches!(
+                            request.mode,
+                            CreateTableMode::Create | CreateTableMode::ExistOk(_)
+                        ) && is_table_already_exists_namespace_error(&e) =>
                     {
                         // A declare conflict can either mean (a) the table was previously
                         // *declared* but never written (in which case we should proceed and
@@ -2138,6 +2146,46 @@ mod tests {
             matches!(error, Error::TableAlreadyExists { ref name } if name == "taken"),
             "expected TableAlreadyExists for the destination, got: {error:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_namespace_create_table_exist_ok_after_declare_only() {
+        let tmp_dir = tempdir().unwrap();
+        let mut properties = HashMap::new();
+        properties.insert(
+            "root".to_string(),
+            tmp_dir.path().to_str().unwrap().to_string(),
+        );
+        let conn = connect_namespace("dir", properties)
+            .execute()
+            .await
+            .expect("Failed to connect to namespace");
+
+        conn.create_namespace(CreateNamespaceRequest {
+            id: Some(vec!["test_ns".into()]),
+            ..Default::default()
+        })
+        .await
+        .expect("Failed to create namespace");
+
+        // Declared but never written to storage.
+        let namespace_client = conn.namespace_client().await.unwrap();
+        namespace_client
+            .declare_table(DeclareTableRequest {
+                id: Some(vec!["test_ns".into(), "declared_only".into()]),
+                ..Default::default()
+            })
+            .await
+            .expect("Failed to declare table");
+
+        let table = conn
+            .create_table("declared_only", create_test_data())
+            .namespace(vec!["test_ns".into()])
+            .mode(CreateTableMode::exist_ok(|req| req))
+            .execute()
+            .await
+            .expect("exist_ok should create a table that was only declared");
+        assert_eq!(table.count_rows(None).await.unwrap(), 5);
     }
 
     #[tokio::test]
