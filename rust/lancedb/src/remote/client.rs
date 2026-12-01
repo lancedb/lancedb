@@ -322,7 +322,7 @@ pub struct RetryConfig {
 }
 
 #[derive(Debug)]
-pub(crate) enum PresignedReadError {
+pub enum PresignedReadError {
     Expired,
     Failed(Error),
 }
