@@ -51,7 +51,7 @@ import {
   getRegistry,
   register,
 } from "../lancedb/embedding";
-import { Index } from "../lancedb/indices";
+import { type FtsOptions, Index } from "../lancedb/indices";
 import { experimentalFunctionsEnabled } from "../lancedb/native";
 import {
   BooleanQuery,
@@ -2277,6 +2277,119 @@ describe("When creating an index", () => {
     expect(typeof vectorIdx.indexUuid).toBe("string");
     expect(vectorIdx.numIndexedRows).toBe(300);
     expect(typeof vectorIdx.indexDetails).toBe("object");
+  });
+
+  describe("with the code analyzer", () => {
+    const text = "def parseHTTPRequest(user_id): pass";
+
+    async function codeTable(options: Partial<FtsOptions> & { name?: string }) {
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable(
+        "code_analyzer",
+        [{ text }, { text: "unrelated" }],
+        { mode: "overwrite" },
+      );
+      await table.createIndex("text", {
+        config: Index.fts(options),
+        name: options.name,
+      });
+      return table;
+    }
+
+    async function matches(table: Table, query: string) {
+      const rows = await table.search(query, "fts").toArray();
+      return rows.map((row) => row.text);
+    }
+
+    it("uses a shared code analyzer preset with extra keys", async () => {
+      const preset = {
+        analyzer: "code" as const,
+        splitIdentifiers: true,
+        splitOnNumerics: false,
+        preserveOriginal: false,
+        indexOperators: true,
+        name: "body_fts",
+      };
+      const table = await codeTable(preset);
+
+      for (const query of ["http", "request", "parseHTTPRequest"]) {
+        expect(await matches(table, query)).toEqual([text]);
+      }
+
+      const input = "user_id::utf8";
+      const expected = ["user", "id", "::", "utf8"];
+      const indexedTokens = await table.tokenize(input, {
+        indexName: preset.name,
+      });
+      expect(indexedTokens.map((token) => token.text)).toEqual(expected);
+      const directTokens = await tokenize(input, preset);
+      expect(directTokens.map((token) => token.text)).toEqual(expected);
+    });
+
+    it("keeps identifiers whole when splitting is off", async () => {
+      const table = await codeTable({
+        analyzer: "code",
+        splitIdentifiers: false,
+      });
+
+      expect(await matches(table, "request")).toEqual([]);
+      expect(await matches(table, "parseHTTPRequest")).toEqual([text]);
+    });
+
+    it("treats analyzer code like the code base tokenizer", async () => {
+      const table = await codeTable({ baseTokenizer: "code" });
+
+      expect(await matches(table, "request")).toEqual([]);
+      expect(await matches(table, "parseHTTPRequest")).toEqual([text]);
+    });
+
+    it.each([
+      [{ analyzer: "code", baseTokenizer: "ngram" }, "requires baseTokenizer"],
+      [{ analyzer: "text", baseTokenizer: "code" }, "requires analyzer 'code'"],
+      [{ analyzer: "java" }, "analyzer must be"],
+      [{ splitIdentifiers: true }, "require analyzer 'code'"],
+      [
+        { baseTokenizer: "raw", indexOperators: true },
+        "require analyzer 'code'",
+      ],
+    ])("rejects invalid options %j", async (options, message) => {
+      const ftsOptions = options as Partial<FtsOptions>;
+      expect(() => Index.fts(ftsOptions)).toThrow(message);
+      await expect(tokenize("hello", ftsOptions)).rejects.toThrow(message);
+    });
+
+    it.each([{ analyzer: "code" }, { baseTokenizer: "code" }] as const)(
+      "tokenizes whole identifiers with %j",
+      async (options) => {
+        const tokens = await tokenize("parseHTTPRequest::utf8", options);
+        expect(tokens.map((token) => token.text)).toEqual([
+          "parsehttprequest",
+          "utf8",
+        ]);
+      },
+    );
+
+    it("keeps original tokens and splits numeric subwords by default", async () => {
+      const tokens = await tokenize("parseHTTPRequest::utf8", {
+        analyzer: "code",
+        splitIdentifiers: true,
+      });
+      expect(tokens.map((token) => token.text)).toEqual([
+        "parsehttprequest",
+        "parse",
+        "http",
+        "request",
+        "utf8",
+        "utf",
+        "8",
+      ]);
+    });
+
+    it("allows code flags set to false on a text index", () => {
+      expect(() =>
+        Index.fts({ splitIdentifiers: false, indexOperators: false }),
+      ).not.toThrow();
+    });
   });
 });
 
