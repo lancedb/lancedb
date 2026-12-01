@@ -692,7 +692,7 @@ struct CachedBlobLocation {
 }
 
 #[derive(Clone)]
-pub(crate) struct BlobLocationCache(moka::future::Cache<CachedBlobLocationKey, CachedBlobLocation>);
+pub struct BlobLocationCache(moka::future::Cache<CachedBlobLocationKey, CachedBlobLocation>);
 
 impl Default for BlobLocationCache {
     fn default() -> Self {

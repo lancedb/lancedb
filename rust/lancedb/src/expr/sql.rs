@@ -55,7 +55,7 @@ impl UnparserDialect for LanceSqlDialect {
 /// delegates only identifier recognition, leaving every other dialect option at
 /// its default. In particular, `/*! ... */` remains an ordinary block comment.
 #[derive(Debug, Default)]
-pub(crate) struct PredicateDialect(GenericDialect);
+pub struct PredicateDialect(GenericDialect);
 
 impl SqlParserDialect for PredicateDialect {
     fn dialect(&self) -> TypeId {
