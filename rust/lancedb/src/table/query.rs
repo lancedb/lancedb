@@ -2892,6 +2892,8 @@ mod tests {
             .distance_range(Some(nearest - 1e-5), Some(nearest + 1e-5));
         let exact = mixed_query
             .clone()
+            // Bypassing the index also skips its metric selection.
+            .distance_type(crate::DistanceType::Cosine)
             .bypass_vector_index()
             .execute()
             .await
