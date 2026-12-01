@@ -73,6 +73,7 @@ log = "0.4"
 metrics = "0.24"
 metrics-util = "0.19"
 moka = { version = "0.12", features = ["future"] }
+napi = { version = "3.15.0", default-features = false }
 object_store = "0.14.1"
 pin-project = "1.0.7"
 prost = "0.14"

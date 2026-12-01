@@ -138,6 +138,17 @@ Select `bump-minor` according to the version and breaking-change check below.
 > is needed and fail the `Create Release Commit` job. To fix, select the
 > "bump minor version" option.
 
+### Retrying Java publication
+
+If the original Java publishing workflow can no longer be rerun, dispatch it
+from `main` with the existing release tag. The workflow checks out that tag,
+verifies the Maven versions, and uses the same destination and signing steps
+as a tag-triggered run. Check the destination for the version before retrying.
+
+```bash
+gh workflow run java-publish.yml --repo lancedb/lancedb --ref main -f tag=v0.42.1
+```
+
 ### CLI release packages
 
 The GitHub Release workflow calls **CLI release packages** before creating the
@@ -172,9 +183,9 @@ release designation.
 
 ### Python CLI wheels
 
-Run the **CLI Python wheels** workflow with a published CLI tag to build the
-`lancedb-tools` wheels. It verifies the release archives against `SHA256SUMS`,
-bundles the native executable and its notices, and saves the three wheels as
+When **GitHub Release** finishes, **CLI Python wheels** runs from `main` for the
+stable tag if that attempt published the CLI archives. It verifies the archives
+against `SHA256SUMS`, bundles the native executable and its notices, and saves the three wheels as
 the `lancedb-tools-wheels` Actions artifact. Python package versions follow
 PEP 440 (for example, CLI `v0.42.0-beta.30` becomes `0.42.0b30`).
 
@@ -188,8 +199,29 @@ pipx install "$wheel"
 lancedb profile list
 ```
 
-This workflow produces review artifacts. Publishing the first stable wheels
-to PyPI is a separate release step.
+To recover a missed automatic run, first check the **CLI Python wheels** run
+history for the tag. If the release archives are published and the tag has no
+wheel run, dispatch it from `main`:
+
+```sh
+gh workflow run cli-wheels.yml --repo lancedb/lancedb --ref main -f tag=v0.42.0 -f publish=true
+```
+
+After all three native install jobs pass, a member of the `release` team checks
+the tag and install results and approves the `pypi-cli` deployment in the workflow run.
+The upload job publishes the tested wheels and verifies their SHA-256 digests
+against PyPI. If an upload stops partway, rerun the failed job in the same run
+to finish uploading the original wheels. To verify the public install:
+
+```sh
+uvx --from lancedb-tools==0.42.0 lancedb --version
+```
+
+Before the first upload, a repository admin creates the `pypi-cli` Actions
+environment with a required reviewer and permits deployments only from the
+`main` branch. A PyPI maintainer registers a pending GitHub Trusted Publisher
+for the `lancedb-tools` project with owner `lancedb`, repository `lancedb`,
+workflow `cli-wheels.yml`, and environment `pypi-cli`.
 
 ### Homebrew tap updates
 
