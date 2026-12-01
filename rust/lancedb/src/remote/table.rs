@@ -1918,6 +1918,20 @@ impl<S: HttpSend> RemoteTable<S> {
         query: &AnyQuery,
         options: &QueryExecutionOptions,
     ) -> Result<Vec<Pin<Box<dyn RecordBatchStream + Send>>>> {
+        if let AnyQuery::VectorQuery(query) = query
+            && query.query_vector.len() > 1
+            && query.base.reranker.is_some()
+            && query.base.full_text_search.is_none()
+        {
+            // Older servers execute one independent search per vector.
+            query.validate_rerank_batch(!self.server_version.support_multivector())?;
+            let schema = self.schema().await?;
+            let schema = lance_core::datatypes::Schema::try_from(schema.as_ref())?;
+            let (_, vector_type, _) =
+                query.resolve_vector_column(&schema, query.query_vector[0].len())?;
+            query.validate_rerank_batch(!matches!(vector_type, DataType::List(_)))?;
+        }
+
         let mut request = self
             .client
             .post(&format!("/v1/table/{}/query/", self.identifier))

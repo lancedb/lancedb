@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-import type { Data as ArrowData } from "apache-arrow";
+import { type Data as ArrowData, tableToIPC } from "apache-arrow";
 import {
   Table as ArrowTable,
   DataType,
@@ -11,6 +11,7 @@ import {
   RecordBatch,
   Schema,
   Struct,
+  createEmptyTable,
   extractVectorBuffer,
   fromBufferToRecordBatch,
   fromRecordBatchToBuffer,
@@ -1211,21 +1212,44 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
     }
   }
 
+  /** Apply a reranker to this vector or hybrid query. */
   rerank(reranker: Reranker): VectorQuery {
-    this.doVectorCall((inner) =>
-      inner.rerank(async (args) => {
-        const vecResults = await fromBufferToRecordBatch(args.vecResults);
-        const ftsResults = await fromBufferToRecordBatch(args.ftsResults);
-        const result = await reranker.rerankHybrid(
-          args.query,
-          vecResults as RecordBatch,
-          ftsResults as RecordBatch,
-        );
-
-        const buffer = fromRecordBatchToBuffer(result);
-        return buffer;
-      }),
-    );
+    this.doVectorCall((inner) => {
+      const rerankVector = reranker.rerankVector?.bind(reranker);
+      const outputSchema = reranker.outputSchema?.bind(reranker);
+      inner.rerank(
+        async (args) => {
+          const vecResults = await fromBufferToRecordBatch(args.vecResults);
+          const ftsResults = await fromBufferToRecordBatch(args.ftsResults);
+          const result = await reranker.rerankHybrid(
+            args.query,
+            vecResults as RecordBatch,
+            ftsResults as RecordBatch,
+          );
+          return fromRecordBatchToBuffer(result);
+        },
+        rerankVector
+          ? async (args) => {
+              const results = await fromBufferToRecordBatch(args.vecResults);
+              if (results === null) {
+                throw new Error(
+                  "Expected an Arrow record batch of vector results",
+                );
+              }
+              return fromRecordBatchToBuffer(
+                await rerankVector(args.query, results),
+              );
+            }
+          : undefined,
+        outputSchema
+          ? async (buffer) => {
+              const inputSchema = tableFromIPC(buffer).schema;
+              const result = await outputSchema(inputSchema);
+              return Buffer.from(tableToIPC(createEmptyTable(result), "file"));
+            }
+          : undefined,
+      );
+    });
 
     return this;
   }

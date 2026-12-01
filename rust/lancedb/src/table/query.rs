@@ -19,7 +19,7 @@ use crate::index::scalar::{FtsQuery, Operator as FullTextOperator};
 use crate::query::{
     DEFAULT_TOP_K, QueryExecutionOptions, QueryFilter, QueryRequest, Select, VectorQueryRequest,
 };
-use crate::utils::{MaxBatchLengthStream, TimeoutStream, default_vector_column};
+use crate::utils::{MaxBatchLengthStream, TimeoutStream};
 use arrow::array::{AsArray, FixedSizeListBuilder, Float32Builder};
 use arrow::datatypes::{Float32Type, UInt8Type};
 use arrow_array::Array;
@@ -312,22 +312,17 @@ pub async fn create_plan(
     }
 
     let schema = ds_ref.schema();
-    let mut column = query.column.clone();
-
     let mut query_vector = query.query_vector.first().cloned();
+    let vector_column = query_vector
+        .as_ref()
+        .map(|vector| query.resolve_vector_column(schema, vector.len()))
+        .transpose()?;
     let mut is_batch_query = false;
-    if query.query_vector.len() > 1 {
-        if column.is_none() {
-            // Infer a vector column with the same dimension of the query vector.
-            let arrow_schema = Schema::from(schema);
-            column = Some(default_vector_column(
-                &arrow_schema,
-                Some(query.query_vector[0].len() as i32),
-            )?);
-        }
-        let (vector_type, element_type) =
-            lance::index::vector::utils::get_vector_type(schema, column.as_ref().unwrap())?;
-        let is_list_vector = matches!(&vector_type, DataType::List(_));
+    if let Some((_, vector_type, element_type)) = &vector_column
+        && query.query_vector.len() > 1
+    {
+        let is_list_vector = matches!(vector_type, DataType::List(_));
+        query.validate_rerank_batch(!is_list_vector)?;
         let is_binary = matches!(element_type, DataType::UInt8);
         if is_list_vector || (query.base.offset.unwrap_or(0) == 0 && !is_binary) {
             // Lance distinguishes these cases from the vector column type: a
@@ -390,15 +385,7 @@ pub async fn create_plan(
 
     let mut scanner: Scanner = ds_ref.scan();
 
-    if let Some(query_vector) = query_vector {
-        let column = if let Some(col) = column {
-            col
-        } else {
-            let arrow_schema = Schema::from(schema);
-            default_vector_column(&arrow_schema, Some(query_vector.len() as i32))?
-        };
-
-        let (_, element_type) = lance::index::vector::utils::get_vector_type(schema, &column)?;
+    if let (Some(query_vector), Some((column, _, element_type))) = (query_vector, vector_column) {
         let is_binary = matches!(element_type, DataType::UInt8);
         let top_k = query
             .base
@@ -1949,6 +1936,116 @@ mod tests {
             self.query_table_calls.fetch_add(1, Ordering::SeqCst);
             panic!("query must not be pushed down to namespace query_table");
         }
+    }
+
+    #[tokio::test]
+    async fn test_fts_reranks_namespace_query_table_candidates_once() {
+        use crate::rerankers::{Reranker, rrf::RRFReranker};
+
+        #[derive(Debug)]
+        struct FtsNamespace {
+            candidates: bytes::Bytes,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl LanceNamespace for FtsNamespace {
+            fn namespace_id(&self) -> String {
+                "fts-test".to_string()
+            }
+
+            async fn query_table(
+                &self,
+                request: NsQueryTableRequest,
+            ) -> lance::Result<bytes::Bytes> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(request.k, 2);
+                assert_eq!(request.vector.single_vector, Some(vec![]));
+                let fts = request.full_text_query.unwrap();
+                assert_eq!(fts.string_query.unwrap().query, "dog");
+                Ok(self.candidates.clone())
+            }
+        }
+
+        #[derive(Debug, Default)]
+        struct FtsReranker(AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl Reranker for FtsReranker {
+            async fn rerank_fts(
+                &self,
+                query: &str,
+                candidates: RecordBatch,
+            ) -> Result<RecordBatch> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(query, "dog");
+                RRFReranker::default().rerank_fts(query, candidates).await
+            }
+
+            async fn rerank_hybrid(
+                &self,
+                _: &str,
+                _: RecordBatch,
+                _: RecordBatch,
+            ) -> Result<RecordBatch> {
+                panic!("unexpected hybrid rerank");
+            }
+        }
+
+        let candidates = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int32Array::from(vec![42, 7])) as ArrayRef),
+            (
+                "_score",
+                Arc::new(Float32Array::from(vec![2.0, 1.0])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let namespace = Arc::new(FtsNamespace {
+            candidates: crate::ipc::batches_to_ipc_file(&[candidates])
+                .unwrap()
+                .into(),
+            calls: AtomicUsize::new(0),
+        });
+        let db = crate::connect("memory://").execute().await.unwrap();
+        let table = db
+            .create_table(
+                "pushed_fts",
+                RecordBatch::try_from_iter([(
+                    "id",
+                    Arc::new(Int32Array::from(vec![0])) as ArrayRef,
+                )])
+                .unwrap(),
+            )
+            .execute()
+            .await
+            .unwrap();
+        let mut native = table.as_native().unwrap().clone();
+        native.namespace_client = Some(namespace.clone());
+        native
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+        let table = crate::Table::new(Arc::new(native), table.database().clone());
+
+        let reranker = Arc::new(FtsReranker::default());
+        // This table has no text column or index. Success requires QueryTable.
+        let query = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("dog".into()))
+            .select(Select::columns(&["id"]))
+            .limit(2)
+            .rerank(reranker.clone());
+        let batches = query
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_i32(&batches), vec![42, 7]);
+        let scores = batches[0]["_relevance_score"].as_primitive::<Float32Type>();
+        assert_eq!(scores.values().as_ref(), &[1.0 / 61.0, 1.0 / 62.0]);
+        assert_eq!(namespace.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(reranker.0.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
