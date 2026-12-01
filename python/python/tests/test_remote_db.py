@@ -5266,6 +5266,28 @@ def test_query_sync_hybrid():
         (table.search("puppy", query_type="hybrid").limit(42).to_list())
 
 
+@pytest.fixture
+def hybrid_test_schema():
+    # An explicitly named vector field lets both SDKs construct the regular
+    # query without fetching embeddings or requiring a vector field lookup.
+    return {
+        "fields": [
+            {"name": "text", "type": {"type": "string"}, "nullable": False},
+            {
+                "name": "vector",
+                "type": {
+                    "type": "fixed_size_list",
+                    "length": 3,
+                    "fields": [
+                        {"name": "item", "type": {"type": "float"}, "nullable": True},
+                    ],
+                },
+                "nullable": True,
+            },
+        ]
+    }
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
 @pytest.mark.parametrize(
@@ -5274,6 +5296,7 @@ def test_query_sync_hybrid():
         ("enabled", 1, 0),
         ("small-rrf-page", 0, 2),
         ("linear", 1, 0),
+        ("legacy-linear-server", 1, 2),
         ("no-advertisement", 0, 2),
         ("missing-ack", 1, 2),
         ("old-parser", 1, 2),
@@ -5289,7 +5312,7 @@ def test_query_sync_hybrid():
     ],
 )
 async def test_remote_experimental_hybrid_negotiation(
-    monkeypatch, sync, case, expected_fused, expected_legs
+    monkeypatch, sync, case, expected_fused, expected_legs, hybrid_test_schema
 ):
     from lancedb.rerankers import LinearCombinationReranker, RRFReranker
 
@@ -5298,6 +5321,7 @@ async def test_remote_experimental_hybrid_negotiation(
 
     monkeypatch.setenv("LANCEDB_UNSTABLE_SERVER_HYBRID", "0" if case == "off" else "1")
     header = "x-lancedb-unstable-hybrid"
+    linear = case in ("linear", "legacy-linear-server")
     requests = []
     plan_requests = []
     retry_config = {"retries": 0}
@@ -5309,24 +5333,6 @@ async def test_remote_experimental_hybrid_negotiation(
             "backoff_jitter": 0,
         }
     retry_vector = case == "retry-leg"
-    # An explicitly named vector field lets both SDKs construct the regular
-    # query without fetching embeddings or requiring a vector field lookup.
-    schema = {
-        "fields": [
-            {"name": "text", "type": {"type": "string"}, "nullable": True},
-            {
-                "name": "vector",
-                "type": {
-                    "type": "fixed_size_list",
-                    "length": 3,
-                    "fields": [
-                        {"name": "item", "type": {"type": "float"}, "nullable": True},
-                    ],
-                },
-                "nullable": True,
-            },
-        ]
-    }
 
     def handler(request):
         nonlocal retry_vector
@@ -5336,7 +5342,9 @@ async def test_remote_experimental_hybrid_negotiation(
             if case != "no-advertisement":
                 request.send_header(header, "v1")
             request.end_headers()
-            request.wfile.write(json.dumps({"version": 7, "schema": schema}).encode())
+            request.wfile.write(
+                json.dumps({"version": 7, "schema": hybrid_test_schema}).encode()
+            )
             return
         body = json.loads(request.rfile.read(int(request.headers["Content-Length"])))
         route = request.path.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
@@ -5361,6 +5369,13 @@ async def test_remote_experimental_hybrid_negotiation(
             "retry-leg": 501,
             "error": 500,
         }
+        if (
+            case == "legacy-linear-server"
+            and method
+            and method not in ("linear", "rrf")
+        ):
+            send_json(request, {"error": "unsupported unstable hybrid reranker"}, 501)
+            return
         if method and case in fused_errors:
             send_json(request, {"error": "fixture failure"}, fused_errors[case])
             return
@@ -5376,7 +5391,7 @@ async def test_remote_experimental_hybrid_negotiation(
         data = {"text": ["dog"], "_rowid": pa.array([7], pa.uint64())}
         if method and case != "missing-ack":
             data["_relevance_score"] = pa.array(
-                [1.0 if case == "linear" else 2 / 61], pa.float32()
+                [1.0 if linear else 2 / 61], pa.float32()
             )
         elif body["vector"]:
             data["_distance"] = pa.array([0.0], pa.float32())
@@ -5389,7 +5404,7 @@ async def test_remote_experimental_hybrid_negotiation(
         request.end_headers()
         request.wfile.write(_arrow_stream([pa.record_batch(data)]))
 
-    page_size = 1 if case in ("linear", "small-rrf-page") else 50
+    page_size = 1 if linear or case == "small-rrf-page" else 50
 
     def configure(query):
         query = query.select(["text"]).where("text IS NOT NULL").limit(page_size)
@@ -5401,7 +5416,7 @@ async def test_remote_experimental_hybrid_negotiation(
             return query.rerank(normalize="rank", reranker=RRFReranker())
         if case == "all-scores":
             return query.rerank(reranker=RRFReranker(return_score="all"))
-        if case == "linear":
+        if linear:
             return query.rerank(reranker=LinearCombinationReranker())
         return query
 
@@ -5459,7 +5474,7 @@ async def test_remote_experimental_hybrid_negotiation(
                 await check_diagnostics(query)
         assert result["text"].to_pylist() == ["dog"]
         assert result["_relevance_score"].to_pylist()[0] == pytest.approx(
-            1.0 if case == "linear" else 2 / 61
+            1.0 if linear else 2 / 61
         )
         assert "_rowid" not in result.column_names
         if case == "all-scores":
@@ -5472,7 +5487,7 @@ async def test_remote_experimental_hybrid_negotiation(
     assert len(legs) == expected_legs
     if fused:
         method, body = fused[0]
-        assert method == ("linear" if case == "linear" else "rrf")
+        assert method == ("weighted-linear" if linear else "rrf")
         assert body["k"] == page_size and body["offset"] == 0
         assert body["vector"] == [1, 2, 3] and body["full_text_query"]
         assert body["columns"] == ["text"] and body["filter"] == "text IS NOT NULL"
@@ -5484,6 +5499,149 @@ async def test_remote_experimental_hybrid_negotiation(
             sorted(bool(body["vector"]) for body in legs)
             == [False] + [True] * vector_attempts
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+@pytest.mark.parametrize(
+    "method,vector,fts,fused,offset",
+    [
+        pytest.param(
+            "weighted-linear",
+            [(3, 4), (2, 0), (8, 2)],
+            [],
+            [(3, 0), (2, 0.7), (8, 0.35)],
+            0,
+            id="vector-only",
+        ),
+        pytest.param(
+            "weighted-linear",
+            [],
+            [(3, 4), (2, 6), (8, 4)],
+            [(3, 0), (2, 0.3), (8, 0)],
+            0,
+            id="fts-only",
+        ),
+        pytest.param(
+            "weighted-linear",
+            [(9, 1e-8), (4, 0), (7, 0.5), (5, 1)],
+            [(7, 1), (6, 0)],
+            [(9, 0.7), (4, 0.7), (7, 0.65), (5, 0), (6, 0)],
+            0,
+            id="float32-tie",
+        ),
+        pytest.param("weighted-linear", [], [], [], 0, id="empty-legs"),
+        pytest.param("weighted-linear", [(7, 0)], [(7, 1)], [], 4, id="past-end"),
+        pytest.param("rrf", [], [], [], 0, id="rrf-empty-legs"),
+        pytest.param("rrf", [(7, 0)], [(7, 1)], [], 4, id="rrf-past-end"),
+    ],
+)
+async def test_remote_experimental_hybrid_matches_python(
+    monkeypatch, hybrid_test_schema, sync, method, vector, fts, fused, offset
+):
+    from lancedb.rerankers import LinearCombinationReranker, RRFReranker
+
+    header = "x-lancedb-unstable-hybrid"
+    snapshot = "v1:" + "a" * 64
+    calls = []
+
+    def handler(request):
+        if request.path.endswith("/describe/"):
+            request.send_response(200)
+            request.send_header("Content-Type", "application/json")
+            request.send_header(header, "v1")
+            request.end_headers()
+            request.wfile.write(
+                json.dumps({"version": 7, "schema": hybrid_test_schema}).encode()
+            )
+            return
+
+        body = json.loads(request.rfile.read(int(request.headers["Content-Length"])))
+        assert request.path.endswith("/query/") and body["version"] == 7
+        assert body["columns"] == ["text"] and body["with_row_id"]
+        negotiated = request.headers.get(header)
+        if negotiated:
+            assert negotiated == method and body["offset"] == offset
+            rows, score = fused, "_relevance_score"
+        elif body["vector"]:
+            rows, score = vector, "_distance"
+        else:
+            rows, score = fts, "_score"
+        calls.append(score)
+        schema = pa.schema(
+            [
+                pa.field("text", pa.string(), nullable=False),
+                pa.field("_rowid", pa.uint64(), nullable=False),
+                pa.field(score, pa.float32()),
+            ]
+        )
+        batch = pa.record_batch(
+            [[str(i) for i, _ in rows], [i for i, _ in rows], [s for _, s in rows]],
+            schema=schema,
+        )
+        request.send_response(200)
+        request.send_header("Content-Type", "application/vnd.apache.arrow.stream")
+        request.send_header("x-lancedb-query-version", "7")
+        request.send_header("x-lancedb-query-snapshot", snapshot)
+        if negotiated:
+            request.send_header(header, "v1")
+        request.end_headers()
+        request.wfile.write(_arrow_stream([batch]))
+
+    def configure(query):
+        reranker = RRFReranker() if method == "rrf" else LinearCombinationReranker()
+        return query.select(["text"]).limit(50).offset(offset).rerank(reranker=reranker)
+
+    async def compare(run):
+        monkeypatch.setenv("LANCEDB_UNSTABLE_SERVER_HYBRID", "0")
+        expected = await run()
+        assert sorted(calls) == ["_distance", "_score"]
+        calls.clear()
+        monkeypatch.setenv("LANCEDB_UNSTABLE_SERVER_HYBRID", "1")
+        actual = await run()
+        assert calls[0] == "_relevance_score"
+        assert sorted(calls[1:]) == ([] if fused else ["_distance", "_score"])
+        assert actual.schema.equals(expected.schema, check_metadata=True)
+        assert actual.equals(expected)
+        assert actual["_rowid"].to_pylist() == [i for i, _ in fused]
+        assert (
+            actual["_relevance_score"]
+            .combine_chunks()
+            .equals(pa.array([s for _, s in fused], type=pa.float32()))
+        )
+        assert actual.schema.field("text").nullable == (not vector and not fts)
+        assert actual.schema.metadata[b"lancedb:query_version"] == b"7"
+        assert actual.schema.metadata[b"lancedb:query_snapshot"] == snapshot.encode()
+
+    if sync:
+        with mock_lancedb_connection(handler) as db:
+            table = db.open_table("test")
+            table.checkout(7)
+
+            async def run():
+                query = table.search(query_type="hybrid", vector_column_name="vector")
+                return (
+                    configure(query.vector([1, 2, 3]).text("dog"))
+                    .with_row_id(True)
+                    .to_arrow()
+                )
+
+            await compare(run)
+    else:
+        async with mock_lancedb_connection_async(handler) as db:
+            table = await db.open_table("test")
+            await table.checkout(7)
+
+            async def run():
+                query = (
+                    table.query()
+                    .nearest_to([1, 2, 3])
+                    .column("vector")
+                    .nearest_to_text("dog")
+                )
+                return await configure(query).with_row_id().to_arrow()
+
+            await compare(run)
 
 
 @pytest.mark.asyncio

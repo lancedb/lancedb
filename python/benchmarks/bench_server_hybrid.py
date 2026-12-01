@@ -206,7 +206,10 @@ def enterprise_fetch(url, version, search, arm):
     if db := os.environ.get("LANCEDB_DATABASE"):
         headers["x-lancedb-database"] = db
     if arm == "hybrid":
-        headers["x-lancedb-unstable-hybrid"] = search.reranker
+        headers["x-lancedb-unstable-hybrid"] = {
+            "linear": "weighted-linear",
+            "rrf": "rrf",
+        }[search.reranker]
     req = Request(url, data=json.dumps(body).encode(), headers=headers)
     try:
         response = urlopen(req, timeout=60)

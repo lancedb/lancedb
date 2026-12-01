@@ -4347,7 +4347,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         // fusion whenever a builder requests a different ranking window.
         let window = limit.saturating_add(offset);
         if !self.hybrid_supported.load(AtomicOrdering::Relaxed)
-            || !matches!(method, "linear" | "rrf")
+            || !matches!(method, "weighted-linear" | "rrf")
             || vector.query_vector.len() != 1
             || !matches!(vector.base.select, Select::Columns(_))
             || vector.base.order_by.is_some()
