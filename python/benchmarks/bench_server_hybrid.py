@@ -27,10 +27,8 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-import lance
 import numpy as np
 import pyarrow as pa
-from lance._dataset.scanner import serialize_row_addrs
 from lancedb.query import LanceHybridQueryBuilder
 from lancedb.rerankers import LinearCombinationReranker, RRFReranker
 
@@ -86,6 +84,8 @@ def combine(search, vector, fts):
 
 
 def server_plan(dataset, search, mask_rows):
+    from lance._dataset.scanner import serialize_row_addrs
+
     scope = {}
     strategy = "unfiltered"
     if search.predicate is not None:
@@ -125,6 +125,8 @@ def server_plan(dataset, search, mask_rows):
 
 
 def serve(path, version, mask_rows):
+    import lance
+
     dataset = lance.dataset(path, version=version)
 
     class Handler(BaseHTTPRequestHandler):
@@ -251,6 +253,8 @@ def measured(request, search, mode):
 
 
 def fixture(path, rows, width):
+    import lance
+
     rng = np.random.default_rng(2851)
     vectors = rng.uniform(-1, 1, (rows, 8)).astype("float32")
     # Mixed indexed/tail FTS sorts by score only. Give matching documents
@@ -368,6 +372,8 @@ def main():
     with tempfile.TemporaryDirectory() as temp:
         path = args.dataset or str(Path(temp) / "docs.lance")
         if args.dataset:
+            import lance
+
             version = lance.dataset(path, version=args.version).version
         else:
             version = fixture(path, args.rows, args.width)
