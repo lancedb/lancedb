@@ -18,6 +18,7 @@ import {
   vectorFromArray,
 } from "./arrow";
 import { isBlobDescriptorField, isBlobField } from "./blob";
+import { bindErrorTranslator } from "./errors";
 import { Expr } from "./expr";
 import { type IvfPqOptions } from "./indices";
 import {
@@ -378,7 +379,9 @@ export class QueryBase<
     blobContext?: QueryBlobContext,
   ) {
     if (inner !== undefined) {
-      this.setInner(inner);
+      this.setInner(
+        inner instanceof Promise ? inner : bindErrorTranslator(inner),
+      );
     }
     this.blobContext = blobContext;
   }
@@ -400,8 +403,9 @@ export class QueryBase<
     if (this.inner instanceof Promise) {
       this.setInner(
         this.inner.then((inner) => {
-          fn(inner);
-          return inner;
+          const bound = bindErrorTranslator(inner);
+          fn(bound);
+          return bound;
         }),
       );
     } else {
