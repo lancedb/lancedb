@@ -7,6 +7,9 @@ use std::{
 };
 
 mod lsm;
+mod subquery_filter;
+
+pub(crate) use subquery_filter::PreparedSubquery;
 
 use super::NativeTable;
 use crate::connection::NamespaceClientPushdownOperation;
@@ -123,7 +126,8 @@ fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
     // RTE read routing lives only in `create_plan`, so a pushed-down query would return
     // stale base-only data. A dropped order_by would return the wrong top-K rows, and a
     // dropped ordered scan would silently stop guaranteeing manifest order.
-    if query.base().use_rte.is_some()
+    if subquery_filter::predicate(query.base().filter.as_ref()).is_some()
+        || query.base().use_rte.is_some()
         || query.base().has_take()
         || query.base().scan_in_order == Some(true)
         || query
@@ -134,15 +138,57 @@ fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
     {
         return true;
     }
-    if matches!(query, AnyQuery::Query(query) if query.fast_search && query.full_text_search.is_some())
+
+    // wand_factor=1.0 is equivalent to the default (None), so it can use
+    // namespace pushdown. Only non-default factors require local execution
+    // because QueryTable cannot represent wand_factor. Non-default factors
+    // are currently rejected by the public API
+    if query
+        .base()
+        .full_text_search
+        .as_ref()
+        .and_then(|fts| fts.wand_factor)
+        .is_some_and(|wf| wf != 1.0)
     {
         return true;
     }
+
     matches!(
         query,
+        AnyQuery::Query(query)
+            if query.fast_search && query.full_text_search.is_some()
+    ) || matches!(
+        query,
         AnyQuery::VectorQuery(vector_query)
-            if vector_query.approx_mode.is_some() || vector_query.search_effort.is_some()
+            if vector_query.approx_mode.is_some()
+                || vector_query.search_effort.is_some()
     )
+}
+
+/// Returns whether an Embedded SQL filter needs cross-table eligibility resolution.
+#[doc(hidden)]
+pub fn uses_sql_subquery_filter(sql: &str) -> bool {
+    subquery_filter::parse_predicate(sql).is_some()
+}
+
+pub(crate) async fn prepare_hybrid_subquery(
+    table: &NativeTable,
+    query: &QueryRequest,
+) -> Result<Option<Arc<PreparedSubquery>>> {
+    let Some(predicate) = subquery_filter::predicate(query.filter.as_ref()) else {
+        return Ok(None);
+    };
+    query.check_filter()?;
+    let dataset = table.dataset.get().await?;
+    // Let create_plan report the ordinary validation error for an LSM scan.
+    if query.use_rte == Some(true)
+        || (query.use_rte.is_none() && dataset.mem_wal_index_details().await?.is_some())
+    {
+        return Ok(None);
+    }
+    Ok(Some(Arc::new(
+        PreparedSubquery::try_new(table, dataset, query, predicate, true).await?,
+    )))
 }
 
 pub async fn analyze_query_plan(
@@ -233,7 +279,10 @@ pub async fn create_plan(
     query.base.check_filter()?;
     query.validate_search_effort()?;
 
-    let ds_ref = table.dataset.get().await?;
+    let ds_ref = match &query.base.prepared_subquery {
+        Some(prepared) => prepared.dataset.clone(),
+        None => table.dataset.get().await?,
+    };
 
     // RTE read routing driven by `use_rte`:
     //   * unset  — route through the LSM scanner iff the table carries a write spec
@@ -254,6 +303,11 @@ pub async fn create_plan(
         None => has_spec,
     };
     if use_rte {
+        if subquery_filter::predicate(query.base.filter.as_ref()).is_some() {
+            return Err(Error::NotSupported {
+                message: "SQL subquery filters require a base table scan. Use use_rte(false) to search the base table.".into(),
+            });
+        }
         return lsm::create_lsm_plan(table, ds_ref, query).await;
     }
 
@@ -428,10 +482,26 @@ pub async fn create_plan(
         scanner.fast_search();
     }
 
+    let mut eligibility = query.base.prepared_subquery.clone();
     if let Some(filter) = &query.base.filter {
         match filter {
             QueryFilter::Sql(sql) => {
-                scanner.filter(sql)?;
+                if eligibility.is_none() {
+                    if let Some(predicate) = subquery_filter::predicate(Some(filter)) {
+                        eligibility = Some(Arc::new(
+                            PreparedSubquery::try_new(
+                                table,
+                                ds_ref.clone(),
+                                &query.base,
+                                predicate,
+                                false,
+                            )
+                            .await?,
+                        ));
+                    } else {
+                        scanner.filter(sql)?;
+                    }
+                }
             }
             QueryFilter::Substrait(substrait) => {
                 scanner.filter_substrait(substrait)?;
@@ -473,6 +543,26 @@ pub async fn create_plan(
         }
     }
 
+    if let Some(eligibility) = eligibility {
+        // Planning can translate the bounds for ANN. The deferred scanner
+        // must start with the original bounds for its exact fallback.
+        let mut preview_scanner = scanner.clone();
+        let preview = create_scanner_plan(&mut preview_scanner, schema, &query).await?;
+        return Ok(Arc::new(subquery_filter::SubqueryPrefilterExec::new(
+            eligibility,
+            scanner,
+            query,
+            preview,
+        )));
+    }
+    create_scanner_plan(&mut scanner, schema, &query).await
+}
+
+async fn create_scanner_plan(
+    scanner: &mut Scanner,
+    schema: &lance_core::datatypes::Schema,
+    query: &VectorQueryRequest,
+) -> Result<Arc<dyn ExecutionPlan>> {
     let mut plan = scanner
         .create_plan()
         .await
@@ -946,6 +1036,21 @@ fn namespace_fts_query(fts: &FullTextSearchQuery) -> Result<Box<QueryTableReques
 /// Convert an AnyQuery to the namespace QueryTableRequest format.
 fn convert_to_namespace_query(query: &AnyQuery) -> Result<NsQueryTableRequest> {
     query.base().check_filter()?;
+    // The namespace QueryTable serializer cannot represent wand_factor.
+    // The default value (1.0) is equivalent to None, so it is safe to push down.
+    // Reject other explicit values because they cannot be preserved by QueryTable.
+    if query
+        .base()
+        .full_text_search
+        .as_ref()
+        .and_then(|fts| fts.wand_factor)
+        .is_some_and(|wf| wf != 1.0)
+    {
+        return Err(Error::NotSupported {
+            message: "namespace QueryTable does not support non-default wand_factor; execute the query locally"
+                .to_string(),
+        });
+    }
     match query {
         AnyQuery::VectorQuery(vq) => {
             // Extract the query vector(s)
@@ -1418,6 +1523,76 @@ mod tests {
         let request = convert_to_namespace_query(&explicitly_unbounded_query).unwrap();
         assert_eq!(request.nprobes, Some(8));
         assert_eq!(request.maximum_nprobes, Some(0));
+    }
+
+    #[test]
+    fn test_namespace_query_wand_factor_pushdown_compatibility() {
+        let fts = lance_index::scalar::FullTextSearchQuery::new("test".into());
+        let default_query = AnyQuery::Query(QueryRequest {
+            full_text_search: Some(fts),
+            ..Default::default()
+        });
+        assert!(!requires_local_namespace_execution(&default_query));
+
+        let mut fts_with_wand = lance_index::scalar::FullTextSearchQuery::new("test".into());
+        fts_with_wand.wand_factor = Some(1.5);
+        let wand_query = AnyQuery::Query(QueryRequest {
+            full_text_search: Some(fts_with_wand.clone()),
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&wand_query));
+
+        let mut fts_with_wand_1_0 = lance_index::scalar::FullTextSearchQuery::new("test".into());
+        fts_with_wand_1_0.wand_factor = Some(1.0);
+        let wand_1_0_query = AnyQuery::Query(QueryRequest {
+            full_text_search: Some(fts_with_wand_1_0.clone()),
+            ..Default::default()
+        });
+        assert!(!requires_local_namespace_execution(&wand_1_0_query));
+        assert!(convert_to_namespace_query(&wand_1_0_query).is_ok());
+
+        let default_hybrid = AnyQuery::VectorQuery(VectorQueryRequest {
+            query_vector: vec![Arc::new(Float32Array::from(vec![1.0, 2.0]))],
+            base: QueryRequest {
+                full_text_search: Some(lance_index::scalar::FullTextSearchQuery::new(
+                    "test".into(),
+                )),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(!requires_local_namespace_execution(&default_hybrid));
+        assert!(convert_to_namespace_query(&default_hybrid).is_ok());
+
+        let wand_hybrid = AnyQuery::VectorQuery(VectorQueryRequest {
+            query_vector: vec![Arc::new(Float32Array::from(vec![1.0, 2.0]))],
+            base: QueryRequest {
+                full_text_search: Some(fts_with_wand),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&wand_hybrid));
+
+        let wand_1_0_hybrid = AnyQuery::VectorQuery(VectorQueryRequest {
+            query_vector: vec![Arc::new(Float32Array::from(vec![1.0, 2.0]))],
+            base: QueryRequest {
+                full_text_search: Some(fts_with_wand_1_0),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(!requires_local_namespace_execution(&wand_1_0_hybrid));
+        assert!(convert_to_namespace_query(&wand_1_0_hybrid).is_ok());
+
+        assert!(matches!(
+            convert_to_namespace_query(&wand_query),
+            Err(Error::NotSupported { message }) if message.contains("wand_factor")
+        ));
+        assert!(matches!(
+            convert_to_namespace_query(&wand_hybrid),
+            Err(Error::NotSupported { message }) if message.contains("wand_factor")
+        ));
     }
 
     #[test]

@@ -501,10 +501,10 @@ Wait until the operation reaches a terminal state.
 
 The optional callback observes the same snapshots fetched by the backend
 poller that drives completion; it does not start another poller. Without a
-callback, this preserves the original wait behavior. The callback is a
-synchronous observer: its return value is ignored and not awaited. If it
-throws, the error is logged with `console.warn` and waiting continues; a
-callback exception does not reject `wait`.
+callback, this preserves the original wait behavior. The callback is
+invoked synchronously and its return value is not awaited. If it throws
+or returns a promise that rejects, the error is logged with
+`console.warn` and waiting continues.
 
 Pass an options object to set a client-side timeout. Expiry rejects with an
 error and stops this wait, including pending status requests and backoff.

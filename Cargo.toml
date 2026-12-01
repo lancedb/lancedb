@@ -57,6 +57,7 @@ datafusion-catalog = "55.0.0"
 datafusion-common = { version = "55.0.0", default-features = false }
 datafusion-execution = "55.0.0"
 datafusion-expr = "55.0.0"
+datafusion-ffi = { version = "55.0.0", default-features = false }
 datafusion-functions = "55.0.0"
 datafusion-physical-plan = "55.0.0"
 datafusion-physical-expr = "55.0.0"
@@ -72,6 +73,7 @@ log = "0.4"
 metrics = "0.24"
 metrics-util = "0.19"
 moka = { version = "0.12", features = ["future"] }
+napi = { version = "3.15.0", default-features = false }
 object_store = "0.14.1"
 pin-project = "1.0.7"
 prost = "0.14"

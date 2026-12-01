@@ -99,8 +99,8 @@ WHERE json_get_int(data, 'status') = 200
 ```
 </CodeGroup>
 
-`json_get`, its typed variants, and `json_extract` are **index-accelerated** by a
-JSON scalar index. See [JSON functions](/sql/dql/json-functions).
+A typed accessor can use a JSON scalar index on the matching key and type.
+See [JSON functions](/sql/dql/json-functions).
 */}
 
 ### bfloat16 {#bfloat16}

@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import timedelta
+from datetime import datetime, timedelta
 import deprecation
 import logging
 from functools import cached_property, wraps
@@ -331,8 +331,11 @@ class RemoteTable(Table):
             "Use table.search().to_polars() instead."
         )
 
-    def checkout(self, version: Union[int, str]):
-        """Check out a version number or tag as a read-only view in place.
+    def checkout(self, version: Union[int, str, datetime]):
+        """Check out a version number, tag, or timestamp as a read-only view in place.
+
+        A timestamp selects the highest retained version on this branch whose
+        reported commit time is at or before the cutoff.
 
         A tag must belong to this handle's current branch. To read a tag on
         another branch, first obtain that branch's handle with
