@@ -273,6 +273,14 @@ fn write_pem(dir: &tempfile::TempDir, name: &str, contents: &str) -> String {
 /// Exercise argument parsing, file reading, script execution, and SQL transport.
 /// The stub records SQL without executing it against a database.
 async fn run_sql_cli(args: &[&str], script: Option<&str>) -> (std::process::Output, Vec<String>) {
+    run_sql_cli_with_http(args, script, true).await
+}
+
+async fn run_sql_cli_with_http(
+    args: &[&str],
+    script: Option<&str>,
+    http_available: bool,
+) -> (std::process::Output, Vec<String>) {
     let queries = Arc::new(Mutex::new(Vec::new()));
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let sql_endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -302,7 +310,11 @@ async fn run_sql_cli(args: &[&str], script: Option<&str>) -> (std::process::Outp
         "test",
         lancedb_cli::server_config::Profile {
             sql_server_url: Some(sql_endpoint),
-            http_server_url: Some(http_endpoint),
+            http_server_url: Some(if http_available {
+                http_endpoint
+            } else {
+                "http://127.0.0.1:1".into()
+            }),
             database: Some("test".into()),
             api_key: Some("test-key".into()),
             azure_storage_account_name: Some("cli-profile-account".into()),
@@ -386,6 +398,27 @@ async fn sql_options_work_with_and_without_the_subcommand() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(queries, ["SELECT 'semi;colon'"]);
+    }
+}
+
+#[tokio::test]
+async fn sql_command_and_file_run_with_http_unreachable() {
+    for (args, script) in [
+        (vec!["sql", "-c", "SELECT 42", "--format", "json"], None),
+        (
+            vec!["sql", "-f", "script.sql", "--format", "json"],
+            Some("SELECT 42;"),
+        ),
+    ] {
+        let (output, queries) = run_sql_cli_with_http(&args, script, false).await;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(queries, ["SELECT 42"]);
+        let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(rows, serde_json::json!([{"answer": ANSWER}]));
     }
 }
 
