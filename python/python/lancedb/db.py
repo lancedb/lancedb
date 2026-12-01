@@ -25,6 +25,7 @@ from typing import (
     Tuple,
     Union,
 )
+from urllib.parse import unquote, urlsplit
 from uuid import UUID
 
 if sys.version_info >= (3, 12):
@@ -1911,22 +1912,19 @@ class LanceDBConnection(DBConnection):
         if not isinstance(uri, Path):
             scheme = get_uri_scheme(uri)
         is_local = isinstance(uri, Path) or scheme == "file"
-        # Keep the authority of Windows file URIs for the native connection.
-        # The legacy four-slash spelling already becomes a raw UNC path below.
-        is_windows_file_uri = (
-            sys.platform == "win32"
-            and isinstance(uri, str)
-            and uri.lower().startswith("file:")
-            and not uri.startswith("file:////")
-        )
-        if is_local and not is_windows_file_uri:
+        if is_local:
             if isinstance(uri, str):
-                # Strip file:// or file:/ scheme if present
-                # file:///path becomes file:/path after URL normalization
                 if uri.startswith("file://"):
-                    uri = uri[7:]  # Remove "file://"
+                    fs_path = uri[7:]
+                    if sys.platform == "win32" and not fs_path.startswith(("/", "\\")):
+                        parsed = urlsplit(uri)
+                        if parsed.netloc and not parsed.netloc.endswith(":"):
+                            # Keep the sync connection in native path form for
+                            # operations that resolve paths relative to db.uri.
+                            fs_path = f"//{parsed.netloc}{unquote(parsed.path)}"
+                    uri = fs_path
                 elif uri.startswith("file:/"):
-                    uri = uri[5:]  # Remove "file:"
+                    uri = uri[5:]
 
                 if sys.platform == "win32":
                     # On Windows, a path like /C:/path should become C:/path
