@@ -556,6 +556,8 @@ def _(value: np.timedelta64):
         unit = "s"
     elif unit not in _ARROW_TIME_UNITS:
         raise ValueError(f"Cannot represent NumPy timedelta64 unit {unit!r} in Arrow")
+    if not -(2**63) <= count < 2**63:
+        raise ValueError("timedelta64 value is out of range for a SQL duration")
     return value_to_sql(pa.scalar(count, type=pa.duration(unit)))
 
 
