@@ -23,7 +23,7 @@ env_logger.workspace = true
 futures.workspace = true
 lancedb.workspace = true
 lance-namespace.workspace = true
-napi = { version = "3.15.0", default-features = false, features = [
+napi = { workspace = true, features = [
     "napi9",
     "async",
     "chrono_date",
@@ -47,7 +47,7 @@ napi-build = "2.3.1"
 
 [dev-dependencies]
 # Standalone Rust test binaries have no Node host to resolve Node-API symbols.
-napi = { version = "3.15.0", default-features = false, features = ["dyn-symbols"] }
+napi = { workspace = true, features = ["dyn-symbols"] }
 
 [features]
 default = ["remote", "lancedb/aws", "lancedb/gcs", "lancedb/azure", "lancedb/dynamodb", "lancedb/oss", "lancedb/huggingface", "lancedb/goosefs", "lancedb/metrics-otel", "lancedb/geo"]
