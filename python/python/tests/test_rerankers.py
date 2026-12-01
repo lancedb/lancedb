@@ -524,6 +524,43 @@ def test_rank_fusion_return_score_all_keeps_both_scores(reranker_cls):
     assert rows[3]["_score"] == pytest.approx(4.0)
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pa.array([1001, 2002, 3003], type=pa.time64("ns")),
+        pa.FixedShapeTensorArray.from_numpy_ndarray(
+            np.arange(12, dtype=np.float32).reshape(3, 2, 2)
+        ),
+    ],
+    ids=["nanosecond-time", "tensor"],
+)
+def test_hybrid_all_scores_preserves_arrow_payload(mem_db, payload):
+    from lancedb.index import FTS
+
+    table = mem_db.create_table(
+        "documents",
+        pa.table(
+            {
+                "id": [0, 1, 2],
+                "text": ["apple", "apple tart", "orange"],
+                "vector": pa.array([[1, 2], [3, 4], [5, 6]], pa.list_(pa.float32(), 2)),
+                "payload": payload,
+            }
+        ),
+    )
+    table.create_index("text", config=FTS())
+    result = (
+        table.search(query_type="hybrid")
+        .text("apple")
+        .vector([1, 2])
+        .rerank(RRFReranker(return_score="all"))
+        .limit(3)
+        .to_arrow()
+        .sort_by("id")
+    )
+    assert result["payload"].combine_chunks().equals(payload)
+
+
 def test_rrf_reranker_distance():
     data = pa.table(
         {
