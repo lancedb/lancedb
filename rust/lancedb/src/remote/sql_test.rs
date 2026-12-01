@@ -5076,8 +5076,11 @@ async fn reopen_registry_job_without_rest() {
     shutdown.send(()).unwrap();
 }
 
+#[rstest::rstest]
+#[case::read_timeout(false)]
+#[case::overall_timeout(true)]
 #[tokio::test]
-async fn registry_monitor_can_poll_again_after_a_read_timeout() {
+async fn registry_monitor_can_poll_again_after_a_timeout(#[case] overall_timeout: bool) {
     let delay = Arc::new(AtomicBool::new(false));
     let service = TestSqlService {
         adaptive: true,
@@ -5089,7 +5092,12 @@ async fn registry_monitor_can_poll_again_after_a_read_timeout() {
         ..Default::default()
     };
     let mut config = ClientConfig::default();
-    config.timeout_config.read_timeout = Some(Duration::from_millis(500));
+    let timeout = Duration::from_millis(500);
+    if overall_timeout {
+        config.timeout_config.timeout = Some(timeout);
+    } else {
+        config.timeout_config.read_timeout = Some(timeout);
+    }
     let (sql, shutdown) = start_sql_service(service, config).await;
     let db =
         RemoteDatabase::new_mock(|_| -> http::Response<String> { panic!("unexpected REST poll") })
@@ -5151,56 +5159,44 @@ async fn reopen_and_poll_on_https_rest_without_a_flight_endpoint() {
 }
 
 #[tokio::test]
-async fn reopen_falls_back_when_derived_flight_channel_drops_during_discovery() {
-    for explicit_endpoint in [false, true] {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let mut config = ClientConfig::default();
-        config.timeout_config.timeout = Some(Duration::from_secs(5));
-        let sql = SqlClient::new(
-            "test".into(),
-            None,
-            "key".into(),
-            Some(format!("http://127.0.0.1:{}", addr.port() - 1)),
-            explicit_endpoint.then(|| format!("grpc://{addr}")),
-            config,
-        );
-        let (connected, incoming) = tokio::join!(sql.inner.connection("probe"), listener.accept());
-        assert!(connected.is_ok(), "the client must have opened a channel");
-        drop(listener);
-        drop(incoming.unwrap());
-
-        let lookups = Arc::new(AtomicUsize::new(0));
-        let observed = lookups.clone();
-        let db = RemoteDatabase::new_mock(move |request| {
-            assert_eq!(request.url().path(), "/v1/jobs/describe");
-            observed.fetch_add(1, Ordering::SeqCst);
-            http::Response::builder()
-                .status(200)
-                .header(crate::remote::job::SQL_JOB_DETAILS_CAPABILITY, "1")
-                .body(r#"{"job_id":"saved","job_type":"cleanup","job_state":"DONE"}"#.to_owned())
-                .unwrap()
-        })
-        .with_sql_client(sql);
-        let result = db.open_job("saved").await;
-        if explicit_endpoint {
-            assert!(matches!(result, Err(Error::Sql { .. })));
-            assert_eq!(lookups.load(Ordering::SeqCst), 0);
-        } else {
-            assert_eq!(result.unwrap().status().await.unwrap(), "finished");
-            assert_eq!(lookups.load(Ordering::SeqCst), 2);
-        }
-    }
+async fn reopen_without_an_explicit_sql_endpoint_does_not_probe_a_derived_port() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut config = ClientConfig::default();
+    config.timeout_config.timeout = Some(Duration::from_secs(2));
+    let sql = SqlClient::new(
+        "test".into(),
+        None,
+        "key".into(),
+        Some(format!("http://127.0.0.1:{}", addr.port() - 1)),
+        None,
+        config,
+    );
+    let db = RemoteDatabase::new_mock(|request| {
+        assert_eq!(request.url().path(), "/v1/jobs/describe");
+        http::Response::builder()
+            .status(200)
+            .body(r#"{"job_id":"saved","job_type":"cleanup","job_state":"DONE"}"#.to_owned())
+            .unwrap()
+    })
+    .with_sql_client(sql);
+    let job = db.open_job("saved").await.unwrap();
+    assert_eq!(job.status().await.unwrap(), "finished");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
-async fn maintenance_sql_monitor_reopens_through_one_authorized_rest_lookup() {
+async fn reopened_jobs_stay_on_rest_when_flight_lacks_registry_support() {
     let service = TestSqlService {
         adaptive: true,
-        result: status_row(serde_json::json!({
-            "job_id":"j'1", "job_type":"cleanup","job_state":"DONE","lifecycle_state":"succeeded",
-            "result":{"old_versions":3}
-        })),
+        submission_errors: HashMap::from([(
+            "SHOW JOB STATUS 'saved' WITH DETAILS FORMAT JSON",
+            Status::unimplemented("detailed job status is unavailable"),
+        )]),
         ..Default::default()
     };
     let statements = service.statements.clone();
@@ -5213,17 +5209,15 @@ async fn maintenance_sql_monitor_reopens_through_one_authorized_rest_lookup() {
         http::Response::builder()
             .status(200)
             .header(crate::remote::job::SQL_JOB_DETAILS_CAPABILITY, "1")
-            .body(r#"{"job_id":"j'1","job_type":"cleanup","job_state":"IN_PROGRESS"}"#.to_owned())
+            .body(r#"{"job_id":"saved","job_type":"cleanup","job_state":"DONE"}"#.to_owned())
             .unwrap()
     })
     .with_sql_client(sql);
-    let job = db.open_job("j'1").await.unwrap();
+    let job = db.open_job("saved").await.unwrap();
     assert_eq!(job.status().await.unwrap(), "finished");
-    assert_eq!(lookups.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        statements.lock().unwrap().as_slice(),
-        ["SHOW JOB STATUS 'j''1' WITH DETAILS FORMAT JSON"]
-    );
+    job.wait().await.unwrap();
+    assert_eq!(lookups.load(Ordering::SeqCst), 3);
+    assert!(statements.lock().unwrap().is_empty());
     shutdown.send(()).unwrap();
 }
 

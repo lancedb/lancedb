@@ -84,23 +84,7 @@ struct SqlClientInner {
     client: Arc<OnceCell<SqlConnection>>,
     deadline: Option<tokio::time::Instant>,
     cancel_on_drop: bool,
-}
-
-pub(super) enum RegistryJobSupport {
-    NoFlight,
-    LegacyFlight,
-    Registry,
-}
-
-enum RegistryProbeError {
-    NoFlight,
-    Request(Error),
-}
-
-impl From<Error> for RegistryProbeError {
-    fn from(error: Error) -> Self {
-        Self::Request(error)
-    }
+    use_overall_timeout: bool,
 }
 
 struct SqlConnection {
@@ -240,6 +224,7 @@ impl SqlClient {
                 client: Arc::new(OnceCell::new()),
                 deadline: None,
                 cancel_on_drop: false,
+                use_overall_timeout: true,
             }),
             queries: Arc::new(QueryRegistry::new()),
         }
@@ -253,35 +238,27 @@ impl SqlClient {
         with_overall_timeout(self.inner.overall_timeout()?, operation, request).await
     }
 
-    /// Discover the server contract before looking up an opaque job ID. Only the
-    /// protocol version is cached; each description is authorized by the server.
-    pub(super) async fn registry_job_support(&self) -> Result<RegistryJobSupport> {
+    /// REST-only calls must never probe an address inferred from the HTTP port.
+    pub(super) fn has_explicit_endpoint(&self) -> bool {
+        self.inner.sql_host_override.is_some()
+    }
+
+    /// Only the protocol capability is cached. The server authorizes each lookup.
+    pub(super) async fn supports_registry_jobs(&self) -> Result<bool> {
         let request_id = Uuid::new_v4().to_string();
-        let connection = match self.inner.connection(&request_id).await {
-            Ok(connection) => connection,
-            // Older REST deployments have no Flight listener at the derived address.
-            Err(_) if self.inner.sql_host_override.is_none() => {
-                return Ok(RegistryJobSupport::NoFlight);
-            }
-            Err(error) => return Err(error),
-        };
-        let supported = connection
+        let connection = self.inner.connection(&request_id).await?;
+        connection
             .registry_job_details
             .get_or_try_init(|| self.probe_registry_job_details(connection, &request_id))
-            .await;
-        match supported {
-            Ok(true) => Ok(RegistryJobSupport::Registry),
-            Ok(false) => Ok(RegistryJobSupport::LegacyFlight),
-            Err(RegistryProbeError::NoFlight) => Ok(RegistryJobSupport::NoFlight),
-            Err(RegistryProbeError::Request(error)) => Err(error),
-        }
+            .await
+            .copied()
     }
 
     async fn probe_registry_job_details(
         &self,
         connection: &SqlConnection,
         request_id: &str,
-    ) -> std::result::Result<bool, RegistryProbeError> {
+    ) -> Result<bool> {
         let headers = self.inner.headers(&[], request_id).await?;
         let command = CommandGetSqlInfo { info: vec![] };
         let mut request = Request::new(FlightDescriptor::new_cmd(command.as_any().encode_to_vec()));
@@ -301,15 +278,7 @@ impl SqlClient {
                 .get("x-lancedb-sql-registry-job-details")
                 .is_some_and(|value| value == "1")),
             Err(status) if status.code() == tonic::Code::Unimplemented => Ok(false),
-            // The transport can finish opening the channel before HTTP/2 setup or
-            // reconnect fails. A derived address is only a discovery hint.
-            Err(status)
-                if self.inner.sql_host_override.is_none()
-                    && is_discovery_transport_failure(&status) =>
-            {
-                Err(RegistryProbeError::NoFlight)
-            }
-            Err(status) => Err(sql_status_error(request_id, &status).into()),
+            Err(status) => Err(sql_status_error(request_id, &status)),
         }
     }
 
@@ -374,13 +343,36 @@ impl SqlClient {
         request: ExecuteQueryRequest,
         materialized_view_job_handle: bool,
     ) -> Result<SubmittedQuery> {
-        self.execute_internal(request, materialized_view_job_handle, Some(&self.queries))
-            .await
+        self.execute_internal(
+            request,
+            materialized_view_job_handle,
+            Some(&self.queries),
+            Uuid::now_v7(),
+        )
+        .await
     }
 
-    /// Internal status queries have no public query handle to reopen.
-    pub(super) async fn execute_job_monitor(&self, request: ExecuteQueryRequest) -> Result<Query> {
-        Ok(self.execute_internal(request, false, None).await?.query)
+    /// One request deadline covers submission and reading the whole status row.
+    pub(super) async fn read_job_monitor(
+        &self,
+        request: ExecuteQueryRequest,
+    ) -> Result<(String, Option<receipt::ReceiptRow>)> {
+        let query_id = Uuid::now_v7();
+        let read = async {
+            let query = self
+                .execute_internal(request, false, None, query_id)
+                .await?
+                .query;
+            receipt::ReceiptRow::read(&query).await
+        };
+        let request_id = query_id.to_string();
+        let row = match self.inner.overall_timeout()? {
+            Some(timeout) => tokio::time::timeout(timeout, read)
+                .await
+                .map_err(|_| sql_read_timeout(&request_id, "SQL job status request timed out"))??,
+            None => read.await?,
+        };
+        Ok((request_id, row))
     }
 
     async fn execute_internal(
@@ -388,6 +380,7 @@ impl SqlClient {
         request: ExecuteQueryRequest,
         materialized_view_job_handle: bool,
         registry: Option<&QueryRegistry>,
+        query_id: Uuid,
     ) -> Result<SubmittedQuery> {
         let mut client = self.inner.as_ref().clone();
         client.deadline = request
@@ -407,6 +400,8 @@ impl SqlClient {
             })
             .transpose()?;
         client.cancel_on_drop = request.options.cancel_on_drop;
+        // The internal status reader owns the whole-request deadline.
+        client.use_overall_timeout = registry.is_some();
         if let Some(read_timeout) = request.options.read_timeout {
             client.client_config.timeout_config.read_timeout = Some(read_timeout);
         }
@@ -414,7 +409,6 @@ impl SqlClient {
         let timeout = client.execution_timeout()?;
         with_overall_timeout(timeout, "SQL query submission", async {
             validate_namespace_path(&request.default_namespace_path)?;
-            let query_id = Uuid::now_v7();
             let opened = StreamingQuery::open(
                 client.clone(),
                 query_id.to_string(),
@@ -560,7 +554,8 @@ impl SqlClientInner {
             Some(deadline) => Ok(Some(
                 deadline.saturating_duration_since(tokio::time::Instant::now()),
             )),
-            None => self.overall_timeout(),
+            None if self.use_overall_timeout => self.overall_timeout(),
+            None => Ok(None),
         }
     }
 
@@ -1948,19 +1943,6 @@ fn endpoint_uri(scheme: &str, host: &str, port: u16) -> String {
     } else {
         format!("{scheme}://{host}:{port}")
     }
-}
-
-fn is_discovery_transport_failure(status: &tonic::Status) -> bool {
-    matches!(
-        status.code(),
-        tonic::Code::Cancelled
-            | tonic::Code::Unavailable
-            | tonic::Code::Unknown
-            | tonic::Code::Internal
-    ) && std::error::Error::source(status).is_some_and(|source| {
-        !std::iter::successors(Some(source), |error| error.source())
-            .any(|error| error.is::<tonic::TimeoutExpired>())
-    })
 }
 
 async fn connect_channel(

@@ -1609,6 +1609,10 @@ class DBConnection(EnforceOverrides):
         """Open a server-side job by id, returning a handle with its record
         already populated.
 
+        Enterprise connections use SQL to reopen jobs when their
+        ``sql_host_override`` advertises registry lookup support. Other
+        connections reopen through REST.
+
         The returned [Job][lancedb.job.Job] answers for its own state,
         specification, result, failure and event history, so there is no
         separate connection-level call for any of them.

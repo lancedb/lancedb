@@ -1390,6 +1390,10 @@ impl Connection {
     /// server has no such job, the way [`Connection::open_table`] does for a
     /// missing table.
     ///
+    /// Enterprise connections use Flight SQL for reopening when an explicitly
+    /// configured SQL endpoint advertises registry lookup support. Other
+    /// connections reopen through REST.
+    ///
     /// This is the one way in: the returned [`crate::job::Job`] answers for
     /// its own state, specification, result, failure and event history, so
     /// there is no separate connection-level call for any of them.
