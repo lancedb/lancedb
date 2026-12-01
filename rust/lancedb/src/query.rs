@@ -1253,9 +1253,10 @@ impl Query {
 
     fn candidate_request(&self) -> AnyQuery {
         let mut request = self.request.clone();
-        if request.full_text_search.is_some() {
-            // The SDK applies the reranker after reading the candidates,
-            // including when the namespace service runs the search.
+        if self.single_search_rerank().is_some() {
+            // The SDK reranks these candidates after backend dispatch. Rerankers
+            // can use input rank to compute relevance, so preserve it here.
+            request.ordered_results = true;
             request.reranker = None;
         }
         AnyQuery::Query(request)

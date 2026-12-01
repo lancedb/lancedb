@@ -95,7 +95,7 @@ uses an exhaustive scan; the indexing section explains how to search larger tabl
 </Accordion>
 
 To process every selected neighbor in any order, use
-`table.search(vector).limit(100).ordered_results(False)` in Python, or
+`table.search(vector).limit(100).ordered_results(False)` in Python, `.ordered_results(false)` in Rust, or
 `.orderedResults(false)` in TypeScript. The distance calculation and candidate
 selection follow the same rules as the default ranked query. An explicit
 `order_by` still applies. The result order can vary across executions.

@@ -27,7 +27,7 @@ You can also combine keyword matches with vector similarity using
 
 To process every selected match in any order, use
 `table.search("road", query_type="fts").limit(100).ordered_results(False)`
-in Python, or `.orderedResults(false)` in TypeScript. BM25 scores and top-k
+in Python, `.ordered_results(false)` in Rust, or `.orderedResults(false)` in TypeScript. BM25 scores and top-k
 selection follow the same rules as the default ranked query. The engine may
 still return ranked rows. Explicit sort keys and hybrid reranking take precedence.
 
