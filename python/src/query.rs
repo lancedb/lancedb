@@ -67,6 +67,23 @@ fn analyze_plan_options(distributed_metrics: Option<&str>) -> PyResult<QueryExec
     Ok(options)
 }
 
+fn validate_wand_factor(wand_factor: Option<f32>) -> PyResult<Option<f32>> {
+    if let Some(value) = wand_factor {
+        if !value.is_finite() || value < 0.0 {
+            return Err(PyValueError::new_err(
+                "wand_factor must be finite and non-negative",
+            ));
+        }
+        if value != 1.0 {
+            return Err(PyValueError::new_err(format!(
+                "wand_factor must be None or 1.0 (got {value}); non-default factors are currently unsupported",
+            )));
+        }
+    }
+
+    Ok(wand_factor)
+}
+
 fn execute_to_reader_sync<Q>(
     py: Python<'_>,
     query: Q,
@@ -390,6 +407,7 @@ pub struct PyQueryRequest {
     pub preserve_order: Option<bool>,
     pub filter: Option<PyQueryFilter>,
     pub full_text_search: Option<PyLanceDB<FtsQuery>>,
+    pub wand_factor: Option<f32>,
     pub select: PySelect,
     pub select_source_columns: Option<HashMap<String, String>>,
     pub fast_search: Option<bool>,
@@ -412,6 +430,7 @@ pub struct PyQueryRequest {
     pub norm: Option<String>,
     pub order_by: Option<Vec<PyColumnOrdering>>,
     pub scan_in_order: Option<bool>,
+    pub ordered_results: bool,
 }
 
 impl From<AnyQuery> for PyQueryRequest {
@@ -426,7 +445,12 @@ impl From<AnyQuery> for PyQueryRequest {
                 filter: query_request.filter.map(PyQueryFilter),
                 full_text_search: query_request
                     .full_text_search
-                    .map(|fts| PyLanceDB(fts.query)),
+                    .as_ref()
+                    .map(|fts| PyLanceDB(fts.query.clone())),
+                wand_factor: query_request
+                    .full_text_search
+                    .as_ref()
+                    .and_then(|fts| fts.wand_factor),
                 select_source_columns: PySelect::source_columns(&query_request.select),
                 select: PySelect(query_request.select),
                 fast_search: Some(query_request.fast_search),
@@ -451,6 +475,7 @@ impl From<AnyQuery> for PyQueryRequest {
                     .order_by
                     .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
                 scan_in_order: query_request.scan_in_order,
+                ordered_results: query_request.ordered_results,
             },
             AnyQuery::VectorQuery(vector_query) => Self {
                 limit: vector_query.base.limit,
@@ -459,7 +484,16 @@ impl From<AnyQuery> for PyQueryRequest {
                 take_row_ids: vector_query.base.take_row_ids,
                 preserve_order: vector_query.base.preserve_order.then_some(true),
                 filter: vector_query.base.filter.map(PyQueryFilter),
-                full_text_search: None,
+                full_text_search: vector_query
+                    .base
+                    .full_text_search
+                    .as_ref()
+                    .map(|fts| PyLanceDB(fts.query.clone())),
+                wand_factor: vector_query
+                    .base
+                    .full_text_search
+                    .as_ref()
+                    .and_then(|fts| fts.wand_factor),
                 select_source_columns: PySelect::source_columns(&vector_query.base.select),
                 select: PySelect(vector_query.base.select),
                 fast_search: Some(vector_query.base.fast_search),
@@ -485,6 +519,7 @@ impl From<AnyQuery> for PyQueryRequest {
                     .order_by
                     .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
                 scan_in_order: vector_query.base.scan_in_order,
+                ordered_results: vector_query.base.ordered_results,
             },
         }
     }
@@ -637,7 +672,12 @@ impl Query {
                 "Query text is required for nearest_to_text",
             ))?;
 
-        let query = if let Ok(query_text) = fts_query.cast::<PyString>() {
+        let wand_factor = query
+            .get_item("wand_factor")?
+            .map(|wf| wf.extract::<f32>())
+            .transpose()?;
+
+        let mut query = if let Ok(query_text) = fts_query.cast::<PyString>() {
             let mut query_text = query_text.to_string();
             let columns = query
                 .get_item("columns")?
@@ -689,6 +729,10 @@ impl Query {
             let query = fts_query.extract::<PyLanceDB<FtsQuery>>()?;
             FullTextSearchQuery::new_query(query.0)
         };
+
+        if let Some(wf) = validate_wand_factor(wand_factor)? {
+            query.wand_factor = Some(wf);
+        }
 
         Ok(FTSQuery {
             inner: self.inner.clone(),
@@ -919,8 +963,25 @@ pub struct FTSQuery {
     fts_query: FullTextSearchQuery,
 }
 
+impl FTSQuery {
+    fn fts_query_for_execution(&self) -> FullTextSearchQuery {
+        let mut fts_query = self.fts_query.clone();
+        // Normalize the default WAND factor for execution so explicit 1.0
+        // follows the same execution path as None, without mutating the
+        // original query configuration.
+        if fts_query.wand_factor == Some(1.0) {
+            fts_query.wand_factor = None;
+        }
+        fts_query
+    }
+}
+
 #[pymethods]
 impl FTSQuery {
+    pub fn ordered_results(&mut self, ordered: bool) {
+        self.inner = self.inner.clone().ordered_results(ordered);
+    }
+
     pub fn r#where(&mut self, predicate: String) {
         self.inner = self.inner.clone().only_if(predicate);
     }
@@ -992,7 +1053,7 @@ impl FTSQuery {
         let inner = self_
             .inner
             .clone()
-            .full_text_search(self_.fts_query.clone());
+            .full_text_search(self_.fts_query_for_execution());
 
         future_into_py(self_.py(), async move {
             let mut opts = QueryExecutionOptions::default();
@@ -1023,7 +1084,7 @@ impl FTSQuery {
             self_
                 .inner
                 .clone()
-                .full_text_search(self_.fts_query.clone()),
+                .full_text_search(self_.fts_query_for_execution()),
             max_batch_length,
             timeout,
         )
@@ -1040,17 +1101,17 @@ impl FTSQuery {
             self_
                 .inner
                 .clone()
-                .full_text_search(self_.fts_query.clone()),
+                .full_text_search(self_.fts_query_for_execution()),
             max_batch_length,
             timeout,
         )
     }
 
     pub fn count_rows(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
-        let mut inner = self_
-            .inner
-            .clone()
-            .full_text_search(self_.fts_query.clone());
+        let mut fts_query = self_.fts_query.clone();
+        fts_query.wand_factor = None;
+
+        let mut inner = self_.inner.clone().full_text_search(fts_query);
         let request = inner.mut_query();
         request.limit = None;
         request.offset = None;
@@ -1080,7 +1141,7 @@ impl FTSQuery {
         let inner = self_
             .inner
             .clone()
-            .full_text_search(self_.fts_query.clone());
+            .full_text_search(self_.fts_query_for_execution());
         future_into_py(self_.py(), async move {
             inner
                 .explain_plan(verbose)
@@ -1097,7 +1158,7 @@ impl FTSQuery {
         let inner = self_
             .inner
             .clone()
-            .full_text_search(self_.fts_query.clone());
+            .full_text_search(self_.fts_query_for_execution());
         let options = analyze_plan_options(distributed_metrics.as_deref())?;
         future_into_py(self_.py(), async move {
             inner
@@ -1109,6 +1170,15 @@ impl FTSQuery {
 
     pub fn get_query(&self) -> String {
         self.fts_query.query.query().clone()
+    }
+
+    pub fn wand_factor(&mut self, wand_factor: Option<f32>) -> PyResult<()> {
+        self.fts_query.wand_factor = validate_wand_factor(wand_factor)?;
+        Ok(())
+    }
+
+    pub fn get_wand_factor(&self) -> Option<f32> {
+        self.fts_query.wand_factor
     }
 
     pub fn to_query_request(&self) -> PyQueryRequest {
@@ -1126,6 +1196,10 @@ pub struct VectorQuery {
 
 #[pymethods]
 impl VectorQuery {
+    pub fn ordered_results(&mut self, ordered: bool) {
+        self.inner = self.inner.clone().ordered_results(ordered);
+    }
+
     pub fn r#where(&mut self, predicate: String) {
         self.inner = self.inner.clone().only_if(predicate);
     }
@@ -1467,13 +1541,13 @@ impl HybridQuery {
 
     pub fn to_vector_query(&mut self) -> PyResult<VectorQuery> {
         Ok(VectorQuery {
-            inner: self.inner_vec.inner.clone(),
+            inner: self.inner_vec.inner.clone().ordered_results(true),
         })
     }
 
     pub fn to_fts_query(&mut self) -> PyResult<FTSQuery> {
         Ok(FTSQuery {
-            inner: self.inner_fts.inner.clone(),
+            inner: self.inner_fts.inner.clone().ordered_results(true),
             fts_query: self.inner_fts.fts_query.clone(),
         })
     }
@@ -1488,6 +1562,16 @@ impl HybridQuery {
 
     pub fn get_with_row_id(&mut self) -> bool {
         self.inner_fts.inner.current_request().with_row_id
+    }
+
+    pub fn wand_factor(&mut self, wand_factor: Option<f32>) -> PyResult<()> {
+        let validated = validate_wand_factor(wand_factor)?;
+        self.inner_fts.wand_factor(validated)?;
+        Ok(())
+    }
+
+    pub fn get_wand_factor(&self) -> Option<f32> {
+        self.inner_fts.get_wand_factor()
     }
 
     pub fn to_query_request(&self) -> PyQueryRequest {
@@ -1509,6 +1593,23 @@ impl HybridQuery {
     }
 }
 
+/// Share a fresh eligibility plan without changing Python's reranking path.
+#[pyfunction]
+pub fn _share_hybrid_subquery_filter(
+    py: Python<'_>,
+    mut fts: FTSQuery,
+    mut vector: VectorQuery,
+) -> PyResult<Bound<'_, PyAny>> {
+    future_into_py(py, async move {
+        vector
+            .inner
+            .share_subquery_filter_with(&mut fts.inner)
+            .await
+            .infer_error()?;
+        Ok((fts, vector))
+    })
+}
+
 /// Convert a Python FTS query to JSON string
 #[pyfunction]
 pub fn fts_query_to_json(query_obj: &Bound<'_, PyAny>) -> PyResult<String> {
@@ -1519,4 +1620,21 @@ pub fn fts_query_to_json(query_obj: &Bound<'_, PyAny>) -> PyResult<String> {
             e
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_count_rows_cloned_fts_query_clears_wand_factor() {
+        let mut original_fts_query = FullTextSearchQuery::new("machine learning".to_string());
+        original_fts_query.wand_factor = Some(0.8);
+
+        let mut count_fts_query = original_fts_query.clone();
+        count_fts_query.wand_factor = None;
+
+        assert_eq!(original_fts_query.wand_factor, Some(0.8));
+        assert_eq!(count_fts_query.wand_factor, None);
+    }
 }
