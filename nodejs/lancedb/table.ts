@@ -43,6 +43,7 @@ import {
   toNativeBlobDescriptor,
 } from "./blob";
 import { EmbeddingFunctionConfig, getRegistry } from "./embedding/registry";
+import { bindErrorTranslator } from "./errors";
 import {
   type FunctionErrorRowsOptions,
   type FunctionFailedRow,
@@ -82,11 +83,92 @@ import {
   RefreshColumnResult,
   RefreshMaterializedViewResult,
   TableStatistics,
+  TagContents,
   Tags,
   UpdateFieldMetadataResult,
   UpdateResult,
   Table as _NativeTable,
 } from "./native";
+
+/**
+ * Copies accessor properties from a napi-rs class prototype onto an instance
+ * as own enumerable properties, reusing the same getters and setters. napi-rs
+ * exposes class fields as prototype accessors, which are invisible to
+ * `Object.keys`, object spread and `JSON.stringify`; promoting them to own
+ * properties keeps the class (and `instanceof`) intact while making returned
+ * values serializable.
+ */
+function exposeOwnAccessors<T extends object>(instance: T, keys: string[]): T {
+  const proto = Object.getPrototypeOf(instance);
+  for (const key of keys) {
+    if (Object.prototype.hasOwnProperty.call(instance, key)) continue;
+    const desc = Object.getOwnPropertyDescriptor(proto, key);
+    if (
+      desc !== undefined &&
+      (desc.get !== undefined || desc.set !== undefined)
+    ) {
+      Object.defineProperty(instance, key, {
+        get: desc.get,
+        set: desc.set,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+  }
+  return instance;
+}
+
+// `Tags` is a native napi-rs class returned directly from `Table.tags()`.
+// Post-process `list()` results so each `TagContents` instance carries
+// `version` and `manifestSize` as own enumerable properties.
+const nativeTagsList = Tags.prototype.list;
+Tags.prototype.list = async function (
+  this: Tags,
+): Promise<Record<string, TagContents>> {
+  const tags = await nativeTagsList.call(this);
+  for (const contents of Object.values(tags)) {
+    exposeOwnAccessors(contents, ["version", "manifestSize"]);
+  }
+  return tags;
+};
+
+// Validate tag versions before N-API can silently truncate or wrap them.
+const nativeTagsCreate = Tags.prototype.create;
+Tags.prototype.create = async function (
+  this: Tags,
+  tag: string,
+  version?: number | null,
+): Promise<void> {
+  // An omitted or null version tags the version this handle currently
+  // shows; only a provided version needs validation.
+  if (version !== undefined && version !== null) {
+    validateNonNegativeInteger(version, "version");
+  }
+  return nativeTagsCreate.call(this, tag, version);
+};
+
+const nativeTagsUpdate = Tags.prototype.update;
+Tags.prototype.update = async function (
+  this: Tags,
+  tag: string,
+  version: number,
+): Promise<void> {
+  validateNonNegativeInteger(version, "version");
+  return nativeTagsUpdate.call(this, tag, version);
+};
+
+/**
+ * Validates `numBuckets` for a bucket RTE write spec before it crosses
+ * N-API: the native side requires an integer in [1, 1024].
+ */
+function validateNumBuckets(numBuckets: number | undefined): void {
+  if (
+    numBuckets !== undefined &&
+    !(Number.isSafeInteger(numBuckets) && numBuckets >= 1 && numBuckets <= 1024)
+  ) {
+    throw new Error("numBuckets must be an integer between 1 and 1024");
+  }
+}
 import {
   AutoQuery,
   FullTextQuery,
@@ -154,8 +236,9 @@ export interface AddDataOptions {
    * asynchronously to the JS event loop and never block the write — a slow
    * callback will queue events rather than back-pressure the writer.
    *
-   * Errors thrown from the callback are logged with `console.warn` and
-   * swallowed — they do not abort the write.
+   * If a callback throws or returns a rejected promise, the error is logged
+   * with `console.warn`. The write neither awaits the callback nor fails
+   * because of it.
    *
    * @example
    * ```ts
@@ -554,8 +637,9 @@ export abstract class Table {
    * Indices on scalar columns will speed up filtering (in both
    * vector and non-vector searches)
    *
-   * We currently don't support custom named indexes.
-   * The index name will always be `${column}_idx`.
+   * The index name defaults to `${column}_idx`. Set {@link IndexOptions.name}
+   * to use a custom name.
+   * See {@link IndexOptions.name} for legacy-name cleanup guidance.
    *
    * On LanceDB Embedded tables the index is built before the returned promise
    * resolves. On LanceDB Enterprise tables it resolves once the build is
@@ -1425,6 +1509,12 @@ export abstract class Table {
    *
    * Calling this method will set the table into time-travel mode. If you
    * wish to return to standard mode, call `checkoutLatest`.
+   *
+   * In LanceDB Embedded, a tag can select a read-only snapshot on another branch.
+   * `checkoutLatest()` returns to this handle's original branch. Restoring a
+   * snapshot from another branch is rejected before writing. Use
+   * {@link Branches.checkout} to open that branch before restoring its tag.
+   *
    * @param {number | string} version The version to checkout, could be version number or tag
    * @example
    * ```typescript
@@ -1482,15 +1572,18 @@ export abstract class Table {
   abstract branches(): Promise<Branches>;
 
   /**
-   * The branch this table handle is scoped to, or `null` for the main branch.
+   * The branch of the visible snapshot, or `null` for the main branch.
    *
-   * A handle returned by {@link Branches.create} or {@link Branches.checkout}
-   * reports the branch it targets; a handle opened normally reports `null`.
+   * During Embedded tag time travel, this can differ from the handle's original
+   * branch, which `checkoutLatest()` returns to.
    */
   abstract currentBranch(): string | null;
 
   /**
    * Restore the table to the currently checked out version
+   *
+   * LanceDB Embedded rejects a snapshot on another branch before writing.
+   * Open that branch with {@link Branches.checkout} before restoring its tag.
    *
    * This operation will fail if checkout has not been called previously
    *
@@ -1614,6 +1707,9 @@ export abstract class Table {
   /**
    * List all indices that have been created with {@link Table.createIndex}
    *
+   * On older Enterprise servers, this method omits indices named `.`, `..` or
+   * the empty string because their statistics cannot be requested safely.
+   *
    * On LanceDB Enterprise tables, an index whose build hasn't finished may be
    * missing (vector indices) or listed with 0 indexed rows (scalar and FTS
    * indices), and `numUnindexedRows` may be undefined. Use
@@ -1703,7 +1799,7 @@ export class LocalTable extends Table {
 
   constructor(inner: _NativeTable) {
     super();
-    this.inner = inner;
+    this.inner = bindErrorTranslator(inner);
   }
   get name(): string {
     return this.inner.name;
@@ -1753,12 +1849,18 @@ export class LocalTable extends Table {
     // unhandled exception (the callback fires from a napi threadsafe
     // function — exceptions there crash the process).
     const userProgress = options?.progress;
+    const reportProgressError = (error: unknown) => {
+      console.warn("Table.add progress callback threw:", error);
+    };
     const progress = userProgress
       ? (p: WriteProgress) => {
           try {
-            userProgress(p);
+            const result = userProgress(p);
+            if (result !== undefined) {
+              void Promise.resolve(result).catch(reportProgressError);
+            }
           } catch (e) {
-            console.warn("Table.add progress callback threw:", e);
+            reportProgressError(e);
           }
         }
       : undefined;
@@ -2061,9 +2163,9 @@ export class LocalTable extends Table {
 
   vectorSearch(vector: IntoVector | MultiVector): VectorQuery {
     if (isMultiVector(vector)) {
-      const query = this.query().nearestTo(vector[0]);
+      let query = this.query().nearestTo(vector[0]);
       for (const v of vector.slice(1)) {
-        query.addQueryVector(v);
+        query = query.addQueryVector(v);
       }
       return query;
     }
@@ -2285,6 +2387,11 @@ export class LocalTable extends Table {
   }
 
   async enableRTE(spec: RTEWriteSpec): Promise<void> {
+    // Only the bucket write spec uses numBuckets; identity and unsharded
+    // specs ignore it.
+    if (spec.specType === "bucket") {
+      validateNumBuckets(spec.numBuckets);
+    }
     return await this.inner.enableRTE(spec);
   }
 
@@ -2345,6 +2452,7 @@ export class LocalTable extends Table {
     if (typeof version === "string") {
       return this.inner.checkoutTag(version);
     }
+    validateNonNegativeInteger(version, "version");
     return this.inner.checkout(version);
   }
 
@@ -2878,7 +2986,7 @@ export class Branches {
    * @hidden
    */
   constructor(inner: NativeBranches) {
-    this.#inner = inner;
+    this.#inner = bindErrorTranslator(inner);
   }
 
   /** List all branches, mapping name to branch metadata. */
@@ -2935,6 +3043,7 @@ export class Branches {
         ),
       );
     }
+    validateNonNegativeInteger(fromVersion ?? undefined, "fromVersion");
     return new LocalTable(
       await this.#inner.create(name, fromRefOrOptions, fromVersion),
     );
@@ -2948,6 +3057,7 @@ export class Branches {
    * latest and stays writable.
    */
   async checkout(name: string, version?: number): Promise<Table> {
+    validateNonNegativeInteger(version ?? undefined, "version");
     return new LocalTable(await this.#inner.checkout(name, version));
   }
 

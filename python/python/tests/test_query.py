@@ -1676,6 +1676,16 @@ async def test_multivector_async(multivec_table_async: AsyncTable):
         await multivec_table_async.query().nearest_to([[1, 2], [1, 2, 3]]).to_arrow()
 
 
+def test_plain_scan_limit_zero_preserves_projection_without_returning_rows(mem_db):
+    table = mem_db.create_table("plain_limit", [{"id": 1, "text": "one"}])
+    query = table.search().select(["id"])
+    empty = pa.table({"id": pa.array([], pa.int64())})
+
+    assert query.limit(0).to_arrow().equals(empty)
+    assert query.to_batches().read_all().equals(empty)
+    assert query.limit(None).to_list() == [{"id": 1}]
+
+
 def test_vector_query_with_no_limit(table):
     with pytest.raises(ValueError):
         LanceVectorQueryBuilder(table, [0, 0], "vector").limit(0).select(
