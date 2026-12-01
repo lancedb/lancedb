@@ -144,6 +144,10 @@ def _should_push_down_query_table(
 
 def _requires_local_namespace_execution(query: Query) -> bool:
     # The namespace QueryTable request does not support these query options.
+    _fts_wand = (
+        query.full_text_query.wand_factor if query.full_text_query is not None else None
+    )
+    _fts_forces_local = _fts_wand is not None and _fts_wand != 1.0
     return (
         (isinstance(query.filter, str) and _uses_sql_subquery_filter(query.filter))
         or query.take_offsets is not None
@@ -161,6 +165,12 @@ def _requires_local_namespace_execution(query: Query) -> bool:
             and query.fast_search is True
             and query.vector is None
         )
+        # Namespace QueryTable cannot represent non-default wand_factor values.
+        # wand_factor=1.0 is equivalent to None and remains eligible for pushdown.
+        or _fts_forces_local
+        # A hybrid vector subquery carries this sentinel when its FTS sibling
+        # requires local execution, ensuring both legs use the same snapshot.
+        or query._force_local_namespace
     )
 
 
@@ -7447,7 +7457,10 @@ def _infer_target_schema(
 
         if _name_suggests_vector_column(field.name) and is_list_type:
             if peeked is None:
-                peeked, reader = peek_reader(reader)
+                try:
+                    peeked, reader = peek_reader(reader)
+                except StopIteration:
+                    return schema, reader
             # Use the most common length of the list as the dimensions
             dim = _modal_list_size(peeked.column(i))
 
@@ -9029,6 +9042,11 @@ class AsyncTable:
                 query.full_text_query.columns,
                 operator=query.full_text_query.operator,
             )
+            if getattr(query.full_text_query, "wand_factor", None) is not None:
+                async_query = async_query.wand_factor(query.full_text_query.wand_factor)
+
+        if getattr(query, "_force_local_namespace", False):
+            async_query._force_local_namespace = True
 
         return async_query
 

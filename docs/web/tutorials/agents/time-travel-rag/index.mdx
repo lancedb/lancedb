@@ -42,8 +42,7 @@ To make this use case realistic, we'll use a perfect real-world dataset: The U.S
 
 It contains all new rules, proposed rules, and notices from federal agencies. It is the canonical source for regulatory changes, and it's updated every business day. It even has a public API, allowing us to simulate the real-time ingestion of new documents.
 
-An example output of the workflow defined in main.py
-is shown below.
+An excerpt from the output of `main.py` follows.
 
 <CodeGroup>
 ```bash main.py expandable icon="terminal"
@@ -178,6 +177,10 @@ Protection (CIP) (Update for CIP-012-1 to version CIP-012-02) Cyber Security--Co
 Control Centers. The 60-day notice comment period ended on July 23, 2024, with no comments received.
 --------------------------------------
 
-✅ A/B test complete. Notice the difference in relevance (distance score) between models. This showcases how LanceDB enables [experimentation with different embedding models](/docs/embeddings/) without disrupting production systems.
 ```
 </CodeGroup>
+
+The two [embedding models](/embedding) return different top documents.
+Each distance is measured in its model's embedding space. To compare retrieval
+quality, run the same queries against both tables and evaluate the ranked
+results against a shared set of relevance judgments.
