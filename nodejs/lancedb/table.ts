@@ -62,7 +62,6 @@ import {
   AddColumnsSql,
   AddResult,
   AlterColumnsResult,
-  BranchContents,
   DeleteResult,
   DropColumnsResult,
   FunctionErrors,
@@ -74,6 +73,7 @@ import {
   IndexStatistics,
   JobFailureInfo,
   RecordBatchIterator as NativeBatchIterator,
+  BranchContents as NativeBranchContents,
   Branches as NativeBranches,
   DeltaRef as NativeDeltaRef,
   TableDelta as NativeTableDelta,
@@ -2973,6 +2973,41 @@ class TableDeltaReaderImpl implements TableDeltaReader {
 }
 
 /**
+ * Contents of a table branch.
+ *
+ * This is the shape released in 0.41.0. Newer fields exposed by
+ * {@link Branches.list} are declared on {@link ListedBranchContents} so that
+ * values and interfaces written against the released shape remain assignable.
+ */
+export interface BranchContents {
+  /** Branch this branch was forked from. Absent for direct forks of `main`. */
+  parentBranch?: string;
+  /** Version on the parent branch this branch was forked from. */
+  parentVersion: number;
+  /** Size in bytes of the branch's manifest file. */
+  manifestSize: number;
+}
+
+/**
+ * Branch contents as returned by {@link Branches.list}, with the newer
+ * `createAt` and `metadata` fields guaranteed to be present.
+ */
+export interface ListedBranchContents extends BranchContents {
+  /** Branch creation time in Unix seconds. */
+  createAt: number;
+  /** Application-defined string metadata. */
+  metadata: Record<string, string>;
+}
+
+/**
+ * Runtime class of the branch contents returned by {@link Branches.list}.
+ * Returned instances pass `instanceof BranchContents` checks.
+ */
+export const BranchContents: (new () => BranchContents) & {
+  prototype: BranchContents;
+} = NativeBranchContents;
+
+/**
  * Branch manager for a {@link Table}.
  *
  * Unlike tags, `create` and `checkout` return a new {@link Table} handle scoped
@@ -2989,9 +3024,24 @@ export class Branches {
     this.#inner = bindErrorTranslator(inner);
   }
 
-  /** List all branches, mapping name to branch metadata. */
-  async list(): Promise<Record<string, BranchContents>> {
-    return await this.#inner.list();
+  /**
+   * List all branches, mapping name to branch metadata.
+   *
+   * Every entry always carries `createAt` (the branch creation time in Unix
+   * seconds) and `metadata` (a string map), in addition to the fork source.
+   */
+  async list(): Promise<Record<string, ListedBranchContents>> {
+    const branches = await this.#inner.list();
+    for (const contents of Object.values(branches)) {
+      exposeOwnAccessors(contents, [
+        "parentBranch",
+        "parentVersion",
+        "createAt",
+        "manifestSize",
+        "metadata",
+      ]);
+    }
+    return branches;
   }
 
   /**

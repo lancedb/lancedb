@@ -23,7 +23,6 @@
 - [BlobFile](classes/BlobFile.md)
 - [BooleanQuery](classes/BooleanQuery.md)
 - [BoostQuery](classes/BoostQuery.md)
-- [BranchContents](classes/BranchContents.md)
 - [Branches](classes/Branches.md)
 - [Catalog](classes/Catalog.md)
 - [ColumnAlreadyExistsError](classes/ColumnAlreadyExistsError.md)
@@ -100,6 +99,7 @@
 - [BloomFilterOptions](interfaces/BloomFilterOptions.md)
 - [BranchColumnChange](interfaces/BranchColumnChange.md)
 - [BranchColumnSummary](interfaces/BranchColumnSummary.md)
+- [BranchContents](interfaces/BranchContents.md)
 - [BranchDiff](interfaces/BranchDiff.md)
 - [BranchIndexSummary](interfaces/BranchIndexSummary.md)
 - [BranchRowCountSummary](interfaces/BranchRowCountSummary.md)
@@ -171,6 +171,7 @@
 - [JobProgress](interfaces/JobProgress.md)
 - [JobWaitOptions](interfaces/JobWaitOptions.md)
 - [LanceErrorOptions](interfaces/LanceErrorOptions.md)
+- [ListedBranchContents](interfaces/ListedBranchContents.md)
 - [ListingOptions](interfaces/ListingOptions.md)
 - [MaterializedViewDefinition](interfaces/MaterializedViewDefinition.md)
 - [MemtableStats](interfaces/MemtableStats.md)
@@ -258,6 +259,10 @@
 - [SchemaLike](type-aliases/SchemaLike.md)
 - [TableLike](type-aliases/TableLike.md)
 - [TokenizeTableOptions](type-aliases/TokenizeTableOptions.md)
+
+## Variables
+
+- [BranchContents](variables/BranchContents.md)
 
 ## Functions
 
