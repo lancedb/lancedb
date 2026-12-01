@@ -18,9 +18,10 @@ use lance_core::ROW_ID;
 use crate::{
     Error, Result,
     arrow::{SendableRecordBatchStream, SimpleRecordBatchStream},
-    dataloader::{
-        permutation::shuffle::{Shuffler, ShufflerConfig},
-        permutation::util::{TemporaryDirectory, non_crypto_rng},
+    dataloader::permutation::{
+        shuffle::{Shuffler, ShufflerConfig},
+        timing::StageTimer,
+        util::{TemporaryDirectory, non_crypto_rng},
     },
     query::{Query, QueryBase, Select},
 };
@@ -515,53 +516,74 @@ impl Splitter {
         source: SendableRecordBatchStream,
         num_rows: u64,
     ) -> Result<SendableRecordBatchStream> {
+        self.apply_with_timings(
+            source,
+            num_rows,
+            &StageTimer::default(),
+            &StageTimer::default(),
+        )
+        .await
+    }
+
+    pub(super) async fn apply_with_timings(
+        &self,
+        source: SendableRecordBatchStream,
+        num_rows: u64,
+        split: &StageTimer,
+        shuffle: &StageTimer,
+    ) -> Result<SendableRecordBatchStream> {
         self.strategy.validate(num_rows)?;
 
-        match &self.strategy {
-            // For consistency, even if no-split, we still give a split id column of all 0s
-            SplitStrategy::NoSplit => {
-                self.apply_sequential(source, num_rows, &SplitSizes::Counts(vec![num_rows]))
-                    .await
-            }
-            SplitStrategy::Random {
-                seed,
-                sizes,
-                clump_size,
-            } => {
-                let shuffler = Shuffler::new(ShufflerConfig {
-                    seed: *seed,
-                    // In this case we are only shuffling row ids so we can use a large max_rows_per_file
-                    max_rows_per_file: 10 * 1024 * 1024,
-                    temp_dir: self.temp_dir.clone(),
-                    clump_size: *clump_size,
-                });
+        let source = if let SplitStrategy::Random {
+            seed, clump_size, ..
+        } = &self.strategy
+        {
+            let shuffler = Shuffler::new(ShufflerConfig {
+                seed: *seed,
+                // Only row IDs are shuffled here, so a larger file size is practical.
+                max_rows_per_file: 10 * 1024 * 1024,
+                temp_dir: self.temp_dir.clone(),
+                clump_size: *clump_size,
+            });
+            shuffle
+                .transform(source, |input| shuffler.shuffle(input, num_rows))
+                .await?
+        } else {
+            source
+        };
 
-                let shuffled = shuffler.shuffle(source, num_rows).await?;
-
-                self.apply_sequential(shuffled, num_rows, sizes).await
-            }
-            SplitStrategy::Sequential { sizes } => {
-                self.apply_sequential(source, num_rows, sizes).await
-            }
-            // Nothing to do, split is calculated in projection
-            SplitStrategy::Calculated { .. } => Ok(source),
-            SplitStrategy::Hash {
-                split_weights,
-                discard_weight,
-                ..
-            } => {
-                self.apply_hash(source, split_weights, *discard_weight)
-                    .await
-            }
-            SplitStrategy::Bootstrap {
-                num_samples,
-                sizes,
-                seed,
-            } => {
-                self.apply_bootstrap(source, *num_samples, sizes, *seed)
-                    .await
-            }
-        }
+        split
+            .transform(source, |source| async move {
+                match &self.strategy {
+                    // Even without a split strategy, supply a split ID column of zeros.
+                    SplitStrategy::NoSplit => {
+                        self.apply_sequential(source, num_rows, &SplitSizes::Counts(vec![num_rows]))
+                            .await
+                    }
+                    SplitStrategy::Random { sizes, .. } | SplitStrategy::Sequential { sizes } => {
+                        self.apply_sequential(source, num_rows, sizes).await
+                    }
+                    // A calculated split ID is evaluated by the scan projection.
+                    SplitStrategy::Calculated { .. } => Ok(source),
+                    SplitStrategy::Hash {
+                        split_weights,
+                        discard_weight,
+                        ..
+                    } => {
+                        self.apply_hash(source, split_weights, *discard_weight)
+                            .await
+                    }
+                    SplitStrategy::Bootstrap {
+                        num_samples,
+                        sizes,
+                        seed,
+                    } => {
+                        self.apply_bootstrap(source, *num_samples, sizes, *seed)
+                            .await
+                    }
+                }
+            })
+            .await
     }
 
     pub fn project(&self, query: Query) -> Query {

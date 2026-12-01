@@ -1099,11 +1099,13 @@ class StreamingDataset(IterableDataset):
                 pinned_for_setup.schema.names if columns is None else None
             )
             self._live_offsets: Optional[np.ndarray] = None
+            read_started = time.perf_counter()
             if filter is None:
                 num_rows = pinned_for_setup.count_rows()
             else:
                 self._live_offsets = self._scan_live_offsets(pinned_for_setup)
                 num_rows = int(self._live_offsets.size)
+            filter_and_read = time.perf_counter() - read_started
 
             # Every block holds exactly block_size live rows except a
             # trailing runt, so no per-block range or count list is kept:
@@ -1134,7 +1136,13 @@ class StreamingDataset(IterableDataset):
             # 1-phase row mapping below, which is Arrow-backed because it
             # is built and consumed through the Arrow-based permutation
             # table machinery; a block permutation has no such need.
+            shuffle_started = time.perf_counter()
             self._block_perm: Optional[list[int]] = self._shuffled_block_order()
+            self._setup_timings = {
+                "filter_and_read": filter_and_read,
+                "shuffle": time.perf_counter() - shuffle_started if shuffle else 0.0,
+                "split": 0.0,
+            }
             self._perm_table = None
             # Block mode has no PermutationBuilder output to fingerprint.
             # These fields still drive common checkpoint code.
@@ -1163,7 +1171,17 @@ class StreamingDataset(IterableDataset):
             if split_strategy is not None:
                 # Escape hatch: lets any PermutationBuilder split strategy drive
                 # this dataset without a bespoke parameter for each strategy.
-                self._perm_table = split_strategy(builder).execute()
+                builder = split_strategy(builder)
+            elif shuffle:
+                perm_seed = shuffle_seed + epoch * _EPOCH_PRIME
+                builder = builder.split_random(
+                    fixed=num_splits, seed=perm_seed, clump_size=shuffle_clump_size
+                )
+            else:
+                builder = builder.split_sequential(fixed=num_splits)
+            self._perm_table, self._setup_timings = builder._execute_with_timings()
+
+            if split_strategy is not None:
                 # _rank_splits assumes split ids are exactly 0..num_splits-1.
                 split_value_counts = (
                     self._perm_table.to_arrow().column("split_id").value_counts()
@@ -1193,13 +1211,6 @@ class StreamingDataset(IterableDataset):
                         "unequal sizes, or split unevenly-sized groups into separate "
                         "StreamingDatasets instead."
                     )
-            elif shuffle:
-                perm_seed = shuffle_seed + epoch * _EPOCH_PRIME
-                self._perm_table = builder.split_random(
-                    fixed=num_splits, seed=perm_seed, clump_size=shuffle_clump_size
-                ).execute()
-            else:
-                self._perm_table = builder.split_sequential(fixed=num_splits).execute()
             # Only split_strategy needs a fingerprint: the built-in strategies
             # are pinned by shuffle_seed/num_splits, while row ids can change
             # across compaction.
@@ -2179,10 +2190,29 @@ class StreamingDataset(IterableDataset):
     def setup_time(self) -> float:
         """Seconds spent building the row or block permutation during construction.
 
-        Includes applying any configured filter to find eligible rows,
-        shuffling, and preparing the permutation for iteration.
+        Includes the work reported by ``setup_timings`` along with other preparation
+        such as resolving the table snapshot and writing the row permutation.
         """
         return self._setup_time
+
+    @property
+    def setup_timings(self) -> dict[str, float]:
+        """Elapsed seconds spent in each stage of the initial permutation build.
+
+        - ``filter_and_read`` counts eligible rows and reads row IDs or offsets,
+          including any filter and split expressions evaluated by the scan.
+        - ``shuffle`` randomizes the row or block order and includes any shuffle
+          spill I/O. It is zero when setup performs no shuffle.
+        - ``split`` assigns rows and orders the permutation by split ID. With
+          ``block_size`` set, the initial plan only orders blocks, so its split
+          time is zero.
+
+        Construction captures these measurements before any automatic packing
+        budget estimation. DataLoader workers receive the captured values.
+        Access a stage with, for example,
+        ``dataset.setup_timings["filter_and_read"]``.
+        """
+        return self._setup_timings.copy()
 
     @property
     def raw_queue_depth(self) -> int:

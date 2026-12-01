@@ -1244,6 +1244,8 @@ def test_block_size_pickle_does_not_grow_with_block_count(
 
     restored = StreamingDataset.__new__(StreamingDataset)
     restored.__setstate__(pickle.loads(pickled_state(many_blocks)))
+    assert restored.setup_time == many_blocks.setup_time
+    assert restored.setup_timings == many_blocks.setup_timings
     assert restored._block_perm == many_blocks._block_perm
     assert restored._block_perm != sorted(restored._block_perm)
     if filter is not None:
@@ -4632,23 +4634,31 @@ def test_default_checkpoint_resumes_after_compaction(lance_table):
 # ---------------------------------------------------------------------------
 
 
-def test_setup_timing_without_filter(lance_table):
-    """setup_time should be positive even without a filter."""
-    ds = StreamingDataset(lance_table, num_splits=NUM_SPLITS, shuffle_seed=SHUFFLE_SEED)
-    assert isinstance(ds.setup_time, float)
-    assert ds.setup_time > 1e-6
-
-
-def test_setup_timing_with_filter(lance_table):
-    """setup_time should be positive when a filter is set."""
+@pytest.mark.parametrize("filter", [None, "id < 60"])
+@pytest.mark.parametrize("block_size", [None, 4])
+@pytest.mark.parametrize("shuffle", [False, True])
+def test_setup_timings(lance_table, filter, block_size, shuffle):
     ds = StreamingDataset(
         lance_table,
         num_splits=NUM_SPLITS,
         shuffle_seed=SHUFFLE_SEED,
-        filter="id < 60",
+        filter=filter,
+        block_size=block_size,
+        shuffle=shuffle,
     )
+    timings = ds.setup_timings
+    assert set(timings) == {"filter_and_read", "shuffle", "split"}
+    assert timings["filter_and_read"] > 0
+    if shuffle:
+        assert timings["shuffle"] > 0
+    else:
+        assert timings["shuffle"] == 0
+    if block_size is None:
+        assert timings["split"] > 0
+    else:
+        assert timings["split"] == 0
     assert isinstance(ds.setup_time, float)
-    assert ds.setup_time > 1e-6
+    assert ds.setup_time >= sum(timings.values())
 
 
 def test_setup_timing_empty_filter_result(lance_table):
@@ -4665,12 +4675,7 @@ def test_setup_timing_empty_filter_result(lance_table):
 def test_setup_time_survives_pickle(lance_table):
     """setup_time must be preserved across DataLoader worker serialization."""
     ds = StreamingDataset(lance_table, num_splits=NUM_SPLITS, shuffle_seed=SHUFFLE_SEED)
-    original_setup_time = ds.setup_time
-    state = ds.__getstate__()
-    assert "_setup_time" in state
-    assert state["_setup_time"] == original_setup_time
-
-    # Simulate DataLoader worker restore
     restored = StreamingDataset.__new__(StreamingDataset)
-    restored.__setstate__(state)
-    assert restored.setup_time == original_setup_time
+    restored.__setstate__(ds.__getstate__())
+    assert restored.setup_time == ds.setup_time
+    assert restored.setup_timings == ds.setup_timings
