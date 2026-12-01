@@ -82,6 +82,28 @@ interface BlobSource {
   source: string;
 }
 
+// Normalize direct SQL column references for Blob lookup only. Backtick
+// quoting is applied per identifier, and string literals are not column names.
+const SQL_COLUMN_COMPONENT =
+  /`(?:[^`]|``)*`|[\p{ID_Start}_][\p{ID_Continue}$]*/gu;
+const SQL_COLUMN_PATH = new RegExp(
+  `^(?:${SQL_COLUMN_COMPONENT.source})(?:\\s*\\.\\s*(?:${SQL_COLUMN_COMPONENT.source}))*$`,
+  "u",
+);
+
+function blobProjectionSource(sql: string): string {
+  const column = sql.trim();
+  if (!column.includes("`") || !SQL_COLUMN_PATH.test(column)) {
+    return sql;
+  }
+
+  const parts = Array.from(column.matchAll(SQL_COLUMN_COMPONENT), ([part]) =>
+    part.startsWith("`") ? part.slice(1, -1).replaceAll("``", "`") : part,
+  );
+  // The Blob lookup uses dots as separators and cannot distinguish literal dots.
+  return parts.some((part) => part.includes(".")) ? sql : parts.join(".");
+}
+
 function blobSources(
   blobColumns: string[],
   projection: [string, string][] | undefined,
@@ -482,7 +504,7 @@ export class QueryBase<
           sources.push([name, value.inner.columnName() ?? sql]);
         } else if (typeof value === "string") {
           columnTuples.push([name, value]);
-          sources.push([name, value]);
+          sources.push([name, blobProjectionSource(value)]);
         } else {
           throw new TypeError(
             `select() values must be SQL strings or Expr objects, got ${typeof value} for "${name}"`,
