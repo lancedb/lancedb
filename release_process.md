@@ -218,7 +218,7 @@ After the three wheel tests and the Intel macOS source install pass, a member of
 the tag and install results and approves the `pypi-cli` deployment in the workflow run.
 The upload job publishes the tested wheels and source archive and verifies their SHA-256 digests
 against PyPI. If an upload stops partway, rerun the failed job in the same run
-to finish uploading the original wheels. To verify the public install:
+to finish uploading the original wheels and source archive. To verify the public install:
 
 ```sh
 uvx --from lancedb-tools==0.42.0 lancedb --version
