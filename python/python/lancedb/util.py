@@ -491,6 +491,7 @@ _ARROW_TIME_UNITS = {
     "us": "Microsecond",
     "ns": "Nanosecond",
 }
+_SECONDS_PER_NUMPY_UNIT = {"W": 604_800, "D": 86_400, "h": 3600, "m": 60}
 
 
 @value_to_sql.register(pa.DurationScalar)
@@ -541,6 +542,21 @@ def _(value: np.datetime64):
     if np.datetime_data(value.dtype)[0] in ("ps", "fs", "as"):
         raise ValueError("SQL timestamps cannot preserve sub-nanosecond precision")
     return value_to_sql(str(np.datetime_as_string(value, unit="ns", timezone="UTC")))
+
+
+@value_to_sql.register(np.timedelta64)
+def _(value: np.timedelta64):
+    if np.isnat(value):
+        return value_to_sql(None)
+    unit, step = np.datetime_data(value.dtype)
+    # A dtype such as timedelta64[2ms] counts pairs of milliseconds.
+    count = int(value.view(np.int64)) * step
+    if unit in _SECONDS_PER_NUMPY_UNIT:
+        count *= _SECONDS_PER_NUMPY_UNIT[unit]
+        unit = "s"
+    elif unit not in _ARROW_TIME_UNITS:
+        raise ValueError(f"Cannot represent NumPy timedelta64 unit {unit!r} in Arrow")
+    return value_to_sql(pa.scalar(count, type=pa.duration(unit)))
 
 
 def deprecated(func):
