@@ -279,6 +279,29 @@ def fixture(path, rows, width):
     return ds.version
 
 
+def measure_pair(request, search, modes):
+    samples = []
+    declined = None
+    for mode in modes:
+        try:
+            samples.append(measured(request, search, mode))
+        except UnsupportedHybrid as exc:
+            if mode != "server":
+                raise
+            declined = str(exc)
+    if declined is not None:
+        return {"status": "not_negotiated", "reason": declined, "samples": []}
+
+    (left, first), (right, second) = samples
+    if not left.equals(right):
+        raise AssertionError(
+            f"Hybrid output mismatch: {search.reranker}, {search.predicate}, "
+            f"{search.columns}, {left.schema}, {right.schema}, "
+            f"{left['_rowid'].to_pylist()} vs {right['_rowid'].to_pylist()}"
+        )
+    return {"status": "matched", "samples": [first, second]}
+
+
 def compare(request, version, rounds, scores):
     for algorithm in ("rrf", "linear"):
         for predicate in (None, "id % 13 = 0", "id >= 0", "id < 0"):
@@ -296,16 +319,6 @@ def compare(request, version, rounds, scores):
                     modes = ["client", "server"]
                     if pair % 2:
                         modes.reverse()
-                    samples = [measured(request, search, m) for m in modes]
-                    left, right = (s[0] for s in samples)
-                    if not left.equals(right):
-                        raise AssertionError(
-                            f"Hybrid output mismatch: {algorithm}, "
-                            f"{predicate}, {columns}, {left.schema}, "
-                            f"{right.schema}, "
-                            f"{left['_rowid'].to_pylist()} vs "
-                            f"{right['_rowid'].to_pylist()}"
-                        )
                     print(
                         json.dumps(
                             {
@@ -314,7 +327,7 @@ def compare(request, version, rounds, scores):
                                 "filter": predicate,
                                 "projection": columns,
                                 "pair": pair,
-                                "samples": [s[1] for s in samples],
+                                **measure_pair(request, search, modes),
                             }
                         ),
                         flush=True,
