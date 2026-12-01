@@ -58,17 +58,35 @@ the merge result
 useIndex(useIndex): MergeInsertBuilder
 ```
 
-Controls whether to use indexes for the merge operation.
+Controls the join and write strategy for the merge operation.
 
-When set to `true` (the default), the operation will use an index if available
-on the join key for improved performance. When set to `false`, it forces a full
-table scan even if an index exists. This can be useful for benchmarking or when
-the query optimizer chooses a suboptimal path.
+When `true` (the default), the operation can use scalar indexes on the join
+keys when the operation supports the indexed path and all join keys have
+usable indexes. When a partial-column update actually takes this path, it
+patches the supplied non-key columns, rewriting those columns for every row
+in each fragment containing a match.
+
+An indexed partial update preserves index coverage on the join keys, but indexes
+on the rewritten non-key columns, including vector indexes, lose coverage in the
+patched fragments. Newly written rows, including inserted rows and full-row
+replacements, are not covered by existing indexes until the indexes are
+optimized.
+
+When `false`, the operation performs a full-scan join and rewrites matched rows
+by deleting and appending them. This can also happen with `true`, for example
+when a join key lacks a usable index or a partial-column update includes a
+blob column. Any full-scan plan can materialize the entire target table on the
+hash-join build side and exhaust the server on large tables. The default flag
+alone is not a memory safeguard. Do not treat `false` as a general-purpose
+row-rewrite switch.
+
+See [How merge insert executes](https://docs.lancedb.com/ingestion/merge-insert#how-merge-insert-executes)
+for the performance and index-coverage tradeoffs.
 
 #### Parameters
 
 * **useIndex**: `boolean`
-    Whether to use indices for the merge operation. Defaults to `true`.
+    Whether to allow index use for the merge. Defaults to `true`.
 
 #### Returns
 
@@ -76,24 +94,23 @@ the query optimizer chooses a suboptimal path.
 
 ***
 
-### useLsmWrite()
+### useRTE()
 
 ```ts
-useLsmWrite(useLsmWrite): MergeInsertBuilder
+useRTE(enable): MergeInsertBuilder
 ```
 
-Controls whether the merge uses the MemWAL LSM write path.
+Control RTE routing for this merge.
 
-By default (unset), a `mergeInsert` on a table with an LSM write spec is
-routed through Lance's MemWAL shard writer, and a table without one uses
-the standard path. Pass `false` to force the standard path even when a
-spec is set. Pass `true` to require a spec — `mergeInsert` rejects if none
-is installed.
+By default (unset), a `mergeInsert` on a table with an RTE write spec is
+routed through Lance's MemWAL shard writer, and a table without one uses the
+standard path.
 
 #### Parameters
 
-* **useLsmWrite**: `boolean`
-    Whether to use the LSM write path.
+* **enable**: `boolean`
+    `true` forces RTE routing and errors if the table has no
+    RTE write spec. `false` forces the standard write path even when a spec is set.
 
 #### Returns
 
@@ -109,12 +126,12 @@ validateSingleShard(validateSingleShard): MergeInsertBuilder
 
 Controls how an LSM merge checks that its input targets a single shard.
 
-When a table has an LSM write spec, every row in a `mergeInsert` call must
+When a table has an RTE write spec, every row in a `mergeInsert` call must
 route to the same shard. When `true` (the default), every row is inspected
 to verify this. When `false`, only the first row is inspected and the
 shard it routes to is used for the whole input — a faster path for callers
 that have already pre-sharded their input. Has no effect on tables without
-an LSM write spec.
+an RTE write spec.
 
 #### Parameters
 
@@ -142,7 +159,7 @@ Currently this causes multiple copies of the row to be created
 but that behavior is subject to change.
 
 An optional condition may be specified.  If it is, then only
-matched rows that satisfy the condtion will be updated.  Any
+matched rows that satisfy the condition will be updated.  Any
 rows that do not satisfy the condition will be left as they
 are.  Failing to satisfy the condition does not cause a
 "matched row" to become a "not matched" row.

@@ -6,8 +6,7 @@ use std::sync::Arc;
 use crate::error::NapiErrorExt;
 use crate::error::convert_error;
 use crate::iterator::RecordBatchIterator;
-use crate::rerankers::RerankHybridCallbackArgs;
-use crate::rerankers::Reranker;
+use crate::rerankers::{RerankHybridCallbackArgs, RerankVectorCallbackArgs, Reranker};
 use crate::util::{parse_distance_type, schema_to_buffer};
 use arrow_array::{
     Array, Float16Array as ArrowFloat16Array, Float32Array as ArrowFloat32Array,
@@ -15,10 +14,12 @@ use arrow_array::{
 };
 use arrow_buffer::ScalarBuffer;
 use half::f16;
+use lancedb::ApproxMode;
 use lancedb::index::scalar::{
     BooleanQuery, BoostQuery, FtsQuery, FullTextSearchQuery, MatchQuery, MultiMatchQuery, Occur,
     Operator, PhraseQuery,
 };
+use lancedb::query::AnalyzePlanDistributedMetrics;
 use lancedb::query::ExecutableQuery;
 use lancedb::query::Query as LanceDbQuery;
 use lancedb::query::QueryBase;
@@ -45,6 +46,28 @@ impl From<ColumnOrdering> for LanceDbColumnOrdering {
             (false, false) => Self::desc_nulls_last(value.column_name),
         }
     }
+}
+
+fn analyze_plan_options(
+    distributed_metrics: Option<String>,
+) -> napi::Result<QueryExecutionOptions> {
+    let analyze_plan_distributed_metrics =
+        match distributed_metrics.as_deref().unwrap_or("aggregate") {
+            "aggregate" => AnalyzePlanDistributedMetrics::Aggregate,
+            "per_worker" => AnalyzePlanDistributedMetrics::PerWorker,
+            "full" => AnalyzePlanDistributedMetrics::Full,
+            mode => {
+                return Err(napi::Error::from_reason(format!(
+                    "Invalid distributedMetrics value '{}'. Expected one of: \
+                 'aggregate', 'per_worker', 'full'",
+                    mode
+                )));
+            }
+        };
+
+    let mut options = QueryExecutionOptions::default();
+    options.analyze_plan_distributed_metrics = analyze_plan_distributed_metrics;
+    Ok(options)
 }
 
 fn bytes_to_arrow_array(data: Uint8Array, dtype: String) -> napi::Result<Arc<dyn Array>> {
@@ -145,6 +168,16 @@ impl Query {
         self.inner = self.inner.clone().with_row_id();
     }
 
+    #[napi(js_name = "useRTE")]
+    pub fn use_rte(&mut self, enable: bool) {
+        self.inner = self.inner.clone().use_rte(enable);
+    }
+
+    #[napi]
+    pub fn ordered_results(&mut self, ordered: bool) {
+        self.inner = self.inner.clone().ordered_results(ordered);
+    }
+
     #[napi]
     pub fn order_by(&mut self, ordering: Option<Vec<ColumnOrdering>>) -> napi::Result<()> {
         let ordering = ordering.map(|ordering| {
@@ -168,6 +201,7 @@ impl Query {
         &self,
         max_batch_length: Option<u32>,
         timeout_ms: Option<u32>,
+        with_row_id: Option<bool>,
     ) -> napi::Result<RecordBatchIterator> {
         let mut execution_opts = QueryExecutionOptions::default();
         if let Some(max_batch_length) = max_batch_length {
@@ -176,37 +210,33 @@ impl Query {
         if let Some(timeout_ms) = timeout_ms {
             execution_opts.timeout = Some(std::time::Duration::from_millis(timeout_ms as u64))
         }
-        let inner_stream = self
-            .inner
+        let query = if with_row_id == Some(true) {
+            self.inner.clone().with_row_id()
+        } else {
+            self.inner.clone()
+        };
+        let inner_stream = query
             .execute_with_options(execution_opts)
             .await
-            .map_err(|e| {
-                napi::Error::from_reason(format!(
-                    "Failed to execute query stream: {}",
-                    convert_error(&e)
-                ))
-            })?;
+            .map_err(|e| convert_error(&e))?;
         Ok(RecordBatchIterator::new(inner_stream))
     }
 
     #[napi]
     pub async fn explain_plan(&self, verbose: bool) -> napi::Result<String> {
-        self.inner.explain_plan(verbose).await.map_err(|e| {
-            napi::Error::from_reason(format!(
-                "Failed to retrieve the query plan: {}",
-                convert_error(&e)
-            ))
-        })
+        self.inner
+            .explain_plan(verbose)
+            .await
+            .map_err(|e| convert_error(&e))
     }
 
     #[napi(catch_unwind)]
-    pub async fn analyze_plan(&self) -> napi::Result<String> {
-        self.inner.analyze_plan().await.map_err(|e| {
-            napi::Error::from_reason(format!(
-                "Failed to execute analyze plan: {}",
-                convert_error(&e)
-            ))
-        })
+    pub async fn analyze_plan(&self, distributed_metrics: Option<String>) -> napi::Result<String> {
+        let options = analyze_plan_options(distributed_metrics)?;
+        self.inner
+            .analyze_plan_with_options(options)
+            .await
+            .map_err(|e| convert_error(&e))
     }
 }
 
@@ -257,8 +287,23 @@ impl VectorQuery {
     }
 
     #[napi]
-    pub fn nprobes(&mut self, nprobe: u32) {
-        self.inner = self.inner.clone().nprobes(nprobe as usize);
+    pub fn nprobes(&mut self, nprobe: u32) -> napi::Result<()> {
+        self.inner = self
+            .inner
+            .clone()
+            .nprobes(nprobe as usize)
+            .default_error()?;
+        Ok(())
+    }
+
+    #[napi]
+    pub fn search_effort(&mut self, search_effort: Option<f64>) -> napi::Result<()> {
+        self.inner = self
+            .inner
+            .clone()
+            .search_effort(search_effort)
+            .default_error()?;
+        Ok(())
     }
 
     #[napi]
@@ -298,6 +343,13 @@ impl VectorQuery {
     #[napi]
     pub fn ef(&mut self, ef: u32) {
         self.inner = self.inner.clone().ef(ef as usize);
+    }
+
+    #[napi]
+    pub fn approx_mode(&mut self, approx_mode: String) -> napi::Result<()> {
+        let approx_mode = ApproxMode::try_from(approx_mode.as_str()).default_error()?;
+        self.inner = self.inner.clone().approx_mode(approx_mode);
+        Ok(())
     }
 
     #[napi]
@@ -347,14 +399,26 @@ impl VectorQuery {
         self.inner = self.inner.clone().with_row_id();
     }
 
+    #[napi(js_name = "useRTE")]
+    pub fn use_rte(&mut self, enable: bool) {
+        self.inner = self.inner.clone().use_rte(enable);
+    }
+
     #[napi]
     pub fn rerank(
         &mut self,
         rerank_hybrid: Function<RerankHybridCallbackArgs, Promise<Buffer>>,
+        rerank_vector: Option<Function<RerankVectorCallbackArgs, Promise<Buffer>>>,
+        output_schema: Option<Function<Buffer, Promise<Buffer>>>,
     ) -> napi::Result<()> {
-        let reranker = Reranker::new(rerank_hybrid)?;
+        let reranker = Reranker::new(rerank_hybrid, rerank_vector, output_schema)?;
         self.inner = self.inner.clone().rerank(Arc::new(reranker));
         Ok(())
+    }
+
+    #[napi]
+    pub fn ordered_results(&mut self, ordered: bool) {
+        self.inner = self.inner.clone().ordered_results(ordered);
     }
 
     #[napi]
@@ -380,6 +444,7 @@ impl VectorQuery {
         &self,
         max_batch_length: Option<u32>,
         timeout_ms: Option<u32>,
+        with_row_id: Option<bool>,
     ) -> napi::Result<RecordBatchIterator> {
         let mut execution_opts = QueryExecutionOptions::default();
         if let Some(max_batch_length) = max_batch_length {
@@ -388,37 +453,33 @@ impl VectorQuery {
         if let Some(timeout_ms) = timeout_ms {
             execution_opts.timeout = Some(std::time::Duration::from_millis(timeout_ms as u64))
         }
-        let inner_stream = self
-            .inner
+        let query = if with_row_id == Some(true) {
+            self.inner.clone().with_row_id()
+        } else {
+            self.inner.clone()
+        };
+        let inner_stream = query
             .execute_with_options(execution_opts)
             .await
-            .map_err(|e| {
-                napi::Error::from_reason(format!(
-                    "Failed to execute query stream: {}",
-                    convert_error(&e)
-                ))
-            })?;
+            .map_err(|e| convert_error(&e))?;
         Ok(RecordBatchIterator::new(inner_stream))
     }
 
     #[napi]
     pub async fn explain_plan(&self, verbose: bool) -> napi::Result<String> {
-        self.inner.explain_plan(verbose).await.map_err(|e| {
-            napi::Error::from_reason(format!(
-                "Failed to retrieve the query plan: {}",
-                convert_error(&e)
-            ))
-        })
+        self.inner
+            .explain_plan(verbose)
+            .await
+            .map_err(|e| convert_error(&e))
     }
 
     #[napi(catch_unwind)]
-    pub async fn analyze_plan(&self) -> napi::Result<String> {
-        self.inner.analyze_plan().await.map_err(|e| {
-            napi::Error::from_reason(format!(
-                "Failed to execute analyze plan: {}",
-                convert_error(&e)
-            ))
-        })
+    pub async fn analyze_plan(&self, distributed_metrics: Option<String>) -> napi::Result<String> {
+        let options = analyze_plan_options(distributed_metrics)?;
+        self.inner
+            .analyze_plan_with_options(options)
+            .await
+            .map_err(|e| convert_error(&e))
     }
 }
 
@@ -448,6 +509,11 @@ impl TakeQuery {
         self.inner = self.inner.clone().with_row_id();
     }
 
+    #[napi(js_name = "useRTE")]
+    pub fn use_rte(&mut self, enable: bool) {
+        self.inner = self.inner.clone().use_rte(enable);
+    }
+
     #[napi(catch_unwind)]
     pub async fn output_schema(&self) -> napi::Result<Buffer> {
         let schema = self.inner.output_schema().await.default_error()?;
@@ -459,6 +525,7 @@ impl TakeQuery {
         &self,
         max_batch_length: Option<u32>,
         timeout_ms: Option<u32>,
+        with_row_id: Option<bool>,
     ) -> napi::Result<RecordBatchIterator> {
         let mut execution_opts = QueryExecutionOptions::default();
         if let Some(max_batch_length) = max_batch_length {
@@ -467,37 +534,33 @@ impl TakeQuery {
         if let Some(timeout_ms) = timeout_ms {
             execution_opts.timeout = Some(std::time::Duration::from_millis(timeout_ms as u64))
         }
-        let inner_stream = self
-            .inner
+        let query = if with_row_id == Some(true) {
+            self.inner.clone().with_row_id()
+        } else {
+            self.inner.clone()
+        };
+        let inner_stream = query
             .execute_with_options(execution_opts)
             .await
-            .map_err(|e| {
-                napi::Error::from_reason(format!(
-                    "Failed to execute query stream: {}",
-                    convert_error(&e)
-                ))
-            })?;
+            .map_err(|e| convert_error(&e))?;
         Ok(RecordBatchIterator::new(inner_stream))
     }
 
     #[napi]
     pub async fn explain_plan(&self, verbose: bool) -> napi::Result<String> {
-        self.inner.explain_plan(verbose).await.map_err(|e| {
-            napi::Error::from_reason(format!(
-                "Failed to retrieve the query plan: {}",
-                convert_error(&e)
-            ))
-        })
+        self.inner
+            .explain_plan(verbose)
+            .await
+            .map_err(|e| convert_error(&e))
     }
 
     #[napi(catch_unwind)]
-    pub async fn analyze_plan(&self) -> napi::Result<String> {
-        self.inner.analyze_plan().await.map_err(|e| {
-            napi::Error::from_reason(format!(
-                "Failed to execute analyze plan: {}",
-                convert_error(&e)
-            ))
-        })
+    pub async fn analyze_plan(&self, distributed_metrics: Option<String>) -> napi::Result<String> {
+        let options = analyze_plan_options(distributed_metrics)?;
+        self.inner
+            .analyze_plan_with_options(options)
+            .await
+            .map_err(|e| convert_error(&e))
     }
 }
 
@@ -608,13 +671,18 @@ impl JsFullTextQuery {
             FtsQuery::Phrase(_) => "phrase".to_string(),
             FtsQuery::Boost(_) => "boost".to_string(),
             FtsQuery::MultiMatch(_) => "multi_match".to_string(),
+            FtsQuery::CombinedFields(_) => "combined_fields".to_string(),
             FtsQuery::Boolean(_) => "boolean".to_string(),
         }
     }
 }
 
 fn parse_fts_query(query: Object) -> napi::Result<FullTextSearchQuery> {
-    if let Ok(Some(query)) = query.get::<&JsFullTextQuery>("query") {
+    // `&JsFullTextQuery` recovers a native class reference through napi's borrow-tracked
+    // path, which is only usable from generated `#[napi]` argument conversion. This is a
+    // manual lookup on a nested `Object` property instead, so use `ClassInstance`, which
+    // unwraps the class without requiring a borrow scope.
+    if let Ok(Some(query)) = query.get::<ClassInstance<JsFullTextQuery>>("query") {
         Ok(FullTextSearchQuery::new_query(query.inner.clone()))
     } else if let Ok(Some(query_text)) = query.get::<String>("query") {
         let mut query_text = query_text;

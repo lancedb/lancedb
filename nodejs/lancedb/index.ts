@@ -1,24 +1,40 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import "./errors_install";
+
 import {
-  Connection,
+  type Connection,
   LocalConnection,
   cleanseStorageOptions,
 } from "./connection";
 
 import {
-  ConnectNamespaceOptions,
-  ConnectionOptions,
+  type ConnectNamespaceOptions,
+  type ConnectionOptions,
   Connection as LanceDbConnection,
   JsHeaderProvider as NativeJsHeaderProvider,
-  Session,
+  type Session,
+  tokenize as nativeTokenize,
 } from "./native.js";
 
-import { HeaderProvider } from "./header";
+import type { HeaderProvider } from "./header";
+import type { BaseTokenizer } from "./indices";
+import type { FtsToken } from "./table";
 
 // Re-export native header provider for use with connectWithHeaderProvider
+export {
+  MaterializedView,
+  MaterializedViewDefinition,
+  MaterializedViewSelect,
+} from "./materialized_view";
+export { ViewDescription } from "./view";
 export { JsHeaderProvider as NativeJsHeaderProvider } from "./native.js";
+
+// OpenTelemetry metrics bridge. Only the high-level entry point is public; the
+// underlying recorder/catalog/snapshot functions remain internal plumbing that
+// `otel.ts` consumes from the native module.
+export { instrumentLanceDbMetrics } from "./otel";
 
 export {
   AddColumnsSql,
@@ -38,10 +54,24 @@ export {
   FragmentSummaryStats,
   Tags,
   TagContents,
-  BranchContents,
   MergeResult,
   AddResult,
   AddColumnsResult,
+  RefreshColumnOptions,
+  FunctionRefreshPlanningConfig,
+  FunctionRefreshPodResources,
+  FunctionRetryPolicy,
+  RefreshColumnResult,
+  FunctionErrors,
+  FunctionErrorsOptions,
+  FunctionErrorGroup,
+  FunctionErrorRecord,
+  FunctionErrorFragment,
+  FunctionProvenance,
+  FunctionProvenanceOptions,
+  FunctionQuarantineOptions,
+  FunctionValueProvenance,
+  RefreshMaterializedViewResult,
   AlterColumnsResult,
   UpdateFieldMetadataResult,
   DeleteResult,
@@ -52,38 +82,82 @@ export {
   SplitHashOptions,
   SplitSequentialOptions,
   ShuffleOptions,
+  OAuthConfig as NativeOAuthConfig,
 } from "./native.js";
+
+export { BranchContents, ListedBranchContents } from "./table";
 
 export {
   makeArrowTable,
+  makeJsonField,
   MakeArrowTableOptions,
   Data,
   VectorColumnOptions,
 } from "./arrow";
+
+export { blob, isBlobField, BlobFile } from "./blob";
+export type { BlobDescriptor, BlobDescriptorSource } from "./blob";
+export type {
+  BlobData,
+  BlobInput,
+  BlobOptions,
+  BlobRange,
+  BlobRangeRequest,
+  BlobReadOptions,
+  BlobUri,
+} from "./blob";
 
 export {
   Connection,
   CreateTableOptions,
   TableNamesOptions,
   OpenTableOptions,
-  ListNamespacesOptions,
   CreateNamespaceOptions,
   DropNamespaceOptions,
-  ListNamespacesResponse,
   CreateNamespaceResponse,
   DropNamespaceResponse,
   DescribeNamespaceResponse,
   RenameTableOptions,
 } from "./connection";
 
-export { Session } from "./native.js";
+export type {
+  FunctionErrorRowsOptions,
+  FunctionFailedRow,
+  FunctionRecompute,
+  RefreshColumnJobResult,
+  RetryFailedOptions,
+  UpgradeColumnOptions,
+} from "./function_recovery";
+
+export { JobFailureInfo, JobInfo, Session } from "./native.js";
 
 export {
+  Job,
+  JobEventsOptions,
+} from "./job";
+export type {
+  JobProgress,
+  JobProgressCallback,
+  JobState,
+  JobWaitOptions,
+} from "./job";
+export type {
+  FunctionProfile,
+  FunctionProfileKind,
+  FunctionProfileOptions,
+  FunctionProfileStatus,
+  FunctionProfileWaitOptions,
+} from "./profiling";
+
+export {
+  AutoQuery,
   ExecutableQuery,
   Query,
   QueryBase,
   VectorQuery,
   TakeQuery,
+  AnalyzePlanDistributedMetrics,
+  BlobMode,
   QueryExecutionOptions,
   ColumnOrdering,
   FullTextSearchOptions,
@@ -107,18 +181,46 @@ export {
   IvfFlatOptions,
   HnswPqOptions,
   HnswSqOptions,
+  BloomFilterOptions,
   FtsOptions,
+  RTreeOptions,
+  BaseTokenizer,
 } from "./indices";
 
 export {
   Table,
+  TableDelta,
+  TableDeltaReader,
+  TableDeltaTransaction,
+  DeltaVersion,
+  FunctionColumnAutoRefreshStatus,
+  FunctionColumnLastRefreshJob,
+  FunctionColumnStatus,
+  FunctionColumnVersionStatus,
   Branches,
+  CreateBranchOptions,
+  BranchColumnSummary,
+  BranchColumnChange,
+  BranchIndexSummary,
+  BranchRowCountSummary,
+  CherryPickError,
+  BranchDiff,
+  CherryPickPreview,
+  CherryPickResult,
   AddDataOptions,
   UpdateOptions,
   OptimizeOptions,
+  CompactionOptions,
+  PrewarmDataOptions,
   Version,
   WriteProgress,
-  LsmWriteSpec,
+  FtsToken,
+  TokenizeTableOptions,
+  RTEWriteSpec,
+  RTEStats,
+  TableShardStats,
+  SsTableStats,
+  MemtableStats,
   ColumnAlteration,
   FieldMetadataUpdate,
 } from "./table";
@@ -130,6 +232,16 @@ export {
   TokenResponse,
 } from "./header";
 
+export {
+  ClientAuthMethod,
+  OAuthConfig,
+  OAuthFlowType,
+  OAuthSession,
+  SessionLogout,
+  SessionStatus,
+  TokenCacheOptions,
+} from "./oauth";
+
 export { MergeInsertBuilder, WriteExecutionOptions } from "./merge";
 
 export * as embedding from "./embedding";
@@ -139,24 +251,159 @@ export * as rerankers from "./rerankers";
 export {
   SchemaLike,
   TableLike,
+  DataTypeLike,
   FieldLike,
   RecordBatchLike,
   DataLike,
   IntoVector,
   MultiVector,
 } from "./arrow";
+export {
+  ColumnAlreadyExistsError,
+  ColumnNotFoundError,
+  CreateDirError,
+  DatabaseAlreadyExistsError,
+  DatabaseNotFoundError,
+  EmbeddingFunctionNotFoundError,
+  ExternalError,
+  FieldNotFoundError,
+  HttpError,
+  IndexNotFoundError,
+  InvalidExpressionError,
+  InvalidInputError,
+  InvalidTableNameError,
+  JobCancelledError,
+  JobFailedError,
+  JobNotFoundError,
+  LanceArrowError,
+  LanceError,
+  LanceFormatError,
+  LanceRuntimeError,
+  NotAComputedColumnError,
+  NotAMaterializedViewError,
+  NotSupportedError,
+  ObjectStoreError,
+  OtherError,
+  RetryError,
+  SchemaError,
+  SqlError,
+  TableAlreadyExistsError,
+  TableCorruptedError,
+  TableNotFoundError,
+  TimeoutError,
+  isAlreadyExistsError,
+  isLanceError,
+} from "./errors";
+export type { LanceErrorOptions } from "./errors";
 export { IntoSql, packBits } from "./util";
+export { Expr, col, lit, litBool, litInt, func } from "./expr";
+export type { ExprLike } from "./expr";
+
+/**
+ * Options for tokenizing a full-text search query without a table index.
+ */
+export interface TokenizeOptions {
+  /**
+   * The tokenizer to use. The default is "simple".
+   */
+  baseTokenizer?: BaseTokenizer;
+
+  /** Language for stemming and stop words. */
+  language?: string;
+
+  /** Maximum token length; tokens longer than this are ignored. */
+  maxTokenLength?: number;
+
+  /** Whether to lowercase tokens. */
+  lowercase?: boolean;
+
+  /** Whether to stem tokens. */
+  stem?: boolean;
+
+  /** Whether to remove stop words. */
+  removeStopWords?: boolean;
+
+  /**
+   * Custom stop words that replace the built-in list for `language`.
+   *
+   * This option only affects tokenization when `removeStopWords` is true.
+   *
+   * `undefined` keeps the built-in language list. An empty array explicitly
+   * replaces it with no stop words.
+   */
+  customStopWords?: string[];
+
+  /** Whether to fold ASCII characters. */
+  asciiFolding?: boolean;
+
+  /** N-gram minimum length. */
+  ngramMinLength?: number;
+
+  /** N-gram maximum length. */
+  ngramMaxLength?: number;
+
+  /** Whether to only emit token prefixes for the n-gram tokenizer. */
+  prefixOnly?: boolean;
+
+  /**
+   * The analyzer family to use. See {@link FtsOptions.analyzer}.
+   */
+  analyzer?: "text" | "code";
+
+  /** Split code identifiers into subwords. See {@link FtsOptions.splitIdentifiers}. */
+  splitIdentifiers?: boolean;
+
+  /** Split identifier subwords at letter and number boundaries. */
+  splitOnNumerics?: boolean;
+
+  /** Also emit the complete identifier next to its subwords. */
+  preserveOriginal?: boolean;
+
+  /** Emit code operators such as `::`, `->` and `!=`. */
+  indexOperators?: boolean;
+}
+
+/**
+ * Tokenize a full-text search query using an explicit tokenizer.
+ *
+ * This does not require a table or FTS index. The tokenizer options match
+ * {@link Index.fts}.
+ */
+export async function tokenize(
+  query: string,
+  options?: Partial<TokenizeOptions>,
+): Promise<FtsToken[]> {
+  return await nativeTokenize(
+    query,
+    options?.baseTokenizer,
+    options?.language,
+    options?.maxTokenLength,
+    options?.lowercase,
+    options?.stem,
+    options?.removeStopWords,
+    options?.customStopWords,
+    options?.asciiFolding,
+    options?.ngramMinLength,
+    options?.ngramMaxLength,
+    options?.prefixOnly,
+    options?.analyzer,
+    options?.splitIdentifiers,
+    options?.splitOnNumerics,
+    options?.preserveOriginal,
+    options?.indexOperators,
+  );
+}
 
 /**
  * Connect to a LanceDB instance at the given URI.
  *
  * Accepted formats:
  *
- * - `/path/to/database` - local database
+ * - `/path/to/database` - database on the local file system
  * - `s3://bucket/path/to/database` or `gs://bucket/path/to/database` - database on cloud storage
- * - `db://host:port` - remote database (LanceDB cloud)
+ * - `db://host:port` - LanceDB Enterprise or LanceDB Cloud (legacy) database
  * @param {string} uri - The uri of the database. If the database uri starts
- * with `db://` then it connects to a remote database.
+ * with `db://` then it connects to LanceDB Enterprise or LanceDB Cloud (legacy).
  * @see {@link ConnectionOptions} for more details on the URI format.
  * @param  options - The options to use when connecting to the database
  * @example
@@ -197,9 +444,9 @@ export async function connect(
  *
  * Accepted formats:
  *
- * - `/path/to/database` - local database
+ * - `/path/to/database` - database on the local file system
  * - `s3://bucket/path/to/database` or `gs://bucket/path/to/database` - database on cloud storage
- * - `db://host:port` - remote database (LanceDB cloud)
+ * - `db://host:port` - LanceDB Enterprise or LanceDB Cloud (legacy) database
  * @param  options - The options to use when connecting to the database
  * @see {@link ConnectionOptions} for more details on the URI format.
  * @example
@@ -282,10 +529,10 @@ export async function connect(
     throw new Error("uri is required");
   }
 
-  finalOptions = (finalOptions as ConnectionOptions) ?? {};
-  (<ConnectionOptions>finalOptions).storageOptions = cleanseStorageOptions(
-    (<ConnectionOptions>finalOptions).storageOptions,
-  );
+  finalOptions = {
+    ...finalOptions,
+    storageOptions: cleanseStorageOptions(finalOptions.storageOptions),
+  };
 
   // Create native header provider if one was provided
   let nativeProvider: NativeJsHeaderProvider | undefined;
@@ -397,7 +644,7 @@ function restConfigToProperties(
  * Connect to a LanceDB database through a namespace.
  *
  * Unlike {@link connect}, which routes by URI scheme (local path vs.
- * `db://` cloud), `connectNamespace` always returns a namespace-backed
+ * `db://`), `connectNamespace` always returns a namespace-backed
  * connection. The `implName` selects the namespace implementation:
  *
  * - `"dir"` — directory namespace, configured with {@link DirNamespaceConfig}.
@@ -492,11 +739,10 @@ export async function connectNamespace(
     properties = configOrProperties as Record<string, string>;
   }
 
-  const finalOptions: ConnectNamespaceOptions = (options ??
-    {}) as ConnectNamespaceOptions;
-  finalOptions.storageOptions = cleanseStorageOptions(
-    finalOptions.storageOptions,
-  );
+  const finalOptions: ConnectNamespaceOptions = {
+    ...options,
+    storageOptions: cleanseStorageOptions(options?.storageOptions),
+  };
 
   const nativeConn = await LanceDbConnection.newWithNamespace(
     implName,
@@ -505,3 +751,23 @@ export async function connectNamespace(
   );
   return new LocalConnection(nativeConn);
 }
+
+export {
+  Catalog,
+  CatalogOptions,
+  DatabaseNames,
+  connectCatalog,
+} from "./catalog";
+
+export { Listing, ListingOptions } from "./listing";
+
+export type { CompactionResult } from "./compaction";
+export type { CleanupOptions, CleanupPlan, CleanupResult } from "./cleanup";
+
+export type {
+  PrewarmDataPlan,
+  PrewarmDataResult,
+  PrewarmPruningSummary,
+} from "./prewarm";
+
+export type { QueryParameters, QueryParameterValue } from "./sql";

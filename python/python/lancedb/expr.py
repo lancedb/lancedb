@@ -19,6 +19,8 @@ operators::
 
 from __future__ import annotations
 
+from datetime import date, datetime
+from decimal import Decimal
 from typing import Iterable, Union
 
 import pyarrow as pa
@@ -26,6 +28,8 @@ import pyarrow as pa
 from lancedb._lancedb import PyExpr, expr_col, expr_lit, expr_func
 
 __all__ = ["Expr", "col", "lit", "func"]
+
+_NOT_LITERAL = object()
 
 _STR_TO_PA_TYPE: dict = {
     "bool": pa.bool_(),
@@ -63,7 +67,7 @@ def _coerce(value: "ExprLike") -> "Expr":
 
 
 # Type alias used in annotations.
-ExprLike = Union["Expr", bool, int, float, str, bytes]
+ExprLike = Union["Expr", bool, int, float, str, bytes, date, datetime, Decimal]
 
 
 class Expr:
@@ -77,14 +81,42 @@ class Expr:
     >>> from lancedb.expr import col, lit
     >>> filt = (col("age") > lit(18)) & (col("name").lower() == lit("alice"))
     >>> proj = {"double": col("x") * lit(2)}
+
+    Notes
+    -----
+    An ``Expr`` has no Python truth value: ``bool(expr)`` raises ``TypeError``.
+    Combine expressions with ``&``, ``|`` and ``~`` (wrapping each comparison in
+    parentheses) instead of ``and``, ``or`` and ``not``, and write a range as
+    ``(col("x") > 1) & (col("x") < 5)`` rather than ``1 < col("x") < 5``.
     """
 
     # Make Expr unhashable so that == returns an Expr rather than being used
     # for dict keys / set membership.
     __hash__ = None  # type: ignore[assignment]
 
-    def __init__(self, inner: PyExpr) -> None:
+    def __init__(
+        self,
+        inner: PyExpr,
+        *,
+        column_path: str | None = None,
+        literal_value: object = _NOT_LITERAL,
+    ) -> None:
         self._inner = inner
+        self._column_path = column_path
+        self._literal_value = literal_value
+
+    def __bool__(self) -> bool:
+        # An Expr describes a predicate that the query engine evaluates per row,
+        # so it has no Python truth value. Without this, ``and`` / ``or`` /
+        # ``not`` and chained comparisons (``1 < col("x") < 5``) would silently
+        # keep a single operand and drop the rest of the filter.
+        raise TypeError(
+            "The truth value of an Expr is ambiguous. Combine expressions with "
+            "'&' (and), '|' (or) and '~' (not), and wrap each comparison in "
+            "parentheses, e.g. (col('x') > 1) & (col('x') < 5). Do not use "
+            "'and', 'or', 'not', 'in' or chained comparisons such as "
+            "1 < col('x') < 5; use Expr.isin() for membership."
+        )
 
     # ── comparisons ──────────────────────────────────────────────────────────
 
@@ -118,9 +150,17 @@ class Expr:
         """Logical AND (``expr_a & expr_b``)."""
         return Expr(self._inner.and_(_coerce(other)._inner))
 
+    def __rand__(self, other: ExprLike) -> "Expr":
+        """Right-hand logical AND (``True & expr``)."""
+        return Expr(_coerce(other)._inner.and_(self._inner))
+
     def __or__(self, other: "Expr") -> "Expr":
         """Logical OR (``expr_a | expr_b``)."""
         return Expr(self._inner.or_(_coerce(other)._inner))
+
+    def __ror__(self, other: ExprLike) -> "Expr":
+        """Right-hand logical OR (``False | expr``)."""
+        return Expr(_coerce(other)._inner.or_(self._inner))
 
     def __invert__(self) -> "Expr":
         """Logical NOT (``~expr``)."""
@@ -238,6 +278,10 @@ class Expr:
 
     # ── utilities ────────────────────────────────────────────────────────────
 
+    def _column_name(self) -> str | None:
+        """Return the source name when this is a bare column expression."""
+        return self._inner.column_name()
+
     def to_sql(self) -> str:
         """Render the expression as a SQL string (useful for debugging)."""
         return self._inner.to_sql()
@@ -263,16 +307,19 @@ def col(name: str) -> Expr:
     >>> col("age") > lit(18)
     Expr((age > 18))
     """
-    return Expr(expr_col(name))
+    return Expr(expr_col(name), column_path=name)
 
 
-def lit(value: Union[bool, int, float, str, bytes]) -> Expr:
+def lit(
+    value: Union[bool, int, float, str, bytes, date, datetime, Decimal, None],
+) -> Expr:
     """Create a literal (constant) value expression.
 
     Parameters
     ----------
     value:
-        A Python ``bool``, ``int``, ``float``, ``str``, or ``bytes``.
+        A Python ``bool``, ``int``, ``float``, ``str``, ``bytes``, ``date``,
+        ``datetime``, ``Decimal``, or ``None`` for SQL NULL.
 
     Examples
     --------
@@ -280,7 +327,12 @@ def lit(value: Union[bool, int, float, str, bytes]) -> Expr:
     >>> col("price") * lit(1.1)
     Expr((price * 1.1))
     """
-    return Expr(expr_lit(value))
+    if value is not None and not isinstance(
+        value, (bool, int, float, str, bytes, date, datetime, Decimal)
+    ):
+        raise TypeError(f"Unsupported literal type: {type(value).__name__}")
+
+    return Expr(expr_lit(value), literal_value=value)
 
 
 def func(name: str, *args: ExprLike) -> Expr:
@@ -297,7 +349,7 @@ def func(name: str, *args: ExprLike) -> Expr:
     --------
     >>> from lancedb.expr import col, func
     >>> func("lower", col("name"))
-    Expr(lower(name))
+    Expr(lower(`name`))
     """
     inner_args = [_coerce(a)._inner for a in args]
     return Expr(expr_func(name, inner_args))
