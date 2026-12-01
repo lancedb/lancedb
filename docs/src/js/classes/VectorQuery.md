@@ -668,6 +668,8 @@ distance between the query vector and the actual uncompressed vector.
 rerank(reranker): VectorQuery
 ```
 
+Apply a reranker to this vector or hybrid query.
+
 #### Parameters
 
 * **reranker**: [`Reranker`](../namespaces/rerankers/interfaces/Reranker.md)

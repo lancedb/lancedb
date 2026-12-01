@@ -24,7 +24,6 @@ use crate::blob::BlobFile;
 use crate::data::scannable::{PeekedScannable, Scannable, estimate_write_partitions};
 use crate::error::{HttpErrorSource, RemoteErrorMetadata};
 use crate::expr::expr_to_sql_string;
-use crate::index::Index;
 use crate::index::IndexStatistics;
 use crate::index::scalar::{FtsQuery, Operator};
 use crate::index::waiter::{MAX_WAIT, wait_for_index};
@@ -57,13 +56,12 @@ use crate::table::{AnyQuery, Filter, Predicate, PreprocessingOutput, TableStatis
 use crate::utils::background_cache::BackgroundCache;
 use crate::utils::{
     MaxBatchLengthStream, TimeoutStream, public_fts_field_path_by_id, resolve_arrow_field_path,
-    resolve_arrow_fts_field_path, supported_btree_data_type, supported_vector_data_type,
-    validate_fts_field,
+    resolve_arrow_fts_field_path, validate_fts_field,
 };
 use crate::{DistanceType, Error};
 use crate::{
     error::Result,
-    index::{IndexBuilder, IndexConfig},
+    index::{AutoIndex, Index, IndexBuilder, IndexConfig},
     query::{AnalyzePlanDistributedMetrics, QueryExecutionOptions},
     table::{
         AddDataBuilder, BaseTable, OptimizeAction, OptimizeStats, TableDefinition, UpdateBuilder,
@@ -89,6 +87,7 @@ use lance_core::datatypes::Schema as LanceSchema;
 use lance_datafusion::exec::{OneShotExec, execute_plan};
 use reqwest::{RequestBuilder, Response};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::pin::Pin;
@@ -103,6 +102,18 @@ const MIN_TIMESTAMP_HEADER: HeaderName = HeaderName::from_static("x-lancedb-min-
 const MIN_READ_VERSION_HEADER: HeaderName = HeaderName::from_static("x-lancedb-min-read-version");
 const VERSION_HEADER: HeaderName = HeaderName::from_static("x-lancedb-version");
 const QUERY_SNAPSHOT_HEADER: &str = "x-lancedb-query-snapshot";
+
+/// Encode an index name as one safe path segment.
+fn encode_index_name(name: &str) -> Result<Cow<'_, str>> {
+    // Percent-encoding preserves dot segments, which URL parsing would normalize
+    // into another route. All other name characters are safe after encoding.
+    if matches!(name, "" | "." | "..") {
+        return Err(Error::InvalidInput {
+            message: format!("Illegal index name '{name}' in remote route."),
+        });
+    }
+    Ok(urlencoding::encode(name))
+}
 
 fn valid_query_snapshot_identity(value: &str) -> bool {
     value.strip_prefix("v1:").is_some_and(|digest| {
@@ -860,23 +871,19 @@ impl<S: HttpSend> RemoteTable<S> {
                 }
                 ("FTS", Some(params))
             }
-            Index::Auto => {
-                if supported_vector_data_type(field.data_type()) {
+            Index::Auto => match AutoIndex::resolve(&field) {
+                Some(AutoIndex::IvfPq) => {
                     body[METRIC_TYPE_KEY] =
                         serde_json::Value::String(DistanceType::L2.to_string().to_lowercase());
                     ("IVF_PQ", None)
-                } else if supported_btree_data_type(field.data_type()) {
-                    ("BTREE", None)
-                } else {
+                }
+                Some(AutoIndex::BTree) => ("BTREE", None),
+                None => {
                     return Err(Error::NotSupported {
-                        message: format!(
-                            "there are no indices supported for the field `{}` with the data type {}",
-                            field.name(),
-                            field.data_type()
-                        ),
+                        message: AutoIndex::unsupported_message(&field),
                     });
                 }
-            }
+            },
             Index::IvfHnswPq(_) => {
                 return Err(Error::NotSupported {
                     message: "IVF_HNSW_PQ is not supported in LanceDB Enterprise. Please use IVF_HNSW_SQ instead.".into(),
@@ -1656,11 +1663,7 @@ impl<S: HttpSend> RemoteTable<S> {
         Ok(())
     }
 
-    fn apply_vector_query_params(
-        &self,
-        mut body: serde_json::Value,
-        query: &VectorQueryRequest,
-    ) -> Result<Vec<serde_json::Value>> {
+    fn validate_vector_query_options(query: &VectorQueryRequest) -> Result<()> {
         query.validate_search_effort()?;
         query.validate_query_parallelism()?;
         if query.query_parallelism.is_some() {
@@ -1668,6 +1671,15 @@ impl<S: HttpSend> RemoteTable<S> {
                 message: "Enterprise vector search does not support query_parallelism".into(),
             });
         }
+        Ok(())
+    }
+
+    fn apply_vector_query_params(
+        &self,
+        mut body: serde_json::Value,
+        query: &VectorQueryRequest,
+    ) -> Result<Vec<serde_json::Value>> {
+        Self::validate_vector_query_options(query)?;
         self.apply_query_params(&mut body, &query.base)?;
 
         // Apply general parameters, before we dispatch based on number of query vectors.
@@ -1917,6 +1929,22 @@ impl<S: HttpSend> RemoteTable<S> {
         query: &AnyQuery,
         options: &QueryExecutionOptions,
     ) -> Result<Vec<Pin<Box<dyn RecordBatchStream + Send>>>> {
+        if let AnyQuery::VectorQuery(query) = query
+            && query.query_vector.len() > 1
+            && query.base.reranker.is_some()
+            && query.base.full_text_search.is_none()
+        {
+            // Reject unsupported options before fetching the vector column schema.
+            Self::validate_vector_query_options(query)?;
+            // Older servers execute one independent search per vector.
+            query.validate_rerank_batch(!self.server_version.support_multivector())?;
+            let schema = self.schema().await?;
+            let schema = lance_core::datatypes::Schema::try_from(schema.as_ref())?;
+            let (_, vector_type, _) =
+                query.resolve_vector_column(&schema, query.query_vector[0].len())?;
+            query.validate_rerank_batch(!matches!(vector_type, DataType::List(_)))?;
+        }
+
         let mut request = self
             .client
             .post(&format!("/v1/table/{}/query/", self.identifier))
@@ -2716,7 +2744,8 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
         index_name: &str,
         read_snapshot: ReadSnapshot,
     ) -> Result<Option<IndexStatistics>> {
-        let encoded_name = urlencoding::encode(index_name);
+        // This also guards the stats requests made while listing indices on legacy servers.
+        let encoded_name = encode_index_name(index_name)?;
         let mut body = serde_json::json!({ "version": read_snapshot.version });
         self.apply_branch_body(&mut body);
         let request = self
@@ -2748,7 +2777,8 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
     /// When the server returns `index_type` inline, all enriched fields are
     /// used directly and no further requests are made. When `index_type` is
     /// absent (legacy servers), a `/index/{name}/stats/` call is made for each
-    /// index to retrieve the type.
+    /// addressable index to retrieve the type. Unsafe legacy names are omitted
+    /// because their type cannot be retrieved without changing the URL route.
     async fn parse_index_list_response(
         &self,
         body: &str,
@@ -2795,6 +2825,11 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
 
         let mut futures = Vec::with_capacity(response.indexes.len());
         for entry in response.indexes {
+            if entry.index_type.is_none() && encode_index_name(&entry.index_name).is_err() {
+                // Legacy entries need a stats request to determine their type.
+                // Skip unaddressable names without failing the entire listing.
+                continue;
+            }
             let columns = entry
                 .columns
                 .iter()
@@ -3165,13 +3200,6 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
     }
 
     async fn list_versions(&self) -> Result<Vec<Version>> {
-        let request = self.apply_branch_query(
-            self.client
-                .post(&format!("/v1/table/{}/version/list/", self.identifier)),
-        );
-        let (request_id, response) = self.send(request, true).await?;
-        let response = self.check_table_response(&request_id, response).await?;
-
         // Servers report the creation time either as an RFC 3339 `timestamp`
         // (direct-table path) or as `timestamp_millis` in milliseconds since
         // epoch (namespace-backed path), and may omit `metadata`.
@@ -3188,23 +3216,30 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         #[derive(Deserialize)]
         struct ListVersionsResponse {
             versions: Vec<VersionEntry>,
+            page_token: Option<String>,
         }
 
-        let body = response.text().await.err_to_http(request_id.clone())?;
-        let body: ListVersionsResponse =
-            serde_json::from_str(&body).map_err(|err| Error::Http {
-                source: format!(
-                    "Failed to parse list_versions response: {}, body: {}",
-                    err, body
-                )
-                .into(),
-                request_id: request_id.clone(),
-                status_code: None,
-            })?;
+        let path = format!("/v1/table/{}/version/list/", self.identifier);
+        let mut versions = Vec::new();
+        let mut page_token: Option<String> = None;
+        let mut seen_tokens = HashSet::new();
+        loop {
+            let mut request = self.apply_branch_query(self.client.post(&path));
+            if let Some(token) = &page_token {
+                request = request.query(&[("page_token", token)]);
+            }
+            let (request_id, response) = self.send(request, true).await?;
+            let response = self.check_table_response(&request_id, response).await?;
+            let body = response.text().await.err_to_http(request_id.clone())?;
+            let page: ListVersionsResponse =
+                serde_json::from_str(&body).map_err(|err| Error::Http {
+                    source: format!("Failed to parse list_versions response: {err}, body: {body}")
+                        .into(),
+                    request_id: request_id.clone(),
+                    status_code: None,
+                })?;
 
-        body.versions
-            .into_iter()
-            .map(|entry| {
+            for entry in page.versions {
                 let timestamp = entry
                     .timestamp
                     .or_else(|| {
@@ -3222,14 +3257,26 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
                         request_id: request_id.clone(),
                         status_code: None,
                     })?;
-                Ok(Version {
+                versions.push(Version {
                     version: entry.version,
                     timestamp,
                     metadata: entry.metadata,
                     manifest_size: entry.manifest_size,
-                })
-            })
-            .collect()
+                });
+            }
+
+            let Some(next) = page.page_token.filter(|token| !token.is_empty()) else {
+                return Ok(versions);
+            };
+            if !seen_tokens.insert(next.clone()) {
+                return Err(Error::Http {
+                    source: "list_versions response repeated a page_token".into(),
+                    request_id,
+                    status_code: None,
+                });
+            }
+            page_token = Some(next);
+        }
     }
 
     async fn schema(&self) -> Result<SchemaRef> {
@@ -4981,7 +5028,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
     }
 
     async fn drop_index(&self, index_name: &str) -> Result<()> {
-        let encoded_name = urlencoding::encode(index_name);
+        let encoded_name = encode_index_name(index_name)?;
         let request = self.apply_branch_query(self.client.post(&format!(
             "/v1/table/{}/index/{encoded_name}/drop/",
             self.identifier
@@ -4997,7 +5044,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
     }
 
     async fn prewarm_index(&self, index_name: &str) -> Result<()> {
-        let encoded_name = urlencoding::encode(index_name);
+        let encoded_name = encode_index_name(index_name)?;
         let request = self.apply_branch_query(self.client.post(&format!(
             "/v1/table/{}/index/{encoded_name}/prewarm/",
             self.identifier
@@ -5613,7 +5660,13 @@ mod tests {
             ),
             Field::new(
                 "payload",
-                DataType::Struct(vec![Field::new("text", DataType::Utf8, false)].into()),
+                DataType::Struct(
+                    vec![
+                        Field::new("text", DataType::Utf8, false),
+                        Field::new("bytes", DataType::Binary, false),
+                    ]
+                    .into(),
+                ),
                 false,
             ),
             Field::new(
@@ -8519,6 +8572,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_query_parallelism_with_reranking_is_rejected_before_enterprise_schema_lookup() {
+        let table = Table::new_with_handler_version::<&str>(
+            "my_table",
+            semver::Version::new(0, 2, 0),
+            |request| {
+                panic!(
+                    "unsupported query sent a request to {}",
+                    request.url().path()
+                )
+            },
+        );
+        let query = table
+            .query()
+            .nearest_to(vec![0.1, 0.2])
+            .unwrap()
+            .add_query_vector(vec![0.3, 0.4])
+            .unwrap()
+            .query_parallelism(1)
+            .unwrap()
+            .rerank(Arc::new(crate::rerankers::rrf::RRFReranker::default()));
+        let error = query.execute().await.err().unwrap();
+        assert!(
+            matches!(error, Error::NotSupported { message } if message.contains("query_parallelism"))
+        );
+    }
+
+    #[tokio::test]
     async fn test_unset_query_parallelism_on_enterprise() {
         let table = Table::new_with_handler("my_table", |request| {
             assert!(
@@ -9652,7 +9732,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_create_index_forwards_replace_false_on_existing_route() {
+    async fn test_create_index_forwards_name_and_replace_false_on_existing_route() {
         let table = Table::new_with_handler("my_table", move |request| {
             assert_eq!(request.method(), "POST");
             match request.url().path() {
@@ -9667,6 +9747,7 @@ mod tests {
                     let body = request.body().unwrap().as_bytes().unwrap();
                     let body: serde_json::Value = serde_json::from_slice(body).unwrap();
                     assert_eq!(body["replace"], json!(false));
+                    assert_eq!(body["name"], json!("a_idx-1..v2"));
 
                     http::Response::builder()
                         .status(200)
@@ -9680,6 +9761,7 @@ mod tests {
         table
             .create_index(&["a"], Index::BTree(Default::default()))
             .replace(false)
+            .name("a_idx-1..v2".to_string())
             .execute()
             .await
             .unwrap();
@@ -10185,6 +10267,10 @@ mod tests {
                 "index_type": "IVF_PQ",
                 "metric_type": "l2",
             }),
+            json!({
+                "column": "payload.bytes",
+                "index_type": "BTREE",
+            }),
             {
                 let mut body = serde_json::to_value(InvertedIndexParams::default()).unwrap();
                 body["column"] = "payload.text".into();
@@ -10271,6 +10357,11 @@ mod tests {
             .unwrap();
         table
             .create_index(&["Image.Embedding"], Index::Auto)
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["Payload.Bytes"], Index::Auto)
             .execute()
             .await
             .unwrap();
@@ -11065,6 +11156,95 @@ mod tests {
             "2024-02-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap()
         );
         assert_eq!(versions[1].manifest_size, None);
+    }
+
+    #[tokio::test]
+    async fn test_checkout_as_of_paginated_history() {
+        const TOKEN: &str = "page/2+?";
+        let pages = Arc::new(AtomicUsize::new(0));
+        let list_requests = pages.clone();
+        let table = RemoteTable::new_mock(
+            "my_table".into(),
+            move |request| {
+                assert_eq!(request.method(), "POST");
+                let response = match request.url().path() {
+                    "/v1/table/my_table/version/list/" => {
+                        let query: HashMap<_, _> = request.url().query_pairs().collect();
+                        assert_eq!(query.get("branch").map(|v| v.as_ref()), Some("exp"));
+                        let token = query.get("page_token").map(|v| v.as_ref());
+                        match list_requests.fetch_add(1, Ordering::SeqCst) {
+                            0 => {
+                                assert_eq!(token, None);
+                                json!({
+                                    "versions": [{"version": 1, "timestamp_millis": 1000}],
+                                    "page_token": TOKEN
+                                })
+                            }
+                            1 => {
+                                assert_eq!(token, Some(TOKEN));
+                                json!({
+                                    "versions": [{"version": 2, "timestamp_millis": 2000}],
+                                    "page_token": ""
+                                })
+                            }
+                            _ => panic!("unexpected version-list request"),
+                        }
+                    }
+                    "/v1/table/my_table/describe/" => {
+                        let body = request_body_json(&request);
+                        assert_eq!(body["branch"], "exp");
+                        assert_eq!(body["version"], 2);
+                        json!({"version": 2, "schema": {"fields": []}})
+                    }
+                    path => panic!("unexpected path: {path}"),
+                };
+                http::Response::builder()
+                    .status(200)
+                    .body(response.to_string())
+                    .unwrap()
+            },
+            None,
+        )
+        .with_branch(Some("exp".into()));
+
+        let cutoff = DateTime::from_timestamp_millis(2500).unwrap();
+        table.checkout_as_of(cutoff).await.unwrap();
+        assert_eq!(table.version().await.unwrap(), 2);
+        assert_eq!(pages.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_list_versions_rejects_repeated_page_token() {
+        let pages = Arc::new(AtomicUsize::new(0));
+        let list_requests = pages.clone();
+        let table = Table::new_with_handler("my_table", move |request| {
+            assert_eq!(request.url().path(), "/v1/table/my_table/version/list/");
+            let query: HashMap<_, _> = request.url().query_pairs().collect();
+            let token = query.get("page_token").map(|v| v.as_ref());
+            let response = match list_requests.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    assert_eq!(token, None);
+                    json!({
+                        "versions": [{"version": 1, "timestamp_millis": 1000}],
+                        "page_token": "second"
+                    })
+                }
+                1 => {
+                    assert_eq!(token, Some("second"));
+                    json!({"versions": [], "page_token": "third"})
+                }
+                2 => {
+                    assert_eq!(token, Some("third"));
+                    json!({"versions": [], "page_token": "third"})
+                }
+                _ => panic!("requested a page after its token was repeated"),
+            };
+            http::Response::new(response.to_string())
+        });
+
+        let err = table.list_versions().await.unwrap_err();
+        assert!(err.to_string().contains("repeated a page_token"), "{err}");
+        assert_eq!(pages.load(Ordering::SeqCst), 3);
     }
 
     /// Namespace-backed servers report `timestamp_millis` instead of
@@ -14551,36 +14731,45 @@ mod tests {
         assert!(error.to_string().contains("SQL"));
     }
 
+    #[rstest]
+    #[case("my_index", "my_index")]
+    #[case("café_idx", "caf%C3%A9_idx")] // spellchecker:disable-line
+    #[case("my/index", "my%2Findex")]
     #[tokio::test]
-    async fn test_prewarm_index_sends_the_checked_out_branch() {
+    async fn test_prewarm_index_sends_the_checked_out_branch(
+        #[case] index_name: &str,
+        #[case] encoded_name: &str,
+    ) {
         use lance::dataset::refs::Ref;
 
-        let table =
-            Table::new_with_handler_version("my_table", semver::Version::new(0, 5, 0), |request| {
-                match request.url().path() {
-                    "/v1/table/my_table/branches/create/" => {
-                        http::Response::builder().status(200).body("{}").unwrap()
-                    }
-                    "/v1/table/my_table/index/my_index/prewarm/" => {
-                        let branch = request
-                            .url()
-                            .query_pairs()
-                            .find(|(key, _)| key == "branch")
-                            .map(|(_, value)| value.into_owned());
-                        assert_eq!(branch.as_deref(), Some("feature/dev"));
-                        http::Response::builder()
-                            .status(202)
-                            .body(r#"{"job_id":"prewarm-job"}"#)
-                            .unwrap()
-                    }
-                    path => panic!("unexpected request path: {path}"),
+        let expected_path = format!("/v1/table/my_table/index/{encoded_name}/prewarm/");
+        let table = Table::new_with_handler_version(
+            "my_table",
+            semver::Version::new(0, 5, 0),
+            move |request| match request.url().path() {
+                "/v1/table/my_table/branches/create/" => {
+                    http::Response::builder().status(200).body("{}").unwrap()
                 }
-            });
+                path if path == expected_path => {
+                    let branch = request
+                        .url()
+                        .query_pairs()
+                        .find(|(key, _)| key == "branch")
+                        .map(|(_, value)| value.into_owned());
+                    assert_eq!(branch.as_deref(), Some("feature/dev"));
+                    http::Response::builder()
+                        .status(202)
+                        .body(r#"{"job_id":"prewarm-job"}"#)
+                        .unwrap()
+                }
+                path => panic!("unexpected request path: {path}"),
+            },
+        );
         let branch = table
             .create_branch("feature/dev", Ref::Version(None, None))
             .await
             .unwrap();
-        branch.prewarm_index("my_index").await.unwrap();
+        branch.prewarm_index(index_name).await.unwrap();
     }
 
     #[tokio::test]
@@ -14612,39 +14801,258 @@ mod tests {
         assert!(matches!(e, Error::IndexNotFound { .. }));
     }
 
-    /// Index names are unvalidated, so reserved characters must be
-    /// percent-encoded or they restructure the request path.
     #[tokio::test]
-    async fn test_per_index_paths_encode_reserved_characters() {
-        const NAME: &str = "my/index?a#b c";
-        const PREFIX: &str = "/v1/table/my_table/index/my%2Findex%3Fa%23b%20c";
+    async fn test_generated_index_name_remains_addressable() {
+        let conn = crate::connect("memory://").execute().await.unwrap();
+        let batch = record_batch!(("café", Int32, [1])).unwrap();
+        let schema = batch.schema();
+        let native = conn
+            .create_table("my_table", batch)
+            .execute()
+            .await
+            .unwrap();
+        native
+            .create_index(&["café"], Index::Auto)
+            .execute()
+            .await
+            .unwrap();
+        let generated_name = native.list_indices().await.unwrap()[0].name.clone();
+        assert_eq!(generated_name, "café_idx");
+        let version = native.version().await.unwrap();
+        native
+            .create_index(&["café"], Index::Auto)
+            .name(generated_name.clone())
+            .exist_ok(true)
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(native.version().await.unwrap(), version);
 
-        let table = Table::new_with_handler("my_table", |request| {
-            assert_eq!(request.url().path(), format!("{PREFIX}/stats/"));
-            let body = serde_json::json!({
-              "num_indexed_rows": 1,
-              "num_unindexed_rows": 0,
-              "index_type": "IVF_PQ",
-              "distance_type": "l2"
+        for enriched in [true, false] {
+            let schema = schema.clone();
+            let table = Table::new_with_handler("my_table", move |request| {
+                let body = match request.url().path() {
+                    "/v1/table/my_table/describe/" => describe_response(&schema),
+                    "/v1/table/my_table/create_index/" => {
+                        let body: serde_json::Value =
+                            serde_json::from_slice(request.body().unwrap().as_bytes().unwrap())
+                                .unwrap();
+                        assert!(body.get("name").is_none());
+                        "{}".to_string()
+                    }
+                    "/v1/table/my_table/index/list/" => {
+                        let mut entry = json!({"index_name": "café_idx", "columns": ["café"]});
+                        if enriched {
+                            entry["index_type"] = json!("BTREE");
+                        }
+                        json!({"indexes": [entry]}).to_string()
+                    }
+                    "/v1/table/my_table/index/caf%C3%A9_idx/stats/" => json!({
+                        "num_indexed_rows": 1,
+                        "num_unindexed_rows": 0,
+                        "index_type": "BTREE"
+                    })
+                    .to_string(),
+                    "/v1/table/my_table/index/caf%C3%A9_idx/drop/"
+                    | "/v1/table/my_table/index/caf%C3%A9_idx/prewarm/" => "{}".to_string(),
+                    path => panic!("Unexpected request: {path}"),
+                };
+                http::Response::builder().status(200).body(body).unwrap()
             });
+            table
+                .create_index(&["café"], Index::Auto)
+                .execute()
+                .await
+                .unwrap();
+            assert_eq!(table.list_indices().await.unwrap()[0].name, generated_name);
+            assert!(table.index_stats(&generated_name).await.unwrap().is_some());
+            table.prewarm_index(&generated_name).await.unwrap();
+            table
+                .wait_for_index(&[&generated_name], Duration::from_secs(1))
+                .await
+                .unwrap();
+            table.drop_index(&generated_name).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_unsafe_index_paths_never_send_requests() {
+        let table = Table::new_with_handler("my_table", |request| -> http::Response<String> {
+            panic!("Unsafe index name sent a request to {}", request.url());
+        });
+
+        for name in ["..", ".", ""] {
+            for result in [
+                table.drop_index(name).await,
+                table.prewarm_index(name).await,
+                table.index_stats(name).await.map(|_| ()),
+            ] {
+                assert!(
+                    matches!(result, Err(Error::InvalidInput { .. })),
+                    "Expected invalid input for {name:?}, got {result:?}"
+                );
+            }
+        }
+    }
+
+    #[rstest]
+    #[case("..", false)]
+    #[case(".", false)]
+    #[case("", false)]
+    #[case("..", true)]
+    #[case(".", true)]
+    #[case("", true)]
+    #[tokio::test]
+    async fn test_list_indices_with_legacy_index_name(
+        #[case] legacy_name: &'static str,
+        #[case] enriched: bool,
+    ) {
+        let table = Table::new_with_handler("my_table", move |request| {
+            let body = match request.url().path() {
+                "/v1/table/my_table/describe/" => {
+                    let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+                    describe_response(&schema)
+                }
+                "/v1/table/my_table/index/list/" => {
+                    let mut entries = vec![
+                        json!({"index_name": legacy_name, "columns": ["a"]}),
+                        json!({"index_name": "Customer lookup", "columns": ["a"]}),
+                        json!({"index_name": "café_idx", "columns": ["a"]}),
+                    ];
+                    if enriched {
+                        for entry in &mut entries {
+                            entry["index_type"] = json!("BTREE");
+                        }
+                    }
+                    json!({"indexes": entries}).to_string()
+                }
+                "/v1/table/my_table/index/Customer%20lookup/stats/"
+                | "/v1/table/my_table/index/caf%C3%A9_idx/stats/" => json!({
+                    "num_indexed_rows": 1,
+                    "num_unindexed_rows": 0,
+                    "index_type": "BTREE"
+                })
+                .to_string(),
+                path => panic!("Legacy index name caused an unexpected request to {path}"),
+            };
+            http::Response::builder().status(200).body(body).unwrap()
+        });
+        let indices = table.list_indices().await.unwrap();
+        let expected = if enriched {
+            vec![legacy_name, "Customer lookup", "café_idx"]
+        } else {
+            vec!["Customer lookup", "café_idx"]
+        };
+        assert_eq!(
+            indices
+                .iter()
+                .map(|index| index.name.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        table
+            .wait_for_index(&["Customer lookup", "café_idx"], Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[rstest]
+    #[case("Customer lookup", "Customer%20lookup", false)]
+    #[case("Customer lookup", "Customer%20lookup", true)]
+    #[case("café_idx", "caf%C3%A9_idx", false)] // spellchecker:disable-line
+    #[case("café_idx", "caf%C3%A9_idx", true)] // spellchecker:disable-line
+    #[tokio::test]
+    async fn test_custom_index_names_remote_lifecycle(
+        #[case] name: &'static str,
+        #[case] encoded_name: &str,
+        #[case] background: bool,
+    ) {
+        let prefix = format!("/v1/table/my_table/index/{encoded_name}");
+        let table = Table::new_with_handler("my_table", move |request| {
+            let body = match request.url().path() {
+                "/v1/table/my_table/describe/" => {
+                    describe_response(&Schema::new(vec![Field::new("a", DataType::Int32, false)]))
+                }
+                "/v1/table/my_table/create_index/" => {
+                    let body = request_body_json(&request);
+                    assert_eq!(body["name"], name);
+                    assert_eq!(body["replace"], false);
+                    assert_eq!(request.url().query(), Some("exist_ok=true"));
+                    "{}".to_string()
+                }
+                "/v1/table/my_table/index/list/" => json!({"indexes": [{
+                    "index_name": name, "columns": ["a"], "index_type": "BTREE"
+                }]})
+                .to_string(),
+                path if path == format!("{prefix}/stats/") => json!({
+                    "num_indexed_rows": 1, "num_unindexed_rows": 0, "index_type": "BTREE"
+                })
+                .to_string(),
+                path if path == format!("{prefix}/drop/")
+                    || path == format!("{prefix}/prewarm/") =>
+                {
+                    "{}".to_string()
+                }
+                path => panic!("Unexpected index route: {path}"),
+            };
+            http::Response::builder().status(200).body(body).unwrap()
+        });
+        for _ in 0..2 {
+            let builder = table
+                .create_index(&["a"], Index::Auto)
+                .name(name.to_string())
+                .exist_ok(true);
+            if background {
+                builder.execute_async().await.unwrap().wait().await.unwrap();
+            } else {
+                builder.execute().await.unwrap();
+            }
+        }
+        assert_eq!(table.list_indices().await.unwrap()[0].name, name);
+        assert!(table.index_stats(name).await.unwrap().is_some());
+        table.prewarm_index(name).await.unwrap();
+        table
+            .wait_for_index(&[name], Duration::from_secs(1))
+            .await
+            .unwrap();
+        table.drop_index(name).await.unwrap();
+    }
+
+    #[rstest]
+    #[case("my_index-1..v2", "my_index-1..v2")]
+    #[case("café_idx", "caf%C3%A9_idx")] // spellchecker:disable-line
+    #[case("my/index", "my%2Findex")]
+    #[case("my\\index", "my%5Cindex")]
+    #[case("%2e%2e", "%252e%252e")]
+    #[case("my/index?a#b c", "my%2Findex%3Fa%23b%20c")]
+    #[tokio::test]
+    async fn test_per_index_paths_preserve_existing_names(
+        #[case] name: &str,
+        #[case] encoded_name: &str,
+    ) {
+        let prefix = format!("/v1/table/my_table/index/{encoded_name}");
+        let table = Table::new_with_handler("my_table", move |request| {
+            let path = request.url().path();
+            let suffix = path
+                .strip_prefix(&prefix)
+                .unwrap_or_else(|| panic!("Unexpected index route: {path}"));
+            let body = match suffix {
+                "/stats/" => json!({
+                    "num_indexed_rows": 1,
+                    "num_unindexed_rows": 0,
+                    "index_type": "BTREE"
+                }),
+                "/drop/" | "/prewarm/" => json!({}),
+                _ => panic!("Unexpected index route: {path}"),
+            };
             http::Response::builder()
                 .status(200)
-                .body(serde_json::to_string(&body).unwrap())
+                .body(body.to_string())
                 .unwrap()
         });
-        assert!(table.index_stats(NAME).await.unwrap().is_some());
-
-        let table = Table::new_with_handler("my_table", |request| {
-            assert_eq!(request.url().path(), format!("{PREFIX}/drop/"));
-            http::Response::builder().status(200).body("{}").unwrap()
-        });
-        table.drop_index(NAME).await.unwrap();
-
-        let table = Table::new_with_handler("my_table", |request| {
-            assert_eq!(request.url().path(), format!("{PREFIX}/prewarm/"));
-            http::Response::builder().status(200).body("{}").unwrap()
-        });
-        table.prewarm_index(NAME).await.unwrap();
+        assert!(table.index_stats(name).await.unwrap().is_some());
+        table.prewarm_index(name).await.unwrap();
+        table.drop_index(name).await.unwrap();
     }
 
     #[tokio::test]
