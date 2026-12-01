@@ -80,17 +80,23 @@ jobs:
           gh release download --repo lancedb/lancedb --dir archives \
             --pattern 'lancedb-*.tar.gz' --pattern SHA256SUMS -- "$CLI_TAG"
           python -m ci.build_cli_wheels "$CLI_TAG" archives wheels
-      - uses: actions/checkout@v6
-        with:
-          ref: refs/tags/${{ env.CLI_TAG }}
-          path: release-source
-          persist-credentials: false
-      - name: Package source from the matching release tag
+      - name: Resolve the published CLI source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+        shell: bash
         run: |
-          cd release-source
-          GITHUB_REF="refs/tags/$CLI_TAG" python ci/package_cli.py version > CLI_VERSION
-          cp ../ci/cli_wheel/sdist/{pyproject.toml,MANIFEST.in,CLI_README.md} .
-          python -m build --sdist --outdir ../sdist
+          gh api "repos/lancedb/lancedb/releases/tags/$CLI_TAG" |
+            jq -e --arg tag "$CLI_TAG" '.tag_name == $tag and .draft == false and .published_at != null'
+          git fetch --depth=1 --no-tags https://github.com/lancedb/lancedb.git "refs/tags/$CLI_TAG"
+          commit=$(git rev-parse 'FETCH_HEAD^{commit}')
+          if [[ -n "$RELEASE_SHA" && "$commit" != "$RELEASE_SHA" ]]; then
+            echo "The release tag no longer points to the commit that published it." >&2
+            exit 1
+          fi
+          echo "CLI_SOURCE_COMMIT=$commit" >> "$GITHUB_ENV"
+      - name: Package source from the matching release tag
+        run: bash ci/cli_wheel/build_sdist.sh "$CLI_SOURCE_COMMIT" "$CLI_TAG" sdist
       - uses: actions/upload-artifact@v7
         with:
           name: lancedb-tools-sdist
