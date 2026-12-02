@@ -106,6 +106,15 @@ model-based reranker from TypeScript or Rust, you must implement the hybrid rera
 yourself.
 </Note>
 
+{/*
+Draft for the single-mode reranking SDK release. Replace the hybrid-only SDK
+guidance in the note above with this paragraph.
+
+Rust supports vector, full-text and hybrid reranking. TypeScript supports vector
+and hybrid reranking. Both SDKs provide `RRFReranker` and let you implement a
+[custom reranker](#custom).
+*/}
+
 
 ### Multi-vector reranking {#multi-vector-reranking}
 Use `rerank_multivector()` to combine result sets from several vector queries.
@@ -142,6 +151,14 @@ Python custom rerankers implement `rerank_hybrid()` and can optionally implement
 `rerank_vector()` and `rerank_fts()`. TypeScript and Rust expose hybrid reranking
 interfaces. See [the interface requirements](#custom) before implementing one.
 
+{/*
+Draft for the single-mode reranking SDK release. Replace the TypeScript and
+Rust sentence above with this sentence.
+
+For single-mode searches, Rust exposes vector and full-text callbacks and
+TypeScript exposes a vector callback.
+*/}
+
 ## Algorithm options
 
 The following sections describe the Python constructor options and examples.
@@ -167,6 +184,26 @@ why it's the default reranker for LanceDB hybrid search. The implementation foll
 > **Supported query types:** hybrid search and [multi-vector reranking](/reranking#multi-vector-reranking).
 > Because RRF fuses two or more ranked lists, it can't rerank a single vector or full-text result set
 > on its own. Calling `rerank_vector` or `rerank_fts` on an `RRFReranker` raises `NotImplementedError`.
+
+{/*
+Draft for the single-mode reranking SDK release. Replace the supported query
+types note above with these paragraphs.
+
+Use `RRFReranker` with vector-only, full-text-only or hybrid search in Python
+and Rust, or with vector-only or hybrid search in TypeScript. Python also
+supports [multi-vector reranking](/reranking#multi-vector-reranking).
+
+On a single ranked list, `RRFReranker` keeps retrieval order and computes
+`_relevance_score` as `1 / (rank + K)`, starting at rank 1. It scores by position
+without requiring `_rowid` and includes the score column on empty results. In
+Python, `return_score="all"` also keeps `_distance` for vector search or
+`_score` for full-text search. When passing a precomputed vector to the Python
+query builder, supply the text with `.rerank(reranker, query_string=query)`.
+
+For independent searches against a single-vector column, submit one query
+vector per search. A multivector column combines multiple query vectors into
+one ranked list.
+*/}
 
 
 <CodeGroup>
@@ -362,6 +399,27 @@ implement those methods.
 The Python base class exposes hybrid, vector-only, and FTS-only rerank hooks. TypeScript and Rust
 currently expose the custom reranker interface for hybrid reranking. In Rust, a custom reranker must
 also satisfy the trait bounds `Debug + Send + Sync`.
+
+{/*
+Draft for the single-mode reranking SDK release. Keep the Python sentence and
+replace the TypeScript and Rust guidance above with this section.
+
+- In Rust, implement `Reranker` with `rerank_hybrid()` and override
+  `rerank_vector()` or `rerank_fts()` for the single-mode queries you support.
+  Pass the reranker to `.rerank(...)` on a vector or full-text query. The vector
+  callback receives an empty query string and the full-text callback receives
+  the search text. The trait requires `Debug + Send + Sync`.
+- In TypeScript, implement `rerankHybrid()` and add `rerankVector()` to use the
+  reranker with `table.vectorSearch(...).rerank(...)`. The vector callback
+  receives an empty query string.
+
+Hybrid search calls the hybrid callback once with both lists. In Rust and
+TypeScript, single-mode callbacks receive Arrow record batches and return a
+batch in relevance order. By default the output schema keeps the
+input fields and adds a non-nullable Float32 `_relevance_score`. If your callback
+changes the output fields, declare its schema with `output_schema()` in Rust or
+`outputSchema()` in TypeScript.
+*/}
 
 ### Interface {#custom-interface}
 

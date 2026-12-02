@@ -6,6 +6,7 @@ import json
 import os
 import pickle
 import threading
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import List, Optional, Union
 from unittest.mock import MagicMock, patch
@@ -366,27 +367,19 @@ def test_embedding_with_bad_results(tmp_path):
     assert tbl["vector"].null_count == 1
 
 
-def test_embedding_with_empty_output_vectors(tmp_path):
-    """Regression test for issue #1672.
-
-    When an embedding function returns an empty list (e.g. for empty-string
-    inputs), _append_vector_columns used to crash because PyArrow cannot cast
-    [] into a fixed-size list element.  The fix replaces wrong-length vectors
-    with None before building the Arrow array so that _handle_bad_vectors can
-    process them normally.
-    """
+@pytest.mark.parametrize("operation", ["create", "append"])
+@pytest.mark.parametrize("policy", ["error", "drop", "fill", "null"])
+def test_embedding_with_empty_output_vectors(tmp_path, operation, policy):
+    """Unusable generated embeddings must still obey the bad-vector policy."""
 
     @register("empty-vec-embedding")
     class EmptyVecEmbeddingFunction(TextEmbeddingFunction):
         def ndims(self):
-            return 128
+            return 2
 
         def generate_embeddings(self, texts: Union[List[str], np.ndarray]) -> list:
-            # Simulate a model that returns an empty list for blank inputs
-            return [
-                [] if text.strip() == "" else np.random.randn(self.ndims()).tolist()
-                for text in texts
-            ]
+            outputs = {"empty": [], "missing": None, "wrong_width": [6.0]}
+            return [outputs.get(text, [1.0, 2.0]) for text in texts]
 
     db = lancedb.connect(tmp_path)
     registry = EmbeddingFunctionRegistry.get_instance()
@@ -394,19 +387,80 @@ def test_embedding_with_empty_output_vectors(tmp_path):
 
     class Schema(LanceModel):
         text: str = model.SourceField()
-        vector: Vector(model.ndims()) = model.VectorField()
+        feature: Vector(model.ndims(), nullable=True) = model.VectorField()
 
-    table = db.create_table("test_empty_vec", schema=Schema, mode="overwrite")
+    table_name = "test_empty_vec"
+    if operation == "append":
+        table = db.create_table(table_name, schema=Schema)
 
-    # Should not crash; the row with the empty string should be dropped
-    table.add(
-        [{"text": "hello world"}, {"text": ""}, {"text": "foo"}],
-        on_bad_vectors="drop",
+    good = {"text": "good", "feature": [1.0, 2.0]}
+    texts = ["good", "empty", "missing", "wrong_width"]
+    data = [{"text": text} for text in texts]
+
+    def write():
+        options = dict(on_bad_vectors=policy, fill_value=-1.0)
+        if operation == "append":
+            table.add(data, **options)
+        else:
+            config = EmbeddingFunctionConfig(
+                source_column="text", vector_column="feature", function=model
+            )
+            db.create_table(table_name, data, embedding_functions=[config], **options)
+
+    if policy == "error":
+        with pytest.raises((RuntimeError, ValueError), match="Vector column 'feature'"):
+            write()
+        if operation == "append":
+            assert db.open_table(table_name).count_rows() == 0
+        return
+
+    write()
+    expected = [good]
+    if policy != "drop":
+        replacement = [-1.0, -1.0] if policy == "fill" else None
+        expected.extend({"text": text, "feature": replacement} for text in texts[1:])
+    assert db.open_table(table_name).to_arrow().to_pylist() == expected
+
+
+@pytest.mark.parametrize("operation", ["create", "append"])
+@pytest.mark.parametrize("policy", ["error", "drop", "fill", "null"])
+def test_failed_binary_embeddings_stay_null(tmp_path, operation, policy):
+    @register("binary-embedding")
+    class BinaryEmbeddingFunction(TextEmbeddingFunction):
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts: Union[List[str], np.ndarray]) -> list:
+            outputs = {"empty": [], "missing": None, "wrong_width": [6]}
+            return [outputs.get(text, [255, 255]) for text in texts]
+
+    model = BinaryEmbeddingFunction.create()
+
+    class Schema(LanceModel):
+        text: str = model.SourceField()
+        vector: Vector(model.ndims(), value_type=pa.uint8()) = model.VectorField()
+
+    db = lancedb.connect(tmp_path)
+    texts = ["empty", "valid", "missing", "wrong_width"]
+    data = [{"text": text} for text in texts]
+    if operation == "create":
+        db.create_table("binary", data, schema=Schema, on_bad_vectors=policy)
+    else:
+        db.create_table("binary", schema=Schema).add(data, on_bad_vectors=policy)
+
+    reopened = db.open_table("binary")
+    assert reopened.schema.field("vector").type == pa.list_(pa.uint8(), 2)
+    results = (
+        reopened.search(np.array([0, 0], dtype=np.uint8))
+        .distance_type("hamming")
+        .limit(len(texts))
+        .to_arrow()
     )
-
-    assert len(table) == 2
-    texts = table.to_arrow()["text"].to_pylist()
-    assert "" not in texts
+    assert results["text"].to_pylist() == ["valid"]
+    assert reopened.to_arrow().to_pylist() == [
+        {"text": text, "vector": [255, 255] if text == "valid" else None}
+        for text in texts
+    ]
 
 
 def test_with_existing_vectors(tmp_path):
@@ -1254,6 +1308,121 @@ def test_open_clip_opens_percent_encoded_file_uri(tmp_path):
 
     with OpenClipEmbeddings._to_pil(None, image_path.as_uri()) as image:
         assert image.size == (4, 4)
+
+
+def test_open_clip_preserves_image_inputs(tmp_path, monkeypatch):
+    Image = pytest.importorskip("PIL.Image")
+    from lancedb.embeddings import open_clip
+
+    image_path = tmp_path / "image #1%.png"
+    Image.new("RGB", (4, 4)).save(image_path)
+    encoded = image_path.read_bytes()
+    url = "https://example.org/image.png"
+    retrieve = MagicMock(return_value=encoded)
+    monkeypatch.setattr(open_clip, "url_retrieve", retrieve)
+
+    for source in (str(image_path), image_path, encoded, url):
+        with open_clip.OpenClipEmbeddings._to_pil(None, source) as image:
+            assert image.size == (4, 4)
+    retrieve.assert_called_once_with(url)
+
+
+@pytest.fixture
+def open_clip_image_table(tmp_path, monkeypatch):
+    Image = pytest.importorskip("PIL.Image")
+    from lancedb.embeddings import open_clip
+
+    image_path = tmp_path / "frame #1%.png"
+    Image.new("RGB", (4, 4), "red").save(image_path)
+
+    def preprocess(image):
+        assert image.getpixel((0, 0)) == (255, 0, 0)
+        return SimpleNamespace(unsqueeze=lambda _: np.array([1.0, 0.0]))
+
+    preprocess_image = MagicMock(side_effect=preprocess)
+    backend = MagicMock()
+    backend.create_model_and_transforms.return_value = (
+        MagicMock(),
+        None,
+        preprocess_image,
+    )
+    modules = {
+        "open_clip": backend,
+        "torch": SimpleNamespace(no_grad=nullcontext),
+        "PIL.Image": Image,
+    }
+    monkeypatch.setattr(
+        open_clip, "attempt_import_or_raise", lambda name, *_: modules[name]
+    )
+    text_encoder = MagicMock(return_value=np.array([0.0, 1.0]))
+    monkeypatch.setattr(
+        open_clip.OpenClipEmbeddings, "generate_text_embeddings", text_encoder
+    )
+    monkeypatch.setattr(
+        open_clip.OpenClipEmbeddings,
+        "_encode_and_normalize_image",
+        lambda _, tensor: tensor,
+    )
+    embedder = get_registry().get("open-clip").create(max_retries=0)
+
+    class Frames(LanceModel):
+        image_path: str = embedder.SourceField()
+        vector: Vector(embedder.ndims()) = embedder.VectorField()
+
+    text_encoder.reset_mock()
+    return Frames, image_path, text_encoder, preprocess_image
+
+
+def test_open_clip_image_path_search(tmp_path, open_clip_image_table):
+    from PIL import Image
+
+    schema, image_path, text_encoder, preprocess_image = open_clip_image_table
+    db = lancedb.connect(tmp_path / "db")
+    table = db.create_table("frames", schema=schema)
+    table.add([{"image_path": str(image_path)}])
+    table = db.open_table("frames")
+    assert table.to_arrow()["vector"].to_pylist() == [[1.0, 0.0]]
+
+    with Image.open(image_path) as image:
+        for query in (str(image_path), image, image_path):
+            result = table.search(query, query_type="vector").limit(1).to_list()
+            assert result[0]["image_path"] == str(image_path)
+        assert image.getpixel((0, 0)) == (255, 0, 0)
+
+    text_encoder.assert_called_once_with(str(image_path))
+    assert preprocess_image.call_count == 3  # ingestion, PIL query, path query
+
+    corrupt_path = tmp_path / "corrupt.png"
+    corrupt_path.write_bytes(b"invalid image")
+    for path, error in (
+        (tmp_path / "missing.png", FileNotFoundError),
+        (corrupt_path, Image.UnidentifiedImageError),
+    ):
+        with pytest.raises(Exception, match=r"Maximum number of retries") as exc:
+            table.search(path, query_type="vector")
+        assert isinstance(exc.value.__cause__, error)
+    text_encoder.assert_called_once_with(str(image_path))
+
+
+@pytest.mark.asyncio
+async def test_async_open_clip_image_path_search(tmp_path, open_clip_image_table):
+    from PIL import Image
+
+    schema, image_path, text_encoder, preprocess_image = open_clip_image_table
+    db = await lancedb.connect_async(tmp_path / "db")
+    table = await db.create_table("frames", schema=schema)
+    await table.add([{"image_path": str(image_path)}])
+    table = await db.open_table("frames")
+    assert (await table.to_arrow())["vector"].to_pylist() == [[1.0, 0.0]]
+
+    with Image.open(image_path) as image:
+        for query in (str(image_path), image, image_path):
+            search = await table.search(query, query_type="vector")
+            result = await search.limit(1).to_list()
+            assert result[0]["image_path"] == str(image_path)
+
+    text_encoder.assert_called_once_with(str(image_path))
+    assert preprocess_image.call_count == 3  # ingestion, PIL query, path query
 
 
 def test_open_clip_model_in_eval_mode():

@@ -1068,7 +1068,9 @@ async function applyEmbeddingsFromMetadata(
   schema: Schema,
 ): Promise<ArrowTable> {
   const registry = getRegistry();
-  const functions = await registry.parseFunctions(schema.metadata);
+  const functions = parseEmbeddingMetadata(
+    schema.metadata.get("embedding_functions")!,
+  );
 
   const columns = Object.fromEntries(
     table.schema.fields.map((field) => [
@@ -1077,41 +1079,35 @@ async function applyEmbeddingsFromMetadata(
     ]),
   );
 
-  for (const functionEntry of functions.values()) {
-    const sourceColumn = columns[functionEntry.sourceColumn];
-    const destColumn = functionEntry.vectorColumn;
-    if (sourceColumn === undefined) {
+  for (const { name, model, sourceColumn, vectorColumn } of functions) {
+    const existingColumn = columns[vectorColumn];
+    if (
+      table.numRows === 0 ||
+      (existingColumn && existingColumn.nullCount !== existingColumn.length)
+    ) {
+      continue;
+    }
+
+    const source = columns[sourceColumn];
+    if (source === undefined) {
       throw new Error(
-        `Cannot apply embedding function because the source column '${functionEntry.sourceColumn}' was not present in the data`,
+        `Cannot apply embedding function because the source column '${sourceColumn}' was not present in the data`,
       );
     }
-
-    // Check if destination column exists and handle accordingly
-    if (columns[destColumn] !== undefined) {
-      const existingColumn = columns[destColumn];
-      // If the column exists but is all null, we can fill it with embeddings
-      if (existingColumn.nullCount !== existingColumn.length) {
-        // Column has non-null values, skip embedding application
-        continue;
-      }
+    const provider = registry.get(name);
+    if (!provider) {
+      throw new Error(`Function "${name}" not found in registry`);
     }
-
-    if (table.batches.length > 1) {
-      throw new Error(
-        "Internal error: `makeArrowTable` unexpectedly created a table with more than one batch",
-      );
-    }
-    const values = sourceColumn.toArray();
-
-    const vectors =
-      await functionEntry.function.computeSourceEmbeddings(values);
+    const embedding = await provider.create(model);
+    const values = source.toArray();
+    const vectors = await embedding.computeSourceEmbeddings(values);
     if (vectors.length !== values.length) {
       throw new Error(
         "Embedding function did not return an embedding for each input element",
       );
     }
     let destType: DataType;
-    const dtype = schema.fields.find((f) => f.name === destColumn)!.type;
+    const dtype = schema.fields.find((f) => f.name === vectorColumn)!.type;
     if (isFixedSizeList(dtype)) {
       destType = sanitizeType(dtype);
     } else {
@@ -1120,8 +1116,7 @@ async function applyEmbeddingsFromMetadata(
           dtype,
       );
     }
-    const vector = makeVector(vectors, destType);
-    columns[destColumn] = vector;
+    columns[vectorColumn] = makeVector(vectors, destType);
   }
 
   // Add any missing columns from the schema as null vectors

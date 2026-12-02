@@ -910,6 +910,37 @@ of raw SQL strings with [where][lancedb.query.LanceQueryBuilder.where] and
 
 ::: lancedb.query.Query
 
+Use `query.to_result(track_total_hits=True)` to stream a page and read its exact
+pre-pagination count after EOF. A positive integer up to `2**64 - 1` requests a
+capped count. At the cap, `relation` is `"gte"`. Call `result.close()` or use a
+context manager to cancel an unfinished read.
+
+Embedded scalar queries and supported row-level lexical queries can request counts.
+A requested count on an unsupported plan raises
+`lancedb.exceptions.UnsupportedMetadata` before yielding batches. The rich terminal
+supports `with_row_address()` on plain Embedded scans. Each returned row's
+`_rowaddr` identifies its physical fragment and offset in the query snapshot.
+`with_fragments()` and `fragment_ids()` raise `UnsupportedMetadata`.
+Before EOF, `metadata()` raises `MetadataPending`.
+An early close raises `MetadataCancelled` on subsequent access. Stream failures
+retain the underlying exception, including its request ID when supplied. An
+explicit count can still take time or fail after the final data batch. For
+example, a full-text query may scan visible text to establish the count.
+
+```python
+with table.search().where("year >= 2020").limit(10).to_result(track_total_hits=100) as result:
+    for batch in result.batches:
+        print(batch.num_rows)
+    hits = result.metadata().total_hits
+    print(hits.relation, hits.value)  # "gte", 100 if at least 100 rows match
+```
+
+::: lancedb.query_result.QueryResult
+
+::: lancedb.query_result.QueryMetadata
+
+::: lancedb.query_result.TotalHits
+
 ::: lancedb.query.ColumnOrdering
 
 ::: lancedb.query.LanceQueryBuilder
@@ -1022,11 +1053,16 @@ with `search().with_row_id(True).to_arrow()` and pass the result to the fetch AP
 One missing or deleted row ID rejects the entire blob-read batch; the APIs do
 not return partial results.
 
-Row positions are not row IDs. To read by position, call
-`take_offsets(offsets, with_row_id=True)` first and pass the resulting `_rowid`
-values; `fetch_blobs` remains row-ID based. A query result table that carries
-snapshot metadata keeps the snapshot that produced it on LanceDB Enterprise, so
-the fetched bytes or files stay pinned if the table changes. Metadata-free
+Use [`Table.take_blob_files`][lancedb.table.Table.take_blob_files] or
+[`AsyncTable.take_blob_files`][lancedb.table.AsyncTable.take_blob_files] to open
+files by zero-based row position in the table's visible snapshot. The result
+follows the requested order and gives every duplicate its own file cursor.
+Negative or out-of-range positions fail the entire call. Enterprise supports
+Blob V2 columns on native tables with a gateway that verifies query snapshots.
+
+For row-ID based fetches, get `_rowid` from a query. A query result table that
+carries snapshot metadata keeps the snapshot that produced it on LanceDB
+Enterprise, so the fetched bytes or files stay pinned if the table changes. Metadata-free
 inputs, including legacy query responses and plain row-ID lists, are read from
 the table handle's current snapshot; keep the source unchanged between selection
 and fetching. Partial snapshot metadata fails explicitly. For `fetch_blob_files`,
@@ -1034,9 +1070,10 @@ a snapshot-bound read also fails explicitly when the serving node cannot echo
 the immutable identity. The basic remote Blob API floor (server 0.5.0) does not
 by itself provide that echo capability.
 
-Local and remote `BlobFile` handles prefetch 512 KiB for sequential reads by
-default. Pass `buffer_size=0` to `fetch_blob_files`, `open_blob_file`, or
-`open_blob_files` for sparse reads, or choose another window size in bytes.
+Embedded and Enterprise `BlobFile` handles prefetch 512 KiB for sequential reads
+by default. Pass `buffer_size=0` to `take_blob_files`, `fetch_blob_files`,
+`open_blob_file`, or `open_blob_files` for sparse reads, or choose another window
+size in bytes.
 Call `file.set_buffer_size(size)` to change it without moving the cursor;
 changing the size discards unused prefetched bytes. Explicit `read_range` and
 `read_ranges` calls always read exactly the requested intervals and leave the
@@ -1343,6 +1380,8 @@ and sample positions.
 ::: lancedb.permutation.PermutationBuilder
 
 ::: lancedb.permutation.Permutation
+    options:
+      filters: ["!^_", "^__getitem__$", "^__getitems__$"]
 
 ::: lancedb.permutation.Transforms
 
@@ -1461,6 +1500,17 @@ to return the entire (typically filtered) table. Vector searches return the
 rows nearest to a query vector and can be created with the
 [AsyncTable.vector_search][lancedb.table.AsyncTable.vector_search] method.
 
+Use an async context manager to release an unfinished query when leaving the
+loop early. Read the count after the iterator reaches EOF.
+
+```python
+async with await table.query().limit(10).to_result(track_total_hits=True) as result:
+    async for batch in result.batches:
+        print(batch.num_rows)
+    print(result.metadata().total_hits.value)
+```
+
+::: lancedb.query_result.AsyncQueryResult
 
 ::: lancedb.query.AsyncQuery
     options:

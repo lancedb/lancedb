@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 use super::{
-    SqlClient,
+    SqlClient, SqlSubmission,
     materialized_view::quote_identifier,
     objects::{definition, description, literal, string_lists, strings},
 };
@@ -74,19 +74,21 @@ impl SqlClient {
         })?;
         body.as_object_mut().unwrap().remove("name");
         body.as_object_mut().unwrap().remove("exist_ok");
-        self.object_job(
-            ExecuteQueryRequest {
-                query: format!(
-                    "CREATE FUNCTION{if_not_exists} {name} FROM {}",
-                    literal(&body.to_string())
-                ),
-                default_namespace_path: namespace.to_vec(),
-                parameters: None,
-                options: Default::default(),
-            },
-            definition,
-        )
-        .await
+        let submitted = self
+            .execute_with_submission(
+                ExecuteQueryRequest {
+                    query: format!(
+                        "CREATE FUNCTION{if_not_exists} {name} FROM {}",
+                        literal(&body.to_string())
+                    ),
+                    default_namespace_path: namespace.to_vec(),
+                    parameters: None,
+                    options: Default::default(),
+                },
+                SqlSubmission::FunctionRegistration,
+            )
+            .await?;
+        Ok(Self::object_job_from_query(submitted.query, definition))
     }
     pub(in crate::remote) async fn describe_function(
         &self,

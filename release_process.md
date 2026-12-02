@@ -138,6 +138,17 @@ Select `bump-minor` according to the version and breaking-change check below.
 > is needed and fail the `Create Release Commit` job. To fix, select the
 > "bump minor version" option.
 
+### Retrying Java publication
+
+If the original Java publishing workflow can no longer be rerun, dispatch it
+from `main` with the existing release tag. The workflow checks out that tag,
+verifies the Maven versions, and uses the same destination and signing steps
+as a tag-triggered run. Check the destination for the version before retrying.
+
+```bash
+gh workflow run java-publish.yml --repo lancedb/lancedb --ref main -f tag=v0.42.1
+```
+
 ### CLI release packages
 
 The GitHub Release workflow calls **CLI release packages** before creating the
@@ -172,11 +183,18 @@ release designation.
 
 ### Python CLI wheels
 
-Run the **CLI Python wheels** workflow with a published CLI tag to build the
-`lancedb-tools` wheels. It verifies the release archives against `SHA256SUMS`,
-bundles the native executable and its notices, and saves the three wheels as
+When **GitHub Release** finishes, **CLI Python wheels** runs from `main` for the
+stable tag if that attempt published the CLI archives. It verifies the archives
+against `SHA256SUMS`, bundles the native executable and its notices, and saves the three wheels as
 the `lancedb-tools-wheels` Actions artifact. Python package versions follow
 PEP 440 (for example, CLI `v0.42.0-beta.30` becomes `0.42.0b30`).
+
+The same run builds a source distribution from the tagged Rust workspace and
+saves it as `lancedb-tools-sdist`. Installers can compile the CLI locally when
+no wheel matches. Source builds need rustup, a C/C++ compiler, CMake, and
+`protoc`. The Intel macOS job installs by package name from the four release
+files and checks that the installer chose the source archive and built a
+working x86-64 executable.
 
 The workflow tests `uvx` and `pipx` against the artifact on each supported
 platform. To try a downloaded wheel on a matching machine, substitute its
@@ -188,19 +206,19 @@ pipx install "$wheel"
 lancedb profile list
 ```
 
-To publish a stable CLI release, wait until its three CLI archives and
-`SHA256SUMS` are on GitHub Releases. Dispatch the workflow from `main` with
-the exact release tag and request publication:
+To recover a missed automatic run, first check the **CLI Python wheels** run
+history for the tag. If the release archives are published and the tag has no
+wheel run, dispatch it from `main`:
 
 ```sh
 gh workflow run cli-wheels.yml --repo lancedb/lancedb --ref main -f tag=v0.42.0 -f publish=true
 ```
 
-After all three native install jobs pass, a release maintainer checks the tag
-and install results and approves the `pypi-cli` deployment in the workflow run.
-The upload job publishes the tested wheels and verifies their SHA-256 digests
+After the three wheel tests and the Intel macOS source install pass, a member of the `release` team checks
+the tag and install results and approves the `pypi-cli` deployment in the workflow run.
+The upload job publishes the tested wheels and source archive and verifies their SHA-256 digests
 against PyPI. If an upload stops partway, rerun the failed job in the same run
-to finish uploading the original wheels. To verify the public install:
+to finish uploading the original wheels and source archive. To verify the public install:
 
 ```sh
 uvx --from lancedb-tools==0.42.0 lancedb --version
