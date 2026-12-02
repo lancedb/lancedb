@@ -13,8 +13,8 @@ import pytest
 from utils import start_server_thread
 
 
-DESCRIBE = 'DESCRIBE FUNCTION "embed"'
-DESCRIBE_VERSION = "DESCRIBE FUNCTION \"embed\" WITH (version = '1')"
+DESCRIBE = 'DESCRIBE FUNCTION "embed" FORMAT JSON'
+DESCRIBE_VERSION = "DESCRIBE FUNCTION \"embed\" WITH (version = '1') FORMAT JSON"
 LIST = 'SHOW FUNCTIONS HISTORY IN "public" LIMIT 1000'
 CONTINUE = "SHOW FUNCTIONS HISTORY IN \"public\" LIMIT 1 FROM 'opaque''cursor'"
 TRAILING_INPUT = "unexpected trailing input after the statement: "
@@ -127,7 +127,9 @@ async def test_function_catalog_reads_and_pages_after_discovery_404(
     )
     first = json.loads(fixture.read_text())
     second = {**first, "version": "2"}
-    description = pa.table({"definition": [json.dumps(first)]})
+    description = pa.table(
+        {"description": [json.dumps(first)]}
+    ).replace_schema_metadata({"lancedb.describe.format": "json"})
     page = pa.table({"definition": [json.dumps(first)]}).replace_schema_metadata(
         {"lancedb.next_page_token": "opaque'cursor"}
     )
@@ -168,12 +170,17 @@ async def test_function_catalog_reads_and_pages_after_discovery_404(
 async def test_function_catalog_keeps_malformed_result_errors(flight_catalog):
     flight_catalog.replies.extend(
         [
-            (DESCRIBE, pa.table({"definition": ["malformed JSON"]})),
+            (
+                DESCRIBE,
+                pa.table({"description": ["malformed JSON"]}).replace_schema_metadata(
+                    {"lancedb.describe.format": "json"}
+                ),
+            ),
             (LIST, pa.table({"name": ["embed"]})),
         ]
     )
     db = await connect(flight_catalog, True)
-    with pytest.raises(RuntimeError, match="invalid SQL definition"):
+    with pytest.raises(RuntimeError, match="Invalid DESCRIBE JSON document"):
         await db.get_function("embed")
     with pytest.raises(RuntimeError, match="missing string column 'definition'"):
         await anext(db.list_functions())
