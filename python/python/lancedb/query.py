@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import math
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
@@ -346,6 +347,21 @@ def _query_needs_lance_scanner(builder: Any) -> bool:
         or query.fragment_ids is not None
         or bool(query.with_row_address)
     )
+
+
+def _accepts_blob_mode(fn: Any) -> bool:
+    """Return whether a custom to_arrow override accepts a blob_mode keyword."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return True
+    blob_param = params.get("blob_mode")
+    if blob_param is not None and blob_param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def _raise_unsupported_fragment_constraints(
@@ -1649,11 +1665,7 @@ class LanceQueryBuilder(ABC):
                     "this query shape cannot use Lance native pandas conversion"
                 )
 
-        arrow_mode: BlobMode = (
-            ("descriptions" if blob_mode == "lazy" else blob_mode)
-            if has_blob_columns
-            else "lazy"
-        )
+        arrow_mode: BlobMode = "descriptions" if blob_mode == "lazy" else blob_mode
         tbl = self._to_arrow_in_mode(timeout, arrow_mode, schema=table_schema)
         if (
             blob_mode == "lazy"
@@ -1857,10 +1869,14 @@ class LanceQueryBuilder(ABC):
             schema = self._table.schema
         if not schema_has_blob_field(schema):
             if self._uses_builtin_to_arrow():
-                return self._to_arrow_with_schema(
+                tbl = self._to_arrow_with_schema(
                     timeout=timeout, blob_mode="lazy", schema=schema
                 )
-            return self.to_arrow(timeout=timeout)
+            else:
+                tbl = self.to_arrow(timeout=timeout)
+            if blob_mode == "bytes":
+                reject_unmatched_blob_outputs(tbl.schema, {})
+            return tbl
         if self._uses_builtin_to_arrow():
             return self._to_arrow_with_schema(
                 timeout=timeout, blob_mode=blob_mode, schema=schema
@@ -2189,7 +2205,9 @@ class LanceQueryBuilder(ABC):
         if blob_mode == "descriptions":
             return strip_auto_row_ids(tbl, blob_sources)
         reject_unmatched_blob_outputs(tbl.schema, blob_sources)
-        if _is_remote_query_table(self._table) and blob_sources:
+        if not blob_sources:
+            return tbl
+        if _is_remote_query_table(self._table):
             version, identity = _remote_blob_snapshot(tbl.schema)
 
             async def fetch_at_version(column, row_ids):
@@ -4764,7 +4782,7 @@ class AsyncQueryBase(object):
         Use ``async for batch in await query.to_batches(blob_mode="bytes")``
         to stream blob payloads and convert each batch with ``batch.to_pandas()``.
         """
-        blob_sources, schema = await self._prepare_blob_execution(blob_mode)
+        blob_sources, schema, _ = await self._prepare_blob_execution(blob_mode)
         return await self._to_batches_prepared(
             max_batch_length=max_batch_length,
             timeout=timeout,
@@ -4930,16 +4948,25 @@ class AsyncQueryBase(object):
         self,
         blob_mode: BlobMode,
         schema: Optional[pa.Schema] = None,
-    ) -> tuple[dict[str, str], Optional[pa.Schema]]:
+        has_blob_columns: Optional[bool] = None,
+    ) -> tuple[dict[str, str], Optional[pa.Schema], Optional[bool]]:
         validate_blob_mode(blob_mode)
         # Lazy needs no mapping, and skipping it saves remote tables a request.
         if blob_mode == "lazy" or self._table is None:
-            return {}, schema
+            return {}, schema, has_blob_columns
+        if has_blob_columns is False:
+            return {}, schema, False
         if schema is None:
             schema = await self._table.schema()
-        if not schema_has_blob_field(schema):
-            return {}, schema
-        return await self._validated_blob_sources(blob_mode, schema=schema), schema
+        if has_blob_columns is None:
+            has_blob_columns = schema_has_blob_field(schema)
+        if not has_blob_columns:
+            return {}, schema, False
+        return (
+            await self._validated_blob_sources(blob_mode, schema=schema),
+            schema,
+            True,
+        )
 
     async def _blob_output_schema(self) -> pa.Schema:
         return await self.output_schema()
@@ -4952,11 +4979,9 @@ class AsyncQueryBase(object):
         if blob_mode == "descriptions":
             return strip_auto_row_ids(tbl, blob_sources)
         reject_unmatched_blob_outputs(tbl.schema, blob_sources)
-        if (
-            self._table is not None
-            and not self._table._inner._is_native()
-            and blob_sources
-        ):
+        if not blob_sources:
+            return tbl
+        if self._table is not None and not self._table._inner._is_native():
             version, identity = _remote_blob_snapshot(tbl.schema)
 
             async def fetch_blobs(column, row_ids):
@@ -4973,9 +4998,10 @@ class AsyncQueryBase(object):
         timeout: Optional[timedelta] = None,
         blob_mode: BlobMode = "lazy",
         schema: Optional[pa.Schema] = None,
+        has_blob_columns: Optional[bool] = None,
     ) -> tuple[pa.Table, dict[str, str]]:
-        blob_sources, schema = await self._prepare_blob_execution(
-            blob_mode, schema=schema
+        blob_sources, schema, has_blob_columns = await self._prepare_blob_execution(
+            blob_mode, schema=schema, has_blob_columns=has_blob_columns
         )
         if blob_mode == "bytes" and blob_sources:
             if self._uses_builtin_to_batches():
@@ -4991,7 +5017,9 @@ class AsyncQueryBase(object):
                 pa.Table.from_batches(await reader.read_all(), schema=reader.schema),
                 blob_sources,
             )
-        if blob_mode != "lazy" and (schema is None or schema_has_blob_field(schema)):
+        if blob_mode != "lazy" and (
+            not self._uses_builtin_to_batches() or has_blob_columns is not False
+        ):
             if self._uses_builtin_to_batches():
                 batch_iter = await self._to_batches_prepared(
                     timeout=timeout,
@@ -5161,23 +5189,29 @@ class AsyncQueryBase(object):
                     "this query shape cannot use Lance native pandas conversion"
                 )
 
-        arrow_mode: BlobMode = (
-            ("descriptions" if blob_mode == "lazy" else blob_mode)
-            if has_blob_columns
-            else "lazy"
-        )
+        arrow_mode: BlobMode = "descriptions" if blob_mode == "lazy" else blob_mode
         validated_blob_sources: Optional[dict[str, str]] = None
         if self._uses_builtin_to_arrow():
             tbl, validated_blob_sources = await self._to_arrow_with_blob_sources(
-                timeout=timeout, blob_mode=arrow_mode, schema=table_schema
+                timeout=timeout,
+                blob_mode=arrow_mode,
+                schema=table_schema,
+                has_blob_columns=has_blob_columns,
             )
-        elif arrow_mode == "lazy":
-            # Older subclasses may not accept blob_mode. Omit it when it has no effect.
+        elif not has_blob_columns and not _accepts_blob_mode(self.to_arrow):
+            # Older subclasses may not accept blob_mode. Omit it when the table
+            # has no blob columns, then still validate the actual result schema.
             tbl = await self.to_arrow(timeout=timeout)
+            if arrow_mode == "bytes":
+                reject_unmatched_blob_outputs(tbl.schema, {})
         else:
             tbl = await self.to_arrow(timeout=timeout, blob_mode=arrow_mode)
         if blob_mode == "lazy" and schema_has_blob_field(tbl.schema):
-            if validated_blob_sources is not None and arrow_mode == "descriptions":
+            if (
+                validated_blob_sources is not None
+                and has_blob_columns
+                and arrow_mode == "descriptions"
+            ):
                 has_v2_source = bool(validated_blob_sources)
             else:
                 has_v2_source = bool(

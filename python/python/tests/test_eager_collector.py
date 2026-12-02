@@ -83,6 +83,7 @@ class _CountingInnerProxy:
         self._inner = inner
         self.to_query_request_calls = 0
         self.output_schema_calls = 0
+        self.execute_calls = 0
         self.batch_sizes: list[int] = []
 
     def to_query_request(self):
@@ -92,6 +93,10 @@ class _CountingInnerProxy:
     async def output_schema(self):
         self.output_schema_calls += 1
         return await self._inner.output_schema()
+
+    async def execute(self, *args, **kwargs):
+        self.execute_calls += 1
+        return await self._inner.execute(*args, **kwargs)
 
     async def execute_to_reader(self, max_batch_length, timeout):
         reader = await self._inner.execute_to_reader(max_batch_length, timeout)
@@ -111,16 +116,16 @@ async def test_async_non_blob_to_arrow_and_batches_skip_blob_overhead(
 
     counts = {
         "output_schema": 0,
-        "to_batches": 0,
         "to_batches_prepared": 0,
+        "execute_batches": 0,
         "execute_eager": 0,
         "schema": 0,
         "projection": 0,
     }
 
     orig_output_schema = AsyncQueryBase.output_schema
-    orig_to_batches = AsyncQueryBase.to_batches
     orig_to_batches_prepared = AsyncQueryBase._to_batches_prepared
+    orig_execute_batches = AsyncQueryBase._execute_batches
     orig_execute_eager = AsyncQueryBase._execute_eager
     orig_schema = AsyncTable.schema
     orig_projection = query_module._query_request_projection
@@ -129,13 +134,13 @@ async def test_async_non_blob_to_arrow_and_batches_skip_blob_overhead(
         counts["output_schema"] += 1
         return await orig_output_schema(self)
 
-    async def counted_to_batches(self, *args, **kwargs):
-        counts["to_batches"] += 1
-        return await orig_to_batches(self, *args, **kwargs)
-
     async def counted_to_batches_prepared(self, *args, **kwargs):
         counts["to_batches_prepared"] += 1
         return await orig_to_batches_prepared(self, *args, **kwargs)
+
+    async def counted_execute_batches(self, *args, **kwargs):
+        counts["execute_batches"] += 1
+        return await orig_execute_batches(self, *args, **kwargs)
 
     async def counted_execute_eager(self, *args, **kwargs):
         counts["execute_eager"] += 1
@@ -150,10 +155,10 @@ async def test_async_non_blob_to_arrow_and_batches_skip_blob_overhead(
         return orig_projection(req)
 
     monkeypatch.setattr(AsyncQueryBase, "output_schema", counted_output_schema)
-    monkeypatch.setattr(AsyncQueryBase, "to_batches", counted_to_batches)
     monkeypatch.setattr(
         AsyncQueryBase, "_to_batches_prepared", counted_to_batches_prepared
     )
+    monkeypatch.setattr(AsyncQueryBase, "_execute_batches", counted_execute_batches)
     monkeypatch.setattr(AsyncQueryBase, "_execute_eager", counted_execute_eager)
     monkeypatch.setattr(AsyncTable, "schema", counted_schema)
     monkeypatch.setattr(query_module, "_query_request_projection", counted_projection)
@@ -177,8 +182,9 @@ async def test_async_non_blob_to_arrow_and_batches_skip_blob_overhead(
             assert tbl.num_rows > 0
             assert counts["output_schema"] == 0
             assert proxy.output_schema_calls == 0
-            assert counts["to_batches"] == 0
             assert counts["to_batches_prepared"] == 0
+            assert counts["execute_batches"] == 0
+            assert proxy.execute_calls == 0
             assert counts["execute_eager"] == 1
             assert proxy.to_query_request_calls == 0
             assert counts["projection"] == 0
@@ -192,6 +198,9 @@ async def test_async_non_blob_to_arrow_and_batches_skip_blob_overhead(
     reader = await batch_query.to_batches(blob_mode="descriptions")
     batches = await reader.read_all()
     assert sum(b.num_rows for b in batches) == 5
+    assert counts["to_batches_prepared"] == 1
+    assert counts["execute_batches"] == 1
+    assert proxy.execute_calls == 1
     assert counts["schema"] == 1
     assert proxy.to_query_request_calls == 0
     assert counts["projection"] == 0
@@ -206,16 +215,16 @@ async def test_async_to_pandas_uses_eager_collector_and_skips_output_schema(
 
     counts = {
         "output_schema": 0,
-        "to_batches": 0,
         "to_batches_prepared": 0,
+        "execute_batches": 0,
         "execute_eager": 0,
         "schema": 0,
         "projection": 0,
     }
 
     orig_output_schema = AsyncQueryBase.output_schema
-    orig_to_batches = AsyncQueryBase.to_batches
     orig_to_batches_prepared = AsyncQueryBase._to_batches_prepared
+    orig_execute_batches = AsyncQueryBase._execute_batches
     orig_execute_eager = AsyncQueryBase._execute_eager
     orig_schema = AsyncTable.schema
     orig_projection = query_module._query_request_projection
@@ -224,13 +233,13 @@ async def test_async_to_pandas_uses_eager_collector_and_skips_output_schema(
         counts["output_schema"] += 1
         return await orig_output_schema(self)
 
-    async def counted_to_batches(self, *args, **kwargs):
-        counts["to_batches"] += 1
-        return await orig_to_batches(self, *args, **kwargs)
-
     async def counted_to_batches_prepared(self, *args, **kwargs):
         counts["to_batches_prepared"] += 1
         return await orig_to_batches_prepared(self, *args, **kwargs)
+
+    async def counted_execute_batches(self, *args, **kwargs):
+        counts["execute_batches"] += 1
+        return await orig_execute_batches(self, *args, **kwargs)
 
     async def counted_execute_eager(self, *args, **kwargs):
         counts["execute_eager"] += 1
@@ -245,10 +254,10 @@ async def test_async_to_pandas_uses_eager_collector_and_skips_output_schema(
         return orig_projection(req)
 
     monkeypatch.setattr(AsyncQueryBase, "output_schema", counted_output_schema)
-    monkeypatch.setattr(AsyncQueryBase, "to_batches", counted_to_batches)
     monkeypatch.setattr(
         AsyncQueryBase, "_to_batches_prepared", counted_to_batches_prepared
     )
+    monkeypatch.setattr(AsyncQueryBase, "_execute_batches", counted_execute_batches)
     monkeypatch.setattr(AsyncQueryBase, "_execute_eager", counted_execute_eager)
     monkeypatch.setattr(AsyncTable, "schema", counted_schema)
     monkeypatch.setattr(query_module, "_query_request_projection", counted_projection)
@@ -264,8 +273,9 @@ async def test_async_to_pandas_uses_eager_collector_and_skips_output_schema(
         assert len(df) == 5000
         assert counts["output_schema"] == 0
         assert proxy.output_schema_calls == 0
-        assert counts["to_batches"] == 0
         assert counts["to_batches_prepared"] == 0
+        assert counts["execute_batches"] == 0
+        assert proxy.execute_calls == 0
         assert counts["execute_eager"] == 1
         assert max(proxy.batch_sizes) > 1024
         assert proxy.to_query_request_calls == 0
@@ -287,8 +297,9 @@ async def test_async_to_pandas_uses_eager_collector_and_skips_output_schema(
         assert len(df) > 0
         assert counts["output_schema"] == 0
         assert proxy.output_schema_calls == 0
-        assert counts["to_batches"] == 0
         assert counts["to_batches_prepared"] == 0
+        assert counts["execute_batches"] == 0
+        assert proxy.execute_calls == 0
         assert counts["execute_eager"] == 1
         assert proxy.to_query_request_calls == 0
         assert counts["projection"] == 0
@@ -301,14 +312,14 @@ async def test_sync_take_and_async_hybrid_to_pandas_fast_paths(tmp_path, monkeyp
 
     counts = {
         "output_schema": 0,
-        "to_batches": 0,
         "to_batches_prepared": 0,
+        "execute_batches": 0,
         "schema": 0,
         "projection": 0,
     }
     orig_output_schema = AsyncQueryBase.output_schema
-    orig_to_batches = AsyncQueryBase.to_batches
     orig_to_batches_prepared = AsyncQueryBase._to_batches_prepared
+    orig_execute_batches = AsyncQueryBase._execute_batches
     orig_schema = AsyncTable.schema
     orig_projection = query_module._query_request_projection
 
@@ -316,13 +327,13 @@ async def test_sync_take_and_async_hybrid_to_pandas_fast_paths(tmp_path, monkeyp
         counts["output_schema"] += 1
         return await orig_output_schema(self)
 
-    async def counted_to_batches(self, *args, **kwargs):
-        counts["to_batches"] += 1
-        return await orig_to_batches(self, *args, **kwargs)
-
     async def counted_to_batches_prepared(self, *args, **kwargs):
         counts["to_batches_prepared"] += 1
         return await orig_to_batches_prepared(self, *args, **kwargs)
+
+    async def counted_execute_batches(self, *args, **kwargs):
+        counts["execute_batches"] += 1
+        return await orig_execute_batches(self, *args, **kwargs)
 
     async def counted_schema(self):
         counts["schema"] += 1
@@ -333,10 +344,10 @@ async def test_sync_take_and_async_hybrid_to_pandas_fast_paths(tmp_path, monkeyp
         return orig_projection(req)
 
     monkeypatch.setattr(AsyncQueryBase, "output_schema", counted_output_schema)
-    monkeypatch.setattr(AsyncQueryBase, "to_batches", counted_to_batches)
     monkeypatch.setattr(
         AsyncQueryBase, "_to_batches_prepared", counted_to_batches_prepared
     )
+    monkeypatch.setattr(AsyncQueryBase, "_execute_batches", counted_execute_batches)
     monkeypatch.setattr(AsyncTable, "schema", counted_schema)
     monkeypatch.setattr(query_module, "_query_request_projection", counted_projection)
 
@@ -355,8 +366,9 @@ async def test_sync_take_and_async_hybrid_to_pandas_fast_paths(tmp_path, monkeyp
     assert sorted(take_df["id"].tolist()) == [10, 20]
     assert counts["output_schema"] == 0
     assert proxy.output_schema_calls == 0
-    assert counts["to_batches"] == 0
     assert counts["to_batches_prepared"] == 0
+    assert counts["execute_batches"] == 0
+    assert proxy.execute_calls == 0
     assert proxy.to_query_request_calls == 0
     assert counts["projection"] == 0
     assert counts["schema"] == 1
@@ -369,4 +381,6 @@ async def test_sync_take_and_async_hybrid_to_pandas_fast_paths(tmp_path, monkeyp
         counts[key] = 0
     hybrid_df = await hybrid_query.to_pandas()
     assert len(hybrid_df) == 5
+    assert counts["to_batches_prepared"] == 0
+    assert counts["execute_batches"] == 0
     assert counts["schema"] == 1

@@ -8,12 +8,13 @@ from pathlib import Path
 import random
 
 import lancedb
+from lancedb.arrow import AsyncRecordBatchReader
 from lancedb.db import AsyncConnection
 from lancedb.embeddings.base import TextEmbeddingFunction
 from lancedb.embeddings.registry import get_registry, register
 from lancedb.expr import col
 from lancedb.index import FTS, IvfPq
-from lancedb.rerankers import RRFReranker
+from lancedb.rerankers import RRFReranker, Reranker
 import lancedb.pydantic
 import numpy as np
 import pandas.testing as tm
@@ -4329,3 +4330,219 @@ async def test_blob_to_pandas_does_not_add_extra_schema_fetches(
     assert df["image"].tolist() == [b"one"]
     assert schema_calls == 1
     assert blob_output_schema_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_async_to_batches_override_preserved_on_non_blob_table(
+    tmp_path, monkeypatch
+):
+    db = await lancedb.connect_async(tmp_path / "to_batches_override")
+    table = await db.create_table("items", data=[{"id": 1}, {"id": 2}])
+
+    def _filter_id_one(reader: AsyncRecordBatchReader) -> AsyncRecordBatchReader:
+        async def filtered_batches():
+            async for batch in reader:
+                filtered = batch.filter(pc.equal(batch["id"], 1))
+                if filtered.num_rows > 0:
+                    yield filtered
+
+        return AsyncRecordBatchReader._from_batches(reader.schema, filtered_batches())
+
+    class FilteringAsyncQuery(AsyncQuery):
+        async def to_batches(
+            self,
+            *,
+            max_batch_length=None,
+            timeout=None,
+            blob_mode="lazy",
+        ):
+            reader = await super().to_batches(
+                max_batch_length=max_batch_length,
+                timeout=timeout,
+                blob_mode=blob_mode,
+            )
+            return _filter_id_one(reader)
+
+    query = FilteringAsyncQuery(table._inner.query(), table)
+    assert (await query.to_arrow(blob_mode="descriptions"))["id"].to_pylist() == [1]
+    assert (await query.to_arrow(blob_mode="bytes"))["id"].to_pylist() == [1]
+    assert (await query.to_pandas())["id"].tolist() == [1]
+    assert (await query.to_pandas(blob_mode="descriptions"))["id"].tolist() == [1]
+    assert (await query.to_pandas(blob_mode="bytes"))["id"].tolist() == [1]
+    assert sorted((await query.to_arrow())["id"].to_pylist()) == [1, 2]
+
+    instance_query = table.query()
+    orig_instance_to_batches = instance_query.to_batches
+
+    async def instance_to_batches(
+        *, max_batch_length=None, timeout=None, blob_mode="lazy"
+    ):
+        reader = await orig_instance_to_batches(
+            max_batch_length=max_batch_length,
+            timeout=timeout,
+            blob_mode=blob_mode,
+        )
+        return _filter_id_one(reader)
+
+    monkeypatch.setattr(instance_query, "to_batches", instance_to_batches)
+    assert (await instance_query.to_arrow(blob_mode="descriptions"))[
+        "id"
+    ].to_pylist() == [1]
+    assert (await instance_query.to_pandas())["id"].tolist() == [1]
+
+    orig_class_to_batches = AsyncQuery.to_batches
+
+    async def class_to_batches(
+        self, *, max_batch_length=None, timeout=None, blob_mode="lazy"
+    ):
+        reader = await orig_class_to_batches(
+            self,
+            max_batch_length=max_batch_length,
+            timeout=timeout,
+            blob_mode=blob_mode,
+        )
+        return _filter_id_one(reader)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(AsyncQuery, "to_batches", class_to_batches)
+        assert (await table.query().to_arrow(blob_mode="descriptions"))[
+            "id"
+        ].to_pylist() == [1]
+        assert (await table.query().to_pandas())["id"].tolist() == [1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "blob_metadata",
+    [
+        {"lance-encoding:blob": "true"},
+        {"ARROW:extension:name": "lance.blob.v2"},
+    ],
+)
+async def test_reranker_synthesized_blob_column_validated_in_to_pandas(
+    tmp_path, blob_metadata
+):
+    blob_struct_type = pa.struct([("position", pa.uint64())])
+    blob_field = pa.field("external_image", blob_struct_type, metadata=blob_metadata)
+
+    class BlobSynthesizingReranker(Reranker):
+        def rerank_fts(self, query: str, fts_results: pa.Table) -> pa.Table:
+            n = len(fts_results)
+            return fts_results.append_column(
+                "_relevance_score", pa.array([1.0] * n, type=pa.float32())
+            ).append_column(
+                blob_field,
+                pa.array([{"position": 1}] * n, type=blob_struct_type),
+            )
+
+        def rerank_hybrid(
+            self,
+            query: str,
+            vector_results: pa.Table,
+            fts_results: pa.Table,
+        ) -> pa.Table:
+            return fts_results
+
+    reranker = BlobSynthesizingReranker()
+    rows = [{"id": 1, "text": "alpha"}, {"id": 2, "text": "beta"}]
+
+    sync_db = lancedb.connect(tmp_path / "sync_rerank_blob")
+    sync_table = sync_db.create_table("docs", data=rows)
+    sync_table.create_index("text", config=FTS(with_position=True))
+
+    async_db = await lancedb.connect_async(tmp_path / "async_rerank_blob")
+    async_table = await async_db.create_table("docs", data=rows)
+    await async_table.create_index("text", config=FTS(with_position=True))
+
+    async_fts_query = (await async_table.search("alpha", query_type="fts")).rerank(
+        reranker
+    )
+    with pytest.raises(
+        ValueError, match="could not match result columns.*external_image"
+    ):
+        await async_fts_query.to_pandas(blob_mode="bytes")
+    with pytest.raises(
+        ValueError, match="could not match result columns.*external_image"
+    ):
+        await async_fts_query.to_arrow(blob_mode="bytes")
+    with pytest.raises(RuntimeError, match="no fetchable blob v2 source"):
+        await async_fts_query.to_pandas()
+    async_desc_df = await async_fts_query.to_pandas(blob_mode="descriptions")
+    assert async_desc_df["external_image"].tolist() == [{"position": 1}]
+
+    sync_fts_query = sync_table.search("alpha", query_type="fts").rerank(reranker)
+    with pytest.raises(
+        ValueError, match="could not match result columns.*external_image"
+    ):
+        sync_fts_query.to_pandas(blob_mode="bytes")
+    with pytest.raises(
+        ValueError, match="could not match result columns.*external_image"
+    ):
+        sync_fts_query.to_list(blob_mode="bytes")
+    with pytest.raises(
+        ValueError, match="could not match result columns.*external_image"
+    ):
+        sync_fts_query.to_arrow(blob_mode="bytes")
+    with pytest.raises(RuntimeError, match="no fetchable blob v2 source"):
+        sync_fts_query.to_pandas()
+    sync_desc_df = sync_fts_query.to_pandas(blob_mode="descriptions")
+    assert sync_desc_df["external_image"].tolist() == [{"position": 1}]
+
+    assert list(sync_table.search().select(["id", "_rowid"]).to_pandas().columns) == [
+        "id",
+        "_rowid",
+    ]
+    assert list(
+        sync_table.search()
+        .select(["id", "_rowid"])
+        .to_pandas(blob_mode="bytes")
+        .columns
+    ) == ["id", "_rowid"]
+    assert list(
+        (await async_table.query().select(["id", "_rowid"]).to_pandas()).columns
+    ) == ["id", "_rowid"]
+    assert list(
+        (
+            await async_table.query()
+            .select(["id", "_rowid"])
+            .to_pandas(blob_mode="bytes")
+        ).columns
+    ) == ["id", "_rowid"]
+
+    synthesized_tbl = pa.Table.from_arrays(
+        [
+            pa.array([1], type=pa.int64()),
+            pa.array([{"position": 1}], type=blob_struct_type),
+        ],
+        schema=pa.schema([pa.field("id", pa.int64()), blob_field]),
+    )
+
+    class LegacyAsyncToArrowQuery(AsyncQuery):
+        async def to_arrow(self, timeout=None):
+            return synthesized_tbl
+
+    custom_async = LegacyAsyncToArrowQuery(async_table._inner.query(), async_table)
+    with pytest.raises(ValueError, match="external_image"):
+        await custom_async.to_pandas(blob_mode="bytes")
+
+    class LegacySyncToArrowQuery(LanceEmptyQueryBuilder):
+        def to_arrow(self, *, timeout=None):
+            return synthesized_tbl
+
+    custom_sync = LegacySyncToArrowQuery(sync_table)
+    with pytest.raises(ValueError, match="external_image"):
+        custom_sync.to_pandas(blob_mode="bytes")
+    with pytest.raises(ValueError, match="external_image"):
+        custom_sync.to_list(blob_mode="bytes")
+
+    recorded_modes: list[str] = []
+
+    class KeywordOnlyBlobModeAsyncQuery(AsyncQuery):
+        async def to_arrow(self, timeout=None, *, blob_mode="lazy"):
+            recorded_modes.append(blob_mode)
+            return await super().to_arrow(timeout=timeout, blob_mode=blob_mode)
+
+    kw_async = KeywordOnlyBlobModeAsyncQuery(async_table._inner.query(), async_table)
+    await kw_async.to_pandas()
+    await kw_async.to_pandas(blob_mode="bytes")
+    assert recorded_modes == ["descriptions", "bytes"]
