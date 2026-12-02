@@ -4,7 +4,7 @@
 import json
 from datetime import date, datetime, time, timedelta, timezone
 from enum import Enum
-from typing import List, Literal, Optional, Tuple
+from typing import Dict, List, Literal, Optional, Tuple
 
 import pyarrow as pa
 import pydantic
@@ -220,6 +220,94 @@ def test_homogeneous_tuples_map_to_lists():
 
     assert schema.field("pair").type == pa.list_(pa.int64())
     assert schema.field("many").type == pa.list_(pa.float64())
+
+
+def test_dicts_map_to_maps():
+    class Point(pydantic.BaseModel):
+        x: int
+        y: int
+
+    class TestModel(pydantic.BaseModel):
+        tags: dict[str, str]
+        legacy_tags: Dict[str, str]
+        counts: dict[str, Optional[int]]
+        by_id: dict[int, str]
+        by_day: dict[date, float]
+        lists: Optional[dict[str, List[float]]] = None
+        nested: dict[str, dict[str, int]]
+        points: dict[str, Optional[Point]]
+        vectors: dict[str, Vector(2)]
+
+    schema = pydantic_to_schema(TestModel)
+
+    point = pa.struct(
+        [pa.field("x", pa.int64(), False), pa.field("y", pa.int64(), False)]
+    )
+    assert schema.field("tags").type == pa.map_(pa.utf8(), pa.utf8())
+    assert not schema.field("tags").nullable
+    assert schema.field("legacy_tags").type == pa.map_(pa.utf8(), pa.utf8())
+    assert schema.field("counts").type == pa.map_(pa.utf8(), pa.int64())
+    assert schema.field("by_id").type == pa.map_(pa.int64(), pa.utf8())
+    assert schema.field("by_day").type == pa.map_(pa.date32(), pa.float64())
+    assert schema.field("lists").type == pa.map_(pa.utf8(), pa.list_(pa.float64()))
+    assert schema.field("lists").nullable
+    assert schema.field("nested").type == pa.map_(
+        pa.utf8(), pa.map_(pa.utf8(), pa.int64())
+    )
+    assert schema.field("points").type == pa.map_(pa.utf8(), point)
+    assert schema.field("vectors").type == pa.map_(pa.utf8(), pa.list_(pa.float32(), 2))
+
+
+def test_dict_round_trip(tmp_path):
+    import lancedb
+
+    class Point(pydantic.BaseModel):
+        x: int
+        y: int
+
+    class Row(LanceModel):
+        id: int
+        tags: dict[str, str]
+        counts: Optional[dict[int, Optional[int]]] = None
+        points: dict[str, Optional[Point]] = {}
+
+    rows = [
+        Row(
+            id=1,
+            tags={"a": "x", "b": "y"},
+            counts={1: 1, 2: None},
+            points={"p": Point(x=1, y=2), "q": None},
+        ),
+        Row(id=2, tags={}),
+    ]
+    table = lancedb.connect(tmp_path).create_table("dicts", rows, schema=Row)
+    assert table.schema == Row.to_arrow_schema()
+    assert table.search().to_arrow().to_pylist() == [
+        {
+            "id": 1,
+            "tags": [("a", "x"), ("b", "y")],
+            "counts": [(1, 1), (2, None)],
+            "points": [("p", {"x": 1, "y": 2}), ("q", None)],
+        },
+        {"id": 2, "tags": [], "counts": None, "points": []},
+    ]
+
+
+@pytest.mark.parametrize("bare_dict", [dict, Dict])
+def test_bare_dict_raises_type_error(bare_dict):
+    class TestModel(pydantic.BaseModel):
+        tags: bare_dict
+
+    with pytest.raises(TypeError, match="key and value types"):
+        pydantic_to_schema(TestModel)
+
+
+def test_optional_dict_keys_raise_type_error():
+    class TestModel(pydantic.BaseModel):
+        tags: dict[Optional[str], int]
+
+    with pytest.raises(TypeError, match="Map keys cannot be null"):
+        pydantic_to_schema(TestModel)
 
 
 def test_nested_struct_list_optional():

@@ -288,6 +288,28 @@ def _py_type_to_arrow_type(py_type: Type[Any], field: FieldInfo) -> pa.DataType:
             )
         child = args[0]
         return _pydantic_list_child_to_arrow(child, field)
+    elif py_type is dict or get_origin(py_type) is dict:
+        args = get_args(py_type)
+        if len(args) != 2:
+            raise TypeError(
+                "Converting Pydantic type to Arrow Type: unsupported type "
+                f"{py_type}. Specify the key and value types, e.g. dict[str, int] "
+                "instead of a bare dict."
+            )
+        key_type, value_type = args
+        if _unwrap_optional_annotation(key_type) is not None:
+            raise TypeError(
+                "Converting Pydantic type to Arrow Type: unsupported type "
+                f"{py_type}. Map keys cannot be null."
+            )
+        # Map values are always nullable in Arrow, so Optional values unwrap.
+        unwrapped = _unwrap_optional_annotation(value_type)
+        return pa.map_(
+            _pydantic_type_to_arrow_type(key_type, field),
+            _pydantic_type_to_arrow_type(
+                value_type if unwrapped is None else unwrapped, field
+            ),
+        )
     raise TypeError(
         f"Converting Pydantic type to Arrow Type: unsupported type {py_type}."
     )
