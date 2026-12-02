@@ -1110,7 +1110,7 @@ def test_plain_scan_with_row_address_sync(tmp_db):
         storage_options={"new_table_enable_stable_row_ids": "true"},
     )
     table.add(pa.table({"id": [4], "value": ["d"]}))
-    assert table.stats().fragment_stats.num_fragments == 2
+    assert table.stats()["fragment_stats"]["num_fragments"] == 2
 
     query = table.search()
     assert query.to_arrow().column_names == ["id", "value"]
@@ -1138,7 +1138,7 @@ async def test_plain_scan_with_row_address_async(tmp_db_async):
         storage_options={"new_table_enable_stable_row_ids": "true"},
     )
     await table.add(pa.table({"id": [4], "value": ["d"]}))
-    assert (await table.stats()).fragment_stats.num_fragments == 2
+    assert (await table.stats())["fragment_stats"]["num_fragments"] == 2
 
     query = table.query()
     assert (await query.to_arrow()).column_names == ["id", "value"]
