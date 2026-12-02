@@ -589,7 +589,18 @@ export class QueryBase<
 
   /**
    * Stream one execution and read its metadata after successful exhaustion.
-   * True requests the exact pre-pagination count. A positive integer requests a cap.
+   * Tracking is off by default. Set `trackTotalHits` to `true` for an exact count
+   * before offset and limit, or to a positive integer for a capped count.
+   * At the cap, `totalHits.relation` is `"gte"`.
+   *
+   * Embedded supports counts for unfiltered scans, scans with deterministic scalar
+   * filters, and row-level full-text searches for a single term or a positive OR
+   * of terms with supported prefilters. Requesting a count on an Enterprise table
+   * or an unsupported query, such as vector or hybrid search, throws
+   * `UnsupportedMetadataError`.
+   *
+   * Counting can continue after the last data batch. Consume the iterator to EOF
+   * or await `result.finish()` before calling `result.metadata()`.
    *
    * @example
    * const result = await table.query().limit(1).toResult({ trackTotalHits: 100n });
