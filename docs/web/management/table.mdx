@@ -1800,9 +1800,6 @@ Deleting a tag only removes the label, not the version it points to. After
 deletion, the underlying table version becomes eligible for cleanup again.
 </Note>
 
-{/*
-Draft until the checkpoint-delta API is released.
-
 ### Compute changes since a checkpoint {#versioning-checkpoint-delta}
 
 Use `table.delta(from_version, to_version=None)` to stream the rows inserted,
@@ -1816,7 +1813,7 @@ with stable row IDs enabled, as shown below. If a table does not have them, the
 row-level readers explain how to recreate it with the option. `list_transactions()`
 reports the transactions in the range and works without stable row IDs.
 
-This preview supports Python, TypeScript, and Rust for LanceDB Embedded. The
+LanceDB Embedded supports this API in Python, TypeScript, and Rust. The
 API accepts versions and tags on the current branch only, and rejects tags that
 belong to another branch. TypeScript exposes endpoint and transaction
 `readVersion` values as `bigint`, and reader schemas are available before
@@ -1843,7 +1840,6 @@ range. Branch-vs-main summaries remain a separate `branches.diff()` API.
     {RsVersioningCheckpointDelta}
     </CodeBlock>
 </CodeGroup>
-*/}
 
 {/*
 Draft until branching reaches early access.
