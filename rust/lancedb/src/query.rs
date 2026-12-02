@@ -4029,7 +4029,12 @@ mod tests {
         let batch = RecordBatch::try_from_iter([("id", Arc::new(Int32Array::from(ids)) as _)])?;
         let conn = connect("memory://sdk_query_result").execute().await?;
         let table = conn.create_table("counts", batch.clone()).execute().await?;
-        let query = table.query().only_if("id >= 2").offset(1).limit(1);
+        let query = table
+            .query()
+            .only_if("id >= 2")
+            .offset(1)
+            .limit(1)
+            .with_row_address(true);
         let exact = MetadataRequest::new().track_total_hits(TrackTotalHits::Exact);
         let mut page = query
             .execute_with_metadata(Default::default(), exact)
@@ -4040,7 +4045,13 @@ mod tests {
             Err(MetadataAccessError::Pending)
         ));
         table.add(batch).execute().await?;
-        assert_eq!(page.try_next().await?.unwrap().num_rows(), 1);
+        let first = page.try_next().await?.unwrap();
+        assert_eq!(first.num_rows(), 1);
+        let addresses = first["_rowaddr"]
+            .as_any()
+            .downcast_ref::<arrow_array::UInt64Array>()
+            .unwrap();
+        assert_eq!(addresses.value(0), 3);
         assert!(matches!(
             handle.metadata(),
             Err(MetadataAccessError::Pending)

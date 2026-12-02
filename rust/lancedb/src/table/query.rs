@@ -465,6 +465,7 @@ pub async fn create_plan(
         &mut scanner,
         &options,
         is_batch_query,
+        with_row_address,
     )
     .await?;
 
@@ -490,6 +491,7 @@ async fn configure_scanner(
     scanner: &mut Scanner,
     options: &QueryExecutionOptions,
     is_batch_query: bool,
+    with_row_address: bool,
 ) -> Result<Option<Arc<PreparedSubquery>>> {
     scanner.ordered_results(query.base.ordered_results);
 
@@ -654,10 +656,19 @@ pub(crate) async fn execute_with_metadata(
         ));
     }
     let mut scanner = dataset.scan();
+    let with_row_address = query.requests_row_address();
     let query = VectorQueryRequest::from_plain_query(request.clone());
-    if configure_scanner(table, &dataset, &query, &mut scanner, &options, false)
-        .await?
-        .is_some()
+    if configure_scanner(
+        table,
+        &dataset,
+        &query,
+        &mut scanner,
+        &options,
+        false,
+        with_row_address,
+    )
+    .await?
+    .is_some()
     {
         return Err(Error::metadata_unsupported(
             "total_hits is unavailable for cross-table subqueries",
@@ -1584,9 +1595,17 @@ mod tests {
             let mut scanner = dataset.scan();
             let options = QueryExecutionOptions::default();
             assert!(
-                configure_scanner(native, &dataset, &request, &mut scanner, &options, false)
-                    .await?
-                    .is_none()
+                configure_scanner(
+                    native,
+                    &dataset,
+                    &request,
+                    &mut scanner,
+                    &options,
+                    false,
+                    false
+                )
+                .await?
+                .is_none()
             );
             let plan = scanner.explain_plan(false).await?;
             assert_eq!(plan.contains("output_order=heap"), offset == 0, "{plan}");
