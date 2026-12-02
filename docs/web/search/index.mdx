@@ -8,7 +8,8 @@ availability:
   enterprise: available
 ---
 
-import { PyVectorSearch, TsVectorSearchBody, TsVectorSearchTail } from '/snippets/search_examples.mdx';
+import { PyScanBatches, PyVectorSearch, TsVectorSearchBody, TsVectorSearchTail } from '/snippets/search_examples.mdx';
+import { RsScanBatches } from '/snippets/search_filter_search.mdx';
 import { RsExampleBody as RsVectorSearchBody, RsExampleTail as RsVectorSearchTail } from '/snippets/search_vector_search.mdx';
 
 LanceDB supports vector, full-text and hybrid search. Use vector search to find
@@ -98,31 +99,40 @@ never returned.
 
 ## Read large result sets in batches {#avoid-materializing-the-whole-table}
 
-For an export or a full table scan, call Python `search()` without a search
-term or vector and iterate over `to_batches()`. LanceDB Enterprise runs one
-query, so the scan needs no key column, index or pagination.
+For an export or a full table scan, build a query without a search term or
+vector and read the results one batch at a time. LanceDB Enterprise runs one
+query, so the scan needs no key column, index or pagination. The examples
+read the `text` and `category` columns from an open table.
 
-```python
-query = table.search().select(["caption", "label"]).with_row_id(True)
-# Add a filter when you only need matching rows.
-# query = query.where("label IS NOT NULL")
-for batch in query.to_batches(batch_size=1024):
-    # Process one Arrow RecordBatch at a time.
-    print(batch.num_rows)
-```
+<CodeGroup>
+<CodeBlock filename="Python" language="python" icon="python">
+{PyScanBatches}
+</CodeBlock>
+<CodeBlock filename="Rust" language="rust" icon="rust">
+{RsScanBatches}
+</CodeBlock>
+</CodeGroup>
 
-`with_row_id(True)` includes `_rowid` in each batch. Omit `limit()` to read every
-matching row. Use `limit(n)` to cap the total number of rows. `batch_size` caps
-the rows per batch delivered to the application. The SDK decodes each server
-batch at its original size before slicing it. To scan a specific retained table
-version, call `table.checkout(version)` before building the query.
+The row ID option includes `_rowid` in each batch. To restrict the scan, add a
+predicate with `where()` in Python or `only_if()` in Rust. Omit `limit()` to read
+every matching row. Use `limit(n)` to cap the total number of rows.
 
-Use a current Python SDK with LanceDB Enterprise 1.16.0 or later for this
-workflow. Python SDK 0.42.0 introduced support for streaming Arrow IPC query
-responses. The SDK buffers Arrow IPC file responses from older deployments.
-Older deployments with a server-side query row cap can reject a scan that
-omits `limit()`. If a stream is interrupted, iteration raises
-`ResponseInterruptedError` and the batches already read are a partial result.
+Python's `batch_size` and Rust's `max_batch_length` cap the rows per batch
+delivered to the application. The SDK decodes each server batch at its original
+size before slicing it. In TypeScript, `for await (const batch of table.query())`
+uses the default batch sizing. TypeScript's `maxBatchLength` option is available
+on `toArrow()` and `toArray()`, which collect the full result.
+
+Use a current SDK with LanceDB Enterprise 1.16.0 or later for this workflow. SDK
+0.42.0 introduced streaming Arrow IPC query responses. Python and Rust SDKs
+through 0.42.1 may return Enterprise batches larger than the requested cap.
+Older deployments can return buffered Arrow IPC files or reject scans without
+`limit()` if they enforce a query row cap.
+
+To pin a retained version, call `table.checkout(version)` in Python or
+`table.checkout(version).await?` in Rust before building the query. If the
+stream is interrupted, the batches already read are a partial result. Python
+raises `ResponseInterruptedError` and Rust returns `Error::ResponseInterrupted`.
 
 For training, see [Data loading](/training/data-loading). Python's
 `table.to_lance()` gives direct Lance dataset access in LanceDB Embedded.
