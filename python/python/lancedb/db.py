@@ -1923,10 +1923,15 @@ class LanceDBConnection(DBConnection):
                         and not ntpath.splitdrive(fs_path)[0]
                     ):
                         parsed = urlsplit(uri)
-                        if parsed.netloc and parsed.path.strip("/"):
+                        authority = parsed.netloc
+                        if (
+                            authority not in ("", ".", "..", "~")
+                            and "\\" not in authority
+                            and parsed.path.strip("/")
+                        ):
                             # Keep the sync connection in native path form for
                             # operations that resolve paths relative to db.uri.
-                            fs_path = f"//{parsed.netloc}{unquote(parsed.path)}"
+                            fs_path = f"//{authority}{unquote(parsed.path)}"
                     uri = fs_path
                 elif uri.startswith("file:/"):
                     uri = uri[5:]

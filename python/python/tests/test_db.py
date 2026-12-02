@@ -36,6 +36,31 @@ def test_connect_reopens_file_uri_with_native_drive_path(tmp_path):
     assert db.open_table("test").to_arrow().to_pylist() == rows
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows file URI normalization")
+@pytest.mark.parametrize("prefix", [".", "..", "~", r".\nested"])
+def test_connect_reopens_file_uri_with_explicit_local_prefix(
+    tmp_path, monkeypatch, prefix
+):
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    user_dir = tmp_path / "profile"
+    user_dir.mkdir()
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv("USERPROFILE", str(user_dir))
+    native_path = {
+        ".": cwd,
+        "..": tmp_path,
+        "~": user_dir,
+        r".\nested": cwd / "nested",
+    }[prefix] / "db"
+    rows = [{"id": 1}]
+    lancedb.connect(native_path).create_table("test", rows)
+
+    db = lancedb.connect(f"file://{prefix}/db")
+
+    assert db.open_table("test").to_arrow().to_pylist() == rows
+
+
 def test_basic(tmp_path):
     db = lancedb.connect(tmp_path)
 
