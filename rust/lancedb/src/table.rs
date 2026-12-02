@@ -6690,6 +6690,69 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_list_indices_after_another_client_adds_indexed_column() {
+        let tc = new_test_connection().await.unwrap();
+        let client = tc.reconnect(Duration::ZERO).await.unwrap();
+        let table = client
+            .create_table(
+                "test",
+                arrow_array::record_batch!(("w", Int32, [1])).unwrap(),
+            )
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["w"], Index::Auto)
+            .name("w__btree".into())
+            .execute()
+            .await
+            .unwrap();
+        let indices = table.list_indices().await.unwrap();
+        assert_eq!(indices.len(), 1);
+        assert_eq!(indices[0].columns, ["w"]);
+
+        let version = table.version().await.unwrap();
+        let other_client = tc.reconnect(Duration::ZERO).await.unwrap();
+        let historical = other_client.open_table("test").execute().await.unwrap();
+        historical.checkout(version).await.unwrap();
+        historical.schema().await.unwrap();
+
+        let writer = other_client.open_table("test").execute().await.unwrap();
+        writer
+            .add_columns()
+            .transform(NewColumnTransform::SqlExpressions(vec![(
+                "i".into(),
+                "CAST(NULL AS BIGINT)".into(),
+            )]))
+            .execute()
+            .await
+            .unwrap();
+        writer
+            .create_index(&["i"], Index::Auto)
+            .name("i__btree".into())
+            .execute()
+            .await
+            .unwrap();
+
+        let fresh_client = tc.reconnect(Duration::ZERO).await.unwrap();
+        let fresh = fresh_client.open_table("test").execute().await.unwrap();
+        let fresh_indices = fresh.list_indices().await.unwrap();
+        assert_eq!(fresh_indices.len(), 2);
+        assert!(fresh_indices.iter().any(|index| index.columns == ["i"]));
+        assert!(table.index_stats("i__btree").await.unwrap().is_some());
+
+        let historical_indices = historical.list_indices().await.unwrap();
+        assert_eq!(historical_indices.len(), 1);
+        assert_eq!(historical_indices[0].columns, ["w"]);
+        assert_eq!(historical.version().await.unwrap(), version);
+
+        let indices = table.list_indices().await.unwrap();
+        assert_eq!(indices.len(), 2);
+        assert!(indices.iter().any(|index| index.columns == ["i"]));
+        assert!(indices.iter().any(|index| index.columns == ["w"]));
+    }
+
     fn some_sample_data() -> Box<dyn arrow_array::RecordBatchReader + Send> {
         let batch = RecordBatch::try_new(
             Arc::new(Schema::new(vec![Field::new("i", DataType::Int32, false)])),
