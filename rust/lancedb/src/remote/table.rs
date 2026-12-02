@@ -10703,14 +10703,15 @@ mod tests {
     #[tokio::test]
     async fn test_list_indices_with_stale_schema(#[case] enriched: bool) {
         let old_schema = Schema::new(vec![Field::new("w", DataType::Int32, false)]);
+        let initial_description = describe_response(&old_schema);
         let new_schema = Schema::new(vec![
             Field::new("w", DataType::Int32, false),
             Field::new("i", DataType::Int64, true),
         ]);
         let updated = Arc::new(AtomicBool::new(false));
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let table = Table::new_with_handler_and_interval(
-            "my_table",
+        let table = RemoteTable::new_mock_with_consistency_interval(
+            "my_table".into(),
             {
                 let updated = updated.clone();
                 let requests = requests.clone();
@@ -10722,17 +10723,13 @@ mod tests {
                     let mut response = http::Response::builder().status(200);
                     let body = match path {
                         "/v1/table/my_table/describe/" => {
-                            let (version, schema) = if updated {
-                                let expected_version = if enriched { "3" } else { "1" };
-                                assert_eq!(
-                                    request.headers()[MIN_READ_VERSION_HEADER],
-                                    expected_version
-                                );
-                                (3, &new_schema)
-                            } else {
-                                (1, &old_schema)
-                            };
-                            json!({"version": version, "schema": JsonSchema::try_from(schema).unwrap()})
+                            assert!(updated, "warm index listing must not describe the table");
+                            let expected_version = if enriched { "3" } else { "1" };
+                            assert_eq!(
+                                request.headers()[MIN_READ_VERSION_HEADER],
+                                expected_version
+                            );
+                            json!({"version": 3, "schema": JsonSchema::try_from(&new_schema).unwrap()})
                         }
                         "/v1/table/my_table/index/list/" => {
                             let index = |name, column| {
@@ -10765,8 +10762,7 @@ mod tests {
             Some(Duration::ZERO),
         );
 
-        table.schema().await.unwrap();
-        requests.lock().unwrap().clear();
+        table.seed_schema(&initial_description);
         assert_eq!(table.list_indices().await.unwrap()[0].columns, ["w"]);
         assert_eq!(requests.lock().unwrap().len(), if enriched { 1 } else { 2 });
 
