@@ -589,27 +589,43 @@ def _blob_input_to_arrow(data: Any, schema: Optional[pa.Schema]) -> Optional[pa.
     return table
 
 
-def _split_map_values(
-    rows: List[dict], schema: Optional[pa.Schema]
-) -> Tuple[List[dict], dict]:
-    """Take the values of map fields out of Python rows, before Arrow infers them.
+def _split_map_values(data: Any, schema: Optional[pa.Schema]) -> Tuple[Any, dict]:
+    """Take the values of map fields out of Python rows or a pandas DataFrame.
 
     Arrow infers a dict as a struct, which cannot be cast to a map, and fails on
     dicts with non-string keys. The values are converted with the target type
     instead, by `_set_map_columns`.
     """
     if schema is None:
-        return rows, {}
+        return data, {}
+    if isinstance(data, list):
+        names = [
+            field.name
+            for field in schema
+            if type_contains_map(field.type)
+            and any(isinstance(row, dict) and field.name in row for row in data)
+        ]
+        if not names:
+            return data, {}
+        values = {name: [row.get(name) for row in data] for name in names}
+        return [{**row, **{name: None for name in names}} for row in data], values
     names = [
         field.name
         for field in schema
-        if type_contains_map(field.type)
-        and any(isinstance(row, dict) and field.name in row for row in rows)
+        if type_contains_map(field.type) and field.name in data.columns
     ]
     if not names:
-        return rows, {}
-    values = {name: [row.get(name) for row in rows] for name in names}
-    return [{**row, **{name: None for name in names}} for row in rows], values
+        return data, {}
+    values = {
+        name: [
+            None
+            if value is pd.NA or isinstance(value, float) and np.isnan(value)
+            else value
+            for value in data[name]
+        ]
+        for name in names
+    }
+    return data.assign(**{name: None for name in names}), values
 
 
 def _set_map_columns(table: pa.Table, values: dict, schema: pa.Schema) -> pa.Table:
@@ -624,18 +640,27 @@ def _set_map_columns(table: pa.Table, values: dict, schema: pa.Schema) -> pa.Tab
 
 
 def _rows_to_arrow(data: Any, schema: Optional[pa.Schema]) -> Optional[pa.Table]:
-    """Convert Python rows whose blob or map fields need the target schema.
+    """Convert Python rows or a pandas DataFrame whose blob or map fields need the
+    target schema.
 
     Returns None when no column needs it, so the caller can infer every type.
     """
-    if not (isinstance(data, list) and data and isinstance(data[0], dict)):
+    is_rows = isinstance(data, list) and data and isinstance(data[0], dict)
+    is_frame = _check_for_pandas(data) and isinstance(data, pd.DataFrame)
+    if not (is_rows or is_frame):
         return _blob_input_to_arrow(data, schema)
-    rows, map_values = _split_map_values(data, schema)
-    table = _blob_input_to_arrow(rows, schema)
+    data, map_values = _split_map_values(data, schema)
+    table = _blob_input_to_arrow(data, schema)
     if not map_values:
         return table
     if table is None:
-        table = pa.Table.from_pylist(rows)
+        table = (
+            pa.Table.from_pylist(data)
+            if is_rows
+            else pa.Table.from_pandas(
+                data, preserve_index=False
+            ).replace_schema_metadata(None)
+        )
     return _set_map_columns(table, map_values, schema)
 
 
@@ -686,7 +711,7 @@ def _into_pyarrow_reader(
                 table if table is not None else pa.Table.from_pylist(data)
             ).to_reader()
     elif _check_for_pandas(data) and isinstance(data, pd.DataFrame):
-        table = _blob_input_to_arrow(data, schema)
+        table = _rows_to_arrow(data, schema)
         if table is None:
             table = pa.Table.from_pandas(data, preserve_index=False)
         # Do not serialize Pandas metadata

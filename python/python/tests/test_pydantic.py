@@ -346,8 +346,9 @@ class _DictInputRow(LanceModel):
     labels: Optional[dict[str, list[str]]] = None
 
 
+@pytest.mark.parametrize("input_type", ["rows", "pandas"])
 @pytest.mark.parametrize("operation", ["create", "add"])
-def test_dict_rows_write_to_map_columns(mem_db, operation):
+def test_dict_rows_write_to_map_columns(mem_db, operation, input_type):
     rows = [
         {
             "id": 1,
@@ -358,11 +359,17 @@ def test_dict_rows_write_to_map_columns(mem_db, operation):
         },
         {"id": 2, "tags": {}, "counts": {}, "point": None, "labels": None},
     ]
+    if input_type == "pandas":
+        import pandas as pd
+
+        data = pd.DataFrame(rows)
+    else:
+        data = rows
     if operation == "create":
-        table = mem_db.create_table("dicts", rows, schema=_DictInputRow)
+        table = mem_db.create_table("dicts", data, schema=_DictInputRow)
     else:
         table = mem_db.create_table("dicts", schema=_DictInputRow)
-        table.add(rows)
+        table.add(data)
 
     # Nullability is not compared: tables created from dict rows are nullable.
     assert [(field.name, field.type) for field in table.schema] == [
