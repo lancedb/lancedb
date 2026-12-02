@@ -10,7 +10,7 @@ jobs:
     timeout-minutes: 75
     env:
       PIP_EXTRA_INDEX_URL: https://pypi.fury.io/lance-format/ https://pypi.fury.io/lancedb/
-      SDK_SHA: 4b6399c0224c066f98842ce0051f5ed1c42b4573
+      SDK_SHA: 747a5be4aff27f9c0a2fa2421abfe1fcfe6a357b
     steps:
       - uses: actions/checkout@v6
       - name: Set up Python
@@ -42,9 +42,12 @@ jobs:
           if ($wheel.Count -ne 1) { throw 'Expected exactly one wheel' }
           Get-FileHash $wheel[0].FullName -Algorithm SHA256 | Format-List
           python -m pip install $wheel[0].FullName pylance==16.0.0b6 pytest pytest-asyncio pandas
-      - name: Reopen native Windows drive spelling
+      - name: Reopen legacy Windows file URI spellings
         shell: pwsh
-        run: python -m pytest python/python/tests/test_db.py::test_connect_reopens_file_uri_with_native_drive_path -q
+        run: >-
+          python -m pytest -q
+          python/python/tests/test_db.py::test_connect_reopens_file_uri_with_native_drive_path
+          python/python/tests/test_db.py::test_connect_reopens_file_uri_with_explicit_local_prefix
       - name: Exercise Windows SMB paths
         shell: pwsh
         run: |
