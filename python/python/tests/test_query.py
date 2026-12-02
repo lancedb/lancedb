@@ -29,6 +29,8 @@ from lancedb.query import (
     AsyncQueryBase,
     AsyncVectorQuery,
     ColumnOrdering,
+    LanceEmptyQueryBuilder,
+    LanceFtsQueryBuilder,
     LanceVectorQueryBuilder,
     MatchQuery,
     PhraseQuery,
@@ -3862,3 +3864,468 @@ def test_query_result_count_error_after_last_page_batch(tmp_path):
             assert metadata.value is failure.value
         finally:
             offline.rename(dataset)
+
+
+@pytest.mark.asyncio
+async def test_to_pandas_non_blob_custom_to_arrow_override_still_called(
+    tmp_path, monkeypatch
+):
+    data = pa.table(
+        {
+            "id": pa.array([1, 2], type=pa.int64()),
+            "text": pa.array(["alpha one", "alpha two"], type=pa.utf8()),
+            "vector": pa.array(
+                [[1.0, 0.0], [0.0, 1.0]], type=pa.list_(pa.float32(), 2)
+            ),
+        }
+    )
+
+    sync_db = lancedb.connect(tmp_path / "sync_override")
+    sync_table = sync_db.create_table("items", data)
+    sync_table.create_index("text", config=FTS(with_position=True))
+
+    # Sync instance-monkeypatched to_arrow
+    sync_query = sync_table.search().select(["id"])
+    orig_sync_to_arrow = sync_query.to_arrow
+    sync_instance_calls = 0
+
+    def wrapped_sync_to_arrow(*args, **kwargs):
+        nonlocal sync_instance_calls
+        sync_instance_calls += 1
+        return orig_sync_to_arrow(*args, **kwargs)
+
+    monkeypatch.setattr(sync_query, "to_arrow", wrapped_sync_to_arrow)
+    assert sorted(sync_query.to_pandas()["id"].tolist()) == [1, 2]
+    assert sync_instance_calls == 1
+    assert sorted(sync_query.to_pandas(blob_mode="descriptions")["id"].tolist()) == [
+        1,
+        2,
+    ]
+    assert sync_instance_calls == 2
+
+    # Sync subclass overriding to_arrow(self, *, timeout=None) without blob_mode
+    sync_subclass_calls = 0
+
+    class CustomSyncQuery(LanceEmptyQueryBuilder):
+        def to_arrow(self, *, timeout=None):
+            nonlocal sync_subclass_calls
+            sync_subclass_calls += 1
+            return super().to_arrow(timeout=timeout)
+
+    custom_sync = CustomSyncQuery(sync_table).select(["id"])
+    assert sorted(custom_sync.to_pandas()["id"].tolist()) == [1, 2]
+    assert sync_subclass_calls == 1
+    assert sorted(custom_sync.to_pandas(blob_mode="descriptions")["id"].tolist()) == [
+        1,
+        2,
+    ]
+    assert sync_subclass_calls == 2
+
+    # Async setup
+    async_db = await lancedb.connect_async(tmp_path / "async_override")
+    async_table = await async_db.create_table("items", data)
+    await async_table.create_index("text", config=FTS(with_position=True))
+
+    # Async instance-monkeypatched to_arrow
+    async_query = async_table.query().select(["id"])
+    orig_async_to_arrow = async_query.to_arrow
+    async_instance_calls = 0
+
+    async def wrapped_async_to_arrow(*args, **kwargs):
+        nonlocal async_instance_calls
+        async_instance_calls += 1
+        return await orig_async_to_arrow(*args, **kwargs)
+
+    monkeypatch.setattr(async_query, "to_arrow", wrapped_async_to_arrow)
+    assert sorted((await async_query.to_pandas())["id"].tolist()) == [1, 2]
+    assert async_instance_calls == 1
+    assert sorted(
+        (await async_query.to_pandas(blob_mode="descriptions"))["id"].tolist()
+    ) == [1, 2]
+    assert async_instance_calls == 2
+
+    # Async class-monkeypatched AsyncQuery.to_arrow
+    class_calls = 0
+    orig_cls_to_arrow = AsyncQuery.to_arrow
+
+    async def wrapped_cls_to_arrow(self, *args, **kwargs):
+        nonlocal class_calls
+        class_calls += 1
+        return await orig_cls_to_arrow(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(AsyncQuery, "to_arrow", wrapped_cls_to_arrow)
+        assert sorted(
+            (await async_table.query().select(["id"]).to_pandas())["id"].tolist()
+        ) == [1, 2]
+        assert class_calls == 1
+        assert sorted(
+            (
+                await async_table.query()
+                .select(["id"])
+                .to_pandas(blob_mode="descriptions")
+            )["id"].tolist()
+        ) == [1, 2]
+        assert class_calls == 2
+
+    # Async subclass overriding async def to_arrow(self, timeout=None) without blob_mode
+    async_subclass_calls = 0
+
+    class CustomAsyncQuery(AsyncQuery):
+        async def to_arrow(self, timeout=None):
+            nonlocal async_subclass_calls
+            async_subclass_calls += 1
+            return await super().to_arrow(timeout=timeout)
+
+    custom_async = CustomAsyncQuery(async_table._inner.query(), async_table).select(
+        ["id"]
+    )
+    assert sorted((await custom_async.to_pandas())["id"].tolist()) == [1, 2]
+    assert async_subclass_calls == 1
+    assert sorted(
+        (await custom_async.to_pandas(blob_mode="descriptions"))["id"].tolist()
+    ) == [1, 2]
+    assert async_subclass_calls == 2
+
+    # Hybrid child-leg monkeypatch parity (sync and async)
+    with monkeypatch.context() as mp:
+        sync_legs = []
+        orig_sync_fts = LanceFtsQueryBuilder.to_arrow
+        orig_sync_vec = LanceVectorQueryBuilder.to_arrow
+
+        def counted_sync_fts(self, *args, **kwargs):
+            sync_legs.append("fts")
+            return orig_sync_fts(self, *args, **kwargs)
+
+        def counted_sync_vec(self, *args, **kwargs):
+            sync_legs.append("vec")
+            return orig_sync_vec(self, *args, **kwargs)
+
+        mp.setattr(LanceFtsQueryBuilder, "to_arrow", counted_sync_fts)
+        mp.setattr(LanceVectorQueryBuilder, "to_arrow", counted_sync_vec)
+
+        sync_hybrid = (
+            sync_table.search(query_type="hybrid")
+            .vector([1.0, 0.0])
+            .text("alpha")
+            .limit(2)
+        )
+        assert len(sync_hybrid.to_pandas()) == 2
+        assert sorted(sync_legs) == ["fts", "vec"]
+        sync_legs.clear()
+        assert sync_hybrid.to_arrow().num_rows == 2
+        assert sorted(sync_legs) == ["fts", "vec"]
+
+    with monkeypatch.context() as mp:
+        async_legs = []
+        orig_async_fts = AsyncFTSQuery.to_arrow
+        orig_async_vec = AsyncVectorQuery.to_arrow
+
+        async def counted_async_fts(self, *args, **kwargs):
+            async_legs.append("fts")
+            return await orig_async_fts(self, *args, **kwargs)
+
+        async def counted_async_vec(self, *args, **kwargs):
+            async_legs.append("vec")
+            return await orig_async_vec(self, *args, **kwargs)
+
+        mp.setattr(AsyncFTSQuery, "to_arrow", counted_async_fts)
+        mp.setattr(AsyncVectorQuery, "to_arrow", counted_async_vec)
+
+        async_hybrid = (
+            async_table.vector_search([1.0, 0.0]).nearest_to_text("alpha").limit(2)
+        )
+        assert len(await async_hybrid.to_pandas()) == 2
+        assert sorted(async_legs) == ["fts", "vec"]
+        async_legs.clear()
+        assert (await async_hybrid.to_arrow()).num_rows == 2
+        assert sorted(async_legs) == ["fts", "vec"]
+
+    # Unbound AsyncQueryBase (table=None) conservatively falls back to output_schema()
+    unbound = AsyncQuery(async_table._inner.query(), table=None)
+    orig_unbound_output_schema = unbound.output_schema
+    unbound_output_schema_calls = 0
+
+    async def counted_unbound_output_schema():
+        nonlocal unbound_output_schema_calls
+        unbound_output_schema_calls += 1
+        return await orig_unbound_output_schema()
+
+    monkeypatch.setattr(unbound, "output_schema", counted_unbound_output_schema)
+    unbound_df = await unbound.to_pandas()
+    assert sorted(unbound_df["id"].tolist()) == [1, 2]
+    assert unbound_output_schema_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_to_pandas_non_blob_subquery_skips_output_schema(tmp_path, monkeypatch):
+    items_data = pa.table(
+        {
+            "id": pa.array([1, 2, 3], type=pa.int64()),
+            "text": pa.array(["alpha one", "alpha two", "alpha three"], type=pa.utf8()),
+            "vector": pa.array(
+                [[1.0, 0.0], [0.5, 0.5], [0.0, 1.0]], type=pa.list_(pa.float32(), 2)
+            ),
+        }
+    )
+    other_data = pa.table({"id": pa.array([2, 3], type=pa.int64())})
+    filter_sql = "id IN (SELECT id FROM other)"
+
+    def fail_output_schema(*_args, **_kwargs):
+        raise AssertionError("output_schema must not be called on non-blob to_pandas")
+
+    async def fail_async_output_schema(*_args, **_kwargs):
+        raise AssertionError(
+            "async output_schema must not be called on non-blob to_pandas"
+        )
+
+    # Sync
+    sync_db = lancedb.connect(tmp_path / "sync_subquery")
+    sync_table = sync_db.create_table("items", items_data)
+    sync_table.create_index("text", config=FTS(with_position=True))
+    sync_db.create_table("other", other_data)
+
+    monkeypatch.setattr(sync_table, "_output_schema", fail_output_schema)
+
+    sync_queries = [
+        sync_table.search().where(filter_sql).select(["id"]),
+        sync_table.search([1.0, 0.0]).where(filter_sql).select(["id"]).limit(2),
+        sync_table.search("alpha", query_type="fts")
+        .where(filter_sql)
+        .select(["id"])
+        .limit(2),
+        sync_table.search(query_type="hybrid")
+        .vector([1.0, 0.0])
+        .text("alpha")
+        .where(filter_sql)
+        .select(["id"])
+        .limit(2),
+    ]
+    for query in sync_queries:
+        expected = sorted(query.to_arrow()["id"].to_pylist())
+        actual = sorted(query.to_pandas()["id"].tolist())
+        assert expected == [2, 3]
+        assert actual == expected
+
+    # Async
+    async_db = await lancedb.connect_async(tmp_path / "async_subquery")
+    async_table = await async_db.create_table("items", items_data)
+    await async_table.create_index("text", config=FTS(with_position=True))
+    await async_db.create_table("other", other_data)
+
+    monkeypatch.setattr(AsyncQueryBase, "output_schema", fail_async_output_schema)
+
+    async_queries = [
+        async_table.query().where(filter_sql).select(["id"]),
+        async_table.vector_search([1.0, 0.0]).where(filter_sql).select(["id"]).limit(2),
+        (await async_table.search("alpha", query_type="fts"))
+        .where(filter_sql)
+        .select(["id"])
+        .limit(2),
+        async_table.vector_search([1.0, 0.0])
+        .nearest_to_text("alpha")
+        .where(filter_sql)
+        .select(["id"])
+        .limit(2),
+    ]
+    for query in async_queries:
+        expected = sorted((await query.to_arrow())["id"].to_pylist())
+        actual = sorted((await query.to_pandas())["id"].tolist())
+        assert expected == [2, 3]
+        assert actual == expected
+
+
+@pytest.mark.asyncio
+async def test_blob_to_pandas_does_not_add_extra_schema_fetches(
+    tmp_db, tmp_db_async, monkeypatch
+):
+    pytest.importorskip("lance")
+
+    v1_sync = tmp_db.create_table(
+        "blob_v1_sync",
+        _blob_query_data(),
+        storage_options=LEGACY_BLOB_STORAGE_OPTIONS,
+    )
+    v1_async = await tmp_db_async.create_table(
+        "blob_v1_async",
+        _blob_query_data(),
+        storage_options=LEGACY_BLOB_STORAGE_OPTIONS,
+    )
+
+    v2_schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("vector", pa.list_(pa.float32(), list_size=2)),
+            lancedb.blob("image"),
+        ]
+    )
+    v2_rows = [
+        {"id": 1, "vector": [1.0, 0.0], "image": b"one"},
+        {"id": 2, "vector": [0.0, 1.0], "image": b"two"},
+    ]
+    v2_sync = tmp_db.create_table("blob_v2_sync", schema=v2_schema)
+    v2_sync.add(v2_rows)
+    v2_async = await tmp_db_async.create_table("blob_v2_async", schema=v2_schema)
+    await v2_async.add(v2_rows)
+
+    mem_sync_db = lancedb.connect("memory:///")
+    v2_mem_sync = mem_sync_db.create_table("blob_v2_mem_sync", schema=v2_schema)
+    v2_mem_sync.add(v2_rows)
+    mem_async_db = await lancedb.connect_async("memory:///")
+    v2_mem_async = await mem_async_db.create_table(
+        "blob_v2_mem_async", schema=v2_schema
+    )
+    await v2_mem_async.add(v2_rows)
+
+    schema_calls = 0
+    validated_blob_sources_calls = 0
+    blob_output_schema_calls = 0
+
+    orig_schema_sync = AsyncTable._schema_sync
+    orig_schema_async = AsyncTable.schema
+    orig_validated_blob_sources = AsyncQueryBase._validated_blob_sources
+    orig_blob_output_schema = AsyncQueryBase._blob_output_schema
+
+    def counted_schema_sync(self):
+        nonlocal schema_calls
+        schema_calls += 1
+        return orig_schema_sync(self)
+
+    async def counted_schema_async(self):
+        nonlocal schema_calls
+        schema_calls += 1
+        return await orig_schema_async(self)
+
+    async def counted_validated_blob_sources(self, *args, **kwargs):
+        nonlocal validated_blob_sources_calls
+        validated_blob_sources_calls += 1
+        return await orig_validated_blob_sources(self, *args, **kwargs)
+
+    async def counted_blob_output_schema(self):
+        nonlocal blob_output_schema_calls
+        blob_output_schema_calls += 1
+        return await orig_blob_output_schema(self)
+
+    monkeypatch.setattr(AsyncTable, "_schema_sync", counted_schema_sync)
+    monkeypatch.setattr(AsyncTable, "schema", counted_schema_async)
+    monkeypatch.setattr(
+        AsyncQueryBase, "_validated_blob_sources", counted_validated_blob_sources
+    )
+    monkeypatch.setattr(
+        AsyncQueryBase, "_blob_output_schema", counted_blob_output_schema
+    )
+
+    # 1. Plain-scan blob v1 and v2 to_pandas (sync & async, all modes): 1 schema fetch
+    for blob_mode in ("lazy", "descriptions", "bytes"):
+        schema_calls = 0
+        df = (
+            v1_sync.search()
+            .where("id = 1")
+            .select(["id", "blob"])
+            .to_pandas(blob_mode=blob_mode)
+        )
+        assert df["id"].tolist() == [1]
+        assert schema_calls == 1
+
+        schema_calls = 0
+        df = (
+            await v1_async.query()
+            .where("id = 1")
+            .select(["id", "blob"])
+            .to_pandas(blob_mode=blob_mode)
+        )
+        assert df["id"].tolist() == [1]
+        assert schema_calls == 1
+
+        schema_calls = 0
+        df = (
+            v2_sync.search()
+            .where("id = 1")
+            .select(["id", "image"])
+            .to_pandas(blob_mode=blob_mode)
+        )
+        assert df["id"].tolist() == [1]
+        assert schema_calls == 1
+
+        schema_calls = 0
+        df = (
+            await v2_async.query()
+            .where("id = 1")
+            .select(["id", "image"])
+            .to_pandas(blob_mode=blob_mode)
+        )
+        assert df["id"].tolist() == [1]
+        assert schema_calls == 1
+
+    # 2. Non-plain-scan / memory:// / flatten=True default blob_mode="lazy"
+    #    blob v2 to_pandas: 1 schema fetch (sync & async), and async calls
+    #    _validated_blob_sources 1 time.
+    sync_v2_fallbacks = [
+        lambda: v2_sync.search([1.0, 0.0], vector_column_name="vector")
+        .select(["id", "image"])
+        .limit(1)
+        .to_pandas(),
+        lambda: v2_sync.take_offsets([0]).select(["id", "image"]).to_pandas(),
+        lambda: v2_sync.search()
+        .where("id = 1")
+        .select(["id", "image"])
+        .to_pandas(flatten=True),
+        lambda: v2_mem_sync.search()
+        .where("id = 1")
+        .select(["id", "image"])
+        .to_pandas(),
+    ]
+    for run in sync_v2_fallbacks:
+        schema_calls = 0
+        df = run()
+        assert len(df) == 1
+        assert schema_calls == 1
+
+    async_v2_fallbacks = [
+        lambda: v2_async.vector_search([1.0, 0.0])
+        .select(["id", "image"])
+        .limit(1)
+        .to_pandas(),
+        lambda: v2_async.take_offsets([0]).select(["id", "image"]).to_pandas(),
+        lambda: v2_async.query()
+        .where("id = 1")
+        .select(["id", "image"])
+        .to_pandas(flatten=True),
+        lambda: v2_mem_async.query()
+        .where("id = 1")
+        .select(["id", "image"])
+        .to_pandas(),
+    ]
+    for run in async_v2_fallbacks:
+        schema_calls = 0
+        validated_blob_sources_calls = 0
+        df = await run()
+        assert len(df) == 1
+        assert schema_calls == 1
+        assert validated_blob_sources_calls == 1
+
+    # 3. Async non-plain-scan blob to_arrow / to_pandas (blob_mode="bytes")
+    #    calls _blob_output_schema == 1 time (not twice).
+    schema_calls = 0
+    blob_output_schema_calls = 0
+    tbl = (
+        await v2_async.vector_search([1.0, 0.0])
+        .select(["id", "image"])
+        .limit(1)
+        .to_arrow(blob_mode="bytes")
+    )
+    assert tbl["image"].to_pylist() == [b"one"]
+    assert schema_calls == 1
+    assert blob_output_schema_calls == 1
+
+    schema_calls = 0
+    blob_output_schema_calls = 0
+    df = (
+        await v2_async.vector_search([1.0, 0.0])
+        .select(["id", "image"])
+        .limit(1)
+        .to_pandas(blob_mode="bytes")
+    )
+    assert df["image"].tolist() == [b"one"]
+    assert schema_calls == 1
+    assert blob_output_schema_calls == 1
