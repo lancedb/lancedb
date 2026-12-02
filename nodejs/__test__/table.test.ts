@@ -920,6 +920,34 @@ const hostArrowSupportsViewTypes =
   },
 );
 
+(hostArrowSupportsViewTypes ? it : it.skip)(
+  "parses JSON values in LargeList columns only when requested",
+  async () => {
+    const tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connect(tmpDir.name);
+    const jsonItem = new latestArrow.Field(
+      "item",
+      new latestArrow.Utf8(),
+      true,
+      new Map([["ARROW:extension:name", "arrow.json"]]),
+    );
+    const schema = new latestArrow.Schema([
+      new latestArrow.Field("items", new latestArrow.LargeList(jsonItem), true),
+    ]);
+    const table = await db.createEmptyTable("json_large_list", schema);
+    await table.add([{ items: ['{"value":1}', null] }]);
+
+    const [defaultRow] = await table.query().toArray();
+    expect(defaultRow.items.toArray()).toEqual(['{"value":1}', null]);
+
+    const [parsedRow] = await table.query().toArray({ parseJson: true });
+    expect(parsedRow.items).toEqual([{ value: 1 }, null]);
+
+    db.close();
+    tmpDir.removeCallback();
+  },
+);
+
 it("should query documents with LangChain PDF metadata", async () => {
   const tmpDir = tmp.dirSync({ unsafeCleanup: true });
   try {

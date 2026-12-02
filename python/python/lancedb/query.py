@@ -1878,6 +1878,15 @@ class LanceQueryBuilder(ABC):
 
         Examples
         --------
+        >>> import lancedb
+        >>> import pyarrow as pa
+        >>> schema = pa.schema([pa.field(
+        ...     "metadata", pa.string(), metadata={b"ARROW:extension:name": b"arrow.json"}
+        ... )])
+        >>> db = lancedb.connect("memory://")
+        >>> table = db.create_table(
+        ...     "json_to_list", [{"metadata": '{"source":"api"}'}], schema=schema
+        ... )
         >>> table.query().to_list()
         [{"metadata": '{"source":"api"}'}]
         >>> table.query().to_list(parse_json=True)
@@ -4910,6 +4919,15 @@ class AsyncQueryBase(object):
 
         Examples
         --------
+        >>> import lancedb
+        >>> import pyarrow as pa
+        >>> schema = pa.schema([pa.field(
+        ...     "metadata", pa.string(), metadata={b"ARROW:extension:name": b"arrow.json"}
+        ... )])
+        >>> db = await lancedb.connect_async("memory://")
+        >>> table = await db.create_table(
+        ...     "json_to_list", [{"metadata": '{"source":"api"}'}], schema=schema
+        ... )
         >>> await table.query().to_list()
         [{"metadata": '{"source":"api"}'}]
         >>> await table.query().to_list(parse_json=True)
@@ -6806,6 +6824,15 @@ class BaseQueryBuilder(object):
 
         Examples
         --------
+        >>> import lancedb
+        >>> import pyarrow as pa
+        >>> schema = pa.schema([pa.field(
+        ...     "metadata", pa.string(), metadata={b"ARROW:extension:name": b"arrow.json"}
+        ... )])
+        >>> db = lancedb.connect("memory://")
+        >>> table = db.create_table(
+        ...     "json_to_list", [{"metadata": '{"source":"api"}'}], schema=schema
+        ... )
         >>> table.query().to_list()
         [{"metadata": '{"source":"api"}'}]
         >>> table.query().to_list(parse_json=True)
