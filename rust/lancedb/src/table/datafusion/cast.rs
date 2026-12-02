@@ -358,7 +358,7 @@ fn json_write_target(input: &Field, target: &Field) -> Result<Option<Field>> {
     }
     if is_json_field(target) {
         if is_json_field(input) {
-            return Ok(Some(target.clone()));
+            return Ok(None);
         }
         let storage =
             arrow_json_storage_type(input.data_type()).ok_or_else(|| Error::InvalidInput {
@@ -398,7 +398,9 @@ fn json_write_target(input: &Field, target: &Field) -> Result<Option<Field>> {
                 (input_entries.data_type(), target_entries.data_type()) =>
         {
             // Arrow casts map keys and values by position.
-            let fields = json_struct_write_fields(input_fields, target_fields, false)?;
+            let Some(fields) = json_struct_write_fields(input_fields, target_fields, false)? else {
+                return Ok(None);
+            };
             let entries = target_entries
                 .as_ref()
                 .clone()
@@ -406,17 +408,24 @@ fn json_write_target(input: &Field, target: &Field) -> Result<Option<Field>> {
             DataType::Map(Arc::new(entries), *sorted)
         }
         (DataType::Struct(input_fields), DataType::Struct(target_fields)) => {
-            // The Arrow cast inside a collection uses field order if equal-sized
-            // structs do not have matching names.
-            let match_by_name = input_fields.len() != target_fields.len()
-                || target_fields
+            // Arrow may fall back to position while DataFusion matches by name.
+            // Require unambiguous names before assigning JSON types to a struct.
+            if input_fields.len() == target_fields.len()
+                && !target_fields
                     .iter()
-                    .all(|field| input_fields.find(field.name()).is_some());
-            DataType::Struct(json_struct_write_fields(
-                input_fields,
-                target_fields,
-                match_by_name,
-            )?)
+                    .all(|field| input_fields.find(field.name()).is_some())
+            {
+                return Err(Error::InvalidInput {
+                    message: format!(
+                        "cannot match JSON struct fields by name in '{}'",
+                        input.name()
+                    ),
+                });
+            }
+            let Some(fields) = json_struct_write_fields(input_fields, target_fields, true)? else {
+                return Ok(None);
+            };
+            DataType::Struct(fields)
         }
         (DataType::Dictionary(_, values), _) => {
             return json_write_target(
@@ -449,8 +458,9 @@ fn json_struct_write_fields(
     input: &Fields,
     target: &Fields,
     match_by_name: bool,
-) -> Result<Fields> {
+) -> Result<Option<Fields>> {
     let mut fields = Vec::with_capacity(target.len());
+    let mut converted = false;
     for (index, target_field) in target.iter().enumerate() {
         let input_field = if match_by_name {
             input.find(target_field.name()).map(|(_, field)| field)
@@ -460,12 +470,13 @@ fn json_struct_write_fields(
         if let Some(input_field) = input_field
             && let Some(field) = json_write_target(input_field, target_field)?
         {
+            converted = true;
             fields.push(Arc::new(field));
         } else {
             fields.push(target_field.clone());
         }
     }
-    Ok(fields.into())
+    Ok(converted.then(|| fields.into()))
 }
 
 // The field's metadata is attached to the literal itself, because DataFusion derives the
@@ -1132,13 +1143,17 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::struct_field("struct")]
-    #[case::large_list("large_list")]
-    #[case::fixed_size_list("fixed_size_list")]
-    #[case::list_view("list_view")]
-    #[case::large_list_view("large_list_view")]
-    #[case::map("map")]
-    fn test_nested_json_projection_rejects_unmarked_bytes(#[case] container: &str) {
+    #[case::struct_field("struct", "field 'b' requires JSON text")]
+    #[case::large_list("large_list", "field 'b' requires JSON text")]
+    #[case::fixed_size_list("fixed_size_list", "field 'b' requires JSON text")]
+    #[case::list_view("list_view", "field 'b' requires JSON text")]
+    #[case::large_list_view("large_list_view", "field 'b' requires JSON text")]
+    #[case::map("map", "field 'b' requires JSON text")]
+    #[case::ambiguous_names("ambiguous", "cannot match JSON struct fields by name")]
+    fn test_nested_json_projection_rejects_unmarked_bytes(
+        #[case] container: &str,
+        #[case] diagnostic: &str,
+    ) {
         use datafusion_physical_plan::empty::EmptyExec;
         use lance_arrow::json::json_field;
 
@@ -1151,7 +1166,7 @@ mod tests {
                 "fixed_size_list" => DataType::FixedSizeList(item, 1),
                 "list_view" if is_input => DataType::ListView(item),
                 "large_list_view" if is_input => DataType::LargeListView(item),
-                "list_view" | "large_list_view" => DataType::List(item),
+                "list_view" | "large_list_view" | "ambiguous" => DataType::List(item),
                 "map" => DataType::Map(
                     Arc::new(Field::new(
                         "entries",
@@ -1170,18 +1185,33 @@ mod tests {
             };
             Schema::new(vec![Field::new("docs", data_type, true)])
         };
-        let target = wrap(vec![json_field("a", true), json_field("b", true)], false);
-        let input = wrap(
+        let input_fields = if container == "ambiguous" {
+            // A positional match would validate the marked first field as b.
+            // DataFusion's name-based cast would use the unmarked field instead.
+            vec![
+                json_field("extra", true),
+                Field::new("b", DataType::LargeBinary, true),
+            ]
+        } else {
             vec![
                 Field::new("a", DataType::Utf8, true),
                 Field::new("b", DataType::LargeBinary, true),
-            ],
-            true,
-        );
+            ]
+        };
+        let target_fields = if container == "ambiguous" {
+            vec![
+                json_field("b", true),
+                Field::new("a", DataType::LargeBinary, true),
+            ]
+        } else {
+            vec![json_field("a", true), json_field("b", true)]
+        };
+        let input = wrap(input_fields, true);
+        let target = wrap(target_fields, false);
         let error = cast_to_table_schema(Arc::new(EmptyExec::new(Arc::new(input))), &target)
-            .expect_err("a JSON sibling must not allow a cast to mark raw bytes as JSONB");
+            .expect_err("a cast must not mark raw bytes as JSONB");
         assert!(
-            matches!(&error, crate::Error::InvalidInput { message } if message.contains("field 'b' requires JSON text")),
+            matches!(&error, crate::Error::InvalidInput { message } if message.contains(diagnostic)),
             "{error}"
         );
     }
