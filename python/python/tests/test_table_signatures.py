@@ -193,8 +193,9 @@ def test_remote_optimize_options():
     table = RemoteTable(handle, "test_db")
     age = timedelta(days=1)
     compaction_options = {"target_rows_per_fragment": 100, "io_buffer_size": 0}
-    with pytest.warns(DeprecationWarning), pytest.raises(
-        NotImplementedError, match="remote optimize"
+    with (
+        pytest.warns(DeprecationWarning),
+        pytest.raises(NotImplementedError, match="remote optimize"),
     ):
         table.optimize(
             cleanup_older_than=age,
