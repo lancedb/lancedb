@@ -77,6 +77,7 @@ import {
   BranchContents as NativeBranchContents,
   Branches as NativeBranches,
   DeltaRef as NativeDeltaRef,
+  StagedWrite as NativeStagedWrite,
   TableDelta as NativeTableDelta,
   OptimizeStats,
   RTEStats,
@@ -558,6 +559,30 @@ export abstract class Table {
     data: Data,
     options?: Partial<AddDataOptions>,
   ): Promise<AddResult>;
+
+  /**
+   * Start a staged append or overwrite on this writable table and branch.
+   * Share the write ID with workers and commit once after their adds finish.
+   * Enterprise requires a server with multipart write support.
+   * @example
+   * ```ts
+   * const write = await table.beginWrite("append");
+   * const worker = await workerTable.openWrite(write.id);
+   * await worker.add([{ id: 42 }], { idempotencyKey: "task-1" });
+   * const { version } = await write.commit();
+   * ```
+   */
+  async beginWrite(
+    _mode: AddDataOptions["mode"] = "append",
+  ): Promise<StagedWrite> {
+    throw new Error("Staged writes are unavailable for this table type");
+  }
+
+  /** Reopen a staged write on its original writable table and branch. */
+  async openWrite(_writeId: string): Promise<StagedWrite> {
+    throw new Error("Staged writes are unavailable for this table type");
+  }
+
   /**
    * Update existing records in the Table
    * @param opts.values The values to update. The keys are the column names and the values
@@ -1843,12 +1868,7 @@ export class LocalTable extends Table {
       throw new Error("retries must be an integer between 0 and 255");
     }
     const mode = options?.mode ?? "append";
-    const schema =
-      mode === "overwrite" && isArrowTable(data)
-        ? sanitizeSchema(data.schema)
-        : await this.schema();
-
-    const buffer = await fromDataToBuffer(data, undefined, schema);
+    const buffer = await addDataToBuffer(data, mode, () => this.schema());
     // Wrap the user callback so a thrown error doesn't surface as an
     // unhandled exception (the callback fires from a napi threadsafe
     // function — exceptions there crash the process).
@@ -1875,6 +1895,16 @@ export class LocalTable extends Table {
       options?.allowExternalBlobOutsideBases,
       options?.retries,
     );
+  }
+
+  async beginWrite(
+    mode: AddDataOptions["mode"] = "append",
+  ): Promise<StagedWrite> {
+    return new StagedWrite(await this.inner.beginWrite(mode));
+  }
+
+  async openWrite(writeId: string): Promise<StagedWrite> {
+    return new StagedWrite(await this.inner.openWrite(writeId));
   }
 
   async update(
@@ -2740,6 +2770,69 @@ export interface CreateBranchOptions {
    * Cannot be combined with `fromRef` or `fromVersion`.
    */
   fromTag: string;
+}
+
+async function addDataToBuffer(
+  data: Data,
+  mode: AddDataOptions["mode"],
+  inputSchema: () => Promise<Schema>,
+): Promise<Buffer> {
+  const schema =
+    mode === "overwrite" && isArrowTable(data)
+      ? sanitizeSchema(data.schema)
+      : await inputSchema();
+  return fromDataToBuffer(data, undefined, schema);
+}
+
+/**
+ * A resumable append or overwrite created by {@link Table.beginWrite}.
+ * Share the ID with workers that can reopen the same table and branch.
+ * Dropping a handle leaves the write available to other processes.
+ */
+export class StagedWrite {
+  readonly #inner: NativeStagedWrite;
+
+  /** @hidden */
+  constructor(inner: NativeStagedWrite) {
+    this.#inner = bindErrorTranslator(inner);
+  }
+
+  /** The opaque identifier to pass to {@link Table.openWrite}. */
+  get id(): string {
+    return this.#inner.id;
+  }
+
+  /**
+   * Stage rows without publishing a version. Empty input is a no-op.
+   * Use a nonempty idempotency key for each task and reuse it for the same
+   * data, order, and batching on retry. Enterprise uses byte-based chunking
+   * with the configured byte limit. If changed input produces fewer parts,
+   * the original trailing parts remain staged.
+   */
+  async add(data: Data, options?: { idempotencyKey?: string }): Promise<void> {
+    const buffer = await addDataToBuffer(data, this.#inner.mode, async () => {
+      return tableFromIPC(await this.#inner.inputSchema()).schema;
+    });
+    await this.#inner.add(buffer, options?.idempotencyKey);
+  }
+
+  /**
+   * Publish one version and return its number in an AddResult.
+   * A write with no staged rows fails. Inspect the table if a completion
+   * error reports an unknown outcome.
+   */
+  async commit(): Promise<AddResult> {
+    return this.#inner.commit();
+  }
+
+  /**
+   * Discard the staged write. Repeating an abort is safe. Current Enterprise
+   * servers leave the unreferenced data files of aborted overwrites for storage
+   * cleanup.
+   */
+  async abort(): Promise<void> {
+    await this.#inner.abort();
+  }
 }
 
 /**

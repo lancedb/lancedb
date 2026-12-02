@@ -159,6 +159,35 @@ Blobs inside lists are omitted because a row ID does not identify an element.
 
 ***
 
+### beginWrite()
+
+```ts
+beginWrite(mode): Promise<StagedWrite>
+```
+
+Start a staged append or overwrite on this writable table and branch.
+Share the write ID with workers and commit once after their adds finish.
+Enterprise requires a server with multipart write support.
+
+#### Parameters
+
+* **mode**: [`AddDataOptions`](../interfaces/AddDataOptions.md)["mode"] = `"append"`
+
+#### Returns
+
+`Promise`&lt;[`StagedWrite`](StagedWrite.md)&gt;
+
+#### Example
+
+```ts
+const write = await table.beginWrite("append");
+const worker = await workerTable.openWrite(write.id);
+await worker.add([{ id: 42 }], { idempotencyKey: "task-1" });
+const { version } = await write.commit();
+```
+
+***
+
 ### branches()
 
 ```ts
@@ -1296,6 +1325,24 @@ after use.
 #### Returns
 
 `AsyncGenerator`&lt;`null` \| [`BlobFile`](BlobFile.md), `any`, `unknown`&gt;
+
+***
+
+### openWrite()
+
+```ts
+openWrite(writeId): Promise<StagedWrite>
+```
+
+Reopen a staged write on its original writable table and branch.
+
+#### Parameters
+
+* **writeId**: `string`
+
+#### Returns
+
+`Promise`&lt;[`StagedWrite`](StagedWrite.md)&gt;
 
 ***
 

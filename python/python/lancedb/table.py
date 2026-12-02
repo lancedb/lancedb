@@ -33,7 +33,12 @@ from typing import (
 )
 from urllib.parse import urlparse
 
-from lancedb.scannable import _hf_batches, _register_optional_converters, to_scannable
+from lancedb.scannable import (
+    Scannable,
+    _hf_batches,
+    _register_optional_converters,
+    to_scannable,
+)
 
 from . import __version__
 from ._lancedb import FunctionColumnStatus, _parse_field_path, _uses_sql_subquery_filter
@@ -332,6 +337,7 @@ if TYPE_CHECKING:
     from .db import DBConnection, LanceDBConnection
     from ._lancedb import (
         Table as LanceDBTable,
+        StagedWrite as NativeStagedWrite,
         OptimizeStats,
         CleanupStats,
         CompactionStats,
@@ -699,6 +705,59 @@ def _iterator_to_reader(
             yield from table.to_batches()
 
     return pa.RecordBatchReader.from_batches(schema, gen())
+
+
+async def _prepare_add_data(
+    data: DATA,
+    schema: pa.Schema,
+    mode: AddMode,
+    on_bad_vectors: Optional[OnBadVectorsType],
+    fill_value: Optional[float],
+) -> Scannable:
+    data = _serialize_json_values(data, schema)
+    blob_table = _blob_input_to_arrow(data, schema)
+    if blob_table is not None:
+        data = blob_table
+    if on_bad_vectors is None:
+        on_bad_vectors = "error"
+    if fill_value is None:
+        fill_value = 0.0
+
+    # _sanitize_data is an old code path, but we will use it until the
+    # new code path is ready.
+    if mode == "overwrite":
+        # For overwrite, apply the same preprocessing as create_table
+        # so vector columns are inferred as FixedSizeList.
+        data, _ = await asyncio.to_thread(
+            sanitize_create_table,
+            data,
+            None,
+            on_bad_vectors=on_bad_vectors,
+            fill_value=fill_value,
+            overwrite_schema=schema,
+        )
+        if blob_v2_column_paths(schema):
+            # Plain bytes cannot be inferred as blob v2. Keep matching blob
+            # fields while allowing other columns to use the inferred schema.
+            target_schema = _preserve_blob_v2_fields(data.schema, schema)
+            data = _cast_to_target_schema(data, target_schema)
+    elif on_bad_vectors != "error" or (
+        schema.metadata is not None and b"embedding_functions" in schema.metadata
+    ):
+        data = await asyncio.to_thread(
+            _sanitize_data,
+            data,
+            schema,
+            metadata=schema.metadata,
+            on_bad_vectors=on_bad_vectors,
+            fill_value=fill_value,
+            allow_subschema=True,
+        )
+    _register_optional_converters()
+    # Converting an iterator peeks at its first item.  A synchronous query in
+    # that iterator schedules work on LOOP, so peeking on LOOP's own thread
+    # would deadlock waiting for itself.
+    return await asyncio.to_thread(to_scannable, data)
 
 
 def _sanitize_data(
@@ -2658,6 +2717,20 @@ class Table(ABC):
             An object containing the new version number of the table after adding data.
         """
         raise NotImplementedError("add is not supported for this table type")
+
+    def begin_write(self, mode: AddMode = "append") -> StagedWrite:
+        """Start a staged append or overwrite on this writable table and branch.
+
+        Share the handle's [id][lancedb.table.StagedWrite.id] with worker
+        processes. They can reopen the same table and branch and stage their
+        inputs. After all worker calls finish, commit once to publish a version.
+        Enterprise requires a server with multipart write support.
+        """
+        raise NotImplementedError("staged writes are not supported for this table type")
+
+    def open_write(self, write_id: str) -> StagedWrite:
+        """Reopen a staged write on its original writable table and branch."""
+        raise NotImplementedError("staged writes are not supported for this table type")
 
     def merge_insert(self, on: Union[str, Iterable[str]]) -> LanceMergeInsertBuilder:
         """
@@ -5974,6 +6047,12 @@ class LanceTable(Table):
             if owns:
                 progress.close()
 
+    def begin_write(self, mode: AddMode = "append") -> StagedWrite:
+        return StagedWrite(LOOP.run(self._table.begin_write(mode)))
+
+    def open_write(self, write_id: str) -> StagedWrite:
+        return StagedWrite(LOOP.run(self._table.open_write(write_id)))
+
     def merge(
         self,
         other_table: Union[LanceTable, DATA],
@@ -8601,50 +8680,9 @@ class AsyncTable:
 
         """
         schema = await self.schema()
-        data = _serialize_json_values(data, schema)
-        blob_table = _blob_input_to_arrow(data, schema)
-        if blob_table is not None:
-            data = blob_table
-        if on_bad_vectors is None:
-            on_bad_vectors = "error"
-        if fill_value is None:
-            fill_value = 0.0
-
-        # _sanitize_data is an old code path, but we will use it until the
-        # new code path is ready.
-        if mode == "overwrite":
-            # For overwrite, apply the same preprocessing as create_table
-            # so vector columns are inferred as FixedSizeList.
-            data, _ = await asyncio.to_thread(
-                sanitize_create_table,
-                data,
-                None,
-                on_bad_vectors=on_bad_vectors,
-                fill_value=fill_value,
-                overwrite_schema=schema,
-            )
-            if blob_v2_column_paths(schema):
-                # Plain bytes cannot be inferred as blob v2. Keep matching blob
-                # fields while allowing other columns to use the inferred schema.
-                target_schema = _preserve_blob_v2_fields(data.schema, schema)
-                data = _cast_to_target_schema(data, target_schema)
-        elif on_bad_vectors != "error" or (
-            schema.metadata is not None and b"embedding_functions" in schema.metadata
-        ):
-            data = await asyncio.to_thread(
-                _sanitize_data,
-                data,
-                schema,
-                metadata=schema.metadata,
-                on_bad_vectors=on_bad_vectors,
-                fill_value=fill_value,
-                allow_subschema=True,
-            )
-        _register_optional_converters()
-        # Converting an iterator peeks at its first item.  A synchronous query in
-        # that iterator schedules work on LOOP, so peeking on LOOP's own thread
-        # would deadlock waiting for itself.
-        data = await asyncio.to_thread(to_scannable, data)
+        data = await _prepare_add_data(
+            data, schema, mode or "append", on_bad_vectors, fill_value
+        )
         progress, owns = _normalize_progress(progress)
         try:
             return await self._inner.add(
@@ -8665,6 +8703,17 @@ class AsyncTable:
         finally:
             if owns:
                 progress.close()
+
+    async def begin_write(self, mode: AddMode = "append") -> AsyncStagedWrite:
+        """Start a staged append or overwrite.
+
+        See [Table.begin_write][lancedb.table.Table.begin_write].
+        """
+        return AsyncStagedWrite(await self._inner.begin_write(mode))
+
+    async def open_write(self, write_id: str) -> AsyncStagedWrite:
+        """Reopen a staged write on its original writable table and branch."""
+        return AsyncStagedWrite(await self._inner.open_write(write_id))
 
     def merge_insert(self, on: Union[str, Iterable[str]]) -> LanceMergeInsertBuilder:
         """
@@ -11142,6 +11191,126 @@ class Branches:
         # (LanceTable / RemoteTable) and connection context; `version` is the
         # explicit pin so a remote handle can restore branch+version on reopen.
         return self._parent._wrap_branch_handle(async_table, version)
+
+
+class StagedWrite:
+    """A resumable append or overwrite.
+
+    Created by [Table.begin_write][lancedb.table.Table.begin_write].
+    Share the ID with workers that can reopen the same table and branch.
+    Call [commit][lancedb.table.StagedWrite.commit] once the workers finish.
+    Dropping any handle leaves the write available to other processes.
+    """
+
+    def __init__(self, inner: AsyncStagedWrite):
+        self._async = inner
+
+    @property
+    def id(self) -> str:
+        """The ID to pass to [Table.open_write][lancedb.table.Table.open_write]."""
+        return self._async.id
+
+    def add(
+        self,
+        data: DATA,
+        *,
+        idempotency_key: Optional[str] = None,
+        on_bad_vectors: OnBadVectorsType = "error",
+        fill_value: float = 0.0,
+    ) -> None:
+        """Stage rows without publishing a version. Empty input is a no-op.
+
+        Use a nonempty key for each worker task and reuse it for the same
+        data on retry. See [AsyncStagedWrite.add][lancedb.table.AsyncStagedWrite.add]
+        for Enterprise limits.
+        """
+        LOOP.run(
+            self._async.add(
+                data,
+                idempotency_key=idempotency_key,
+                on_bad_vectors=on_bad_vectors,
+                fill_value=fill_value,
+            )
+        )
+
+    def commit(self) -> AddResult:
+        """Publish one version and return its number in an AddResult.
+
+        A write with no staged rows fails. Inspect the table if a completion
+        error reports an unknown outcome.
+        """
+        return LOOP.run(self._async.commit())
+
+    def abort(self) -> None:
+        """Discard the staged write. Repeating an abort is safe."""
+        LOOP.run(self._async.abort())
+
+
+class AsyncStagedWrite:
+    """Async staged write.
+
+    Created by [AsyncTable.begin_write][lancedb.table.AsyncTable.begin_write].
+    """
+
+    def __init__(self, inner: NativeStagedWrite):
+        self._inner = inner
+
+    @property
+    def id(self) -> str:
+        """The opaque write ID.
+
+        Pass it to [AsyncTable.open_write][lancedb.table.AsyncTable.open_write].
+        """
+        return self._inner.id()
+
+    async def add(
+        self,
+        data: DATA,
+        *,
+        idempotency_key: Optional[str] = None,
+        on_bad_vectors: OnBadVectorsType = "error",
+        fill_value: float = 0.0,
+    ) -> None:
+        """Stage rows without publishing a version.
+
+        Uses the preprocessing in [AsyncTable.add][lancedb.table.AsyncTable.add].
+        Empty input is a no-op. A nonempty idempotency key lets you retry
+        one task with the same data, order, and batching. Enterprise also
+        requires consistent request byte limits across workers. If changed
+        input produces fewer Enterprise parts, the original trailing parts
+        remain staged.
+        """
+        schema = await self._inner.input_schema()
+        if isinstance(data, (list, tuple)) and not data:
+            data = pa.Table.from_batches([], schema=schema)
+        elif isinstance(data, Iterator) and not isinstance(data, pa.RecordBatchReader):
+            end = object()
+            first = await asyncio.to_thread(next, data, end)
+            data = (
+                pa.Table.from_batches([], schema=schema)
+                if first is end
+                else chain((first,), data)
+            )
+        prepared = await _prepare_add_data(
+            data, schema, self._inner.mode(), on_bad_vectors, fill_value
+        )
+        try:
+            await self._inner.add(prepared, idempotency_key)
+        except RuntimeError as e:
+            if "Cast error" in str(e) or "Vector column contains NaN" in str(e):
+                raise ValueError(e)
+            raise
+
+    async def commit(self) -> AddResult:
+        """Publish the staged data as one table version.
+
+        See [StagedWrite.commit][lancedb.table.StagedWrite.commit].
+        """
+        return await self._inner.commit()
+
+    async def abort(self) -> None:
+        """Discard the staged write. Repeating an abort is safe."""
+        await self._inner.abort()
 
 
 class TableDelta:

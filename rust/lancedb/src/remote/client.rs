@@ -367,6 +367,7 @@ pub struct RestfulLanceDbClient<S: HttpSend = Sender> {
     /// never reach object storage.
     object_store_client: reqwest::Client,
     host: String,
+    pub(crate) database_prefix: Option<String>,
     pub(crate) retry_config: ResolvedRetryConfig,
     pub(crate) blob_request_semaphore: Arc<Semaphore>,
     pub(crate) object_store_read_parallelism: usize,
@@ -655,6 +656,10 @@ impl RestfulLanceDbClient<Sender> {
                 client_builder.danger_accept_invalid_hostnames(!tls_config.assert_hostname);
         }
 
+        let database_prefix = default_headers
+            .get("x-lancedb-database-prefix")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         let client = client_builder
             .default_headers(default_headers)
             .user_agent(client_config.user_agent.clone())
@@ -699,6 +704,7 @@ impl RestfulLanceDbClient<Sender> {
             client,
             object_store_client,
             host,
+            database_prefix,
             retry_config,
             blob_request_semaphore: Arc::new(Semaphore::new(blob_request_concurrency)),
             object_store_read_parallelism: std::env::var("LANCE_IO_THREADS")
@@ -1370,6 +1376,7 @@ pub mod test_utils {
             client: reqwest::Client::new(),
             object_store_client: reqwest::Client::new(),
             host: "http://localhost".to_string(),
+            database_prefix: None,
             retry_config: RetryConfig::default().try_into().unwrap(),
             blob_request_semaphore: Arc::new(Semaphore::new(DEFAULT_BLOB_REQUEST_CONCURRENCY)),
             object_store_read_parallelism: DEFAULT_BLOB_REQUEST_CONCURRENCY,
@@ -1401,6 +1408,7 @@ pub mod test_utils {
             client: reqwest::Client::new(),
             object_store_client: reqwest::Client::new(),
             host: "http://localhost".to_string(),
+            database_prefix: None,
             retry_config: config.retry_config.try_into().unwrap(),
             blob_request_semaphore: Arc::new(Semaphore::new(
                 config
@@ -2358,6 +2366,7 @@ mod tests {
             client: reqwest::Client::new(),
             object_store_client: reqwest::Client::new(),
             host: "https://example.com".to_string(),
+            database_prefix: None,
             retry_config: RetryConfig::default().try_into().unwrap(),
             blob_request_semaphore: Arc::new(Semaphore::new(DEFAULT_BLOB_REQUEST_CONCURRENCY)),
             object_store_read_parallelism: DEFAULT_BLOB_REQUEST_CONCURRENCY,
@@ -2401,6 +2410,7 @@ mod tests {
             client: reqwest::Client::new(),
             object_store_client: reqwest::Client::new(),
             host: "https://example.com".to_string(),
+            database_prefix: None,
             retry_config: RetryConfig::default().try_into().unwrap(),
             blob_request_semaphore: Arc::new(Semaphore::new(DEFAULT_BLOB_REQUEST_CONCURRENCY)),
             object_store_read_parallelism: DEFAULT_BLOB_REQUEST_CONCURRENCY,
@@ -2470,6 +2480,7 @@ mod tests {
             client: reqwest::Client::new(),
             object_store_client: reqwest::Client::new(),
             host: "https://example.com".to_string(),
+            database_prefix: None,
             retry_config: RetryConfig::default().try_into().unwrap(),
             blob_request_semaphore: Arc::new(Semaphore::new(DEFAULT_BLOB_REQUEST_CONCURRENCY)),
             object_store_read_parallelism: DEFAULT_BLOB_REQUEST_CONCURRENCY,

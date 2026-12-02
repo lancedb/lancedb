@@ -189,6 +189,7 @@ export {
 
 export {
   Table,
+  StagedWrite,
   TableDelta,
   TableDeltaReader,
   TableDeltaTransaction,

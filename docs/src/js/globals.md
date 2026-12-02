@@ -74,6 +74,7 @@
 - [SchemaError](classes/SchemaError.md)
 - [Session](classes/Session.md)
 - [SqlError](classes/SqlError.md)
+- [StagedWrite](classes/StagedWrite.md)
 - [StaticHeaderProvider](classes/StaticHeaderProvider.md)
 - [Table](classes/Table.md)
 - [TableAlreadyExistsError](classes/TableAlreadyExistsError.md)

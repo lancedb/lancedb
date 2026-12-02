@@ -437,6 +437,8 @@ code that used the former LanceDB Enterprise-only argument order.
 
 ::: lancedb.table.Table
 
+::: lancedb.table.StagedWrite
+
 ::: lancedb.table.CompactionOptions
 
 ::: lancedb.table.FragmentStatistics
@@ -452,6 +454,49 @@ code that used the former LanceDB Enterprise-only argument order.
 ::: lancedb.table.TableDelta
 
 ::: lancedb.RTEWriteSpec
+
+### Stage writes across processes
+
+A staged write groups the output of multiple workers into one table version.
+Create the table with a schema first if it is new. Pass the opaque write ID to
+workers that can open the same writable table and branch. Wait for workers to
+finish before committing or aborting from the coordinator.
+
+```python
+# Coordinator
+write = table.begin_write(mode="append")
+write_id = write.id
+
+# Worker with its own connection, using a retry key unique to the task
+worker = worker_db.open_table("items").open_write(write_id)
+worker.add(batch, idempotency_key="partition-7")
+
+# Coordinator, possibly in a new process with its own connection
+result = table.open_write(write_id).commit()
+print(result.version)
+```
+
+Use `mode="overwrite"` to replace the table with the staged rows. Every
+worker must use the same output schema. An intervening table version causes
+an overwrite to fail. An append can rebase over concurrent appends. Calls to
+`table.add()` continue to publish immediately.
+
+An empty worker input stages zero rows. An empty session fails to commit.
+Call `abort()` to discard the staged write if the coordinator decides to
+stop. Dropping a coordinator or worker handle leaves the write open. If
+completion reports an unknown outcome, inspect the table before any retry
+or cleanup.
+
+- **Embedded.** The write uses the base version captured at `begin_write()`.
+  Keep that version and its staged files available until finalization. Schedule
+  cleanup of unverified files after staged writes finish. A backend must
+  support atomic object creation. Retrying a worker with the same key replaces
+  its previous staged part.
+- **Enterprise.** Requires a server with multipart write support. A worker
+  retry needs the same data, ordering, batching, and request byte limit.
+  If changed input produces fewer chunks, the original trailing chunks remain
+  staged. Current servers discard an aborted overwrite session and leave its
+  unreferenced data files for storage cleanup.
 
 ### Registering a table with DataFusion
 
@@ -1421,6 +1466,18 @@ only searches one page.
 Table hold your actual data as a collection of records / rows.
 
 ::: lancedb.table.AsyncTable
+
+::: lancedb.table.AsyncStagedWrite
+
+Staging works with separate async table handles as well:
+
+```python
+write = await table.begin_write(mode="overwrite")
+worker_table = await worker_db.open_table("items")
+worker = await worker_table.open_write(write.id)
+await worker.add(batch, idempotency_key="partition-7")
+result = await write.commit()
+```
 
 ::: lancedb.table.AsyncTags
 
