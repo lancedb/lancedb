@@ -3086,6 +3086,44 @@ class Table(ABC):
         resulting ``_rowid`` values.
         """
 
+    def take_blob_files(
+        self,
+        column: str,
+        offsets: Sequence[int],
+        *,
+        buffer_size: Optional[int] = None,
+    ) -> "list[Optional[BlobFile]]":
+        """Open seekable Blob files by zero-based position in the visible snapshot.
+
+        Files follow input order, and repeated offsets have independent cursors.
+        A NULL value returns ``None``. A valid empty value returns a file with
+        ``size() == 0``. A negative or out-of-range offset rejects the whole
+        batch. An empty sequence returns ``[]``.
+
+        Offsets refer to this snapshot's live rows. Their meaning can change
+        after deletions or compaction. Returned handles stay bound to the
+        selected snapshot, which must remain available until reads finish.
+
+        ``buffer_size`` controls sequential read-ahead in bytes (default 512 KiB).
+        Set it to 0 to disable read-ahead. Explicit range reads bypass the buffer.
+
+        Embedded supports Blob v1 and v2. Enterprise supports Blob V2 columns
+        on native tables and requires a gateway that verifies query snapshots.
+        Realtime/MemWAL tables are unsupported. When Enterprise direct Blob reads
+        are enabled, eligible ranges at or above the client's threshold may use
+        them. The client threshold defaults to 32 MiB.
+
+        ```python
+        for video in table.take_blob_files("video", [5, 1, 5], buffer_size=0):
+            if video is not None:
+                with video:
+                    header = video.read(4096)
+        ```
+        """
+        raise NotImplementedError(
+            "take_blob_files is not supported for this table type"
+        )
+
     @abstractmethod
     def open_blob_file(
         self,
@@ -4993,6 +5031,17 @@ class LanceTable(Table):
     ) -> "list[Optional[BlobFile]]":
         return LOOP.run(
             self._table.fetch_blob_files(column, row_ids, buffer_size=buffer_size)
+        )
+
+    def take_blob_files(
+        self,
+        column: str,
+        offsets: Sequence[int],
+        *,
+        buffer_size: Optional[int] = None,
+    ) -> "list[Optional[BlobFile]]":
+        return LOOP.run(
+            self._table.take_blob_files(column, offsets, buffer_size=buffer_size)
         )
 
     def open_blob_file(
@@ -10529,6 +10578,24 @@ class AsyncTable:
             buffer_size=buffer_size,
             version=selection.version,
             snapshot_identity=selection.snapshot_identity,
+        )
+        return _wrap_blob_files(handles)
+
+    async def take_blob_files(
+        self,
+        column: str,
+        offsets: Sequence[int],
+        *,
+        buffer_size: Optional[int] = None,
+    ) -> "list[Optional[BlobFile]]":
+        """Open seekable Blob files by position in the visible snapshot.
+
+        See [Table.take_blob_files][lancedb.table.Table.take_blob_files]. Use
+        ``await file.aread()`` to read bytes asynchronously from a returned file.
+        """
+        buffer_size = _validate_blob_buffer_size(buffer_size)
+        handles = await self._inner.take_blob_files(
+            column, offsets, buffer_size=buffer_size
         )
         return _wrap_blob_files(handles)
 

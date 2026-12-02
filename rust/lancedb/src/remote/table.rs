@@ -78,7 +78,7 @@ use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion_physical_plan::{ExecutionPlan, RecordBatchStream, SendableRecordBatchStream};
 use futures::{StreamExt, TryStreamExt};
 use http::header::{ACCEPT, CONTENT_TYPE};
-use http::{HeaderName, StatusCode};
+use http::{HeaderMap, HeaderName, StatusCode};
 use lance::arrow::json::{JsonDataType, JsonSchema};
 use lance::dataset::refs::TagContents;
 use lance::dataset::scanner::DatasetRecordBatchStream;
@@ -141,6 +141,20 @@ fn check_query_snapshot_response(
 }
 
 const QUERY_VERSION_HEADER: HeaderName = HeaderName::from_static("x-lancedb-query-version");
+
+fn query_response_snapshot(headers: &HeaderMap) -> (Option<u64>, Option<&str>) {
+    let version = headers
+        .get(&QUERY_VERSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|version| *version > 0);
+    let identity = headers
+        .get(QUERY_SNAPSHOT_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| valid_query_snapshot_identity(value));
+    (version, identity)
+}
+
 /// Asks for stream framing, which is decoded as it arrives. Servers that do not
 /// stream query results ignore this and answer with file framing.
 const QUERY_ACCEPT: &str =
@@ -1500,19 +1514,8 @@ impl<S: HttpSend> RemoteTable<S> {
 
         // Legacy version headers are freshness watermarks, not proof that the
         // query and a later Blob read use the same immutable dataset.
-        let query_version = response
-            .headers()
-            .get(&QUERY_VERSION_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-            .filter(|version| *version > 0);
-
-        let query_identity = response
-            .headers()
-            .get(QUERY_SNAPSHOT_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .filter(|value| valid_query_snapshot_identity(value))
-            .map(str::to_owned);
+        let (query_version, query_identity) = query_response_snapshot(response.headers());
+        let query_identity = query_identity.map(str::to_owned);
 
         let stream = match framing {
             ArrowIpcFraming::Stream => {
@@ -3868,6 +3871,14 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         row_ids: &[u64],
     ) -> Result<Vec<Option<BlobFile>>> {
         self.fetch_blob_files_impl(column, row_ids).await
+    }
+
+    async fn take_blob_files(
+        &self,
+        column: &str,
+        offsets: &[u64],
+    ) -> Result<Vec<Option<BlobFile>>> {
+        self.take_blob_files_impl(column, offsets).await
     }
 
     async fn open_blob_file(&self, descriptor: &crate::blob::BlobDescriptor) -> Result<BlobFile> {

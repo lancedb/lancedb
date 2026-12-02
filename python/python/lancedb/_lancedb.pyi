@@ -979,6 +979,13 @@ class Table:
         version: Optional[int] = None,
         snapshot_identity: Optional[str] = None,
     ) -> list[Optional[BlobFile]]: ...
+    async def take_blob_files(
+        self,
+        column: str,
+        offsets: Sequence[int],
+        *,
+        buffer_size: Optional[int] = None,
+    ) -> list[Optional[BlobFile]]: ...
     async def open_blob_file(
         self, descriptor: str, buffer_size: Optional[int] = None
     ) -> BlobFile: ...
