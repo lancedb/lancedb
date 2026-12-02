@@ -11,6 +11,9 @@ import {
   Connection,
   ConnectionOptions,
   HttpError,
+  LanceError,
+  MetadataCancelledError,
+  MetadataPendingError,
   OAuthConfig,
   OAuthFlowType,
   RetryError,
@@ -333,6 +336,65 @@ describe("remote connection", () => {
       },
     );
   });
+
+  it.each(["interrupted", "closed"])(
+    "preserves the query result terminal state after a batch: %s",
+    async (outcome) => {
+      const ipc = tableToIPC(makeArrowTable([{ id: 1 }]), "stream");
+      let requestId: string | undefined;
+      await withMockDatabase(
+        (req, res) => {
+          if (req.url?.endsWith("/describe/")) {
+            res.writeHead(200).end(
+              JSON.stringify({
+                version: 7,
+                schema: {
+                  fields: [
+                    { name: "id", type: { type: "double" }, nullable: true },
+                  ],
+                },
+              }),
+            );
+          } else if (req.url?.endsWith("/query/")) {
+            req.resume();
+            requestId = String(req.headers["x-request-id"]);
+            res.writeHead(200, {
+              "Content-Type": "application/vnd.apache.arrow.stream",
+              "x-lancedb-version": "7",
+            });
+            res.write(ipc.subarray(0, -8));
+            if (outcome === "interrupted") res.end();
+          } else {
+            res.writeHead(404).end();
+          }
+        },
+        async (db) => {
+          const table = await db.openTable("test");
+          const result = await table.query().toResult();
+          expect((await result.next()).value.numRows).toBe(1);
+          expect(() => result.metadata()).toThrow(MetadataPendingError);
+          const pending = result.next();
+          if (outcome === "closed") {
+            const cancelled = expect(pending).rejects.toThrow(
+              MetadataCancelledError,
+            );
+            await result.close();
+            await cancelled;
+            expect(() => result.metadata()).toThrow(MetadataCancelledError);
+          } else {
+            await expect(pending).rejects.toBeInstanceOf(LanceError);
+            expect(requestId).toBeTruthy();
+            const details = { code: "ResponseInterrupted", requestId };
+            await expect(pending).rejects.toMatchObject(details);
+            await result.close();
+            expect(() => result.metadata()).toThrow(
+              expect.objectContaining(details),
+            );
+          }
+        },
+      );
+    },
+  );
 
   it("rejects nprobes(0) before sending a query", async () => {
     const requests: string[] = [];

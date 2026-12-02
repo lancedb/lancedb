@@ -709,6 +709,11 @@ impl Error {
     /// Copy supported errors without flattening sources retained by a shared plan
     /// or schema cache.
     pub(crate) fn clone_shared(&self) -> Option<Self> {
+        if let Self::Timeout { message } = self {
+            return Some(Self::Timeout {
+                message: message.clone(),
+            });
+        }
         #[cfg(feature = "remote")]
         match self {
             Self::Http {

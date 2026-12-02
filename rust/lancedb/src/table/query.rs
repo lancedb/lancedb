@@ -17,7 +17,8 @@ use crate::error::{Error, Result};
 use crate::expr::expr_to_sql_string;
 use crate::index::scalar::{FtsQuery, Operator as FullTextOperator};
 use crate::query::{
-    DEFAULT_TOP_K, QueryExecutionOptions, QueryFilter, QueryRequest, Select, VectorQueryRequest,
+    DEFAULT_TOP_K, MetadataRequest, QueryExecutionOptions, QueryFilter, QueryRequest, QueryResult,
+    Select, VectorQueryRequest,
 };
 use crate::utils::{MaxBatchLengthStream, TimeoutStream};
 use arrow::array::{AsArray, FixedSizeListBuilder, Float32Builder};
@@ -115,17 +116,18 @@ pub async fn execute_query(
     execute_generic_query(table, &query, options).await
 }
 
-async fn can_execute_namespace_query(table: &NativeTable, query: &AnyQuery) -> Result<bool> {
-    if !(table
-        .pushdown_operations
-        .contains(&NamespaceClientPushdownOperation::QueryTable)
+fn allows_namespace_query(table: &NativeTable, query: &AnyQuery) -> bool {
+    table.pushdown_operations.contains(&NamespaceClientPushdownOperation::QueryTable)
         && table.namespace_client.is_some()
         && table.dataset.current_branch().is_none()
         // NsQueryTableRequest has no version field, so a pushed-down query would
         // read latest and ignore the pin.
         && table.dataset.time_travel_version().is_none()
-        && !requires_local_namespace_execution(query))
-    {
+        && !requires_local_namespace_execution(query)
+}
+
+async fn can_execute_namespace_query(table: &NativeTable, query: &AnyQuery) -> Result<bool> {
+    if !allows_namespace_query(table, query) {
         return Ok(false);
     }
     // An RTE write spec means reads auto-route through the LSM scanner in
@@ -459,6 +461,39 @@ pub async fn create_plan(
         }
     }
 
+    let eligibility = configure_scanner(
+        table,
+        &ds_ref,
+        &query,
+        &mut scanner,
+        &options,
+        is_batch_query,
+    )
+    .await?;
+
+    if let Some(eligibility) = eligibility {
+        // Planning can translate the bounds for ANN. The deferred scanner
+        // must start with the original bounds for its exact fallback.
+        let mut preview_scanner = scanner.clone();
+        let preview = create_scanner_plan(&mut preview_scanner, schema, &query).await?;
+        return Ok(Arc::new(subquery_filter::SubqueryPrefilterExec::new(
+            eligibility,
+            scanner,
+            query,
+            preview,
+        )));
+    }
+    create_scanner_plan(&mut scanner, schema, &query).await
+}
+
+async fn configure_scanner(
+    table: &NativeTable,
+    ds_ref: &Arc<lance::Dataset>,
+    query: &VectorQueryRequest,
+    scanner: &mut Scanner,
+    options: &QueryExecutionOptions,
+    is_batch_query: bool,
+) -> Result<Option<Arc<PreparedSubquery>>> {
     // For a batch query, `nearest` already applies k to each query vector.
     // Adding Scanner's global limit would truncate the combined result to k rows.
     if !is_batch_query {
@@ -581,19 +616,69 @@ pub async fn create_plan(
         }
     }
 
-    if let Some(eligibility) = eligibility {
-        // Planning can translate the bounds for ANN. The deferred scanner
-        // must start with the original bounds for its exact fallback.
-        let mut preview_scanner = scanner.clone();
-        let preview = create_scanner_plan(&mut preview_scanner, schema, &query).await?;
-        return Ok(Arc::new(subquery_filter::SubqueryPrefilterExec::new(
-            eligibility,
-            scanner,
-            query,
-            preview,
-        )));
+    Ok(eligibility)
+}
+
+pub(crate) async fn execute_with_metadata(
+    table: &NativeTable,
+    query: &QueryRequest,
+    options: QueryExecutionOptions,
+    fields: MetadataRequest,
+) -> Result<QueryResult> {
+    let query = AnyQuery::Query(query.clone()).canonicalized()?;
+    validate_scan_in_order(&query)?;
+    let request = query.base();
+    request.check_filter()?;
+    if request.has_take()
+        || request.reranker.is_some()
+        || request.norm.is_some()
+        || request.prepared_subquery.is_some()
+        || subquery_filter::predicate(request.filter.as_ref()).is_some()
+    {
+        return Err(Error::metadata_unsupported(
+            "total_hits requires a row-level scan or lexical predicate",
+        ));
     }
-    create_scanner_plan(&mut scanner, schema, &query).await
+    let dataset = table.dataset.get().await?;
+    let uses_rte = match request.use_rte {
+        Some(enabled) => enabled,
+        None => dataset.mem_wal_index_details().await?.is_some(),
+    };
+    if uses_rte {
+        return Err(Error::metadata_unsupported(
+            "total_hits is unavailable for RTE scans",
+        ));
+    }
+    if allows_namespace_query(table, &query) {
+        return Err(Error::metadata_unsupported(
+            "namespace query pushdown does not provide total_hits",
+        ));
+    }
+    let mut scanner = dataset.scan();
+    let query = VectorQueryRequest::from_plain_query(request.clone());
+    if configure_scanner(table, &dataset, &query, &mut scanner, &options, false)
+        .await?
+        .is_some()
+    {
+        return Err(Error::metadata_unsupported(
+            "total_hits is unavailable for cross-table subqueries",
+        ));
+    }
+    let result = scanner
+        .try_into_stream_with_metadata(fields)
+        .await
+        .map_err(|error| match error {
+            lance::dataset::scanner::MetadataExecutionError::UnsupportedMetadata(message) => {
+                Error::metadata_unsupported(message)
+            }
+            lance::dataset::scanner::MetadataExecutionError::Execution(source) => {
+                enrich_lance_field_not_found(source, dataset.schema())
+            }
+            other => Error::External {
+                source: Box::new(other),
+            },
+        })?;
+    Ok(QueryResult::from_embedded(result, options))
 }
 
 async fn create_scanner_plan(

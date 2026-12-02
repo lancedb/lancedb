@@ -910,6 +910,27 @@ of raw SQL strings with [where][lancedb.query.LanceQueryBuilder.where] and
 
 ::: lancedb.query.Query
 
+Use `query.to_result(track_total_hits=True)` to stream a page and read its exact
+pre-pagination count after EOF. A positive integer up to `2**64 - 1` requests a
+capped count. At the cap, `relation` is `"gte"`. Call `result.close()` or use a
+context manager to cancel an unfinished read.
+
+Embedded scalar queries and supported row-level lexical queries can request counts.
+A requested count on an unsupported plan raises
+`lancedb.exceptions.UnsupportedMetadata` before yielding batches. The rich terminal
+also raises this error for scanner-only `with_fragments()`, `fragment_ids()` and
+`with_row_address(True)`. Before EOF, `metadata()` raises `MetadataPending`.
+An early close raises `MetadataCancelled` on subsequent access. Stream failures
+retain the underlying exception, including its request ID when supplied.
+
+::: lancedb.query_result.QueryResult
+
+::: lancedb.query_result.AsyncQueryResult
+
+::: lancedb.query_result.QueryMetadata
+
+::: lancedb.query_result.TotalHits
+
 ::: lancedb.query.ColumnOrdering
 
 ::: lancedb.query.LanceQueryBuilder

@@ -150,6 +150,14 @@ export type {
 } from "./profiling";
 
 export {
+  QueryResult,
+  QueryMetadata,
+  TotalHits,
+  MetadataPendingError,
+  MetadataCancelledError,
+} from "./query_result";
+
+export {
   AutoQuery,
   ExecutableQuery,
   Query,
@@ -282,6 +290,7 @@ export {
   NotAComputedColumnError,
   NotAMaterializedViewError,
   NotSupportedError,
+  UnsupportedMetadataError,
   ObjectStoreError,
   OtherError,
   RetryError,

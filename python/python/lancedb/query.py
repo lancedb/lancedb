@@ -43,6 +43,8 @@ from lancedb.background_loop import LOOP
 from . import __version__
 from .arrow import AsyncRecordBatchReader
 from .dependencies import pandas as pd
+from .exceptions import UnsupportedMetadata
+from .query_result import AsyncQueryResult, QueryResult, _track_total_hits
 from .expr import Expr
 from .rerankers.base import Reranker
 from .rerankers.rrf import RRFReranker
@@ -1631,6 +1633,67 @@ class LanceQueryBuilder(ABC):
             )
         return flatten_columns(tbl, flatten).to_pandas(**kwargs)
 
+    def to_result(self, *, track_total_hits: bool | int = False) -> QueryResult:
+        """Stream one query and read its pre-pagination count after EOF.
+
+        Use True for an exact count or a positive integer for a capped count.
+        Use the result as a context manager to cancel an unfinished read.
+        """
+        from .table import _should_push_down_query_table
+
+        track, _ = _track_total_hits(track_total_hits)
+
+        if (
+            self._fragments is not None
+            or self._fragment_ids is not None
+            or self._with_row_address
+        ):
+            raise UnsupportedMetadata("to_result does not support scanner-only options")
+        table = self._table._table
+        python_pushdown = (
+            _should_push_down_query_table(
+                table._namespace_client, table._pushdown_operations
+            )
+            and not table._route_pushdown_to_rust
+        )
+        if (
+            isinstance(self, LanceHybridQueryBuilder)
+            or getattr(self, "_reranker", None) is not None
+            or python_pushdown
+        ):
+            if track:
+                raise UnsupportedMetadata(
+                    "total_hits is unavailable for hybrid, reranked, "
+                    "and namespace-pushed queries"
+                )
+            if isinstance(self, LanceHybridQueryBuilder) or (
+                isinstance(self, LanceFtsQueryBuilder) and self._reranker is not None
+            ):
+                # These rankers already require the complete candidate set.
+                reader = self.to_arrow().to_reader()
+            elif isinstance(self, LanceFtsQueryBuilder):
+                # Namespace QueryTable supplies an Arrow reader. The sync FTS
+                # builder has no public to_batches() terminal.
+                self._table._ensure_no_legacy_fts_index()
+                sources, schema = self._prepare_blob_execution("lazy")
+                reader = self._to_batches_prepared(
+                    batch_size=None,
+                    timeout=None,
+                    blob_mode="lazy",
+                    blob_sources=sources,
+                    schema=schema,
+                )
+            else:
+                reader = self.to_batches()
+            return QueryResult(reader)
+        if isinstance(self, LanceFtsQueryBuilder):
+            self._table._ensure_no_legacy_fts_index()
+        request = self.to_query_object()
+        if isinstance(self, LanceFtsQueryBuilder) and self._explicit_zero_limit:
+            request.limit = 0
+        query = table._sync_query_to_async(request)
+        return QueryResult(LOOP.run(query.to_result(track_total_hits=track_total_hits)))
+
     @abstractmethod
     def to_arrow(
         self,
@@ -3068,6 +3131,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
     ):
         super().__init__(table)
         self._query = query
+        self._explicit_zero_limit = False
         self._phrase_query = False
         self._operator: Optional[FullTextOperator] = None
         # Deprecated compatibility parameter. Native FTS ordering is now
@@ -3079,6 +3143,12 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             fts_columns = [fts_columns]
         self._fts_columns = fts_columns
         self._wand_factor = None
+
+    def limit(self, limit: int | None) -> Self:
+        # Legacy FTS terminals normalize zero to an unspecified limit. Preserve
+        # the explicit empty page for to_result(), where it still has a count.
+        self._explicit_zero_limit = limit == 0
+        return super().limit(limit)
 
     def wand_factor(self, wand_factor: Optional[float]) -> LanceFtsQueryBuilder:
         """Set the WAND factor for full text search.
@@ -4496,6 +4566,34 @@ class AsyncQueryBase(object):
         """
         self._fragment_ids = fragment_ids
         return self
+
+    async def to_result(
+        self, *, track_total_hits: bool | int = False
+    ) -> AsyncQueryResult:
+        """Stream one execution and read its final metadata after successful EOF.
+
+        For example, `async with await query.to_result(track_total_hits=1000) as r`
+        exposes `r.batches` and the nonblocking accessor `r.metadata()`.
+        """
+        track, cap = _track_total_hits(track_total_hits)
+        if (
+            self._fragments is not None
+            or self._fragment_ids is not None
+            or self._with_row_address
+        ):
+            raise UnsupportedMetadata("to_result does not support scanner-only options")
+        if (
+            isinstance(self, AsyncHybridQuery)
+            or getattr(self, "_reranker", None) is not None
+        ):
+            if track:
+                raise UnsupportedMetadata(
+                    "total_hits is unavailable for hybrid or reranked queries"
+                )
+            return AsyncQueryResult(None, await self.to_batches())
+        if not self._blob_row_id_prepared:
+            await self._maybe_add_blob_row_id()
+        return AsyncQueryResult(await self._inner.execute_with_metadata(track, cap))
 
     async def to_batches(
         self,
@@ -6548,6 +6646,12 @@ class BaseQueryBuilder(object):
         This does not execute the query.
         """
         return LOOP.run(self._inner.output_schema())
+
+    def to_result(self, *, track_total_hits: bool | int = False) -> QueryResult:
+        """Execute once and stream the result with optional final metadata."""
+        return QueryResult(
+            LOOP.run(self._inner.to_result(track_total_hits=track_total_hits))
+        )
 
     def to_batches(
         self,

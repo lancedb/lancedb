@@ -19,7 +19,7 @@ import {
   vectorFromArray,
 } from "./arrow";
 import { isBlobDescriptorField, isBlobField } from "./blob";
-import { bindErrorTranslator } from "./errors";
+import { UnsupportedMetadataError, bindErrorTranslator } from "./errors";
 import { Expr } from "./expr";
 import { type IvfPqOptions } from "./indices";
 import {
@@ -34,6 +34,7 @@ import {
   TakeQuery as NativeTakeQuery,
   VectorQuery as NativeVectorQuery,
 } from "./native";
+import { QueryResult, normalizeTrackTotalHits } from "./query_result";
 import { Reranker } from "./rerankers";
 
 export async function* RecordBatchIterator(
@@ -564,6 +565,29 @@ export class QueryBase<
       options?.timeoutMs,
       withRowId,
     );
+  }
+
+  /**
+   * Stream one execution and read its metadata after successful exhaustion.
+   * True requests the exact pre-pagination count. A positive integer requests a cap.
+   *
+   * @example
+   * const result = await table.query().limit(1).toResult({ trackTotalHits: 100n });
+   * const hits = (await result.finish()).totalHits;
+   */
+  async toResult(options?: {
+    trackTotalHits?: boolean | number | bigint;
+  }): Promise<QueryResult> {
+    for (const field of Object.keys(options ?? {})) {
+      if (field !== "trackTotalHits") {
+        throw new UnsupportedMetadataError(
+          `Unknown query metadata option: ${field}`,
+        );
+      }
+    }
+    const [track, cap] = normalizeTrackTotalHits(options?.trackTotalHits);
+    const query = await this.getInner();
+    return new QueryResult(await query.executeWithMetadata(track, cap));
   }
 
   /**
