@@ -477,6 +477,37 @@ class CompactionOptions(TypedDict, total=False):
 # Known distance metrics for legacy API detection
 KNOWN_METRICS = {"l2", "cosine", "dot", "hamming"}
 
+# Defaults of the legacy create_index() parameters. Setting any of them to
+# another value selects the legacy API.
+_LEGACY_CREATE_INDEX_DEFAULTS = {
+    "num_partitions": None,
+    "num_sub_vectors": None,
+    "vector_column_name": VECTOR_COLUMN_NAME,
+    "accelerator": None,
+    "index_cache_size": None,
+    "num_bits": 8,
+    "index_type": "IVF_PQ",
+    "max_iterations": 50,
+    "sample_rate": 256,
+    "m": 20,
+    "ef_construction": 300,
+    "target_partition_size": None,
+}
+
+
+def _legacy_create_index_params(**params: Any) -> List[str]:
+    """Return the names of the legacy create_index() parameters that are set."""
+    names = []
+    for name, value in params.items():
+        if name == "index_type":
+            # "VECTOR" is accepted as an alias of the default by Enterprise.
+            is_default = str(value).upper() in ("IVF_PQ", "VECTOR")
+        else:
+            is_default = value == _LEGACY_CREATE_INDEX_DEFAULTS[name]
+        if not is_default:
+            names.append(name)
+    return names
+
 
 def _blob_value_to_storage(value: Any) -> Optional[dict]:
     """Keep a Python blob's inline data or external URI before Arrow infers it."""
@@ -1874,26 +1905,26 @@ class Table(ABC):
         self,
         first_arg: str,
         config: Optional[IndexConfigType],
-        num_partitions: Optional[int],
-        num_sub_vectors: Optional[int],
-        vector_column_name: str,
-        accelerator: Optional[str],
-        index_cache_size: Optional[int],
+        legacy_params: List[str],
     ) -> bool:
-        """Detect if this is a legacy create_index call."""
-        # If config is provided, it's definitely the new API
+        """Detect if this is a legacy create_index call.
+
+        ``legacy_params`` are the names of the legacy parameters that were set,
+        as returned by ``_legacy_create_index_params``.
+        """
+        # If config is provided, it's the new API. It would silently ignore
+        # any legacy parameter, so reject them.
         if config is not None:
+            if legacy_params:
+                raise ValueError(
+                    "create_index() does not accept "
+                    f"{', '.join(legacy_params)} together with config. "
+                    "Set them on the index config instead."
+                )
             return False
 
         # If old-style parameters were explicitly set, it's legacy
-        if any(
-            x is not None
-            for x in (num_partitions, num_sub_vectors, accelerator, index_cache_size)
-        ):
-            return True
-
-        # If vector_column_name differs from default, it's legacy
-        if vector_column_name != VECTOR_COLUMN_NAME:
+        if legacy_params:
             return True
 
         # If first arg is a known metric, assume legacy
@@ -1902,6 +1933,21 @@ class Table(ABC):
 
         # Otherwise assume new API
         return False
+
+    @staticmethod
+    def _legacy_create_index_column(
+        first_arg: str, vector_column_name: str
+    ) -> Tuple[str, str]:
+        """Return the (column, metric) of a legacy create_index call."""
+        if (
+            first_arg.lower() not in KNOWN_METRICS
+            and vector_column_name == VECTOR_COLUMN_NAME
+        ):
+            # create_index("my_vector", index_type="IVF_HNSW_SQ"): the first
+            # argument is the column, as in the new API.
+            return first_arg, "l2"
+        # create_index("l2", vector_column_name="my_vector")
+        return vector_column_name, first_arg
 
     def _build_vector_config_from_legacy_params(
         self,
@@ -5507,15 +5553,21 @@ class LanceTable(Table):
         ... )
         """
         # Detect whether this is a legacy API call
-        is_legacy = self._is_legacy_create_index_call(
-            metric,
-            config,
-            num_partitions,
-            num_sub_vectors,
-            vector_column_name,
-            accelerator,
-            index_cache_size,
+        legacy_params = _legacy_create_index_params(
+            num_partitions=num_partitions,
+            num_sub_vectors=num_sub_vectors,
+            vector_column_name=vector_column_name,
+            accelerator=accelerator,
+            index_cache_size=index_cache_size,
+            num_bits=num_bits,
+            index_type=index_type,
+            max_iterations=max_iterations,
+            sample_rate=sample_rate,
+            m=m,
+            ef_construction=ef_construction,
+            target_partition_size=target_partition_size,
         )
+        is_legacy = self._is_legacy_create_index_call(metric, config, legacy_params)
 
         if is_legacy:
             warnings.warn(
@@ -5530,8 +5582,10 @@ class LanceTable(Table):
                 stacklevel=2,
             )
 
-            # Legacy API: first arg is the distance metric
-            column = vector_column_name
+            # Legacy API: first arg is usually the distance metric
+            column, metric = self._legacy_create_index_column(
+                metric, vector_column_name
+            )
 
             # Build config from legacy parameters
             config = self._build_vector_config_from_legacy_params(
