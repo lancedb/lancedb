@@ -2880,16 +2880,33 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
                 .collect::<Result<Vec<_>>>()
         };
 
+        let columns_match_wire_paths = |columns: &[Vec<String>]| {
+            use lance_core::datatypes::parse_field_path;
+
+            response
+                .indexes
+                .iter()
+                .zip(columns)
+                .all(|(entry, columns)| {
+                    entry.columns.iter().zip(columns).all(|(wire, resolved)| {
+                        wire == resolved
+                            || parse_field_path(wire)
+                                .ok()
+                                .zip(parse_field_path(resolved).ok())
+                                .is_some_and(|(wire, resolved)| wire == resolved)
+                    })
+                })
+        };
         let cached = self
             .cached_schema_read_snapshot(read_snapshot)
             .map(|schema| resolve_columns(&schema).map(|columns| (schema, columns)));
         let (schema, columns) = match cached {
-            Some(Ok(resolved)) => resolved,
+            Some(Ok((schema, columns))) if columns_match_wire_paths(&columns) => (schema, columns),
             Some(Err(error)) if !matches!(error, Error::Schema { .. }) => return Err(error),
             _ => {
-                // Another client can add an indexed column while this handle's schema
-                // is cached. Describe with the original selector and freshness, using
-                // the list response version as a lower bound for latest reads.
+                // A cached schema can miss a new column or resolve it to a different
+                // column by case. Keep the original selector and use the list response
+                // version as a lower bound for latest reads.
                 let mut schema_snapshot = read_snapshot;
                 if schema_snapshot.version.is_none() {
                     schema_snapshot.freshness.min_read_version = schema_snapshot
@@ -10701,13 +10718,17 @@ mod tests {
     #[case::legacy(false)]
     #[case::enriched(true)]
     #[tokio::test]
-    async fn test_list_indices_with_stale_schema(#[case] enriched: bool) {
+    async fn test_list_indices_with_stale_schema(
+        #[case] enriched: bool,
+        #[values("i", "W")] new_column: &'static str,
+    ) {
         let old_schema = Schema::new(vec![Field::new("w", DataType::Int32, false)]);
         let initial_description = describe_response(&old_schema);
         let new_schema = Schema::new(vec![
             Field::new("w", DataType::Int32, false),
-            Field::new("i", DataType::Int64, true),
+            Field::new(new_column, DataType::Int64, true),
         ]);
+        let updated_description = describe_response(&new_schema);
         let updated = Arc::new(AtomicBool::new(false));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let table = RemoteTable::new_mock_with_consistency_interval(
@@ -10739,9 +10760,9 @@ mod tests {
                                 }
                                 entry
                             };
-                            let mut indexes = vec![index("w_idx", "w")];
+                            let mut indexes = vec![index("w_idx", "`w`")];
                             if updated {
-                                indexes.push(index("i_idx", "i"));
+                                indexes.push(index("i_idx", new_column));
                                 if enriched {
                                     response = response.header(VERSION_HEADER, "3");
                                 }
@@ -10771,10 +10792,19 @@ mod tests {
         let indices = table.list_indices().await.unwrap();
         assert_eq!(indices.len(), 2);
         assert_eq!(indices[0].columns, ["w"]);
-        assert_eq!(indices[1].columns, ["i"]);
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), if enriched { 2 } else { 4 });
-        assert_eq!(requests[1], "/v1/table/my_table/describe/");
+        assert_eq!(indices[1].columns, [new_column]);
+        {
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), if enriched { 2 } else { 4 });
+            assert_eq!(requests[1], "/v1/table/my_table/describe/");
+        }
+
+        let fresh = table.with_branch(None);
+        fresh.seed_schema(&updated_description);
+        requests.lock().unwrap().clear();
+        let fresh_indices = fresh.list_indices().await.unwrap();
+        assert_eq!(fresh_indices[1].columns, [new_column]);
+        assert_eq!(requests.lock().unwrap().len(), if enriched { 1 } else { 3 });
     }
 
     #[rstest]
