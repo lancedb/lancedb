@@ -302,6 +302,58 @@ def test_bare_dict_raises_type_error(bare_dict):
         pydantic_to_schema(TestModel)
 
 
+class _Point(pydantic.BaseModel):
+    x: int
+    y: int
+
+
+class _DictRow(LanceModel):
+    id: int
+    tags: dict[str, str]
+    nested: dict[str, dict[str, int]] = {}
+    points: list[dict[str, _Point]] = []
+
+
+_DICT_ROWS = [
+    _DictRow(
+        id=1,
+        tags={"a": "x"},
+        nested={"n": {"m": 1}},
+        points=[{"p": _Point(x=1, y=2)}],
+    ),
+    _DictRow(id=2, tags={}),
+]
+
+
+def test_dict_to_pydantic_round_trip(mem_db):
+    table = mem_db.create_table("dicts", _DICT_ROWS, schema=_DictRow)
+
+    assert table.search().to_pydantic(_DictRow) == _DICT_ROWS
+
+
+@pytest.mark.asyncio
+async def test_dict_to_pydantic_round_trip_async(mem_db_async):
+    table = await mem_db_async.create_table("dicts", _DICT_ROWS, schema=_DictRow)
+
+    assert await table.query().to_pydantic(_DictRow) == _DICT_ROWS
+
+
+def test_timezone_aware_time_dict_keys_are_rejected(tmp_path):
+    import lancedb
+
+    class Row(LanceModel):
+        values: dict[time, str]
+
+    row = Row(
+        values={
+            time(12, tzinfo=timezone.utc): "utc",
+            time(12, tzinfo=timezone(timedelta(hours=1))): "plus1",
+        }
+    )
+    with pytest.raises(ValueError, match="timezone-naive"):
+        lancedb.connect(tmp_path).create_table("times", [row], schema=Row)
+
+
 def test_optional_dict_keys_raise_type_error():
     class TestModel(pydantic.BaseModel):
         tags: dict[Optional[str], int]

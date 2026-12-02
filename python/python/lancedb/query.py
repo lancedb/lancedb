@@ -125,6 +125,55 @@ def _has_alias_value(alias: Any, row: dict) -> bool:
     return isinstance(alias, str) and alias in row
 
 
+def _contains_map(arrow_type: pa.DataType) -> bool:
+    if pa.types.is_map(arrow_type):
+        return True
+    if pa.types.is_struct(arrow_type):
+        return any(_contains_map(field.type) for field in arrow_type)
+    if (
+        pa.types.is_list(arrow_type)
+        or pa.types.is_large_list(arrow_type)
+        or pa.types.is_fixed_size_list(arrow_type)
+    ):
+        return _contains_map(arrow_type.value_type)
+    return False
+
+
+def _maps_to_dicts(value: Any, arrow_type: pa.DataType) -> Any:
+    """Turn the maps in `value`, which Arrow returns as key-value pairs, into dicts."""
+    if value is None:
+        return None
+    if pa.types.is_map(arrow_type):
+        return {
+            _maps_to_dicts(key, arrow_type.key_type): _maps_to_dicts(
+                item, arrow_type.item_type
+            )
+            for key, item in value
+        }
+    if pa.types.is_struct(arrow_type):
+        return {
+            field.name: _maps_to_dicts(value[field.name], field.type)
+            for field in arrow_type
+        }
+    if (
+        pa.types.is_list(arrow_type)
+        or pa.types.is_large_list(arrow_type)
+        or pa.types.is_fixed_size_list(arrow_type)
+    ):
+        return [_maps_to_dicts(item, arrow_type.value_type) for item in value]
+    return value
+
+
+def _table_to_rows(table: pa.Table) -> List[dict]:
+    """Rows of `table` as dicts, with map values as dicts as pydantic expects."""
+    rows = table.to_pylist()
+    map_fields = [field for field in table.schema if _contains_map(field.type)]
+    for row in rows:
+        for field in map_fields:
+            row[field.name] = _maps_to_dicts(row[field.name], field.type)
+    return rows
+
+
 def _rows_to_models(model: type[T], rows: List[dict]) -> List[T]:
     """Build ``model`` instances from result rows.
 
@@ -1900,7 +1949,7 @@ class LanceQueryBuilder(ABC):
         -------
         List[LanceModel]
         """
-        return _rows_to_models(model, self.to_arrow(timeout=timeout).to_pylist())
+        return _rows_to_models(model, _table_to_rows(self.to_arrow(timeout=timeout)))
 
     def to_polars(self, *, timeout: Optional[timedelta] = None) -> "pl.DataFrame":
         """
@@ -5365,7 +5414,7 @@ class AsyncQueryBase(object):
         list[LanceModel]
         """
         return _rows_to_models(
-            model, (await self.to_arrow(timeout=timeout)).to_pylist()
+            model, _table_to_rows(await self.to_arrow(timeout=timeout))
         )
 
     async def explain_plan(self, verbose: Optional[bool] = False):

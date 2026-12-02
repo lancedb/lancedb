@@ -648,7 +648,11 @@ def _model_value_to_arrow_compatible(value: Any) -> Any:
             )
         return value
     if isinstance(value, dict):
-        return {k: _model_value_to_arrow_compatible(v) for k, v in value.items()}
+        # Keys of dict fields, which are stored as maps, need the same conversion.
+        return {
+            _model_value_to_arrow_compatible(k): _model_value_to_arrow_compatible(v)
+            for k, v in value.items()
+        }
     if isinstance(value, (list, tuple)) and value:
         # Skip lists of plain scalars, such as vectors, without walking them.
         if isinstance(value[0], (int, float, str, bytes)):
