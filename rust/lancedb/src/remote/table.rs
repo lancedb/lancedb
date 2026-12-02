@@ -11,6 +11,8 @@ mod prewarm;
 mod profile_tests;
 mod receipt;
 #[cfg(test)]
+mod staged_write_tests;
+#[cfg(test)]
 mod write_tests;
 
 use self::insert::{RemoteWriteExec, WriteOp};
@@ -64,8 +66,8 @@ use crate::{
     index::{AutoIndex, Index, IndexBuilder, IndexConfig},
     query::{AnalyzePlanDistributedMetrics, QueryExecutionOptions},
     table::{
-        AddDataBuilder, BaseTable, OptimizeAction, OptimizeStats, TableDefinition, UpdateBuilder,
-        merge::MergeInsertBuilder,
+        AddDataBuilder, AddDataMode, BaseTable, OptimizeAction, OptimizeStats, StagedWriteId,
+        TableDefinition, UpdateBuilder, merge::MergeInsertBuilder,
     },
 };
 use arrow_array::{LargeBinaryArray, RecordBatch, RecordBatchReader};
@@ -1816,6 +1818,29 @@ impl<S: HttpSend> RemoteTable<S> {
         Ok(bodies)
     }
 
+    async fn check_staged_write_available(&self) -> Result<()> {
+        self.check_mutable().await?;
+        if !self.server_version.support_multipart_write() {
+            return Err(Error::NotSupported {
+                message: "staged writes require multipart write support on LanceDB Enterprise"
+                    .into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn staged_write_scope(&self) -> uuid::Uuid {
+        let address = serde_json::json!([
+            self.client.host(),
+            self.db_name,
+            self.client.database_prefix,
+            self.namespace,
+            self.name,
+            self.branch,
+        ]);
+        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, address.to_string().as_bytes())
+    }
+
     async fn create_multipart_write(&self, retries: Option<u8>) -> Result<String> {
         let request = self.apply_branch_query(self.client.post(&format!(
             "/v1/table/{}/multipart_write/create",
@@ -2492,6 +2517,36 @@ impl std::error::Error for UnknownWriteOutcome {
     }
 }
 
+fn multipart_outcome_error(upload_id: &str, err: Error) -> Error {
+    let (request_id, status_code) = match &err {
+        Error::Http {
+            request_id,
+            status_code,
+            ..
+        }
+        | Error::Retry {
+            request_id,
+            status_code,
+            ..
+        } => (request_id.clone(), *status_code),
+        _ => return err,
+    };
+    if status_code.is_some_and(|status| !status.is_server_error()) {
+        return err;
+    }
+    log::warn!(
+        "Multipart write {upload_id} completion failed; commit outcome may be unknown: {err}. Check the table before retrying."
+    );
+    Error::Http {
+        request_id,
+        status_code,
+        source: Box::new(UnknownWriteOutcome {
+            upload_id: upload_id.to_owned(),
+            source: err,
+        }),
+    }
+}
+
 impl<S: HttpSend + 'static> RemoteTable<S> {
     fn is_retryable_write_error(&self, err: &Error) -> bool {
         // Transaction conflicts and explicit rate limits reject the write.
@@ -2633,17 +2688,10 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
         let result = match self.complete_multipart_write(&upload_id).await {
             Ok(result) => result,
             Err(err) => {
-                let (request_id, status_code) = match &err {
-                    Error::Http {
-                        request_id,
-                        status_code,
-                        ..
+                let status_code = match &err {
+                    Error::Http { status_code, .. } | Error::Retry { status_code, .. } => {
+                        *status_code
                     }
-                    | Error::Retry {
-                        request_id,
-                        status_code,
-                        ..
-                    } => (request_id.clone(), *status_code),
                     _ => return Err(err),
                 };
                 // These responses positively reject the commit. Cleanup remains
@@ -2663,22 +2711,7 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
                     }
                     return Err(err);
                 }
-                if status_code.is_some_and(|status| !status.is_server_error()) {
-                    return Err(err);
-                }
-                log::warn!(
-                    "Multipart write {} completion failed; commit outcome may be unknown: {}. Check the table before retrying.",
-                    upload_id,
-                    err
-                );
-                return Err(Error::Http {
-                    request_id,
-                    status_code,
-                    source: Box::new(UnknownWriteOutcome {
-                        upload_id,
-                        source: err,
-                    }),
-                });
+                return Err(multipart_outcome_error(&upload_id, err));
             }
         };
         if output.overwrite {
@@ -3697,6 +3730,78 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             status_code: None,
         })
     }
+    async fn begin_staged_write(&self, mode: AddDataMode) -> Result<StagedWriteId> {
+        self.check_staged_write_available().await?;
+        let upload = self.create_multipart_write(None).await?;
+        let upload = uuid::Uuid::parse_str(&upload).map_err(|error| Error::Runtime {
+            message: format!("invalid upload ID returned by LanceDB Enterprise: {error}"),
+        })?;
+        Ok(StagedWriteId {
+            upload,
+            mode,
+            enterprise_scope: Some(self.staged_write_scope()),
+        })
+    }
+
+    async fn open_staged_write(&self, id: &StagedWriteId) -> Result<()> {
+        self.check_staged_write_available().await?;
+        id.validate_scope(Some(self.staged_write_scope()))
+    }
+
+    async fn staged_write_schema(&self, id: &StagedWriteId) -> Result<SchemaRef> {
+        self.open_staged_write(id).await?;
+        self.schema().await
+    }
+
+    async fn stage_add(
+        &self,
+        id: &StagedWriteId,
+        add: AddDataBuilder,
+        key: uuid::Uuid,
+    ) -> Result<()> {
+        self.open_staged_write(id).await?;
+        if add.data.num_rows() == Some(0) {
+            return Ok(());
+        }
+        let table_schema = self.schema().await?;
+        crate::table::computed_columns::ensure_supported_function_metadata(&table_schema)?;
+        let table_def = TableDefinition::try_from_rich_schema(table_schema.clone())?;
+        let output = add.into_plan(&table_schema, &table_def)?;
+        let result = self.send_staged_parts(id.upload, output, key).await;
+        if let Err(error) = &result {
+            self.handle_error_invalidation(error);
+        }
+        result
+    }
+
+    async fn commit_staged_write(&self, id: &StagedWriteId) -> Result<AddResult> {
+        self.open_staged_write(id).await?;
+        let upload_id = id.upload.to_string();
+        let freshness = self.snapshot_freshness_headers();
+        // Completion is sent once. In particular, a timeout or 5xx can occur
+        // after the manifest was published. Only the caller can reconcile it.
+        let result = self
+            .complete_multipart_write(&upload_id)
+            .await
+            .map_err(|error| multipart_outcome_error(&upload_id, error));
+        if matches!(id.mode, AddDataMode::Overwrite)
+            && (result.is_ok()
+                || matches!(&result, Err(Error::Http { source, .. })
+                    if source.downcast_ref::<UnknownWriteOutcome>().is_some()))
+        {
+            self.invalidate_schema_cache();
+        }
+        let result = result?;
+        self.track_write_version(freshness, result.version);
+        Ok(result)
+    }
+
+    async fn abort_staged_write(&self, id: &StagedWriteId) -> Result<()> {
+        self.open_staged_write(id).await?;
+        self.abort_multipart_write(&id.upload.to_string(), None)
+            .await
+    }
+
     async fn add(&self, mut add: AddDataBuilder) -> Result<AddResult> {
         self.check_mutable().await?;
         ensure_remote_add_supports_write_params(add.write_options.lance_write_params.as_ref())?;
