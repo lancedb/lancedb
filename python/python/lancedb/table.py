@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import cached_property
 from itertools import chain
+from os import PathLike
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -2727,7 +2728,7 @@ class Table(ABC):
     def search(
         self,
         query: Optional[
-            Union[VEC, str, "PIL.Image.Image", Tuple, FullTextQuery]
+            Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple, FullTextQuery]
         ] = None,
         vector_column_name: Optional[str] = None,
         query_type: QueryType = "auto",
@@ -2771,6 +2772,8 @@ class Table(ABC):
 
             - *default None*.
             Acceptable types are: list, np.ndarray, PIL.Image.Image
+            Use a path object with `query_type="vector"` when the embedding
+            function supports image files.
 
             - If None then the select/where/limit clauses are applied to filter
             the table
@@ -6057,7 +6060,9 @@ class LanceTable(Table):
     @overload
     def search(  # type: ignore
         self,
-        query: Optional[Union[VEC, str, "PIL.Image.Image", Tuple]] = None,
+        query: Optional[
+            Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple]
+        ] = None,
         vector_column_name: Optional[str] = None,
         query_type: Literal["vector"] = "vector",
         ordering_field_name: Optional[str] = None,
@@ -6111,7 +6116,7 @@ class LanceTable(Table):
     def search(
         self,
         query: Optional[
-            Union[VEC, str, "PIL.Image.Image", Tuple, FullTextQuery]
+            Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple, FullTextQuery]
         ] = None,
         vector_column_name: Optional[str] = None,
         query_type: QueryType = "auto",
@@ -6152,6 +6157,8 @@ class LanceTable(Table):
 
             - *default None*.
             Acceptable types are: list, np.ndarray, PIL.Image.Image
+            Use a path object with `query_type="vector"` when the embedding
+            function supports image files.
 
             - If None then the
             select/[where][lancedb.query.LanceQueryBuilder.where]/limit clauses
@@ -8793,7 +8800,7 @@ class AsyncTable:
     @overload
     async def search(
         self,
-        query: Union[VEC, str, "PIL.Image.Image", Tuple, FullTextQuery],
+        query: Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple, FullTextQuery],
         vector_column_name: Optional[str] = None,
         query_type: Literal["vector"] = ...,
         ordering_field_name: Optional[str] = None,
@@ -8805,7 +8812,7 @@ class AsyncTable:
     async def search(
         self,
         query: Optional[
-            Union[VEC, str, "PIL.Image.Image", Tuple, FullTextQuery]
+            Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple, FullTextQuery]
         ] = None,
         vector_column_name: Optional[str] = None,
         query_type: QueryType = "auto",
@@ -8827,6 +8834,8 @@ class AsyncTable:
 
             - *default None*.
             Acceptable types are: list, np.ndarray, PIL.Image.Image
+            Use a path object with `query_type="vector"` when the embedding
+            function supports image files.
 
             - If None then a plain [AsyncQuery][lancedb.query.AsyncQuery] is
             returned, equivalent to calling [query][lancedb.table.AsyncTable.query].
@@ -8879,7 +8888,9 @@ class AsyncTable:
         async def get_embedding_func(
             vector_column_name: Optional[str],
             query_type: QueryType,
-            query: Optional[Union[VEC, str, "PIL.Image.Image", Tuple, FullTextQuery]],
+            query: Optional[
+                Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple, FullTextQuery]
+            ],
         ) -> Tuple[str, EmbeddingFunctionConfig]:
             if isinstance(query, FullTextQuery):
                 query_type = "fts"
