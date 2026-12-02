@@ -69,6 +69,12 @@ let rows_by_offset_in_order = tbl
 Both methods return a query builder; call `.to_arrow()`, `.to_list()` or
 similar to execute it.
 
+To include physical row addresses in a LanceDB Embedded Python scan, call
+`tbl.search().with_row_address().to_arrow()`. The async builder supports the
+same option with `await tbl.query().with_row_address().to_arrow()`. The
+`_rowaddr` column is omitted by default. On RTE tables, add `.use_rte(False)`
+to read only the base table and return its physical row addresses.
+
 <Note>
 The guarantees for row IDs below apply to SDK releases containing
 [the ordering fix in #4826](https://github.com/lancedb/lancedb/pull/4826).
