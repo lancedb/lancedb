@@ -92,3 +92,15 @@ class JobNotFoundError(ValueError):
     """Exception raised when opening a job the server does not have."""
 
     pass
+
+
+class UnsupportedMetadata(NotImplementedError):
+    """This execution cannot produce the requested metadata."""
+
+
+class MetadataPending(RuntimeError):
+    """The consumer has not observed successful end of stream."""
+
+
+class MetadataCancelled(RuntimeError):
+    """The result was closed before end of stream."""

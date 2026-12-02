@@ -7,6 +7,7 @@ import asyncio
 import math
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
+from copy import copy
 from datetime import timedelta
 from enum import Enum
 from typing import (
@@ -43,6 +44,8 @@ from lancedb.background_loop import LOOP
 from . import __version__
 from .arrow import AsyncRecordBatchReader
 from .dependencies import pandas as pd
+from .exceptions import UnsupportedMetadata
+from .query_result import AsyncQueryResult, QueryResult, _track_total_hits
 from .expr import Expr
 from .rerankers.base import Reranker
 from .rerankers.rrf import RRFReranker
@@ -308,6 +311,25 @@ def _blob_bytes_without_snapshot_error() -> NotImplementedError:
 def _is_remote_query_table(table: Any) -> bool:
     async_table = getattr(table, "_table", table)
     return not async_table._inner._is_native()
+
+
+def _result_tracking(value: bool | int, table: Any) -> tuple[bool, int | None]:
+    track, cap = _track_total_hits(value)
+    if track and table is not None and _is_remote_query_table(table):
+        # Blob projection preparation may fetch the schema over HTTP.
+        raise UnsupportedMetadata("total_hits is unavailable on LanceDB Enterprise")
+    return track, cap
+
+
+def _validate_result_scan(query: LanceQueryBuilder | AsyncQueryBase) -> None:
+    if query._fragments is not None or query._fragment_ids is not None:
+        raise UnsupportedMetadata("to_result does not support fragment selection")
+    if query._with_row_address and (
+        not isinstance(query, (LanceEmptyQueryBuilder, AsyncQuery))
+        or query._table is None
+        or _is_remote_query_table(query._table)
+    ):
+        raise UnsupportedMetadata("row addresses require a plain Embedded scan")
 
 
 def _query_needs_lance_scanner(builder: Any) -> bool:
@@ -1630,6 +1652,61 @@ class LanceQueryBuilder(ABC):
                 "the query has no fetchable blob v2 source"
             )
         return flatten_columns(tbl, flatten).to_pandas(**kwargs)
+
+    def to_result(self, *, track_total_hits: bool | int = False) -> QueryResult:
+        """Stream one query and read its pre-pagination count after EOF.
+
+        Use True for an exact count or a positive integer for a capped count.
+        Use the result as a context manager to cancel an unfinished read.
+        """
+        from .table import LanceTable
+
+        track, _ = _result_tracking(track_total_hits, self._table)
+
+        _validate_result_scan(self)
+        if isinstance(self, LanceFtsQueryBuilder) and self._explicit_zero_limit:
+            # All result paths, including Python reranking and namespace pushdown,
+            # need the empty page. Keep legacy terminals on this builder reusable.
+            self = copy(self)
+            self._limit = 0
+        if (
+            isinstance(self, LanceHybridQueryBuilder)
+            or getattr(self, "_reranker", None) is not None
+        ):
+            if track:
+                raise UnsupportedMetadata(
+                    "total_hits is unavailable for hybrid or rerank"
+                )
+            if isinstance(self, (LanceHybridQueryBuilder, LanceFtsQueryBuilder)):
+                # These rankers already require the complete candidate set.
+                return QueryResult(self.to_arrow().to_reader())
+            return QueryResult(self.to_batches())
+
+        request = self.to_query_object()
+        if isinstance(
+            self._table, LanceTable
+        ) and self._table._uses_python_query_pushdown(request):
+            if track:
+                raise UnsupportedMetadata(
+                    "total_hits is unavailable for namespace pushdown"
+                )
+            if isinstance(self, LanceFtsQueryBuilder):
+                self._table._ensure_no_legacy_fts_index()
+                sources, schema = self._prepare_blob_execution("lazy")
+                return QueryResult(
+                    self._to_batches_prepared(
+                        batch_size=None,
+                        timeout=None,
+                        blob_mode="lazy",
+                        blob_sources=sources,
+                        schema=schema,
+                    )
+                )
+            return QueryResult(self.to_batches())
+        if isinstance(self, LanceFtsQueryBuilder):
+            self._table._ensure_no_legacy_fts_index()
+        query = self._table._table._sync_query_to_async(request)
+        return QueryResult(LOOP.run(query.to_result(track_total_hits=track_total_hits)))
 
     @abstractmethod
     def to_arrow(
@@ -3068,6 +3145,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
     ):
         super().__init__(table)
         self._query = query
+        self._explicit_zero_limit = False
         self._phrase_query = False
         self._operator: Optional[FullTextOperator] = None
         # Deprecated compatibility parameter. Native FTS ordering is now
@@ -3079,6 +3157,12 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             fts_columns = [fts_columns]
         self._fts_columns = fts_columns
         self._wand_factor = None
+
+    def limit(self, limit: int | None) -> Self:
+        # Legacy FTS terminals normalize zero to an unspecified limit. Preserve
+        # the explicit empty page for to_result(), where it still has a count.
+        self._explicit_zero_limit = limit == 0
+        return super().limit(limit)
 
     def wand_factor(self, wand_factor: Optional[float]) -> LanceFtsQueryBuilder:
         """Set the WAND factor for full text search.
@@ -4496,6 +4580,29 @@ class AsyncQueryBase(object):
         """
         self._fragment_ids = fragment_ids
         return self
+
+    async def to_result(
+        self, *, track_total_hits: bool | int = False
+    ) -> AsyncQueryResult:
+        """Stream one execution and read its final metadata after successful EOF.
+
+        For example, `async with await query.to_result(track_total_hits=1000) as r`
+        exposes `r.batches` and the nonblocking accessor `r.metadata()`.
+        """
+        track, cap = _result_tracking(track_total_hits, self._table)
+        _validate_result_scan(self)
+        if (
+            isinstance(self, AsyncHybridQuery)
+            or getattr(self, "_reranker", None) is not None
+        ):
+            if track:
+                raise UnsupportedMetadata(
+                    "total_hits is unavailable for hybrid or reranked queries"
+                )
+            return AsyncQueryResult(None, await self.to_batches())
+        if not self._blob_row_id_prepared:
+            await self._maybe_add_blob_row_id()
+        return AsyncQueryResult(await self._inner.execute_with_metadata(track, cap))
 
     async def to_batches(
         self,
@@ -6548,6 +6655,12 @@ class BaseQueryBuilder(object):
         This does not execute the query.
         """
         return LOOP.run(self._inner.output_schema())
+
+    def to_result(self, *, track_total_hits: bool | int = False) -> QueryResult:
+        """Execute once and stream the result with optional final metadata."""
+        return QueryResult(
+            LOOP.run(self._inner.to_result(track_total_hits=track_total_hits))
+        )
 
     def to_batches(
         self,

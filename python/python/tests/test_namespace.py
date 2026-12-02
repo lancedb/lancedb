@@ -2042,6 +2042,53 @@ class AttributeAccessNamespace(LanceNamespace):
         return self._inner.describe_table(request)
 
 
+def test_query_result_uses_custom_namespace_route(tmp_path):
+    from lancedb.exceptions import UnsupportedMetadata
+
+    lancedb.connect(tmp_path).create_table("t", data=[{"id": 1, "text": "dog"}])
+
+    class QueryNamespace(LanceNamespace):
+        def __init__(self):
+            self.requests = []
+
+        def namespace_id(self):
+            return f"query-result:{tmp_path}"
+
+        def describe_table(self, request):
+            assert request.id == ["t"]
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+        def query_table(self, request):
+            self.requests.append(request)
+            if request.full_text_query is not None:
+                return _ipc_file(pa.table({"id": [1]}).slice(0, request.k))
+            assert request.columns.column_aliases == {"next_id": "id + 1"}
+            return _ipc_file(pa.table({"next_id": [2]}))
+
+    namespace = QueryNamespace()
+    db = LanceNamespaceDBConnection(
+        namespace, namespace_client_pushdown_operations=["QueryTable"]
+    )
+    table = db.open_table("t")
+    query = table.search().select({"next_id": "id + 1"})
+    expected = query.to_batches().read_all()
+    with query.to_result() as result:
+        assert pa.Table.from_batches(list(result)).equals(expected)
+        assert result.metadata().total_hits is None
+    assert expected.to_pylist() == [{"next_id": 2}]
+    assert len(namespace.requests) == 2
+    assert namespace.requests[0] == namespace.requests[1]
+
+    empty = table.search("dog", query_type="fts").limit(0)
+    with empty.to_result() as result:
+        assert sum(batch.num_rows for batch in result) == 0
+    assert namespace.requests[-1].k == 0
+    for builder in (query, empty):
+        with pytest.raises(UnsupportedMetadata):
+            builder.to_result(track_total_hits=True)
+    assert len(namespace.requests) == 3
+
+
 def test_python_namespace_attribute_access(tmp_path):
     pytest.importorskip("lance.namespace")
     root = str(tmp_path)

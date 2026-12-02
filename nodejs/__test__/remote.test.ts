@@ -11,10 +11,14 @@ import {
   Connection,
   ConnectionOptions,
   HttpError,
+  LanceError,
+  MetadataCancelledError,
+  MetadataPendingError,
   OAuthConfig,
   OAuthFlowType,
   RetryError,
   TlsConfig,
+  UnsupportedMetadataError,
   blob,
   connect,
 } from "../lancedb";
@@ -29,6 +33,7 @@ import {
   makeArrowTable,
   tableToIPC,
 } from "../lancedb/arrow";
+import { installLanceErrorTranslation } from "../lancedb/errors";
 import {
   HeaderProvider,
   OAuthHeaderProvider,
@@ -37,6 +42,8 @@ import {
 import { Index } from "../lancedb/indices";
 import type { JobProgress } from "../lancedb/job";
 import { LocalTable } from "../lancedb/table";
+
+type SdkExports = typeof import("../lancedb");
 
 // Test-only header providers
 class CustomProvider extends HeaderProvider {
@@ -285,8 +292,10 @@ describe("remote connection", () => {
   );
 
   it("reports unsupported operations with backend-neutral errors", async () => {
+    let requests = 0;
     await withMockDatabase(
       (req, res) => {
+        requests++;
         expect(req.url).toBe("/v1/table/test/describe/");
         res.writeHead(200, { "Content-Type": "application/json" }).end(
           JSON.stringify({
@@ -311,7 +320,22 @@ describe("remote connection", () => {
         );
       },
       async (db) => {
+        // The second open reuses the server version but starts with a cold schema cache.
+        await db.openTable("test");
         const table = (await db.openTable("test")) as LocalTable;
+        const requestsAfterOpen = requests;
+        for (const trackTotalHits of [true, 10n]) {
+          for (const query of [
+            table.query(),
+            table.search("dog"),
+            table.search("dog", "vector"),
+          ]) {
+            await expect(query.toResult({ trackTotalHits })).rejects.toThrow(
+              UnsupportedMetadataError,
+            );
+          }
+        }
+        expect(requests).toBe(requestsAfterOpen);
         await expect(table.delta(1)).rejects.toThrow(
           "table.delta is only supported on LanceDB Embedded tables",
         );
@@ -333,6 +357,79 @@ describe("remote connection", () => {
       },
     );
   });
+
+  it.each(["interrupted", "closed", "interrupted after SDK reload"])(
+    "preserves the query result terminal state after a batch: %s",
+    async (outcome) => {
+      const serverBatch = makeArrowTable(
+        Array.from({ length: 1063 }, (_, id) => ({ id })),
+      );
+      const ipc = tableToIPC(serverBatch, "stream");
+      let requestId: string | undefined;
+      await withMockDatabase(
+        (req, res) => {
+          if (req.url?.endsWith("/describe/")) {
+            res.writeHead(200).end(
+              JSON.stringify({
+                version: 7,
+                schema: {
+                  fields: [
+                    { name: "id", type: { type: "double" }, nullable: true },
+                  ],
+                },
+              }),
+            );
+          } else if (req.url?.endsWith("/query/")) {
+            req.resume();
+            requestId = String(req.headers["x-request-id"]);
+            res.writeHead(200, {
+              "Content-Type": "application/vnd.apache.arrow.stream",
+              "x-lancedb-version": "7",
+            });
+            res.write(ipc.subarray(0, -8));
+            if (outcome !== "closed") res.end();
+          } else {
+            res.writeHead(404).end();
+          }
+        },
+        async (db) => {
+          const table = await db.openTable("test");
+          const result = await table.query().toResult();
+          expect((await result.next()).value.numRows).toBe(serverBatch.numRows);
+          expect(() => result.metadata()).toThrow(MetadataPendingError);
+          if (outcome === "interrupted after SDK reload") {
+            jest.isolateModules(() => {
+              const reloaded = require("../lancedb") as SdkExports;
+              expect(reloaded.LanceError).not.toBe(LanceError);
+            });
+          }
+          const pending = result.next().finally(() => {
+            if (outcome === "interrupted after SDK reload") {
+              // Restore the shared native prototypes for later tests in this file.
+              installLanceErrorTranslation(require("../lancedb/native.js"));
+            }
+          });
+          if (outcome === "closed") {
+            const cancelled = expect(pending).rejects.toThrow(
+              MetadataCancelledError,
+            );
+            await result.close();
+            await cancelled;
+            expect(() => result.metadata()).toThrow(MetadataCancelledError);
+          } else {
+            await expect(pending).rejects.toBeInstanceOf(LanceError);
+            expect(requestId).toBeTruthy();
+            const details = { code: "ResponseInterrupted", requestId };
+            await expect(pending).rejects.toMatchObject(details);
+            await result.close();
+            expect(() => result.metadata()).toThrow(
+              expect.objectContaining(details),
+            );
+          }
+        },
+      );
+    },
+  );
 
   it("rejects nprobes(0) before sending a query", async () => {
     const requests: string[] = [];

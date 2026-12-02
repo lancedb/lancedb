@@ -910,6 +910,37 @@ of raw SQL strings with [where][lancedb.query.LanceQueryBuilder.where] and
 
 ::: lancedb.query.Query
 
+Use `query.to_result(track_total_hits=True)` to stream a page and read its exact
+pre-pagination count after EOF. A positive integer up to `2**64 - 1` requests a
+capped count. At the cap, `relation` is `"gte"`. Call `result.close()` or use a
+context manager to cancel an unfinished read.
+
+Embedded scalar queries and supported row-level lexical queries can request counts.
+A requested count on an unsupported plan raises
+`lancedb.exceptions.UnsupportedMetadata` before yielding batches. The rich terminal
+supports `with_row_address()` on plain Embedded scans. Each returned row's
+`_rowaddr` identifies its physical fragment and offset in the query snapshot.
+`with_fragments()` and `fragment_ids()` raise `UnsupportedMetadata`.
+Before EOF, `metadata()` raises `MetadataPending`.
+An early close raises `MetadataCancelled` on subsequent access. Stream failures
+retain the underlying exception, including its request ID when supplied. An
+explicit count can still take time or fail after the final data batch. For
+example, a full-text query may scan visible text to establish the count.
+
+```python
+with table.search().where("year >= 2020").limit(10).to_result(track_total_hits=100) as result:
+    for batch in result.batches:
+        print(batch.num_rows)
+    hits = result.metadata().total_hits
+    print(hits.relation, hits.value)  # "gte", 100 if at least 100 rows match
+```
+
+::: lancedb.query_result.QueryResult
+
+::: lancedb.query_result.QueryMetadata
+
+::: lancedb.query_result.TotalHits
+
 ::: lancedb.query.ColumnOrdering
 
 ::: lancedb.query.LanceQueryBuilder
@@ -1469,6 +1500,17 @@ to return the entire (typically filtered) table. Vector searches return the
 rows nearest to a query vector and can be created with the
 [AsyncTable.vector_search][lancedb.table.AsyncTable.vector_search] method.
 
+Use an async context manager to release an unfinished query when leaving the
+loop early. Read the count after the iterator reaches EOF.
+
+```python
+async with await table.query().limit(10).to_result(track_total_hits=True) as result:
+    async for batch in result.batches:
+        print(batch.num_rows)
+    print(result.metadata().total_hits.value)
+```
+
+::: lancedb.query_result.AsyncQueryResult
 
 ::: lancedb.query.AsyncQuery
     options:
