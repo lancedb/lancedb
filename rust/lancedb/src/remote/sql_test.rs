@@ -5668,7 +5668,19 @@ async fn sql_read_timeout_is_per_query_and_cancels_deferred_execution() {
     let (client, _shutdown) = start_sql_service(service, ClientConfig::default()).await;
     let mut request = ExecuteQueryRequest::new("SELECT slow get");
     request.options.read_timeout = Some(Duration::from_millis(100));
-    let query = client.execute(request).await.unwrap();
+
+    // A blocking task keeps Tokio's paused clock from auto-advancing while
+    // Flight submission waits on loopback I/O.
+    tokio::time::pause();
+    let submission_client = client.clone();
+    let query = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(submission_client.execute(request))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    tokio::time::resume();
+
     let error = collect_result(&query).await.unwrap_err();
     assert!(
         error.to_string().contains("SQL result read timed out"),
