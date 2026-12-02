@@ -11226,6 +11226,10 @@ class StagedWrite:
     ) -> None:
         """Stage rows without publishing a version. Empty input is a no-op.
 
+        On LanceDB Enterprise, this method rejects non-empty overwrite input
+        with top-level schema metadata before uploading any parts. Field and
+        nested field metadata are supported.
+
         Use a nonempty key for each worker task and reuse it for the same
         data on retry. See [AsyncStagedWrite.add][lancedb.table.AsyncStagedWrite.add]
         for Enterprise limits.
@@ -11285,6 +11289,10 @@ class AsyncStagedWrite:
         requires consistent request byte limits across workers. If changed
         input produces fewer Enterprise parts, the original trailing parts
         remain staged.
+
+        On LanceDB Enterprise, this method rejects non-empty overwrite input
+        with top-level schema metadata before uploading any parts. Field and
+        nested field metadata are supported.
         """
         schema = await self._inner.input_schema()
         if isinstance(data, (list, tuple)) and not data:

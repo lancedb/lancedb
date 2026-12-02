@@ -54,6 +54,10 @@ data, order, and batching on retry. Enterprise uses byte-based chunking
 with the configured byte limit. If changed input produces fewer parts,
 the original trailing parts remain staged.
 
+On LanceDB Enterprise, this method rejects non-empty overwrite input
+with top-level schema metadata before uploading any parts. Field and
+nested field metadata are supported.
+
 #### Parameters
 
 * **data**: [`Data`](../type-aliases/Data.md)

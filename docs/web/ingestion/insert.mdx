@@ -197,10 +197,14 @@ Repeating `abort()` is safe. Dropping a handle leaves the session open.
 Keep the write's base version and staged data available until you commit or
 abort. Append can rebase over concurrent appends. An overwrite requires
 matching replacement schemas and fails if another write advances the table.
-Embedded compares schema and field metadata across overwrite parts. If a
-completion error reports an unknown outcome, inspect the table before retrying
-or aborting. Enterprise staging requires server and catalog support for
-[multipart writes](#bulk-ingests-into-a-remote-table). Enterprise can retain
+Embedded compares schema and field metadata across overwrite parts. On
+Enterprise, a non-empty overwrite input must have an empty top-level schema
+metadata map. The SDK rejects input with top-level schema metadata before
+uploading any parts. Field and nested field metadata are supported.
+
+If a completion error reports an unknown outcome, inspect the table before
+retrying or aborting. Enterprise staging requires server and catalog support
+for [multipart writes](#bulk-ingests-into-a-remote-table). Enterprise can retain
 unreferenced data files after an overwrite abort for storage cleanup.
 
 ## Track completion and progress {#tracking-ingestion-progress}

@@ -60,6 +60,10 @@ impl StagedWrite {
     }
 
     /// Stage data using the table's add preprocessing. An empty input is a no-op.
+    ///
+    /// On LanceDB Enterprise, [`StagedAddBuilder::execute`] rejects non-empty
+    /// overwrite input with top-level schema metadata before uploading any parts.
+    /// Field and nested field metadata are supported.
     pub fn add<T: Scannable + 'static>(&self, data: T) -> StagedAddBuilder {
         StagedAddBuilder {
             id: self.id.clone(),
