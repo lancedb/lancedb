@@ -1241,14 +1241,20 @@ impl<S: HttpSend> RemoteTable<S> {
         .await
     }
 
-    async fn schema_read_snapshot(&self, read_snapshot: ReadSnapshot) -> Result<SchemaRef> {
+    fn cached_schema_read_snapshot(&self, read_snapshot: ReadSnapshot) -> Option<SchemaRef> {
         if read_snapshot.freshness.is_current(&self.freshness)
             && let Some(schema) = self.schema_cache.try_get()
             && read_snapshot.freshness.is_current(&self.freshness)
         {
-            return Ok(schema);
+            return Some(schema);
         }
+        None
+    }
 
+    async fn describe_schema_read_snapshot(
+        &self,
+        read_snapshot: ReadSnapshot,
+    ) -> Result<SchemaRef> {
         let description = self.describe_read_snapshot(read_snapshot).await?;
         schema_from_description(description.schema)
     }
@@ -2805,17 +2811,16 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
 
     /// Parse the response from `/index/list/` into `IndexConfig` entries.
     ///
-    /// When the server returns `index_type` inline, all enriched fields are
-    /// used directly and no further requests are made. When `index_type` is
-    /// absent (legacy servers), a `/index/{name}/stats/` call is made for each
+    /// When the server returns `index_type` inline, no stats calls are needed.
+    /// For legacy responses, a `/index/{name}/stats/` call is made for each
     /// addressable index to retrieve the type. Unsafe legacy names are omitted
     /// because their type cannot be retrieved without changing the URL route.
     async fn parse_index_list_response(
         &self,
         body: &str,
         request_id: &str,
-        schema: &SchemaRef,
         read_snapshot: ReadSnapshot,
+        list_read_version: Option<u64>,
     ) -> Result<Vec<IndexConfig>> {
         use crate::index::IndexType;
 
@@ -2843,7 +2848,7 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
             type_url: Option<String>,
         }
 
-        let response: ListIndicesResponse =
+        let mut response: ListIndicesResponse =
             serde_json::from_str(body).map_err(|err| Error::Http {
                 source: format!(
                     "Failed to parse list_indices response: {}, body: {}",
@@ -2854,22 +2859,52 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
                 status_code: None,
             })?;
 
-        let mut futures = Vec::with_capacity(response.indexes.len());
-        for entry in response.indexes {
-            if entry.index_type.is_none() && encode_index_name(&entry.index_name).is_err() {
-                // Legacy entries need a stats request to determine their type.
-                // Skip unaddressable names without failing the entire listing.
-                continue;
-            }
-            let columns = entry
-                .columns
+        // Legacy entries need an addressable name to look up their type.
+        response.indexes.retain(|entry| {
+            entry.index_type.is_some() || encode_index_name(&entry.index_name).is_ok()
+        });
+        let resolve_columns = |schema: &SchemaRef| {
+            response
+                .indexes
                 .iter()
-                .map(|column| {
-                    resolve_arrow_field_path(schema, column)
-                        .map(|(canonical_column, _)| canonical_column)
+                .map(|entry| {
+                    entry
+                        .columns
+                        .iter()
+                        .map(|column| {
+                            resolve_arrow_field_path(schema, column)
+                                .map(|(canonical_column, _)| canonical_column)
+                        })
+                        .collect::<Result<Vec<_>>>()
                 })
-                .collect::<Result<Vec<_>>>()?;
+                .collect::<Result<Vec<_>>>()
+        };
 
+        let cached = self
+            .cached_schema_read_snapshot(read_snapshot)
+            .map(|schema| resolve_columns(&schema).map(|columns| (schema, columns)));
+        let (schema, columns) = match cached {
+            Some(Ok(resolved)) => resolved,
+            Some(Err(error)) if !matches!(error, Error::Schema { .. }) => return Err(error),
+            _ => {
+                // Another client can add an indexed column while this handle's schema
+                // is cached. Describe with the original selector and freshness, using
+                // the list response version as a lower bound for latest reads.
+                let mut schema_snapshot = read_snapshot;
+                if schema_snapshot.version.is_none() {
+                    schema_snapshot.freshness.min_read_version = schema_snapshot
+                        .freshness
+                        .min_read_version
+                        .max(list_read_version);
+                }
+                let schema = self.describe_schema_read_snapshot(schema_snapshot).await?;
+                let columns = resolve_columns(&schema)?;
+                (schema, columns)
+            }
+        };
+
+        let mut futures = Vec::with_capacity(response.indexes.len());
+        for (entry, columns) in response.indexes.into_iter().zip(columns) {
             let future = async move {
                 if let Some(index_type) = entry.index_type {
                     // Enriched response: all fields available, no stats call needed.
@@ -5046,10 +5081,15 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             .send_with_freshness(request, true, read_snapshot.freshness)
             .await?;
         let response = self.check_table_response(&request_id, response).await?;
+        let list_read_version = response
+            .headers()
+            .get(&VERSION_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|version| *version > 0);
         let body = response.text().await.err_to_http(request_id.clone())?;
-        let schema = self.schema_read_snapshot(read_snapshot).await?;
 
-        self.parse_index_list_response(&body, &request_id, &schema, read_snapshot)
+        self.parse_index_list_response(&body, &request_id, read_snapshot, list_read_version)
             .await
     }
 
@@ -10683,7 +10723,11 @@ mod tests {
                     let body = match path {
                         "/v1/table/my_table/describe/" => {
                             let (version, schema) = if updated {
-                                assert_eq!(request.headers()[MIN_READ_VERSION_HEADER], "3");
+                                let expected_version = if enriched { "3" } else { "1" };
+                                assert_eq!(
+                                    request.headers()[MIN_READ_VERSION_HEADER],
+                                    expected_version
+                                );
                                 (3, &new_schema)
                             } else {
                                 (1, &old_schema)
@@ -10701,7 +10745,9 @@ mod tests {
                             let mut indexes = vec![index("w_idx", "w")];
                             if updated {
                                 indexes.push(index("i_idx", "i"));
-                                response = response.header(VERSION_HEADER, "3");
+                                if enriched {
+                                    response = response.header(VERSION_HEADER, "3");
+                                }
                             }
                             json!({"indexes": indexes})
                         }
@@ -12455,7 +12501,7 @@ mod tests {
         seeded.invalidate_schema_cache();
         assert_eq!(
             seeded
-                .schema_read_snapshot(seeded.snapshot_read_state().await)
+                .describe_schema_read_snapshot(seeded.snapshot_read_state().await)
                 .await
                 .unwrap(),
             visible_schema,
