@@ -1497,12 +1497,12 @@ def _append_vector_columns(
                         if schema is not None and vector_column in schema.names
                         else field.type
                     )
-                    # A declared width lets us use models whose dimensions are
-                    # unknown to the embedding function.
-                    if pa.types.is_fixed_size_list(sanitize_type):
-                        expected_ndims = sanitize_type.list_size
-                    elif pa.types.is_fixed_size_list(field.type):
+                    # A fixed-size input array must be built at its own width.
+                    # Sanitization can then apply the target column's width.
+                    if pa.types.is_fixed_size_list(field.type):
                         expected_ndims = field.type.list_size
+                    elif pa.types.is_fixed_size_list(sanitize_type):
+                        expected_ndims = sanitize_type.list_size
                     else:
                         expected_ndims = func.ndims()
                     # Only floating-point vectors go through bad-vector
