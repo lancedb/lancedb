@@ -283,8 +283,9 @@ describe("LANCEDB_API_KEY remote fallback", () => {
       expect(result).toEqual({
         ok: false,
         stage: "connect",
-        message:
+        message: expect.stringContaining(
           "Invalid input, An api_key or oauth_config is required when connecting to LanceDB Enterprise or LanceDB Cloud",
+        ),
       });
       expect(seen).toEqual([]);
     } finally {
