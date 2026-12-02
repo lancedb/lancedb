@@ -210,17 +210,28 @@ impl SqlClient {
         T: Clone + Serialize + DeserializeOwned + Send + Sync + 'static,
         F: FnOnce(Vec<RecordBatch>) -> Result<T> + Send + 'static,
     {
-        let query = Arc::new(self.execute(request).await?);
+        Ok(Self::object_job_from_query(
+            self.execute(request).await?,
+            decode,
+        ))
+    }
+
+    pub(super) fn object_job_from_query<T, F>(query: crate::sql::Query, decode: F) -> Job<T>
+    where
+        T: Clone + Serialize + DeserializeOwned + Send + Sync + 'static,
+        F: FnOnce(Vec<RecordBatch>) -> Result<T> + Send + 'static,
+    {
+        let query = Arc::new(query);
         let id = query.id();
         let execution = query.clone();
         let task = tokio::spawn(async move {
             let reader = execution.reader().await?;
             decode(reader.try_collect().await?)
         });
-        Ok(Job::from_query_task(id, task, move || {
+        Job::from_query_task(id, task, move || {
             let query = query.clone();
             async move { query.cancel().await }
-        }))
+        })
     }
 }
 
