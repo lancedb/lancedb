@@ -4158,8 +4158,8 @@ async fn secret_listing_preserves_empty_continuations_and_validates_page_options
 async fn function_catalog_reports_pairing_for_rejected_pagination() {
     const FORMAT: &str = "unexpected trailing input after the statement: FORMAT";
     const LIMIT: &str = "unexpected trailing input after the statement: LIMIT";
-    const DESCRIBE: &str = "DESCRIBE FUNCTION \"embed\"";
-    const DESCRIBE_VERSION: &str = "DESCRIBE FUNCTION \"embed\" WITH (version = '1')";
+    const DESCRIBE: &str = "DESCRIBE FUNCTION \"embed\" FORMAT JSON";
+    const DESCRIBE_VERSION: &str = "DESCRIBE FUNCTION \"embed\" WITH (version = '1') FORMAT JSON";
     const LIST: &str = "SHOW FUNCTIONS HISTORY IN \"public\" LIMIT 1000";
     const CONTINUATION: &str = "SHOW FUNCTIONS HISTORY IN \"public\" LIMIT 1 FROM 'cursor'";
 
