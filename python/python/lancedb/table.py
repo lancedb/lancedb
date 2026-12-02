@@ -802,9 +802,20 @@ def _cast_to_target_schema(
         )
         reordered_schema = pa.schema(fields, metadata=target_schema.metadata)
 
+    json_string_views = [
+        (index, field)
+        for index, (source, field) in enumerate(zip(reader.schema, reordered_schema))
+        if pa.types.is_string_view(source.type)
+        and pa.types.is_string(field.type)
+        and _field_extension_name(field) == "arrow.json"
+    ]
+
     def gen():
         for batch in reader:
             batch = _coerce_blob_write_columns(batch, reordered_schema)
+            for index, field in json_string_views:
+                column = _cast_json_string_view(batch.column(index))
+                batch = batch.set_column(index, field, column)
             # Table but not RecordBatch has cast.
             cast_batches = (
                 pa.Table.from_batches([batch]).cast(reordered_schema).to_batches()
@@ -1226,6 +1237,14 @@ def _arrow_json_storage_type(input_type: pa.DataType) -> Optional[pa.DataType]:
     if pa.types.is_large_string(input_type):
         return pa.large_string()
     return None
+
+
+def _cast_json_string_view(column: pa.Array) -> pa.Array:
+    try:
+        return column.cast(pa.string())
+    except pa.ArrowNotImplementedError:
+        # PyArrow 16 exposes StringView without a StringView-to-Utf8 cast.
+        return pa.array(column.to_pylist(), type=pa.string())
 
 
 def _align_field(field: pa.Field, target_field: pa.Field) -> pa.Field:
