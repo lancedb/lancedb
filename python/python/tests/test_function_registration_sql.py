@@ -42,6 +42,12 @@ def test_function_registration_sql_address(sql_host_override):
 @pytest.mark.asyncio
 async def test_function_registration_unreachable_sql():
     # Hold the port open without listening so another process cannot claim it.
+    # Depending on the OS, connecting to this port is refused or times out.
+    connect_error = (
+        r"(?i)request_id=[0-9a-f-]{36}\): "
+        r"(?:transport error: [^\n]*(?:refused|deadline has elapsed)"
+        r"|SQL connection timed out)"
+    )
     with socket.socket() as sql_socket:
         sql_socket.bind(("127.0.0.1", 0))
         db = await lancedb.connect_async(
@@ -51,12 +57,12 @@ async def test_function_registration_unreachable_sql():
             sql_host_override=f"grpc://127.0.0.1:{sql_socket.getsockname()[1]}",
             client_config={"timeout_config": {"connect_timeout": 5}},
         )
-        with pytest.raises(RuntimeError, match="(?i)request_id=.*refused") as exc:
+        with pytest.raises(RuntimeError, match=connect_error) as exc:
             await db.create_function_async(identity)
         assert type(exc.value) is RuntimeError
         assert exc.value.__cause__ is None
         assert "Public SQL or PrivateLink SQL" in str(exc.value)
-        with pytest.raises(RuntimeError, match="(?i)request_id=.*refused") as exc:
+        with pytest.raises(RuntimeError, match=connect_error) as exc:
             await db.execute_query("SELECT 1")
         assert "Public SQL" not in str(exc.value)
 
