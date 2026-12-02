@@ -360,7 +360,7 @@ impl NativeStagedWrite {
         if selected.is_empty() {
             return Err(invalid("cannot commit a staged write with no staged rows"));
         }
-        let transactions: Vec<_> = stream::iter(selected.iter().map(|&(_, attempt)| attempt))
+        let transactions: Vec<_> = stream::iter(selected.into_iter().map(|(_, attempt)| attempt))
             .map(|attempt| async move { self.read_part(&self.part_path(attempt)).await })
             .buffered(16)
             .try_collect()
@@ -378,22 +378,23 @@ impl NativeStagedWrite {
         }
         // A long-running writer can outlive storage retention. Check the files
         // referenced by the proposed manifest before publishing it.
-        stream::iter(
-            self.part_fragments(&merged)?
-                .iter()
-                .flat_map(|part| &part.files),
-        )
-        .map(|file| {
-            let base = &base;
-            async move {
-                let (store, path) = base.resolve_data_file_location(file).await?;
-                store.inner.head(&path).await?;
-                Ok::<_, Error>(())
-            }
-        })
-        .buffer_unordered(16)
-        .try_for_each(|()| futures::future::ready(Ok(())))
-        .await?;
+        let files: Vec<_> = self
+            .part_fragments(&merged)?
+            .iter()
+            .flat_map(|part| part.files.iter().cloned())
+            .collect();
+        stream::iter(files)
+            .map(|file| {
+                let base = base.clone();
+                async move {
+                    let (store, path) = base.resolve_data_file_location(&file).await?;
+                    store.inner.head(&path).await?;
+                    Ok::<_, Error>(())
+                }
+            })
+            .buffer_unordered(16)
+            .try_for_each(|()| futures::future::ready(Ok(())))
+            .await?;
         Ok((merged, base))
     }
 
