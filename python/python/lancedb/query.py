@@ -4133,7 +4133,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         -------
         plan : str
         """  # noqa: E501
-        self._create_query_builders(for_fusion=True)
+        self._create_query_builders()
         self._try_server_fusion(diagnostic=True)
 
         reranker_label = str(self._reranker) if self._reranker else "No reranker"
@@ -4169,7 +4169,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         -------
         plan : str
         """
-        self._create_query_builders(for_fusion=True)
+        self._create_query_builders()
         self._try_server_fusion(diagnostic=True)
 
         results = ["Vector Search Plan:"]

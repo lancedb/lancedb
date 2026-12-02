@@ -5353,7 +5353,13 @@ async def test_remote_experimental_hybrid_negotiation(
             payload = body["query"] if route == "explain_plan" else body
             leg = "vector" if payload["vector"] else "fts"
             plan_requests.append((route, leg))
-            assert payload["with_row_id"] is True
+            # A freshly opened MemWAL table rejects row IDs before planning.
+            if sync and case == "off" and payload.get("with_row_id"):
+                send_json(
+                    request, {"code": 13, "error": "MemWAL has no stable _rowid"}, 400
+                )
+                return
+            assert payload.get("with_row_id", False) is (not sync)
             assert request.headers.get(header) is None
             if route == "explain_plan":
                 assert body["verbose"] is True
@@ -5467,6 +5473,11 @@ async def test_remote_experimental_hybrid_negotiation(
                 await check_diagnostics(query)
                 result = await execute(query)
                 await check_diagnostics(query)
+                if case == "off":
+                    query.with_row_id(True)
+                    for diagnostic in (query.explain_plan, query.analyze_plan):
+                        with pytest.raises(RuntimeError, match="MemWAL"):
+                            diagnostic()
         else:
             async with mock_lancedb_connection_async(
                 handler, retry_config=retry_config
