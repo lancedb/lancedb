@@ -828,7 +828,7 @@ class RemoteTable(Table):
 
     def search(
         self,
-        query: Union[VEC, str] = None,
+        query: Union[VEC, str, os.PathLike[str]] = None,
         vector_column_name: Optional[str] = None,
         query_type="auto",
         ordering_field_name: Optional[str] = None,
@@ -872,6 +872,8 @@ class RemoteTable(Table):
 
             - *default None*.
             Acceptable types are: list, np.ndarray, PIL.Image.Image
+            Use a path object with `query_type="vector"` when the embedding
+            function supports image files.
 
         vector_column_name: str, optional
             The name of the vector column to search.
