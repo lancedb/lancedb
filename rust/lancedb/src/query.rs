@@ -959,6 +959,8 @@ pub struct QueryRequest {
     /// By default, this is false.
     pub with_row_id: bool,
 
+    pub(crate) with_row_address: bool,
+
     /// If set to false, the filter will be applied after the vector search.
     pub prefilter: bool,
 
@@ -1029,6 +1031,7 @@ impl Default for QueryRequest {
             select: Select::All,
             fast_search: false,
             with_row_id: false,
+            with_row_address: false,
             prefilter: true,
             reranker: None,
             norm: None,
@@ -1185,6 +1188,13 @@ impl Query {
     /// and full-text searches return ranked results regardless of this option.
     pub fn scan_in_order(mut self, ordered: bool) -> Self {
         self.request.scan_in_order = Some(ordered);
+        self
+    }
+
+    /// Include the physical row address in Embedded base-table scans.
+    #[doc(hidden)]
+    pub fn with_row_address(mut self, enabled: bool) -> Self {
+        self.request.with_row_address = enabled;
         self
     }
 

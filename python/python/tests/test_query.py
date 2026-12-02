@@ -1159,6 +1159,33 @@ async def test_plain_scan_with_row_address_async(tmp_db_async):
     ]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fts", [False, True], ids=["vector", "fts"])
+async def test_async_search_conversion_does_not_add_row_address(tmp_db_async, fts):
+    table = await tmp_db_async.create_table(
+        "row_address_search", _fragment_query_data()
+    )
+    if fts:
+        await table.create_index("text", config=FTS())
+
+    def as_search(query):
+        if fts:
+            return query.nearest_to_text("one")
+        return query.nearest_to([1.0, 0.0])
+
+    scan = table.query().with_row_address()
+    before = as_search(scan)
+    after = as_search(table.query()).with_row_address()
+
+    for query in (before, after):
+        assert "_rowaddr" not in (await query.output_schema()).names
+        result = await query.to_arrow()
+        assert result.num_rows > 0
+        assert "_rowaddr" not in result.column_names
+
+    assert "_rowaddr" in (await scan.to_arrow()).column_names
+
+
 def test_scan_in_order_plain_query(tmp_db):
     table = tmp_db.create_table("scan_in_order", pa.table({"id": [0, 1]}))
     table.add(pa.table({"id": [2, 3]}))

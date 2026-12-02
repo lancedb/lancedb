@@ -1814,6 +1814,30 @@ class TestPushdownOperations:
         assert result.column("id").to_pylist() == [3, 1]
         assert namespace_client.requests == []
 
+    def test_lance_table_row_addresses_use_embedded_scan(self, tmp_path):
+        namespace_client = _NamespaceClient()
+        db = lancedb.connect(tmp_path)
+        table = db.create_table("hist", data=[{"id": 1}])
+        table._namespace_client = namespace_client
+        table._pushdown_operations = {"QueryTable"}
+        table._route_pushdown_to_rust = False
+
+        result = table.search().with_row_address().to_arrow()
+        assert result.to_pylist() == [{"id": 1, "_rowaddr": 0}]
+        assert namespace_client.requests == []
+
+    def test_native_namespace_row_addresses_use_embedded_scan(self, tmp_path):
+        db = lancedb.connect_namespace(
+            "dir",
+            {"root": str(tmp_path)},
+            namespace_client_pushdown_operations=["QueryTable"],
+        )
+        table = db.create_table("hist", data=[{"id": 1}])
+
+        assert table._route_pushdown_to_rust
+        result = table.search().with_row_address().to_arrow()
+        assert result.to_pylist() == [{"id": 1, "_rowaddr": 0}]
+
 
 @pytest.mark.asyncio
 class TestAsyncPushdownOperations:
@@ -1915,6 +1939,18 @@ class TestAsyncPushdownOperations:
 
         batches = await result.read_all()
         assert pa.Table.from_batches(batches).column("id").to_pylist() == [3, 1]
+        assert namespace_client.requests == []
+
+    async def test_async_table_row_addresses_use_embedded_scan(self, tmp_path):
+        namespace_client = _NamespaceClient()
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.create_table("hist", data=[{"id": 1}])
+        table._namespace_client = namespace_client
+        table._pushdown_operations = {"QueryTable"}
+        table._route_pushdown_to_rust = False
+
+        result = await table._execute_arrow(Query(with_row_address=True))
+        assert result.to_pylist() == [{"id": 1, "_rowaddr": 0}]
         assert namespace_client.requests == []
 
     @pytest.mark.parametrize(

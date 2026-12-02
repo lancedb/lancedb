@@ -654,6 +654,10 @@ impl Query {
         self.inner = self.inner.clone().with_row_id();
     }
 
+    pub fn _with_row_address(&mut self, enabled: bool) {
+        self.inner = self.inner.clone().with_row_address(enabled);
+    }
+
     pub fn postfilter(&mut self) {
         self.inner = self.inner.clone().postfilter();
     }
@@ -735,7 +739,7 @@ impl Query {
         }
 
         Ok(FTSQuery {
-            inner: self.inner.clone(),
+            inner: self.inner.clone().with_row_address(false),
             fts_query: query,
         })
     }

@@ -143,7 +143,9 @@ def _should_push_down_query_table(
     return namespace_client is not None and "QueryTable" in pushdown_operations
 
 
-def _requires_local_namespace_execution(query: Query) -> bool:
+def _requires_local_namespace_execution(
+    query: Query, table: Optional[AsyncTable] = None
+) -> bool:
     # The namespace QueryTable request does not support these query options.
     _fts_wand = (
         query.full_text_query.wand_factor if query.full_text_query is not None else None
@@ -153,6 +155,13 @@ def _requires_local_namespace_execution(query: Query) -> bool:
         (isinstance(query.filter, str) and _uses_sql_subquery_filter(query.filter))
         or query.take_offsets is not None
         or query.take_row_ids is not None
+        or (
+            query.with_row_address
+            and query.vector is None
+            and query.full_text_query is None
+            and table is not None
+            and table._inner._is_native()
+        )
         or query.search_effort is not None
         or query.approx_mode is not None
         # The namespace QueryTable request has no order_by field. Pushing a
@@ -6432,7 +6441,7 @@ class LanceTable(Table):
             )
             and not self._route_pushdown_to_rust
             and self.current_branch() is None
-            and not _requires_local_namespace_execution(query)
+            and not _requires_local_namespace_execution(query, self._table)
         ):
             from lancedb.namespace import _execute_server_side_query
 
@@ -6486,7 +6495,7 @@ class LanceTable(Table):
             )
             and not self._route_pushdown_to_rust
             and self.current_branch() is None
-            and not _requires_local_namespace_execution(query)
+            and not _requires_local_namespace_execution(query, self._table)
         ):
             return self._execute_query(query, timeout=timeout).read_all()
 
@@ -9101,6 +9110,9 @@ class AsyncTable:
         if getattr(query, "_force_local_namespace", False):
             async_query._force_local_namespace = True
 
+        if query.with_row_address and isinstance(async_query, AsyncQuery):
+            async_query = async_query.with_row_address()
+
         if query.ordered is False and isinstance(
             async_query, (AsyncFTSQuery, AsyncVectorQuery)
         ):
@@ -9119,7 +9131,7 @@ class AsyncTable:
                 self._namespace_client, self._pushdown_operations
             )
             and not self._route_pushdown_to_rust
-            and not _requires_local_namespace_execution(query)
+            and not _requires_local_namespace_execution(query, self)
         ):
             from lancedb.namespace import _execute_server_side_query
 
@@ -9148,7 +9160,7 @@ class AsyncTable:
                 self._namespace_client, self._pushdown_operations
             )
             and not self._route_pushdown_to_rust
-            and not _requires_local_namespace_execution(query)
+            and not _requires_local_namespace_execution(query, self)
         ):
             return (await self._execute_query(query, timeout=timeout)).read_all()
 
