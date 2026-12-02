@@ -415,9 +415,6 @@ pub async fn create_plan(
     }
 
     let mut scanner: Scanner = ds_ref.scan();
-    if !query.base.ordered_results {
-        scanner.ordered_results(false);
-    }
 
     if let (Some(query_vector), Some((column, _, element_type))) = (query_vector, vector_column) {
         let is_binary = matches!(element_type, DataType::UInt8);
@@ -494,6 +491,8 @@ async fn configure_scanner(
     options: &QueryExecutionOptions,
     is_batch_query: bool,
 ) -> Result<Option<Arc<PreparedSubquery>>> {
+    scanner.ordered_results(query.base.ordered_results);
+
     // For a batch query, `nearest` already applies k to each query vector.
     // Adding Scanner's global limit would truncate the combined result to k rows.
     if !is_batch_query {
@@ -1516,6 +1515,115 @@ mod tests {
                     .to_vec()
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn metadata_unordered_fts_preserves_ranked_page() -> Result<()> {
+        use crate::query::{HitRelation, TrackTotalHits};
+        use std::num::NonZeroU64;
+
+        fn scored_ids(batches: &[RecordBatch]) -> Vec<(i32, u32)> {
+            batches
+                .iter()
+                .flat_map(|batch| {
+                    let ids = batch["id"].as_primitive::<arrow_array::types::Int32Type>();
+                    let scores = batch["_score"].as_primitive::<Float32Type>();
+                    ids.values()
+                        .iter()
+                        .zip(scores.values().iter())
+                        .map(|(&id, &score)| (id, score.to_bits()))
+                })
+                .collect()
+        }
+
+        // Equal document lengths and distinct term frequencies yield an unambiguous cutoff.
+        let text = [
+            "dog fish fish fish",
+            "dog dog dog fish",
+            "dog dog dog dog",
+            "dog dog fish fish",
+            "fish fish fish fish",
+        ];
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4])) as ArrayRef,
+            ),
+            (
+                "text",
+                Arc::new(StringArray::from_iter_values(text)) as ArrayRef,
+            ),
+        ])?;
+        let db = crate::connect("memory://metadata_unordered_fts")
+            .execute()
+            .await?;
+        let table = db.create_table("docs", batch).execute().await?;
+        table
+            .create_index(&["text"], crate::index::Index::FTS(Default::default()))
+            .execute()
+            .await?;
+        let search = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("dog".into()));
+        let ranked = scored_ids(&search.execute().await?.try_collect::<Vec<_>>().await?);
+        assert_eq!(
+            ranked.iter().map(|row| row.0).collect::<Vec<_>>(),
+            [2, 1, 3, 0]
+        );
+
+        let native = table.as_native().unwrap();
+        let dataset = native.dataset.get().await?;
+        for offset in [0, 1] {
+            let query = search
+                .clone()
+                .ordered_results(false)
+                .limit(2)
+                .offset(offset);
+            let request = AnyQuery::Query(query.current_request().clone()).canonicalized()?;
+            let request = VectorQueryRequest::from_plain_query(request.base().clone());
+            let mut scanner = dataset.scan();
+            let options = QueryExecutionOptions::default();
+            assert!(
+                configure_scanner(native, &dataset, &request, &mut scanner, &options, false)
+                    .await?
+                    .is_none()
+            );
+            let plan = scanner.explain_plan(false).await?;
+            assert_eq!(plan.contains("output_order=heap"), offset == 0, "{plan}");
+
+            for (mode, hits) in [
+                (TrackTotalHits::Off, None),
+                (TrackTotalHits::Exact, Some((4, HitRelation::Exact))),
+                (
+                    TrackTotalHits::UpTo(NonZeroU64::new(3).unwrap()),
+                    Some((3, HitRelation::GreaterThanOrEqual)),
+                ),
+            ] {
+                let result = query
+                    .execute_with_metadata(
+                        options.clone(),
+                        MetadataRequest::new().track_total_hits(mode),
+                    )
+                    .await?;
+                let metadata = result.metadata_handle();
+                let mut actual = scored_ids(&result.try_collect::<Vec<_>>().await?);
+                let mut expected = ranked[offset..offset + 2].to_vec();
+                if offset == 0 {
+                    actual.sort_unstable();
+                    expected.sort_unstable();
+                }
+                assert_eq!(actual, expected, "{mode:?}, offset={offset}");
+                assert_eq!(
+                    metadata
+                        .metadata()
+                        .unwrap()
+                        .total_hits
+                        .map(|h| (h.value, h.relation)),
+                    hits
+                );
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]
