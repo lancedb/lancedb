@@ -170,7 +170,8 @@ impl Scannable for RecordBatchReaderScannable {
         });
         let stream = futures::stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|batch| (batch, rx))
-        });
+        })
+        .fuse();
         Box::pin(SimpleRecordBatchStream { schema, stream })
     }
 }
@@ -1237,6 +1238,21 @@ mod tests {
                 matches!(&err, Error::InvalidInput { message } if message.contains("score")),
                 "expected InvalidInput about missing 'score' column, got: {err:?}"
             );
+        }
+
+        #[tokio::test]
+        async fn test_record_batch_reader_scannable_empty_reader_fused_after_eof() {
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+            let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+                Vec::<std::result::Result<RecordBatch, ArrowError>>::new(),
+                schema.clone(),
+            ));
+            let mut scannable = RecordBatchReaderScannable::new(reader);
+            assert_eq!(scannable.schema(), schema);
+
+            let mut stream = scannable.scan_as_stream();
+            assert!(stream.next().await.is_none());
+            assert!(stream.next().await.is_none());
         }
     }
 
