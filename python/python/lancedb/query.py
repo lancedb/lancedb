@@ -2131,12 +2131,12 @@ class LanceQueryBuilder(ABC):
         return pa.RecordBatchReader.from_batches(result_schema, batches())
 
     def with_row_address(self, with_row_address: bool = True) -> Self:
-        """Set whether to return row addresses.
+        """Set whether to return physical row addresses in Embedded base-table scans.
 
         Parameters
         ----------
         with_row_address: bool, default True
-            If True, return the _rowaddr column in the results.
+            If True, include the ``_rowaddr`` column in the results.
 
         Returns
         -------
@@ -5202,6 +5202,13 @@ class AsyncQuery(AsyncStandardQuery):
         """
         super().__init__(inner, table)
         self._inner = inner
+
+    def with_row_address(self, with_row_address: bool = True) -> Self:
+        """Include the ``_rowaddr`` column in Embedded base-table scans."""
+        super().with_row_address(with_row_address)
+        if self._table is not None and self._table._inner._is_native():
+            self._inner._with_row_address(with_row_address)
+        return self
 
     def _execute_batches_sync(
         self,

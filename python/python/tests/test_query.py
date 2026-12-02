@@ -1103,6 +1103,89 @@ def test_order_by_clears_with_none_and_empty_list(mem_db):
     assert query.order_by([]).to_query_object().order_by is None
 
 
+def test_plain_scan_with_row_address_sync(tmp_db):
+    table = tmp_db.create_table(
+        "row_addresses",
+        pa.table({"id": [1, 2, 3], "value": ["a", "b", "c"]}),
+        storage_options={"new_table_enable_stable_row_ids": "true"},
+    )
+    table.add(pa.table({"id": [4], "value": ["d"]}))
+    assert table.stats()["fragment_stats"]["num_fragments"] == 2
+
+    query = table.search()
+    assert query.to_arrow().column_names == ["id", "value"]
+    reader = query.with_row_address().to_batches()
+    assert "_rowaddr" in reader.schema.names
+    rows = reader.read_all().sort_by("id")
+    assert rows["_rowaddr"].type == pa.uint64()
+    assert rows["_rowaddr"].to_pylist() == [0, 1, 2, 1 << 32]
+    assert "_rowid" not in rows.column_names
+
+    projected = (
+        query.where("id >= 3").select(["id"]).with_row_id(True).to_arrow()
+    ).sort_by("id")
+    assert set(projected.column_names) == {"id", "_rowid", "_rowaddr"}
+    assert projected["_rowaddr"].to_pylist() == [2, 1 << 32]
+    assert projected["_rowid"][1].as_py() != projected["_rowaddr"][1].as_py()
+    assert query.with_row_address(False).to_arrow().column_names == ["id", "_rowid"]
+
+
+@pytest.mark.asyncio
+async def test_plain_scan_with_row_address_async(tmp_db_async):
+    table = await tmp_db_async.create_table(
+        "row_addresses",
+        pa.table({"id": [1, 2, 3], "value": ["a", "b", "c"]}),
+        storage_options={"new_table_enable_stable_row_ids": "true"},
+    )
+    await table.add(pa.table({"id": [4], "value": ["d"]}))
+    assert (await table.stats())["fragment_stats"]["num_fragments"] == 2
+
+    query = table.query()
+    assert (await query.to_arrow()).column_names == ["id", "value"]
+    rows = (await query.with_row_address().to_arrow()).sort_by("id")
+    assert "_rowaddr" in rows.column_names
+    assert rows["_rowaddr"].type == pa.uint64()
+    assert rows["_rowaddr"].to_pylist() == [0, 1, 2, 1 << 32]
+    assert "_rowid" not in rows.column_names
+
+    query = query.where("id >= 3").select({"key": "id"}).with_row_id()
+    projected = (await query.to_arrow()).sort_by("key")
+    assert set(projected.column_names) == {"key", "_rowid", "_rowaddr"}
+    assert projected["_rowaddr"].to_pylist() == [2, 1 << 32]
+    assert projected["_rowid"][1].as_py() != projected["_rowaddr"][1].as_py()
+    assert (await query.with_row_address(False).to_arrow()).column_names == [
+        "key",
+        "_rowid",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fts", [False, True], ids=["vector", "fts"])
+async def test_async_search_conversion_does_not_add_row_address(tmp_db_async, fts):
+    table = await tmp_db_async.create_table(
+        "row_address_search", _fragment_query_data()
+    )
+    if fts:
+        await table.create_index("text", config=FTS())
+
+    def as_search(query):
+        if fts:
+            return query.nearest_to_text("one")
+        return query.nearest_to([1.0, 0.0])
+
+    scan = table.query().with_row_address()
+    before = as_search(scan)
+    after = as_search(table.query()).with_row_address()
+
+    for query in (before, after):
+        assert "_rowaddr" not in (await query.output_schema()).names
+        result = await query.to_arrow()
+        assert result.num_rows > 0
+        assert "_rowaddr" not in result.column_names
+
+    assert "_rowaddr" in (await scan.to_arrow()).column_names
+
+
 def test_scan_in_order_plain_query(tmp_db):
     table = tmp_db.create_table("scan_in_order", pa.table({"id": [0, 1]}))
     table.add(pa.table({"id": [2, 3]}))

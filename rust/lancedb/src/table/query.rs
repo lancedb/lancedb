@@ -69,6 +69,11 @@ impl AnyQuery {
         }
     }
 
+    fn requests_row_address(&self) -> bool {
+        matches!(self, Self::Query(request)
+            if request.with_row_address && request.full_text_search.is_none() && !request.has_take())
+    }
+
     /// Canonicalize the query immediately before backend dispatch.
     pub(crate) fn canonicalized(&self) -> Result<Self> {
         let mut query = self.clone();
@@ -136,11 +141,13 @@ async fn can_execute_namespace_query(table: &NativeTable, query: &AnyQuery) -> R
 
 fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
     // The namespace QueryTable request cannot represent approx_mode, search_effort,
-    // query_parallelism, use_rte, order_by or scan_in_order. RTE read routing lives
-    // only in `create_plan`, so a pushed-down query would return stale base-only data.
+    // query_parallelism, use_rte, order_by, scan_in_order or row addresses.
+    // RTE read routing lives only in `create_plan`, so a pushed-down query would
+    // return stale base-only data.
     // Dropping order_by changes the top-K rows, and dropping scan_in_order loses
     // the guarantee of manifest order.
     if subquery_filter::predicate(query.base().filter.as_ref()).is_some()
+        || query.requests_row_address()
         || query.base().use_rte.is_some()
         || query.base().has_take()
         || query.base().scan_in_order == Some(true)
@@ -287,6 +294,7 @@ pub async fn create_plan(
             .await;
     }
 
+    let with_row_address = query.requests_row_address();
     let query = match query {
         AnyQuery::VectorQuery(query) => query,
         AnyQuery::Query(query) => VectorQueryRequest::from_plain_query(query),
@@ -319,6 +327,11 @@ pub async fn create_plan(
         None => has_spec,
     };
     if use_rte {
+        if with_row_address {
+            return Err(Error::NotSupported {
+                message: "with_row_address() requires a base-table scan. Use use_rte(false) to read only the base table.".into(),
+            });
+        }
         if subquery_filter::predicate(query.base.filter.as_ref()).is_some() {
             return Err(Error::NotSupported {
                 message: "SQL subquery filters require a base table scan. Use use_rte(false) to search the base table.".into(),
@@ -494,6 +507,9 @@ pub async fn create_plan(
 
     if query.base.with_row_id {
         scanner.with_row_id();
+    }
+    if with_row_address {
+        scanner.with_row_address();
     }
 
     if options.max_batch_length > 0 {

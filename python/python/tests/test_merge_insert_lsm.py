@@ -305,6 +305,24 @@ def test_lsm_read_unsupported_shape_errors_without_use_rte_false(tmp_path):
     assert sorted(base["id"].to_pylist()) == [1, 2, 3]
 
 
+def test_lsm_row_address_requires_base_scan(tmp_path):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("t", _reader([1, 2, 3]))
+    table.set_unenforced_primary_key("id")
+    table.enable_rte(RTEWriteSpec.unsharded())
+    _lsm_upsert(table, [4])
+
+    query = table.search().with_row_address()
+    with pytest.raises(
+        NotImplementedError, match=r"with_row_address.*use_rte\(false\)"
+    ):
+        query.to_arrow()
+
+    base = query.use_rte(False).select(["id"]).to_arrow().sort_by("id")
+    assert base["id"].to_pylist() == [1, 2, 3]
+    assert base["_rowaddr"].to_pylist() == [0, 1, 2]
+
+
 @pytest.mark.asyncio
 async def test_async_lsm_read(tmp_path):
     db = await lancedb.connect_async(
