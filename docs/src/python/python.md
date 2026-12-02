@@ -918,8 +918,10 @@ context manager to cancel an unfinished read.
 Embedded scalar queries and supported row-level lexical queries can request counts.
 A requested count on an unsupported plan raises
 `lancedb.exceptions.UnsupportedMetadata` before yielding batches. The rich terminal
-also raises this error for scanner-only `with_fragments()`, `fragment_ids()` and
-`with_row_address(True)`. Before EOF, `metadata()` raises `MetadataPending`.
+supports `with_row_address()` on plain Embedded scans. Each returned row's
+`_rowaddr` identifies its physical fragment and offset in the query snapshot.
+`with_fragments()` and `fragment_ids()` raise `UnsupportedMetadata`.
+Before EOF, `metadata()` raises `MetadataPending`.
 An early close raises `MetadataCancelled` on subsequent access. Stream failures
 retain the underlying exception, including its request ID when supplied. An
 explicit count can still take time or fail after the final data batch. For

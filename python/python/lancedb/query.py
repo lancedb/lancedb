@@ -7,6 +7,7 @@ import asyncio
 import math
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
+from copy import copy
 from datetime import timedelta
 from enum import Enum
 from typing import (
@@ -318,6 +319,17 @@ def _result_tracking(value: bool | int, table: Any) -> tuple[bool, int | None]:
         # Blob projection preparation may fetch the schema over HTTP.
         raise UnsupportedMetadata("total_hits is unavailable on LanceDB Enterprise")
     return track, cap
+
+
+def _validate_result_scan(query: LanceQueryBuilder | AsyncQueryBase) -> None:
+    if query._fragments is not None or query._fragment_ids is not None:
+        raise UnsupportedMetadata("to_result does not support fragment selection")
+    if query._with_row_address and (
+        not isinstance(query, (LanceEmptyQueryBuilder, AsyncQuery))
+        or query._table is None
+        or _is_remote_query_table(query._table)
+    ):
+        raise UnsupportedMetadata("row addresses require a plain Embedded scan")
 
 
 def _query_needs_lance_scanner(builder: Any) -> bool:
@@ -1651,18 +1663,19 @@ class LanceQueryBuilder(ABC):
 
         track, _ = _result_tracking(track_total_hits, self._table)
 
-        if (
-            self._fragments is not None
-            or self._fragment_ids is not None
-            or self._with_row_address
-        ):
-            raise UnsupportedMetadata("to_result does not support scanner-only options")
+        _validate_result_scan(self)
+        if isinstance(self, LanceFtsQueryBuilder) and self._explicit_zero_limit:
+            # All result paths, including Python reranking and namespace pushdown,
+            # need the empty page. Keep legacy terminals on this builder reusable.
+            self = copy(self)
+            self._limit = 0
         table = self._table._table
         python_pushdown = (
             _should_push_down_query_table(
                 table._namespace_client, table._pushdown_operations
             )
             and not table._route_pushdown_to_rust
+            and not self._with_row_address
         )
         if (
             isinstance(self, LanceHybridQueryBuilder)
@@ -1696,10 +1709,7 @@ class LanceQueryBuilder(ABC):
             return QueryResult(reader)
         if isinstance(self, LanceFtsQueryBuilder):
             self._table._ensure_no_legacy_fts_index()
-        request = self.to_query_object()
-        if isinstance(self, LanceFtsQueryBuilder) and self._explicit_zero_limit:
-            request.limit = 0
-        query = table._sync_query_to_async(request)
+        query = table._sync_query_to_async(self.to_query_object())
         return QueryResult(LOOP.run(query.to_result(track_total_hits=track_total_hits)))
 
     @abstractmethod
@@ -4584,12 +4594,7 @@ class AsyncQueryBase(object):
         exposes `r.batches` and the nonblocking accessor `r.metadata()`.
         """
         track, cap = _result_tracking(track_total_hits, self._table)
-        if (
-            self._fragments is not None
-            or self._fragment_ids is not None
-            or self._with_row_address
-        ):
-            raise UnsupportedMetadata("to_result does not support scanner-only options")
+        _validate_result_scan(self)
         if (
             isinstance(self, AsyncHybridQuery)
             or getattr(self, "_reranker", None) is not None

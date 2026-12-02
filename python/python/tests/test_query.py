@@ -3693,6 +3693,114 @@ def test_query_result_sync_fts_empty_page(tmp_db):
         assert result.metadata().total_hits == TotalHits(2, "eq")
 
 
+def test_query_result_sync_reranked_fts_empty_page(tmp_db):
+    from lancedb.exceptions import UnsupportedMetadata
+
+    table = _fragment_query_table(tmp_db, "result_fts_empty_reranked")
+    table.create_index("text", config=FTS(with_position=False))
+    ranker = RRFReranker()
+    query = table.search("one two", query_type="fts").select(["id"]).rerank(ranker)
+    query.limit(0)
+    with mock.patch.object(ranker, "rerank_fts", wraps=ranker.rerank_fts) as rerank:
+        with query.to_result() as empty:
+            assert sum(batch.num_rows for batch in empty) == 0
+            assert empty.metadata().total_hits is None
+        rerank.assert_called_once()
+        candidates = rerank.call_args.args[1]
+        assert candidates.num_rows == 0
+        assert {"id", "_score"} <= set(candidates.column_names)
+        with pytest.raises(UnsupportedMetadata):
+            query.to_result(track_total_hits=True)
+        rerank.assert_called_once()
+
+    # The legacy FTS terminal on the same builder still treats zero as unset.
+    legacy = query.to_arrow()
+    assert sorted(legacy["id"].to_pylist()) == [1, 2]
+    assert "_relevance_score" in legacy.column_names
+
+
+def test_query_result_sync_namespace_fts_empty_page(tmp_db, monkeypatch):
+    from lancedb.exceptions import UnsupportedMetadata
+
+    table = _fragment_query_table(tmp_db, "result_namespace_fts")
+    query = table.search("one", query_type="fts").limit(0)
+    monkeypatch.setattr(table._table, "_namespace_client", object())
+    monkeypatch.setattr(table._table, "_pushdown_operations", {"QueryTable"})
+    monkeypatch.setattr(table._table, "_route_pushdown_to_rust", False)
+    requests = []
+    data = pa.table({"id": [1]})
+
+    def execute(request, **kwargs):
+        requests.append(request.limit)
+        return data.slice(0, request.limit).to_reader()
+
+    monkeypatch.setattr(table, "_execute_query", execute)
+    with query.to_result() as empty:
+        assert sum(batch.num_rows for batch in empty) == 0
+        assert empty.metadata().total_hits is None
+    with pytest.raises(UnsupportedMetadata):
+        query.to_result(track_total_hits=True)
+    assert requests == [0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_api", [False, True], ids=["sync", "async"])
+async def test_query_result_plain_scan_row_address(tmp_path, async_api):
+    from lancedb.exceptions import UnsupportedMetadata
+    from lancedb.query_result import TotalHits
+
+    data = _fragment_query_data()
+    options = {"new_table_enable_stable_row_ids": "true"}
+    if async_api:
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.create_table("rows", data.slice(0, 2), storage_options=options)
+        await table.add(data.slice(2))
+        query = table.query()
+    else:
+        db = lancedb.connect(tmp_path)
+        table = db.create_table("rows", data.slice(0, 2), storage_options=options)
+        table.add(data.slice(2))
+        query = table.search()
+    query = (
+        query.where("id >= 2")
+        .select(["id"])
+        .scan_in_order()
+        .with_row_address()
+        .offset(1)
+        .limit(1)
+    )
+    for tracking, hits in [
+        (False, None),
+        (True, TotalHits(3, "eq")),
+        (2, TotalHits(2, "gte")),
+    ]:
+        if async_api:
+            async with await query.to_result(track_total_hits=tracking) as result:
+                batches = [batch async for batch in result]
+        else:
+            with query.to_result(track_total_hits=tracking) as result:
+                batches = list(result)
+        rows = pa.Table.from_batches(batches)
+        assert rows.to_pylist() == [{"id": 3, "_rowaddr": 1 << 32}]
+        assert rows["_rowaddr"].type == pa.uint64()
+        assert result.metadata().total_hits == hits
+
+    if async_api:
+        ranked = table.query().nearest_to([0.0, 0.0]).with_row_address()
+        with pytest.raises(UnsupportedMetadata):
+            await ranked.to_result()
+    else:
+        ranked = table.search([0.0, 0.0]).with_row_address()
+        with pytest.raises(UnsupportedMetadata):
+            ranked.to_result()
+    restricted = query.fragment_ids([0])
+    with pytest.raises(UnsupportedMetadata):
+        if async_api:
+            await restricted.to_result()
+        else:
+            restricted.to_result()
+
+
 def test_query_result_off_preserves_pull_reader(tmp_db, monkeypatch):
     from lancedb.exceptions import MetadataCancelled
 
