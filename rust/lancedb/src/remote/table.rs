@@ -21,6 +21,8 @@ use super::db::ServerVersion;
 use super::sql::SqlClient;
 use super::{ARROW_FILE_CONTENT_TYPE, ARROW_STREAM_CONTENT_TYPE, extract_job_id};
 use crate::blob::BlobFile;
+#[cfg(test)]
+use crate::data::scannable::RecordBatchReaderScannable;
 use crate::data::scannable::{PeekedScannable, Scannable, estimate_write_partitions};
 use crate::error::{HttpErrorSource, RemoteErrorMetadata};
 use crate::expr::expr_to_sql_string;
@@ -68,7 +70,9 @@ use crate::{
         merge::MergeInsertBuilder,
     },
 };
-use arrow_array::{LargeBinaryArray, RecordBatch, RecordBatchReader};
+#[cfg(test)]
+use arrow_array::RecordBatchReader;
+use arrow_array::{LargeBinaryArray, RecordBatch};
 use arrow_ipc::reader::FileReader;
 use arrow_schema::{DataType, SchemaRef};
 use async_trait::async_trait;
@@ -4040,7 +4044,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
     async fn merge_insert(
         &self,
         mut params: MergeInsertBuilder,
-        new_data: Box<dyn RecordBatchReader + Send>,
+        mut new_data: Box<dyn Scannable>,
     ) -> Result<MergeResult> {
         params.canonicalize_filters()?;
         self.check_mutable().await?;
@@ -4063,8 +4067,8 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         // loop can re-execute the plan (and re-stream the body) on each retry.
         // This mirrors the old `send_streaming(with_retry=true)` path, which
         // likewise buffered the reader to support retries.
-        let schema = RecordBatchReader::schema(new_data.as_ref());
-        let mut batches = new_data.collect::<std::result::Result<Vec<_>, _>>()?;
+        let schema = new_data.schema();
+        let mut batches = new_data.scan_as_stream().try_collect::<Vec<_>>().await?;
         // An empty reader still carries a schema. Keep it in an empty batch so
         // the buffered source remains scannable and can be replayed on retries.
         if batches.is_empty() {
@@ -6614,7 +6618,11 @@ mod tests {
 
         let mut merge = table.merge_insert(&["some_col"]);
         merge.when_matched_update_all(Some(r#"target."A" > 0"#.into()));
-        let result = table.base_table().merge_insert(merge, data).await.unwrap();
+        let result = table
+            .base_table()
+            .merge_insert(merge, Box::new(RecordBatchReaderScannable::new(data)))
+            .await
+            .unwrap();
 
         assert_eq!(result.version, if old_server { 0 } else { 43 });
         if !old_server {
@@ -6840,7 +6848,11 @@ mod tests {
         let mut merge = table.merge_insert(&["shard_key", "id"]);
         merge.when_matched_update_all(None);
         merge.when_not_matched_insert_all();
-        let result = table.base_table().merge_insert(merge, data).await.unwrap();
+        let result = table
+            .base_table()
+            .merge_insert(merge, Box::new(RecordBatchReaderScannable::new(data)))
+            .await
+            .unwrap();
 
         assert_eq!(result.num_inserted_rows, 3);
     }
@@ -6864,7 +6876,7 @@ mod tests {
         let merge = table.merge_insert(&["id", "id"]);
         let err = table
             .base_table()
-            .merge_insert(merge, data)
+            .merge_insert(merge, Box::new(RecordBatchReaderScannable::new(data)))
             .await
             .unwrap_err();
         assert!(

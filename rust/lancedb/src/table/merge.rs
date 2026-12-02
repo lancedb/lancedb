@@ -5,21 +5,200 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow_array::RecordBatchReader;
+use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Fields};
-use futures::future::Either;
-use futures::{FutureExt, TryFutureExt};
+use datafusion_catalog::TableProvider;
+use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
+use futures::{StreamExt, TryStreamExt};
 use lance::dataset::{
     MergeInsertBuilder as LanceMergeInsertBuilder, WhenMatched, WhenNotMatchedBySource,
 };
+use lance_datafusion::spill::spilling_table_provider_with_job_disk_manager;
 use lance_datafusion::utils::StreamingWriteSource;
 use serde::{Deserialize, Serialize};
 
+use crate::data::scannable::{IntoScannable, Scannable};
 use crate::error::{Error, Result};
 
 use super::{BaseTable, NativeTable};
 
 pub(crate) mod lsm;
+
+pub const DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES: usize = 64 * 1024 * 1024;
+
+enum PreparedMergeSource {
+    Provider(Arc<dyn TableProvider>),
+    Batches(Vec<RecordBatch>),
+    Spill(Arc<dyn TableProvider>),
+}
+
+#[derive(Debug)]
+struct MergeCastProvider {
+    inner: Arc<dyn TableProvider>,
+    table_schema: arrow_schema::SchemaRef,
+    output_schema: arrow_schema::SchemaRef,
+}
+
+impl MergeCastProvider {
+    fn try_new(
+        inner: Arc<dyn TableProvider>,
+        table_schema: arrow_schema::SchemaRef,
+    ) -> Result<Self> {
+        let source_schema = inner.schema();
+        validate_merge_source_fields(source_schema.fields(), table_schema.fields(), "")?;
+        let empty = Arc::new(datafusion_physical_plan::empty::EmptyExec::new(
+            source_schema,
+        ));
+        let output_schema =
+            super::datafusion::cast::cast_to_table_schema(empty, &table_schema)?.schema();
+        Ok(Self {
+            inner,
+            table_schema,
+            output_schema,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl TableProvider for MergeCastProvider {
+    fn schema(&self) -> arrow_schema::SchemaRef {
+        self.output_schema.clone()
+    }
+
+    fn table_type(&self) -> datafusion_expr::TableType {
+        self.inner.table_type()
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn datafusion_catalog::Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[datafusion_expr::Expr],
+        limit: Option<usize>,
+    ) -> datafusion_common::Result<Arc<dyn datafusion_physical_plan::ExecutionPlan>> {
+        let plan = self.inner.scan(state, None, filters, limit).await?;
+        let plan = super::datafusion::cast::cast_to_table_schema(plan, &self.table_schema)
+            .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
+        if let Some(proj) = projection {
+            let plan_schema = plan.schema();
+            let exprs: Vec<_> = proj
+                .iter()
+                .map(|&idx| {
+                    let field = plan_schema.field(idx);
+                    (
+                        Arc::new(datafusion_physical_plan::expressions::Column::new(
+                            field.name(),
+                            idx,
+                        ))
+                            as Arc<dyn datafusion_physical_expr::PhysicalExpr>,
+                        field.name().clone(),
+                    )
+                })
+                .collect();
+            Ok(Arc::new(
+                datafusion_physical_plan::projection::ProjectionExec::try_new(exprs, plan)?,
+            ))
+        } else {
+            Ok(plan)
+        }
+    }
+}
+
+fn wrap_prepared_source_with_cast(
+    prepared: PreparedMergeSource,
+    table_schema: arrow_schema::SchemaRef,
+) -> Result<PreparedMergeSource> {
+    match prepared {
+        PreparedMergeSource::Provider(provider) => Ok(PreparedMergeSource::Provider(Arc::new(
+            MergeCastProvider::try_new(provider, table_schema)?,
+        ))),
+        PreparedMergeSource::Batches(batches) => {
+            let provider = Arc::new(super::datafusion::scannable_exec::ScannableProvider::new(
+                Box::new(batches),
+            ));
+            Ok(PreparedMergeSource::Provider(Arc::new(
+                MergeCastProvider::try_new(provider, table_schema)?,
+            )))
+        }
+        PreparedMergeSource::Spill(provider) => Ok(PreparedMergeSource::Spill(Arc::new(
+            MergeCastProvider::try_new(provider, table_schema)?,
+        ))),
+    }
+}
+
+async fn prepare_merge_source(
+    mut source: Box<dyn Scannable>,
+    threshold_bytes: usize,
+) -> Result<PreparedMergeSource> {
+    if source.rescannable() {
+        return Ok(PreparedMergeSource::Provider(Arc::new(
+            super::datafusion::scannable_exec::ScannableProvider::new(source),
+        )));
+    }
+
+    let schema = source.schema();
+    let mut stream = source.scan_as_stream();
+    let mut prefix = Vec::new();
+    let mut bytes = 0usize;
+    let mut prefix_rows = 0usize;
+    while let Some(batch) = stream.try_next().await? {
+        bytes = bytes.saturating_add(batch.get_array_memory_size());
+        prefix_rows = prefix_rows.saturating_add(batch.num_rows());
+        prefix.push(batch);
+        if bytes > threshold_bytes {
+            let remaining = stream.map(|batch| {
+                batch.map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))
+            });
+            let chained = futures::stream::iter(
+                prefix
+                    .into_iter()
+                    .map(|batch| Ok::<RecordBatch, datafusion_common::DataFusionError>(batch)),
+            )
+            .chain(remaining);
+            let source = Box::pin(RecordBatchStreamAdapter::new(schema.clone(), chained));
+            let ctx = datafusion::execution::context::SessionContext::new();
+            let provider = spilling_table_provider_with_job_disk_manager(
+                source,
+                0,
+                ctx.runtime_env().disk_manager.clone(),
+            )
+            .await
+            .map_err(Error::from)?;
+            let provider = Arc::new(
+                super::datafusion::scannable_exec::InexactRowCountProvider::new(
+                    provider,
+                    prefix_rows,
+                ),
+            );
+            return Ok(PreparedMergeSource::Spill(provider));
+        }
+    }
+    let mut batches = prefix;
+    if batches.is_empty() {
+        // Lance's batch provider needs a schema-bearing batch for an empty source.
+        batches.push(RecordBatch::new_empty(schema));
+    }
+    Ok(PreparedMergeSource::Batches(batches))
+}
+
+async fn execute_prepared_merge_source(
+    job: lance::dataset::MergeInsertJob,
+    prepared: PreparedMergeSource,
+    native_conflict_retries_enabled: bool,
+) -> lance::Result<(Arc<lance::Dataset>, lance::dataset::MergeStats)> {
+    match prepared {
+        PreparedMergeSource::Provider(provider) => job.execute_provider(provider).await,
+        PreparedMergeSource::Batches(batches) => job.execute_batches(batches).await,
+        PreparedMergeSource::Spill(provider) => {
+            if native_conflict_retries_enabled {
+                job.execute_provider(provider).await
+            } else {
+                let stream = lance_datafusion::exec::provider_to_stream(provider).await?;
+                job.execute(stream).await
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct MergeResult {
@@ -79,6 +258,7 @@ pub struct MergeInsertBuilder {
     pub(crate) use_index: bool,
     pub(crate) use_rte: Option<bool>,
     pub(crate) validate_single_shard: bool,
+    pub(crate) source_collect_threshold_bytes: usize,
 }
 
 impl MergeInsertBuilder {
@@ -96,7 +276,13 @@ impl MergeInsertBuilder {
             use_index: true,
             use_rte: None,
             validate_single_shard: true,
+            source_collect_threshold_bytes: DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
         }
+    }
+
+    pub(super) fn with_default_source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
+        self.source_collect_threshold_bytes = bytes;
+        self
     }
 
     /// Override the remote transport retry budget for this operation. `0`
@@ -245,16 +431,22 @@ impl MergeInsertBuilder {
         self
     }
 
+    /// Override the non-rescannable merge source collection threshold.
+    pub fn source_collect_threshold_bytes(&mut self, bytes: usize) -> &mut Self {
+        self.source_collect_threshold_bytes = bytes;
+        self
+    }
+
     /// Executes the merge insert operation
     ///
     /// Returns version and statistics about the merge operation including the number of rows
     /// inserted, updated, and deleted.
-    pub async fn execute(
-        mut self,
-        new_data: Box<dyn RecordBatchReader + Send>,
-    ) -> Result<MergeResult> {
+    pub async fn execute(mut self, new_data: impl IntoScannable) -> Result<MergeResult> {
         self.canonicalize_filters()?;
-        self.table.clone().merge_insert(self, new_data).await
+        self.table
+            .clone()
+            .merge_insert(self, new_data.into_scannable())
+            .await
     }
 
     pub(crate) fn canonicalize_filters(&mut self) -> Result<()> {
@@ -365,7 +557,7 @@ fn validate_merge_source_type(input: &DataType, target: &DataType, path: &str) -
 pub(crate) async fn execute_merge_insert(
     table: &NativeTable,
     mut params: MergeInsertBuilder,
-    new_data: Box<dyn RecordBatchReader + Send>,
+    new_data: Box<dyn Scannable>,
 ) -> Result<MergeResult> {
     params.canonicalize_filters()?;
     let schema = table.schema().await?;
@@ -374,29 +566,27 @@ pub(crate) async fn execute_merge_insert(
         schema.as_ref(),
         matched_columns.iter().map(String::as_str),
     )?;
-    // Normalize blob layouts and JSON extension metadata just as on append.
-    // Keep arrow.json text labelled until Lance encodes it as JSONB.
-    let source = if crate::blob::has_blob_columns(&schema)
-        || schema
-            .fields()
-            .iter()
-            .any(|field| lance_arrow::json::has_json_fields(field))
-    {
-        validate_merge_source_fields(new_data.schema().fields(), schema.fields(), "")?;
-        let plan = Arc::new(super::datafusion::scannable_exec::ScannableExec::new(
-            Box::new(new_data),
-            None,
-        ));
-        let plan = super::datafusion::cast::cast_to_table_schema(plan, &schema)?;
-        datafusion_physical_plan::execute_stream(
-            plan,
-            Arc::new(datafusion_execution::TaskContext::default()),
-        )?
-    } else {
-        new_data.into_stream()
-    };
     match lsm::lsm_dispatch_decision(table, &params).await? {
         lsm::LsmDispatch::Lsm(plan) => {
+            // Preserve the existing LSM source preprocessing and execution path.
+            let source = if crate::blob::has_blob_columns(&schema)
+                || schema
+                    .fields()
+                    .iter()
+                    .any(|field| lance_arrow::json::has_json_fields(field))
+            {
+                validate_merge_source_fields(new_data.schema().fields(), schema.fields(), "")?;
+                let plan = Arc::new(super::datafusion::scannable_exec::ScannableExec::new(
+                    new_data, None,
+                ));
+                let plan = super::datafusion::cast::cast_to_table_schema(plan, &schema)?;
+                datafusion_physical_plan::execute_stream(
+                    plan,
+                    Arc::new(datafusion_execution::TaskContext::default()),
+                )?
+            } else {
+                new_data.into_stream()
+            };
             let future =
                 lsm::execute_lsm_merge_insert(table, plan, params.validate_single_shard, source);
             return match params.timeout {
@@ -412,8 +602,23 @@ pub(crate) async fn execute_merge_insert(
         lsm::LsmDispatch::Standard => {}
     }
 
+    let source_schema = new_data.schema();
+    let needs_cast = crate::blob::has_blob_columns(&schema)
+        || schema
+            .fields()
+            .iter()
+            .any(|field| lance_arrow::json::has_json_fields(field));
+    if needs_cast {
+        validate_merge_source_fields(source_schema.fields(), schema.fields(), "")?;
+    }
+    let prepared = prepare_merge_source(new_data, params.source_collect_threshold_bytes).await?;
+    let prepared = if needs_cast {
+        wrap_prepared_source_with_cast(prepared, schema.clone())?
+    } else {
+        prepared
+    };
+
     let dataset = table.dataset.get().await?;
-    let source_schema = source.schema();
     let on = params.on.clone();
     let mut builder = LanceMergeInsertBuilder::try_new(dataset.clone(), params.on)?;
     match (
@@ -448,20 +653,32 @@ pub(crate) async fn execute_merge_insert(
     }
     builder.use_index(params.use_index);
 
-    let future = if let Some(timeout) = params.timeout {
-        let future = builder.retry_timeout(timeout).try_build()?.execute(source);
-        Either::Left(tokio::time::timeout(timeout, future).map(|res| match res {
-            Ok(Ok((new_dataset, stats))) => Ok((new_dataset, stats)),
-            Ok(Err(e)) => Err(e.into()),
-            Err(_) => Err(Error::Runtime {
-                message: "merge insert timed out".to_string(),
-            }),
-        }))
+    let mut job = builder;
+    if let Some(timeout) = params.timeout {
+        job.retry_timeout(timeout);
+    }
+    // `params.retries` only configures remote HTTP transport retries; native
+    // Lance conflict retries are governed by the Lance builder's conflict retry
+    // budget and `retry_timeout`.
+    let native_conflict_retries_enabled =
+        !matches!(params.timeout, Some(timeout) if timeout.is_zero());
+    if !native_conflict_retries_enabled {
+        job.conflict_retries(0);
+    }
+    let job = job.try_build()?;
+    let execute = execute_prepared_merge_source(job, prepared, native_conflict_retries_enabled);
+    let (new_dataset, stats) = if let Some(timeout) = params.timeout {
+        match tokio::time::timeout(timeout, execute).await {
+            Ok(result) => result.map_err(Error::from)?,
+            Err(_) => {
+                return Err(Error::Runtime {
+                    message: "merge insert timed out".to_string(),
+                });
+            }
+        }
     } else {
-        let job = builder.try_build()?;
-        Either::Right(job.execute(source).map_err(|e| e.into()))
+        execute.await.map_err(Error::from)?
     };
-    let (new_dataset, stats) = future.await?;
     let mut new_dataset = new_dataset.as_ref().clone();
     if let Err(error) = super::freshness::preserve_function_freshness(
         &mut new_dataset,
@@ -498,6 +715,7 @@ mod tests {
     use std::sync::Arc;
 
     use crate::connect;
+    use crate::query::ExecutableQuery;
 
     #[rstest::rstest]
     #[case(None)]
@@ -1059,6 +1277,519 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn connection_source_collect_threshold_defaults_and_propagates() {
+        assert_eq!(
+            super::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
+            64 * 1024 * 1024
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+
+        let default_conn = connect(uri).execute().await.unwrap();
+        assert_eq!(
+            default_conn.source_collect_threshold_bytes(),
+            64 * 1024 * 1024
+        );
+        let default_table = default_conn
+            .create_empty_table("default_tbl", schema.clone())
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(
+            default_table.source_collect_threshold_bytes(),
+            64 * 1024 * 1024
+        );
+        assert_eq!(
+            default_table
+                .merge_insert(&["id"])
+                .source_collect_threshold_bytes,
+            64 * 1024 * 1024
+        );
+
+        let custom_conn = connect(uri)
+            .source_collect_threshold_bytes(1024)
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(custom_conn.source_collect_threshold_bytes(), 1024);
+
+        let created = custom_conn
+            .create_empty_table("custom_tbl", schema)
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(created.source_collect_threshold_bytes(), 1024);
+        assert_eq!(
+            created.merge_insert(&["id"]).source_collect_threshold_bytes,
+            1024
+        );
+
+        let opened = custom_conn
+            .open_table("custom_tbl")
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(opened.source_collect_threshold_bytes(), 1024);
+        assert_eq!(
+            opened.merge_insert(&["id"]).source_collect_threshold_bytes,
+            1024
+        );
+
+        let branched = opened.create_branch("exp", 1).await.unwrap();
+        assert_eq!(branched.source_collect_threshold_bytes(), 1024);
+        let checked_out = opened.checkout_branch("exp", None).await.unwrap();
+        assert_eq!(checked_out.source_collect_threshold_bytes(), 1024);
+
+        let mut builder = opened.merge_insert(&["id"]);
+        builder.source_collect_threshold_bytes(256);
+        assert_eq!(builder.source_collect_threshold_bytes, 256);
+    }
+
+    #[tokio::test]
+    async fn prepare_merge_source_spill_reports_inexact_prefix_statistics_and_replays_all_batches()
+    {
+        use datafusion::execution::context::SessionContext;
+        use datafusion_common::stats::Precision;
+        use datafusion_physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+        use futures::TryStreamExt;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let b1 = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![1, 2]))])
+            .unwrap();
+        let b2 = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![3, 4, 5]))],
+        )
+        .unwrap();
+        let b3 = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![6, 7, 8, 9]))],
+        )
+        .unwrap();
+
+        let threshold = b1.get_array_memory_size();
+        let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            vec![Ok(b1), Ok(b2), Ok(b3)],
+            schema.clone(),
+        ));
+        let prepared = super::prepare_merge_source(Box::new(reader), threshold)
+            .await
+            .unwrap();
+
+        let provider = match prepared {
+            super::PreparedMergeSource::Spill(provider) => provider,
+            _ => panic!("expected PreparedMergeSource::Spill"),
+        };
+
+        let ctx = SessionContext::new();
+        for _ in 0..2 {
+            let plan = provider.scan(&ctx.state(), None, &[], None).await.unwrap();
+            assert_eq!(plan.schema(), schema);
+            let stats = StatisticsContext::new()
+                .compute(&*plan, &StatisticsArgs::new())
+                .unwrap();
+            assert_eq!(stats.num_rows, Precision::Inexact(5));
+
+            let batches: Vec<_> = plan
+                .execute(0, ctx.task_ctx())
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let ids: Vec<i32> = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch["id"]
+                        .as_any()
+                        .downcast_ref::<Int32Array>()
+                        .unwrap()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            assert_eq!(ids, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        }
+    }
+
+    #[rstest::rstest]
+    #[case(true)]
+    #[case(false)]
+    #[tokio::test]
+    async fn spill_merge_insert_succeeds_with_native_conflict_retries_enabled_and_disabled(
+        #[case] native_conflict_retries_enabled: bool,
+    ) {
+        use futures::TryStreamExt;
+        use lance::dataset::{MergeInsertBuilder as LanceMergeInsertBuilder, WhenMatched};
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("val", DataType::Int32, false),
+        ]));
+        let initial = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int32Array::from(vec![10, 20])),
+            ],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("spill_modes", initial)
+            .execute()
+            .await
+            .unwrap();
+        let native = table.as_native().unwrap();
+        let dataset = native.dataset.get().await.unwrap();
+
+        let b1 = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![2, 3])),
+                Arc::new(Int32Array::from(vec![200, 300])),
+            ],
+        )
+        .unwrap();
+        let b2 = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![4])),
+                Arc::new(Int32Array::from(vec![400])),
+            ],
+        )
+        .unwrap();
+        let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            vec![Ok(b1), Ok(b2)],
+            schema.clone(),
+        ));
+
+        let prepared = super::prepare_merge_source(Box::new(reader), 1)
+            .await
+            .unwrap();
+        assert!(matches!(prepared, super::PreparedMergeSource::Spill(_)));
+
+        let mut builder =
+            LanceMergeInsertBuilder::try_new(dataset, vec!["id".to_string()]).unwrap();
+        builder
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(lance::dataset::WhenNotMatched::InsertAll);
+        if !native_conflict_retries_enabled {
+            builder.conflict_retries(0);
+        }
+        let job = builder.try_build().unwrap();
+
+        let (new_dataset, stats) =
+            super::execute_prepared_merge_source(job, prepared, native_conflict_retries_enabled)
+                .await
+                .unwrap();
+        assert_eq!(stats.num_updated_rows, 1);
+        assert_eq!(stats.num_inserted_rows, 2);
+        native.dataset.update(new_dataset.as_ref().clone());
+
+        let rows: Vec<_> = table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let total_rows: usize = rows.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total_rows, 4);
+    }
+
+    #[tokio::test]
+    async fn merge_insert_spill_respects_retries_zero_without_disabling_native_execution() {
+        use futures::TryStreamExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .source_collect_threshold_bytes(1)
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("val", DataType::Int32, false),
+        ]));
+        let initial = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(Int32Array::from(vec![10])),
+            ],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("spill_retries_zero", initial)
+            .execute()
+            .await
+            .unwrap();
+
+        let b1 = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int32Array::from(vec![100, 200])),
+            ],
+        )
+        .unwrap();
+        let reader: Box<dyn RecordBatchReader + Send> =
+            Box::new(RecordBatchIterator::new(vec![Ok(b1)], schema));
+
+        let mut merge = table.merge_insert(&["id"]);
+        // Remote HTTP transport retries=0 must not break native spill execution.
+        merge
+            .retries(0)
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let result = merge.execute(reader).await.unwrap();
+        assert_eq!(result.num_updated_rows, 1);
+        assert_eq!(result.num_inserted_rows, 1);
+
+        let rows: Vec<_> = table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let total_rows: usize = rows.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total_rows, 2);
+    }
+
+    #[tokio::test]
+    async fn merge_cast_provider_casts_on_every_scan_and_preserves_stats_and_schema() {
+        use datafusion::execution::context::SessionContext;
+        use datafusion_catalog::TableProvider;
+        use datafusion_common::stats::Precision;
+        use datafusion_physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+        use futures::TryStreamExt;
+
+        let table_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            lance_arrow::json::json_field("payload", true),
+        ]));
+        let source_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("payload", DataType::Utf8, true),
+        ]));
+
+        let b1 = RecordBatch::try_new(
+            source_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec![r#"{"a":1}"#, r#"{"a":2}"#])),
+            ],
+        )
+        .unwrap();
+        let b2 = RecordBatch::try_new(
+            source_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![3])),
+                Arc::new(StringArray::from(vec![r#"{"a":3}"#])),
+            ],
+        )
+        .unwrap();
+
+        let ctx = SessionContext::new();
+
+        // 1. ScannableProvider (Exact stats + repeated scans)
+        let rescannable = Arc::new(
+            crate::table::datafusion::scannable_exec::ScannableProvider::new(Box::new(vec![
+                b1.clone(),
+                b2.clone(),
+            ])),
+        );
+        let cast_provider =
+            super::MergeCastProvider::try_new(rescannable, table_schema.clone()).unwrap();
+        assert!(lance_arrow::json::is_arrow_json_field(
+            cast_provider.schema().field_with_name("payload").unwrap()
+        ));
+        for _ in 0..2 {
+            let plan = cast_provider
+                .scan(&ctx.state(), None, &[], None)
+                .await
+                .unwrap();
+            assert_eq!(plan.schema(), cast_provider.schema());
+            let stats = StatisticsContext::new()
+                .compute(&*plan, &StatisticsArgs::new())
+                .unwrap();
+            assert_eq!(stats.num_rows, Precision::Exact(3));
+            let rows: Vec<_> = plan
+                .execute(0, ctx.task_ctx())
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let total: usize = rows.iter().map(|b| b.num_rows()).sum();
+            assert_eq!(total, 3);
+        }
+
+        // 2. Spill provider wrapped with InexactRowCountProvider (Inexact stats + repeated scans)
+        let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            vec![Ok(b1.clone()), Ok(b2.clone())],
+            source_schema.clone(),
+        ));
+        let threshold = b1.get_array_memory_size().saturating_sub(1);
+        let prepared = super::prepare_merge_source(Box::new(reader), threshold)
+            .await
+            .unwrap();
+        let prepared =
+            super::wrap_prepared_source_with_cast(prepared, table_schema.clone()).unwrap();
+        let spill_provider = match prepared {
+            super::PreparedMergeSource::Spill(provider) => provider,
+            _ => panic!("expected PreparedMergeSource::Spill"),
+        };
+        for _ in 0..2 {
+            let plan = spill_provider
+                .scan(&ctx.state(), None, &[], None)
+                .await
+                .unwrap();
+            let stats = StatisticsContext::new()
+                .compute(&*plan, &StatisticsArgs::new())
+                .unwrap();
+            assert_eq!(stats.num_rows, Precision::Inexact(2));
+            let rows: Vec<_> = plan
+                .execute(0, ctx.task_ctx())
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let total: usize = rows.iter().map(|b| b.num_rows()).sum();
+            assert_eq!(total, 3);
+        }
+
+        // 3. Empty source (Exact(0) + schema preserved)
+        let empty_reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            Vec::<std::result::Result<RecordBatch, arrow_schema::ArrowError>>::new(),
+            source_schema,
+        ));
+        let empty_prepared = super::prepare_merge_source(Box::new(empty_reader), 1024)
+            .await
+            .unwrap();
+        let empty_prepared =
+            super::wrap_prepared_source_with_cast(empty_prepared, table_schema).unwrap();
+        let empty_provider = match empty_prepared {
+            super::PreparedMergeSource::Provider(provider) => provider,
+            _ => panic!("expected PreparedMergeSource::Provider"),
+        };
+        let empty_plan = empty_provider
+            .scan(&ctx.state(), None, &[], None)
+            .await
+            .unwrap();
+        let empty_stats = StatisticsContext::new()
+            .compute(&*empty_plan, &StatisticsArgs::new())
+            .unwrap();
+        assert_eq!(empty_stats.num_rows, Precision::Exact(0));
+    }
+
+    #[tokio::test]
+    async fn merge_insert_json_and_blob_end_to_end_rescannable_and_spill() {
+        use futures::TryStreamExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .source_collect_threshold_bytes(1)
+            .execute()
+            .await
+            .unwrap();
+        let table_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            lance_arrow::json::json_field("payload", true),
+            crate::blob::blob("raw", true),
+        ]));
+        let table = conn
+            .create_empty_table("json_blob_merge", table_schema)
+            .execute()
+            .await
+            .unwrap();
+
+        let source_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("payload", DataType::Utf8, true),
+            Field::new("raw", DataType::LargeBinary, true),
+        ]));
+
+        let b1 = RecordBatch::try_new(
+            source_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(StringArray::from(vec![r#"{"k":1}"#])),
+                Arc::new(arrow_array::LargeBinaryArray::from(vec![Some(
+                    b"hello".as_slice(),
+                )])),
+            ],
+        )
+        .unwrap();
+
+        // Rescannable source
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let res = merge.execute(vec![b1]).await.unwrap();
+        assert_eq!(res.num_inserted_rows, 1);
+
+        // Non-rescannable spill source (threshold=1 from connection)
+        let b2 = RecordBatch::try_new(
+            source_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec![r#"{"k":10}"#, r#"{"k":20}"#])),
+                Arc::new(arrow_array::LargeBinaryArray::from(vec![
+                    Some(b"updated".as_slice()),
+                    Some(b"world".as_slice()),
+                ])),
+            ],
+        )
+        .unwrap();
+        let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            vec![Ok(b2)],
+            source_schema.clone(),
+        ));
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let res = merge.execute(reader).await.unwrap();
+        assert_eq!(res.num_updated_rows, 1);
+        assert_eq!(res.num_inserted_rows, 1);
+
+        // Empty JSON/blob source
+        let empty_reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            Vec::<std::result::Result<RecordBatch, arrow_schema::ArrowError>>::new(),
+            source_schema,
+        ));
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let res = merge.execute(empty_reader).await.unwrap();
+        assert_eq!(res.num_inserted_rows, 0);
+        assert_eq!(res.num_updated_rows, 0);
+
+        let rows: Vec<_> = table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let total: usize = rows.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total, 2);
+    }
 }
 
 #[cfg(test)]
@@ -1073,6 +1804,7 @@ mod lsm_tests {
 
     use crate::connect;
     use crate::error::Error;
+    use crate::query::ExecutableQuery;
     use crate::table::{RTEWriteSpec, Table};
 
     /// A reader of `[id: Int64, value: Int64]` rows; `value` is `0..n`.
@@ -1450,7 +2182,7 @@ mod lsm_tests {
     // ---------------------------------------------------------------------
 
     use crate::arrow::SendableRecordBatchStream;
-    use crate::query::{ExecutableQuery, QueryBase};
+    use crate::query::QueryBase;
     use arrow::array::AsArray;
     use arrow::datatypes::Int64Type;
     use futures::TryStreamExt;
