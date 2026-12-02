@@ -2594,7 +2594,7 @@ class Table(ABC):
 
             - pandas.DataFrame
 
-            - pyarrow.Table or pyarrow.RecordBatch
+            - pyarrow.Table, pyarrow.RecordBatch, or pyarrow.RecordBatchReader
         mode: str
             The mode to use when writing the data. Valid values are
             "append" and "overwrite". Overwrite adopts explicitly declared blob
@@ -8545,7 +8545,7 @@ class AsyncTable:
 
             - pandas.DataFrame
 
-            - pyarrow.Table or pyarrow.RecordBatch
+            - pyarrow.Table, pyarrow.RecordBatch, or pyarrow.RecordBatchReader
         mode: str
             The mode to use when writing the data. Valid values are
             "append" and "overwrite". Overwrite adopts explicitly declared blob

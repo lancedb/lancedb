@@ -777,7 +777,7 @@ class RemoteTable(Table):
 
             - pandas.DataFrame
 
-            - pyarrow.Table or pyarrow.RecordBatch
+            - pyarrow.Table, pyarrow.RecordBatch, or pyarrow.RecordBatchReader
         mode: str
             The mode to use when writing the data. Valid values are
             "append" and "overwrite".
