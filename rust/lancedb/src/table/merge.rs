@@ -1874,25 +1874,23 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let budget = Duration::from_millis(180);
-        let deadline = Some(tokio::time::Instant::now() + budget);
+        let deadline = tokio::time::Instant::now() + budget;
         let prep_sleep = Duration::from_millis(100);
-        super::run_with_deadline(deadline, async move {
+        super::run_with_deadline(Some(deadline), async move {
             tokio::time::sleep(prep_sleep).await;
             Ok::<_, crate::Error>(())
         })
         .await
         .unwrap();
 
-        let remaining = deadline
-            .unwrap()
-            .saturating_duration_since(tokio::time::Instant::now());
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         assert!(
             remaining < Duration::from_millis(120),
             "remaining budget {remaining:?} should reflect elapsed preparation time"
         );
 
         let exec_start = Instant::now();
-        let err = super::run_with_deadline(deadline, async {
+        let err = super::run_with_deadline(Some(deadline), async {
             tokio::time::sleep(Duration::from_millis(150)).await;
             Ok::<_, crate::Error>(())
         })
