@@ -105,7 +105,6 @@ if TYPE_CHECKING:
 
     import lance
     import polars as pl
-    from .._lancedb import OptimizeStats
 
 
 def _deprecated_keyword(old_name: str, new_name: str):

@@ -4174,8 +4174,9 @@ class Table(ABC):
         retrain: bool, default False
             This parameter is no longer used and is deprecated.
         action: "rewrite_data", optional
-            Run only data compaction, retaining old versions and skipping the
-            separate index maintenance phase. Omit for Embedded's full cycle.
+            Run only data compaction, skipping explicit pruning and separate
+            index maintenance. Commits still honor configured automatic cleanup.
+            Omit for Embedded's full cycle.
             Cannot be combined with cleanup options. Enterprise always submits
             compaction only; use optimize_async() to retain its durable job.
         **options: Unpack[OptimizeOptions]
@@ -7288,8 +7289,9 @@ class LanceTable(Table):
         retrain: bool, default False
             This parameter is no longer used and is deprecated.
         action: "rewrite_data", optional
-            Run only data compaction, retaining old versions and skipping the
-            separate index maintenance phase. Omit for Embedded's full cycle.
+            Run only data compaction, skipping explicit pruning and separate
+            index maintenance. Commits still honor configured automatic cleanup.
+            Omit for Embedded's full cycle.
             Cannot be combined with cleanup options. Enterprise always submits
             compaction only; use optimize_async() to retain its durable job.
         **options: Unpack[OptimizeOptions]
@@ -11342,8 +11344,9 @@ class AsyncTable:
         retrain: bool, default False
             This parameter is no longer used and is deprecated.
         action: "rewrite_data", optional
-            Run only data compaction, retaining old versions and skipping the
-            separate index maintenance phase. Omit for Embedded's full cycle.
+            Run only data compaction, skipping explicit pruning and separate
+            index maintenance. Commits still honor configured automatic cleanup.
+            Omit for Embedded's full cycle.
             Cannot be combined with cleanup options. Enterprise always submits
             compaction only; use optimize_async() to retain its durable job.
         **options: Unpack[OptimizeOptions]

@@ -7030,7 +7030,16 @@ async def test_time_travel(mem_db_async: AsyncConnection):
         await table.restore()
 
 
-def test_sync_optimize(mem_db: DBConnection):
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"target_rows_per_fragment": 100},
+        {"compaction_options": {"target_rows_per_fragment": 100}},
+    ],
+    ids=["defaults", "flat", "legacy"],
+)
+def test_sync_optimize(mem_db: DBConnection, options):
     table = mem_db.create_table(
         "test",
         data=[
@@ -7045,7 +7054,11 @@ def test_sync_optimize(mem_db: DBConnection):
 
     table.add([{"vector": [2.0, 2.0], "item": "baz", "price": 30.0}])
     assert table.count_rows() == 3
-    opt_stats = table.optimize()
+    if "compaction_options" in options:
+        with pytest.warns(DeprecationWarning, match="compaction_options"):
+            opt_stats = table.optimize(**options)
+    else:
+        opt_stats = table.optimize(**options)
     assert opt_stats is not None
     assert opt_stats.compaction is not None
     assert opt_stats.prune is not None
@@ -7054,7 +7067,16 @@ def test_sync_optimize(mem_db: DBConnection):
 
 
 @pytest.mark.asyncio
-async def test_sync_optimize_in_async(mem_db: DBConnection):
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"target_rows_per_fragment": 100},
+        {"compaction_options": {"target_rows_per_fragment": 100}},
+    ],
+    ids=["defaults", "flat", "legacy"],
+)
+async def test_sync_optimize_in_async(mem_db: DBConnection, options):
     table = mem_db.create_table(
         "test",
         data=[
@@ -7069,7 +7091,11 @@ async def test_sync_optimize_in_async(mem_db: DBConnection):
 
     table.add([{"vector": [2.0, 2.0], "item": "baz", "price": 30.0}])
     assert table.count_rows() == 3
-    opt_stats = table.optimize()
+    if "compaction_options" in options:
+        with pytest.warns(DeprecationWarning, match="compaction_options"):
+            opt_stats = table.optimize(**options)
+    else:
+        opt_stats = table.optimize(**options)
     assert opt_stats is not None
     assert opt_stats.compaction is not None
     assert opt_stats.prune is not None
@@ -8277,4 +8303,39 @@ def test_compact_files_retains_options_not_exposed_by_python_optimize(
     with pytest.warns(DeprecationWarning):
         stats = table.compact_files(**{name: value})
     assert stats.fragments_removed == 2
+    assert table.count_rows() == 2
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"target_rows_per_fragment": 100},
+        {"compaction_options": {"target_rows_per_fragment": 100}},
+    ],
+    ids=["defaults", "flat", "legacy"],
+)
+def test_sync_optimize_returns_measured_compaction_stats(tmp_path, options):
+    table = lancedb.connect(tmp_path).create_table("measured", [{"id": 1}])
+    table.add([{"id": 2}])
+
+    def optimize():
+        if "compaction_options" in options:
+            with pytest.warns(DeprecationWarning, match="compaction_options"):
+                return table.optimize(**options)
+        return table.optimize(**options)
+
+    stats = optimize()
+    assert stats.compaction.fragments_removed == 2
+    assert stats.compaction.fragments_added == 1
+    assert stats.compaction.files_removed == 2
+    assert stats.compaction.files_added == 1
+    assert stats.prune.old_versions_removed == 0
+    assert table.count_rows() == 2
+
+    no_work = optimize()
+    assert no_work.compaction.fragments_removed == 0
+    assert no_work.compaction.fragments_added == 0
+    assert no_work.compaction.files_removed == 0
+    assert no_work.compaction.files_added == 0
     assert table.count_rows() == 2

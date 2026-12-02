@@ -563,7 +563,7 @@ pub enum OptimizeAction {
     /// # use lancedb::Table;
     /// # async fn optimize(table: &Table) -> Result<(), Box<dyn std::error::Error>> {
     /// table
-    ///     .optimize(OptimizeAction::Index(IndexIndexOptimizeOptions::default().with_num_threads(2)))
+    ///     .optimize(OptimizeAction::Index(IndexOptimizeOptions::default().with_num_threads(2)))
     ///     .await?;
     /// # Ok(())
     /// # }
