@@ -1,21 +1,21 @@
 ---
 title: "Distributed Write"
 sidebarTitle: "Distributed Write"
-description: "How LanceDB Enterprise distributes a CTAS import's writes across plan executors."
+description: "How LanceDB Enterprise distributes CTAS imports and how SDK callers coordinate staged ingestion."
 icon: upload
 availability:
   embedded: unavailable
   enterprise: available
 ---
 
-Distributed write applies specifically to importing data with `CREATE
-TABLE ... AS SELECT`: the query node that planned the statement partitions
-the source -- Parquet files from a HuggingFace dataset, or row-group
-ranges of an existing Lance dataset in object storage -- across plan
-executors, each of which writes its own uncommitted Lance data files and
-reports back. The query node collects those results and commits them
-together as the new table's first version; no separate coordinator
-service is involved. See [Architecture](/index#architecture).
+## Server-coordinated CTAS imports {#ctas}
+
+For `CREATE TABLE ... AS SELECT`, the query node partitions the source across
+executors. The source can be Parquet files from a HuggingFace dataset or
+row-group ranges of an existing Lance dataset in object storage. Each executor
+writes uncommitted Lance data files and reports back. The query node collects
+those results and commits them together as the new table's first version.
+See [Architecture](/index#architecture).
 
 <div className="hidden dark:block">
 
@@ -75,16 +75,23 @@ flowchart LR
 
 </div>
 
-An ordinary `INSERT` or `merge_insert`, from SQL or the SDK, does not
-distribute this way -- it runs as a single write, on whichever node or
-process executes it. Only a CTAS import fans the write itself out across
-machines.
+Ordinary `INSERT` and `merge_insert` run on the node or process that executes
+them. The CTAS import is the server-coordinated path that assigns writes to
+multiple executors.
+
+## SDK-coordinated staged writes {#sdk-staged-writes}
+
+For an existing table, an application can divide its input among workers and
+share one staged write ID. Each worker opens the same table and branch and
+stages its batch through the SDK. The application's coordinator calls `commit()`
+to publish one version or `abort()` to discard the upload. Enterprise uses its
+multipart write endpoints for staging and completion. See the
+[staged write examples](/ingestion/insert#staged-writes).
 
 ## Write interfaces {#write-interfaces}
 
-- [Import Datasets](/ingestion/import) for the CTAS syntax this
-  distributes.
-- [Insert data](/ingestion/insert) and [Merge](/ingestion/merge-insert)
-  for the ordinary, non-distributed write paths.
+- [Import Datasets](/ingestion/import) for distributed CTAS imports.
+- [Insert data](/ingestion/insert) for ordinary `add()` and explicit staged
+  writes, and [Merge](/ingestion/merge-insert) for upserts.
 - [Storage Integration](/sql/ddl/storage-integration) for configuring
   the source a CTAS import reads from.
