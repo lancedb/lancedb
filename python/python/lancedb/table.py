@@ -4148,7 +4148,8 @@ class Table(ABC):
 
         Parameters
         ----------
-        cleanup_older_than: timedelta, optional default 7 days
+        cleanup_older_than : timedelta, optional
+            Defaults to seven days.
             All files belonging to versions older than this will be removed.  Set
             to 0 days to remove all versions except the latest.  The latest version
             is never removed.
@@ -4159,7 +4160,7 @@ class Table(ABC):
                 version, so any other reader or writer still using an older
                 version of the table will fail. Only set it to 0 if no other
                 process is working on this dataset.
-        delete_unverified: bool, default False
+        delete_unverified : bool, default: False
             Files leftover from a failed transaction may appear to be part of an
             in-progress operation (e.g. appending new data) and these files will not
             be deleted unless they are at least 7 days old. If delete_unverified is True
@@ -4173,7 +4174,7 @@ class Table(ABC):
 
         retrain: bool, default False
             This parameter is no longer used and is deprecated.
-        action: "rewrite_data", optional
+        action : Literal["rewrite_data"], optional
             Run only data compaction, skipping explicit pruning and separate
             index maintenance. Commits still honor configured automatic cleanup.
             Omit for Embedded's full cycle.
@@ -7263,7 +7264,8 @@ class LanceTable(Table):
 
         Parameters
         ----------
-        cleanup_older_than: timedelta, optional default 7 days
+        cleanup_older_than : timedelta, optional
+            Defaults to seven days.
             All files belonging to versions older than this will be removed.  Set
             to 0 days to remove all versions except the latest.  The latest version
             is never removed.
@@ -7274,7 +7276,7 @@ class LanceTable(Table):
                 version, so any other reader or writer still using an older
                 version of the table will fail. Only set it to 0 if no other
                 process is working on this dataset.
-        delete_unverified: bool, default False
+        delete_unverified : bool, default: False
             Files leftover from a failed transaction may appear to be part of an
             in-progress operation (e.g. appending new data) and these files will not
             be deleted unless they are at least 7 days old. If delete_unverified is True
@@ -7288,7 +7290,7 @@ class LanceTable(Table):
 
         retrain: bool, default False
             This parameter is no longer used and is deprecated.
-        action: "rewrite_data", optional
+        action : Literal["rewrite_data"], optional
             Run only data compaction, skipping explicit pruning and separate
             index maintenance. Commits still honor configured automatic cleanup.
             Omit for Embedded's full cycle.
@@ -11318,7 +11320,8 @@ class AsyncTable:
 
         Parameters
         ----------
-        cleanup_older_than: timedelta, optional default 7 days
+        cleanup_older_than : timedelta, optional
+            Defaults to seven days.
             All files belonging to versions older than this will be removed.  Set
             to 0 days to remove all versions except the latest.  The latest version
             is never removed.
@@ -11329,7 +11332,7 @@ class AsyncTable:
                 version, so any other reader or writer still using an older
                 version of the table will fail. Only set it to 0 if no other
                 process is working on this dataset.
-        delete_unverified: bool, default False
+        delete_unverified : bool, default: False
             Files leftover from a failed transaction may appear to be part of an
             in-progress operation (e.g. appending new data) and these files will not
             be deleted unless they are at least 7 days old. If delete_unverified is True
@@ -11343,7 +11346,7 @@ class AsyncTable:
 
         retrain: bool, default False
             This parameter is no longer used and is deprecated.
-        action: "rewrite_data", optional
+        action : Literal["rewrite_data"], optional
             Run only data compaction, skipping explicit pruning and separate
             index maintenance. Commits still honor configured automatic cleanup.
             Omit for Embedded's full cycle.
