@@ -88,11 +88,13 @@ pub(super) fn build_field_exprs(
             continue;
         }
 
-        // Anything else destined for a json column needs its JSON leaves labelled; see
-        // `json_write_target`. Structs are excluded because the recursion below rebuilds them
-        // field by field, which also handles reordered and partial input.
-        if !matches!(table_field.data_type(), DataType::Struct(_))
-            && let Some(target) = json_write_target(input_field, table_field)
+        // Keep JSON text labelled until the writer encodes it. Structs use the
+        // field-by-field projection below, which also handles partial input.
+        let json_target = match (input_field.data_type(), table_field.data_type()) {
+            (DataType::Struct(_), DataType::Struct(_)) => None,
+            _ => json_write_target(input_field, table_field)?,
+        };
+        if let Some(target) = json_target
             && can_cast_types(input_field.data_type(), target.data_type())
         {
             // The label goes on the cast's target field rather than the field returned
@@ -346,76 +348,124 @@ fn arrow_json_field(table_field: &Field, storage: &DataType) -> Field {
     .with_metadata(metadata)
 }
 
-/// Rewrite `table_field` so that every lance.json leaf the input supplies as text becomes an
-/// arrow.json leaf, leaving the rest of the shape untouched.
+/// Choose the field to write for a JSON column or a container of JSON columns.
 ///
-/// Lance-core encodes JSON text into JSONB on write, but only for leaves labelled arrow.json.
-/// Casting to the lance.json storage type instead relabels raw text as JSONB, which appends
-/// successfully but leaves the column unreadable, so the label has to reach every leaf however
-/// deeply it is nested. Returns `None` when there is nothing to relabel.
-fn json_write_target(input_field: &Field, table_field: &Field) -> Option<Field> {
-    if is_json_field(table_field) {
-        let storage = if is_arrow_json_field(input_field) {
-            input_field.data_type().clone()
-        } else {
-            arrow_json_storage_type(input_field.data_type())?
-        };
-        return Some(arrow_json_field(table_field, &storage));
+/// Check the original fields before attaching the destination metadata. A cast to
+/// LargeBinary can attach the `lance.json` marker without encoding the bytes.
+fn json_write_target(input: &Field, target: &Field) -> Result<Option<Field>> {
+    if input.data_type() == &DataType::Null || !has_json_fields(target) {
+        return Ok(None);
+    }
+    if is_json_field(target) {
+        if is_json_field(input) {
+            return Ok(Some(target.clone()));
+        }
+        let storage =
+            arrow_json_storage_type(input.data_type()).ok_or_else(|| Error::InvalidInput {
+                message: format!(
+                    "field '{}' requires JSON text or a JSONB column marked as lance.json, got {}",
+                    input.name(),
+                    input.data_type(),
+                ),
+            })?;
+        return Ok(Some(arrow_json_field(target, &storage)));
     }
 
-    if !has_json_fields(table_field) {
-        return None;
-    }
-
-    let relabelled = match (input_field.data_type(), table_field.data_type()) {
+    let data_type = match (input.data_type(), target.data_type()) {
         (
             DataType::List(input_item)
             | DataType::LargeList(input_item)
-            | DataType::FixedSizeList(input_item, _),
-            DataType::List(table_item)
-            | DataType::LargeList(table_item)
-            | DataType::FixedSizeList(table_item, _),
+            | DataType::FixedSizeList(input_item, _)
+            | DataType::ListView(input_item)
+            | DataType::LargeListView(input_item),
+            DataType::List(target_item)
+            | DataType::LargeList(target_item)
+            | DataType::FixedSizeList(target_item, _),
         ) => {
-            let item: FieldRef = Arc::new(json_write_target(input_item, table_item)?);
-            match table_field.data_type() {
+            let Some(item) = json_write_target(input_item, target_item)? else {
+                return Ok(None);
+            };
+            let item = Arc::new(item);
+            match target.data_type() {
                 DataType::List(_) => DataType::List(item),
                 DataType::LargeList(_) => DataType::LargeList(item),
                 DataType::FixedSizeList(_, len) => DataType::FixedSizeList(item, *len),
                 _ => unreachable!("matched a list type above"),
             }
         }
-        (DataType::Map(input_entries, _), DataType::Map(table_entries, sorted)) => {
-            let entries = json_write_target(input_entries, table_entries)?;
+        (DataType::Map(input_entries, _), DataType::Map(target_entries, sorted))
+            if let (DataType::Struct(input_fields), DataType::Struct(target_fields)) =
+                (input_entries.data_type(), target_entries.data_type()) =>
+        {
+            // Arrow casts map keys and values by position.
+            let fields = json_struct_write_fields(input_fields, target_fields, false)?;
+            let entries = target_entries
+                .as_ref()
+                .clone()
+                .with_data_type(DataType::Struct(fields));
             DataType::Map(Arc::new(entries), *sorted)
         }
-        (DataType::Struct(input_children), DataType::Struct(table_children)) => {
-            let mut children = Vec::with_capacity(table_children.len());
-            let mut relabelled_any = false;
-            for table_child in table_children {
-                let relabelled_child = input_children
+        (DataType::Struct(input_fields), DataType::Struct(target_fields)) => {
+            // The Arrow cast inside a collection uses field order if equal-sized
+            // structs do not have matching names.
+            let match_by_name = input_fields.len() != target_fields.len()
+                || target_fields
                     .iter()
-                    .find(|f| f.name() == table_child.name())
-                    .and_then(|input_child| json_write_target(input_child, table_child));
-                match relabelled_child {
-                    Some(child) => {
-                        relabelled_any = true;
-                        children.push(Arc::new(child));
-                    }
-                    None => children.push(table_child.clone()),
-                }
-            }
-            if !relabelled_any {
-                return None;
-            }
-            DataType::Struct(children.into())
+                    .all(|field| input_fields.find(field.name()).is_some());
+            DataType::Struct(json_struct_write_fields(
+                input_fields,
+                target_fields,
+                match_by_name,
+            )?)
         }
-        _ => return None,
+        (DataType::Dictionary(_, values), _) => {
+            return json_write_target(
+                &input.clone().with_data_type(values.as_ref().clone()),
+                target,
+            );
+        }
+        (DataType::RunEndEncoded(_, values), _) => {
+            return json_write_target(
+                &input.clone().with_data_type(values.data_type().clone()),
+                target,
+            );
+        }
+        _ => {
+            return Err(Error::InvalidInput {
+                message: format!(
+                    "cannot cast field '{}' from {} to {} containing JSON",
+                    input.name(),
+                    input.data_type(),
+                    target.data_type(),
+                ),
+            });
+        }
     };
 
-    Some(
-        Field::new(table_field.name(), relabelled, table_field.is_nullable())
-            .with_metadata(table_field.metadata().clone()),
-    )
+    Ok(Some(target.clone().with_data_type(data_type)))
+}
+
+fn json_struct_write_fields(
+    input: &Fields,
+    target: &Fields,
+    match_by_name: bool,
+) -> Result<Fields> {
+    let mut fields = Vec::with_capacity(target.len());
+    for (index, target_field) in target.iter().enumerate() {
+        let input_field = if match_by_name {
+            input.find(target_field.name()).map(|(_, field)| field)
+        } else {
+            input.get(index)
+        };
+        if let Some(input_field) = input_field
+            && let Some(field) = json_write_target(input_field, target_field)?
+        {
+            fields.push(Arc::new(field));
+        } else {
+            fields.push(target_field.clone());
+        }
+    }
+    Ok(fields.into())
 }
 
 // The field's metadata is attached to the literal itself, because DataFusion derives the
@@ -1079,6 +1129,61 @@ mod tests {
 
         let result = collect(projected).await;
         assert_eq!(result.num_rows(), 2);
+    }
+
+    #[rstest::rstest]
+    #[case::struct_field("struct")]
+    #[case::large_list("large_list")]
+    #[case::fixed_size_list("fixed_size_list")]
+    #[case::list_view("list_view")]
+    #[case::large_list_view("large_list_view")]
+    #[case::map("map")]
+    fn test_nested_json_projection_rejects_unmarked_bytes(#[case] container: &str) {
+        use datafusion_physical_plan::empty::EmptyExec;
+        use lance_arrow::json::json_field;
+
+        let wrap = |children: Vec<Field>, is_input: bool| {
+            let structure = DataType::Struct(children.into());
+            let item = Arc::new(Field::new_list_field(structure.clone(), true));
+            let data_type = match container {
+                "struct" => structure,
+                "large_list" => DataType::LargeList(item),
+                "fixed_size_list" => DataType::FixedSizeList(item, 1),
+                "list_view" if is_input => DataType::ListView(item),
+                "large_list_view" if is_input => DataType::LargeListView(item),
+                "list_view" | "large_list_view" => DataType::List(item),
+                "map" => DataType::Map(
+                    Arc::new(Field::new(
+                        "entries",
+                        DataType::Struct(
+                            vec![
+                                Field::new("key", DataType::Utf8, false),
+                                Field::new("value", structure, true),
+                            ]
+                            .into(),
+                        ),
+                        false,
+                    )),
+                    false,
+                ),
+                _ => unreachable!(),
+            };
+            Schema::new(vec![Field::new("docs", data_type, true)])
+        };
+        let target = wrap(vec![json_field("a", true), json_field("b", true)], false);
+        let input = wrap(
+            vec![
+                Field::new("a", DataType::Utf8, true),
+                Field::new("b", DataType::LargeBinary, true),
+            ],
+            true,
+        );
+        let error = cast_to_table_schema(Arc::new(EmptyExec::new(Arc::new(input))), &target)
+            .expect_err("a JSON sibling must not allow a cast to mark raw bytes as JSONB");
+        assert!(
+            matches!(&error, crate::Error::InvalidInput { message } if message.contains("field 'b' requires JSON text")),
+            "{error}"
+        );
     }
 
     /// The same, for a json column nested inside a struct: the struct is rebuilt from its
