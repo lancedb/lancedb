@@ -360,7 +360,7 @@ def test_dict_rows_write_to_map_columns(mem_db, operation, input_type):
         {"id": 2, "tags": {}, "counts": {}, "point": None, "labels": None},
     ]
     if input_type == "pandas":
-        import pandas as pd
+        pd = pytest.importorskip("pandas")
 
         data = pd.DataFrame(rows)
     else:
@@ -405,7 +405,7 @@ _QUANTITIES_SCHEMA = pa.schema(
 def test_fractional_values_next_to_maps_are_rejected(mem_db, input_type, info):
     rows = [{"info": info}]
     if input_type == "pandas":
-        import pandas as pd
+        pd = pytest.importorskip("pandas")
 
         data = pd.DataFrame(rows)
     else:
@@ -440,7 +440,7 @@ def test_json_next_to_maps_is_encoded(tmp_path, input_type):
     )
     rows = [{"id": 1, "info": {"tags": None, "value": '{"x": 1}'}}]
     if input_type == "pandas":
-        import pandas as pd
+        pd = pytest.importorskip("pandas")
 
         table.add(pd.DataFrame(rows))
     else:
@@ -474,7 +474,7 @@ def test_timezone_aware_time_dict_keys_in_rows_are_rejected(
         }
     ]
     if input_type == "pandas":
-        import pandas as pd
+        pd = pytest.importorskip("pandas")
 
         data = pd.DataFrame(rows)
     else:
