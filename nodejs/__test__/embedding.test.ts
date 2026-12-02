@@ -11,8 +11,14 @@ import {
   Float16,
   Float32,
   Float64,
+  Int32,
   Schema,
+  Table,
   Utf8,
+  fromDataToBuffer,
+  makeArrowTable,
+  tableFromIPC,
+  tableToIPC,
 } from "../lancedb/arrow";
 import { EmbeddingFunction, LanceSchema } from "../lancedb/embedding";
 import { getRegistry, register } from "../lancedb/embedding/registry";
@@ -136,6 +142,113 @@ describe("embedding functions", () => {
     expect(vectorsDefined).toEqual(new Array(5).fill(true));
   });
 
+  it("uses the incoming Arrow schema when overwriting an embedding table", async () => {
+    @register("overwrite-schema")
+    class TestEmbedding extends EmbeddingFunction<string> {
+      ndims() {
+        return 1;
+      }
+      embeddingDataType() {
+        return new Float32();
+      }
+      async computeSourceEmbeddings(values: string[]) {
+        return values.map((value) => [value.length]);
+      }
+    }
+
+    const db = await connect(tmpDir.name);
+    const embedding = new TestEmbedding();
+    const schema = LanceSchema({
+      text: embedding.sourceField(new Utf8()),
+      vector: embedding.vectorField(),
+    });
+    const table = await db.createTable("embeddings", [{ text: "old" }], {
+      schema,
+    });
+
+    await table.add([{ text: "new row" }], { mode: "overwrite" });
+    const [embedded] = await table.query().toArray();
+    expect([...embedded.vector]).toEqual([7]);
+    expect((await table.schema()).metadata.has("embedding_functions")).toBe(
+      true,
+    );
+
+    const incoming = makeArrowTable([{ text: "fresh", vector: null }], {
+      schema,
+    });
+    await table.add(incoming, { mode: "overwrite" });
+    const reopened = await db.openTable("embeddings");
+    const [fresh] = await reopened.query().toArray();
+    expect(fresh.text).toBe("fresh");
+    expect(fresh.vector?.toJSON()).toEqual([5]);
+
+    const replacementSchema = new Schema(
+      [new Field("replacement", new Utf8(), true)],
+      new Map([["schema-version", "v2"]]),
+    );
+    const replacement = makeArrowTable([{ replacement: "new schema" }], {
+      schema: replacementSchema,
+    });
+    await table.add(replacement, { mode: "overwrite" });
+
+    expect(await table.schema()).toEqual(replacementSchema);
+    const rows = await table.query().toArray();
+    expect(rows.map((row) => row.toJSON())).toEqual([
+      { replacement: "new schema" },
+    ]);
+  });
+
+  it.each(["populated", "missing"])(
+    "overwrites from two Arrow IPC batches with %s vectors",
+    async (vectors) => {
+      class ProducerEmbedding extends EmbeddingFunction<string> {
+        ndims() {
+          return 2;
+        }
+        embeddingDataType() {
+          return new Float32();
+        }
+        async computeSourceEmbeddings(values: string[]) {
+          return values.map((value) => [value.length, value.length + 1]);
+        }
+      }
+      if (vectors === "missing") {
+        register()(ProducerEmbedding);
+      }
+      const embedding = new ProducerEmbedding();
+      const schema = LanceSchema({
+        text: embedding.sourceField(new Utf8()),
+        vector: embedding.vectorField(),
+      });
+      const first = makeArrowTable(
+        [{ text: "first", vector: vectors === "missing" ? null : [17, 18] }],
+        { schema },
+      );
+      const second = makeArrowTable(
+        [{ text: "next", vector: vectors === "missing" ? null : [77, 78] }],
+        { schema },
+      );
+      const source = new Table(schema, [...first.batches, ...second.batches]);
+      const incoming = tableFromIPC(tableToIPC(source, "file"));
+      expect(incoming.batches).toHaveLength(2);
+
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable("arrow_import", [{ previous: true }]);
+      await table.add(incoming, { mode: "overwrite" });
+      const reopened = await db.openTable("arrow_import");
+      expect((await reopened.schema()).metadata).toEqual(schema.metadata);
+      const rows = await reopened.query().toArray();
+      expect(rows).toHaveLength(2);
+      expect(
+        Object.fromEntries(rows.map((row) => [row.text, [...row.vector]])),
+      ).toEqual(
+        vectors === "missing"
+          ? { first: [5, 6], next: [4, 5] }
+          : { first: [17, 18], next: [77, 78] },
+      );
+    },
+  );
+
   it("should be able to create an empty table with an embedding function", async () => {
     @register()
     class MockEmbeddingFunction extends EmbeddingFunction<string> {
@@ -184,6 +297,115 @@ describe("embedding functions", () => {
     const vector0 = JSON.parse(JSON.stringify(arr[0].vector));
     expect(vector0).toEqual([1, 2, 3]);
   });
+  it("should append multiple Python embeddings with the same alias", async () => {
+    @register("python-mock")
+    // biome-ignore lint/correctness/noUnusedVariables: the decorator registers this class
+    class MockEmbeddingFunction extends EmbeddingFunction<string> {
+      ndims() {
+        return 3;
+      }
+      embeddingDataType(): Float {
+        return new Float32();
+      }
+      async computeQueryEmbeddings(_data: string) {
+        return [1, 2, 3];
+      }
+      async computeSourceEmbeddings(data: string[]) {
+        return data.map((value) =>
+          value === "hello world" ? [1, 2, 3] : [4, 5, 6],
+        );
+      }
+    }
+
+    const metadata = new Map([
+      [
+        "embedding_functions",
+        '[{"source_column":"text1","vector_column":"vector1","name":"python-mock","model":{}},{"source_column":"text2","vector_column":"vector2","name":"python-mock","model":{}}]',
+      ],
+    ]);
+    const schema = new Schema(
+      [
+        new Field("text1", new Utf8(), true),
+        new Field("text2", new Utf8(), true),
+        new Field(
+          "vector1",
+          new FixedSizeList(3, new Field("item", new Float32(), true)),
+          true,
+        ),
+        new Field(
+          "vector2",
+          new FixedSizeList(3, new Field("item", new Float32(), true)),
+          true,
+        ),
+      ],
+      metadata,
+    );
+
+    const db = await connect(tmpDir.name);
+    const table = await db.createEmptyTable("test", schema);
+    await table.add([{ text1: "hello world", text2: "goodbye world" }]);
+
+    const rows = await table.query().toArray();
+    expect(JSON.parse(JSON.stringify(rows[0].vector1))).toEqual([1, 2, 3]);
+    expect(JSON.parse(JSON.stringify(rows[0].vector2))).toEqual([4, 5, 6]);
+  });
+
+  it("should append generated vectors to a non-nullable schema", async () => {
+    @register("non_nullable_schema_test")
+    class MockEmbeddingFunction extends EmbeddingFunction<string> {
+      ndims() {
+        return 3;
+      }
+      embeddingDataType(): Float {
+        return new Float64();
+      }
+      async computeSourceEmbeddings(data: string[]) {
+        return data.map(() => [1, 2, 3]);
+      }
+    }
+
+    const schema = new Schema([
+      new Field("id", new Int32()),
+      new Field("text", new Utf8()),
+      new Field("type", new Utf8()),
+      new Field(
+        "vector",
+        new FixedSizeList(3, new Field("item", new Float64())),
+      ),
+    ]);
+    const func = new MockEmbeddingFunction();
+    const db = await connect(tmpDir.name);
+    const table = await db.createEmptyTable("test_non_nullable", schema, {
+      embeddingFunction: {
+        function: func,
+        sourceColumn: "text",
+      },
+    });
+
+    const data = [
+      { id: 1, text: "Carrot", type: "vegetable" },
+      { id: 2, text: "Apple", type: "fruit" },
+    ];
+    const buffer = await fromDataToBuffer(
+      data,
+      undefined,
+      await table.schema(),
+    );
+    const generatedTable = tableFromIPC(buffer);
+    const vectorField = generatedTable.schema.fields.find(
+      (field) => field.name === "vector",
+    );
+    expect(vectorField?.nullable).toBe(false);
+
+    await table.add(data);
+
+    const rows = await table.query().toArray();
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect([...row.vector]).toEqual([1, 2, 3]);
+    }
+  });
+
   it("should error when appending to a table with an unregistered embedding function", async () => {
     @register("mock")
     class MockEmbeddingFunction extends EmbeddingFunction<string> {
@@ -427,4 +649,52 @@ describe("embedding functions", () => {
       expect(stringSchema3).toEqual(stringExpectedSchema);
     },
   );
+  test("parses one function writing several vector columns", async () => {
+    class MockEmbeddingFunction extends EmbeddingFunction<string> {
+      ndims() {
+        return 3;
+      }
+      embeddingDataType(): Float {
+        return new Float32();
+      }
+      async computeQueryEmbeddings(_data: string) {
+        return [1, 2, 3];
+      }
+      async computeSourceEmbeddings(data: string[]) {
+        return Array.from({ length: data.length }).fill([
+          1, 2, 3,
+        ]) as number[][];
+      }
+    }
+    const registry = getRegistry();
+    registry.register("multi_output_mock")(MockEmbeddingFunction);
+
+    // A materialized view can project one source vector column under two
+    // names, so a table's configuration names the same function twice.
+    const parsed = await registry.parseFunctions(
+      new Map([
+        [
+          "embedding_functions",
+          JSON.stringify([
+            {
+              name: "multi_output_mock",
+              sourceColumn: "text",
+              vectorColumn: "vector_a",
+              model: {},
+            },
+            {
+              name: "multi_output_mock",
+              sourceColumn: "text",
+              vectorColumn: "vector_b",
+              model: {},
+            },
+          ]),
+        ],
+      ]),
+    );
+
+    expect(
+      [...parsed.values()].map(({ vectorColumn }) => vectorColumn).sort(),
+    ).toEqual(["vector_a", "vector_b"]);
+  });
 });

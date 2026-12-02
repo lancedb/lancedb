@@ -97,7 +97,12 @@ class MRRReranker(Reranker):
             weighted_mrr = self.weight_vector * vector_rr + self.weight_fts * fts_rr
             final_mrr_scores[result_id] = weighted_mrr
 
-        combined_results = self.merge_results(vector_results, fts_results)
+        # With return_score="all", a row found by both searches must keep its
+        # `_distance` and its `_score`.
+        if self.score == "all":
+            combined_results = self._merge_and_keep_scores(vector_results, fts_results)
+        else:
+            combined_results = self.merge_results(vector_results, fts_results)
         combined_row_ids = combined_results["_rowid"].to_pylist()
         relevance_scores = [final_mrr_scores[row_id] for row_id in combined_row_ids]
         combined_results = combined_results.append_column(
@@ -116,7 +121,7 @@ class MRRReranker(Reranker):
         self,
         vector_results: Union[List[pa.Table], List["LanceVectorQueryBuilder"]],
         query: str = None,
-        deduplicate: bool = True,  # noqa: F821
+        deduplicate: bool = True,
     ):
         """
         Reranks the results from multiple vector searches using MRR algorithm.
@@ -124,6 +129,8 @@ class MRRReranker(Reranker):
         and MRR calculates the mean of reciprocal ranks across all systems.
         This cannot reuse rerank_hybrid because MRR semantics require treating
         each vector result as a separate ranking system.
+
+        Set `deduplicate=False` to keep all result rows with their fused scores.
         """
         if not vector_results:
             raise ValueError("vector_results must not be empty")
@@ -169,7 +176,8 @@ class MRRReranker(Reranker):
             final_mrr_scores[result_id] = mean_rr
 
         combined = pa.concat_tables(vector_results, **self._concat_tables_args)
-        combined = self._deduplicate(combined)
+        if deduplicate:
+            combined = self._deduplicate(combined)
 
         combined_row_ids = combined["_rowid"].to_pylist()
 
