@@ -43,6 +43,8 @@ import { Index } from "../lancedb/indices";
 import type { JobProgress } from "../lancedb/job";
 import { LocalTable } from "../lancedb/table";
 
+type SdkExports = typeof import("../lancedb");
+
 // Test-only header providers
 class CustomProvider extends HeaderProvider {
   getHeaders(): Record<string, string> {
@@ -397,9 +399,7 @@ describe("remote connection", () => {
           expect(() => result.metadata()).toThrow(MetadataPendingError);
           if (outcome === "interrupted after SDK reload") {
             jest.isolateModules(() => {
-              const reloaded = require("../lancedb") as typeof import(
-                "../lancedb",
-              );
+              const reloaded = require("../lancedb") as SdkExports;
               expect(reloaded.LanceError).not.toBe(LanceError);
             });
           }
