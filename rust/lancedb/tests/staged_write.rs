@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use arrow_array::{RecordBatch, cast::AsArray, record_batch, types::Int32Type};
+use arrow_array::{
+    Int32Array, RecordBatch, StringArray, StructArray, cast::AsArray, record_batch,
+    types::Int32Type,
+};
+use arrow_schema::{DataType, Field, Fields, Schema};
 use futures::{TryStreamExt, stream};
 use lancedb::arrow::{SendableRecordBatchStream, SimpleRecordBatchStream};
 use lancedb::query::ExecutableQuery;
@@ -148,6 +153,104 @@ async fn staged_overwrite_validates_parts_and_publishes_only_at_commit() {
     );
     conflict.abort().await.unwrap();
     assert_eq!(table.version().await.unwrap(), 3);
+}
+
+#[rstest::rstest]
+#[case::schema("other", "label", "nested")]
+#[case::field("keep-✓", "other", "nested")]
+#[case::nested_field("keep-✓", "label", "other")]
+#[tokio::test]
+async fn staged_overwrite_round_trips_metadata_across_reopened_handles(
+    #[case] schema_value: &str,
+    #[case] field_value: &str,
+    #[case] nested_value: &str,
+) {
+    let batch = |id, schema_value: &str, field_value: &str, nested_value: &str| {
+        let children = Fields::from(vec![
+            Field::new("label", DataType::Utf8, true)
+                .with_metadata(HashMap::from([("child".into(), nested_value.into())])),
+        ]);
+        let info = StructArray::new(
+            children.clone(),
+            vec![Arc::new(StringArray::from(vec!["item"]))],
+            None,
+        );
+        let schema = Schema::new_with_metadata(
+            vec![
+                Field::new("id", DataType::Int32, true),
+                Field::new("info", DataType::Struct(children), true)
+                    .with_metadata(HashMap::from([("field".into(), field_value.into())])),
+            ],
+            HashMap::from([
+                ("application".into(), schema_value.into()),
+                ("embedding_functions".into(), "[]".into()),
+                (
+                    "lancedb::column_definitions".into(),
+                    r#"[{"kind":"Physical"},{"kind":"Physical"}]"#.into(),
+                ),
+            ]),
+        );
+        RecordBatch::try_new(
+            Arc::new(schema),
+            vec![Arc::new(Int32Array::from(vec![id])), Arc::new(info)],
+        )
+        .unwrap()
+    };
+
+    let (dir, table) = new_table().await;
+    let original = batch(1, "original", "label", "nested");
+    table
+        .add(original.clone())
+        .mode(AddDataMode::Overwrite)
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(
+        reopen(&dir).await.schema().await.unwrap(),
+        original.schema()
+    );
+
+    let first = batch(2, "keep-✓", "label", "nested");
+    let id = table
+        .begin_write(AddDataMode::Overwrite)
+        .await
+        .unwrap()
+        .id()
+        .to_owned();
+    reopen(&dir)
+        .await
+        .open_write(&id)
+        .await
+        .unwrap()
+        .add(first.clone())
+        .execute()
+        .await
+        .unwrap();
+    let worker = reopen(&dir).await.open_write(&id).await.unwrap();
+    worker
+        .add(batch(3, schema_value, field_value, nested_value))
+        .idempotency_key("second-part")
+        .execute()
+        .await
+        .unwrap();
+    let committer = reopen(&dir).await.open_write(&id).await.unwrap();
+    let error = committer.commit().await.unwrap_err();
+    assert!(error.to_string().contains("identical schemas"), "{error}");
+    let before_commit = reopen(&dir).await;
+    assert_eq!(before_commit.version().await.unwrap(), 2);
+    assert_eq!(ids(&before_commit).await, [1]);
+    assert_eq!(before_commit.schema().await.unwrap(), original.schema());
+
+    worker
+        .add(batch(4, "keep-✓", "label", "nested"))
+        .idempotency_key("second-part")
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(committer.commit().await.unwrap().version, 3);
+    let reopened = reopen(&dir).await;
+    assert_eq!(reopened.schema().await.unwrap(), first.schema());
+    assert_eq!(ids(&reopened).await, [2, 4]);
 }
 
 #[tokio::test]

@@ -11,7 +11,6 @@ use futures::{StreamExt, TryStreamExt, stream};
 use lance::Dataset;
 use lance::dataset::transaction::{Operation, Transaction};
 use lance::dataset::{CommitBuilder, InsertBuilder, WriteMode, WriteParams};
-use lance_core::datatypes::SchemaCompareOptions;
 use lance_table::format::{Fragment, pb};
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
@@ -147,12 +146,7 @@ impl NativeStagedWrite {
         }
         let attempt = Uuid::new_v4();
         let part_path = self.part_path(attempt);
-        let store_part = async {
-            let encoded = pb::Transaction::try_from(&transaction)?.encode_to_vec();
-            self.journal.store.put(&part_path, encoded.into()).await?;
-            Ok::<_, Error>(())
-        };
-        if let Err(error) = store_part.await {
+        if let Err(error) = self.write_part(&part_path, &transaction).await {
             // This attempt has never been offered to the journal.
             if let Err(cleanup) = self
                 .cleanup_part(&part_path, &transaction, &HashSet::new())
@@ -404,16 +398,12 @@ impl NativeStagedWrite {
             .next()
             .ok_or_else(|| invalid("no staged transactions"))?
             .operation;
-        let comparison = SchemaCompareOptions {
-            compare_metadata: true,
-            compare_field_ids: true,
-            ..Default::default()
-        };
         for transaction in transactions {
             match (&mut operation, transaction.operation) {
                 (Operation::Append { fragments }, Operation::Append { fragments: other }) => {
                     fragments.extend(other);
                 }
+                // Lance's schema equality ignores the top-level metadata map.
                 (
                     Operation::Overwrite {
                         fragments,
@@ -427,7 +417,8 @@ impl NativeStagedWrite {
                         config_upsert_values: other_config,
                         initial_bases: other_bases,
                     },
-                ) if schema.compare_with_options(&other_schema, &comparison)
+                ) if schema.fields == other_schema.fields
+                    && schema.metadata == other_schema.metadata
                     && *config_upsert_values == other_config
                     && *initial_bases == other_bases =>
                 {
@@ -462,11 +453,51 @@ impl NativeStagedWrite {
         self.journal.path("parts", format!("{attempt}.txn"))
     }
 
+    async fn write_part(&self, path: &Path, transaction: &Transaction) -> Result<()> {
+        let mut part = pb::Transaction::try_from(transaction)?;
+        // Lance's transaction codec preserves field metadata but omits
+        // top-level schema metadata for overwrites.
+        if let (
+            Operation::Overwrite { schema, .. },
+            Some(pb::transaction::Operation::Overwrite(overwrite)),
+        ) = (&transaction.operation, &mut part.operation)
+        {
+            overwrite.schema_metadata = schema
+                .metadata
+                .iter()
+                .map(|(key, value)| (key.clone(), value.as_bytes().to_vec()))
+                .collect();
+        }
+        self.journal
+            .store
+            .put(path, part.encode_to_vec().into())
+            .await?;
+        Ok(())
+    }
+
     async fn read_part(&self, path: &Path) -> Result<Transaction> {
         let bytes = self.journal.store.get(path).await?.bytes().await?;
-        let transaction = pb::Transaction::decode(bytes)
-            .map_err(lance::Error::from)?
-            .try_into()?;
+        let mut part = pb::Transaction::decode(bytes).map_err(lance::Error::from)?;
+        // Restore the map that Lance's conversion would otherwise discard
+        // before checking agreement across the overwrite parts.
+        let schema_metadata = match &mut part.operation {
+            Some(pb::transaction::Operation::Overwrite(overwrite)) => {
+                std::mem::take(&mut overwrite.schema_metadata)
+            }
+            _ => HashMap::new(),
+        };
+        let mut transaction: Transaction = part.try_into()?;
+        if let Operation::Overwrite { schema, .. } = &mut transaction.operation {
+            schema.metadata = schema_metadata
+                .into_iter()
+                .map(|(key, value)| {
+                    let value = String::from_utf8(value).map_err(|_| {
+                        invalid("invalid UTF-8 in staged overwrite schema metadata")
+                    })?;
+                    Ok((key, value))
+                })
+                .collect::<Result<_>>()?;
+        }
         self.part_fragments(&transaction)?;
         Ok(transaction)
     }
