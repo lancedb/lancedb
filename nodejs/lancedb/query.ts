@@ -82,6 +82,28 @@ interface BlobSource {
   source: string;
 }
 
+// Normalize direct SQL column references for Blob lookup only. Backtick
+// quoting is applied per identifier, and string literals are not column names.
+const SQL_COLUMN_COMPONENT =
+  /`(?:[^`]|``)*`|[\p{ID_Start}_][\p{ID_Continue}$]*/gu;
+const SQL_COLUMN_PATH = new RegExp(
+  `^(?:${SQL_COLUMN_COMPONENT.source})(?:\\s*\\.\\s*(?:${SQL_COLUMN_COMPONENT.source}))*$`,
+  "u",
+);
+
+function blobProjectionSource(sql: string): string {
+  const column = sql.trim();
+  if (!column.includes("`") || !SQL_COLUMN_PATH.test(column)) {
+    return sql;
+  }
+
+  const parts = Array.from(column.matchAll(SQL_COLUMN_COMPONENT), ([part]) =>
+    part.startsWith("`") ? part.slice(1, -1).replaceAll("``", "`") : part,
+  );
+  // The Blob lookup uses dots as separators and cannot distinguish literal dots.
+  return parts.some((part) => part.includes(".")) ? sql : parts.join(".");
+}
+
 function blobSources(
   blobColumns: string[],
   projection: [string, string][] | undefined,
@@ -482,7 +504,7 @@ export class QueryBase<
           sources.push([name, value.inner.columnName() ?? sql]);
         } else if (typeof value === "string") {
           columnTuples.push([name, value]);
-          sources.push([name, value]);
+          sources.push([name, blobProjectionSource(value)]);
         } else {
           throw new TypeError(
             `select() values must be SQL strings or Expr objects, got ${typeof value} for "${name}"`,
@@ -759,6 +781,10 @@ export class StandardQueryBase<
   /**
    * A filter statement to be applied to this query.
    *
+   * Full-text-only queries apply the filter before retrieving matches. Vector
+   * and hybrid queries also prefilter by default. Call
+   * {@link VectorQuery.postfilter} to filter their candidates after retrieval.
+   *
    * The filter may be an SQL query string or an expression built with `col`,
    * which preserves case-sensitive column names. For example:
    * @example
@@ -775,6 +801,15 @@ export class StandardQueryBase<
    *
    * Calling this multiple times combines the filters with a logical AND rather
    * than replacing the previous filter.
+   *
+   * @example Filter a full-text search
+   * ```ts
+   * const results = await table
+   *   .search("puppy", "fts")
+   *   .where("category = 'pet'")
+   *   .limit(1)
+   *   .toArray();
+   * ```
    */
   where(predicate: string | Expr): this {
     this.doCall((inner: NativeQueryType) => {
@@ -842,6 +877,16 @@ export class StandardQueryBase<
    */
   offset(offset: number): this {
     this.doCall((inner: NativeQueryType) => inner.offset(offset));
+    return this;
+  }
+
+  /**
+   * Require vector or full-text hits in rank order (the default).
+   * Set false when you only need the selected rows and scores. The engine
+   * may then return the hits in any order. Explicit sort keys take precedence.
+   */
+  orderedResults(ordered: boolean): this {
+    this.doCall((inner) => inner.orderedResults(ordered));
     return this;
   }
 
@@ -1139,24 +1184,17 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
   }
 
   /**
-   * If this is called then filtering will happen after the vector search instead of
-   * before.
+   * Apply the filter after retrieving search candidates. For a hybrid query,
+   * this filters both the vector and full-text candidates before reranking.
    *
-   * By default filtering will be performed before the vector search.  This is how
-   * filtering is typically understood to work.  This prefilter step does add some
-   * additional latency.  Creating a scalar index on the filter column(s) can
-   * often improve this latency.  However, sometimes a filter is too complex or scalar
-   * indices cannot be applied to the column.  In these cases postfiltering can be
-   * used instead of prefiltering to improve latency.
+   * Vector and hybrid queries prefilter by default. A scalar index on the
+   * filter columns can reduce prefiltering latency. Postfiltering can help when
+   * the predicate is too complex for a scalar index or the column cannot be indexed.
    *
-   * Post filtering applies the filter to the results of the vector search.  This means
-   * we only run the filter on a much smaller set of data.  However, it can cause the
-   * query to return fewer than `limit` results (or even no results) if none of the nearest
-   * results match the filter.
-   *
-   * Post filtering happens during the "refine stage" (described in more detail in
-   * @see {@link VectorQuery#refineFactor}).  This means that setting a higher refine
-   * factor can often help restore some of the results lost by post filtering.
+   * Postfiltering can return fewer than `limit` results, including zero, when
+   * the top candidates fail the filter. For vector search, this filtering
+   * happens during the refine stage, so increasing {@link VectorQuery.refineFactor}
+   * can help recover matches.
    */
   postfilter(): VectorQuery {
     this.doVectorCall((inner) => inner.postfilter());

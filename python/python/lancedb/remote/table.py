@@ -94,6 +94,7 @@ from ..util import infer_vector_column_name
 if TYPE_CHECKING:
     import lance
     import polars as pl
+    from .._lancedb import OptimizeStats
 
 
 def _deprecated_keyword(old_name: str, new_name: str):
@@ -306,7 +307,8 @@ class RemoteTable(Table):
         validate_blob_mode(blob_mode)
         raise NotImplementedError(
             "to_arrow() is not supported in LanceDB Enterprise. "
-            "Use table.search().to_arrow() instead."
+            "Use table.search().to_batches() to stream results or "
+            "table.search().to_arrow() to materialize them."
         )
 
     def to_pandas(self, blob_mode: BlobMode = "lazy", **kwargs):
@@ -777,7 +779,7 @@ class RemoteTable(Table):
 
             - pandas.DataFrame
 
-            - pyarrow.Table or pyarrow.RecordBatch
+            - pyarrow.Table, pyarrow.RecordBatch, or pyarrow.RecordBatchReader
         mode: str
             The mode to use when writing the data. Valid values are
             "append" and "overwrite".
@@ -1172,7 +1174,7 @@ class RemoteTable(Table):
         delete_unverified: bool = False,
         retrain: bool = False,
         compaction_options: Optional[CompactionOptions] = None,
-    ):
+    ) -> OptimizeStats:
         """Compact the table's data files via a durable, asynchronous
         Enterprise job. Pruning old versions and index optimization are not
         yet supported remotely, so this call skips them and returns

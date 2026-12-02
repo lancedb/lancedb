@@ -570,6 +570,22 @@ pub trait QueryBase {
     /// scores are normalized directly.
     fn norm(self, norm: NormalizeMethod) -> Self;
 
+    /// Control whether vector and full-text search results must be returned in rank order.
+    ///
+    /// The default is true. With false, the same selected rows and scores may be
+    /// delivered in any order. Explicit ordering and rank-dependent operations,
+    /// including pagination and hybrid fusion, take precedence.
+    ///
+    /// For example, use `table.vector_search(&[1.0_f32, 2.0])?.ordered_results(false)`
+    /// when processing every hit without consuming the ranking.
+    fn ordered_results(mut self, ordered: bool) -> Self
+    where
+        Self: HasQuery + Sized,
+    {
+        self.mut_query().ordered_results = ordered;
+        self
+    }
+
     /// Sort the results by the specified column(s).
     ///
     /// This allows ordering query results by one or more columns in either ascending or descending order.
@@ -687,7 +703,7 @@ pub struct QueryExecutionOptions {
     /// and so the performance penalty of reading smaller batches
     /// is typically very small.
     ///
-    /// By default, this is 1024
+    /// The default value is 1024. Zero leaves the batch size to the engine.
     pub max_batch_length: u32,
     /// Max duration to wait for the query to execute before timing out.
     ///
@@ -701,6 +717,9 @@ pub struct QueryExecutionOptions {
     /// This only affects remote distributed query plans. Local query execution
     /// ignores this option.
     pub analyze_plan_distributed_metrics: AnalyzePlanDistributedMetrics,
+    // An omitted batch length keeps the server's batch sizes for Enterprise
+    // queries. Embedded queries and takes still use the numeric default.
+    pub(crate) use_server_batch_length: bool,
 }
 
 impl Default for QueryExecutionOptions {
@@ -709,11 +728,20 @@ impl Default for QueryExecutionOptions {
             max_batch_length: 1024,
             timeout: None,
             analyze_plan_distributed_metrics: AnalyzePlanDistributedMetrics::Aggregate,
+            use_server_batch_length: false,
         }
     }
 }
 
 impl QueryExecutionOptions {
+    /// Preserve the execution path's default when the caller omits a batch length.
+    #[doc(hidden)]
+    pub fn with_optional_max_batch_length(mut self, max_batch_length: Option<u32>) -> Self {
+        self.use_server_batch_length = max_batch_length.is_none();
+        self.max_batch_length = max_batch_length.unwrap_or(Self::default().max_batch_length);
+        self
+    }
+
     fn without_output_batch_length_limit(&self) -> Self {
         let mut options = self.clone();
         options.max_batch_length = 0;
@@ -759,11 +787,15 @@ pub trait ExecutableQuery {
         options: QueryExecutionOptions,
     ) -> impl Future<Output = Result<Arc<dyn ExecutionPlan>>> + Send;
 
-    /// Execute the query with default options and return results
+    /// Execute the query with default options and return results.
     ///
-    /// See [`ExecutableQuery::execute_with_options`] for more details.
+    /// Embedded queries and takes use the default maximum batch length.
+    /// To cap batches from an Enterprise query response, pass a positive
+    /// `max_batch_length` to [`ExecutableQuery::execute_with_options`].
     fn execute(&self) -> impl Future<Output = Result<SendableRecordBatchStream>> + Send {
-        self.execute_with_options(QueryExecutionOptions::default())
+        self.execute_with_options(
+            QueryExecutionOptions::default().with_optional_max_batch_length(None),
+        )
     }
 
     /// Execute the query and return results
@@ -943,6 +975,8 @@ pub struct QueryRequest {
     /// By default, this is false.
     pub with_row_id: bool,
 
+    pub(crate) with_row_address: bool,
+
     /// If set to false, the filter will be applied after the vector search.
     pub prefilter: bool,
 
@@ -963,6 +997,9 @@ pub struct QueryRequest {
     ///
     /// This allows ordering query results by one or more columns in either ascending or descending order.
     pub order_by: Option<Vec<ColumnOrdering>>,
+
+    /// Require rank order when delivering search results. Defaults to true.
+    pub ordered_results: bool,
 
     /// Require (`Some(true)`), allow (`Some(false)`), or leave unchanged (`None`)
     /// the scan order. See [`Query::scan_in_order`] for the contract and its
@@ -1010,11 +1047,13 @@ impl Default for QueryRequest {
             select: Select::All,
             fast_search: false,
             with_row_id: false,
+            with_row_address: false,
             prefilter: true,
             reranker: None,
             norm: None,
             disable_scoring_autoprojection: false,
             order_by: None,
+            ordered_results: true,
             scan_in_order: None,
             use_rte: None,
         }
@@ -1168,6 +1207,13 @@ impl Query {
         self
     }
 
+    /// Include the physical row address in Embedded base-table scans.
+    #[doc(hidden)]
+    pub fn with_row_address(mut self, enabled: bool) -> Self {
+        self.request.with_row_address = enabled;
+        self
+    }
+
     /// Find the nearest vectors to the given query vector.
     ///
     /// This converts the query from a plain query to a vector query.
@@ -1233,9 +1279,10 @@ impl Query {
 
     fn candidate_request(&self) -> AnyQuery {
         let mut request = self.request.clone();
-        if request.full_text_search.is_some() {
-            // The SDK applies the reranker after reading the candidates,
-            // including when the namespace service runs the search.
+        if self.single_search_rerank().is_some() {
+            // The SDK reranks these candidates after backend dispatch. Rerankers
+            // can use input rank to compute relevance, so preserve it here.
+            request.ordered_results = true;
             request.reranker = None;
         }
         AnyQuery::Query(request)
@@ -1837,6 +1884,9 @@ impl VectorQuery {
             }
         }
 
+        // RRF and custom rerankers consume each leg in rank order.
+        fts_query.request.ordered_results = true;
+        vector_query.request.base.ordered_results = true;
         vector_query.request.base.full_text_search = None;
         vector_query.request.base.reranker = None;
         vector_query

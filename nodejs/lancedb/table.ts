@@ -29,6 +29,7 @@ import {
   dataTypeToJson,
   fromDataToBuffer,
   fromTableToBuffer,
+  isArrowTable,
   isMultiVector,
   makeEmptyTable,
   tableFromIPC,
@@ -179,7 +180,7 @@ import {
   createAutoQuery,
   instanceOfFullTextQuery,
 } from "./query";
-import { sanitizeType } from "./sanitize";
+import { sanitizeSchema, sanitizeType } from "./sanitize";
 import { QueryParameters, toParameterBuffer } from "./sql";
 import { IntoSql, toSQL } from "./util";
 export { IndexConfig } from "./native";
@@ -1842,7 +1843,10 @@ export class LocalTable extends Table {
       throw new Error("retries must be an integer between 0 and 255");
     }
     const mode = options?.mode ?? "append";
-    const schema = await this.schema();
+    const schema =
+      mode === "overwrite" && isArrowTable(data)
+        ? sanitizeSchema(data.schema)
+        : await this.schema();
 
     const buffer = await fromDataToBuffer(data, undefined, schema);
     // Wrap the user callback so a thrown error doesn't surface as an

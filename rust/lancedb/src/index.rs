@@ -3,6 +3,7 @@
 
 use arrow_schema::Field;
 use chrono::{DateTime, Utc};
+use lance::index::IndexBuildProgress;
 use lance::index::scalar::IndexDetails;
 use scalar::FtsIndexBuilder;
 use serde::Deserialize;
@@ -271,6 +272,7 @@ pub struct IndexBuilder {
     pub(crate) wait_timeout: Option<Duration>,
     pub(crate) train: bool,
     pub(crate) name: Option<String>,
+    pub(crate) progress: Option<Arc<dyn IndexBuildProgress>>,
 }
 
 impl IndexBuilder {
@@ -284,6 +286,7 @@ impl IndexBuilder {
             train: true,
             wait_timeout: None,
             name: None,
+            progress: None,
         }
     }
 
@@ -394,6 +397,52 @@ impl IndexBuilder {
     /// This is not supported for `NativeTable` since indexing is synchronous.
     pub fn wait_timeout(mut self, d: Duration) -> Self {
         self.wait_timeout = Some(d);
+        self
+    }
+
+    /// Progress callback for index building and distributed index finalization.
+    ///
+    /// LanceDB Embedded only. Supplying this callback to a LanceDB Enterprise table returns
+    /// [`Error::NotSupported`](crate::Error::NotSupported) when executed. For Enterprise job
+    /// progress, use [`Self::execute_async`] and [`Job::wait_with_progress`] instead.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use async_trait::async_trait;
+    /// use lance::index::IndexBuildProgress;
+    /// use lancedb::{Table, index::Index};
+    ///
+    /// #[derive(Debug)]
+    /// struct LogProgress;
+    ///
+    /// #[async_trait]
+    /// impl IndexBuildProgress for LogProgress {
+    ///     async fn stage_start(&self, stage: &str, total: Option<u64>, unit: &str) -> lance::Result<()> {
+    ///         eprintln!("{stage}: started (total: {total:?} {unit})");
+    ///         Ok(())
+    ///     }
+    ///
+    ///     async fn stage_progress(&self, stage: &str, completed: u64) -> lance::Result<()> {
+    ///         eprintln!("{stage}: {completed} completed");
+    ///         Ok(())
+    ///     }
+    ///
+    ///     async fn stage_complete(&self, stage: &str) -> lance::Result<()> {
+    ///         eprintln!("{stage}: complete");
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// # async fn example(table: &Table) -> lancedb::Result<()> {
+    /// table.create_index(&["vector"], Index::Auto)
+    ///     .progress(Arc::new(LogProgress))
+    ///     .execute_async().await?
+    ///     .wait().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn progress(mut self, progress: Arc<dyn IndexBuildProgress>) -> Self {
+        self.progress = Some(progress);
         self
     }
 

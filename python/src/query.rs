@@ -102,13 +102,9 @@ fn query_execution_options(
     max_batch_length: Option<u32>,
     timeout: Option<Duration>,
 ) -> QueryExecutionOptions {
-    let mut options = QueryExecutionOptions::default();
-    if let Some(max_batch_length) = max_batch_length {
-        options.max_batch_length = max_batch_length;
-    }
-    if let Some(timeout) = timeout {
-        options.timeout = Some(timeout);
-    }
+    let mut options =
+        QueryExecutionOptions::default().with_optional_max_batch_length(max_batch_length);
+    options.timeout = timeout;
     options
 }
 
@@ -430,6 +426,7 @@ pub struct PyQueryRequest {
     pub norm: Option<String>,
     pub order_by: Option<Vec<PyColumnOrdering>>,
     pub scan_in_order: Option<bool>,
+    pub ordered_results: bool,
 }
 
 impl From<AnyQuery> for PyQueryRequest {
@@ -474,6 +471,7 @@ impl From<AnyQuery> for PyQueryRequest {
                     .order_by
                     .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
                 scan_in_order: query_request.scan_in_order,
+                ordered_results: query_request.ordered_results,
             },
             AnyQuery::VectorQuery(vector_query) => Self {
                 limit: vector_query.base.limit,
@@ -517,6 +515,7 @@ impl From<AnyQuery> for PyQueryRequest {
                     .order_by
                     .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
                 scan_in_order: vector_query.base.scan_in_order,
+                ordered_results: vector_query.base.ordered_results,
             },
         }
     }
@@ -651,6 +650,10 @@ impl Query {
         self.inner = self.inner.clone().with_row_id();
     }
 
+    pub fn _with_row_address(&mut self, enabled: bool) {
+        self.inner = self.inner.clone().with_row_address(enabled);
+    }
+
     pub fn postfilter(&mut self) {
         self.inner = self.inner.clone().postfilter();
     }
@@ -732,7 +735,7 @@ impl Query {
         }
 
         Ok(FTSQuery {
-            inner: self.inner.clone(),
+            inner: self.inner.clone().with_row_address(false),
             fts_query: query,
         })
     }
@@ -975,6 +978,10 @@ impl FTSQuery {
 
 #[pymethods]
 impl FTSQuery {
+    pub fn ordered_results(&mut self, ordered: bool) {
+        self.inner = self.inner.clone().ordered_results(ordered);
+    }
+
     pub fn r#where(&mut self, predicate: String) {
         self.inner = self.inner.clone().only_if(predicate);
     }
@@ -1049,13 +1056,7 @@ impl FTSQuery {
             .full_text_search(self_.fts_query_for_execution());
 
         future_into_py(self_.py(), async move {
-            let mut opts = QueryExecutionOptions::default();
-            if let Some(max_batch_length) = max_batch_length {
-                opts.max_batch_length = max_batch_length;
-            }
-            if let Some(timeout) = timeout {
-                opts.timeout = Some(timeout);
-            }
+            let opts = query_execution_options(max_batch_length, timeout);
             let inner_stream = inner.execute_with_options(opts).await.infer_error()?;
             Ok(RecordBatchStream::new(inner_stream))
         })
@@ -1189,6 +1190,10 @@ pub struct VectorQuery {
 
 #[pymethods]
 impl VectorQuery {
+    pub fn ordered_results(&mut self, ordered: bool) {
+        self.inner = self.inner.clone().ordered_results(ordered);
+    }
+
     pub fn r#where(&mut self, predicate: String) {
         self.inner = self.inner.clone().only_if(predicate);
     }
@@ -1336,13 +1341,7 @@ impl VectorQuery {
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
         future_into_py(self_.py(), async move {
-            let mut opts = QueryExecutionOptions::default();
-            if let Some(max_batch_length) = max_batch_length {
-                opts.max_batch_length = max_batch_length;
-            }
-            if let Some(timeout) = timeout {
-                opts.timeout = Some(timeout);
-            }
+            let opts = query_execution_options(max_batch_length, timeout);
             let inner_stream = inner.execute_with_options(opts).await.infer_error()?;
             Ok(RecordBatchStream::new(inner_stream))
         })
@@ -1530,13 +1529,13 @@ impl HybridQuery {
 
     pub fn to_vector_query(&mut self) -> PyResult<VectorQuery> {
         Ok(VectorQuery {
-            inner: self.inner_vec.inner.clone(),
+            inner: self.inner_vec.inner.clone().ordered_results(true),
         })
     }
 
     pub fn to_fts_query(&mut self) -> PyResult<FTSQuery> {
         Ok(FTSQuery {
-            inner: self.inner_fts.inner.clone(),
+            inner: self.inner_fts.inner.clone().ordered_results(true),
             fts_query: self.inner_fts.fts_query.clone(),
         })
     }

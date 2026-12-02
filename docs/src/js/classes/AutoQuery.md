@@ -299,6 +299,30 @@ This query builder.
 
 ***
 
+### orderedResults()
+
+```ts
+orderedResults(ordered): this
+```
+
+Require vector or full-text hits in rank order (the default).
+Set false when you only need the selected rows and scores. The engine
+may then return the hits in any order. Explicit sort keys take precedence.
+
+#### Parameters
+
+* **ordered**: `boolean`
+
+#### Returns
+
+`this`
+
+#### Inherited from
+
+`StandardQueryBase.orderedResults`
+
+***
+
 ### outputSchema()
 
 ```ts
@@ -471,6 +495,10 @@ where(predicate): this
 
 A filter statement to be applied to this query.
 
+Full-text-only queries apply the filter before retrieving matches. Vector
+and hybrid queries also prefilter by default. Call
+[VectorQuery.postfilter](VectorQuery.md#postfilter) to filter their candidates after retrieval.
+
 The filter may be an SQL query string or an expression built with `col`,
 which preserves case-sensitive column names. For example:
 
@@ -499,6 +527,14 @@ on the filter column(s).
 
 Calling this multiple times combines the filters with a logical AND rather
 than replacing the previous filter.
+
+```ts
+const results = await table
+  .search("puppy", "fts")
+  .where("category = 'pet'")
+  .limit(1)
+  .toArray();
+```
 
 #### Inherited from
 

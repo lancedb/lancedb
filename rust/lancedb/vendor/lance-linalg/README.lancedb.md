@@ -1,5 +1,5 @@
 This directory contains `rust/lance-linalg` from Lance commit
-`06da8f03f1548016e245b43c763fd2ab01c80b3f` (version `16.0.0-beta.6`), licensed
+`e9e55fc85bdb2223730843384b510efce4c3962a` (version `16.0.0-beta.7`), licensed
 under Apache-2.0.
 
 LanceDB patches `src/distance/cosine.rs` to recompute FLOAT32 cosine distances

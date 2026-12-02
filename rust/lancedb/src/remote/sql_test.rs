@@ -2655,14 +2655,14 @@ fn normalizes_supported_uris() {
 #[test]
 fn derives_plaintext_endpoint_from_host_override() {
     assert_eq!(
-        resolve_sql_host_override(Some("http://localhost:10024"), None).unwrap(),
+        resolve_sql_host_override(Some("http://localhost:10024"), None, "").unwrap(),
         SqlTarget {
             uri: "http://localhost:10025".to_string(),
             tls: false,
         }
     );
     assert_eq!(
-        resolve_sql_host_override(Some("http://localhost:80"), None).unwrap(),
+        resolve_sql_host_override(Some("http://localhost:80"), None, "").unwrap(),
         SqlTarget {
             uri: "http://localhost:81".to_string(),
             tls: false,
@@ -2675,7 +2675,7 @@ fn rejects_unsafe_or_ambiguous_endpoints() {
     assert!(normalize_sql_host_override("ftp://localhost").is_err());
     assert!(normalize_sql_host_override("grpc://user@localhost").is_err());
     assert!(normalize_sql_host_override("grpc://localhost/path").is_err());
-    assert!(resolve_sql_host_override(Some("https://localhost"), None).is_err());
+    assert!(resolve_sql_host_override(Some("https://localhost"), None, "").is_err());
 }
 
 #[test]

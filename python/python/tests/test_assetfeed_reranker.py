@@ -179,3 +179,63 @@ def test_rerank_hybrid_return_score_all(api):
     )
     result = AssetFeedReranker(return_score="all").rerank_hybrid("query", vector, fts)
     assert {"_distance", "_score", "_relevance_score"} <= set(result.column_names)
+
+
+@pytest.mark.parametrize(
+    ("texts", "expected_ids"),
+    [
+        (["first document", None, "last document"], [2, 0]),
+        ([None, None, None], []),
+    ],
+)
+def test_nullable_documents(api, texts, expected_ids):
+    calls, reply = api
+    reply["results"] = [
+        {"index": 1, "relevance_score": 0.9},
+        {"index": 0, "relevance_score": 0.4},
+    ]
+    table = pa.table(
+        {
+            "id": [0, 1, 2],
+            "text": pa.array(texts, type=pa.string()),
+            "_distance": pa.array([0.0, 0.5, 1.0], type=pa.float32()),
+        }
+    )
+    result = AssetFeedReranker(top_n=2, return_score="all").rerank_vector(
+        "Which document is last?", table
+    )
+
+    assert result["id"].to_pylist() == expected_ids
+    assert result.schema.field("_relevance_score").type == pa.float32()
+    assert "_distance" in result.column_names
+    if expected_ids:
+        assert result["_relevance_score"].to_pylist() == pytest.approx([0.9, 0.4])
+        assert calls == [
+            (
+                API_URL,
+                {
+                    "model": "assetfeed/assetfeed-rerank-v1",
+                    "query": "Which document is last?",
+                    "documents": ["first document", "last document"],
+                    "top_n": 2,
+                },
+            )
+        ]
+    else:
+        assert calls == []
+
+
+def test_null_documents_excluded_before_max_documents_check(api):
+    calls, reply = api
+    reply["results"] = [{"index": i, "relevance_score": 0.5} for i in range(100)]
+    texts = [str(i) for i in range(100)] + [None]
+    table = pa.table(
+        {
+            "text": pa.array(texts, type=pa.string()),
+            "_distance": pa.array([0.0] * 101, type=pa.float32()),
+        }
+    )
+    result = AssetFeedReranker().rerank_vector("query", table)
+    assert len(result) == 100
+    assert len(calls) == 1
+    assert len(calls[0][1]["documents"]) == 100
