@@ -159,6 +159,7 @@ impl Scannable for RecordBatchReaderScannable {
             });
         };
 
+        // Bridge the blocking RecordBatchReader to an async stream via a channel.
         let (tx, rx) = tokio::sync::mpsc::channel::<crate::Result<RecordBatch>>(2);
         tokio::task::spawn_blocking(move || {
             for batch in reader {

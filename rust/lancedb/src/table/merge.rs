@@ -1510,7 +1510,6 @@ mod tests {
             Box::new(RecordBatchIterator::new(vec![Ok(b1)], schema));
 
         let mut merge = table.merge_insert(&["id"]);
-        // Remote HTTP transport retries=0 must not break native spill execution.
         merge
             .retries(0)
             .when_matched_update_all(None)
@@ -1567,7 +1566,6 @@ mod tests {
 
         let ctx = SessionContext::new();
 
-        // 1. ScannableProvider (Exact stats + repeated scans)
         let rescannable = Arc::new(
             crate::table::datafusion::scannable_exec::ScannableProvider::new(Box::new(vec![
                 b1.clone(),
@@ -1599,7 +1597,6 @@ mod tests {
             assert_eq!(total, 3);
         }
 
-        // 2. Threshold-exceeded stream wrapped with cast (streaming, preserves schema)
         let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
             vec![Ok(b1.clone()), Ok(b2.clone())],
             source_schema.clone(),
@@ -1620,7 +1617,6 @@ mod tests {
         let total: usize = rows.iter().map(|b| b.num_rows()).sum();
         assert_eq!(total, 3);
 
-        // 3. Empty source (Exact(0) + schema preserved)
         let empty_reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
             Vec::<std::result::Result<RecordBatch, arrow_schema::ArrowError>>::new(),
             source_schema,
@@ -1682,7 +1678,6 @@ mod tests {
         )
         .unwrap();
 
-        // Rescannable source
         let mut merge = table.merge_insert(&["id"]);
         merge
             .when_matched_update_all(None)
@@ -1690,7 +1685,6 @@ mod tests {
         let res = merge.execute(vec![b1]).await.unwrap();
         assert_eq!(res.num_inserted_rows, 1);
 
-        // Non-rescannable spill source (threshold=1 from connection)
         let b2 = RecordBatch::try_new(
             source_schema.clone(),
             vec![
@@ -1715,7 +1709,6 @@ mod tests {
         assert_eq!(res.num_updated_rows, 1);
         assert_eq!(res.num_inserted_rows, 1);
 
-        // Empty JSON/blob source
         let empty_reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
             Vec::<std::result::Result<RecordBatch, arrow_schema::ArrowError>>::new(),
             source_schema,
@@ -1880,7 +1873,6 @@ mod tests {
         use futures::StreamExt;
         use std::time::{Duration, Instant};
 
-        // 1. Verify run_with_deadline uses the original deadline rather than restarting.
         let budget = Duration::from_millis(180);
         let deadline = Some(tokio::time::Instant::now() + budget);
         let prep_sleep = Duration::from_millis(100);
@@ -1916,8 +1908,6 @@ mod tests {
             "execution should only get remaining budget (~80ms), took {exec_elapsed:?}"
         );
 
-        // 2. End-to-end: spill preparation finishes on batch 1, then batch 2 stalls
-        // during execution and hits the same deadline.
         let dir = tempfile::tempdir().unwrap();
         let conn = connect(dir.path().to_str().unwrap())
             .source_collect_threshold_bytes(1)
@@ -2101,9 +2091,7 @@ mod tests {
             ))
         };
 
-        // 1. With LANCE_MAX_TEMP_DIRECTORY_SIZE=1, spill/replay must fail with a spill-limit error.
         let prev = std::env::var_os("LANCE_MAX_TEMP_DIRECTORY_SIZE");
-        // SAFETY: serialized via #[serial_test::serial]
         unsafe {
             std::env::set_var("LANCE_MAX_TEMP_DIRECTORY_SIZE", "1");
         }
@@ -2127,7 +2115,6 @@ mod tests {
         );
         drop(guard);
 
-        // 2. Under the default quota, normal spill/replay succeeds and replays all rows.
         let mut merge = table.merge_insert(&["id"]);
         merge
             .when_matched_update_all(None)
