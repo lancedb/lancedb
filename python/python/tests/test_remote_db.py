@@ -4716,8 +4716,11 @@ def streamed_query_table(write_body):
         yield db.open_table("test"), queries
 
 
-@pytest.mark.parametrize("batch_size", [None, 0, 37, 1024])
-def test_query_sync_to_batches_yields_before_the_body_is_complete(batch_size):
+@pytest.mark.parametrize(
+    ("batch_size", "use_result"),
+    [(None, False), (0, False), (37, False), (1024, False), (None, True)],
+)
+def test_query_sync_batches_yield_before_the_body_is_complete(batch_size, use_result):
     server_batch_sizes = [1063, 81]
     values = list(range(sum(server_batch_sizes)))
     row_ids = [(1 << 32) + 2 * value for value in values]
@@ -4746,8 +4749,10 @@ def test_query_sync_to_batches_yields_before_the_body_is_complete(batch_size):
 
     with streamed_query_table(write_body) as (table, queries):
         query = table.search().select(["id"]).with_row_id(True)
-        reader = query.to_batches(batch_size=batch_size)
-        first_batch = reader.read_next_batch()
+        reader = (
+            query.to_result() if use_result else query.to_batches(batch_size=batch_size)
+        )
+        first_batch = next(reader)
         first_batch_read.set()
         received = [first_batch, *reader]
 

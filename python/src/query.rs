@@ -98,7 +98,7 @@ where
     Python::attach(|py| reader.into_pyarrow(py).map(|obj| obj.unbind()))
 }
 
-fn query_execution_options(
+pub(crate) fn query_execution_options(
     max_batch_length: Option<u32>,
     timeout: Option<Duration>,
 ) -> QueryExecutionOptions {

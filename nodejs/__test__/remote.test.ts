@@ -350,7 +350,10 @@ describe("remote connection", () => {
   it.each(["interrupted", "closed"])(
     "preserves the query result terminal state after a batch: %s",
     async (outcome) => {
-      const ipc = tableToIPC(makeArrowTable([{ id: 1 }]), "stream");
+      const serverBatch = makeArrowTable(
+        Array.from({ length: 1063 }, (_, id) => ({ id })),
+      );
+      const ipc = tableToIPC(serverBatch, "stream");
       let requestId: string | undefined;
       await withMockDatabase(
         (req, res) => {
@@ -381,7 +384,7 @@ describe("remote connection", () => {
         async (db) => {
           const table = await db.openTable("test");
           const result = await table.query().toResult();
-          expect((await result.next()).value.numRows).toBe(1);
+          expect((await result.next()).value.numRows).toBe(serverBatch.numRows);
           expect(() => result.metadata()).toThrow(MetadataPendingError);
           const pending = result.next();
           if (outcome === "closed") {

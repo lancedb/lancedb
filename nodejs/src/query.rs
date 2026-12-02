@@ -222,9 +222,10 @@ impl Query {
         cap: Option<BigInt>,
     ) -> napi::Result<NativeQueryResult> {
         let request = metadata_request(track, cap)?;
+        let options = QueryExecutionOptions::default().with_optional_max_batch_length(None);
         let result = self
             .inner
-            .execute_with_metadata(Default::default(), request)
+            .execute_with_metadata(options, request)
             .await
             .default_error()?;
         Ok(NativeQueryResult::new(result))
@@ -478,9 +479,10 @@ impl VectorQuery {
         cap: Option<BigInt>,
     ) -> napi::Result<NativeQueryResult> {
         let request = metadata_request(track, cap)?;
+        let options = QueryExecutionOptions::default().with_optional_max_batch_length(None);
         let result = self
             .inner
-            .execute_with_metadata(Default::default(), request)
+            .execute_with_metadata(options, request)
             .await
             .default_error()?;
         Ok(NativeQueryResult::new(result))
