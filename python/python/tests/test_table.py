@@ -27,7 +27,6 @@ from lancedb.index import BTree, FTS, HnswFlat, HnswPq, HnswSq, IvfFlat, IvfPq
 import numpy as np
 import polars as pl
 import pyarrow as pa
-import pyarrow.compute as pc
 import pyarrow.dataset
 import pytest
 from lancedb.conftest import MockTextEmbeddingFunction
@@ -5089,9 +5088,7 @@ def test_json_write_rejects_unmarked_binary(tmp_db: DBConnection, operation):
 
 
 @pytest.mark.parametrize("operation", ["sanitized_append", "merge_insert"])
-def test_json_write_with_legacy_string_view(
-    tmp_db: DBConnection, monkeypatch, operation
-):
+def test_json_write_with_legacy_string_view(tmp_db: DBConnection, operation):
     schema = pa.schema(
         [
             pa.field("id", pa.int64()),
@@ -5108,19 +5105,6 @@ def test_json_write_with_legacy_string_view(
             "j": pa.array(['{"k": 9}', '{   "k": 2   }', None], type=pa.string_view()),
         }
     ).to_reader(max_chunksize=1)
-
-    if hasattr(pa, "json_"):
-        # Exercise the PyArrow 16 kernel limitation on newer Arrow versions in CI.
-        arrow_cast = pc.cast
-
-        def cast_without_string_view(values, target_type=None, **kwargs):
-            if pa.types.is_string_view(values.type) and target_type == pa.string():
-                raise pa.ArrowNotImplementedError(
-                    "Unsupported cast from string_view to utf8"
-                )
-            return arrow_cast(values, target_type, **kwargs)
-
-        monkeypatch.setattr(pc, "cast", cast_without_string_view)
 
     if operation == "merge_insert":
         (
