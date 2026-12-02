@@ -2045,15 +2045,18 @@ class AttributeAccessNamespace(LanceNamespace):
 def test_query_result_uses_custom_namespace_route(tmp_path):
     from lancedb.exceptions import UnsupportedMetadata
 
-    root = str(tmp_path)
-    lancedb.connect_namespace("dir", {"root": root}).create_table(
-        "t", data=[{"id": 1, "text": "dog"}]
-    )
+    lancedb.connect(tmp_path).create_table("t", data=[{"id": 1, "text": "dog"}])
 
-    class QueryNamespace(AttributeAccessNamespace):
+    class QueryNamespace(LanceNamespace):
         def __init__(self):
-            super().__init__(root)
             self.requests = []
+
+        def namespace_id(self):
+            return f"query-result:{tmp_path}"
+
+        def describe_table(self, request):
+            assert request.id == ["t"]
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
 
         def query_table(self, request):
             self.requests.append(request)
