@@ -13,7 +13,6 @@ use futures::{StreamExt, TryStreamExt};
 use lance::dataset::{
     MergeInsertBuilder as LanceMergeInsertBuilder, WhenMatched, WhenNotMatchedBySource,
 };
-use lance_datafusion::spill::spilling_table_provider_with_job_disk_manager;
 use lance_datafusion::utils::StreamingWriteSource;
 use serde::{Deserialize, Serialize};
 
@@ -29,7 +28,7 @@ pub const DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES: usize = 64 * 1024 * 1024;
 enum PreparedMergeSource {
     Provider(Arc<dyn TableProvider>),
     Batches(Vec<RecordBatch>),
-    Spill(Arc<dyn TableProvider>),
+    Stream(datafusion_execution::SendableRecordBatchStream),
 }
 
 #[derive(Debug)]
@@ -79,28 +78,7 @@ impl TableProvider for MergeCastProvider {
         let plan = self.inner.scan(state, None, filters, limit).await?;
         let plan = super::datafusion::cast::cast_to_table_schema(plan, &self.table_schema)
             .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
-        if let Some(proj) = projection {
-            let plan_schema = plan.schema();
-            let exprs: Vec<_> = proj
-                .iter()
-                .map(|&idx| {
-                    let field = plan_schema.field(idx);
-                    (
-                        Arc::new(datafusion_physical_plan::expressions::Column::new(
-                            field.name(),
-                            idx,
-                        ))
-                            as Arc<dyn datafusion_physical_expr::PhysicalExpr>,
-                        field.name().clone(),
-                    )
-                })
-                .collect();
-            Ok(Arc::new(
-                datafusion_physical_plan::projection::ProjectionExec::try_new(exprs, plan)?,
-            ))
-        } else {
-            Ok(plan)
-        }
+        super::datafusion::scannable_exec::apply_projection(plan, projection)
     }
 }
 
@@ -120,9 +98,16 @@ fn wrap_prepared_source_with_cast(
                 MergeCastProvider::try_new(provider, table_schema)?,
             )))
         }
-        PreparedMergeSource::Spill(provider) => Ok(PreparedMergeSource::Spill(Arc::new(
-            MergeCastProvider::try_new(provider, table_schema)?,
-        ))),
+        PreparedMergeSource::Stream(stream) => {
+            let plan = Arc::new(lance_datafusion::exec::OneShotExec::new(stream));
+            let plan = super::datafusion::cast::cast_to_table_schema(plan, &table_schema)?;
+            Ok(PreparedMergeSource::Stream(
+                datafusion_physical_plan::execute_stream(
+                    plan,
+                    Arc::new(datafusion_execution::TaskContext::default()),
+                )?,
+            ))
+        }
     }
 }
 
@@ -140,10 +125,8 @@ async fn prepare_merge_source(
     let mut stream = source.scan_as_stream();
     let mut prefix = Vec::new();
     let mut bytes = 0usize;
-    let mut prefix_rows = 0usize;
     while let Some(batch) = stream.try_next().await? {
         bytes = bytes.saturating_add(batch.get_array_memory_size());
-        prefix_rows = prefix_rows.saturating_add(batch.num_rows());
         prefix.push(batch);
         if bytes > threshold_bytes {
             let remaining = stream.map(|batch| {
@@ -152,25 +135,11 @@ async fn prepare_merge_source(
             let chained = futures::stream::iter(
                 prefix
                     .into_iter()
-                    .map(|batch| Ok::<RecordBatch, datafusion_common::DataFusionError>(batch)),
+                    .map(Ok::<RecordBatch, datafusion_common::DataFusionError>),
             )
             .chain(remaining);
-            let source = Box::pin(RecordBatchStreamAdapter::new(schema.clone(), chained));
-            let ctx = datafusion::execution::context::SessionContext::new();
-            let provider = spilling_table_provider_with_job_disk_manager(
-                source,
-                0,
-                ctx.runtime_env().disk_manager.clone(),
-            )
-            .await
-            .map_err(Error::from)?;
-            let provider = Arc::new(
-                super::datafusion::scannable_exec::InexactRowCountProvider::new(
-                    provider,
-                    prefix_rows,
-                ),
-            );
-            return Ok(PreparedMergeSource::Spill(provider));
+            let stream = Box::pin(RecordBatchStreamAdapter::new(schema, chained));
+            return Ok(PreparedMergeSource::Stream(stream));
         }
     }
     let mut batches = prefix;
@@ -181,22 +150,31 @@ async fn prepare_merge_source(
     Ok(PreparedMergeSource::Batches(batches))
 }
 
+async fn run_with_deadline<F, T, E>(deadline: Option<tokio::time::Instant>, future: F) -> Result<T>
+where
+    F: std::future::Future<Output = std::result::Result<T, E>>,
+    Error: From<E>,
+{
+    match deadline {
+        Some(deadline) => match tokio::time::timeout_at(deadline, future).await {
+            Ok(result) => result.map_err(Error::from),
+            Err(_) => Err(Error::Runtime {
+                message: "merge insert timed out".to_string(),
+            }),
+        },
+        None => future.await.map_err(Error::from),
+    }
+}
+
 async fn execute_prepared_merge_source(
     job: lance::dataset::MergeInsertJob,
     prepared: PreparedMergeSource,
-    native_conflict_retries_enabled: bool,
+    _native_conflict_retries_enabled: bool,
 ) -> lance::Result<(Arc<lance::Dataset>, lance::dataset::MergeStats)> {
     match prepared {
         PreparedMergeSource::Provider(provider) => job.execute_provider(provider).await,
         PreparedMergeSource::Batches(batches) => job.execute_batches(batches).await,
-        PreparedMergeSource::Spill(provider) => {
-            if native_conflict_retries_enabled {
-                job.execute_provider(provider).await
-            } else {
-                let stream = lance_datafusion::exec::provider_to_stream(provider).await?;
-                job.execute(stream).await
-            }
-        }
+        PreparedMergeSource::Stream(stream) => job.execute(stream).await,
     }
 }
 
@@ -611,7 +589,14 @@ pub(crate) async fn execute_merge_insert(
     if needs_cast {
         validate_merge_source_fields(source_schema.fields(), schema.fields(), "")?;
     }
-    let prepared = prepare_merge_source(new_data, params.source_collect_threshold_bytes).await?;
+    let deadline = params
+        .timeout
+        .map(|timeout| tokio::time::Instant::now() + timeout);
+    let prepared = run_with_deadline(
+        deadline,
+        prepare_merge_source(new_data, params.source_collect_threshold_bytes),
+    )
+    .await?;
     let prepared = if needs_cast {
         wrap_prepared_source_with_cast(prepared, schema.clone())?
     } else {
@@ -654,8 +639,15 @@ pub(crate) async fn execute_merge_insert(
     builder.use_index(params.use_index);
 
     let mut job = builder;
-    if let Some(timeout) = params.timeout {
-        job.retry_timeout(timeout);
+    let remaining_timeout =
+        deadline.map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()));
+    if let Some(remaining) = remaining_timeout {
+        if remaining.is_zero() {
+            return Err(Error::Runtime {
+                message: "merge insert timed out".to_string(),
+            });
+        }
+        job.retry_timeout(remaining);
     }
     // `params.retries` only configures remote HTTP transport retries; native
     // Lance conflict retries are governed by the Lance builder's conflict retry
@@ -667,18 +659,7 @@ pub(crate) async fn execute_merge_insert(
     }
     let job = job.try_build()?;
     let execute = execute_prepared_merge_source(job, prepared, native_conflict_retries_enabled);
-    let (new_dataset, stats) = if let Some(timeout) = params.timeout {
-        match tokio::time::timeout(timeout, execute).await {
-            Ok(result) => result.map_err(Error::from)?,
-            Err(_) => {
-                return Err(Error::Runtime {
-                    message: "merge insert timed out".to_string(),
-                });
-            }
-        }
-    } else {
-        execute.await.map_err(Error::from)?
-    };
+    let (new_dataset, stats) = run_with_deadline(deadline, execute).await?;
     let mut new_dataset = new_dataset.as_ref().clone();
     if let Err(error) = super::freshness::preserve_function_freshness(
         &mut new_dataset,
@@ -1352,9 +1333,6 @@ mod tests {
     #[tokio::test]
     async fn prepare_merge_source_spill_reports_inexact_prefix_statistics_and_replays_all_batches()
     {
-        use datafusion::execution::context::SessionContext;
-        use datafusion_common::stats::Precision;
-        use datafusion_physical_plan::statistics::{StatisticsArgs, StatisticsContext};
         use futures::TryStreamExt;
 
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
@@ -1380,40 +1358,25 @@ mod tests {
             .await
             .unwrap();
 
-        let provider = match prepared {
-            super::PreparedMergeSource::Spill(provider) => provider,
-            _ => panic!("expected PreparedMergeSource::Spill"),
+        let super::PreparedMergeSource::Stream(stream) = prepared else {
+            panic!("expected PreparedMergeSource::Stream");
         };
 
-        let ctx = SessionContext::new();
-        for _ in 0..2 {
-            let plan = provider.scan(&ctx.state(), None, &[], None).await.unwrap();
-            assert_eq!(plan.schema(), schema);
-            let stats = StatisticsContext::new()
-                .compute(&*plan, &StatisticsArgs::new())
-                .unwrap();
-            assert_eq!(stats.num_rows, Precision::Inexact(5));
-
-            let batches: Vec<_> = plan
-                .execute(0, ctx.task_ctx())
-                .unwrap()
-                .try_collect()
-                .await
-                .unwrap();
-            let ids: Vec<i32> = batches
-                .iter()
-                .flat_map(|batch| {
-                    batch["id"]
-                        .as_any()
-                        .downcast_ref::<Int32Array>()
-                        .unwrap()
-                        .values()
-                        .iter()
-                        .copied()
-                })
-                .collect();
-            assert_eq!(ids, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
-        }
+        assert_eq!(stream.schema(), schema);
+        let batches: Vec<_> = stream.try_collect().await.unwrap();
+        let ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch["id"]
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
     }
 
     #[rstest::rstest]
@@ -1475,7 +1438,7 @@ mod tests {
         let prepared = super::prepare_merge_source(Box::new(reader), 1)
             .await
             .unwrap();
-        assert!(matches!(prepared, super::PreparedMergeSource::Spill(_)));
+        assert!(matches!(prepared, super::PreparedMergeSource::Stream(_)));
 
         let mut builder =
             LanceMergeInsertBuilder::try_new(dataset, vec!["id".to_string()]).unwrap();
@@ -1636,7 +1599,7 @@ mod tests {
             assert_eq!(total, 3);
         }
 
-        // 2. Spill provider wrapped with InexactRowCountProvider (Inexact stats + repeated scans)
+        // 2. Threshold-exceeded stream wrapped with cast (streaming, preserves schema)
         let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
             vec![Ok(b1.clone()), Ok(b2.clone())],
             source_schema.clone(),
@@ -1647,28 +1610,15 @@ mod tests {
             .unwrap();
         let prepared =
             super::wrap_prepared_source_with_cast(prepared, table_schema.clone()).unwrap();
-        let spill_provider = match prepared {
-            super::PreparedMergeSource::Spill(provider) => provider,
-            _ => panic!("expected PreparedMergeSource::Spill"),
+        let super::PreparedMergeSource::Stream(stream) = prepared else {
+            panic!("expected PreparedMergeSource::Stream");
         };
-        for _ in 0..2 {
-            let plan = spill_provider
-                .scan(&ctx.state(), None, &[], None)
-                .await
-                .unwrap();
-            let stats = StatisticsContext::new()
-                .compute(&*plan, &StatisticsArgs::new())
-                .unwrap();
-            assert_eq!(stats.num_rows, Precision::Inexact(2));
-            let rows: Vec<_> = plan
-                .execute(0, ctx.task_ctx())
-                .unwrap()
-                .try_collect()
-                .await
-                .unwrap();
-            let total: usize = rows.iter().map(|b| b.num_rows()).sum();
-            assert_eq!(total, 3);
-        }
+        assert!(lance_arrow::json::is_arrow_json_field(
+            stream.schema().field_with_name("payload").unwrap()
+        ));
+        let rows: Vec<_> = stream.try_collect().await.unwrap();
+        let total: usize = rows.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total, 3);
 
         // 3. Empty source (Exact(0) + schema preserved)
         let empty_reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
@@ -1680,9 +1630,8 @@ mod tests {
             .unwrap();
         let empty_prepared =
             super::wrap_prepared_source_with_cast(empty_prepared, table_schema).unwrap();
-        let empty_provider = match empty_prepared {
-            super::PreparedMergeSource::Provider(provider) => provider,
-            _ => panic!("expected PreparedMergeSource::Provider"),
+        let super::PreparedMergeSource::Provider(empty_provider) = empty_prepared else {
+            panic!("expected PreparedMergeSource::Provider");
         };
         let empty_plan = empty_provider
             .scan(&ctx.state(), None, &[], None)
@@ -1789,6 +1738,404 @@ mod tests {
             .unwrap();
         let total: usize = rows.iter().map(|b| b.num_rows()).sum();
         assert_eq!(total, 2);
+    }
+
+    #[tokio::test]
+    async fn gate5360_delete_missing_rescannable_reordered_source() {
+        use futures::TryStreamExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let target_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("val", DataType::Int32, false),
+        ]));
+        let initial = RecordBatch::try_new(
+            target_schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int32Array::from(vec![10, 20])),
+            ],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("reordered_delete_missing", initial)
+            .execute()
+            .await
+            .unwrap();
+
+        let source_schema = Arc::new(Schema::new(vec![
+            Field::new("val", DataType::Int32, false),
+            Field::new("id", DataType::Int32, false),
+        ]));
+        let source = RecordBatch::try_new(
+            source_schema,
+            vec![
+                Arc::new(Int32Array::from(vec![10])),
+                Arc::new(Int32Array::from(vec![1])),
+            ],
+        )
+        .unwrap();
+
+        let mut merge = table.merge_insert(&["id"]);
+        merge.when_not_matched_by_source_delete(None);
+        let res = merge.execute(vec![source]).await.unwrap();
+        assert_eq!(res.num_deleted_rows, 1);
+
+        let rows: Vec<_> = table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let ids: Vec<i32> = rows
+            .iter()
+            .flat_map(|b| {
+                b["id"]
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(ids, vec![1]);
+        assert_eq!(table.count_rows(None).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn merge_insert_timeout_covers_slow_non_rescannable_source_preparation() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("val", DataType::Int32, false),
+        ]));
+        let initial = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(Int32Array::from(vec![10])),
+            ],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("slow_prep_timeout", initial)
+            .execute()
+            .await
+            .unwrap();
+        let version_before = table.version().await.unwrap();
+
+        let slow_schema = schema.clone();
+        let stream: crate::arrow::SendableRecordBatchStream =
+            Box::pin(crate::arrow::SimpleRecordBatchStream {
+                schema: slow_schema.clone(),
+                stream: futures::stream::once(async move {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    RecordBatch::try_new(
+                        slow_schema,
+                        vec![
+                            Arc::new(Int32Array::from(vec![2])),
+                            Arc::new(Int32Array::from(vec![20])),
+                        ],
+                    )
+                    .map_err(crate::Error::from)
+                }),
+            });
+
+        let start = Instant::now();
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .timeout(Duration::from_millis(80))
+            .when_not_matched_insert_all();
+        let err = merge.execute(stream).await.unwrap_err();
+        let elapsed = start.elapsed();
+
+        assert!(
+            matches!(&err, crate::Error::Runtime { message } if message == "merge insert timed out"),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "expected timeout during preparation, took {elapsed:?}"
+        );
+        assert_eq!(table.version().await.unwrap(), version_before);
+        assert_eq!(table.count_rows(None).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn merge_insert_timeout_execution_receives_only_remaining_budget_after_preparation() {
+        use futures::StreamExt;
+        use std::time::{Duration, Instant};
+
+        // 1. Verify run_with_deadline uses the original deadline rather than restarting.
+        let budget = Duration::from_millis(180);
+        let deadline = Some(tokio::time::Instant::now() + budget);
+        let prep_sleep = Duration::from_millis(100);
+        super::run_with_deadline(deadline, async move {
+            tokio::time::sleep(prep_sleep).await;
+            Ok::<_, crate::Error>(())
+        })
+        .await
+        .unwrap();
+
+        let remaining = deadline
+            .unwrap()
+            .saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            remaining < Duration::from_millis(120),
+            "remaining budget {remaining:?} should reflect elapsed preparation time"
+        );
+
+        let exec_start = Instant::now();
+        let err = super::run_with_deadline(deadline, async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            Ok::<_, crate::Error>(())
+        })
+        .await
+        .unwrap_err();
+        let exec_elapsed = exec_start.elapsed();
+        assert!(
+            matches!(&err, crate::Error::Runtime { message } if message == "merge insert timed out"),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            exec_elapsed < Duration::from_millis(130),
+            "execution should only get remaining budget (~80ms), took {exec_elapsed:?}"
+        );
+
+        // 2. End-to-end: spill preparation finishes on batch 1, then batch 2 stalls
+        // during execution and hits the same deadline.
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .source_collect_threshold_bytes(1)
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("val", DataType::Int32, false),
+        ]));
+        let initial = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(Int32Array::from(vec![10])),
+            ],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("spill_exec_timeout", initial)
+            .execute()
+            .await
+            .unwrap();
+
+        let b1 = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![2])),
+                Arc::new(Int32Array::from(vec![20])),
+            ],
+        )
+        .unwrap();
+        let slow_schema = schema.clone();
+        let stream: crate::arrow::SendableRecordBatchStream =
+            Box::pin(crate::arrow::SimpleRecordBatchStream {
+                schema,
+                stream: futures::stream::iter([Ok(b1)]).chain(futures::stream::once(async move {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    RecordBatch::try_new(
+                        slow_schema,
+                        vec![
+                            Arc::new(Int32Array::from(vec![3])),
+                            Arc::new(Int32Array::from(vec![30])),
+                        ],
+                    )
+                    .map_err(crate::Error::from)
+                })),
+            });
+
+        let start = Instant::now();
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .timeout(Duration::from_millis(100))
+            .when_not_matched_insert_all();
+        let err = merge.execute(stream).await.unwrap_err();
+        let elapsed = start.elapsed();
+
+        assert!(
+            matches!(&err, crate::Error::Runtime { message } if message == "merge insert timed out"),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "expected execution timeout from remaining budget, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_insert_completes_within_configured_timeout() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("val", DataType::Int32, false),
+        ]));
+        let initial = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(Int32Array::from(vec![10])),
+            ],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("within_timeout", initial)
+            .execute()
+            .await
+            .unwrap();
+
+        let source = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int32Array::from(vec![100, 200])),
+            ],
+        )
+        .unwrap();
+        let reader: Box<dyn RecordBatchReader + Send> =
+            Box::new(RecordBatchIterator::new(vec![Ok(source)], schema));
+
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .timeout(Duration::from_secs(5))
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let res = merge.execute(reader).await.unwrap();
+        assert_eq!(res.num_updated_rows, 1);
+        assert_eq!(res.num_inserted_rows, 1);
+        assert_eq!(table.count_rows(None).await.unwrap(), 2);
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn gate5360_spill_honors_disk_quota() {
+        struct EnvGuard {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: serialized via #[serial_test::serial]
+                unsafe {
+                    match &self.prev {
+                        Some(v) => std::env::set_var(self.key, v),
+                        None => std::env::remove_var(self.key),
+                    }
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .source_collect_threshold_bytes(1)
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("payload", DataType::LargeBinary, false),
+        ]));
+        let initial = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(arrow_array::LargeBinaryArray::from(vec![
+                    b"a".as_slice(),
+                    b"b".as_slice(),
+                ])),
+            ],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("spill_quota", initial)
+            .execute()
+            .await
+            .unwrap();
+
+        // Exceed both source_collect_threshold_bytes (1 byte) and Lance's 100 MiB
+        // in-memory replay buffer so source replay must spill to Lance's disk manager.
+        let chunk = vec![7u8; 2 * 1024 * 1024];
+        let make_reader = || -> Box<dyn RecordBatchReader + Send> {
+            let batches = (0..55).map(|i| {
+                let id = if i == 0 { 1 } else { i + 2 };
+                Ok(RecordBatch::try_new(
+                    schema.clone(),
+                    vec![
+                        Arc::new(Int32Array::from(vec![id])),
+                        Arc::new(arrow_array::LargeBinaryArray::from(vec![chunk.as_slice()])),
+                    ],
+                )
+                .unwrap())
+            });
+            Box::new(RecordBatchIterator::new(
+                batches.collect::<Vec<_>>(),
+                schema.clone(),
+            ))
+        };
+
+        // 1. With LANCE_MAX_TEMP_DIRECTORY_SIZE=1, spill/replay must fail with a spill-limit error.
+        let prev = std::env::var_os("LANCE_MAX_TEMP_DIRECTORY_SIZE");
+        // SAFETY: serialized via #[serial_test::serial]
+        unsafe {
+            std::env::set_var("LANCE_MAX_TEMP_DIRECTORY_SIZE", "1");
+        }
+        let guard = EnvGuard {
+            key: "LANCE_MAX_TEMP_DIRECTORY_SIZE",
+            prev,
+        };
+
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let err = merge.execute(make_reader()).await.unwrap_err();
+        let err_msg = err.to_string().to_lowercase();
+        assert!(
+            err_msg.contains("limit")
+                || err_msg.contains("spill")
+                || err_msg.contains("temp")
+                || err_msg.contains("disk"),
+            "expected spill-limit error, got: {err}"
+        );
+        drop(guard);
+
+        // 2. Under the default quota, normal spill/replay succeeds and replays all rows.
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let res = merge.execute(make_reader()).await.unwrap();
+        assert_eq!(res.num_updated_rows, 1);
+        assert_eq!(res.num_inserted_rows, 54);
+        assert_eq!(table.count_rows(None).await.unwrap(), 56);
     }
 }
 

@@ -9,7 +9,9 @@ use datafusion_catalog::{Session, TableProvider};
 use datafusion_common::{DataFusionError, Result as DFResult, Statistics, stats::Precision};
 use datafusion_execution::{SendableRecordBatchStream, TaskContext};
 use datafusion_expr::{Expr, TableType};
-use datafusion_physical_expr::{EquivalenceProperties, Partitioning};
+use datafusion_physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
+use datafusion_physical_plan::expressions::Column;
+use datafusion_physical_plan::projection::ProjectionExec;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion_physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
@@ -59,20 +61,44 @@ impl TableProvider for ScannableProvider {
     async fn scan(
         &self,
         _state: &dyn Session,
-        _projection: Option<&Vec<usize>>,
+        projection: Option<&Vec<usize>>,
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
-        let source = match self.source.lock() {
-            Ok(source) => source,
-            Err(poison) => poison.into_inner(),
+        let plan: Arc<dyn ExecutionPlan> = {
+            let source = match self.source.lock() {
+                Ok(source) => source,
+                Err(poison) => poison.into_inner(),
+            };
+            Arc::new(ScannableExec::from_shared(
+                self.source.clone(),
+                source.schema(),
+                source.num_rows(),
+            ))
         };
-        Ok(Arc::new(ScannableExec::from_shared(
-            self.source.clone(),
-            source.schema(),
-            source.num_rows(),
-        )))
+        apply_projection(plan, projection)
     }
+}
+
+pub(crate) fn apply_projection(
+    plan: Arc<dyn ExecutionPlan>,
+    projection: Option<&Vec<usize>>,
+) -> DFResult<Arc<dyn ExecutionPlan>> {
+    let Some(indices) = projection else {
+        return Ok(plan);
+    };
+    let schema = plan.schema();
+    let exprs: Vec<_> = indices
+        .iter()
+        .map(|&idx| {
+            let field = schema.field(idx);
+            (
+                Arc::new(Column::new(field.name(), idx)) as Arc<dyn PhysicalExpr>,
+                field.name().clone(),
+            )
+        })
+        .collect();
+    Ok(Arc::new(ProjectionExec::try_new(exprs, plan)?))
 }
 
 impl std::fmt::Debug for ScannableExec {
@@ -226,12 +252,14 @@ impl ExecutionPlan for ScannableExec {
 }
 
 /// A DataFusion `TableProvider` wrapper that reports an inexact lower-bound row count.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
 pub(crate) struct InexactRowCountProvider {
     inner: Arc<dyn TableProvider>,
     prefix_rows: usize,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl InexactRowCountProvider {
     pub(crate) fn new(inner: Arc<dyn TableProvider>, prefix_rows: usize) -> Self {
         Self { inner, prefix_rows }
@@ -262,12 +290,14 @@ impl TableProvider for InexactRowCountProvider {
 
 /// An `ExecutionPlan` wrapper that preserves child schema, partitioning, and
 /// execution while reporting `Precision::Inexact(prefix_rows)` for `num_rows`.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
 pub(crate) struct InexactRowCountExec {
     inner: Arc<dyn ExecutionPlan>,
     prefix_rows: usize,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl InexactRowCountExec {
     pub(crate) fn new(inner: Arc<dyn ExecutionPlan>, prefix_rows: usize) -> Self {
         Self { inner, prefix_rows }
@@ -428,6 +458,81 @@ mod tests {
             .unwrap();
         assert_eq!(stats.num_rows, Precision::Inexact(2));
 
+        let rows: Vec<_> = plan
+            .execute(0, ctx.task_ctx())
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(rows, vec![batch]);
+    }
+
+    #[tokio::test]
+    async fn provider_applies_projection_preserves_stats_and_rescans() {
+        let batch = record_batch!(("val", Int64, [10, 20]), ("id", Int64, [1, 2])).unwrap();
+        let provider = ScannableProvider::new(Box::new(vec![batch.clone()]));
+        let ctx = SessionContext::new();
+
+        // 1. Projection [1] returns only [id]
+        let proj_id = vec![1];
+        for _ in 0..2 {
+            let plan = provider
+                .scan(&ctx.state(), Some(&proj_id), &[], None)
+                .await
+                .unwrap();
+            let plan_schema = plan.schema();
+            let field_names: Vec<_> = plan_schema
+                .fields()
+                .iter()
+                .map(|f| f.name().as_str())
+                .collect();
+            assert_eq!(field_names, vec!["id"]);
+            let stats = datafusion_physical_plan::statistics::StatisticsContext::new()
+                .compute(&*plan, &StatisticsArgs::new())
+                .unwrap();
+            assert_eq!(stats.num_rows, Precision::Exact(2));
+            let rows: Vec<_> = plan
+                .execute(0, ctx.task_ctx())
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            assert_eq!(rows, vec![record_batch!(("id", Int64, [1, 2])).unwrap()]);
+        }
+
+        // 2. Reordered projection [1, 0] returns [id, val]
+        let proj_reordered = vec![1, 0];
+        for _ in 0..2 {
+            let plan = provider
+                .scan(&ctx.state(), Some(&proj_reordered), &[], None)
+                .await
+                .unwrap();
+            let plan_schema = plan.schema();
+            let field_names: Vec<_> = plan_schema
+                .fields()
+                .iter()
+                .map(|f| f.name().as_str())
+                .collect();
+            assert_eq!(field_names, vec!["id", "val"]);
+            let stats = datafusion_physical_plan::statistics::StatisticsContext::new()
+                .compute(&*plan, &StatisticsArgs::new())
+                .unwrap();
+            assert_eq!(stats.num_rows, Precision::Exact(2));
+            let rows: Vec<_> = plan
+                .execute(0, ctx.task_ctx())
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            assert_eq!(
+                rows,
+                vec![record_batch!(("id", Int64, [1, 2]), ("val", Int64, [10, 20])).unwrap()]
+            );
+        }
+
+        // 3. Projection None returns complete original schema [val, id]
+        let plan = provider.scan(&ctx.state(), None, &[], None).await.unwrap();
+        assert_eq!(plan.schema(), batch.schema());
         let rows: Vec<_> = plan
             .execute(0, ctx.task_ctx())
             .unwrap()
