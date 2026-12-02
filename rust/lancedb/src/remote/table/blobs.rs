@@ -3931,9 +3931,18 @@ mod tests {
             ],
         )
         .unwrap();
+        offset_descriptor_batch_response(&batch, query_version, identity)
+    }
+
+    fn offset_descriptor_batch_response(
+        batch: &RecordBatch,
+        query_version: Option<u64>,
+        identity: Option<&str>,
+    ) -> http::Response<Vec<u8>> {
         let mut body = Vec::new();
-        let mut writer = arrow_ipc::writer::StreamWriter::try_new(&mut body, &schema).unwrap();
-        writer.write(&batch).unwrap();
+        let mut writer =
+            arrow_ipc::writer::StreamWriter::try_new(&mut body, batch.schema_ref()).unwrap();
+        writer.write(batch).unwrap();
         writer.finish().unwrap();
         drop(writer);
 
@@ -4058,6 +4067,59 @@ mod tests {
         assert_eq!(first.read().await.unwrap(), &PAYLOAD[2..]);
         assert_eq!(duplicate.tell().await.unwrap(), 0);
         assert_eq!(duplicate.read().await.unwrap(), PAYLOAD);
+    }
+
+    #[tokio::test]
+    async fn remote_take_blob_files_preserves_null_parents_in_a_pinned_nested_projection() {
+        let mut table = RemoteTable::new_mock(
+            "my_table".into(),
+            |request| {
+                assert_eq!(request.url().path(), "/v1/table/my_table/query/");
+                assert_eq!(request.headers()[QUERY_SNAPSHOT_HEADER], SNAPSHOT_A);
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+                assert_eq!(
+                    body["columns"],
+                    serde_json::json!(["info.image", ROW_OFFSET])
+                );
+                assert_eq!(body["version"], 7);
+                // Arrow can retain a non-null child under a null struct row.
+                let child = descriptors(&[
+                    Some((BlobKind::Inline, 5)),
+                    Some((BlobKind::Inline, 0)),
+                    Some((BlobKind::Inline, 3)),
+                ]);
+                let field = lance_core::datatypes::BLOB_V2_DESC_FIELD
+                    .clone()
+                    .with_name("image");
+                let info = StructArray::new(
+                    vec![field].into(),
+                    vec![Arc::new(child)],
+                    Some(vec![false, true, true].into()),
+                );
+                let batch = RecordBatch::try_from_iter([
+                    ("info", Arc::new(info) as Arc<dyn Array>),
+                    (ROW_OFFSET, Arc::new(UInt64Array::from(vec![0, 1, 2]))),
+                    (ROW_ID, Arc::new(UInt64Array::from(vec![10, 20, 30]))),
+                ])
+                .unwrap();
+                offset_descriptor_batch_response(&batch, Some(7), Some(SNAPSHOT_A))
+            },
+            Some(Version::new(1, 16, 0)),
+        );
+        *table.version.write().await = Some(7);
+        table.expected_query_snapshot = Some(SNAPSHOT_A.into());
+        let files = table
+            .take_blob_files("info.image", &[2, 0, 1])
+            .await
+            .unwrap();
+        assert_eq!(
+            files
+                .iter()
+                .map(|file| file.as_ref().map(BlobFile::size))
+                .collect::<Vec<_>>(),
+            [Some(3), None, Some(0)],
+        );
     }
 
     #[tokio::test]

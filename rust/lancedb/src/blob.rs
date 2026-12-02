@@ -19,6 +19,7 @@ use std::sync::Arc;
 use arrow_array::LargeBinaryArray;
 use arrow_array::builder::LargeBinaryBuilder;
 use arrow_schema::{DataType, Field, Schema};
+use lance::dataset::mem_wal::DatasetMemWalExt;
 use lance::dataset::{BlobRangeRequest as LanceBlobRangeRequest, Dataset, WriteParams};
 use lance_arrow::FieldExt;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};

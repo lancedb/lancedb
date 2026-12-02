@@ -1709,8 +1709,9 @@ impl Table {
     ///
     /// LanceDB Embedded supports Blob v1 and v2. LanceDB Enterprise requires
     /// Blob v2 on a native table and a gateway that verifies query snapshots.
-    /// Realtime/MemWAL tables do not support this operation. On Enterprise,
-    /// eligible ranges of at least 32 MiB can use direct Blob reads when enabled.
+    /// Realtime/MemWAL tables do not support this operation. When Enterprise
+    /// direct Blob reads are enabled, eligible ranges at or above the client's
+    /// threshold can use them. The client threshold defaults to 32 MiB.
     ///
     /// ```
     /// # use lancedb::Table;

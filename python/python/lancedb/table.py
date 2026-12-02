@@ -3100,8 +3100,9 @@ class Table(ABC):
 
         Embedded supports Blob v1 and v2. Enterprise supports Blob V2 columns
         on native tables and requires a gateway that verifies query snapshots.
-        Realtime/MemWAL tables are unsupported. Eligible Enterprise ranges of
-        at least 32 MiB may use direct Blob reads when enabled.
+        Realtime/MemWAL tables are unsupported. When Enterprise direct Blob reads
+        are enabled, eligible ranges at or above the client's threshold may use
+        them. The client threshold defaults to 32 MiB.
 
         ```python
         for video in table.take_blob_files("video", [5, 1, 5], buffer_size=0):
