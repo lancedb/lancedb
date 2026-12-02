@@ -57,8 +57,10 @@ the original trailing parts remain staged.
 #### Parameters
 
 * **data**: [`Data`](../type-aliases/Data.md)
-* **options?**: `object`
-    * **options.idempotencyKey?**: `string`
+
+* **options?**
+
+* **options.idempotencyKey?**: `string`
 
 #### Returns
 

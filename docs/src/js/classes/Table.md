@@ -144,25 +144,10 @@ containing the new version number of the table after altering the columns.
 
 ***
 
-### blobColumns()
-
-```ts
-abstract blobColumns(): Promise<string[]>
-```
-
-Blob v2 columns addressable by row ID, including struct-nested dotted paths.
-Blobs inside lists are omitted because a row ID does not identify an element.
-
-#### Returns
-
-`Promise`&lt;`string`[]&gt;
-
-***
-
 ### beginWrite()
 
 ```ts
-beginWrite(mode): Promise<StagedWrite>
+beginWrite(_mode): Promise<StagedWrite>
 ```
 
 Start a staged append or overwrite on this writable table and branch.
@@ -171,7 +156,7 @@ Enterprise requires a server with multipart write support.
 
 #### Parameters
 
-* **mode**: [`AddDataOptions`](../interfaces/AddDataOptions.md)["mode"] = `"append"`
+* **\_mode**: `"append"` \| `"overwrite"` = `"append"`
 
 #### Returns
 
@@ -185,6 +170,21 @@ const worker = await workerTable.openWrite(write.id);
 await worker.add([{ id: 42 }], { idempotencyKey: "task-1" });
 const { version } = await write.commit();
 ```
+
+***
+
+### blobColumns()
+
+```ts
+abstract blobColumns(): Promise<string[]>
+```
+
+Blob v2 columns addressable by row ID, including struct-nested dotted paths.
+Blobs inside lists are omitted because a row ID does not identify an element.
+
+#### Returns
+
+`Promise`&lt;`string`[]&gt;
 
 ***
 
@@ -1331,14 +1331,14 @@ after use.
 ### openWrite()
 
 ```ts
-openWrite(writeId): Promise<StagedWrite>
+openWrite(_writeId): Promise<StagedWrite>
 ```
 
 Reopen a staged write on its original writable table and branch.
 
 #### Parameters
 
-* **writeId**: `string`
+* **\_writeId**: `string`
 
 #### Returns
 
