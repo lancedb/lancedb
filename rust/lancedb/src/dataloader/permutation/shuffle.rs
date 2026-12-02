@@ -28,6 +28,8 @@ use crate::{
     dataloader::permutation::util::{TemporaryDirectory, non_crypto_rng},
 };
 
+pub(super) const PERMUTATION_SHUFFLE_RUN_ROWS: u64 = 10 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct ShufflerConfig {
     /// An optional seed to make the shuffle deterministic
