@@ -1,10 +1,14 @@
 # LanceDB Documentation
 
-LanceDB docs are available at [docs.lancedb.com](https://docs.lancedb.com).
+For website guides in `docs/web`, start with
+[Documentation in CONTRIBUTING.md](../CONTRIBUTING.md#documentation). That
+covers editing pages, generated examples, previews, availability and drafts.
 
-The SDK docs are built and deployed automatically by [Github Actions](../.github/workflows/docs.yml)
-whenever a commit is pushed to the `main` branch. So it is possible for the docs to show
-unreleased features.
+This page covers the SDK reference in `docs/src`, built with MkDocs. Its
+[GitHub Actions workflow](../.github/workflows/docs.yml) runs a strict build on
+PRs that change the docs, Python sources, or workflow. Pushes to `main` build and
+deploy the reference, so it can include unreleased APIs. That is separate from
+the release editions of the Mintlify website.
 
 ## Building the docs
 
@@ -25,7 +29,7 @@ Run these commands from the LanceDB repository root. The subshell changes into
 If you want to just generate the HTML files:
 
 ```shell
-(cd docs && PYTHONPATH=. mkdocs build)
+(cd docs && PYTHONPATH=. mkdocs build --strict)
 ```
 
 If successful, you should see a `docs/site` directory in the repository root that

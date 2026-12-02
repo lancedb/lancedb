@@ -4,25 +4,26 @@ sidebarTitle: "Quickstart"
 description: "Install LanceDB, create a table, and run your first vector search."
 icon: rocket
 ---
-import { PyConnect, TsConnect, RsConnect, PyConnectEnterprisePlaceholders, TsConnectEnterprisePlaceholders, RsConnectEnterprisePlaceholders } from '/snippets/connection.mdx';
-import { PyQuickstartData, PyQuickstartCreateTable, PyQuickstartAddData, PyQuickstartVectorSearch1, TsQuickstartData, TsQuickstartCreateTable, TsQuickstartAddData, TsQuickstartVectorSearch1, RsQuickstartDefineStruct, RsQuickstartData, RsQuickstartCreateTable, RsQuickstartAddData, RsQuickstartVectorSearch1 } from '/snippets/quickstart.mdx';
+import { PyConnect, TsConnect, RsConnect, PyConnectObjectStorage, TsConnectObjectStorage, RsConnectObjectStorage, PyConnectEnterprisePlaceholders, TsConnectEnterprisePlaceholders, RsConnectEnterprisePlaceholders } from '/snippets/connection.mdx';
+import { PyQuickstartData, PyQuickstartCreateTable, PyQuickstartAddData, PyQuickstartCurateSample, PyQuickstartCurateDedupeSetup, PyQuickstartCurateDedupe, PyQuickstartCurateDedupeQuery, PyQuickstartFlattenStats, PyQuickstartAddFeature, PyQuickstartMultimodalBytes, PyQuickstartTraining, TsQuickstartData, TsQuickstartCreateTable, TsQuickstartAddData, TsQuickstartVectorSearch1, TsQuickstartMultimodalBytes, RsQuickstartDefineStruct, RsQuickstartData, RsQuickstartCreateTable, RsQuickstartAddData, RsQuickstartVectorSearch1, RsQuickstartMultimodalBytes } from '/snippets/quickstart.mdx';
 
-This quickstart uses a local database and works without an account or API key.
-
-Follow the steps below, or jump to the [complete examples](#code) to copy a runnable program.
+This quickstart walks you through creating a table, searching your data, and preparing it for training.
+By default, it uses LanceDB Embedded with a local database, so no account or API key is required.
+To follow along with an existing LanceDB Enterprise deployment, use the
+[Enterprise connection instructions](#connect-to-lancedb-enterprise).
 
 ## 1\. Install LanceDB {#1-install-lancedb}
 
-Choose your language. Python uses Polars to display the search results. TypeScript needs Node.js 22.18 or later to run the `.mts` example directly.
+Choose your language. Python uses Pandas to display the search results. TypeScript needs Node.js 22.18 or later to run the `.mts` example directly.
 
 <CodeGroup>
 ```bash Python (pip) icon="python"
-pip install lancedb polars
+pip install lancedb pandas
 ```
 
 ```bash Python (uv) icon="python"
 uv venv
-uv pip install lancedb polars
+uv pip install lancedb pandas
 ```
 
 ```bash TypeScript icon="square-js"
@@ -58,8 +59,11 @@ uv add --prerelease allow --index https://pypi.fury.io/lancedb/ lancedb
 ```
 </CodeGroup>
 
-If you also need the optional `lance` Python API, install the `pylance` extra and
-include the Lance preview index:
+Most applications only need `lancedb`. Install the optional `pylance` extra and
+include the Lance preview index only when building query engines or connectors,
+calling format-level `lance` APIs directly, or converting plain-scan lazy blob
+handles with `to_pandas()`. Legacy plain-scan byte conversions use LanceDB's
+native path and do not require `pylance`:
 
 <CodeGroup>
 ```bash Python (pip) icon="terminal"
@@ -99,9 +103,11 @@ with `Illegal instruction`.
 Install `lancedb-compat` instead. It exposes the same API (`import lancedb` still works), is built at the
 `x86-64-v2` baseline, and uses runtime SIMD dispatch to still use AVX2, FMA, or AVX-512 when available:
 
+<CodeGroup>
 ```bash Python (pip) icon="terminal"
 pip install lancedb-compat
 ```
+</CodeGroup>
 
 The two packages share the same `lancedb/` namespace and conflict at install time, so pick one. To switch,
 uninstall the other first (`pip uninstall lancedb && pip install lancedb-compat`).
@@ -111,7 +117,7 @@ uninstall the other first (`pip uninstall lancedb && pip install lancedb-compat`
 
 ## 2\. Connect to a database {#2-connect-to-a-lancedb-database}
 
-### Use a local directory {#connect-via-local-directory-path}
+### Local directory {#connect-via-local-directory-path}
 
 LanceDB creates an `ex_lancedb` directory to store your tables. No server is needed.
 
@@ -129,10 +135,27 @@ LanceDB creates an `ex_lancedb` directory to store your tables. No server is nee
     </CodeBlock>
 </CodeGroup>
 
-The [complete examples](#code) include the imports and entry points for each language. For Python's async API, see [Connecting to a database](/basics/connect).
+For Python's async API, see [Connecting to a database](/basics/catalog).
 
-<Accordion title="Connect to LanceDB Enterprise instead">
-### Connect to LanceDB Enterprise {#connect-to-lancedb-enterprise}
+### Object storage {#connect-via-object-storage-uris}
+
+Use an `s3://`, `gs://`, or `az://` URI in place of the local path. See [Object storage](/basics/catalog#object-storage) for credentials and provider-specific options.
+
+<CodeGroup>
+    <CodeBlock filename="Python" language="Python" icon="python">
+    {PyConnectObjectStorage}
+    </CodeBlock>
+    <CodeBlock filename="TypeScript" language="TypeScript" icon="square-js">
+    {"import * as lancedb from \"@lancedb/lancedb\";\n\n"}
+    {TsConnectObjectStorage}
+    </CodeBlock>
+    <CodeBlock filename="Rust" language="Rust" icon="rust">
+    {"use lancedb::connect;\n\n"}
+    {RsConnectObjectStorage}
+    </CodeBlock>
+</CodeGroup>
+
+### Enterprise {#connect-to-lancedb-enterprise}
 
 Use the database URI, API key, and endpoint provided by your administrator or the LanceDB team. Replace the placeholders below with those details. Use the deployment's region if provided; otherwise keep `us-east-1`.
 
@@ -151,27 +174,20 @@ Use the database URI, API key, and endpoint provided by your administrator or th
 </CodeGroup>
 
 <Note>
-In application code, load credentials from environment variables or a secrets manager. See [connection settings](/basics/connect#enterprise) for an example.
+In application code, load credentials from environment variables or a secrets manager. See [connection settings](/basics/catalog#enterprise) for an example.
 </Note>
 
-Need a deployment? [Contact the LanceDB team](https://www.lancedb.com/contact). For differences between local and server execution, see [Moving to LanceDB Enterprise](/basics/sdk#moving-to-enterprise).
-</Accordion>
-
-<Accordion title="Connect directly to object storage instead">
-### Connect via object storage URIs {#connect-via-object-storage-uris}
-
-Use an `s3://`, `gs://`, or `az://` URI in place of the local path. See [Configuring storage](/deployment/storage) for credentials and provider-specific options.
-</Accordion>
+Need a deployment? [Contact the LanceDB team](https://www.lancedb.com/contact). For differences between local and server execution, see [LanceDB Enterprise](/index#architecture).
 
 ## 3\. Create a table and add data {#3-create-a-new-table}
 
-Each row describes a character and stores a vector alongside their name, description, and stats.
+Each row describes a frame from a robot video clip and stores an embedding alongside its video, caption, and quality stats.
 
 <Info>
-These vectors are made up for this example. In your application, use an embedding model to generate vectors from your data.
+These embeddings are made up for this example. In your application, use an embedding model to generate them from your data.
 </Info>
 
-<Accordion title="Character records">
+<Accordion title="Frame records">
 <CodeGroup>
     <CodeBlock filename="Python" language="Python" icon="python">
     {PyQuickstartData}
@@ -186,7 +202,7 @@ These vectors are made up for this example. In your application, use an embeddin
 </CodeGroup>
 </Accordion>
 
-Create a `characters` table from those records:
+Create a `frames` table from those records:
 
 <CodeGroup>
     <CodeBlock filename="Python" language="Python" icon="python">
@@ -200,9 +216,9 @@ Create a `characters` table from those records:
     </CodeBlock>
 </CodeGroup>
 
-This example uses overwrite mode so you can run it again. It replaces any existing `characters` table in the database you connect to.
+This example uses overwrite mode so you can run it again. It replaces any existing `frames` table in the database you connect to.
 
-Add one more character:
+Add one more frame:
 
 <CodeGroup>
     <CodeBlock filename="Python" language="Python" icon="python">
@@ -218,11 +234,11 @@ Add one more character:
 
 ## 4\. Search the table {#4-semantic-search}
 
-Find the two vectors closest to the query vector. This example uses a fixed vector; it does not call an embedding model.
+Find the two embeddings closest to the query embedding. This example uses a fixed embedding; it does not call an embedding model.
 
 <CodeGroup>
     <CodeBlock filename="Python" language="Python" icon="python">
-    {PyQuickstartVectorSearch1}
+    {"# Search for frames similar to \"a gripper closing on an object\"\nquery_vector = [0.2, 0.8, 0.4, 0.9]\n\n# Ensure you run `pip install pandas` beforehand\nresult = (\n    table.search(query_vector)\n    .select([\"frame_id\", \"video_id\", \"caption\", \"_distance\"])\n    .limit(2)\n    .to_pandas()\n)\nprint(result)\n"}
     </CodeBlock>
     <CodeBlock filename="TypeScript" language="TypeScript" icon="square-js">
     {TsQuickstartVectorSearch1}
@@ -232,84 +248,141 @@ Find the two vectors closest to the query vector. This example uses a fixed vect
     </CodeBlock>
 </CodeGroup>
 
-Merlin and Morgana come back first. Python and Rust display a Polars DataFrame; TypeScript displays an array of results. The `_distance` column measures how far each result is from your query vector, with smaller values indicating a closer match.
+Frames 2 and 4 come back first -- the gripper closing on the cup, then lowering it. Python displays a Pandas DataFrame, Rust displays a Polars DataFrame, and TypeScript displays an array of results. The `_distance` column measures how far each result is from your query embedding, with smaller values indicating a closer match.
 
-## Complete examples {#code}
+## 5\. Curate data with SQL {#5-curate-with-sql}
 
-Each example below creates the local database, adds four characters, and prints the two closest matches. Use the dependencies from step 1.
+<Info>
+Step 5 needs LanceDB Enterprise: SQL is an Enterprise feature. If you're
+using LanceDB Embedded, skip ahead to
+[Flatten nested fields](#flatten-nested-fields) below.
+</Info>
 
-<Accordion title="Python: quickstart.py">
-Save this as `quickstart.py` and run `python quickstart.py`. If you installed with uv, run `uv run quickstart.py`.
-
-<CodeGroup>
-    <CodeBlock filename="quickstart.py" language="Python" icon="python">
-    {PyConnect}
-    {PyQuickstartData}
-    {PyQuickstartCreateTable}
-    {PyQuickstartAddData}
-    {PyQuickstartVectorSearch1}
-    </CodeBlock>
-</CodeGroup>
-</Accordion>
-
-<Accordion title="TypeScript: quickstart.mts">
-Save this as `quickstart.mts` and run `node quickstart.mts` from the directory where you installed LanceDB.
+LanceDB Enterprise accepts SQL over the same connection, for sampling, joins, and
+curation tasks that go beyond a single table scan. Draw a quick sample to look
+at the data:
 
 <CodeGroup>
-    <CodeBlock filename="quickstart.mts" language="TypeScript" icon="square-js">
-    {"import * as lancedb from \"@lancedb/lancedb\";\n\n"}
-    {TsConnect}
-    {TsQuickstartData}
-    {TsQuickstartCreateTable}
-    {TsQuickstartAddData}
-    {TsQuickstartVectorSearch1}
+    <CodeBlock filename="Python" language="Python" icon="python">
+    {PyQuickstartCurateSample}
     </CodeBlock>
 </CodeGroup>
-</Accordion>
 
-<Accordion title="Rust: src/main.rs">
-Replace `src/main.rs` with this program, then run `cargo run` from your project directory. The schema and Arrow conversion helpers are included.
+To run SQL from your terminal, [install the LanceDB CLI](/tools/cli#install).
+See [SQL](/basics/sql) for other Flight SQL clients.
+
+Now add a near-duplicate frame -- frame 5 is one video frame after frame 2, with
+an almost identical embedding -- and build the vector index that `dedupe` reads:
 
 <CodeGroup>
-    <CodeBlock filename="src/main.rs" language="Rust" icon="rust">
-    {"use lancedb::connect;\n\n"}
-    {RsQuickstartDefineStruct}
-    {"\n#[tokio::main]\nasync fn main() -> Result<(), Box<dyn std::error::Error>> {\n"}
-    {RsConnect}
-    {RsQuickstartData}
-    {RsQuickstartCreateTable}
-    {RsQuickstartAddData}
-    {RsQuickstartVectorSearch1}
-    {"\nOk(())\n}\n"}
+    <CodeBlock filename="Python" language="Python" icon="python">
+    {PyQuickstartCurateDedupeSetup}
     </CodeBlock>
 </CodeGroup>
-</Accordion>
 
-## Next steps {#next-steps}
+Collapse near-duplicates into a materialized view that stays current as new frames arrive, then read it back:
 
-You've created a table, added rows, and searched it. Continue with the guides below.
+<CodeGroup>
+    <CodeBlock filename="Python" language="Python" icon="python">
+    {PyQuickstartCurateDedupe}
+    </CodeBlock>
+</CodeGroup>
 
-### Filter results {#5-curation}
+<CodeGroup>
+    <CodeBlock filename="Python" language="Python" icon="python">
+    {PyQuickstartCurateDedupeQuery}
+    </CodeBlock>
+</CodeGroup>
 
-Combine vector search with metadata filters, such as `stats.magic >= 4`. See [SQL filtering](/search/filtering).
+Frames 2 and 5 collapse into one representative -- five rows become four.
+Which of the two ids survives is not guaranteed to stay the same across
+appends, so don't treat it as a stable identifier for the cluster. See
+[Deduplicate near-duplicate records](/curation/dedupe) for `duplicate_pairs`,
+resolution strategies, and tuning `distance_threshold`, and
+[Statistical Sampling](/curation/statistical-sampling) for percentage samples,
+repeatable draws, and sampling across a join.
 
-### Extend your table {#extensions}
+## 6\. Add a derived feature {#6-add-a-derived-feature}
 
-#### Add a derived feature {#6-add-a-derived-feature}
+### Flatten nested fields {#flatten-nested-fields}
 
-Add columns calculated from existing fields. See [Adding columns](/management/table#schema-add-new-columns).
+A UDF binds to top-level columns, so flatten the fields inside `stats` first.
+This is a plain eager `add_columns` call, so it works the same on LanceDB
+Embedded and LanceDB Enterprise -- [step 8](#8-train) needs these columns
+either way:
 
-#### Computed columns {#computed-columns}
+<CodeGroup>
+    <CodeBlock filename="Python" language="Python" icon="python">
+    {PyQuickstartFlattenStats}
+    </CodeBlock>
+</CodeGroup>
 
-Declare a column and choose when to fill or refresh it. See [Computed columns](/feature-engineering/add-computed-column).
+<Info>
+The rest of this step needs LanceDB Enterprise -- Functions are an
+Enterprise feature. If you're using LanceDB Embedded, skip ahead to
+[step 7](#7-store-multimodal-data).
+</Info>
 
-#### Store multimodal data {#7-store-multimodal-data}
+Register a UDF as a Function, then call it to fill a column computed from
+those flattened fields. On LanceDB Enterprise a refresh runs as a server job:
+`refresh_column_async` starts it and returns a job handle, and `wait()` blocks
+until every existing row is filled:
 
-Store images, audio, and other binary data alongside vectors and metadata. See [Multimodal data types](/management/table#multimodal).
+<CodeGroup>
+    <CodeBlock filename="Python" language="Python" icon="python">
+    {PyQuickstartAddFeature}
+    </CodeBlock>
+</CodeGroup>
 
-#### Train on your data {#8-train}
+Read it back like any other column:
 
-Read table data into PyTorch for training. See [Data loading](/training/data-loading).
+<CodeGroup>
+    <CodeBlock filename="Python" language="Python" icon="python">
+    {"features = table.search().select([\"frame_id\", \"video_id\", \"quality_score\"]).limit(10).to_pandas()\nprint(features)\n"}
+    </CodeBlock>
+</CodeGroup>
+
+Run the same refresh again after adding rows. It fills only rows added since the last refresh and recomputes rows whose inputs changed, leaving unchanged rows alone. To keep working while it runs, call `wait()` later, when you need the column filled.
+
+See [Create a Function](/curation/create-function) for UDFs that call external
+models or services, and [Computed columns](/feature-engineering/add-computed-column)
+for the SQL-expression form that doesn't need a registered Function.
+
+## 7\. Store multimodal data {#7-store-multimodal-data}
+
+Store images, audio, or other binary data alongside vectors and metadata, in a column of raw bytes. This creates a new table from one image file -- replace the path with one of your own:
+
+<CodeGroup>
+    <CodeBlock filename="Python" language="Python" icon="python">
+    {PyQuickstartMultimodalBytes}
+    </CodeBlock>
+    <CodeBlock filename="TypeScript" language="TypeScript" icon="square-js">
+    {TsQuickstartMultimodalBytes}
+    </CodeBlock>
+    <CodeBlock filename="Rust" language="Rust" icon="rust">
+    {RsQuickstartMultimodalBytes}
+    </CodeBlock>
+</CodeGroup>
+
+For image files and larger payloads, follow the
+[Blob photo tutorial](/management/table#photo-tutorial) to create an ordinary
+Blob table, filter its metadata, save and check an image, and copy matching rows.
+The tutorial covers LanceDB Embedded and Enterprise SQL. Blob v2 is generally
+available on ordinary tables starting with LanceDB Enterprise 1.15.0.
+
+## 8\. Train on your data {#8-train}
+
+Read table data into PyTorch, projecting and shuffling only the columns a training step needs:
+
+<CodeGroup>
+    <CodeBlock filename="Python" language="Python" icon="python">
+    {PyQuickstartTraining}
+    </CodeBlock>
+</CodeGroup>
+
+`StreamingDataset` wraps a table for PyTorch training reads; `columns` projects before reading, so a training step touches only the columns it selects, not unused ones such as `caption` or `embedding`. It works the same way against LanceDB Embedded and LanceDB Enterprise. See [PyTorch Data Loader](/training/data-loading) for shuffling, transforms, resuming, and multi-worker loading, and [Permutation](/training/permutation) for the lower-level row-ordering primitive it's built on.
+
+## Where to go next {#next-steps}
 
 <Columns cols={2}>
 <Card title="Basic table operations" icon="table" href="/management/table">

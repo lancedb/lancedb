@@ -16,6 +16,7 @@ import {
   makeEmptyTable,
 } from "./arrow";
 import { EmbeddingFunctionConfig, getRegistry } from "./embedding/registry";
+import { bindErrorTranslator } from "./errors";
 import { Job } from "./job";
 import { Listing, ListingOptions, validateListingOptions } from "./listing";
 import {
@@ -270,6 +271,10 @@ export abstract class Connection {
   /**
    * Define a materialized view named `name` over the table `source`.
    *
+   * LanceDB Embedded creation and refresh require a source build with the
+   * `experimental-functions` Cargo feature, disabled in published packages.
+   * LanceDB Enterprise operations do not require this feature.
+   *
    * The view is populated before creation returns. Set `withNoData` to create
    * only its definition and empty backing table. The view is a normal table:
    * it can be queried, indexed and searched, and it appears in `tableNames`.
@@ -282,6 +287,11 @@ export abstract class Connection {
       where?: string;
       limit?: number;
       withNoData?: boolean;
+      totalCpuMillis?: number;
+      totalMemoryBytes?: number;
+      totalGpuCount?: number;
+      gpuClass?: string;
+      gpuCount?: number;
     },
   ): Promise<MaterializedView>;
 
@@ -304,8 +314,8 @@ export abstract class Connection {
   /**
    * Drop the materialized view named `name`.
    *
-   * The view may become unavailable before physical cleanup finishes. Use
-   * {@link dropMaterializedViewAsync} to retain and wait for the cleanup job.
+   * Remote drops wait for the SQL command to remove the catalog binding.
+   * Physical cleanup continues in the background.
    *
    * Rejects a table that exists but is not a materialized view.
    */
@@ -315,8 +325,9 @@ export abstract class Connection {
   ): Promise<void>;
 
   /**
-   * Start dropping the materialized view named `name` and return its cleanup
-   * job without waiting for completion.
+   * Start dropping the materialized view named `name` and return its job.
+   * Remote jobs have type `query` and use the SQL query ID as `id`. Waiting
+   * confirms catalog removal; physical cleanup continues in the background.
    *
    * Rejects a table that exists but is not a materialized view.
    */
@@ -351,19 +362,18 @@ export abstract class Connection {
   ): Promise<ViewDescription>;
 
   /**
-   * Drop the view named `name` and wait for its definition to be deleted.
+   * Drop the view named `name` and wait for catalog removal.
    *
    * The tables it reads are untouched: a view holds no rows of its own. Use
-   * {@link dropViewAsync} to retain the cleanup job instead of waiting on it.
+   * {@link dropViewAsync} to retain its SQL query job. Completion confirms
+   * catalog removal; physical cleanup continues in the background.
    */
   abstract dropView(name: string, namespacePath?: string[]): Promise<void>;
 
   /**
-   * Start dropping the view named `name` and return the job deleting its
-   * definition, without waiting for completion.
-   *
-   * The name is free before this resolves. When nothing was bound to it, the
-   * returned job is already finished and has no id.
+   * Drop a view and return its SQL query job.
+   * The job has type `query` and its ID is the SQL query UUID. Waiting confirms
+   * catalog removal; physical cleanup continues in the background.
    */
   abstract dropViewAsync(name: string, namespacePath?: string[]): Promise<Job>;
 
@@ -554,9 +564,10 @@ export abstract class Connection {
   /**
    * Rename a table.
    *
-   * Currently only supported by LanceDB Cloud. Local OSS connections and
-   * namespace-backed connections (via {@link connectNamespace}) reject with
-   * a "not supported" error.
+   * Supported in LanceDB Enterprise and by namespace backends that implement
+   * renaming. Directory namespaces support renaming tables resolved through their
+   * manifest, including tables within or across child namespaces. LanceDB Embedded
+   * connections and directory-listing root tables reject with a "not supported" error.
    *
    * @param {string} currentName - The current name of the table.
    * @param {string} newName - The new name for the table.
@@ -578,7 +589,7 @@ export abstract class Connection {
    * result, failure and event history, so there is no separate
    * connection-level call for any of them.
    */
-  abstract openJob(jobId: string): Promise<Job>;
+  abstract openJob<T = void>(jobId: string): Promise<Job<T>>;
 
   /**
    * Iterate lazily over server-side jobs across the database's tables.
@@ -621,7 +632,7 @@ export class LocalConnection extends Connection {
   /** @hidden */
   constructor(inner: LanceDbConnection) {
     super();
-    this.inner = inner;
+    this.inner = bindErrorTranslator(inner);
   }
 
   isOpen(): boolean {
@@ -669,9 +680,34 @@ export class LocalConnection extends Connection {
       where?: string;
       limit?: number;
       withNoData?: boolean;
+      totalCpuMillis?: number;
+      totalMemoryBytes?: number;
+      totalGpuCount?: number;
+      gpuClass?: string;
+      gpuCount?: number;
     },
   ): Promise<MaterializedView> {
     validateNonNegativeInteger(options?.limit, "limit");
+    for (const [name, value] of [
+      ["totalCpuMillis", options?.totalCpuMillis],
+      ["totalMemoryBytes", options?.totalMemoryBytes],
+      ["totalGpuCount", options?.totalGpuCount],
+      ["gpuCount", options?.gpuCount],
+    ] as const) {
+      validateNonNegativeInteger(value, name);
+      if (value === 0 && name !== "totalGpuCount") {
+        throw new Error(`${name} must be positive`);
+      }
+    }
+    if (
+      options?.totalGpuCount !== undefined &&
+      options.totalGpuCount > 4294967295
+    ) {
+      throw new Error("totalGpuCount exceeds 4294967295");
+    }
+    if (options?.gpuCount !== undefined && options.gpuCount > 4294967295) {
+      throw new Error("gpuCount exceeds 4294967295");
+    }
     const innerTable = await this.inner.createMaterializedView(
       name,
       source,
@@ -679,6 +715,11 @@ export class LocalConnection extends Connection {
       options?.where,
       options?.limit,
       options?.withNoData ?? false,
+      options?.totalCpuMillis,
+      options?.totalMemoryBytes,
+      options?.totalGpuCount,
+      options?.gpuClass,
+      options?.gpuCount,
     );
     return new MaterializedView(new LocalTable(innerTable));
   }
@@ -1012,8 +1053,8 @@ export class LocalConnection extends Connection {
     );
   }
 
-  async openJob(jobId: string): Promise<Job> {
-    return new Job(await this.inner.openJob(jobId));
+  async openJob<T = void>(jobId: string): Promise<Job<T>> {
+    return new Job<T>(await this.inner.openJob(jobId));
   }
 
   listJobs(options: ListingOptions = {}): Listing<JobInfo> {

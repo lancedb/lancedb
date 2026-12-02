@@ -13,9 +13,12 @@ import {
   Float64,
   Int32,
   Schema,
+  Table,
   Utf8,
   fromDataToBuffer,
+  makeArrowTable,
   tableFromIPC,
+  tableToIPC,
 } from "../lancedb/arrow";
 import { EmbeddingFunction, LanceSchema } from "../lancedb/embedding";
 import { getRegistry, register } from "../lancedb/embedding/registry";
@@ -138,6 +141,113 @@ describe("embedding functions", () => {
     );
     expect(vectorsDefined).toEqual(new Array(5).fill(true));
   });
+
+  it("uses the incoming Arrow schema when overwriting an embedding table", async () => {
+    @register("overwrite-schema")
+    class TestEmbedding extends EmbeddingFunction<string> {
+      ndims() {
+        return 1;
+      }
+      embeddingDataType() {
+        return new Float32();
+      }
+      async computeSourceEmbeddings(values: string[]) {
+        return values.map((value) => [value.length]);
+      }
+    }
+
+    const db = await connect(tmpDir.name);
+    const embedding = new TestEmbedding();
+    const schema = LanceSchema({
+      text: embedding.sourceField(new Utf8()),
+      vector: embedding.vectorField(),
+    });
+    const table = await db.createTable("embeddings", [{ text: "old" }], {
+      schema,
+    });
+
+    await table.add([{ text: "new row" }], { mode: "overwrite" });
+    const [embedded] = await table.query().toArray();
+    expect([...embedded.vector]).toEqual([7]);
+    expect((await table.schema()).metadata.has("embedding_functions")).toBe(
+      true,
+    );
+
+    const incoming = makeArrowTable([{ text: "fresh", vector: null }], {
+      schema,
+    });
+    await table.add(incoming, { mode: "overwrite" });
+    const reopened = await db.openTable("embeddings");
+    const [fresh] = await reopened.query().toArray();
+    expect(fresh.text).toBe("fresh");
+    expect(fresh.vector?.toJSON()).toEqual([5]);
+
+    const replacementSchema = new Schema(
+      [new Field("replacement", new Utf8(), true)],
+      new Map([["schema-version", "v2"]]),
+    );
+    const replacement = makeArrowTable([{ replacement: "new schema" }], {
+      schema: replacementSchema,
+    });
+    await table.add(replacement, { mode: "overwrite" });
+
+    expect(await table.schema()).toEqual(replacementSchema);
+    const rows = await table.query().toArray();
+    expect(rows.map((row) => row.toJSON())).toEqual([
+      { replacement: "new schema" },
+    ]);
+  });
+
+  it.each(["populated", "missing"])(
+    "overwrites from two Arrow IPC batches with %s vectors",
+    async (vectors) => {
+      class ProducerEmbedding extends EmbeddingFunction<string> {
+        ndims() {
+          return 2;
+        }
+        embeddingDataType() {
+          return new Float32();
+        }
+        async computeSourceEmbeddings(values: string[]) {
+          return values.map((value) => [value.length, value.length + 1]);
+        }
+      }
+      if (vectors === "missing") {
+        register()(ProducerEmbedding);
+      }
+      const embedding = new ProducerEmbedding();
+      const schema = LanceSchema({
+        text: embedding.sourceField(new Utf8()),
+        vector: embedding.vectorField(),
+      });
+      const first = makeArrowTable(
+        [{ text: "first", vector: vectors === "missing" ? null : [17, 18] }],
+        { schema },
+      );
+      const second = makeArrowTable(
+        [{ text: "next", vector: vectors === "missing" ? null : [77, 78] }],
+        { schema },
+      );
+      const source = new Table(schema, [...first.batches, ...second.batches]);
+      const incoming = tableFromIPC(tableToIPC(source, "file"));
+      expect(incoming.batches).toHaveLength(2);
+
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable("arrow_import", [{ previous: true }]);
+      await table.add(incoming, { mode: "overwrite" });
+      const reopened = await db.openTable("arrow_import");
+      expect((await reopened.schema()).metadata).toEqual(schema.metadata);
+      const rows = await reopened.query().toArray();
+      expect(rows).toHaveLength(2);
+      expect(
+        Object.fromEntries(rows.map((row) => [row.text, [...row.vector]])),
+      ).toEqual(
+        vectors === "missing"
+          ? { first: [5, 6], next: [4, 5] }
+          : { first: [17, 18], next: [77, 78] },
+      );
+    },
+  );
 
   it("should be able to create an empty table with an embedding function", async () => {
     @register()

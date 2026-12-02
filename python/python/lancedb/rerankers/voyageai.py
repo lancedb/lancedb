@@ -17,6 +17,8 @@ class VoyageAIReranker(Reranker):
     Reranks the results using the VoyageAI Rerank API.
     https://docs.voyageai.com/docs/reranker
 
+    Rows with null values in ``column`` are omitted from the reranked results.
+
     Parameters
     ----------
     model_name : str, default "rerank-english-v2.0"
@@ -68,6 +70,9 @@ class VoyageAIReranker(Reranker):
         )
 
     def _rerank(self, result_set: pa.Table, query: str):
+        if len(result_set) > 0 and result_set[self.column].null_count:
+            # Voyage result indices refer to the documents actually sent.
+            result_set = result_set.filter(result_set[self.column].is_valid())
         result_set = self._handle_empty_results(result_set)
         if len(result_set) == 0:
             return result_set

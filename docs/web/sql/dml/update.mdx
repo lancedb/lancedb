@@ -4,15 +4,18 @@ sidebarTitle: "Update"
 description: "UPDATE ... SET ... WHERE, and why it does not recompute derived columns."
 icon: pen
 keywords: ["update", "sql"]
+availability:
+  embedded: unavailable
+  enterprise: available
 ---
 
-<Badge color="red">Enterprise</Badge> [SQL runs in LanceDB Enterprise.](/sql)
-
-```sql
+<CodeGroup>
+```sql SQL icon="database"
 UPDATE documents SET title = upper(title) WHERE category = 'film'
 ```
+</CodeGroup>
 
-Assignments take any expression the [dialect](/sql/functions) supports,
+Assignments take any expression the [dialect](/sql/dql/functions) supports,
 including references to other columns of the same row. Without a `WHERE`
 clause every row is updated.
 

@@ -4,10 +4,8 @@ sidebarTitle: "Hybrid Search"
 description: "Combine vector similarity and keyword matches in a single ranked result set."
 icon: "search"
 availability:
-  oss: available
+  embedded: available
   enterprise: available
-  summary: >-
-    Hybrid search is available in OSS and Enterprise.
 ---
 
 import { PyConnectEnterprisePlaceholders, TsConnectEnterprisePlaceholders } from '/snippets/connection.mdx';
@@ -35,7 +33,7 @@ and removes it when finished.
 
 - **Python:** Install with `pip install lancedb`, save as `hybrid_search.py`, then run `python hybrid_search.py`.
 - **TypeScript:** Install with `npm install @lancedb/lancedb`, save as `hybrid_search.mts`, then run `node hybrid_search.mts` with Node.js 22.18 or later.
-- **Rust:** Download and extract the [complete Rust examples](/static/code/search-rust.zip), then run `cargo run --locked --bin hybrid_search` from the extracted directory.
+- **Rust:** Download and extract the [complete Rust examples](https://raw.githubusercontent.com/lancedb/lancedb/2af85bea8999c8cd23ec01ff62ba110c54652c10/docs/web/static/code/search-rust.zip), then run `cargo run --locked --bin hybrid_search` from the extracted directory.
 
 <CodeGroup>
 <CodeBlock filename="Python" language="python" icon="python">
@@ -84,9 +82,9 @@ import { Utf8 } from "apache-arrow";
 </CodeGroup>
 
 ### 2\. Connect to LanceDB {#2-connect-to-lancedb}
-Choose a local OSS connection or use your Enterprise connection details.
+Choose a LanceDB Embedded connection or use your Enterprise connection details.
 
-<Badge color="green">OSS</Badge>
+<Badge color="green">Embedded</Badge>
 
 <CodeGroup>
 ```python Python icon="python"
@@ -205,6 +203,7 @@ await table.waitForIndex(["text_idx"], 300);
 ### 7\. Set Reranker [Optional] {#7-set-reranker-optional}
 RRF is the default. The examples below configure it explicitly. Other
 rerankers and their language support are described in [Reranking](/reranking).
+If you skip this step, omit the `.rerank(reranker)` call in the next step.
 
 <CodeGroup>
 ```python Python icon="python"
@@ -284,6 +283,17 @@ option on the query builder.
 Set `limit()` to the number of results your application needs. The default is 10.
 A larger candidate set can help a reranker find relevant records, but adds work.
 </Info>
+
+In the Python API, with the default RRF reranker and a positive `limit()`,
+each side of a hybrid query (vector and full-text) fetches at least 50
+candidates before rank fusion, `max(limit + offset, 50)`, so for windows where
+`limit + offset <= 50`, asking for fewer results returns a shorter list, not a
+different ranking. This candidate floor is separate from `limit()`, which only
+controls how many fused results are returned (default 10). Custom and model
+rerankers keep receiving `limit + offset` candidates per side, so raise
+`limit()` if you want them to score a wider window. An async hybrid query with
+`limit(0)` raises a `ValueError` before any search runs, with or without an
+offset. The Rust and TypeScript APIs retain their existing candidate limits.
 
 ### Returning row IDs {#returning-row-ids}
 
@@ -380,7 +390,7 @@ await table.query()
 ```
 </CodeGroup>
 
-In Python, use [`explain_plan`](/search/explain#analyzing-non-vector-queries) on a hybrid query to see whether the filter pushed into the scan or ran as a separate `FilterExec` step.
+In Python, use [`explain_plan`](/basics/sql#analyzing-non-vector-queries) on a hybrid query to see whether the filter pushed into the scan or ran as a separate `FilterExec` step.
 
 ## Choose and evaluate a reranker {#more-on-reranking}
 
@@ -389,7 +399,7 @@ which relevant rows reach the candidate set before evaluating how a reranker
 orders them. Record latency as well as relevance: increasing candidate counts
 or applying a model-based reranker adds work.
 
-Reranking runs in the application for both OSS and Enterprise connections.
+Reranking runs in the application for both Embedded and Enterprise connections.
 See [Reranking](/reranking) for model-free fusion, model-based rerankers,
 custom implementations and score interpretation.
 

@@ -4,10 +4,8 @@ sidebarTitle: Overview
 description: "Choose vector, full-text or hybrid search and return the records your application needs."
 icon: "list"
 availability:
-  oss: available
+  embedded: available
   enterprise: available
-  summary: >-
-    Vector, full-text and hybrid search are available in OSS and Enterprise.
 ---
 
 import { PyVectorSearch, TsVectorSearchBody, TsVectorSearchTail } from '/snippets/search_examples.mdx';
@@ -52,7 +50,7 @@ and removes it when finished.
 
 - **Python:** Install with `pip install lancedb`, save as `search.py`, then run `python search.py`.
 - **TypeScript:** Install with `npm install @lancedb/lancedb`, save as `search.mts`, then run `node search.mts` with Node.js 22.18 or later.
-- **Rust:** Download and extract the [complete Rust examples](/static/code/search-rust.zip), then run `cargo run --locked --bin vector_search` from the extracted directory.
+- **Rust:** Download and extract the [complete Rust examples](https://raw.githubusercontent.com/lancedb/lancedb/2af85bea8999c8cd23ec01ff62ba110c54652c10/docs/web/static/code/search-rust.zip), then run `cargo run --locked --bin vector_search` from the extracted directory.
 
 <CodeGroup>
 <CodeBlock filename="Python" language="python" icon="python">
@@ -68,7 +66,7 @@ and removes it when finished.
 
 This query returns the puppy and dog records, ordered by vector distance.
 It searches the three-row table directly, without an ANN index or an embedding
-service. For connection options, see [Connect](/basics/connect).
+service. For connection options, see [Connect](/basics/catalog).
 
 </Accordion>
 
@@ -106,13 +104,13 @@ in [Data loading](/training/data-loading). The SDK buffers Enterprise
 query responses before exposing batches. Set a query limit rather than relying
 on batch iteration alone to bound memory.
 
-Direct Lance dataset access through Python's `table.to_lance()` is an OSS
-interface. Use the SDK query builders for reads that need to work with both
-OSS and Enterprise.
+Direct Lance dataset access through Python's `table.to_lance()` is a LanceDB
+Embedded interface. Use the SDK query builders for reads that need to work with
+both LanceDB Embedded and LanceDB Enterprise.
 
 ## Investigate a slow query {#diagnostics}
 
-Use [query plans](/search/explain) to see the scans, filters and indexes selected
+Use [query plans](/basics/sql#query-plans) to see the scans, filters and indexes selected
 for a query. `explain_plan()` inspects the plan; `analyze_plan()` executes the
 query and reports measurements. Compare one change at a time, such as adding
 an index, returning fewer columns, or adjusting search parameters.

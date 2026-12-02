@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import inspect
+import json
 import os
 import pickle
+import threading
+from types import SimpleNamespace
 from typing import List, Optional, Union
 from unittest.mock import MagicMock, patch
 
@@ -31,6 +35,78 @@ def isolated_embedding_registry(monkeypatch):
 
 def mock_embed_func(input_data):
     return [np.random.randn(128).tolist() for _ in range(len(input_data))]
+
+
+@pytest.fixture
+def embedding_schema():
+    func = MockTextEmbeddingFunction.create()
+
+    class Doc(LanceModel):
+        id: int
+        text: str = func.SourceField()
+        vector: Vector(func.ndims()) = func.VectorField()
+
+    return Doc
+
+
+@pytest.mark.parametrize("column", ["text", "vector", "`text`", "`vector`"])
+@pytest.mark.parametrize("operation", ["rename", "drop"])
+def test_embedding_columns_schema_evolution(
+    tmp_path, embedding_schema, column, operation
+):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("docs", schema=embedding_schema)
+    table.add([{"id": 1, "text": "hello"}])
+    schema, version = table.schema, table.version
+
+    with pytest.raises(ValueError, match="used by an embedding function"):
+        if operation == "rename":
+            table.alter_columns(
+                {"path": "id", "rename": "doc_id"},
+                {"path": column, "rename": "renamed"},
+            )
+        else:
+            table.drop_columns(["id", column])
+
+    assert table.schema == schema
+    assert table.version == version
+    assert table.embedding_functions["vector"].source_column == "text"
+    reopened = db.open_table("docs")
+    reopened.add([{"id": 2, "text": "world"}])
+    assert reopened.count_rows() == 2
+    assert reopened.to_arrow()["vector"].null_count == 0
+
+    # Columns outside the embedding binding can still evolve.
+    reopened.alter_columns({"path": "id", "rename": "doc_id"})
+    reopened.drop_columns(["doc_id"])
+    reopened.add([{"text": "again"}])
+    assert reopened.count_rows() == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("column", ["text", "vector"])
+@pytest.mark.parametrize("operation", ["rename", "drop"])
+async def test_async_embedding_columns_schema_evolution(
+    tmp_path, embedding_schema, column, operation
+):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("docs", schema=embedding_schema)
+    await table.add([{"id": 1, "text": "hello"}])
+    schema, version = await table.schema(), await table.version()
+
+    with pytest.raises(ValueError, match="used by an embedding function"):
+        if operation == "rename":
+            await table.alter_columns({"path": column, "rename": "renamed"})
+        else:
+            await table.drop_columns([column])
+
+    assert await table.schema() == schema
+    assert await table.version() == version
+    assert (await table.embedding_functions())["vector"].source_column == "text"
+    reopened = await db.open_table("docs")
+    await reopened.add([{"id": 2, "text": "world"}])
+    assert await reopened.count_rows() == 2
+    assert (await reopened.to_arrow())["vector"].null_count == 0
 
 
 def test_embedding_function(tmp_path):
@@ -284,27 +360,19 @@ def test_embedding_with_bad_results(tmp_path):
     assert tbl["vector"].null_count == 1
 
 
-def test_embedding_with_empty_output_vectors(tmp_path):
-    """Regression test for issue #1672.
-
-    When an embedding function returns an empty list (e.g. for empty-string
-    inputs), _append_vector_columns used to crash because PyArrow cannot cast
-    [] into a fixed-size list element.  The fix replaces wrong-length vectors
-    with None before building the Arrow array so that _handle_bad_vectors can
-    process them normally.
-    """
+@pytest.mark.parametrize("operation", ["create", "append"])
+@pytest.mark.parametrize("policy", ["error", "drop", "fill", "null"])
+def test_embedding_with_empty_output_vectors(tmp_path, operation, policy):
+    """Unusable generated embeddings must still obey the bad-vector policy."""
 
     @register("empty-vec-embedding")
     class EmptyVecEmbeddingFunction(TextEmbeddingFunction):
         def ndims(self):
-            return 128
+            return 2
 
         def generate_embeddings(self, texts: Union[List[str], np.ndarray]) -> list:
-            # Simulate a model that returns an empty list for blank inputs
-            return [
-                [] if text.strip() == "" else np.random.randn(self.ndims()).tolist()
-                for text in texts
-            ]
+            outputs = {"empty": [], "missing": None, "wrong_width": [6.0]}
+            return [outputs.get(text, [1.0, 2.0]) for text in texts]
 
     db = lancedb.connect(tmp_path)
     registry = EmbeddingFunctionRegistry.get_instance()
@@ -312,19 +380,80 @@ def test_embedding_with_empty_output_vectors(tmp_path):
 
     class Schema(LanceModel):
         text: str = model.SourceField()
-        vector: Vector(model.ndims()) = model.VectorField()
+        feature: Vector(model.ndims(), nullable=True) = model.VectorField()
 
-    table = db.create_table("test_empty_vec", schema=Schema, mode="overwrite")
+    table_name = "test_empty_vec"
+    if operation == "append":
+        table = db.create_table(table_name, schema=Schema)
 
-    # Should not crash; the row with the empty string should be dropped
-    table.add(
-        [{"text": "hello world"}, {"text": ""}, {"text": "foo"}],
-        on_bad_vectors="drop",
+    good = {"text": "good", "feature": [1.0, 2.0]}
+    texts = ["good", "empty", "missing", "wrong_width"]
+    data = [{"text": text} for text in texts]
+
+    def write():
+        options = dict(on_bad_vectors=policy, fill_value=-1.0)
+        if operation == "append":
+            table.add(data, **options)
+        else:
+            config = EmbeddingFunctionConfig(
+                source_column="text", vector_column="feature", function=model
+            )
+            db.create_table(table_name, data, embedding_functions=[config], **options)
+
+    if policy == "error":
+        with pytest.raises((RuntimeError, ValueError), match="Vector column 'feature'"):
+            write()
+        if operation == "append":
+            assert db.open_table(table_name).count_rows() == 0
+        return
+
+    write()
+    expected = [good]
+    if policy != "drop":
+        replacement = [-1.0, -1.0] if policy == "fill" else None
+        expected.extend({"text": text, "feature": replacement} for text in texts[1:])
+    assert db.open_table(table_name).to_arrow().to_pylist() == expected
+
+
+@pytest.mark.parametrize("operation", ["create", "append"])
+@pytest.mark.parametrize("policy", ["error", "drop", "fill", "null"])
+def test_failed_binary_embeddings_stay_null(tmp_path, operation, policy):
+    @register("binary-embedding")
+    class BinaryEmbeddingFunction(TextEmbeddingFunction):
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts: Union[List[str], np.ndarray]) -> list:
+            outputs = {"empty": [], "missing": None, "wrong_width": [6]}
+            return [outputs.get(text, [255, 255]) for text in texts]
+
+    model = BinaryEmbeddingFunction.create()
+
+    class Schema(LanceModel):
+        text: str = model.SourceField()
+        vector: Vector(model.ndims(), value_type=pa.uint8()) = model.VectorField()
+
+    db = lancedb.connect(tmp_path)
+    texts = ["empty", "valid", "missing", "wrong_width"]
+    data = [{"text": text} for text in texts]
+    if operation == "create":
+        db.create_table("binary", data, schema=Schema, on_bad_vectors=policy)
+    else:
+        db.create_table("binary", schema=Schema).add(data, on_bad_vectors=policy)
+
+    reopened = db.open_table("binary")
+    assert reopened.schema.field("vector").type == pa.list_(pa.uint8(), 2)
+    results = (
+        reopened.search(np.array([0, 0], dtype=np.uint8))
+        .distance_type("hamming")
+        .limit(len(texts))
+        .to_arrow()
     )
-
-    assert len(table) == 2
-    texts = table.to_arrow()["text"].to_pylist()
-    assert "" not in texts
+    assert results["text"].to_pylist() == ["valid"]
+    assert reopened.to_arrow().to_pylist() == [
+        {"text": text, "vector": [255, 255] if text == "valid" else None}
+        for text in texts
+    ]
 
 
 def test_with_existing_vectors(tmp_path):
@@ -600,6 +729,51 @@ def test_openai_propagates_api_key(monkeypatch):
     query = "greetings"
     actual = table.search(query).limit(1).to_pydantic(Words)[0]
     assert len(actual.text) > 0
+
+
+@pytest.mark.parametrize("base_url", [None, "http://localhost:11434/v1"])
+def test_openai_compatible_model_uses_dim_for_ndims(base_url):
+    # Unlisted model names use the explicit dimension independently of base_url.
+    openai = get_registry().get("openai")
+    func = openai.create(
+        name="nomic-embed-text",
+        base_url=base_url,
+        dim=768,
+    )
+    assert func.ndims() == 768
+
+    class Schema(LanceModel):
+        text: str = func.SourceField()
+        vector: Vector(func.ndims()) = func.VectorField()
+
+    schema = Schema.to_arrow_schema()
+    assert schema.field("vector").type == pa.list_(pa.float32(), 768)
+
+
+def test_openai_unknown_model_without_dim_raises_clear_error():
+    openai = get_registry().get("openai")
+    func = openai.create(
+        name="nomic-embed-text",
+        base_url="http://localhost:11434/v1",
+    )
+    with pytest.raises(ValueError, match="dim"):
+        func.ndims()
+
+
+@pytest.mark.parametrize(
+    ("name", "dim", "expected_dim"),
+    [
+        ("text-embedding-ada-002", None, 1536),
+        ("text-embedding-ada-002", 512, 1536),
+        ("text-embedding-3-large", None, 3072),
+        ("text-embedding-3-large", 1024, 1024),
+        ("text-embedding-3-small", None, 1536),
+        ("text-embedding-3-small", 512, 512),
+    ],
+)
+def test_openai_known_model_ndims(name, dim, expected_dim):
+    func = get_registry().get("openai").create(name=name, dim=dim)
+    assert func.ndims() == expected_dim
 
 
 @patch("time.sleep")
@@ -969,6 +1143,7 @@ def test_openai_bad_request_partial_batch_recovery():
         if input[0] == "bad text":
             raise FakeBadRequestError("bad request")
         embedding = MagicMock()
+        embedding.index = 0
         embedding.embedding = [0.1, 0.2, 0.3]
         result = MagicMock()
         result.data = [embedding]
@@ -988,6 +1163,95 @@ def test_openai_bad_request_partial_batch_recovery():
 
     assert embeddings[0] == [0.1, 0.2, 0.3]
     assert embeddings[1] is None
+
+
+@pytest.fixture
+def mock_openai_client(monkeypatch):
+    client = MagicMock()
+    client.embeddings.create.return_value.data = []
+    monkeypatch.setattr(
+        "lancedb.embeddings.openai.attempt_import_or_raise",
+        lambda _: SimpleNamespace(
+            AuthenticationError=type("AuthenticationError", (Exception,), {}),
+            BadRequestError=type("BadRequestError", (Exception,), {}),
+        ),
+    )
+    monkeypatch.setattr(get_registry().get("openai"), "_openai_client", client)
+    return client
+
+
+def test_openai_keeps_embedding_indices_aligned_with_input_rows(mock_openai_client):
+    model = get_registry().get("openai").create(name="text-embedding-3-small", dim=2)
+    mock_openai_client.embeddings.create.return_value.data = [
+        SimpleNamespace(index=1, embedding=[0.0, 1.0]),
+        SimpleNamespace(index=0, embedding=[1.0, 0.0]),
+    ]
+
+    assert model.compute_source_embeddings(["alpha", None, "beta", ""]) == [
+        [1.0, 0.0],
+        None,
+        [0.0, 1.0],
+        None,
+    ]
+    mock_openai_client.embeddings.create.assert_called_once_with(
+        input=["alpha", "beta"], model="text-embedding-3-small", dimensions=2
+    )
+
+
+def test_openai_preserves_a_missing_embedding_at_its_original_row(mock_openai_client):
+    model = get_registry().get("openai").create()
+    mock_openai_client.embeddings.create.return_value.data = [
+        SimpleNamespace(index=1, embedding=[0.0, 1.0]),
+    ]
+
+    assert model.compute_source_embeddings(["alpha", None, "beta"]) == [
+        None,
+        None,
+        [0.0, 1.0],
+    ]
+
+
+@pytest.mark.parametrize("indices", [[0, 0], [0, 2], [0, -1]])
+def test_openai_rejects_duplicate_or_out_of_range_embedding_indices(
+    mock_openai_client, indices
+):
+    model = get_registry().get("openai").create()
+    mock_openai_client.embeddings.create.return_value.data = [
+        SimpleNamespace(index=index, embedding=[1.0, 0.0]) for index in indices
+    ]
+
+    with pytest.raises(ValueError, match="embedding index"):
+        model.compute_source_embeddings(["alpha", "beta"])
+
+
+@pytest.mark.parametrize(
+    ("texts", "expected"),
+    [([], []), ([None, ""], [None, None])],
+    ids=["empty-batch", "all-inputs-filtered"],
+)
+def test_openai_skips_batches_without_valid_text(mock_openai_client, texts, expected):
+    model = get_registry().get("openai").create()
+
+    assert model.compute_source_embeddings(texts) == expected
+    mock_openai_client.embeddings.create.assert_not_called()
+
+
+def test_openai_add_all_invalid_texts_as_null_vectors(mock_openai_client, tmp_path):
+    model = get_registry().get("openai").create(name="text-embedding-3-small", dim=2)
+
+    class TextModel(LanceModel):
+        text: Optional[str] = model.SourceField()
+        vector: Optional[Vector(model.ndims())] = model.VectorField()
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("words", schema=TextModel)
+    table.add([{"text": None}, {"text": ""}], on_bad_vectors="null")
+
+    assert table.to_arrow().to_pylist() == [
+        {"text": None, "vector": None},
+        {"text": "", "vector": None},
+    ]
+    mock_openai_client.embeddings.create.assert_not_called()
 
 
 def test_ollama_embeddings_pickle():
@@ -1083,13 +1347,31 @@ def test_jina_generate_image_input_dict_local_path(tmp_path):
     Image = pytest.importorskip("PIL.Image")
     from lancedb.embeddings.jinaai import JinaEmbeddings
 
-    image_path = tmp_path / "test.png"
+    image_path = tmp_path / "test image #1.png"
     Image.new("RGB", (4, 4), color="red").save(image_path, format="PNG")
 
     for image in (str(image_path), image_path):
         image_dict = JinaEmbeddings._generate_image_input_dict(image)
         assert "image" in image_dict
         assert isinstance(image_dict["image"], str) and len(image_dict["image"]) > 0
+
+
+def test_jina_embeds_a_file_uri_as_an_image(tmp_path):
+    image_module = pytest.importorskip("PIL.Image")
+    from lancedb.embeddings.jinaai import JinaEmbeddings
+
+    image_path = tmp_path / "photo \u2603 #1%.png"
+    image = image_module.new("RGB", (4, 4), color="red")
+    image.save(image_path)
+    image_uri = image_path.as_uri()
+    expected_input = JinaEmbeddings._generate_image_input_dict(image)
+    embedding = JinaEmbeddings()
+
+    with patch.object(
+        JinaEmbeddings, "_generate_embeddings", return_value=[[0.0]]
+    ) as embed:
+        assert embedding.generate_image_embedding(image_uri) == [0.0]
+        embed.assert_called_once_with(input=[expected_input])
 
 
 def test_jina_embeddings_use_their_own_api_key(monkeypatch):
@@ -1115,3 +1397,90 @@ def test_jina_embeddings_use_their_own_api_key(monkeypatch):
         func_b.compute_source_embeddings(["hello"])
 
     assert sent == ["Bearer key-a", "Bearer key-b"]
+
+
+def test_cohere_default_model_is_not_a_retired_v2_model():
+    # Cohere retired embed-english-v2.0, embed-english-light-v2.0 and
+    # embed-multilingual-v2.0 on April 4, 2026.
+    cohere = get_registry().get("cohere").create()
+
+    assert cohere.name == "embed-multilingual-v3.0"
+    assert "v2.0" not in cohere.name
+    assert cohere.ndims() == 1024
+
+
+def test_cohere_embeds_in_batches_of_at_most_96_texts():
+    # Cohere's embed endpoint rejects requests with more than 96 texts.
+    from lancedb.embeddings.cohere import CohereEmbeddingFunction
+
+    calls = []
+
+    def fake_embed(texts, model, **kwargs):
+        assert len(texts) <= 96
+        calls.append(list(texts))
+        return MagicMock(embeddings=[[float(t)] for t in texts])
+
+    func = get_registry().get("cohere").create()
+    texts = [str(i) for i in range(200)]
+    # A client without batching of its own, as in cohere 5.0 to 5.1.2
+    client = MagicMock(spec=["embed"])
+    client.embed.side_effect = fake_embed
+    with (
+        patch.object(CohereEmbeddingFunction, "client", client),
+        patch.object(CohereEmbeddingFunction, "_init_client"),
+    ):
+        result = func.generate_embeddings(texts)
+
+    assert [len(c) for c in calls] == [96, 96, 8]
+    assert [r[0] for r in result] == [float(i) for i in range(200)]
+
+
+def test_cohere_batches_with_the_installed_sdk():
+    cohere = pytest.importorskip("cohere")
+    httpx = pytest.importorskip("httpx")
+    from lancedb.embeddings.cohere import CohereEmbeddingFunction
+
+    if "httpx_client" not in inspect.signature(cohere.Client).parameters:
+        pytest.skip("needs a cohere client that accepts a local transport")
+
+    sizes = []
+    # Releases that batch on their own send the three requests concurrently
+    concurrent = "batching" in inspect.signature(cohere.Client.embed).parameters
+    barrier = threading.Barrier(3 if concurrent else 1)
+
+    def handle(request):
+        texts = json.loads(request.content)["texts"]
+        sizes.append(len(texts))
+        barrier.wait(timeout=10)
+        return httpx.Response(
+            200,
+            json={
+                "id": "mock",
+                "response_type": "embeddings_floats",
+                # the SDK's response merging in 5.1.3/5.1.4 requires meta
+                "meta": {
+                    "api_version": {"version": "1"},
+                    "billed_units": {"input_tokens": len(texts)},
+                },
+                "texts": texts,
+                "embeddings": [[float(t)] for t in texts],
+            },
+        )
+
+    func = get_registry().get("cohere").create()
+    with httpx.Client(transport=httpx.MockTransport(handle)) as transport:
+        client = cohere.Client(api_key="offline-test-key", httpx_client=transport)
+        with (
+            patch.object(CohereEmbeddingFunction, "client", client),
+            patch.object(CohereEmbeddingFunction, "_init_client"),
+        ):
+            result = func.generate_embeddings([str(i) for i in range(200)])
+
+    assert sorted(sizes) == [8, 96, 96]
+    assert result == [[float(i)] for i in range(200)]
+
+
+def test_cohere_embed_v4_is_supported():
+    cohere = get_registry().get("cohere").create(name="embed-v4.0")
+
+    assert cohere.ndims() == 1536

@@ -28,6 +28,82 @@
   "favicon": "/static/favicon.ico",
   "redirects": [
     {
+      "source": "/ingestion/migrate-from-embedded",
+      "destination": "/ingestion/attach-database"
+    },
+    {
+      "source": "/enterprise/expected-performance",
+      "destination": "/search/vector-search#expected-performance"
+    },
+    {
+      "source": "/enterprise/distributed-sql",
+      "destination": "/enterprise/distributed-search"
+    },
+    {
+      "source": "/deployment/monitoring",
+      "destination": "/deployment/opentelemetry"
+    },
+    {
+      "source": "/enterprise/intelligent-scheduling",
+      "destination": "/enterprise/intelligent-auto-maintenance"
+    },
+    {
+      "source": "/enterprise/intelligent-maintenance",
+      "destination": "/enterprise/intelligent-auto-maintenance"
+    },
+    {
+      "source": "/enterprise/intelligent-planning",
+      "destination": "/enterprise/intelligent-auto-maintenance"
+    },
+    {
+      "source": "/enterprise/automated-cleanup",
+      "destination": "/enterprise/intelligent-auto-maintenance#cleanup"
+    },
+    {
+      "source": "/indexing/reindexing",
+      "destination": "/indexing/incremental-indexing"
+    },
+    {
+      "source": "/maintenance/background-jobs",
+      "destination": "/basics/jobs"
+    },
+    {
+      "source": "/architecture",
+      "destination": "/#architecture"
+    },
+    {
+      "source": "/enterprise/architecture",
+      "destination": "/#architecture"
+    },
+    {
+      "source": "/enterprise/deployment/azure",
+      "destination": "/enterprise/deployment/kubernetes"
+    },
+    {
+      "source": "/basics/query",
+      "destination": "/basics/sql#results"
+    },
+    {
+      "source": "/basics/offerings",
+      "destination": "/basics/embedded-vs-enterprise"
+    },
+    {
+      "source": "/enterprise/deployment",
+      "destination": "/basics/embedded-vs-enterprise"
+    },
+    {
+      "source": "/feature-engineering/data-evolution",
+      "destination": "/feature-engineering/add-computed-column"
+    },
+    {
+      "source": "/training/torch",
+      "destination": "/training/data-loading"
+    },
+    {
+      "source": "/basics/lakehouse",
+      "destination": "/"
+    },
+    {
       "source": "/tables/update",
       "destination": "/ingestion/update"
     },
@@ -36,8 +112,32 @@
       "destination": "/search/full-text-search"
     },
     {
+      "source": "/enterprise/benchmarks",
+      "destination": "/search/vector-search#expected-performance"
+    },
+    {
+      "source": "/curation/huggingface",
+      "destination": "/curation/inspect-datasets"
+    },
+    {
+      "source": "/curation/sunk-integration",
+      "destination": "/deployment/slurm"
+    },
+    {
+      "source": "/curation/slurm-integration",
+      "destination": "/deployment/slurm"
+    },
+    {
+      "source": "/curation/sampling",
+      "destination": "/curation/statistical-sampling"
+    },
+    {
       "source": "/search/optimize-queries",
-      "destination": "/search/explain"
+      "destination": "/basics/sql#query-plans"
+    },
+    {
+      "source": "/search/explain",
+      "destination": "/basics/sql#query-plans"
     },
     {
       "source": "/lance",
@@ -117,7 +217,7 @@
     },
     {
       "source": "/search/explain-analyze",
-      "destination": "/search/explain"
+      "destination": "/basics/sql#query-plans"
     },
     {
       "source": "/indexing/quantization",
@@ -149,15 +249,19 @@
     },
     {
       "source": "/storage",
-      "destination": "/deployment/storage"
+      "destination": "/basics/catalog#object-storage"
     },
     {
       "source": "/storage/configuration",
-      "destination": "/deployment/storage"
+      "destination": "/basics/catalog#object-storage"
+    },
+    {
+      "source": "/deployment/storage",
+      "destination": "/basics/catalog#object-storage"
     },
     {
       "source": "/storage/monitoring",
-      "destination": "/deployment/monitoring"
+      "destination": "/deployment/opentelemetry"
     },
     {
       "source": "/search/sql",
@@ -200,6 +304,26 @@
       "destination": "/sql/dql/explain"
     },
     {
+      "source": "/sql/operators",
+      "destination": "/sql/dql/operators"
+    },
+    {
+      "source": "/sql/functions",
+      "destination": "/sql/dql/functions"
+    },
+    {
+      "source": "/sql/scalar-functions",
+      "destination": "/sql/dql/scalar-functions"
+    },
+    {
+      "source": "/feature-engineering/functions",
+      "destination": "/management/function"
+    },
+    {
+      "source": "/sql/prepared-statements",
+      "destination": "/basics/sql#prepared-statements"
+    },
+    {
       "source": "/sql/ddl",
       "destination": "/sql/ddl/table"
     },
@@ -209,7 +333,7 @@
     },
     {
       "source": "/sql/refresh",
-      "destination": "/sql/dml/refresh"
+      "destination": "/sql/dml/refresh-column"
     },
     {
       "source": "/sql/show",
@@ -234,6 +358,18 @@
     {
       "source": "/basics/apis",
       "destination": "/basics/sdk"
+    },
+    {
+      "source": "/enterprise/distributed-column-refresh",
+      "destination": "/enterprise/adaptive-execution"
+    },
+    {
+      "source": "/curation/slurm-scheduling",
+      "destination": "/deployment/slurm"
+    },
+    {
+      "source": "/enterprise/slurm-refresh-scheduling",
+      "destination": "/deployment/slurm"
     }
   ],
   "navigation": {
@@ -242,16 +378,22 @@
         "tab": "Documentation",
         "groups": [
           {
-            "group": "Getting Started",
+            "group": "Introduction",
             "pages": [
               "index",
-              "basics/offerings",
-              "basics/connect",
+              "basics/lancedb-embedded",
+              "basics/embedded-vs-enterprise"
+            ]
+          },
+          {
+            "group": "Getting Started",
+            "pages": [
               "quickstart",
-              "architecture",
               "basics/sdk",
               "basics/sql",
-              "basics/agentic-skills"
+              "tools/cli",
+              "basics/agentic-skills",
+              "deployment/support"
             ]
           },
           {
@@ -259,9 +401,8 @@
             "pages": [
               "basics/lance",
               "basics/catalog",
-              "basics/lakehouse",
-              "basics/query",
               "basics/jobs",
+              "tables/realtime-engine",
               "tables/consistency",
               "basics/guarantees",
               "basics/limits",
@@ -274,13 +415,18 @@
               "ingestion/index",
               "ingestion/create-table",
               "ingestion/insert",
-              "ingestion/merge-insert",
               "ingestion/update",
-              "ingestion/delete"
+              "ingestion/delete",
+              "ingestion/realtime-write",
+              "ingestion/define-storage-integration",
+              "ingestion/attach-database",
+              "ingestion/import",
+              "enterprise/distributed-write",
+              "enterprise/distributed-real-time-write"
             ]
           },
           {
-            "group": "Semantic Search",
+            "group": "Search",
             "pages": [
               "search/index",
               "search/vector-search",
@@ -288,75 +434,94 @@
               "search/hybrid-search",
               "search/filtering",
               "reranking/index",
-              "search/explain"
+              "search/realtime-read",
+              "enterprise/distributed-real-time-read",
+              "enterprise/distributed-search",
+              "enterprise/data-page-cache",
+              "enterprise/tiered-index-cache",
+              "enterprise/cache-prewarm"
             ]
           },
           {
             "group": "Data Curation",
             "pages": [
               "curation/index",
+              "curation/inspect-datasets",
+              "curation/create-function",
+              "curation/chunking",
+              "curation/statistical-sampling",
+              "curation/semantic-sampling",
+              "curation/selective-sampling",
               "curation/aggregate",
-              "curation/sampling",
               "curation/join",
-              "curation/windowing"
+              "curation/blob-late-materialization",
+              "curation/distributed-shuffle",
+              "curation/windowing",
+              "curation/clustering",
+              "curation/dedupe",
+              "curation/changes",
+              "feature-engineering/view",
+              "curation/vend-secret"
             ]
           },
           {
             "group": "Feature Engineering",
             "pages": [
               "feature-engineering/index",
-              "feature-engineering/data-evolution",
               "feature-engineering/add-computed-column",
               "feature-engineering/refresh-column",
-              "feature-engineering/materialized-views"
+              "feature-engineering/materialized-views",
+              "feature-engineering/refresh-materialized-view",
+              "enterprise/incremental-refresh",
+              "enterprise/auto-refresh",
+              "enterprise/checkpointing",
+              "enterprise/adaptive-execution"
             ]
           },
           {
             "group": "Training",
             "pages": [
-              "training/why-lancedb",
               "training/data-loading",
-              "training/torch"
+              "training/training-cache",
+              "training/permutation",
+              "training/observability",
+              "training/distributed-training",
+              "training/checkpointing",
+              "training/resuming"
             ]
           },
           {
             "group": "Management",
             "pages": [
               "management/index",
+              "management/catalog",
               "management/database",
               "management/namespace",
               "management/table",
-              "tables/branching",
-              "tables/realtime-engine",
+              "management/view",
               "management/materialized-view",
-              "management/view"
+              "management/secret",
+              "management/function",
+              "management/function-failures",
+              "management/storage-integration"
             ]
           },
           {
             "group": "Maintenance",
             "pages": [
               "indexing/index",
+              "enterprise/intelligent-auto-maintenance",
               "indexing/vector-index",
               "indexing/fts-index",
               "indexing/scalar-index",
-              "indexing/reindexing",
+              "indexing/incremental-indexing",
+              "enterprise/distributed-indexing",
+              "indexing/gpu-indexing",
               "maintenance/compaction",
-              "maintenance/cleanup",
-              "maintenance/background-jobs"
-            ]
-          },
-          {
-            "group": "Deployment",
-            "pages": [
-              "enterprise/index",
-              "enterprise/architecture",
-              "enterprise/distributed-search",
-              "enterprise/deployment/index",
-              "deployment/storage",
-              "deployment/monitoring",
-              "enterprise/deployment/azure",
-              "enterprise/benchmarks",
-              "deployment/support"
+              "enterprise/realtime-engine-compaction",
+              "enterprise/distributed-compaction",
+              "enterprise/advanced-conflict-resolution",
+              "maintenance/cleanup"
             ]
           },
           {
@@ -364,23 +529,43 @@
             "pages": [
               "enterprise/authentication",
               "governance/authorization",
+              "governance/principals",
+              "governance/privileges",
+              "governance/audit-log",
               "enterprise/security"
+            ]
+          },
+          {
+            "group": "Deployment",
+            "pages": [
+              "enterprise/horizontal-scaling",
+              "deployment/opentelemetry",
+              "enterprise/deployment/kubernetes",
+              "deployment/multicloud",
+              "deployment/slurm"
             ]
           },
           {
             "group": "SQL Reference",
             "pages": [
               "sql/index",
+              "sql/describe",
+              "sql/pagination",
               "sql/data-types",
               {
                 "group": "DDL",
                 "pages": [
+                  "sql/ddl/database",
                   "sql/ddl/namespace",
                   "sql/ddl/table",
                   "sql/ddl/view",
                   "sql/ddl/materialized-view",
+                  "sql/ddl/secret",
+                  "sql/ddl/function",
+                  "sql/ddl/storage-integration",
                   "sql/ddl/index",
-                  "sql/ddl/job"
+                  "sql/ddl/job",
+                  "sql/ddl/grant"
                 ],
                 "icon": "sitemap"
               },
@@ -391,7 +576,8 @@
                   "sql/dml/update",
                   "sql/dml/delete",
                   "sql/dml/copy",
-                  "sql/dml/refresh"
+                  "sql/dml/refresh-column",
+                  "sql/dml/refresh-materialized-view"
                 ],
                 "icon": "database"
               },
@@ -401,23 +587,24 @@
                   "sql/dql/select",
                   "sql/dql/subqueries",
                   "sql/dql/join",
+                  "sql/dql/operators",
+                  "sql/dql/functions",
+                  "sql/dql/scalar-functions",
                   "sql/dql/aggregation",
                   "sql/dql/window",
                   "sql/dql/sampling",
+                  "sql/dql/changes",
                   "sql/dql/fts",
+                  "sql/dql/contains-tokens",
+                  "sql/dql/ivf-partition",
+                  "sql/dql/dedupe",
+                  "sql/dql/duplicate-pairs",
+                  "sql/dql/vector-distance",
+                  "sql/dql/blob-descriptor",
+                  "sql/dql/generate-series",
                   "sql/dql/explain"
                 ],
                 "icon": "filter"
-              },
-              {
-                "group": "Expressions",
-                "pages": [
-                  "sql/operators",
-                  "sql/functions",
-                  "sql/scalar-functions",
-                  "sql/prepared-statements"
-                ],
-                "icon": "code"
               }
             ]
           }
@@ -438,6 +625,7 @@
             "group": "Embedding Providers",
             "pages": [
               "integrations/embedding/huggingface",
+              "integrations/embedding/assetfeed",
               "integrations/embedding/aws",
               "integrations/embedding/cohere",
               "integrations/embedding/colpali",
@@ -446,6 +634,7 @@
               "integrations/embedding/imagebind",
               "integrations/embedding/instructor",
               "integrations/embedding/jina",
+              "integrations/embedding/nvidia",
               "integrations/embedding/ollama",
               "integrations/embedding/openai",
               "integrations/embedding/openclip",
@@ -458,6 +647,7 @@
             "group": "Rerankers",
             "pages": [
               "integrations/reranking/answerdotai",
+              "integrations/reranking/assetfeed",
               "integrations/reranking/cohere",
               "integrations/reranking/colbert",
               "integrations/reranking/jina",
@@ -475,7 +665,8 @@
               "integrations/data/pandas_and_pyarrow",
               "integrations/data/polars_arrow",
               "integrations/data/dlt",
-              "integrations/data/voxel51"
+              "integrations/data/voxel51",
+              "integrations/data/firecrawl"
             ]
           },
           {
@@ -489,8 +680,10 @@
               "integrations/ai/llamaIndex",
               "integrations/ai/genkit",
               "integrations/ai/kiln",
+              "integrations/ai/mastra",
               "integrations/ai/prompttools",
-              "integrations/ai/synthetic-data-kit"
+              "integrations/ai/synthetic-data-kit",
+              "integrations/ai/vscode"
             ]
           }
         ]
@@ -528,8 +721,7 @@
             "group": "Feature Engineering",
             "pages": [
               "tutorials/feature-engineering/feature-engineering-101",
-              "tutorials/feature-engineering/materialized-views",
-              "agent-branch-experiments"
+              "tutorials/feature-engineering/materialized-views"
             ]
           },
           {

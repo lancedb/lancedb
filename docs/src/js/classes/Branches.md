@@ -64,6 +64,35 @@ with `status: "failed"` instead of throwing.
 
 ### create()
 
+#### create(name, options)
+
+```ts
+create(name, options): Promise<Table>
+```
+
+Create a branch from a tag and return a handle scoped to it.
+
+##### Parameters
+
+* **name**: `string`
+    Name of the new branch.
+
+* **options**: [`CreateBranchOptions`](../interfaces/CreateBranchOptions.md)
+    Named source. `fromTag` keeps the tag's branch and version.
+
+##### Returns
+
+`Promise`&lt;[`Table`](Table.md)&gt;
+
+##### Example
+
+```typescript
+const branches = await table.branches();
+const branch = await branches.create("exp", { fromTag: "baseline" });
+```
+
+#### create(name, fromRef, fromVersion)
+
 ```ts
 create(
    name,
@@ -73,7 +102,7 @@ create(
 
 Create a branch and return a handle scoped to it.
 
-#### Parameters
+##### Parameters
 
 * **name**: `string`
     Name of the new branch.
@@ -84,7 +113,7 @@ Create a branch and return a handle scoped to it.
 * **fromVersion?**: `number`
     A specific version on `fromRef`. Defaults to latest.
 
-#### Returns
+##### Returns
 
 `Promise`&lt;[`Table`](Table.md)&gt;
 
@@ -129,11 +158,14 @@ Compare a branch against main without modifying either branch.
 ### list()
 
 ```ts
-list(): Promise<Record<string, BranchContents>>
+list(): Promise<Record<string, ListedBranchContents>>
 ```
 
 List all branches, mapping name to branch metadata.
 
+Every entry always carries `createAt` (the branch creation time in Unix
+seconds) and `metadata` (a string map), in addition to the fork source.
+
 #### Returns
 
-`Promise`&lt;`Record`&lt;`string`, [`BranchContents`](BranchContents.md)&gt;&gt;
+`Promise`&lt;`Record`&lt;`string`, [`ListedBranchContents`](../interfaces/ListedBranchContents.md)&gt;&gt;

@@ -50,6 +50,19 @@ pnpm install
 pnpm build
 ```
 
+Local SQL computed columns and materialized-view creation/refresh are experimental
+and disabled in published packages. To opt in when building from this directory:
+
+```shell
+pnpm build:debug --features experimental-functions
+pnpm tsc
+pnpm test --runInBand table.test.ts materialized_view.test.ts
+```
+
+Rebuild without `--features experimental-functions` to test the default package.
+The tests detect the compiled feature; remote operations, metadata protections,
+and ordinary eager `addColumns` transforms remain available in both builds.
+
 Lint:
 
 ```shell
@@ -67,6 +80,14 @@ Run tests:
 ```shell
 pnpm test
 ```
+
+Jest uses SWC to transpile TypeScript. Run `pnpm run typecheck:tests` after
+`pnpm build` to check the test suite's types.
+
+On Linux, if `pnpm test` fails with `ERR_SWC_NATIVE_CACHE` before Jest
+starts, set `SWC_NATIVE_BINDING_CACHE` to the absolute path of a private
+cache directory. Use a location whose parent directories are under your
+control and are not writable by other users, then rerun `pnpm test`.
 
 To run a single test:
 
