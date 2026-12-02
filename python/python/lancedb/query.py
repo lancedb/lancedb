@@ -308,6 +308,13 @@ def _blob_bytes_without_snapshot_error() -> NotImplementedError:
     )
 
 
+def _hybrid_order_by_error() -> NotImplementedError:
+    return NotImplementedError(
+        "order_by is not supported for hybrid queries; "
+        "sort the returned results after reranking instead."
+    )
+
+
 def _is_remote_query_table(table: Any) -> bool:
     async_table = getattr(table, "_table", table)
     return not async_table._inner._is_native()
@@ -3556,10 +3563,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         """
         normalized = _normalize_ordering(ordering)
         if normalized:
-            raise NotImplementedError(
-                "order_by is not supported for hybrid queries; "
-                "sort the returned results after reranking instead."
-            )
+            raise _hybrid_order_by_error()
         self._order_by = None
         return self
 
@@ -6228,6 +6232,26 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
 
         return self
 
+    def order_by(self, ordering: _OrderingInput = None) -> Self:
+        """
+        Set the ordering for the results.
+
+        Hybrid results are fused and reranked, so ordering the two search legs
+        does not define the final result order. Order the returned rows after
+        reranking instead.
+
+        Parameters
+        ----------
+        ordering: Optional[Union[str, tuple, ColumnOrdering, dict, list]]
+            Must be ``None`` or an empty list, which clear any ordering set
+            before the query became hybrid. Any non-empty ordering raises
+            ``NotImplementedError``.
+        """
+        if _normalize_ordering(ordering):
+            raise _hybrid_order_by_error()
+        self._inner.order_by(None)
+        return self
+
     def wand_factor(self, wand_factor: Optional[float]) -> AsyncHybridQuery:
         """Set the WAND factor for the full text search component.
 
@@ -6304,6 +6328,11 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
 
         fts_req = fts_query._inner.to_query_request()
         vec_req = vec_query._inner.to_query_request()
+
+        # An ordering set before nearest_to()/nearest_to_text() made the query
+        # hybrid would re-sort the legs, which rerankers consume in rank order.
+        if fts_req.order_by or vec_req.order_by:
+            raise _hybrid_order_by_error()
 
         # Only one of the two sub-queries carries the limit when it was never
         # set explicitly: nearest_to()/nearest_to_text() build the sibling query
