@@ -495,17 +495,24 @@ impl NativeStagedWrite {
                 .await
             {
                 Ok(_) => return Ok(None),
-                Err(
-                    object_store::Error::AlreadyExists { .. }
-                    | object_store::Error::Precondition { .. },
-                ) => {
-                    let winner = self.read_entry(*slot).await?;
-                    // A storage client can retry Create after losing the first
-                    // response and receive a precondition failure from our own PUT.
-                    if winner == entry {
+                Err(error) => {
+                    // A lost acknowledgement can leave our entry durable, or
+                    // a storage client can retry Create and report a conflict
+                    // with its own first request. Check the exact entry before
+                    // proceeding, dropping data, or interpreting the slot as
+                    // a competing claim.
+                    let winner = self.read_entry(*slot).await;
+                    if winner.as_ref().is_ok_and(|winner| *winner == entry) {
                         return Ok(None);
                     }
-                    if let Some(closed) = self.closed_at(*slot, winner).await? {
+                    if !matches!(
+                        error,
+                        object_store::Error::AlreadyExists { .. }
+                            | object_store::Error::Precondition { .. }
+                    ) {
+                        return Err(error.into());
+                    }
+                    if let Some(closed) = self.closed_at(*slot, winner?).await? {
                         return Ok(Some(closed));
                     }
                     // A worker can spend a long time producing data. Jump to
@@ -517,7 +524,6 @@ impl NativeStagedWrite {
                     }
                     *slot = tail.max(*slot + 1);
                 }
-                Err(error) => return Err(error.into()),
             }
         }
     }
