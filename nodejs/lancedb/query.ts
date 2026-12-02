@@ -377,6 +377,8 @@ function addQueryVectorToNative(
   }
 }
 
+type PrepareQuery<T> = (trackTotalHits: boolean) => Promise<T>;
+
 /** Common methods supported by all query types
  *
  * @see {@link Query}
@@ -389,6 +391,11 @@ export class QueryBase<
 > implements AsyncIterable<RecordBatch>
 {
   protected inner!: NativeQueryType | Promise<NativeQueryType>;
+  /** @hidden */
+  protected readonly deferred?: {
+    prepare: PrepareQuery<NativeQueryType>;
+    calls: Array<(inner: NativeQueryType) => void>;
+  };
 
   /**
    * @hidden
@@ -401,8 +408,11 @@ export class QueryBase<
   protected constructor(
     inner?: NativeQueryType | Promise<NativeQueryType>,
     blobContext?: QueryBlobContext,
+    prepare?: PrepareQuery<NativeQueryType>,
   ) {
-    if (inner !== undefined) {
+    if (prepare) {
+      this.deferred = { prepare, calls: [] };
+    } else if (inner !== undefined) {
       this.setInner(
         inner instanceof Promise ? inner : bindErrorTranslator(inner),
       );
@@ -424,7 +434,9 @@ export class QueryBase<
    * @hidden
    */
   protected doCall(fn: (inner: NativeQueryType) => void) {
-    if (this.inner instanceof Promise) {
+    if (this.deferred) {
+      this.deferred.calls.push(fn);
+    } else if (this.inner instanceof Promise) {
       this.setInner(
         this.inner.then((inner) => {
           const bound = bindErrorTranslator(inner);
@@ -442,7 +454,13 @@ export class QueryBase<
    *
    * @hidden
    */
-  protected async getInner(): Promise<NativeQueryType> {
+  protected async getInner(trackTotalHits = false): Promise<NativeQueryType> {
+    if (this.deferred) {
+      const calls = [...this.deferred.calls];
+      const inner = await this.deferred.prepare(trackTotalHits);
+      for (const call of calls) call(inner);
+      return inner;
+    }
     return this.inner;
   }
 
@@ -586,7 +604,7 @@ export class QueryBase<
       }
     }
     const [track, cap] = normalizeTrackTotalHits(options?.trackTotalHits);
-    const query = await this.getInner();
+    const query = await this.getInner(track);
     return new QueryResult(await query.executeWithMetadata(track, cap));
   }
 
@@ -798,8 +816,9 @@ export class StandardQueryBase<
   constructor(
     inner?: NativeQueryType | Promise<NativeQueryType>,
     blobContext?: QueryBlobContext,
+    prepare?: PrepareQuery<NativeQueryType>,
   ) {
-    super(inner, blobContext);
+    super(inner, blobContext, prepare);
   }
 
   /**
@@ -986,10 +1005,25 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * @hidden
    */
   constructor(
-    inner: NativeVectorQuery | Promise<NativeVectorQuery>,
+    inner:
+      | NativeVectorQuery
+      | Promise<NativeVectorQuery>
+      | PrepareQuery<NativeVectorQuery>,
     blobContext?: QueryBlobContext,
   ) {
-    super(inner, blobContext);
+    super(
+      typeof inner === "function" ? undefined : inner,
+      blobContext,
+      typeof inner === "function" ? inner : undefined,
+    );
+  }
+
+  /** @hidden */
+  protected override async getInner(
+    trackTotalHits = false,
+  ): Promise<NativeVectorQuery> {
+    if (trackTotalHits) throw unsupportedVectorMetadata();
+    return super.getInner();
   }
 
   /**
@@ -1258,7 +1292,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
         (value) => ({ status: "fulfilled" as const, value }),
         (reason) => ({ status: "rejected" as const, reason }),
       );
-      const res = (async () => {
+      const prepare = async () => {
         const inner = await this.getInner();
         const outcome = await settledVector;
         if (outcome.status === "rejected") {
@@ -1266,8 +1300,13 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
         }
         addQueryVectorToNative(inner, outcome.value);
         return inner;
-      })();
-      return new VectorQuery(res, this.blobContext);
+      };
+      // A string vector search may still need to call an embedding provider.
+      // Keep that work behind the terminal operation even for batch queries.
+      return new VectorQuery(
+        this.deferred ? prepare : prepare(),
+        this.blobContext,
+      );
     } else {
       this.doVectorCall((inner) => addQueryVectorToNative(inner, vector));
       return this;
@@ -1349,7 +1388,14 @@ export function createAutoQuery(
     };
   };
 
-  const createInner = async (): Promise<NativeQuery | NativeVectorQuery> => {
+  const createInner = async (
+    trackTotalHits: boolean,
+  ): Promise<NativeQuery | NativeVectorQuery> => {
+    if (trackTotalHits && !table.isNative()) {
+      throw new UnsupportedMetadataError(
+        "total_hits is unavailable on Enterprise tables",
+      );
+    }
     const route = await snapshotRoute();
     if (route.embeddingMetadata === undefined) {
       const inner = route.table.query();
@@ -1357,6 +1403,7 @@ export function createAutoQuery(
       return inner;
     }
 
+    if (trackTotalHits) throw unsupportedVectorMetadata();
     const metadata = route.embeddingMetadata;
     if (cachedPreparation?.metadata !== metadata) {
       cachedPreparation = {
@@ -1380,6 +1427,27 @@ export function createAutoQuery(
   };
 
   return new AutoQuery(createInner, { table, withRowId: false });
+}
+
+function unsupportedVectorMetadata(): UnsupportedMetadataError {
+  return new UnsupportedMetadataError(
+    "total_hits is unavailable for vector search",
+  );
+}
+
+/** @hidden */
+export function createEmbeddingQuery(
+  table: NativeTable,
+  getVector: () => Promise<Awaited<IntoVector>>,
+): VectorQuery {
+  let vector: Promise<Awaited<IntoVector>> | undefined;
+  return new VectorQuery(
+    async () => {
+      vector ??= getVector();
+      return nearestToNative(table.query(), await vector);
+    },
+    { table, withRowId: false },
+  );
 }
 
 /**
@@ -1419,37 +1487,12 @@ export class TakeQuery extends QueryBase<NativeTakeQuery> {
 export class AutoQuery extends StandardQueryBase<
   NativeQuery | NativeVectorQuery
 > {
-  private readonly calls: Array<
-    (inner: NativeQuery | NativeVectorQuery) => void
-  > = [];
-
   /** @hidden */
   constructor(
-    private readonly createInner: () => Promise<
-      NativeQuery | NativeVectorQuery
-    >,
+    createInner: PrepareQuery<NativeQuery | NativeVectorQuery>,
     blobContext?: QueryBlobContext,
   ) {
-    super(undefined, blobContext);
-  }
-
-  /** @hidden */
-  protected override doCall(
-    fn: (inner: NativeQuery | NativeVectorQuery) => void,
-  ) {
-    this.calls.push(fn);
-  }
-
-  /** @hidden */
-  protected override async getInner(): Promise<
-    NativeQuery | NativeVectorQuery
-  > {
-    const calls = [...this.calls];
-    const inner = await this.createInner();
-    for (const call of calls) {
-      call(inner);
-    }
-    return inner;
+    super(undefined, blobContext, createInner);
   }
 }
 

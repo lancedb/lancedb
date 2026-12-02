@@ -178,6 +178,7 @@ import {
   TakeQuery,
   VectorQuery,
   createAutoQuery,
+  createEmbeddingQuery,
   instanceOfFullTextQuery,
 } from "./query";
 import { sanitizeSchema, sanitizeType } from "./sanitize";
@@ -2147,22 +2148,17 @@ export class LocalTable extends Table {
       });
     }
 
-    const queryPromise = this.getEmbeddingFunctions().then(
-      async (functions) => {
-        // TODO: Support multiple embedding functions
-        const embeddingFunc: EmbeddingFunctionConfig | undefined = functions
-          .values()
-          .next().value;
-        if (!embeddingFunc) {
-          return Promise.reject(
-            new Error("No embedding functions are defined in the table"),
-          );
-        }
-        return await embeddingFunc.function.computeQueryEmbeddings(query);
-      },
-    );
-
-    return this.query().nearestTo(queryPromise);
+    return createEmbeddingQuery(this.inner, async () => {
+      const functions = await this.getEmbeddingFunctions();
+      // TODO: Support multiple embedding functions
+      const embeddingFunc: EmbeddingFunctionConfig | undefined = functions
+        .values()
+        .next().value;
+      if (!embeddingFunc) {
+        throw new Error("No embedding functions are defined in the table");
+      }
+      return await embeddingFunc.function.computeQueryEmbeddings(query);
+    });
   }
 
   vectorSearch(vector: IntoVector | MultiVector): VectorQuery {

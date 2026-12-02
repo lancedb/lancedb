@@ -21,6 +21,7 @@ import {
   TableDelta,
   TableDeltaReader,
   TagContents,
+  UnsupportedMetadataError,
   VectorQuery,
   blob,
   connect,
@@ -2533,6 +2534,61 @@ describe("automatic search schema consistency", () => {
   afterEach(() => {
     getRegistry().reset();
     tmpDir.removeCallback();
+  });
+
+  it("rejects explicit counts before preparing embeddings and counts automatic FTS", async () => {
+    const db = await connect(tmpDir.name, { readConsistencyInterval: 0 });
+    const table = await db.createTable("docs", [{ text: "dog" }], {
+      schema: embeddingSchema(),
+    });
+    const parse = jest.spyOn(getRegistry(), "parseFunctions");
+    const embed = jest.spyOn(
+      SchemaRefreshEmbedding.prototype,
+      "computeQueryEmbeddings",
+    );
+    try {
+      const auto = table.search("dog").limit(1);
+      const vector = table.search("dog", "vector").limit(1);
+      for (const query of [auto, vector]) {
+        for (const trackTotalHits of [true, 1n]) {
+          await expect(query.toResult({ trackTotalHits })).rejects.toThrow(
+            UnsupportedMetadataError,
+          );
+        }
+      }
+      expect(parse).not.toHaveBeenCalled();
+      expect(embed).not.toHaveBeenCalled();
+      for (const query of [auto, vector]) {
+        const off = await query.toResult({ trackTotalHits: false });
+        expect((await off.next()).value?.numRows).toBe(1);
+        expect(await off.finish()).toEqual({});
+        expect((await query.toArray())[0].text).toBe("dog");
+      }
+      expect(embed).toHaveBeenCalledTimes(2);
+
+      const replacement = await db.createTable(
+        "docs",
+        [{ text: "dog fish" }, { text: "dog dog" }],
+        { mode: "overwrite" },
+      );
+      await replacement.createIndex("text", { config: Index.fts() });
+      const exact = await auto.toResult({ trackTotalHits: true });
+      expect((await exact.next()).value?.numRows).toBe(1);
+      expect((await exact.finish()).totalHits).toEqual({
+        value: 2n,
+        relation: "eq",
+      });
+      const capped = await auto.toResult({ trackTotalHits: 1n });
+      expect((await capped.finish()).totalHits).toEqual({
+        value: 1n,
+        relation: "gte",
+      });
+      expect(embed).toHaveBeenCalledTimes(2);
+    } finally {
+      parse.mockRestore();
+      embed.mockRestore();
+      db.close();
+    }
   });
 
   it("uses the schema refreshed from another connection", async () => {

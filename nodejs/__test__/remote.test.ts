@@ -317,12 +317,20 @@ describe("remote connection", () => {
         );
       },
       async (db) => {
+        // The second open reuses the server version but starts with a cold schema cache.
+        await db.openTable("test");
         const table = (await db.openTable("test")) as LocalTable;
         const requestsAfterOpen = requests;
         for (const trackTotalHits of [true, 10n]) {
-          await expect(
-            table.query().toResult({ trackTotalHits }),
-          ).rejects.toThrow(UnsupportedMetadataError);
+          for (const query of [
+            table.query(),
+            table.search("dog"),
+            table.search("dog", "vector"),
+          ]) {
+            await expect(query.toResult({ trackTotalHits })).rejects.toThrow(
+              UnsupportedMetadataError,
+            );
+          }
         }
         expect(requests).toBe(requestsAfterOpen);
         await expect(table.delta(1)).rejects.toThrow(
