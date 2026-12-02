@@ -6434,6 +6434,19 @@ class LanceTable(Table):
         """
         return LOOP.run(self._table.update(values, where=where, updates_sql=values_sql))
 
+    def _uses_python_query_pushdown(self, query: Query) -> bool:
+        # Branch queries run locally: the server-side query protocol can't
+        # carry a branch yet.
+        # TODO: push down server-side once it can (with remote table support).
+        return (
+            _should_push_down_query_table(
+                self._namespace_client, self._pushdown_operations
+            )
+            and not self._route_pushdown_to_rust
+            and self.current_branch() is None
+            and not _requires_local_namespace_execution(query, self._table)
+        )
+
     def _execute_query(
         self,
         query: Query,
@@ -6441,17 +6454,7 @@ class LanceTable(Table):
         batch_size: Optional[int] = None,
         timeout: Optional[timedelta] = None,
     ) -> pa.RecordBatchReader:
-        # Branch queries run locally: the server-side query protocol can't
-        # carry a branch yet.
-        # TODO: push down server-side once it can (with remote table support).
-        if (
-            _should_push_down_query_table(
-                self._namespace_client, self._pushdown_operations
-            )
-            and not self._route_pushdown_to_rust
-            and self.current_branch() is None
-            and not _requires_local_namespace_execution(query, self._table)
-        ):
+        if self._uses_python_query_pushdown(query):
             from lancedb.namespace import _execute_server_side_query
 
             table_id = self._namespace_path + [self.name]
@@ -6498,14 +6501,7 @@ class LanceTable(Table):
         timeout: Optional[timedelta] = None,
     ) -> pa.Table:
         # Keep the Python namespace pushdown path, including its branch rule.
-        if (
-            _should_push_down_query_table(
-                self._namespace_client, self._pushdown_operations
-            )
-            and not self._route_pushdown_to_rust
-            and self.current_branch() is None
-            and not _requires_local_namespace_execution(query, self._table)
-        ):
+        if self._uses_python_query_pushdown(query):
             return self._execute_query(query, timeout=timeout).read_all()
 
         async_query = self._table._sync_query_to_async(query)

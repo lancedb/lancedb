@@ -33,6 +33,7 @@ import {
   makeArrowTable,
   tableToIPC,
 } from "../lancedb/arrow";
+import { installLanceErrorTranslation } from "../lancedb/errors";
 import {
   HeaderProvider,
   OAuthHeaderProvider,
@@ -355,7 +356,7 @@ describe("remote connection", () => {
     );
   });
 
-  it.each(["interrupted", "closed"])(
+  it.each(["interrupted", "closed", "interrupted after SDK reload"])(
     "preserves the query result terminal state after a batch: %s",
     async (outcome) => {
       const serverBatch = makeArrowTable(
@@ -384,7 +385,7 @@ describe("remote connection", () => {
               "x-lancedb-version": "7",
             });
             res.write(ipc.subarray(0, -8));
-            if (outcome === "interrupted") res.end();
+            if (outcome !== "closed") res.end();
           } else {
             res.writeHead(404).end();
           }
@@ -394,7 +395,20 @@ describe("remote connection", () => {
           const result = await table.query().toResult();
           expect((await result.next()).value.numRows).toBe(serverBatch.numRows);
           expect(() => result.metadata()).toThrow(MetadataPendingError);
-          const pending = result.next();
+          if (outcome === "interrupted after SDK reload") {
+            jest.isolateModules(() => {
+              const reloaded = require("../lancedb") as typeof import(
+                "../lancedb",
+              );
+              expect(reloaded.LanceError).not.toBe(LanceError);
+            });
+          }
+          const pending = result.next().finally(() => {
+            if (outcome === "interrupted after SDK reload") {
+              // Restore the shared native prototypes for later tests in this file.
+              installLanceErrorTranslation(require("../lancedb/native.js"));
+            }
+          });
           if (outcome === "closed") {
             const cancelled = expect(pending).rejects.toThrow(
               MetadataCancelledError,

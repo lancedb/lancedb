@@ -1659,7 +1659,7 @@ class LanceQueryBuilder(ABC):
         Use True for an exact count or a positive integer for a capped count.
         Use the result as a context manager to cancel an unfinished read.
         """
-        from .table import _should_push_down_query_table
+        from .table import LanceTable
 
         track, _ = _result_tracking(track_total_hits, self._table)
 
@@ -1669,47 +1669,43 @@ class LanceQueryBuilder(ABC):
             # need the empty page. Keep legacy terminals on this builder reusable.
             self = copy(self)
             self._limit = 0
-        table = self._table._table
-        python_pushdown = (
-            _should_push_down_query_table(
-                table._namespace_client, table._pushdown_operations
-            )
-            and not table._route_pushdown_to_rust
-            and not self._with_row_address
-        )
         if (
             isinstance(self, LanceHybridQueryBuilder)
             or getattr(self, "_reranker", None) is not None
-            or python_pushdown
         ):
             if track:
                 raise UnsupportedMetadata(
-                    "total_hits is unavailable for hybrid, reranked, "
-                    "and namespace-pushed queries"
+                    "total_hits is unavailable for hybrid or rerank"
                 )
-            if isinstance(self, LanceHybridQueryBuilder) or (
-                isinstance(self, LanceFtsQueryBuilder) and self._reranker is not None
-            ):
+            if isinstance(self, (LanceHybridQueryBuilder, LanceFtsQueryBuilder)):
                 # These rankers already require the complete candidate set.
-                reader = self.to_arrow().to_reader()
-            elif isinstance(self, LanceFtsQueryBuilder):
-                # Namespace QueryTable supplies an Arrow reader. The sync FTS
-                # builder has no public to_batches() terminal.
+                return QueryResult(self.to_arrow().to_reader())
+            return QueryResult(self.to_batches())
+
+        request = self.to_query_object()
+        if isinstance(
+            self._table, LanceTable
+        ) and self._table._uses_python_query_pushdown(request):
+            if track:
+                raise UnsupportedMetadata(
+                    "total_hits is unavailable for namespace pushdown"
+                )
+            if isinstance(self, LanceFtsQueryBuilder):
                 self._table._ensure_no_legacy_fts_index()
                 sources, schema = self._prepare_blob_execution("lazy")
-                reader = self._to_batches_prepared(
-                    batch_size=None,
-                    timeout=None,
-                    blob_mode="lazy",
-                    blob_sources=sources,
-                    schema=schema,
+                return QueryResult(
+                    self._to_batches_prepared(
+                        batch_size=None,
+                        timeout=None,
+                        blob_mode="lazy",
+                        blob_sources=sources,
+                        schema=schema,
+                    )
                 )
-            else:
-                reader = self.to_batches()
-            return QueryResult(reader)
+            return QueryResult(self.to_batches())
         if isinstance(self, LanceFtsQueryBuilder):
             self._table._ensure_no_legacy_fts_index()
-        query = table._sync_query_to_async(self.to_query_object())
+        query = self._table._table._sync_query_to_async(request)
         return QueryResult(LOOP.run(query.to_result(track_total_hits=track_total_hits)))
 
     @abstractmethod

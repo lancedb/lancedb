@@ -457,7 +457,9 @@ export class QueryBase<
   protected async getInner(trackTotalHits = false): Promise<NativeQueryType> {
     if (this.deferred) {
       const calls = [...this.deferred.calls];
-      const inner = await this.deferred.prepare(trackTotalHits);
+      const inner = bindErrorTranslator(
+        await this.deferred.prepare(trackTotalHits),
+      );
       for (const call of calls) call(inner);
       return inner;
     }

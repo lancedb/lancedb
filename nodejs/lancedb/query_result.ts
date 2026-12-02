@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import { type RecordBatch, tableFromIPC } from "./arrow";
+import { bindErrorTranslator, materializeLanceError } from "./errors";
 import type { NativeQueryResult } from "./native";
 
 export interface TotalHits {
@@ -43,7 +44,9 @@ export class QueryResult implements AsyncIterableIterator<RecordBatch> {
   private reading = false;
 
   /** @hidden */
-  constructor(private readonly native: NativeQueryResult) {}
+  constructor(private readonly native: NativeQueryResult) {
+    bindErrorTranslator(native);
+  }
 
   get batches(): AsyncIterableIterator<RecordBatch> {
     return this;
@@ -80,8 +83,9 @@ export class QueryResult implements AsyncIterableIterator<RecordBatch> {
         : {};
       return { done: true, value: undefined };
     } catch (error) {
+      const failure = materializeLanceError(error);
       this.failure ??=
-        error instanceof Error ? error : new Error(String(error));
+        failure instanceof Error ? failure : new Error(String(failure));
       await this.native.close();
       throw this.failure;
     } finally {

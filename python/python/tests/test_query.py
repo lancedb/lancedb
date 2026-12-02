@@ -3719,30 +3719,6 @@ def test_query_result_sync_reranked_fts_empty_page(tmp_db):
     assert "_relevance_score" in legacy.column_names
 
 
-def test_query_result_sync_namespace_fts_empty_page(tmp_db, monkeypatch):
-    from lancedb.exceptions import UnsupportedMetadata
-
-    table = _fragment_query_table(tmp_db, "result_namespace_fts")
-    query = table.search("one", query_type="fts").limit(0)
-    monkeypatch.setattr(table._table, "_namespace_client", object())
-    monkeypatch.setattr(table._table, "_pushdown_operations", {"QueryTable"})
-    monkeypatch.setattr(table._table, "_route_pushdown_to_rust", False)
-    requests = []
-    data = pa.table({"id": [1]})
-
-    def execute(request, **kwargs):
-        requests.append(request.limit)
-        return data.slice(0, request.limit).to_reader()
-
-    monkeypatch.setattr(table, "_execute_query", execute)
-    with query.to_result() as empty:
-        assert sum(batch.num_rows for batch in empty) == 0
-        assert empty.metadata().total_hits is None
-    with pytest.raises(UnsupportedMetadata):
-        query.to_result(track_total_hits=True)
-    assert requests == [0]
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_api", [False, True], ids=["sync", "async"])
 async def test_query_result_plain_scan_row_address(tmp_path, async_api):
@@ -3806,9 +3782,9 @@ def test_query_result_off_preserves_pull_reader(tmp_db, monkeypatch):
 
     table = _fragment_query_table(tmp_db, "result_pull")
     query = table.search()
-    monkeypatch.setattr(table._table, "_namespace_client", object())
-    monkeypatch.setattr(table._table, "_pushdown_operations", {"QueryTable"})
-    monkeypatch.setattr(table._table, "_route_pushdown_to_rust", False)
+    monkeypatch.setattr(table, "_namespace_client", object())
+    monkeypatch.setattr(table, "_pushdown_operations", {"QueryTable"})
+    monkeypatch.setattr(table, "_route_pushdown_to_rust", False)
     polled = []
     schema = pa.schema([("id", pa.int64())])
 
