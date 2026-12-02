@@ -913,6 +913,16 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
             message: "fetch_blob_files is not supported on this table type".into(),
         })
     }
+    /// Open lazy blob handles by row offset. See [`Table::take_blob_files`].
+    async fn take_blob_files(
+        &self,
+        _column: &str,
+        _offsets: &[u64],
+    ) -> Result<Vec<Option<BlobFile>>> {
+        Err(Error::NotSupported {
+            message: "take_blob_files is not supported on this table type".into(),
+        })
+    }
     /// Open a descriptor at its pinned source version. See [`Table::open_blob_file`].
     async fn open_blob_file(&self, _descriptor: &BlobDescriptor) -> Result<BlobFile> {
         Err(Error::NotSupported {
@@ -1687,6 +1697,38 @@ impl Table {
         row_ids: &[u64],
     ) -> Result<Vec<Option<BlobFile>>> {
         self.inner.fetch_blob_files(column.as_ref(), row_ids).await
+    }
+
+    /// Open seekable Blob handles by zero-based position among the visible snapshot's rows.
+    ///
+    /// Results follow `offsets` in order, with independent cursors for duplicates.
+    /// NULL values return `None`, and valid empty values return a zero-length handle.
+    /// An out-of-range offset rejects the whole batch. An empty slice returns no handles.
+    /// Offsets can change across versions. The returned files stay bound to the
+    /// snapshot selected at opening, and that snapshot must remain available for reads.
+    ///
+    /// LanceDB Embedded supports Blob v1 and v2. LanceDB Enterprise requires
+    /// Blob v2 on a native table and a gateway that verifies query snapshots.
+    /// Realtime/MemWAL tables do not support this operation. On Enterprise,
+    /// eligible ranges of at least 32 MiB can use direct Blob reads when enabled.
+    ///
+    /// ```
+    /// # use lancedb::Table;
+    /// # async fn read_header(table: &Table) -> lancedb::Result<()> {
+    /// let files = table.take_blob_files("video", &[5, 1, 5]).await?;
+    /// for file in files.into_iter().flatten() {
+    ///     let _header = file.read_range(0..file.size().min(4096)).await?;
+    ///     file.close().await?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn take_blob_files(
+        &self,
+        column: impl AsRef<str>,
+        offsets: &[u64],
+    ) -> Result<Vec<Option<BlobFile>>> {
+        self.inner.take_blob_files(column.as_ref(), offsets).await
     }
 
     /// Open a seekable file from a SQL `blob_descriptor` result.
@@ -4918,6 +4960,18 @@ impl BaseTable for NativeTable {
     ) -> Result<Vec<Option<BlobFile>>> {
         let dataset = self.dataset.get().await?;
         crate::blob::take_blob_files_aligned(&dataset, column, row_ids).await
+    }
+
+    async fn take_blob_files(
+        &self,
+        column: &str,
+        offsets: &[u64],
+    ) -> Result<Vec<Option<BlobFile>>> {
+        if offsets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let dataset = self.dataset.get().await?;
+        crate::blob::take_blob_files_by_offsets(&dataset, column, offsets).await
     }
 
     async fn open_blob_file(&self, descriptor: &BlobDescriptor) -> Result<BlobFile> {

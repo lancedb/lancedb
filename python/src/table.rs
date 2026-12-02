@@ -1252,7 +1252,7 @@ impl From<lancedb::table::DropColumnsResult> for DropColumnsResult {
     }
 }
 
-/// Lazy blob handle from ``Table.fetch_blob_files``.
+/// Lazy, seekable blob handle.
 #[pyclass(name = "BlobFile")]
 pub struct PyBlobFile {
     inner: Arc<BlobFile>,
@@ -1260,6 +1260,28 @@ pub struct PyBlobFile {
 }
 
 impl PyBlobFile {
+    async fn from_handles(
+        handles: Vec<Option<BlobFile>>,
+        buffer_size: Option<usize>,
+    ) -> PyResult<Vec<Option<Self>>> {
+        if let Some(size) = buffer_size {
+            for file in handles.iter().flatten() {
+                file.set_buffer_size(size)
+                    .await
+                    .map_err(|e| blob_file_error("set_buffer_size", e))?;
+            }
+        }
+        Ok(handles
+            .into_iter()
+            .map(|handle| {
+                handle.map(|file| Self {
+                    inner: Arc::new(file),
+                    closed: AtomicBool::new(false),
+                })
+            })
+            .collect())
+    }
+
     fn ensure_open(&self) -> PyResult<()> {
         if self.closed.load(Ordering::Acquire) {
             Err(PyRuntimeError::new_err("blob file is already closed"))
@@ -2336,22 +2358,35 @@ impl Table {
                 .fetch_blob_files(column.as_str(), &row_ids)
                 .await
                 .infer_error()?;
-            if let Some(size) = buffer_size {
-                for file in handles.iter().flatten() {
-                    file.set_buffer_size(size)
-                        .await
-                        .map_err(|e| blob_file_error("set_buffer_size", e))?;
-                }
-            }
-            Ok(handles
-                .into_iter()
-                .map(|handle| {
-                    handle.map(|file| PyBlobFile {
-                        inner: Arc::new(file),
-                        closed: AtomicBool::new(false),
-                    })
+            PyBlobFile::from_handles(handles, buffer_size).await
+        })
+    }
+
+    /// Open lazy blob handles by row offset in the visible table snapshot.
+    #[pyo3(signature = (column, offsets, *, buffer_size=None))]
+    pub fn take_blob_files(
+        self_: PyRef<'_, Self>,
+        column: String,
+        offsets: Vec<i128>,
+        buffer_size: Option<usize>,
+    ) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        let offsets = offsets
+            .into_iter()
+            .map(|offset| {
+                u64::try_from(offset).map_err(|_| {
+                    PyValueError::new_err(format!(
+                        "row offset {offset} must be a non-negative 64-bit integer"
+                    ))
                 })
-                .collect::<Vec<_>>())
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        future_into_py(self_.py(), async move {
+            let handles = inner
+                .take_blob_files(column, &offsets)
+                .await
+                .infer_error()?;
+            PyBlobFile::from_handles(handles, buffer_size).await
         })
     }
 
