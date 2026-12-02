@@ -1269,7 +1269,8 @@ def _align_field(field: pa.Field, target_field: pa.Field) -> pa.Field:
     # casting the input to that storage type here merely relabels the raw JSON bytes as
     # JSONB. Lance must see arrow.json so it can perform the JSONB encoding.
     if _field_extension_name(target_field) == "lance.json":
-        if _field_extension_name(field) == "arrow.json":
+        input_extension = _field_extension_name(field)
+        if input_extension == "arrow.json":
             return field
         # Plain JSON text, which is what pyarrow infers for a column of `str`, only
         # needs the arrow.json label.
@@ -1284,6 +1285,11 @@ def _align_field(field: pa.Field, target_field: pa.Field) -> pa.Field:
             metadata = dict(target_field.metadata or {})
             metadata[b"ARROW:extension:name"] = b"arrow.json"
             return pa.field(field.name, json_storage, field.nullable, metadata)
+        if input_extension != "lance.json" and not pa.types.is_null(field.type):
+            raise ValueError(
+                f"Column '{field.name}' requires JSON text or an explicit JSON type, "
+                f"got {field.type}"
+            )
     if pa.types.is_struct(target_field.type):
         if pa.types.is_struct(field.type):
             new_type = pa.struct(

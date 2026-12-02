@@ -34,6 +34,7 @@ use lance::dataset::mem_wal::{
     evaluate_sharding_spec, validate_maintained_indexes_with,
 };
 use lance::index::DatasetIndexExt;
+use lance_arrow::json::{convert_json_columns, has_arrow_json_fields, is_json_field};
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_index::mem_wal::{MemWalIndexDetails, ShardingField, ShardingSpec};
 use tokio::sync::RwLock;
@@ -813,6 +814,11 @@ pub(crate) async fn execute_lsm_merge_insert(
 ) -> Result<MergeResult> {
     let dataset = table.dataset.get().await?;
     let target_schema: SchemaRef = Arc::new(ArrowSchema::from(dataset.schema()));
+    let encode_json = new_data
+        .schema()
+        .fields()
+        .iter()
+        .any(|field| has_arrow_json_fields(field));
 
     // Collect, align and shard-validate the whole input before writing
     // anything. `ShardWriter::put` is atomic over the batch vector, so any
@@ -824,6 +830,12 @@ pub(crate) async fn execute_lsm_merge_insert(
         if batch.num_rows() == 0 {
             continue;
         }
+        // The shard writer expects physical storage types, including JSONB.
+        let batch = if encode_json {
+            convert_json_columns(&batch).map_err(|source| Error::Arrow { source })?
+        } else {
+            batch
+        };
         let batch = align_batch_schema(batch, &target_schema)?;
         total_rows += batch.num_rows() as u64;
         batches.push(batch);
@@ -1102,19 +1114,22 @@ fn shard_writer_config_from_defaults(defaults: &HashMap<String, String>) -> Shar
 ///
 /// Columns are matched by name; column order in the input is irrelevant.
 fn align_batch_schema(batch: RecordBatch, target: &SchemaRef) -> Result<RecordBatch> {
-    if batch.schema() == *target {
+    let input_schema = batch.schema();
+    if input_schema == *target {
         return Ok(batch);
     }
     let mut columns = Vec::with_capacity(target.fields().len());
     for field in target.fields() {
-        let column = batch
-            .column_by_name(field.name())
-            .ok_or_else(|| Error::InvalidInput {
-                message: format!(
-                    "merge_insert: input is missing column '{}' required by the table schema",
-                    field.name()
-                ),
-            })?;
+        let (index, input_field) =
+            input_schema
+                .column_with_name(field.name())
+                .ok_or_else(|| Error::InvalidInput {
+                    message: format!(
+                        "merge_insert: input is missing column '{}' required by the table schema",
+                        field.name()
+                    ),
+                })?;
+        let column = batch.column(index);
         if column.data_type() != field.data_type() {
             return Err(Error::InvalidInput {
                 message: format!(
@@ -1122,6 +1137,14 @@ fn align_batch_schema(batch: RecordBatch, target: &SchemaRef) -> Result<RecordBa
                     field.name(),
                     column.data_type(),
                     field.data_type()
+                ),
+            });
+        }
+        if is_json_field(field) && !is_json_field(input_field) {
+            return Err(Error::InvalidInput {
+                message: format!(
+                    "merge_insert: input column '{}' requires JSON text or a JSONB column marked as lance.json",
+                    field.name()
                 ),
             });
         }
@@ -1339,6 +1362,42 @@ mod tests {
             align_batch_schema(source, &target),
             Err(Error::InvalidInput { .. })
         ));
+    }
+
+    #[test]
+    fn align_batch_schema_requires_jsonb_extension_metadata() {
+        use lance_arrow::json::{JsonArray, json_field};
+
+        let field = json_field("j", true);
+        let target = Arc::new(ArrowSchema::new(vec![field.clone()]));
+        let jsonb = Arc::new(
+            JsonArray::try_from_iter([Some(r#"{"k":1}"#)])
+                .unwrap()
+                .into_inner(),
+        );
+        let unmarked = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![Field::new(
+                "j",
+                DataType::LargeBinary,
+                false,
+            )])),
+            vec![jsonb.clone()],
+        )
+        .unwrap();
+        let error = align_batch_schema(unmarked, &target).unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidInput { message } if message.contains("marked as lance.json"))
+        );
+
+        let marked = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field.with_nullable(false)])),
+            vec![jsonb],
+        )
+        .unwrap();
+        assert_eq!(
+            align_batch_schema(marked, &target).unwrap().schema(),
+            target
+        );
     }
 
     fn utf8_batch(col: &str, values: Vec<&str>) -> RecordBatch {
