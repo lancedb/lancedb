@@ -144,6 +144,35 @@ containing the new version number of the table after altering the columns.
 
 ***
 
+### beginWrite()
+
+```ts
+beginWrite(_mode): Promise<StagedWrite>
+```
+
+Start a staged append or overwrite on this writable table and branch.
+Share the write ID with workers and commit once after their adds finish.
+Enterprise requires a server with multipart write support.
+
+#### Parameters
+
+* **\_mode**: `"append"` \| `"overwrite"` = `"append"`
+
+#### Returns
+
+`Promise`&lt;[`StagedWrite`](StagedWrite.md)&gt;
+
+#### Example
+
+```ts
+const write = await table.beginWrite("append");
+const worker = await workerTable.openWrite(write.id);
+await worker.add([{ id: 42 }], { idempotencyKey: "task-1" });
+const { version } = await write.commit();
+```
+
+***
+
 ### blobColumns()
 
 ```ts
@@ -1296,6 +1325,24 @@ after use.
 #### Returns
 
 `AsyncGenerator`&lt;`null` \| [`BlobFile`](BlobFile.md), `any`, `unknown`&gt;
+
+***
+
+### openWrite()
+
+```ts
+openWrite(_writeId): Promise<StagedWrite>
+```
+
+Reopen a staged write on its original writable table and branch.
+
+#### Parameters
+
+* **\_writeId**: `string`
+
+#### Returns
+
+`Promise`&lt;[`StagedWrite`](StagedWrite.md)&gt;
 
 ***
 

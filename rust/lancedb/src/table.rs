@@ -90,6 +90,7 @@ pub mod freshness;
 pub mod function_column_status;
 pub mod merge;
 pub mod optimize;
+mod staged_write;
 pub use optimize::CompactionResult;
 mod cleanup;
 pub use cleanup::{CleanupOptions, CleanupPlan, CleanupResult};
@@ -140,6 +141,9 @@ pub use schema_evolution::{
     UpdateFieldMetadataResult,
 };
 use serde_with::skip_serializing_none;
+#[doc(hidden)]
+pub use staged_write::StagedWriteId;
+pub use staged_write::{StagedAddBuilder, StagedWrite};
 pub use update::{UpdateBuilder, UpdateResult};
 
 /// Walk a boxed error chain to find the innermost `NamespaceError`.
@@ -693,6 +697,35 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
 
     /// Add new records to the table.
     async fn add(&self, add: AddDataBuilder) -> Result<AddResult>;
+    #[doc(hidden)]
+    async fn begin_staged_write(&self, _mode: AddDataMode) -> Result<StagedWriteId> {
+        Err(staged_write::unsupported())
+    }
+    #[doc(hidden)]
+    async fn open_staged_write(&self, _id: &StagedWriteId) -> Result<()> {
+        Err(staged_write::unsupported())
+    }
+    #[doc(hidden)]
+    async fn staged_write_schema(&self, _id: &StagedWriteId) -> Result<SchemaRef> {
+        Err(staged_write::unsupported())
+    }
+    #[doc(hidden)]
+    async fn stage_add(
+        &self,
+        _id: &StagedWriteId,
+        _add: AddDataBuilder,
+        _key: uuid::Uuid,
+    ) -> Result<()> {
+        Err(staged_write::unsupported())
+    }
+    #[doc(hidden)]
+    async fn commit_staged_write(&self, _id: &StagedWriteId) -> Result<AddResult> {
+        Err(staged_write::unsupported())
+    }
+    #[doc(hidden)]
+    async fn abort_staged_write(&self, _id: &StagedWriteId) -> Result<()> {
+        Err(staged_write::unsupported())
+    }
     /// Delete rows from the table matching the given [`Predicate`].
     async fn delete(&self, predicate: Predicate<'_>) -> Result<DeleteResult>;
     /// Update rows in the table.
@@ -1767,6 +1800,44 @@ impl Table {
             Box::new(data),
             Some(self.embedding_registry.clone()),
         )
+    }
+
+    /// Begin a write that publishes only when [`StagedWrite::commit`] is called.
+    ///
+    /// Workers and the committing process can open the same table and branch
+    /// and use the returned ID. The table must be writable. Enterprise requires
+    /// a server with multipart write support.
+    ///
+    /// ```
+    /// use lancedb::{Table, table::AddDataMode};
+    ///
+    /// # async fn example(table: &Table, worker_table: &Table) -> lancedb::Result<()> {
+    /// let write = table.begin_write(AddDataMode::Append).await?;
+    /// let worker = worker_table.open_write(write.id()).await?;
+    /// let batch = arrow_array::record_batch!(("id", Int32, [1, 2, 3])).unwrap();
+    /// worker.add(batch).idempotency_key("task-1").execute().await?;
+    /// let version = write.commit().await?.version;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn begin_write(&self, mode: AddDataMode) -> Result<StagedWrite> {
+        let id = self.inner.begin_staged_write(mode).await?;
+        Ok(StagedWrite::new(
+            id,
+            self.inner.clone(),
+            self.embedding_registry.clone(),
+        ))
+    }
+
+    /// Reopen a staged write on its original writable table and branch.
+    pub async fn open_write(&self, write_id: impl AsRef<str>) -> Result<StagedWrite> {
+        let id = write_id.as_ref().parse()?;
+        self.inner.open_staged_write(&id).await?;
+        Ok(StagedWrite::new(
+            id,
+            self.inner.clone(),
+            self.embedding_registry.clone(),
+        ))
     }
 
     /// Update existing records in the Table
@@ -4519,6 +4590,22 @@ impl NativeTable {
     }
 }
 
+fn validate_embedded_add(table_schema: &Schema, add: &AddDataBuilder) -> Result<()> {
+    computed_columns::ensure_supported_function_metadata(table_schema)?;
+    let input_schema = add.data.schema();
+    computed_columns::ensure_not_written(
+        table_schema,
+        input_schema
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str()),
+    )?;
+    if matches!(add.mode, AddDataMode::Overwrite) {
+        computed_columns::ensure_no_foreign_declarations(input_schema.fields())?;
+    }
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl BaseTable for NativeTable {
     fn as_any(&self) -> &dyn std::any::Any {
@@ -4718,6 +4805,48 @@ impl BaseTable for NativeTable {
         }
     }
 
+    async fn begin_staged_write(&self, mode: AddDataMode) -> Result<StagedWriteId> {
+        staged_write::native::NativeStagedWrite::begin(self, mode).await
+    }
+
+    async fn open_staged_write(&self, id: &StagedWriteId) -> Result<()> {
+        staged_write::native::NativeStagedWrite::open(self, id).await?;
+        Ok(())
+    }
+
+    async fn staged_write_schema(&self, id: &StagedWriteId) -> Result<SchemaRef> {
+        staged_write::native::NativeStagedWrite::open(self, id)
+            .await?
+            .schema()
+            .await
+    }
+
+    async fn stage_add(
+        &self,
+        id: &StagedWriteId,
+        add: AddDataBuilder,
+        key: uuid::Uuid,
+    ) -> Result<()> {
+        staged_write::native::NativeStagedWrite::open(self, id)
+            .await?
+            .add(self, add, key)
+            .await
+    }
+
+    async fn commit_staged_write(&self, id: &StagedWriteId) -> Result<AddResult> {
+        staged_write::native::NativeStagedWrite::open(self, id)
+            .await?
+            .commit(self)
+            .await
+    }
+
+    async fn abort_staged_write(&self, id: &StagedWriteId) -> Result<()> {
+        staged_write::native::NativeStagedWrite::open(self, id)
+            .await?
+            .abort()
+            .await
+    }
+
     async fn add(&self, mut add: AddDataBuilder) -> Result<AddResult> {
         let table_def = self.table_definition().await?;
 
@@ -4727,14 +4856,7 @@ impl BaseTable for NativeTable {
         crate::materialized_view::ensure_not_a_view(&self.name, &ds.schema().metadata, "add to")?;
 
         let table_schema = Schema::from(&ds.schema().clone());
-        computed_columns::ensure_supported_function_metadata(&table_schema)?;
-        computed_columns::ensure_not_written(
-            &table_schema,
-            add.data.schema().fields().iter().map(|f| f.name().as_str()),
-        )?;
-        if matches!(add.mode, AddDataMode::Overwrite) {
-            computed_columns::ensure_no_foreign_declarations(add.data.schema().fields())?;
-        }
+        validate_embedded_add(&table_schema, &add)?;
 
         let num_partitions = if let Some(parallelism) = add.write_parallelism {
             parallelism
