@@ -7,6 +7,7 @@ use crate::blob::{BlobDescriptor, BlobFile};
 use arrow_array::{LargeBinaryArray, RecordBatch, RecordBatchReader};
 use arrow_schema::{Schema, SchemaRef};
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use datafusion_execution::TaskContext;
 use datafusion_expr::Expr;
 use datafusion_physical_plan::ExecutionPlan;
@@ -576,6 +577,17 @@ pub fn tokenize(query: &str, params: &InvertedIndexParams) -> Result<Vec<FtsToke
         .collect())
 }
 
+fn version_as_of(versions: Vec<Version>, timestamp: DateTime<Utc>) -> Result<u64> {
+    versions
+        .into_iter()
+        .filter(|v| v.timestamp <= timestamp)
+        .map(|v| v.version)
+        .max()
+        .ok_or_else(|| Error::InvalidInput {
+            message: format!("No table version is available at or before {timestamp}"),
+        })
+}
+
 /// A trait for anything "table-like".  This is used for both native tables (which target
 /// Lance datasets) and remote tables (which target LanceDB Enterprise)
 ///
@@ -1115,6 +1127,13 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     }
     /// Checkout a specific version of the table.
     async fn checkout(&self, version: u64) -> Result<()>;
+    /// Checkout the highest retained version whose backend-reported commit time is at
+    /// or before the timestamp.
+    /// Backends with a mutable branch must resolve and pin on the same branch.
+    async fn checkout_as_of(&self, timestamp: DateTime<Utc>) -> Result<()> {
+        let version = version_as_of(self.list_versions().await?, timestamp)?;
+        self.checkout(version).await
+    }
     /// Checkout a table version referenced by a tag.
     /// Tags provide a human-readable way to reference specific versions of the table.
     async fn checkout_tag(&self, tag: &str) -> Result<()>;
@@ -1192,7 +1211,9 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
                 .append_to("Cherry-picking branches is only supported on Enterprise tables."),
         })
     }
-    /// The branch this handle is scoped to, or `None` for `main`.
+    /// The branch of the visible snapshot, or `None` for `main`.
+    /// During Embedded tag time travel this can differ from the original branch
+    /// that `checkout_latest` returns to.
     fn current_branch(&self) -> Option<String>;
     /// Get the table definition.
     async fn table_definition(&self) -> Result<TableDefinition>;
@@ -1552,12 +1573,11 @@ impl Table {
     /// # }
     /// ```
     ///
-    /// On LanceDB Enterprise clusters that enable direct Blob reads, large
-    /// values and individual ranges may be fetched from short-lived object-store
-    /// URLs instead of the LanceDB proxy. Clients then need network access to
-    /// the object-store endpoint, including private endpoint routing, DNS, TLS
-    /// trust and egress rules, in addition to the LanceDB endpoint. Small reads
-    /// stay on the LanceDB proxy.
+    /// On LanceDB Enterprise clusters that enable direct Blob reads, eligible
+    /// Blob V2 values of at least 32 MiB may use short-lived object-store URLs.
+    /// Smaller values go through LanceDB. Direct reads also require
+    /// network access to the object store, including endpoint routing, DNS,
+    /// TLS trust, and egress rules.
     /// Blobs inside lists cannot be fetched by row id. Returns
     /// [`Error::InvalidInput`] for those paths, when the column does not exist,
     /// or when it is not a blob column. Returns [`Error::NotSupported`] on
@@ -1609,12 +1629,11 @@ impl Table {
     /// # }
     /// ```
     ///
-    /// On LanceDB Enterprise clusters that enable direct Blob reads, large
-    /// values and individual ranges may be fetched from short-lived object-store
-    /// URLs instead of the LanceDB proxy. Clients then need network access to
-    /// the object-store endpoint, including private endpoint routing, DNS, TLS
-    /// trust and egress rules, in addition to the LanceDB endpoint. Small reads
-    /// stay on the LanceDB proxy.
+    /// On LanceDB Enterprise clusters that enable direct Blob reads, eligible
+    /// Blob V2 ranges of at least 32 MiB may use short-lived object-store URLs.
+    /// Smaller ranges go through LanceDB. Direct reads also require
+    /// network access to the object store, including endpoint routing, DNS,
+    /// TLS trust, and egress rules.
     /// Returns an error when a range is invalid, a requested row id does not
     /// exist, or the column is not a blob column. Returns
     /// [`Error::NotSupported`] on table types without blob support.
@@ -1642,12 +1661,11 @@ impl Table {
     /// `ClientConfig::blob_request_concurrency` or the
     /// `LANCE_CLIENT_BLOB_REQUEST_CONCURRENCY` environment variable to tune it.
     ///
-    /// On LanceDB Enterprise clusters that enable direct Blob reads, large
-    /// values and individual ranges may be fetched from short-lived object-store
-    /// URLs instead of the LanceDB proxy. Clients then need network access to
-    /// the object-store endpoint, including private endpoint routing, DNS, TLS
-    /// trust and egress rules, in addition to the LanceDB endpoint. Small reads
-    /// stay on the LanceDB proxy.
+    /// On LanceDB Enterprise clusters that enable direct Blob reads, eligible
+    /// Blob V2 reads of at least 32 MiB may use short-lived object-store URLs.
+    /// Smaller reads go through LanceDB. Direct reads also require
+    /// network access to the object store, including endpoint routing, DNS,
+    /// TLS trust, and egress rules.
     /// `_rowid` values stay valid after compaction when the table has stable
     /// row ids. One missing or deleted row id rejects the whole request; no
     /// partial handles are returned.
@@ -1675,10 +1693,10 @@ impl Table {
     ///
     /// The descriptor carries its table version, branch, column and row identity.
     /// Opening does not materialize the payload or change this table's checkout.
-    /// On Enterprise clusters that enable direct Blob reads, large range reads
-    /// may use a short-lived object-store URL; the client needs network access
-    /// to that endpoint in addition to the LanceDB endpoint. Small reads stay
-    /// on the authenticated LanceDB byte-range endpoint.
+    /// On Enterprise clusters that enable direct Blob reads, eligible Blob V2
+    /// ranges of at least 32 MiB may use a short-lived object-store URL.
+    /// Direct reads require network access to the object-store endpoint.
+    /// Smaller ranges go through the authenticated LanceDB byte-range endpoint.
     ///
     /// ```
     /// use lancedb::{Table, blob::BlobDescriptor};
@@ -1796,9 +1814,8 @@ impl Table {
     ///
     /// There are a variety of indices available.  They are described more in
     /// [`crate::index::Index`].  The simplest thing to do is to use `index::Index::Auto` which
-    /// will attempt to create the most useful index based on the column type and column
-    /// statistics. `BTree` index is created by default for numeric, temporal, and
-    /// string columns.
+    /// selects `IvfPq` for vector columns and `BTree` for scalar columns supported by Lance's
+    /// BTree index, including numeric, temporal, string, and binary columns.
     ///
     /// Once an index is created it will remain until the data is overwritten (e.g. an
     /// add operation with mode overwrite) or the indexed column is dropped.
@@ -2064,7 +2081,7 @@ impl Table {
     /// # });
     /// ```
     pub fn query(&self) -> Query {
-        Query::new(self.inner.clone())
+        Query::new(self.inner.clone()).with_database(self.database.clone())
     }
 
     /// Extract rows from the dataset using dataset offsets.
@@ -3073,11 +3090,43 @@ impl Table {
         self.inner.checkout(version).await
     }
 
+    /// Pin this table to the highest retained version on its branch whose commit time
+    /// is at or before `timestamp`. The lookup uses the commit times reported by the
+    /// backend in the branch's version history and returns an error if none qualifies.
+    /// Use [`Self::checkout_latest`] to resume reading the latest version.
+    ///
+    /// Some Enterprise servers report commit times in whole milliseconds. A commit
+    /// later in the cutoff millisecond can qualify. To read the same snapshot again,
+    /// record both [`Self::current_branch`] and [`Self::version`] after checkout
+    /// and reopen that branch at the recorded version.
+    ///
+    /// ```
+    /// use chrono::{DateTime, Utc};
+    /// use lancedb::Table;
+    ///
+    /// # async fn read_as_of(table: &Table, cutoff: DateTime<Utc>) -> lancedb::Result<()> {
+    /// table.checkout_as_of(cutoff).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn checkout_as_of(&self, timestamp: DateTime<Utc>) -> Result<()> {
+        self.inner.checkout_as_of(timestamp).await
+    }
+
     /// Checks out a specific version of the Table by tag
+    ///
+    /// On Enterprise tables, the tag must belong to this handle's branch. Use
+    /// [`Self::checkout_branch`] to obtain a handle for another branch first.
+    /// A failed Enterprise tag checkout leaves the handle unchanged.
     ///
     /// Any read operation on the table will now access the data at the version referenced by the tag.
     /// As a consequence, calling this method will disable any read consistency interval
     /// that was previously set.
+    ///
+    /// On Embedded tables, a tag can select a read-only snapshot on another branch.
+    /// [`Self::checkout_latest`] returns to the handle's original branch. Restoring
+    /// a snapshot from another branch is rejected before writing; open that branch
+    /// with [`Self::checkout_branch`] before restoring its tag.
     ///
     /// This is a read-only operation that turns the table into a sort of "view"
     /// or "detached head".  Other table instances will not be affected.  To make the change
@@ -3101,6 +3150,9 @@ impl Table {
 
     /// Restore the table to the currently checked out version
     ///
+    /// Embedded tables reject a snapshot on another branch before writing. Open
+    /// that branch with [`Self::checkout_branch`] before restoring its tag.
+    ///
     /// This operation will fail if checkout has not been called previously
     ///
     /// This operation will overwrite the latest version of the table with a
@@ -3118,7 +3170,11 @@ impl Table {
         self.inner.list_versions().await
     }
 
-    /// List all indices that have been created with [`Self::create_index`]
+    /// List all indices that have been created with [`Self::create_index`].
+    ///
+    /// On older remote servers, indices named `.`, `..` or the empty string are
+    /// omitted because their statistics cannot be requested safely. Enriched
+    /// listings include these entries without requesting their statistics.
     pub async fn list_indices(&self) -> Result<Vec<IndexConfig>> {
         self.inner.list_indices().await
     }
@@ -3289,6 +3345,7 @@ impl Table {
 
     /// Get statistics about an index.
     /// Returns None if the index does not exist.
+    /// Remote tables reject empty names, `.` and `..` to prevent URL normalization.
     pub async fn index_stats(
         &self,
         index_name: impl AsRef<str>,
@@ -3298,7 +3355,11 @@ impl Table {
 
     /// Drop an index from the table.
     ///
-    /// Note: This is not yet available in LanceDB Enterprise.
+    /// Remote tables reject empty names, `.` and `..` to prevent URL normalization.
+    /// Legacy indices named `.` or `..` can still be dropped through a native
+    /// connection with direct access to the dataset. On managed remote tables,
+    /// these indices require server-side cleanup. Other existing and generated
+    /// names remain addressable.
     ///
     /// This does not delete the index from disk, it just removes it from the table.
     /// To delete the index, run [`Self::optimize()`] after dropping the index.
@@ -3322,6 +3383,7 @@ impl Table {
     /// indices will silently ignore the request.
     ///
     /// Use [`Self::list_indices()`] to find the names of the indices.
+    /// Remote tables reject empty names, `.` and `..` to prevent URL normalization.
     pub async fn prewarm_index(&self, name: &str) -> Result<()> {
         self.inner.prewarm_index(name).await
     }
@@ -3478,7 +3540,9 @@ impl Table {
         self.inner.cherry_pick(from_branch, dry_run).await
     }
 
-    /// The branch this handle is scoped to, or `None` for `main`.
+    /// The branch of the visible snapshot, or `None` for `main`.
+    /// During Embedded tag time travel this can differ from the original branch
+    /// that `checkout_latest` returns to.
     pub fn current_branch(&self) -> Option<String> {
         self.inner.current_branch()
     }
@@ -4469,11 +4533,10 @@ impl BaseTable for NativeTable {
     }
 
     async fn checkout_current(&self) -> Result<Arc<dyn BaseTable>> {
-        let current = self.dataset.get().await?;
-        let dataset = dataset::DatasetConsistencyWrapper::new_time_travel(
-            current.as_ref().clone(),
-            self.read_consistency_interval,
-        );
+        let dataset = self
+            .dataset
+            .new_snapshot(self.read_consistency_interval)
+            .await?;
         Ok(Arc::new(Self {
             dataset,
             ..self.clone()
@@ -4490,6 +4553,10 @@ impl BaseTable for NativeTable {
 
     async fn checkout(&self, version: u64) -> Result<()> {
         self.dataset.as_time_travel(version).await
+    }
+
+    async fn checkout_as_of(&self, timestamp: DateTime<Utc>) -> Result<()> {
+        self.dataset.as_of(timestamp).await
     }
 
     async fn checkout_tag(&self, tag: &str) -> Result<()> {
@@ -4574,18 +4641,10 @@ impl BaseTable for NativeTable {
     }
 
     async fn restore(&self) -> Result<()> {
-        let version = self
-            .dataset
-            .time_travel_version()
-            .ok_or_else(|| Error::InvalidInput {
-                message: "you must run checkout before running restore".to_string(),
-            })?;
-        {
-            // restore is the only "write" operation allowed in time travel mode
-            let mut dataset = (*self.dataset.get().await?).clone();
-            debug_assert_eq!(dataset.version().version, version);
-            dataset.restore().await?;
-        }
+        // Restore is the only write allowed in time travel mode. Validate the
+        // snapshot's branch before Lance can publish any restore transaction.
+        let mut dataset = self.dataset.restore_target().await?.as_ref().clone();
+        dataset.restore().await?;
         // Restore moves "latest", so bump before resolving it (as RemoteTable does).
         self.bump_freshness();
         self.dataset.as_latest().await?;
@@ -4801,6 +4860,7 @@ impl BaseTable for NativeTable {
         params: MergeInsertBuilder,
         new_data: Box<dyn RecordBatchReader + Send>,
     ) -> Result<MergeResult> {
+        self.dataset.ensure_mutable()?;
         let source_schema = arrow_array::RecordBatchReader::schema(&new_data);
         self.ensure_not_a_view("merge insert into").await?;
         computed_columns::ensure_not_written(
@@ -5859,6 +5919,263 @@ mod tests {
         assert_eq!(table.version().await.unwrap(), 4);
     }
 
+    #[rstest::rstest]
+    #[case(None)]
+    #[case(Some(Duration::ZERO))]
+    #[case(Some(Duration::from_secs(60)))]
+    #[tokio::test]
+    async fn test_checkout_tag_preserves_handle_branch(#[case] interval: Option<Duration>) {
+        let tmp_dir = tempdir().unwrap();
+        let mut builder = ConnectBuilder::new(tmp_dir.path().to_str().unwrap());
+        if let Some(interval) = interval {
+            builder = builder.read_consistency_interval(interval);
+        }
+        let conn = builder.execute().await.unwrap();
+        let main = conn
+            .create_table("my_table", sample_rows(vec![0]))
+            .execute()
+            .await
+            .unwrap();
+        let exp = main.create_branch("exp", 1u64).await.unwrap();
+        let other = main.create_branch("other", 1u64).await.unwrap();
+        let handles = [
+            (&main, "main", 100),
+            (&exp, "exp", 10),
+            (&other, "other", 20),
+        ];
+        for (handle, tag, row) in handles {
+            handle.add(sample_rows(vec![row])).execute().await.unwrap();
+            // Equal version numbers must still resolve to each branch's own data.
+            assert_eq!(handle.version().await.unwrap(), 2);
+            handle.tags().await.unwrap().create(tag, 2).await.unwrap();
+        }
+
+        for (handle, own_branch, own_row) in handles {
+            for (_, foreign_branch, foreign_row) in handles {
+                if foreign_branch == own_branch {
+                    continue;
+                }
+                handle.checkout_tag(foreign_branch).await.unwrap();
+                assert_eq!(handle.version().await.unwrap(), 2);
+                assert_eq!(
+                    handle.current_branch().as_deref(),
+                    (foreign_branch != "main").then_some(foreign_branch)
+                );
+                assert_eq!(handle.count_rows(None).await.unwrap(), 2);
+                assert_eq!(
+                    handle
+                        .count_rows(Some(format!("i = {foreign_row}")))
+                        .await
+                        .unwrap(),
+                    1
+                );
+                assert!(handle.add(sample_rows(vec![999])).execute().await.is_err());
+                let err = handle.restore().await.unwrap_err();
+                assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+                assert_eq!(
+                    handle
+                        .count_rows(Some(format!("i = {foreign_row}")))
+                        .await
+                        .unwrap(),
+                    1
+                );
+                // A snapshot copy must retain the handle's branch, too.
+                let snapshot = handle.checkout_current().await.unwrap();
+                assert!(snapshot.restore().await.is_err());
+                snapshot.checkout_latest().await.unwrap();
+                assert_eq!(
+                    snapshot.current_branch().as_deref(),
+                    (own_branch != "main").then_some(own_branch)
+                );
+                // Numeric time travel still reads the visible snapshot's branch.
+                handle.checkout(2).await.unwrap();
+                assert_eq!(
+                    handle
+                        .count_rows(Some(format!("i = {foreign_row}")))
+                        .await
+                        .unwrap(),
+                    1
+                );
+                // Explicit branch/version references must resolve the branch
+                // even when both snapshots have the same version number.
+                handle
+                    .dataset()
+                    .unwrap()
+                    .as_time_travel((own_branch, 2u64))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    handle
+                        .count_rows(Some(format!("i = {own_row}")))
+                        .await
+                        .unwrap(),
+                    1
+                );
+                handle.checkout_tag(foreign_branch).await.unwrap();
+                handle.dataset().unwrap().reload().await.unwrap();
+                assert_eq!(
+                    handle
+                        .count_rows(Some(format!("i = {foreign_row}")))
+                        .await
+                        .unwrap(),
+                    1
+                );
+                handle.checkout_latest().await.unwrap();
+                assert_eq!(
+                    handle.current_branch().as_deref(),
+                    (own_branch != "main").then_some(own_branch)
+                );
+            }
+        }
+
+        // Rejected restores must not commit to either the source or destination.
+        for (_, branch, row) in handles {
+            let fresh = conn
+                .open_table("my_table")
+                .branch(branch)
+                .execute()
+                .await
+                .unwrap();
+            assert_eq!(fresh.version().await.unwrap(), 2);
+            assert_eq!(fresh.count_rows(None).await.unwrap(), 2);
+            assert_eq!(
+                fresh.count_rows(Some(format!("i = {row}"))).await.unwrap(),
+                1
+            );
+        }
+        for (handle, _, row) in handles {
+            handle
+                .add(sample_rows(vec![row + 1]))
+                .execute()
+                .await
+                .unwrap();
+        }
+        for (handle, branch, row) in handles {
+            let fresh = conn
+                .open_table("my_table")
+                .branch(branch)
+                .execute()
+                .await
+                .unwrap();
+            assert_eq!(fresh.version().await.unwrap(), 3);
+            assert_eq!(fresh.count_rows(None).await.unwrap(), 3);
+            for (_, _, candidate) in handles {
+                assert_eq!(
+                    fresh
+                        .count_rows(Some(format!("i = {}", candidate + 1)))
+                        .await
+                        .unwrap(),
+                    usize::from(candidate == row)
+                );
+            }
+            handle.checkout_tag(branch).await.unwrap();
+            handle.restore().await.unwrap();
+        }
+        // Same-branch restores must publish only on the handle's own branch.
+        for (_, branch, row) in handles {
+            let fresh = conn
+                .open_table("my_table")
+                .branch(branch)
+                .execute()
+                .await
+                .unwrap();
+            assert_eq!(fresh.version().await.unwrap(), 4);
+            assert_eq!(fresh.count_rows(None).await.unwrap(), 2);
+            assert_eq!(
+                fresh.count_rows(Some(format!("i = {row}"))).await.unwrap(),
+                1
+            );
+        }
+    }
+
+    #[rstest::rstest]
+    #[case(None)]
+    #[case(Some(Duration::ZERO))]
+    #[case(Some(Duration::from_secs(60)))]
+    #[tokio::test]
+    async fn test_branch_identity_after_foreign_snapshot(
+        #[case] interval: Option<Duration>,
+        #[values(false, true)] restore: bool,
+        #[values(false, true)] snapshot_copy: bool,
+    ) {
+        let tmp_dir = tempdir().unwrap();
+        let mut builder = ConnectBuilder::new(tmp_dir.path().to_str().unwrap());
+        if let Some(interval) = interval {
+            builder = builder.read_consistency_interval(interval);
+        }
+        let conn = builder.execute().await.unwrap();
+        let main = conn
+            .create_table("my_table", sample_rows(vec![0]))
+            .execute()
+            .await
+            .unwrap();
+        let stale = main.create_branch("exp", 1u64).await.unwrap();
+        stale.add(sample_rows(vec![10])).execute().await.unwrap();
+        let ordinary_pin = stale.checkout_current().await.unwrap();
+        main.add(sample_rows(vec![100])).execute().await.unwrap();
+        main.tags()
+            .await
+            .unwrap()
+            .create("main-tip", 2)
+            .await
+            .unwrap();
+
+        stale.checkout_tag("main-tip").await.unwrap();
+        let stale = if snapshot_copy {
+            stale.checkout_current().await.unwrap()
+        } else {
+            stale
+        };
+        // Reusing a name must not let the old handle attach or commit to the
+        // replacement, even after its visible snapshot left the original branch.
+        main.delete_branch("exp").await.unwrap();
+        let replacement = main.create_branch("exp", 1u64).await.unwrap();
+        replacement
+            .add(sample_rows(vec![20]))
+            .execute()
+            .await
+            .unwrap();
+        replacement
+            .tags()
+            .await
+            .unwrap()
+            .create("replacement", 1)
+            .await
+            .unwrap();
+
+        let err = if restore {
+            // This tag resolves to the original branch name, but a different
+            // BranchIdentifier. Merely comparing branch names cannot catch it.
+            stale.checkout_tag("replacement").await.unwrap();
+            stale.restore().await.unwrap_err()
+        } else {
+            stale.checkout_latest().await.unwrap_err()
+        };
+        assert!(err.to_string().contains("deleted and recreated"), "{err}");
+        assert_eq!(stale.version().await.unwrap(), if restore { 1 } else { 2 });
+        assert!(stale.add(sample_rows(vec![999])).execute().await.is_err());
+        assert!(ordinary_pin.checkout_latest().await.is_err());
+
+        // Neither rejection may publish a new version or change either tip.
+        for (branch, expected_row) in [("main", 100), ("exp", 20)] {
+            let fresh = conn
+                .open_table("my_table")
+                .branch(branch)
+                .execute()
+                .await
+                .unwrap();
+            assert_eq!(fresh.version().await.unwrap(), 2);
+            assert_eq!(fresh.count_rows(None).await.unwrap(), 2);
+            for row in [0, 10, 20, 100, 999] {
+                assert_eq!(
+                    fresh.count_rows(Some(format!("i = {row}"))).await.unwrap(),
+                    usize::from(row == 0 || row == expected_row),
+                    "unexpected contents on {branch} for row {row}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_branches() {
         let tmp_dir = tempdir().unwrap();
@@ -5944,6 +6261,13 @@ mod tests {
         let exp_fork = branch.version().await.unwrap(); // exp's shallow-clone version
         branch.add(sample_rows(vec![1])).execute().await.unwrap(); // exp: {0, 1}
         let exp_v2 = branch.version().await.unwrap();
+        let exp_v2_time = branch
+            .list_versions()
+            .await
+            .unwrap()
+            .last()
+            .unwrap()
+            .timestamp;
         branch.add(sample_rows(vec![2])).execute().await.unwrap(); // exp HEAD: {0, 1, 2}
 
         // main's own commit reaches the SAME version number with different data
@@ -5989,6 +6313,11 @@ mod tests {
         assert_eq!(pinned_direct.current_branch().as_deref(), Some("exp"));
         assert_eq!(pinned_direct.count_rows(None).await.unwrap(), 2);
 
+        branch.checkout_as_of(exp_v2_time).await.unwrap();
+        assert_eq!(branch.current_branch().as_deref(), Some("exp"));
+        assert_eq!(branch.version().await.unwrap(), exp_v2);
+        assert_eq!(branch.count_rows(None).await.unwrap(), 2);
+
         // the HEADs are unaffected
         let head = conn
             .open_table("my_table")
@@ -6001,6 +6330,22 @@ mod tests {
 
         // a pinned version is a detached head: writes are rejected
         assert!(pinned.add(sample_rows(vec![9])).execute().await.is_err());
+        let exp_head = head.version().await.unwrap();
+        for pinned_table in [&pinned, &pinned_direct] {
+            let mut merge = pinned_table.merge_insert(&["i"]);
+            merge
+                .when_matched_update_all(None)
+                .when_not_matched_insert_all();
+            let err = merge.execute(sample_rows(vec![300])).await.unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { message }
+                if message == "table cannot be modified when a specific version is checked out"));
+            assert_eq!(pinned_table.version().await.unwrap(), exp_v2);
+            assert_eq!(pinned_table.count_rows(None).await.unwrap(), 2);
+        }
+        assert_eq!(head.version().await.unwrap(), exp_head);
+        assert_eq!(head.count_rows(None).await.unwrap(), 3);
+        assert_eq!(table.version().await.unwrap(), main_v2);
+        assert_eq!(table.count_rows(None).await.unwrap(), 4);
 
         // version-only (no branch) time-travels main itself: its fork-point
         // version holds only main's first row, and the shared version number
@@ -6061,6 +6406,68 @@ mod tests {
         assert_eq!(pinned.count_rows(None).await.unwrap(), 3); // exp HEAD, not main's 4
         pinned.add(sample_rows(vec![3])).execute().await.unwrap();
         assert_eq!(pinned.count_rows(None).await.unwrap(), 4); // writable again
+    }
+
+    #[test]
+    fn test_branch_version_checkout_during_timestamp_lookup() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempdir().unwrap();
+            let db = connect(dir.path().to_str().unwrap())
+                .execute()
+                .await
+                .unwrap();
+            let table = db
+                .create_table("items", sample_rows(vec![0]))
+                .execute()
+                .await
+                .unwrap();
+            let branch = table.create_branch("exp", 1u64).await.unwrap();
+            table.add(sample_rows(vec![1])).execute().await.unwrap();
+            let cutoff = table
+                .list_versions()
+                .await
+                .unwrap()
+                .pop()
+                .unwrap()
+                .timestamp;
+            // At the cutoff main was at v2 and exp was at v1.
+            table.add(sample_rows(vec![4])).execute().await.unwrap();
+            branch.add(sample_rows(vec![2])).execute().await.unwrap();
+            branch.add(sample_rows(vec![3])).execute().await.unwrap();
+            branch
+                .tags()
+                .await
+                .unwrap()
+                .create("exp-head", 3)
+                .await
+                .unwrap();
+
+            // Hold the filesystem worker so the first poll snapshots main and
+            // suspends in its version lookup. Keep that future unpolled while
+            // the tag checkout changes the same handle's branch.
+            let (entered, ready) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let worker = tokio::task::spawn_blocking(move || {
+                entered.send(()).unwrap();
+                let _ = wait.recv();
+            });
+            ready.await.unwrap();
+            let mut checkout = std::pin::pin!(table.checkout_as_of(cutoff));
+            assert!(futures::poll!(checkout.as_mut()).is_pending());
+            drop(release);
+            worker.await.unwrap();
+            table.checkout_tag("exp-head").await.unwrap();
+            checkout.await.unwrap();
+
+            assert_eq!(table.current_branch().as_deref(), Some("exp"));
+            assert_eq!(table.version().await.unwrap(), 1);
+            assert_eq!(table.count_rows(None).await.unwrap(), 1);
+        });
     }
 
     #[tokio::test]
@@ -6386,8 +6793,35 @@ mod tests {
             .unwrap();
         let version = table.version().await.unwrap();
         table.add(some_sample_data()).execute().await.unwrap();
+        let latest_version = table.version().await.unwrap();
+        let opened = conn
+            .open_table("my_table")
+            .version(version)
+            .execute()
+            .await
+            .unwrap();
         table.checkout(version).await.unwrap();
-        assert!(table.add(some_sample_data()).execute().await.is_err())
+        assert!(table.add(some_sample_data()).execute().await.is_err());
+        for pinned_table in [&table, &opened] {
+            let mut merge = pinned_table.merge_insert(&["i"]);
+            merge
+                .when_matched_update_all(None)
+                .when_not_matched_insert_all();
+            let err = merge.execute(sample_rows(vec![300])).await.unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { message }
+                if message == "table cannot be modified when a specific version is checked out"));
+            assert_eq!(pinned_table.version().await.unwrap(), version);
+            assert_eq!(pinned_table.count_rows(None).await.unwrap(), 1);
+        }
+
+        table.checkout_latest().await.unwrap();
+        assert_eq!(table.version().await.unwrap(), latest_version);
+        assert_eq!(table.count_rows(None).await.unwrap(), 2);
+        let mut merge = table.merge_insert(&["i"]);
+        merge.when_not_matched_insert_all();
+        let result = merge.execute(sample_rows(vec![300])).await.unwrap();
+        assert_eq!(result.num_inserted_rows, 1);
+        assert_eq!(table.count_rows(None).await.unwrap(), 3);
     }
 
     #[tokio::test]

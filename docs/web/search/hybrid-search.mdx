@@ -67,6 +67,7 @@ Run the steps for your chosen language in order, choosing one connection option.
 
 <CodeGroup>
 ```python Python icon="python"
+import lancedb
 from lancedb.index import FTS
 from lancedb.rerankers import RRFReranker
 from lancedb.embeddings import get_registry
@@ -202,6 +203,7 @@ await table.waitForIndex(["text_idx"], 300);
 ### 7\. Set Reranker [Optional] {#7-set-reranker-optional}
 RRF is the default. The examples below configure it explicitly. Other
 rerankers and their language support are described in [Reranking](/reranking).
+If you skip this step, omit the `.rerank(reranker)` call in the next step.
 
 <CodeGroup>
 ```python Python icon="python"
@@ -281,6 +283,17 @@ option on the query builder.
 Set `limit()` to the number of results your application needs. The default is 10.
 A larger candidate set can help a reranker find relevant records, but adds work.
 </Info>
+
+In the Python API, with the default RRF reranker and a positive `limit()`,
+each side of a hybrid query (vector and full-text) fetches at least 50
+candidates before rank fusion, `max(limit + offset, 50)`, so for windows where
+`limit + offset <= 50`, asking for fewer results returns a shorter list, not a
+different ranking. This candidate floor is separate from `limit()`, which only
+controls how many fused results are returned (default 10). Custom and model
+rerankers keep receiving `limit + offset` candidates per side, so raise
+`limit()` if you want them to score a wider window. An async hybrid query with
+`limit(0)` raises a `ValueError` before any search runs, with or without an
+offset. The Rust and TypeScript APIs retain their existing candidate limits.
 
 ### Returning row IDs {#returning-row-ids}
 

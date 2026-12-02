@@ -137,10 +137,11 @@ Plain relative links such as `[Table](Table)` do not resolve. To check your work
 
 ```shell
 pip install -r docs/requirements.txt
-cd docs && PYTHONPATH=. mkdocs build
+cd docs && PYTHONPATH=. mkdocs build --strict
 ```
 
-The docs site only builds on pushes to `main`, so this is not covered by PR CI.
+PR CI runs the same strict SDK reference build when the docs, Python sources,
+or Pages workflow change.
 
 ## Review Guidelines
 

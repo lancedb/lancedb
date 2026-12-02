@@ -747,7 +747,7 @@ class LanceNamespaceDBConnection(DBConnection):
     ) -> "MaterializedView":
         """Define a materialized view over a table in the root namespace.
         See
-        [DBConnection.create_materialized_view][lancedb.DBConnection.create_materialized_view].
+        [DBConnection.create_materialized_view][lancedb.db.DBConnection.create_materialized_view].
         """
         return MaterializedView(
             self.open_table(
