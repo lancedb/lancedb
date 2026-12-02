@@ -381,6 +381,75 @@ def test_dict_rows_write_to_map_columns(mem_db, operation, input_type):
     ]
 
 
+_QUANTITIES_SCHEMA = pa.schema(
+    [
+        (
+            "info",
+            pa.struct(
+                [
+                    ("tags", pa.map_(pa.int64(), pa.string())),
+                    ("quantity", pa.int64()),
+                ]
+            ),
+        )
+    ]
+)
+
+
+@pytest.mark.parametrize("input_type", ["rows", "pandas"])
+@pytest.mark.parametrize(
+    "info",
+    [{"tags": None, "quantity": 2.7}, {"tags": {1.5: "a", 1.8: "b"}, "quantity": 1}],
+    ids=["sibling", "key"],
+)
+def test_fractional_values_next_to_maps_are_rejected(mem_db, input_type, info):
+    rows = [{"info": info}]
+    if input_type == "pandas":
+        import pandas as pd
+
+        data = pd.DataFrame(rows)
+    else:
+        data = rows
+    with pytest.raises((RuntimeError, pa.ArrowInvalid), match="truncated"):
+        mem_db.create_table("quantities", data, schema=_QUANTITIES_SCHEMA)
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+@pytest.mark.parametrize("input_type", ["rows", "pandas"])
+def test_json_next_to_maps_is_encoded(tmp_path, input_type):
+    import lancedb
+
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            (
+                "info",
+                pa.struct(
+                    [
+                        ("tags", pa.map_(pa.string(), pa.string())),
+                        ("value", pa.json_()),
+                    ]
+                ),
+            ),
+        ]
+    )
+    table = lancedb.connect(tmp_path).create_table(
+        "json_maps",
+        schema=schema,
+        storage_options={"new_table_data_storage_version": "2.2"},
+    )
+    rows = [{"id": 1, "info": {"tags": None, "value": '{"x": 1}'}}]
+    if input_type == "pandas":
+        import pandas as pd
+
+        table.add(pd.DataFrame(rows))
+    else:
+        table.add(rows)
+
+    result = table.search().where("json_extract(info.value, '$.x') = '1'").to_arrow()
+    assert result["id"].to_pylist() == [1]
+
+
 class _TimeKeyRow(LanceModel):
     id: int
     values: dict[time, str] = {}

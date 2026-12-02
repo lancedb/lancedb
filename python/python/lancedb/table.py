@@ -628,16 +628,61 @@ def _split_map_values(data: Any, schema: Optional[pa.Schema]) -> Tuple[Any, dict
     return data.assign(**{name: None for name in names}), values
 
 
+def _map_input_type(target_type: pa.DataType, values: list) -> pa.DataType:
+    """The type of `values` with the map and struct layout of `target_type`.
+
+    Other types are inferred from the values, so that `_cast_to_target_schema`
+    checks and encodes them as for any other input. Map keys take the target key
+    type after a checked cast, because PyArrow 16 cannot cast map keys.
+    """
+    if not type_contains_map(target_type):
+        return pa.array(values).type
+    present = [value for value in values if value is not None]
+    if pa.types.is_map(target_type):
+        pairs = [
+            pair
+            for value in present
+            for pair in (value.items() if isinstance(value, dict) else value)
+        ]
+        pa.array([key for key, _ in pairs]).cast(target_type.key_type)
+        return pa.map_(
+            target_type.key_type,
+            _map_input_type(target_type.item_type, [item for _, item in pairs]),
+        )
+    if pa.types.is_struct(target_type):
+        types = {field.name: field.type for field in target_type}
+        names = list(types)
+        names += sorted({key for value in present for key in value} - set(names))
+        return pa.struct(
+            [
+                (
+                    name,
+                    _map_input_type(
+                        types.get(name, pa.null()),
+                        [value.get(name) for value in present],
+                    ),
+                )
+                for name in names
+            ]
+        )
+    return pa.list_(
+        _map_input_type(
+            target_type.value_type, [item for value in present for item in value]
+        )
+    )
+
+
 def _set_map_columns(table: pa.Table, values: dict, schema: pa.Schema) -> pa.Table:
     for name, column_values in values.items():
-        field = schema.field(name)
+        target_type = schema.field(name).type
         # The same conversion as for model rows, which rejects keys and values that
         # Arrow cannot store losslessly, such as timezone-aware times.
         column_values = [_model_value_to_arrow_compatible(v) for v in column_values]
+        input_type = _map_input_type(target_type, column_values)
         table = table.set_column(
             table.schema.get_field_index(name),
-            field,
-            pa.array(column_values, type=field.type),
+            pa.field(name, input_type),
+            pa.array(column_values, type=input_type),
         )
     return table
 
@@ -1452,8 +1497,8 @@ def _align_field(field: pa.Field, target_field: pa.Field) -> pa.Field:
         if pa.types.is_struct(field.type):
             new_type = pa.struct(
                 _align_field_types(
-                    field.type.fields,
-                    target_field.type.fields,
+                    list(field.type),
+                    list(target_field.type),
                 )
             )
         else:
