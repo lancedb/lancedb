@@ -203,10 +203,8 @@ impl Query {
         timeout_ms: Option<u32>,
         with_row_id: Option<bool>,
     ) -> napi::Result<RecordBatchIterator> {
-        let mut execution_opts = QueryExecutionOptions::default();
-        if let Some(max_batch_length) = max_batch_length {
-            execution_opts.max_batch_length = max_batch_length;
-        }
+        let mut execution_opts =
+            QueryExecutionOptions::default().with_optional_max_batch_length(max_batch_length);
         if let Some(timeout_ms) = timeout_ms {
             execution_opts.timeout = Some(std::time::Duration::from_millis(timeout_ms as u64))
         }
@@ -446,10 +444,8 @@ impl VectorQuery {
         timeout_ms: Option<u32>,
         with_row_id: Option<bool>,
     ) -> napi::Result<RecordBatchIterator> {
-        let mut execution_opts = QueryExecutionOptions::default();
-        if let Some(max_batch_length) = max_batch_length {
-            execution_opts.max_batch_length = max_batch_length;
-        }
+        let mut execution_opts =
+            QueryExecutionOptions::default().with_optional_max_batch_length(max_batch_length);
         if let Some(timeout_ms) = timeout_ms {
             execution_opts.timeout = Some(std::time::Duration::from_millis(timeout_ms as u64))
         }

@@ -513,7 +513,7 @@ pub enum Error {
     ))]
     ResponseInterrupted {
         request_id: String,
-        /// Batches returned before the interruption.
+        /// Arrow batches decoded from the server before the interruption.
         batches: u64,
         /// Rows in those batches.
         rows: u64,

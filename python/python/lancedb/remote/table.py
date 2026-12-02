@@ -307,7 +307,8 @@ class RemoteTable(Table):
         validate_blob_mode(blob_mode)
         raise NotImplementedError(
             "to_arrow() is not supported in LanceDB Enterprise. "
-            "Use table.search().to_arrow() instead."
+            "Use table.search().to_batches() to stream results or "
+            "table.search().to_arrow() to materialize them."
         )
 
     def to_pandas(self, blob_mode: BlobMode = "lazy", **kwargs):
