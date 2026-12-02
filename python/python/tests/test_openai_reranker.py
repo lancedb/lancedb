@@ -88,7 +88,7 @@ def test_structured_fts_query_keeps_openai_reranking_scores(tmp_path, query_type
 
     def create(**kwargs):
         payload = json.loads(kwargs["messages"][1]["content"])
-        assert payload["query"] == str(query)
+        assert payload["query"] == "dog"
         documents = payload["documents"]
         assert {doc["content"] for doc in documents} == set(scores)
         assert [doc["index"] for doc in documents] == [0, 1]
