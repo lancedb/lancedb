@@ -51,7 +51,12 @@ from .expr import Expr
 from .rerankers.base import Reranker
 from .rerankers.rrf import RRFReranker
 from .rerankers.util import check_reranker_result
-from .schema import blob_column_paths, is_blob_like_field, schema_has_blob_field
+from .schema import (
+    blob_column_paths,
+    is_blob_like_field,
+    schema_has_blob_field,
+    type_contains_map,
+)
 from .util import (
     _validate_query_vector,
     add_note,
@@ -125,20 +130,6 @@ def _has_alias_value(alias: Any, row: dict) -> bool:
     return isinstance(alias, str) and alias in row
 
 
-def _contains_map(arrow_type: pa.DataType) -> bool:
-    if pa.types.is_map(arrow_type):
-        return True
-    if pa.types.is_struct(arrow_type):
-        return any(_contains_map(field.type) for field in arrow_type)
-    if (
-        pa.types.is_list(arrow_type)
-        or pa.types.is_large_list(arrow_type)
-        or pa.types.is_fixed_size_list(arrow_type)
-    ):
-        return _contains_map(arrow_type.value_type)
-    return False
-
-
 def _maps_to_dicts(value: Any, arrow_type: pa.DataType) -> Any:
     """Turn the maps in `value`, which Arrow returns as key-value pairs, into dicts."""
     if value is None:
@@ -167,7 +158,7 @@ def _maps_to_dicts(value: Any, arrow_type: pa.DataType) -> Any:
 def _table_to_rows(table: pa.Table) -> List[dict]:
     """Rows of `table` as dicts, with map values as dicts as pydantic expects."""
     rows = table.to_pylist()
-    map_fields = [field for field in table.schema if _contains_map(field.type)]
+    map_fields = [field for field in table.schema if type_contains_map(field.type)]
     for row in rows:
         for field in map_fields:
             row[field.name] = _maps_to_dicts(row[field.name], field.type)

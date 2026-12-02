@@ -139,6 +139,7 @@ from .schema import (
     is_blob_v2_field,
     row_addressable_blob_v2_paths,
     schema_has_blob_field,
+    type_contains_map,
 )
 from .resources import _resource_options
 
@@ -588,6 +589,56 @@ def _blob_input_to_arrow(data: Any, schema: Optional[pa.Schema]) -> Optional[pa.
     return table
 
 
+def _split_map_values(
+    rows: List[dict], schema: Optional[pa.Schema]
+) -> Tuple[List[dict], dict]:
+    """Take the values of map fields out of Python rows, before Arrow infers them.
+
+    Arrow infers a dict as a struct, which cannot be cast to a map, and fails on
+    dicts with non-string keys. The values are converted with the target type
+    instead, by `_set_map_columns`.
+    """
+    if schema is None:
+        return rows, {}
+    names = [
+        field.name
+        for field in schema
+        if type_contains_map(field.type)
+        and any(isinstance(row, dict) and field.name in row for row in rows)
+    ]
+    if not names:
+        return rows, {}
+    values = {name: [row.get(name) for row in rows] for name in names}
+    return [{**row, **{name: None for name in names}} for row in rows], values
+
+
+def _set_map_columns(table: pa.Table, values: dict, schema: pa.Schema) -> pa.Table:
+    for name, column_values in values.items():
+        field = schema.field(name)
+        table = table.set_column(
+            table.schema.get_field_index(name),
+            field,
+            pa.array(column_values, type=field.type),
+        )
+    return table
+
+
+def _rows_to_arrow(data: Any, schema: Optional[pa.Schema]) -> Optional[pa.Table]:
+    """Convert Python rows whose blob or map fields need the target schema.
+
+    Returns None when no column needs it, so the caller can infer every type.
+    """
+    if not (isinstance(data, list) and data and isinstance(data[0], dict)):
+        return _blob_input_to_arrow(data, schema)
+    rows, map_values = _split_map_values(data, schema)
+    table = _blob_input_to_arrow(rows, schema)
+    if not map_values:
+        return table
+    if table is None:
+        table = pa.Table.from_pylist(rows)
+    return _set_map_columns(table, map_values, schema)
+
+
 def _into_pyarrow_reader(
     data, schema: Optional[pa.Schema] = None
 ) -> pa.RecordBatchReader:
@@ -630,7 +681,7 @@ def _into_pyarrow_reader(
             return pa.Table.from_batches(data).to_reader()
         else:
             data = _serialize_json_values(data, schema)
-            table = _blob_input_to_arrow(data, schema)
+            table = _rows_to_arrow(data, schema)
             return (
                 table if table is not None else pa.Table.from_pylist(data)
             ).to_reader()
@@ -716,9 +767,9 @@ async def _prepare_add_data(
     fill_value: Optional[float],
 ) -> Scannable:
     data = _serialize_json_values(data, schema)
-    blob_table = _blob_input_to_arrow(data, schema)
-    if blob_table is not None:
-        data = blob_table
+    typed_table = _rows_to_arrow(data, schema)
+    if typed_table is not None:
+        data = typed_table
     if on_bad_vectors is None:
         on_bad_vectors = "error"
     if fill_value is None:

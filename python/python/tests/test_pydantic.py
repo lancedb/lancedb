@@ -338,6 +338,42 @@ async def test_dict_to_pydantic_round_trip_async(mem_db_async):
     assert await table.query().to_pydantic(_DictRow) == _DICT_ROWS
 
 
+class _DictInputRow(LanceModel):
+    id: int
+    tags: dict[str, str]
+    counts: dict[int, int] = {}
+    point: Optional[_Point] = None
+    labels: Optional[dict[str, list[str]]] = None
+
+
+@pytest.mark.parametrize("operation", ["create", "add"])
+def test_dict_rows_write_to_map_columns(mem_db, operation):
+    rows = [
+        {
+            "id": 1,
+            "tags": {"a": "x"},
+            "counts": {1: 2},
+            "point": None,
+            "labels": {"l": ["m"]},
+        },
+        {"id": 2, "tags": {}, "counts": {}, "point": None, "labels": None},
+    ]
+    if operation == "create":
+        table = mem_db.create_table("dicts", rows, schema=_DictInputRow)
+    else:
+        table = mem_db.create_table("dicts", schema=_DictInputRow)
+        table.add(rows)
+
+    # Nullability is not compared: tables created from dict rows are nullable.
+    assert [(field.name, field.type) for field in table.schema] == [
+        (field.name, field.type) for field in _DictInputRow.to_arrow_schema()
+    ]
+    assert sorted(table.search().to_pydantic(_DictInputRow), key=lambda r: r.id) == [
+        _DictInputRow(id=1, tags={"a": "x"}, counts={1: 2}, labels={"l": ["m"]}),
+        _DictInputRow(id=2, tags={}, counts={}),
+    ]
+
+
 def test_timezone_aware_time_dict_keys_are_rejected(tmp_path):
     import lancedb
 
