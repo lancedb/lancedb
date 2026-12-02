@@ -306,7 +306,7 @@ async fn staged_add_that_loses_finalization_discards_its_attempt(#[case] commit:
                 .await
                 .unwrap_err()
                 .to_string()
-                .contains("sealed for commit")
+                .contains("committed at version 2")
         );
     } else {
         write.abort().await.unwrap();
@@ -314,7 +314,7 @@ async fn staged_add_that_loses_finalization_discards_its_attempt(#[case] commit:
     resume.send(()).unwrap();
     let err = adding.await.unwrap().unwrap_err();
     let (expected_error, expected_ids) = if commit {
-        ("sealed for commit", vec![1, 2])
+        ("committed at version 2", vec![1, 2])
     } else {
         ("aborted", vec![1])
     };
@@ -333,11 +333,19 @@ async fn staged_commit_and_abort_cannot_both_win() {
     match (commit, abort) {
         (Ok(result), Err(err)) => {
             assert_eq!(result.version, 2);
-            assert!(err.to_string().contains("sealed for commit"), "{err}");
+            let message = err.to_string();
+            assert!(
+                message.contains("committed at version 2") || message.contains("sealed for commit"),
+                "{err}"
+            );
             assert_eq!(ids(&reopen(&dir).await).await, [1, 2]);
         }
         (Err(err), Ok(())) => {
-            assert!(err.to_string().contains("aborted"), "{err}");
+            let message = err.to_string();
+            assert!(
+                message.contains("abort") || message.contains("claim was released"),
+                "{err}"
+            );
             assert_eq!(ids(&reopen(&dir).await).await, [1]);
         }
         results => panic!("expected exactly one finalizer to succeed: {results:?}"),

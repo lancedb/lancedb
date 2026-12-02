@@ -78,7 +78,8 @@ impl StagedWrite {
     /// Append can rebase over concurrent appends. Overwrite requires identical
     /// schemas across parts and fails if another write advanced the table since
     /// this write began. If completion reports an unknown outcome, inspect the
-    /// table before trying to commit or abort again.
+    /// table before trying to commit or abort again. On Embedded, retrying
+    /// a confirmed commit returns the published version and resumes cleanup.
     pub async fn commit(&self) -> Result<AddResult> {
         self.table.commit_staged_write(&self.id).await
     }

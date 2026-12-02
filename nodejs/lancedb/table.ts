@@ -2819,7 +2819,8 @@ export class StagedWrite {
   /**
    * Publish one version and return its number in an AddResult.
    * A write with no staged rows fails. Inspect the table if a completion
-   * error reports an unknown outcome.
+   * error reports an unknown outcome. On Embedded, a retry of a confirmed
+   * commit returns the published version and resumes cleanup.
    */
   async commit(): Promise<AddResult> {
     return this.#inner.commit();

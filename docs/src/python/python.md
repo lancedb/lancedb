@@ -490,8 +490,15 @@ or cleanup.
 - **Embedded.** The write uses the base version captured at `begin_write()`.
   Keep that version and its staged files available until finalization. Schedule
   cleanup of unverified files after staged writes finish. A backend must
-  support atomic object creation. Retrying a worker with the same key replaces
-  its previous staged part.
+  support atomic object creation and consistent metadata reads and listings.
+  Retrying a worker with the same key replaces its previous staged part.
+  After a confirmed commit, calling `commit()` again returns the same version
+  and retries cleanup. Retain the committed version until cleanup finishes.
+  The table keeps one terminal record per finalized write to protect against
+  delayed worker and coordinator requests. A submission with no durable
+  outcome stays fenced until Lance history can confirm publication. This
+  includes a rejection whose receipt could not be written during a storage
+  outage.
 - **Enterprise.** Requires a server with multipart write support. A worker
   retry needs the same data, ordering, batching, and request byte limit.
   If changed input produces fewer chunks, the original trailing chunks remain

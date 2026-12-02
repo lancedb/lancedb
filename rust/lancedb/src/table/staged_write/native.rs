@@ -9,15 +9,13 @@ use datafusion_physical_plan::execute_stream;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance::Dataset;
-use lance::dataset::refs::BranchIdentifier;
 use lance::dataset::transaction::{Operation, Transaction};
 use lance::dataset::{CommitBuilder, InsertBuilder, WriteMode, WriteParams};
 use lance_core::datatypes::SchemaCompareOptions;
 use lance_table::format::{Fragment, pb};
+use object_store::ObjectStoreExt;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt, PutMode};
 use prost::Message;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
 use crate::table::{NativeTable, TableDefinition, computed_columns, validate_embedded_add};
@@ -25,51 +23,17 @@ use crate::{Error, Result};
 
 use super::{AddDataBuilder, AddDataMode, AddResult, StagedWriteId, invalid};
 
-#[derive(Deserialize, Serialize)]
-struct SessionMarker {
-    base_version: u64,
-    branch: BranchIdentifier,
-    overwrite: bool,
-}
+mod journal;
+#[cfg(test)]
+mod tests;
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
-enum Entry {
-    Part { key: Uuid, attempt: Uuid },
-    Commit { claim: Uuid },
-    Abort { claim: Uuid },
-}
+use journal::{
+    Disposition, Entry, Journal, Publication, Registration, SessionMarker, Tail, delete_if_present,
+};
 
-#[derive(Clone, Copy)]
-enum Closed {
-    Commit,
-    Abort,
-}
-
-impl Closed {
-    fn error(self) -> Error {
-        match self {
-            Self::Commit => invalid(
-                "staged write has been sealed for commit; check the table if its outcome is unknown",
-            ),
-            Self::Abort => invalid("staged write has been aborted"),
-        }
-    }
-}
-
-/// One branch-local session. Workers write data independently, then register
-/// their transactions in an ordered journal using conditional object creation.
-/// Commit and abort reserve a slot in the same journal. A worker whose part
-/// wins a slot before that seal belongs to the snapshot; a worker that loses
-/// the race can delete its own attempt. An uncertain seal is never reopened.
-///
-/// Slots are immutable, including after finalization. A proven precommit
-/// failure releases only its own slot by writing a separate marker. This makes
-/// delayed requests harmless and works on stores that support Create but not
-/// compare-and-swap (including the local filesystem).
 pub(in crate::table) struct NativeStagedWrite {
     dataset: Arc<Dataset>,
-    store: Arc<dyn ObjectStore>,
-    prefix: Path,
+    journal: Journal,
     marker: SessionMarker,
 }
 
@@ -96,34 +60,15 @@ impl NativeStagedWrite {
             branch: dataset.branch_identifier().await?,
             overwrite: matches!(id.mode, AddDataMode::Overwrite),
         };
-        let prefix = session_prefix(&dataset, &id);
-        let store = dataset.object_store(None).await?;
-        let bytes = serde_json::to_vec(&marker).map_err(metadata_error)?;
-        store
-            .inner
-            .put_opts(
-                &prefix.join("created"),
-                bytes.into(),
-                PutMode::Create.into(),
-            )
-            .await?;
+        open_journal(&dataset, &id).await?.start(marker).await?;
         Ok(id)
     }
 
     pub(in crate::table) async fn open(table: &NativeTable, id: &StagedWriteId) -> Result<Self> {
         let dataset = table.dataset.writable_dataset().await?;
         id.validate_scope(None)?;
-        let prefix = session_prefix(&dataset, id);
-        let store = dataset.object_store(None).await?.inner.clone();
-        let marker: SessionMarker = match store.get(&prefix.clone().join("created")).await {
-            Ok(result) => decode_json(&result.bytes().await?)?,
-            Err(object_store::Error::NotFound { .. }) => {
-                return Err(invalid(
-                    "staged write_id was not found on this table and branch",
-                ));
-            }
-            Err(error) => return Err(error.into()),
-        };
+        let journal = open_journal(&dataset, id).await?;
+        let marker = journal.marker().await?;
         if marker.branch != dataset.branch_identifier().await?
             || marker.overwrite != matches!(id.mode, AddDataMode::Overwrite)
         {
@@ -133,8 +78,7 @@ impl NativeStagedWrite {
         }
         Ok(Self {
             dataset,
-            store,
-            prefix,
+            journal,
             marker,
         })
     }
@@ -150,10 +94,10 @@ impl NativeStagedWrite {
         add: AddDataBuilder,
         key: Uuid,
     ) -> Result<()> {
-        let (mut slot, closed) = self.journal_tail().await?;
-        if let Some(closed) = closed {
-            return Err(closed.error());
-        }
+        let tail = self.journal.writable_tail().await?;
+        let Tail::Open(slot) = tail else {
+            return Err(tail.closed_error());
+        };
         if add.data.num_rows() == Some(0) {
             return Ok(());
         }
@@ -205,41 +149,59 @@ impl NativeStagedWrite {
         let part_path = self.part_path(attempt);
         let store_part = async {
             let encoded = pb::Transaction::try_from(&transaction)?.encode_to_vec();
-            self.store.put(&part_path, encoded.into()).await?;
+            self.journal.store.put(&part_path, encoded.into()).await?;
             Ok::<_, Error>(())
         };
         if let Err(error) = store_part.await {
             // This attempt has never been offered to the journal.
-            if let Err(cleanup) = self.cleanup_part(&part_path, &transaction).await {
+            if let Err(cleanup) = self
+                .cleanup_part(&part_path, &transaction, &HashSet::new())
+                .await
+            {
                 log::warn!("Failed to clean up staged write part {part_path}: {cleanup}");
             }
             return Err(error);
         }
-        // A storage error during registration can hide a successful PUT.
-        // Keep the transaction and files for reconciliation by finalization.
-        match self.append(&mut slot, Entry::Part { key, attempt }).await? {
-            None => Ok(()),
-            Some(closed) => {
-                self.cleanup_part(&part_path, &transaction).await?;
-                Err(closed.error())
+        // On an ambiguous error, keep this part for finalization. It may
+        // have registered before we lost the acknowledgement.
+        match self
+            .journal
+            .register(slot, Entry::Part { key, attempt })
+            .await?
+        {
+            Registration::Recorded(_) => Ok(()),
+            Registration::Closed(Tail::Finished(disposition)) => {
+                self.cleanup(disposition).await?;
+                Err(disposition.error())
+            }
+            Registration::Closed(tail) => {
+                self.cleanup_part(&part_path, &transaction, &HashSet::new())
+                    .await?;
+                Err(tail.closed_error())
             }
         }
     }
 
     pub(in crate::table) async fn commit(&self, table: &NativeTable) -> Result<AddResult> {
-        let slot = self
-            .seal(Entry::Commit {
-                claim: Uuid::new_v4(),
-            })
-            .await?;
-        let (transaction, selected, base) = match self.prepare_commit(slot).await {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                self.release_commit(slot).await;
-                return Err(error);
-            }
+        let claim = Uuid::new_v4();
+        let slot = match self.journal.writable_tail().await? {
+            Tail::Open(slot) => match self.journal.register(slot, Entry::Commit(claim)).await? {
+                Registration::Recorded(slot) => slot,
+                Registration::Closed(tail) => return self.recover_commit(table, tail).await,
+            },
+            tail => return self.recover_commit(table, tail).await,
         };
-        let mut builder = CommitBuilder::new(base);
+        let (mut transaction, base) = match self.prepare_commit(slot).await {
+            Ok(prepared) => prepared,
+            Err(error) => return Err(self.release_claim(claim, error).await),
+        };
+        transaction.uuid = claim.to_string();
+        let publisher = Arc::new(Publication::new(
+            base.commit_handler(),
+            self.journal.clone(),
+            claim,
+        ));
+        let mut builder = CommitBuilder::new(base).with_commit_handler(publisher.clone());
         if self.marker.overwrite {
             // Lance strict overwrite attempts exactly base_version + 1.
             builder = builder.with_max_retries(0);
@@ -247,55 +209,143 @@ impl NativeStagedWrite {
         let committed = match builder.execute(transaction).await {
             Ok(committed) => committed,
             Err(error) => {
-                if matches!(
-                    error.find_root(),
-                    lance::Error::CommitConflict { .. }
-                        | lance::Error::RetryableCommitConflict { .. }
-                        | lance::Error::IncompatibleTransaction { .. }
-                ) {
-                    self.release_commit(slot).await;
-                    return Err(error.into());
+                // Before forwarding, we know the manifest was never submitted.
+                // Once forwarded, only Lance's verified conflict errors permit
+                // release. A transport error or a missing manifest is insufficient.
+                if !publisher.forwarded()
+                    || matches!(
+                        error.find_root(),
+                        lance::Error::CommitConflict { .. }
+                            | lance::Error::RetryableCommitConflict { .. }
+                            | lance::Error::IncompatibleTransaction { .. }
+                    )
+                {
+                    return Err(self.release_claim(claim, error.into()).await);
                 }
-                return Err(Error::Runtime {
-                    message: format!(
-                        "staged write commit outcome unknown; check the table before retrying or aborting: {error}"
-                    ),
+                return Err(Error::Other {
+                    message: "staged write commit outcome unknown; check the table before retrying or aborting".into(),
+                    source: Some(Box::new(error)),
                 });
             }
         };
         let version = committed.manifest().version;
         table.dataset.update(committed);
         table.bump_freshness();
+        Ok(self.finish_commit(version, claim).await)
+    }
 
-        // The version is published. Cleanup can never turn it into a failed
-        // commit or delete data referenced by the selected part transactions.
-        if let Err(error) = self.cleanup_parts(&selected).await {
+    async fn recover_commit(&self, table: &NativeTable, tail: Tail) -> Result<AddResult> {
+        let (version, claim) = match tail {
+            Tail::Finished(Disposition::Committed {
+                version,
+                transaction,
+            }) => (version, transaction),
+            Tail::Submitting {
+                claim,
+                first_version,
+            } => {
+                let Some(version) = self.find_commit(claim, first_version).await? else {
+                    return Err(tail.closed_error());
+                };
+                (version, claim)
+            }
+            _ => return Err(tail.closed_error()),
+        };
+        // Recovering a published version never submits a Lance transaction again.
+        if self.dataset.manifest().version < version {
+            match self.dataset.checkout_version(version).await {
+                Ok(dataset) => table.dataset.update(dataset),
+                Err(error) => log::warn!(
+                    "Failed to refresh table after staged write at version {version}: {error}"
+                ),
+            }
+        }
+        table.bump_freshness();
+        Ok(self.finish_commit(version, claim).await)
+    }
+
+    async fn find_commit(&self, claim: Uuid, first_version: u64) -> Result<Option<u64>> {
+        let uuid = claim.to_string();
+        let latest = self.dataset.latest_version_id().await?;
+        for version in (first_version..=latest).rev() {
+            match self.dataset.read_transaction_by_version(version).await {
+                Ok(Some(transaction)) if transaction.uuid == uuid => return Ok(Some(version)),
+                Ok(_) => {}
+                Err(error) if error.is_not_found() => {}
+                Err(error) => {
+                    return Err(Error::Other {
+                        message: "could not verify the staged write's publication outcome".into(),
+                        source: Some(Box::new(error)),
+                    });
+                }
+            }
+        }
+        // Entries missing from retained history cannot prove rejection.
+        Ok(None)
+    }
+
+    async fn release_claim(&self, claim: Uuid, cause: Error) -> Error {
+        match self.journal.release(claim).await {
+            Ok(()) => match self.journal.tail().await {
+                Ok(tail @ (Tail::Aborting | Tail::Finished(_))) => tail.closed_error(),
+                _ => cause,
+            },
+            Err(error) => Error::Other {
+                message: format!(
+                    "staged write did not commit ({cause}), but could not persist its release"
+                ),
+                source: Some(Box::new(error)),
+            },
+        }
+    }
+
+    async fn finish_commit(&self, version: u64, transaction: Uuid) -> AddResult {
+        let disposition = Disposition::Committed {
+            version,
+            transaction,
+        };
+        if let Err(error) = self.finish(disposition).await {
+            // Publication succeeded. Reopening with the ID can resume cleanup
+            // using the terminal record or the transaction in Lance history.
             log::warn!(
-                "Failed to clean up staged write {} after commit: {error}",
-                self.prefix
+                "Failed to clean up staged write {} at version {version}: {error}",
+                self.journal.prefix
             );
         }
-        Ok(AddResult { version })
+        AddResult { version }
     }
 
     pub(in crate::table) async fn abort(&self) -> Result<()> {
-        self.seal(Entry::Abort {
-            claim: Uuid::new_v4(),
-        })
-        .await?;
-        self.cleanup_parts(&HashSet::new()).await
+        let tail = match self.journal.writable_tail().await? {
+            Tail::Open(slot) => match self
+                .journal
+                .register(slot, Entry::Abort(Uuid::new_v4()))
+                .await?
+            {
+                Registration::Recorded(_) => Tail::Aborting,
+                Registration::Closed(tail) => tail,
+            },
+            tail => tail,
+        };
+        match tail {
+            Tail::Aborting => self.finish(Disposition::Aborted).await,
+            Tail::Finished(Disposition::Aborted) => self.cleanup(Disposition::Aborted).await,
+            _ => Err(tail.closed_error()),
+        }
+    }
+
+    async fn finish(&self, disposition: Disposition) -> Result<()> {
+        self.journal.finish(&self.marker, disposition).await?;
+        self.cleanup(disposition).await
     }
 
     async fn base_dataset(&self) -> Result<Arc<Dataset>> {
         at_version(self.dataset.clone(), self.marker.base_version).await
     }
 
-    async fn prepare_commit(
-        &self,
-        slot: u64,
-    ) -> Result<(Transaction, HashSet<Uuid>, Arc<Dataset>)> {
+    async fn prepare_commit(&self, slot: u64) -> Result<(Transaction, Arc<Dataset>)> {
         let parts: Vec<_> = stream::iter(0..slot)
-            .map(|index| async move { self.read_entry(index).await })
+            .map(|index| async move { self.journal.entry(index).await })
             .buffered(16)
             .try_collect()
             .await?;
@@ -344,11 +394,7 @@ impl NativeStagedWrite {
         .buffer_unordered(16)
         .try_for_each(|()| futures::future::ready(Ok(())))
         .await?;
-        Ok((
-            merged,
-            selected.into_iter().map(|(_, attempt)| attempt).collect(),
-            base,
-        ))
+        Ok((merged, base))
     }
 
     fn merge_parts(&self, transactions: Vec<Transaction>) -> Result<Transaction> {
@@ -411,39 +457,12 @@ impl NativeStagedWrite {
         }
     }
 
-    fn journal_path(&self, slot: u64) -> Path {
-        self.prefix
-            .clone()
-            .join("journal")
-            .join(format!("{slot:020}"))
-    }
-
-    fn release_path(&self, slot: u64) -> Path {
-        self.prefix
-            .clone()
-            .join("released")
-            .join(format!("{slot:020}"))
-    }
-
     fn part_path(&self, attempt: Uuid) -> Path {
-        self.prefix
-            .clone()
-            .join("parts")
-            .join(format!("{attempt}.txn"))
-    }
-
-    async fn read_entry(&self, slot: u64) -> Result<Entry> {
-        let bytes = self
-            .store
-            .get(&self.journal_path(slot))
-            .await?
-            .bytes()
-            .await?;
-        decode_json(&bytes)
+        self.journal.path("parts", format!("{attempt}.txn"))
     }
 
     async fn read_part(&self, path: &Path) -> Result<Transaction> {
-        let bytes = self.store.get(path).await?.bytes().await?;
+        let bytes = self.journal.store.get(path).await?.bytes().await?;
         let transaction = pb::Transaction::decode(bytes)
             .map_err(lance::Error::from)?
             .try_into()?;
@@ -451,150 +470,76 @@ impl NativeStagedWrite {
         Ok(transaction)
     }
 
-    async fn closed_at(&self, slot: u64, entry: Entry) -> Result<Option<Closed>> {
-        match entry {
-            Entry::Part { .. } => Ok(None),
-            Entry::Abort { .. } => Ok(Some(Closed::Abort)),
-            Entry::Commit { .. } => match self.store.head(&self.release_path(slot)).await {
-                Ok(_) => Ok(None),
-                Err(object_store::Error::NotFound { .. }) => Ok(Some(Closed::Commit)),
-                Err(error) => Err(error.into()),
-            },
-        }
-    }
-
-    async fn journal_tail(&self) -> Result<(u64, Option<Closed>)> {
-        let prefix = self.prefix.clone().join("journal");
-        let mut entries = self.store.list(Some(&prefix));
-        let mut last = None;
-        while let Some(meta) = entries.try_next().await? {
-            let slot = meta
-                .location
-                .filename()
-                .and_then(|name| name.parse::<u64>().ok())
-                .ok_or_else(|| invalid("invalid staged write journal slot"))?;
-            last = last.max(Some(slot));
-        }
-        match last {
-            None => Ok((0, None)),
-            Some(last) => Ok((
-                last + 1,
-                self.closed_at(last, self.read_entry(last).await?).await?,
-            )),
-        }
-    }
-
-    /// Return `None` on success, or the observed seal if finalization won.
-    async fn append(&self, slot: &mut u64, entry: Entry) -> Result<Option<Closed>> {
-        let bytes = bytes::Bytes::from(serde_json::to_vec(&entry).map_err(metadata_error)?);
-        loop {
-            let path = self.journal_path(*slot);
-            match self
-                .store
-                .put_opts(&path, bytes.clone().into(), PutMode::Create.into())
-                .await
-            {
-                Ok(_) => return Ok(None),
-                Err(error) => {
-                    // A lost acknowledgement can leave our entry durable, or
-                    // a storage client can retry Create and report a conflict
-                    // with its own first request. Check the exact entry before
-                    // proceeding, dropping data, or interpreting the slot as
-                    // a competing claim.
-                    let winner = self.read_entry(*slot).await;
-                    if winner.as_ref().is_ok_and(|winner| *winner == entry) {
-                        return Ok(None);
-                    }
-                    if !matches!(
-                        error,
-                        object_store::Error::AlreadyExists { .. }
-                            | object_store::Error::Precondition { .. }
-                    ) {
-                        return Err(error.into());
-                    }
-                    if let Some(closed) = self.closed_at(*slot, winner?).await? {
-                        return Ok(Some(closed));
-                    }
-                    // A worker can spend a long time producing data. Jump to
-                    // the current tail after a collision instead of walking
-                    // every slot published since that worker started.
-                    let (tail, closed) = self.journal_tail().await?;
-                    if closed.is_some() {
-                        return Ok(closed);
-                    }
-                    *slot = tail.max(*slot + 1);
-                }
-            }
-        }
-    }
-
-    async fn seal(&self, kind: Entry) -> Result<u64> {
-        let (mut slot, closed) = self.journal_tail().await?;
-        let closed = match closed {
-            Some(closed) => Some(closed),
-            None => self.append(&mut slot, kind).await?,
-        };
-        match (kind, closed) {
-            (_, None) | (Entry::Abort { .. }, Some(Closed::Abort)) => Ok(slot),
-            (_, Some(closed)) => Err(closed.error()),
-        }
-    }
-
-    async fn release_commit(&self, slot: u64) {
-        if let Err(error) = self
-            .store
-            .put(
-                &self.release_path(slot),
-                bytes::Bytes::from_static(b"released").into(),
-            )
-            .await
-        {
-            log::warn!(
-                "Failed to release staged write commit seal {}: {error}",
-                self.prefix
-            );
-        }
-    }
-
-    async fn cleanup_parts(&self, committed: &HashSet<Uuid>) -> Result<()> {
-        let prefix = self.prefix.clone().join("parts");
+    async fn cleanup(&self, disposition: Disposition) -> Result<()> {
+        let prefix = self.journal.prefix.clone().join("parts");
         let paths: Vec<_> = self
+            .journal
             .store
             .list(Some(&prefix))
             .map_ok(|meta| meta.location)
             .try_collect()
             .await?;
-        for path in paths {
-            let attempt = path
-                .filename()
-                .and_then(|name| name.strip_suffix(".txn"))
-                .and_then(|name| name.parse::<Uuid>().ok())
-                .ok_or_else(|| invalid("invalid staged transaction filename"))?;
-            if committed.contains(&attempt) {
-                delete_if_present(&self.store, &path).await?;
-                continue;
+        if !paths.is_empty() {
+            let keep = self.published_files(disposition).await?;
+            for path in paths {
+                // Another finalizer can remove the transaction after its data
+                // is safe. This also covers a worker cleaning its rejected part.
+                let transaction = match self.read_part(&path).await {
+                    Ok(transaction) => transaction,
+                    Err(Error::ObjectStore {
+                        source: object_store::Error::NotFound { .. },
+                    }) => continue,
+                    Err(error) => return Err(error),
+                };
+                self.cleanup_part(&path, &transaction, &keep).await?;
             }
-            // A concurrent abort or a worker that lost the seal race may
-            // already have removed this transaction after deleting its files.
-            let transaction = match self.read_part(&path).await {
-                Ok(transaction) => transaction,
-                Err(Error::ObjectStore {
-                    source: object_store::Error::NotFound { .. },
-                }) => continue,
-                Err(error) => return Err(error),
-            };
-            self.cleanup_part(&path, &transaction).await?;
         }
-        Ok(())
+        self.journal.delete_metadata().await
     }
 
-    async fn cleanup_part(&self, path: &Path, transaction: &Transaction) -> Result<()> {
+    async fn published_files(&self, disposition: Disposition) -> Result<HashSet<String>> {
+        let Disposition::Committed {
+            version,
+            transaction,
+        } = disposition
+        else {
+            return Ok(HashSet::new());
+        };
+        // The authoritative Lance transaction protects committed data even
+        // when the journal has already been partly swept. If the transaction
+        // is no longer available, keep the remaining parts for safe recovery.
+        let uuid = transaction.to_string();
+        let committed = self
+            .dataset
+            .read_transaction_by_version(version)
+            .await?
+            .filter(|commit| commit.uuid == uuid)
+            .ok_or_else(|| invalid("cannot verify published files for staged write cleanup"))?;
+        let fragments = match committed.operation {
+            Operation::Append { fragments } | Operation::Overwrite { fragments, .. } => fragments,
+            _ => return Err(invalid("staged write published an unexpected operation")),
+        };
+        Ok(fragments
+            .into_iter()
+            .flat_map(|fragment| fragment.files)
+            .map(|file| file.path)
+            .collect())
+    }
+
+    async fn cleanup_part(
+        &self,
+        path: &Path,
+        transaction: &Transaction,
+        keep: &HashSet<String>,
+    ) -> Result<()> {
         for fragment in self.part_fragments(transaction)? {
             for file in &fragment.files {
+                if keep.contains(&file.path) {
+                    continue;
+                }
                 let (store, data_path) = self.dataset.resolve_data_file_location(file).await?;
-                // Lance owns the data-file stem and its adjacent Blob V2
-                // sidecar directory. Descriptors can also reference shared
-                // Managed or External objects, which must be left alone.
+                // Clean Lance-owned sidecars while preserving referenced
+                // objects in Managed or External storage.
                 let stem = file
                     .path
                     .strip_suffix(".lance")
@@ -605,20 +550,15 @@ impl NativeStagedWrite {
                     .take(data_path.parts_count() - 1)
                     .collect();
                 let blobs = parent.join(stem);
-                let blob_paths: Vec<_> = store
-                    .inner
-                    .list(Some(&blobs))
-                    .map_ok(|meta| meta.location)
-                    .try_collect()
-                    .await?;
-                for blob in blob_paths {
-                    delete_if_present(&store.inner, &blob).await?;
+                let mut blob_paths = store.inner.list(Some(&blobs));
+                while let Some(blob) = blob_paths.try_next().await? {
+                    delete_if_present(&store.inner, &blob.location).await?;
                 }
                 delete_if_present(&store.inner, &data_path).await?;
             }
         }
-        // Keep the reference until all data and its sidecars are gone.
-        delete_if_present(&self.store, path).await
+        // Keep the reference until all data and its sidecars are safe.
+        self.journal.delete(path).await
     }
 }
 
@@ -630,26 +570,25 @@ async fn at_version(dataset: Arc<Dataset>, version: u64) -> Result<Arc<Dataset>>
     }
 }
 
-fn session_prefix(dataset: &Dataset, id: &StagedWriteId) -> Path {
-    dataset
+async fn open_journal(dataset: &Dataset, id: &StagedWriteId) -> Result<Journal> {
+    let prefix = dataset
         .data_dir()
         .join("_transactions")
-        .join(id.upload.to_string())
-}
-
-fn decode_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
-    serde_json::from_slice(bytes).map_err(metadata_error)
-}
-
-fn metadata_error(error: serde_json::Error) -> Error {
-    Error::Runtime {
-        message: format!("invalid staged write metadata: {error}"),
+        .join(id.upload.to_string());
+    let store = dataset.object_store(None).await?;
+    // Lance excludes COS from put-if-absent because bucket versioning can
+    // make it accept a conflicting creation. On filesystems the pinned
+    // object_store publishes Create with a hard link and hides its temp file
+    // from journal listings.
+    if store.scheme() == "cos" {
+        return Err(Error::NotSupported {
+            message:
+                "staged writes require atomic object creation, which Tencent COS does not guarantee"
+                    .into(),
+        });
     }
-}
-
-async fn delete_if_present(store: &Arc<dyn ObjectStore>, path: &Path) -> Result<()> {
-    match store.delete(path).await {
-        Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-        Err(error) => Err(error.into()),
-    }
+    Ok(Journal {
+        store: store.inner.clone(),
+        prefix,
+    })
 }
