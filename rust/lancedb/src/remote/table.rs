@@ -10661,6 +10661,84 @@ mod tests {
     #[case::legacy(false)]
     #[case::enriched(true)]
     #[tokio::test]
+    async fn test_list_indices_with_stale_schema(#[case] enriched: bool) {
+        let old_schema = Schema::new(vec![Field::new("w", DataType::Int32, false)]);
+        let new_schema = Schema::new(vec![
+            Field::new("w", DataType::Int32, false),
+            Field::new("i", DataType::Int64, true),
+        ]);
+        let updated = Arc::new(AtomicBool::new(false));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let table = Table::new_with_handler_and_interval(
+            "my_table",
+            {
+                let updated = updated.clone();
+                let requests = requests.clone();
+                move |request| {
+                    let path = request.url().path();
+                    requests.lock().unwrap().push(path.to_string());
+                    assert!(request.headers().contains_key(MIN_TIMESTAMP_HEADER));
+                    let updated = updated.load(AtomicOrdering::Relaxed);
+                    let mut response = http::Response::builder().status(200);
+                    let body = match path {
+                        "/v1/table/my_table/describe/" => {
+                            let (version, schema) = if updated {
+                                assert_eq!(request.headers()[MIN_READ_VERSION_HEADER], "3");
+                                (3, &new_schema)
+                            } else {
+                                (1, &old_schema)
+                            };
+                            json!({"version": version, "schema": JsonSchema::try_from(schema).unwrap()})
+                        }
+                        "/v1/table/my_table/index/list/" => {
+                            let index = |name, column| {
+                                let mut entry = json!({"index_name": name, "columns": [column]});
+                                if enriched {
+                                    entry["index_type"] = json!("BTREE");
+                                }
+                                entry
+                            };
+                            let mut indexes = vec![index("w_idx", "w")];
+                            if updated {
+                                indexes.push(index("i_idx", "i"));
+                                response = response.header(VERSION_HEADER, "3");
+                            }
+                            json!({"indexes": indexes})
+                        }
+                        "/v1/table/my_table/index/w_idx/stats/"
+                        | "/v1/table/my_table/index/i_idx/stats/"
+                            if !enriched =>
+                        {
+                            json!({"index_type": "BTREE", "num_indexed_rows": 1, "num_unindexed_rows": 0})
+                        }
+                        _ => panic!("unexpected request: {path}"),
+                    };
+                    response.body(body.to_string()).unwrap()
+                }
+            },
+            Some(Duration::ZERO),
+        );
+
+        table.schema().await.unwrap();
+        requests.lock().unwrap().clear();
+        assert_eq!(table.list_indices().await.unwrap()[0].columns, ["w"]);
+        assert_eq!(requests.lock().unwrap().len(), if enriched { 1 } else { 2 });
+
+        updated.store(true, AtomicOrdering::Relaxed);
+        requests.lock().unwrap().clear();
+        let indices = table.list_indices().await.unwrap();
+        assert_eq!(indices.len(), 2);
+        assert_eq!(indices[0].columns, ["w"]);
+        assert_eq!(indices[1].columns, ["i"]);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), if enriched { 2 } else { 4 });
+        assert_eq!(requests[1], "/v1/table/my_table/describe/");
+    }
+
+    #[rstest]
+    #[case::legacy(false)]
+    #[case::enriched(true)]
+    #[tokio::test]
     async fn test_list_indices_fts_public_list_path(#[case] enriched: bool) {
         let schema = nested_index_schema();
         let table = Table::new_with_handler("my_table", move |request| {
