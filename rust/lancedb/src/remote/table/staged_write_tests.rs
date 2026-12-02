@@ -8,9 +8,12 @@ use std::time::Duration;
 
 use arrow_array::{RecordBatch, record_batch};
 use arrow_ipc::reader::StreamReader;
+use arrow_schema::Schema;
+use futures::stream;
 use lance::dataset::refs::Ref;
 use uuid::Uuid;
 
+use crate::arrow::{SendableRecordBatchStream, SimpleRecordBatchStream};
 use crate::remote::ClientConfig;
 use crate::table::AddDataMode;
 use crate::{Error, Table};
@@ -181,6 +184,66 @@ async fn explicit_staging_reuses_enterprise_multipart_and_replays_only_matching_
     discarded.abort().await.unwrap();
     let upload = upload.lock().unwrap();
     assert_eq!((upload.creates, upload.completes, upload.aborts), (2, 1, 2));
+}
+
+#[tokio::test]
+async fn explicit_enterprise_overwrite_rejects_schema_metadata_before_upload() {
+    let inserts = Arc::new(Mutex::new(Vec::new()));
+    let server = inserts.clone();
+    let table =
+        Table::new_with_handler_version("items", semver::Version::new(0, 4, 0), move |request| {
+            match request.url().path() {
+                "/v1/table/items/describe/" => describe(),
+                "/v1/table/items/multipart_write/create" => {
+                    response(200, format!(r#"{{"upload_id":"{UPLOAD}"}}"#))
+                }
+                "/v1/table/items/insert/" => {
+                    let body = request.body().unwrap().as_bytes().unwrap();
+                    let reader = StreamReader::try_new(Cursor::new(body), None).unwrap();
+                    server.lock().unwrap().push(reader.schema());
+                    response(200, "{}")
+                }
+                path => panic!("unexpected staged write request: {path}"),
+            }
+        });
+    let write = table.begin_write(AddDataMode::Overwrite).await.unwrap();
+    let row = record_batch!(("id", Int32, [1])).unwrap();
+    let field = row
+        .schema()
+        .field(0)
+        .clone()
+        .with_metadata(HashMap::from([("label".into(), "retained".into())]));
+    let field_only = Arc::new(Schema::new(vec![field]));
+    let annotated = Arc::new(
+        field_only
+            .as_ref()
+            .clone()
+            .with_metadata(HashMap::from([("application".into(), "keep-me".into())])),
+    );
+    let empty = RecordBatch::new_empty(annotated.clone());
+    write.add(empty.clone()).execute().await.unwrap();
+    let empty_stream: SendableRecordBatchStream = Box::pin(SimpleRecordBatchStream::new(
+        stream::iter([Ok(empty.clone())]),
+        annotated.clone(),
+    ));
+    write.add(empty_stream).execute().await.unwrap();
+
+    let annotated_row = RecordBatch::try_new(annotated.clone(), row.columns().to_vec()).unwrap();
+    let nonempty_stream: SendableRecordBatchStream = Box::pin(SimpleRecordBatchStream::new(
+        stream::iter([Ok(empty), Ok(annotated_row)]),
+        annotated,
+    ));
+    let error = write.add(nonempty_stream).execute().await.unwrap_err();
+    assert!(matches!(&error, Error::NotSupported { .. }), "{error}");
+    assert!(
+        error.to_string().contains("top-level schema metadata"),
+        "{error}"
+    );
+    assert!(inserts.lock().unwrap().is_empty());
+
+    let acceptable = RecordBatch::try_new(field_only.clone(), row.columns().to_vec()).unwrap();
+    write.add(acceptable).execute().await.unwrap();
+    assert_eq!(inserts.lock().unwrap().as_slice(), &[field_only]);
 }
 
 #[tokio::test]

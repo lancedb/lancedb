@@ -365,7 +365,17 @@ impl<S: HttpSend> RemoteTable<S> {
         let input =
             datafusion_physical_plan::execute_stream(output.plan.clone(), Default::default())?;
         let schema = input.schema();
-        let nonempty = input.try_filter(|batch| futures::future::ready(batch.num_rows() != 0));
+        let mut nonempty = input.try_filter(|batch| futures::future::ready(batch.num_rows() != 0));
+        // Enterprise multipart overwrite drops the top-level metadata map.
+        // Check for rows first to preserve the no-op for an empty worker stream.
+        if output.overwrite && !schema.metadata().is_empty() {
+            return match nonempty.try_next().await? {
+                Some(_) => Err(Error::NotSupported {
+                    message: "staged overwrites on LanceDB Enterprise require an empty top-level schema metadata map".into(),
+                }),
+                None => Ok(()),
+            };
+        }
         let input = Box::pin(RecordBatchStreamAdapter::new(schema, nonempty));
         let client = self.client.with_retries(output.retries);
         let freshness = WriteFreshness {
