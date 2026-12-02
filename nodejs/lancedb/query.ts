@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-import type { Data as ArrowData } from "apache-arrow";
+import { type Data as ArrowData, tableToIPC } from "apache-arrow";
 import {
   Table as ArrowTable,
   DataType,
@@ -11,6 +11,7 @@ import {
   RecordBatch,
   Schema,
   Struct,
+  createEmptyTable,
   extractVectorBuffer,
   fromBufferToRecordBatch,
   fromRecordBatchToBuffer,
@@ -18,8 +19,13 @@ import {
   vectorFromArray,
 } from "./arrow";
 import { isBlobDescriptorField, isBlobField } from "./blob";
+import { bindErrorTranslator } from "./errors";
 import { Expr } from "./expr";
 import { type IvfPqOptions } from "./indices";
+import {
+  validateNonNegativeInteger,
+  validateU32Integer,
+} from "./materialized_view";
 import {
   JsFullTextQuery,
   RecordBatchIterator as NativeBatchIterator,
@@ -74,6 +80,28 @@ interface BlobSource {
   output: string;
   path: string[];
   source: string;
+}
+
+// Normalize direct SQL column references for Blob lookup only. Backtick
+// quoting is applied per identifier, and string literals are not column names.
+const SQL_COLUMN_COMPONENT =
+  /`(?:[^`]|``)*`|[\p{ID_Start}_][\p{ID_Continue}$]*/gu;
+const SQL_COLUMN_PATH = new RegExp(
+  `^(?:${SQL_COLUMN_COMPONENT.source})(?:\\s*\\.\\s*(?:${SQL_COLUMN_COMPONENT.source}))*$`,
+  "u",
+);
+
+function blobProjectionSource(sql: string): string {
+  const column = sql.trim();
+  if (!column.includes("`") || !SQL_COLUMN_PATH.test(column)) {
+    return sql;
+  }
+
+  const parts = Array.from(column.matchAll(SQL_COLUMN_COMPONENT), ([part]) =>
+    part.startsWith("`") ? part.slice(1, -1).replaceAll("``", "`") : part,
+  );
+  // The Blob lookup uses dots as separators and cannot distinguish literal dots.
+  return parts.some((part) => part.includes(".")) ? sql : parts.join(".");
 }
 
 function blobSources(
@@ -374,7 +402,9 @@ export class QueryBase<
     blobContext?: QueryBlobContext,
   ) {
     if (inner !== undefined) {
-      this.setInner(inner);
+      this.setInner(
+        inner instanceof Promise ? inner : bindErrorTranslator(inner),
+      );
     }
     this.blobContext = blobContext;
   }
@@ -396,8 +426,9 @@ export class QueryBase<
     if (this.inner instanceof Promise) {
       this.setInner(
         this.inner.then((inner) => {
-          fn(inner);
-          return inner;
+          const bound = bindErrorTranslator(inner);
+          fn(bound);
+          return bound;
         }),
       );
     } else {
@@ -473,7 +504,7 @@ export class QueryBase<
           sources.push([name, value.inner.columnName() ?? sql]);
         } else if (typeof value === "string") {
           columnTuples.push([name, value]);
-          sources.push([name, value]);
+          sources.push([name, blobProjectionSource(value)]);
         } else {
           throw new TypeError(
             `select() values must be SQL strings or Expr objects, got ${typeof value} for "${name}"`,
@@ -750,6 +781,10 @@ export class StandardQueryBase<
   /**
    * A filter statement to be applied to this query.
    *
+   * Full-text-only queries apply the filter before retrieving matches. Vector
+   * and hybrid queries also prefilter by default. Call
+   * {@link VectorQuery.postfilter} to filter their candidates after retrieval.
+   *
    * The filter may be an SQL query string or an expression built with `col`,
    * which preserves case-sensitive column names. For example:
    * @example
@@ -766,6 +801,15 @@ export class StandardQueryBase<
    *
    * Calling this multiple times combines the filters with a logical AND rather
    * than replacing the previous filter.
+   *
+   * @example Filter a full-text search
+   * ```ts
+   * const results = await table
+   *   .search("puppy", "fts")
+   *   .where("category = 'pet'")
+   *   .limit(1)
+   *   .toArray();
+   * ```
    */
   where(predicate: string | Expr): this {
     this.doCall((inner: NativeQueryType) => {
@@ -819,6 +863,9 @@ export class StandardQueryBase<
    * called then every valid row from the table will be returned.
    */
   limit(limit: number): this {
+    // The native side takes a u32; anything fractional or out of range would
+    // be silently truncated or wrapped by the N-API conversion.
+    validateU32Integer(limit, "limit");
     this.doCall((inner: NativeQueryType) => inner.limit(limit));
     return this;
   }
@@ -830,6 +877,16 @@ export class StandardQueryBase<
    */
   offset(offset: number): this {
     this.doCall((inner: NativeQueryType) => inner.offset(offset));
+    return this;
+  }
+
+  /**
+   * Require vector or full-text hits in rank order (the default).
+   * Set false when you only need the selected rows and scores. The engine
+   * may then return the hits in any order. Explicit sort keys take precedence.
+   */
+  orderedResults(ordered: boolean): this {
+    this.doCall((inner) => inner.orderedResults(ordered));
     return this;
   }
 
@@ -946,6 +1003,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * or maximum settings can override their respective bounds.
    */
   nprobes(nprobes: number): VectorQuery {
+    validateNonNegativeInteger(nprobes, "nprobes");
     this.doVectorCall((inner) => inner.nprobes(nprobes));
 
     return this;
@@ -986,6 +1044,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * but will also increase latency.
    */
   minimumNprobes(minimumNprobes: number): VectorQuery {
+    validateNonNegativeInteger(minimumNprobes, "minimumNprobes");
     this.doVectorCall((inner) => inner.minimumNprobes(minimumNprobes));
     return this;
   }
@@ -1000,6 +1059,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * potential false negatives.
    */
   maximumNprobes(maximumNprobes: number): VectorQuery {
+    validateNonNegativeInteger(maximumNprobes, "maximumNprobes");
     this.doVectorCall((inner) => inner.maximumNprobes(maximumNprobes));
     return this;
   }
@@ -1027,6 +1087,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * also increase the latency of your query. The default value is 1.5*limit.
    */
   ef(ef: number): VectorQuery {
+    validateNonNegativeInteger(ef, "ef");
     this.doVectorCall((inner) => inner.ef(ef));
     return this;
   }
@@ -1117,29 +1178,23 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * distance between the query vector and the actual uncompressed vector.
    */
   refineFactor(refineFactor: number): VectorQuery {
+    validateNonNegativeInteger(refineFactor, "refineFactor");
     this.doVectorCall((inner) => inner.refineFactor(refineFactor));
     return this;
   }
 
   /**
-   * If this is called then filtering will happen after the vector search instead of
-   * before.
+   * Apply the filter after retrieving search candidates. For a hybrid query,
+   * this filters both the vector and full-text candidates before reranking.
    *
-   * By default filtering will be performed before the vector search.  This is how
-   * filtering is typically understood to work.  This prefilter step does add some
-   * additional latency.  Creating a scalar index on the filter column(s) can
-   * often improve this latency.  However, sometimes a filter is too complex or scalar
-   * indices cannot be applied to the column.  In these cases postfiltering can be
-   * used instead of prefiltering to improve latency.
+   * Vector and hybrid queries prefilter by default. A scalar index on the
+   * filter columns can reduce prefiltering latency. Postfiltering can help when
+   * the predicate is too complex for a scalar index or the column cannot be indexed.
    *
-   * Post filtering applies the filter to the results of the vector search.  This means
-   * we only run the filter on a much smaller set of data.  However, it can cause the
-   * query to return fewer than `limit` results (or even no results) if none of the nearest
-   * results match the filter.
-   *
-   * Post filtering happens during the "refine stage" (described in more detail in
-   * @see {@link VectorQuery#refineFactor}).  This means that setting a higher refine
-   * factor can often help restore some of the results lost by post filtering.
+   * Postfiltering can return fewer than `limit` results, including zero, when
+   * the top candidates fail the filter. For vector search, this filtering
+   * happens during the refine stage, so increasing {@link VectorQuery.refineFactor}
+   * can help recover matches.
    */
   postfilter(): VectorQuery {
     this.doVectorCall((inner) => inner.postfilter());
@@ -1195,21 +1250,44 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
     }
   }
 
+  /** Apply a reranker to this vector or hybrid query. */
   rerank(reranker: Reranker): VectorQuery {
-    this.doVectorCall((inner) =>
-      inner.rerank(async (args) => {
-        const vecResults = await fromBufferToRecordBatch(args.vecResults);
-        const ftsResults = await fromBufferToRecordBatch(args.ftsResults);
-        const result = await reranker.rerankHybrid(
-          args.query,
-          vecResults as RecordBatch,
-          ftsResults as RecordBatch,
-        );
-
-        const buffer = fromRecordBatchToBuffer(result);
-        return buffer;
-      }),
-    );
+    this.doVectorCall((inner) => {
+      const rerankVector = reranker.rerankVector?.bind(reranker);
+      const outputSchema = reranker.outputSchema?.bind(reranker);
+      inner.rerank(
+        async (args) => {
+          const vecResults = await fromBufferToRecordBatch(args.vecResults);
+          const ftsResults = await fromBufferToRecordBatch(args.ftsResults);
+          const result = await reranker.rerankHybrid(
+            args.query,
+            vecResults as RecordBatch,
+            ftsResults as RecordBatch,
+          );
+          return fromRecordBatchToBuffer(result);
+        },
+        rerankVector
+          ? async (args) => {
+              const results = await fromBufferToRecordBatch(args.vecResults);
+              if (results === null) {
+                throw new Error(
+                  "Expected an Arrow record batch of vector results",
+                );
+              }
+              return fromRecordBatchToBuffer(
+                await rerankVector(args.query, results),
+              );
+            }
+          : undefined,
+        outputSchema
+          ? async (buffer) => {
+              const inputSchema = tableFromIPC(buffer).schema;
+              const result = await outputSchema(inputSchema);
+              return Buffer.from(tableToIPC(createEmptyTable(result), "file"));
+            }
+          : undefined,
+      );
+    });
 
     return this;
   }

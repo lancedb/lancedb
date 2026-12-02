@@ -14,6 +14,8 @@ import {
 } from '/snippets/tables.mdx';
 import {
     PyAddFromDataset as AddFromDataset,
+    PyAddFromRecordBatchReader,
+    PyAddFromRecordBatchReaderAsync,
     PyCreateTableFromIterator as CreateTableFromIterator,
 } from '/snippets/ingestion_examples.mdx';
 
@@ -88,6 +90,26 @@ an empty table and appends ten records produced by a batch iterator.
 The language APIs differ: the TypeScript example appends each constructed Arrow
 batch, while the Rust example supplies an Arrow reader when creating the table.
 These are input-format examples, not equivalent parallel-write benchmarks.
+
+### Append an Arrow batch reader {#from-record-batch-reader}
+
+Pass a `pyarrow.RecordBatchReader` to append multiple batches in one Python
+`add()` call. A successful append commits the reader's batches together as one
+table version. If each flush needs its own commit acknowledgment, call `add()`
+separately for each flush and wait for it to succeed.
+
+Each example uses an open table and an iterable of `pyarrow.RecordBatch` objects
+that match the table's schema. For LanceDB Enterprise, check the
+[multipart upload requirements](#bulk-ingests-into-a-remote-table).
+
+<CodeGroup>
+<CodeBlock filename="Python (sync)" language="python" icon="python">
+{PyAddFromRecordBatchReader}
+</CodeBlock>
+<CodeBlock filename="Python (async)" language="python" icon="python">
+{PyAddFromRecordBatchReaderAsync}
+</CodeBlock>
+</CodeGroup>
 
 ### Control write parallelism {#write-parallelism}
 
@@ -199,12 +221,18 @@ retry budget never makes ambiguous commits safe to replay.
 
 This section applies only to LanceDB Enterprise tables (`db://` connections). LanceDB Embedded writes are unaffected.
 
-Large measured inputs, unknown-length streams, and explicit parallel uploads use
-multipart writes when the server supports them. The client slices large batches
-before IPC encoding and buffers each part for replay. A disconnected request,
-read timeout, or configured retryable staging status retries exactly the same
-upload ID, part ID, and IPC bytes. `RetryConfig.statuses` controls status retries;
-an empty list disables them. The default includes `500`, `502`, `503`, and `504`.
+With server protocol `0.4.0` or later, the client uses multipart writes for large
+measured inputs, unknown-length streams such as a non-empty Python
+`RecordBatchReader`, and explicit parallel uploads. Multipart writes require a
+supporting catalog, such as a native directory or manifest catalog. Federated
+catalogs reject multipart writes. With an older protocol, the client sends the
+append in a single insert request, subject to the server's request limits.
+
+The client slices large batches before IPC encoding and buffers each part for
+replay. On a disconnected request, read timeout, or configured retryable staging
+status, the client retries the part with the same upload ID, part ID, and IPC
+bytes. `RetryConfig.statuses` controls status retries. An empty list disables
+them. The default includes `500`, `502`, `503`, and `504`.
 The server replaces that part's staged transaction, so losing
 its response does not append the rows twice. Exhausting the part retry budget
 aborts the uncommitted session; it does not restart the entire upload.

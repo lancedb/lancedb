@@ -187,14 +187,30 @@ impl MergeInsertBuilder {
         self
     }
 
-    /// Controls whether to use indexes for the merge operation.
+    /// Controls the join and write strategy for the merge operation.
     ///
-    /// When set to `true` (the default), the operation will use an index if available
-    /// on the join key for improved performance. When set to `false`, it forces a full
-    /// table scan even if an index exists. This can be useful for benchmarking or when
-    /// the query optimizer chooses a suboptimal path.
+    /// When `true` (the default), the operation can use scalar indexes on the join
+    /// keys when the operation supports the indexed path and all join keys have
+    /// usable indexes. When a partial-column update actually takes this path, it
+    /// patches the supplied non-key columns, rewriting those columns for every row
+    /// in each fragment containing a match.
     ///
-    /// If not set, defaults to `true` (use index if available).
+    /// An indexed partial update preserves index coverage on the join keys, but
+    /// indexes on the rewritten non-key columns, including vector indexes, lose
+    /// coverage in the patched fragments. Newly written rows, including inserted
+    /// rows and full-row replacements, are not covered by existing indexes until the
+    /// indexes are optimized.
+    ///
+    /// When `false`, the operation performs a full-scan join and rewrites matched rows
+    /// by deleting and appending them. This can also happen with `true`, for example
+    /// when a join key lacks a usable index or a partial-column update includes a
+    /// blob column. Any full-scan plan can materialize the entire target table on the
+    /// hash-join build side and exhaust the server on large tables. The default flag
+    /// alone is not a memory safeguard. Do not treat `false` as a general-purpose
+    /// row-rewrite switch.
+    ///
+    /// See [How merge insert executes](https://docs.lancedb.com/ingestion/merge-insert#how-merge-insert-executes)
+    /// for the performance and index-coverage tradeoffs.
     pub fn use_index(&mut self, use_index: bool) -> &mut Self {
         self.use_index = use_index;
         self
@@ -1178,6 +1194,141 @@ mod lsm_tests {
             .await
             .unwrap();
         assert_eq!(result.num_rows, 4);
+    }
+
+    #[tokio::test]
+    async fn lsm_merge_insert_validates_nested_json_before_writing() {
+        use arrow_array::{Array, ArrayRef, LargeBinaryArray, ListArray, NullArray, StructArray};
+        use arrow_buffer::OffsetBuffer;
+        use arrow_schema::FieldRef;
+        use lance_arrow::json::{JsonArray, json_field};
+
+        fn docs_batch(ids: Vec<i64>, fields: Vec<(FieldRef, ArrayRef)>) -> RecordBatch {
+            let docs = StructArray::from(fields);
+            let docs_item = Arc::new(Field::new_list_field(docs.data_type().clone(), true));
+            let offsets = OffsetBuffer::from_lengths(std::iter::repeat_n(1, ids.len()));
+            let docs = ListArray::new(docs_item, offsets, Arc::new(docs), None);
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("docs", docs.data_type().clone(), true),
+            ]));
+            RecordBatch::try_new(
+                schema,
+                vec![Arc::new(Int64Array::from(ids)), Arc::new(docs)],
+            )
+            .unwrap()
+        }
+
+        let jsonb = |values: &[Option<&str>]| -> ArrayRef {
+            Arc::new(
+                JsonArray::try_from_iter(values.iter().copied())
+                    .unwrap()
+                    .into_inner(),
+            )
+        };
+        let a = Arc::new(json_field("a", true));
+        let b = Arc::new(json_field("b", true));
+        let seed = docs_batch(
+            vec![1],
+            vec![
+                (a, jsonb(&[Some(r#"{"k":0}"#)])),
+                (b.clone(), jsonb(&[Some(r#"{"k":0}"#)])),
+            ],
+        );
+        let dir = tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let db = connect(uri).execute().await.unwrap();
+        let table = db.create_table("t", seed).execute().await.unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+
+        let a = Arc::new(Field::new("a", DataType::Utf8, true));
+        let source = docs_batch(
+            vec![1, 2],
+            vec![
+                (
+                    a.clone(),
+                    Arc::new(StringArray::from(vec![r#"{"k":9}"#, r#"{"k":10}"#])),
+                ),
+                (
+                    Arc::new(Field::new("b", DataType::LargeBinary, true)),
+                    Arc::new(LargeBinaryArray::from(vec![
+                        br#"{"k":9}"#.as_slice(),
+                        br#"{"k":10}"#.as_slice(),
+                    ])),
+                ),
+            ],
+        );
+        let reader = |batch: RecordBatch| -> Box<dyn RecordBatchReader + Send> {
+            let schema = batch.schema();
+            Box::new(RecordBatchIterator::new([Ok(batch)], schema))
+        };
+        let upsert = |table: &Table| {
+            let mut merge = table.merge_insert(&["id"]);
+            merge
+                .when_matched_update_all(None)
+                .when_not_matched_insert_all();
+            merge
+        };
+        let error = upsert(&table)
+            .execute(reader(source))
+            .await
+            .expect_err("an unmarked binary JSON leaf must be refused");
+        assert!(
+            matches!(&error, Error::InvalidInput { message } if message.contains("field 'b' requires JSON text")),
+            "{error}"
+        );
+
+        table.close_rte_writers().await.unwrap();
+        let reopened = connect(uri)
+            .execute()
+            .await
+            .unwrap()
+            .open_table("t")
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(
+            collect_ids(reopened.query().execute().await.unwrap()).await,
+            vec![1]
+        );
+        let original = reopened.query()
+            .only_if("json_extract(get_field(docs[1], 'a'), '$.k') = '0' AND json_extract(get_field(docs[1], 'b'), '$.k') = '0'")
+            .execute().await.unwrap();
+        assert_eq!(collect_ids(original).await, vec![1]);
+
+        let valid = docs_batch(
+            vec![1],
+            vec![
+                (a.clone(), Arc::new(StringArray::from(vec![r#"{"k":9}"#]))),
+                (b, jsonb(&[Some(r#"{"k":8}"#)])),
+            ],
+        );
+        let null = docs_batch(
+            vec![2],
+            vec![
+                (a, Arc::new(StringArray::from(vec![r#"{"k":10}"#]))),
+                (
+                    Arc::new(Field::new("b", DataType::Null, true)),
+                    Arc::new(NullArray::new(1)),
+                ),
+            ],
+        );
+        for batch in [valid, null] {
+            let result = upsert(&reopened).execute(reader(batch)).await.unwrap();
+            assert_eq!(result.num_rows, 1);
+            assert_eq!(result.version, 0);
+        }
+        reopened.close_rte_writers().await.unwrap();
+        let reopened = db.open_table("t").execute().await.unwrap();
+        let mixed = reopened.query()
+            .only_if("json_extract(get_field(docs[1], 'a'), '$.k') = '9' AND json_extract(get_field(docs[1], 'b'), '$.k') = '8'")
+            .execute().await.unwrap();
+        assert_eq!(collect_ids(mixed).await, vec![1]);
+        let with_null = reopened.query()
+            .only_if("get_field(docs[1], 'b') IS NULL AND json_extract(get_field(docs[1], 'a'), '$.k') = '10'")
+            .execute().await.unwrap();
+        assert_eq!(collect_ids(with_null).await, vec![2]);
     }
 
     #[tokio::test]

@@ -210,6 +210,77 @@ describe('nested blobs with blobMode "bytes"', () => {
     },
   );
 
+  it("reads quoted SQL column references as blob bytes", async () => {
+    const query = table.query().where("id = 1").select({
+      coverBytes: "`cover`",
+      imageBytes: "info.image",
+      details: "`info`",
+      literal: '"cover"',
+      caption: "info.caption",
+    });
+    const [description] = await query.toArray({ blobMode: "descriptions" });
+    expect(Number(description.coverBytes.size)).toBe(5);
+    expect(Number(description.imageBytes.size)).toBe(5);
+
+    const [row] = await query.toArray({ blobMode: "bytes" });
+    expect(row.coverBytes).toBeInstanceOf(Uint8Array);
+    expect(Buffer.from(row.coverBytes).toString()).toBe("cover");
+    expect(Buffer.from(row.imageBytes).toString()).toBe("hello");
+    expect(Buffer.from(row.details.image).toString()).toBe("hello");
+    expect(row.caption).toBe("first");
+    expect(row.literal).toBe("cover");
+  });
+
+  it.each(["info.`image`", "`info`.image", "`info`.`image`"])(
+    "reads a nested Blob projected with %s",
+    async (source) => {
+      const query = table
+        .query()
+        .where("id = 1")
+        .select({ "payload.image": source, literal: '"info.image"' });
+      const [description] = await query.toArray({ blobMode: "descriptions" });
+      expect(Number(description["payload.image"].size)).toBe(5);
+
+      const [row] = await query.toArray({ blobMode: "bytes" });
+      expect(row["payload.image"]).toBeInstanceOf(Uint8Array);
+      expect(Buffer.from(row["payload.image"])).toEqual(Buffer.from("hello"));
+      expect(row.literal).toBe("info.image");
+    },
+  );
+
+  it("leaves a quoted component containing a dot as a descriptor", async () => {
+    const db = await connect(tmpDir.name);
+    const schema = new Schema([
+      new Field(
+        "info",
+        new Struct([
+          blob("image.ext"),
+          new Field("image", new Struct([blob("ext")]), true),
+        ]),
+        true,
+      ),
+    ]);
+    const dotted = await db.createTable(
+      "dotted_blobs",
+      [
+        {
+          info: {
+            "image.ext": Buffer.from("literal"),
+            image: { ext: Buffer.from("nested") },
+          },
+        },
+      ],
+      { schema },
+    );
+    const [row] = await dotted
+      .query()
+      .select({ literal: "info.`image.ext`", nested: "info.`image`.ext" })
+      .toArray({ blobMode: "bytes" });
+
+    expect(Number(row.literal.size)).toBe(7);
+    expect(Buffer.from(row.nested).toString()).toBe("nested");
+  });
+
   it("materializes dotted aliases independently of nested fields", async () => {
     const [row] = await table
       .query()

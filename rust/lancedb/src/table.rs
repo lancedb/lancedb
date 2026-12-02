@@ -913,6 +913,16 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
             message: "fetch_blob_files is not supported on this table type".into(),
         })
     }
+    /// Open lazy blob handles by row offset. See [`Table::take_blob_files`].
+    async fn take_blob_files(
+        &self,
+        _column: &str,
+        _offsets: &[u64],
+    ) -> Result<Vec<Option<BlobFile>>> {
+        Err(Error::NotSupported {
+            message: "take_blob_files is not supported on this table type".into(),
+        })
+    }
     /// Open a descriptor at its pinned source version. See [`Table::open_blob_file`].
     async fn open_blob_file(&self, _descriptor: &BlobDescriptor) -> Result<BlobFile> {
         Err(Error::NotSupported {
@@ -1687,6 +1697,39 @@ impl Table {
         row_ids: &[u64],
     ) -> Result<Vec<Option<BlobFile>>> {
         self.inner.fetch_blob_files(column.as_ref(), row_ids).await
+    }
+
+    /// Open seekable Blob handles by zero-based position among the visible snapshot's rows.
+    ///
+    /// Results follow `offsets` in order, with independent cursors for duplicates.
+    /// NULL values return `None`, and valid empty values return a zero-length handle.
+    /// An out-of-range offset rejects the whole batch. An empty slice returns no handles.
+    /// Offsets can change across versions. The returned files stay bound to the
+    /// snapshot selected at opening, and that snapshot must remain available for reads.
+    ///
+    /// LanceDB Embedded supports Blob v1 and v2. LanceDB Enterprise requires
+    /// Blob v2 on a native table and a gateway that verifies query snapshots.
+    /// Realtime/MemWAL tables do not support this operation. When Enterprise
+    /// direct Blob reads are enabled, eligible ranges at or above the client's
+    /// threshold can use them. The client threshold defaults to 32 MiB.
+    ///
+    /// ```
+    /// # use lancedb::Table;
+    /// # async fn read_header(table: &Table) -> lancedb::Result<()> {
+    /// let files = table.take_blob_files("video", &[5, 1, 5]).await?;
+    /// for file in files.into_iter().flatten() {
+    ///     let _header = file.read_range(0..file.size().min(4096)).await?;
+    ///     file.close().await?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn take_blob_files(
+        &self,
+        column: impl AsRef<str>,
+        offsets: &[u64],
+    ) -> Result<Vec<Option<BlobFile>>> {
+        self.inner.take_blob_files(column.as_ref(), offsets).await
     }
 
     /// Open a seekable file from a SQL `blob_descriptor` result.
@@ -4920,6 +4963,18 @@ impl BaseTable for NativeTable {
         crate::blob::take_blob_files_aligned(&dataset, column, row_ids).await
     }
 
+    async fn take_blob_files(
+        &self,
+        column: &str,
+        offsets: &[u64],
+    ) -> Result<Vec<Option<BlobFile>>> {
+        if offsets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let dataset = self.dataset.get().await?;
+        crate::blob::take_blob_files_by_offsets(&dataset, column, offsets).await
+    }
+
     async fn open_blob_file(&self, descriptor: &BlobDescriptor) -> Result<BlobFile> {
         let dataset = self.dataset.get().await?;
         crate::blob::open_native_blob_file(&dataset, descriptor).await
@@ -6688,6 +6743,69 @@ mod tests {
         for batch in batches {
             assert!(batch.column_by_name("i_alias").is_some());
         }
+    }
+
+    #[tokio::test]
+    async fn test_list_indices_after_another_client_adds_indexed_column() {
+        let tc = new_test_connection().await.unwrap();
+        let client = tc.reconnect(Duration::ZERO).await.unwrap();
+        let table = client
+            .create_table(
+                "test",
+                arrow_array::record_batch!(("w", Int32, [1])).unwrap(),
+            )
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["w"], Index::Auto)
+            .name("w__btree".into())
+            .execute()
+            .await
+            .unwrap();
+        let indices = table.list_indices().await.unwrap();
+        assert_eq!(indices.len(), 1);
+        assert_eq!(indices[0].columns, ["w"]);
+
+        let version = table.version().await.unwrap();
+        let other_client = tc.reconnect(Duration::ZERO).await.unwrap();
+        let historical = other_client.open_table("test").execute().await.unwrap();
+        historical.checkout(version).await.unwrap();
+        historical.schema().await.unwrap();
+
+        let writer = other_client.open_table("test").execute().await.unwrap();
+        writer
+            .add_columns()
+            .transform(NewColumnTransform::SqlExpressions(vec![(
+                "i".into(),
+                "CAST(NULL AS BIGINT)".into(),
+            )]))
+            .execute()
+            .await
+            .unwrap();
+        writer
+            .create_index(&["i"], Index::Auto)
+            .name("i__btree".into())
+            .execute()
+            .await
+            .unwrap();
+
+        let fresh_client = tc.reconnect(Duration::ZERO).await.unwrap();
+        let fresh = fresh_client.open_table("test").execute().await.unwrap();
+        let fresh_indices = fresh.list_indices().await.unwrap();
+        assert_eq!(fresh_indices.len(), 2);
+        assert!(fresh_indices.iter().any(|index| index.columns == ["i"]));
+        assert!(table.index_stats("i__btree").await.unwrap().is_some());
+
+        let historical_indices = historical.list_indices().await.unwrap();
+        assert_eq!(historical_indices.len(), 1);
+        assert_eq!(historical_indices[0].columns, ["w"]);
+        assert_eq!(historical.version().await.unwrap(), version);
+
+        let indices = table.list_indices().await.unwrap();
+        assert_eq!(indices.len(), 2);
+        assert!(indices.iter().any(|index| index.columns == ["i"]));
+        assert!(indices.iter().any(|index| index.columns == ["w"]));
     }
 
     fn some_sample_data() -> Box<dyn arrow_array::RecordBatchReader + Send> {

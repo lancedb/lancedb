@@ -322,7 +322,7 @@ pub struct RetryConfig {
 }
 
 #[derive(Debug)]
-pub(crate) enum PresignedReadError {
+pub enum PresignedReadError {
     Expired,
     Failed(Error),
 }
@@ -1579,7 +1579,9 @@ mod tests {
                     ..Default::default()
                 },
                 retry_config: RetryConfig {
-                    connect_retries: Some(0),
+                    // The next request can race the pool's observation of the reset.
+                    // Allow one retry so the read can use a fresh connection.
+                    connect_retries: Some(1),
                     read_retries: Some(0),
                     ..Default::default()
                 },

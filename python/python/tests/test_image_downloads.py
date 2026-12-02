@@ -3,6 +3,8 @@
 
 import base64
 import io
+import ntpath
+import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -279,7 +281,10 @@ def test_windows_image_paths_do_not_download(
     Image = pytest.importorskip("PIL.Image")
     provider = cls.model_construct(allow_image_downloads=allow_image_downloads)
     # Simulate Windows without changing os.name for pytest or pathlib.
-    monkeypatch.setattr(f"{cls.__module__}.os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(
+        f"{cls.__module__}.os",
+        SimpleNamespace(name="nt", path=ntpath, PathLike=os.PathLike),
+    )
     open_image = Mock(return_value=Image.new("RGB", (4, 4), color="red"))
     monkeypatch.setattr(Image, "open", open_image)
     fetch = Mock(side_effect=AssertionError("Local paths must not be downloaded"))

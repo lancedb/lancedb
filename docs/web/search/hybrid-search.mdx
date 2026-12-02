@@ -67,6 +67,7 @@ Run the steps for your chosen language in order, choosing one connection option.
 
 <CodeGroup>
 ```python Python icon="python"
+import lancedb
 from lancedb.index import FTS
 from lancedb.rerankers import RRFReranker
 from lancedb.embeddings import get_registry
@@ -202,6 +203,7 @@ await table.waitForIndex(["text_idx"], 300);
 ### 7\. Set Reranker [Optional] {#7-set-reranker-optional}
 RRF is the default. The examples below configure it explicitly. Other
 rerankers and their language support are described in [Reranking](/reranking).
+If you skip this step, omit the `.rerank(reranker)` call in the next step.
 
 <CodeGroup>
 ```python Python icon="python"

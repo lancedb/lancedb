@@ -2133,6 +2133,63 @@ def test_fetch_blobs_rejects_non_blob_column():
         table.fetch_blobs("id", [0])
 
 
+def test_take_blob_files_by_live_offset():
+    table = _blob_table(
+        "blob_offsets",
+        [
+            {"id": 0, "image": b"deleted"},
+            {"id": 1, "image": b"alpha"},
+            {"id": 2, "image": None},
+        ],
+    )
+    table.add([{"id": 3, "image": b""}, {"id": 4, "image": b"delta"}])
+    table.delete("id = 0")
+
+    first, null, empty, second, duplicate = table.take_blob_files(
+        "image", (3, 1, 2, 0, 3), buffer_size=0
+    )
+    assert null is None
+    with first, empty, second, duplicate:
+        assert first.read(2) == b"de"
+        assert duplicate.tell() == 0
+        assert duplicate.read() == b"delta"
+        assert first.read() == b"lta"
+        assert second.read() == b"alpha"
+        assert empty.size() == 0
+        assert empty.read() == b""
+
+    assert table.take_blob_files("image", []) == []
+    with pytest.raises(ValueError, match="is not a blob column"):
+        table.take_blob_files("id", [0])
+    with pytest.raises(ValueError, match="no column named 'missing'"):
+        table.take_blob_files("missing", [0])
+    with pytest.raises(ValueError, match="non-negative"):
+        table.take_blob_files("image", [0, -1])
+    with pytest.raises(ValueError, match="row offset 4 is out of range"):
+        table.take_blob_files("image", [0, 4])
+    with pytest.raises(ValueError, match="buffer_size must be non-negative"):
+        table.take_blob_files("image", [0], buffer_size=-1)
+
+
+@pytest.mark.asyncio
+async def test_async_take_blob_files_keep_the_snapshot_after_table_closes(tmp_path):
+    db = await lancedb.connect_async(tmp_path)
+    schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("video")])
+    table = await db.create_table("videos", schema=schema)
+    await table.add([{"id": 1, "video": b"first"}, {"id": 2, "video": b"second"}])
+    original_version = await table.version()
+    await table.delete("id = 1")
+    [latest] = await table.take_blob_files("video", [0])
+    await table.checkout(original_version)
+    [historical] = await table.take_blob_files("video", [0], buffer_size=8)
+    await table.checkout_latest()
+    table.close()
+
+    with latest, historical:
+        assert await latest.aread() == b"second"
+        assert await historical.aread() == b"first"
+
+
 def test_legacy_v1_query_omits_auto_row_id():
     table = _legacy_v1_table("legacy_v1")
     hits = table.search().select(["legacy"]).limit(10).to_arrow()
@@ -2163,6 +2220,9 @@ def test_fetch_legacy_v1_blobs():
     ]
     assert table.fetch_blobs("legacy", []).to_pylist() == []
     assert table.fetch_blob_files("legacy", []) == []
+    [positional] = table.take_blob_files("legacy", [3])
+    with positional:
+        assert positional.read() == b"another fragment"
 
     handles = table.fetch_blob_files("legacy", row_ids)
     assert len(handles) == len(expected)
