@@ -1455,7 +1455,11 @@ class LanceQueryBuilder(ABC):
         if query_type == "hybrid":
             # hybrid fts and vector query
             return LanceHybridQueryBuilder(
-                table, query, vector_column_name, fts_columns=fts_columns
+                table,
+                query,
+                vector_column_name,
+                fts_columns=fts_columns,
+                fast_search=fast_search,
             )
 
         if query is None:
@@ -1475,7 +1479,11 @@ class LanceQueryBuilder(ABC):
 
         if query_type == "hybrid":
             return LanceHybridQueryBuilder(
-                table, query, vector_column_name, fts_columns=fts_columns
+                table,
+                query,
+                vector_column_name,
+                fts_columns=fts_columns,
+                fast_search=fast_search,
             )
 
         if isinstance(query, (str, FullTextQuery)):
@@ -3516,11 +3524,13 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         query: Optional[Union[str, FullTextQuery]] = None,
         vector_column: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: bool = None,
     ):
         super().__init__(table)
         self._query = query
         self._vector_column = vector_column
         self._fts_columns = fts_columns
+        self._fast_search = fast_search
         self._norm = None
         self._reranker = None
         self._nprobes = None
@@ -4193,6 +4203,20 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         self._bypass_vector_index = True
         return self
 
+    def fast_search(self) -> LanceHybridQueryBuilder:
+        """
+        Skip a flat search of unindexed data in both the vector and the full
+        text search. This will improve search performance but search results
+        will not include unindexed data.
+
+        Returns
+        -------
+        LanceHybridQueryBuilder
+            The LanceHybridQueryBuilder object.
+        """
+        self._fast_search = True
+        return self
+
     def explain_plan(self, verbose: Optional[bool] = False) -> str:
         """Return the execution plan for this query.
 
@@ -4355,6 +4379,9 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             self._vector_query.approx_mode(self._approx_mode)
         if self._bypass_vector_index:
             self._vector_query.bypass_vector_index()
+        if self._fast_search:
+            self._vector_query.fast_search()
+            self._fts_query.fast_search()
         if self._lower_bound is not None or self._upper_bound is not None:
             self._vector_query.distance_range(
                 lower_bound=self._lower_bound, upper_bound=self._upper_bound
