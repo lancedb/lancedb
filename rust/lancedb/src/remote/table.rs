@@ -1959,7 +1959,10 @@ impl<S: HttpSend> RemoteTable<S> {
         &self,
         query: &AnyQuery,
         options: &QueryExecutionOptions,
-    ) -> Result<Vec<Pin<Box<dyn RecordBatchStream + Send>>>> {
+    ) -> Result<(
+        Vec<SendableRecordBatchStream>,
+        Option<(tokio::time::Instant, Duration)>,
+    )> {
         if let AnyQuery::VectorQuery(query) = query
             && query.query_vector.len() > 1
             && query.base.reranker.is_some()
@@ -2039,7 +2042,7 @@ impl<S: HttpSend> RemoteTable<S> {
                     == first.schema().metadata().get("lancedb:query_snapshot")
             })
         });
-        Ok(streams
+        let streams = streams
             .into_iter()
             .map(|stream| {
                 // Ordinary descriptor queries remain usable during an upgrade.
@@ -2060,7 +2063,8 @@ impl<S: HttpSend> RemoteTable<S> {
                     None => stream,
                 }
             })
-            .collect())
+            .collect();
+        Ok((streams, deadline))
     }
 
     fn prepare_query_bodies(
@@ -3725,7 +3729,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
                 .await;
         }
 
-        let streams = self.execute_query(query, &options).await?;
+        let (streams, _) = self.execute_query(query, &options).await?;
         if streams.len() == 1 {
             let stream = streams.into_iter().next().unwrap();
             Ok(Arc::new(OneShotExec::new(stream)))
@@ -3763,24 +3767,31 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             return Ok(DatasetRecordBatchStream::new(inner));
         }
 
-        let streams = self.execute_query(query, &options).await?;
-
-        if streams.len() == 1 {
-            Ok(DatasetRecordBatchStream::new(
-                streams.into_iter().next().unwrap(),
-            ))
+        let (streams, deadline) = self.execute_query(query, &options).await?;
+        let stream = if streams.len() == 1 {
+            streams.into_iter().next().unwrap()
         } else {
             let stream_execs = streams
                 .into_iter()
                 .map(|stream| Arc::new(OneShotExec::new(stream)) as Arc<dyn ExecutionPlan>)
                 .collect();
             let plan = create_multi_vector_plan(stream_execs)?;
+            execute_plan(plan, Default::default())?
+        };
 
-            Ok(DatasetRecordBatchStream::new(execute_plan(
-                plan,
-                Default::default(),
-            )?))
+        if options.use_server_batch_length || options.max_batch_length == 0 {
+            return Ok(DatasetRecordBatchStream::new(stream));
         }
+
+        // A multi-vector plan can coalesce batches, so cap the final output.
+        let stream = MaxBatchLengthStream::new_boxed(stream, options.max_batch_length as usize);
+        // Keep the original deadline when the consumer reads buffered slices.
+        let stream: SendableRecordBatchStream = if let Some((deadline, timeout)) = deadline {
+            Box::pin(TimeoutStream::with_deadline(stream, timeout, deadline))
+        } else {
+            stream
+        };
+        Ok(DatasetRecordBatchStream::new(stream))
     }
 
     async fn blob_columns(&self) -> Result<Vec<String>> {

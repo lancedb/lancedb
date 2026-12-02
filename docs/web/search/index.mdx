@@ -98,15 +98,34 @@ never returned.
 
 ## Read large result sets in batches {#avoid-materializing-the-whole-table}
 
-Materializing all rows at once can exhaust application memory. For exports and
-training reads, use bounded queries or the batch-reading interfaces described
-in [Data loading](/training/data-loading). The SDK buffers Enterprise
-query responses before exposing batches. Set a query limit rather than relying
-on batch iteration alone to bound memory.
+For an export or a full table scan, call Python `search()` without a search
+term or vector and iterate over `to_batches()`. LanceDB Enterprise runs one
+query, so the scan needs no key column, index or pagination.
 
-Direct Lance dataset access through Python's `table.to_lance()` is a LanceDB
-Embedded interface. Use the SDK query builders for reads that need to work with
-both LanceDB Embedded and LanceDB Enterprise.
+```python
+query = table.search().select(["caption", "label"]).with_row_id(True)
+# Add a filter when you only need matching rows.
+# query = query.where("label IS NOT NULL")
+for batch in query.to_batches(batch_size=1024):
+    # Process one Arrow RecordBatch at a time.
+    print(batch.num_rows)
+```
+
+`with_row_id(True)` includes `_rowid` in each batch. Omit `limit()` to read every
+matching row. Use `limit(n)` to cap the total number of rows. `batch_size` caps
+the rows per batch delivered to the application. The SDK decodes each server
+batch at its original size before slicing it. To scan a specific retained table
+version, call `table.checkout(version)` before building the query.
+
+Use a current Python SDK with LanceDB Enterprise 1.16.0 or later for this
+workflow. Python SDK 0.42.0 introduced support for streaming Arrow IPC query
+responses. The SDK buffers Arrow IPC file responses from older deployments.
+Older deployments with a server-side query row cap can reject a scan that
+omits `limit()`. If a stream is interrupted, iteration raises
+`ResponseInterruptedError` and the batches already read are a partial result.
+
+For training, see [Data loading](/training/data-loading). Python's
+`table.to_lance()` gives direct Lance dataset access in LanceDB Embedded.
 
 ## Investigate a slow query {#diagnostics}
 

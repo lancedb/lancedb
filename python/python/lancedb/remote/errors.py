@@ -297,7 +297,7 @@ class ResponseInterruptedError(HttpError):
     Attributes
     ----------
     batches: int
-        The number of batches returned before the interruption.
+        The number of Arrow batches decoded from the server before the interruption.
     rows: int
         The number of rows in those batches.
     table_version: int or None

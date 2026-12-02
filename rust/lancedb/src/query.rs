@@ -703,7 +703,7 @@ pub struct QueryExecutionOptions {
     /// and so the performance penalty of reading smaller batches
     /// is typically very small.
     ///
-    /// By default, this is 1024
+    /// The default value is 1024. Zero leaves the batch size to the engine.
     pub max_batch_length: u32,
     /// Max duration to wait for the query to execute before timing out.
     ///
@@ -717,6 +717,9 @@ pub struct QueryExecutionOptions {
     /// This only affects remote distributed query plans. Local query execution
     /// ignores this option.
     pub analyze_plan_distributed_metrics: AnalyzePlanDistributedMetrics,
+    // An omitted batch length keeps the server's batch sizes for Enterprise
+    // queries. Embedded queries and takes still use the numeric default.
+    pub(crate) use_server_batch_length: bool,
 }
 
 impl Default for QueryExecutionOptions {
@@ -725,11 +728,20 @@ impl Default for QueryExecutionOptions {
             max_batch_length: 1024,
             timeout: None,
             analyze_plan_distributed_metrics: AnalyzePlanDistributedMetrics::Aggregate,
+            use_server_batch_length: false,
         }
     }
 }
 
 impl QueryExecutionOptions {
+    /// Preserve the execution path's default when the caller omits a batch length.
+    #[doc(hidden)]
+    pub fn with_optional_max_batch_length(mut self, max_batch_length: Option<u32>) -> Self {
+        self.use_server_batch_length = max_batch_length.is_none();
+        self.max_batch_length = max_batch_length.unwrap_or(Self::default().max_batch_length);
+        self
+    }
+
     fn without_output_batch_length_limit(&self) -> Self {
         let mut options = self.clone();
         options.max_batch_length = 0;
@@ -775,11 +787,15 @@ pub trait ExecutableQuery {
         options: QueryExecutionOptions,
     ) -> impl Future<Output = Result<Arc<dyn ExecutionPlan>>> + Send;
 
-    /// Execute the query with default options and return results
+    /// Execute the query with default options and return results.
     ///
-    /// See [`ExecutableQuery::execute_with_options`] for more details.
+    /// Embedded queries and takes use the default maximum batch length.
+    /// To cap batches from an Enterprise query response, pass a positive
+    /// `max_batch_length` to [`ExecutableQuery::execute_with_options`].
     fn execute(&self) -> impl Future<Output = Result<SendableRecordBatchStream>> + Send {
-        self.execute_with_options(QueryExecutionOptions::default())
+        self.execute_with_options(
+            QueryExecutionOptions::default().with_optional_max_batch_length(None),
+        )
     }
 
     /// Execute the query and return results

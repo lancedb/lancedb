@@ -102,13 +102,9 @@ fn query_execution_options(
     max_batch_length: Option<u32>,
     timeout: Option<Duration>,
 ) -> QueryExecutionOptions {
-    let mut options = QueryExecutionOptions::default();
-    if let Some(max_batch_length) = max_batch_length {
-        options.max_batch_length = max_batch_length;
-    }
-    if let Some(timeout) = timeout {
-        options.timeout = Some(timeout);
-    }
+    let mut options =
+        QueryExecutionOptions::default().with_optional_max_batch_length(max_batch_length);
+    options.timeout = timeout;
     options
 }
 
@@ -1056,13 +1052,7 @@ impl FTSQuery {
             .full_text_search(self_.fts_query_for_execution());
 
         future_into_py(self_.py(), async move {
-            let mut opts = QueryExecutionOptions::default();
-            if let Some(max_batch_length) = max_batch_length {
-                opts.max_batch_length = max_batch_length;
-            }
-            if let Some(timeout) = timeout {
-                opts.timeout = Some(timeout);
-            }
+            let opts = query_execution_options(max_batch_length, timeout);
             let inner_stream = inner.execute_with_options(opts).await.infer_error()?;
             Ok(RecordBatchStream::new(inner_stream))
         })
@@ -1347,13 +1337,7 @@ impl VectorQuery {
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
         future_into_py(self_.py(), async move {
-            let mut opts = QueryExecutionOptions::default();
-            if let Some(max_batch_length) = max_batch_length {
-                opts.max_batch_length = max_batch_length;
-            }
-            if let Some(timeout) = timeout {
-                opts.timeout = Some(timeout);
-            }
+            let opts = query_execution_options(max_batch_length, timeout);
             let inner_stream = inner.execute_with_options(opts).await.infer_error()?;
             Ok(RecordBatchStream::new(inner_stream))
         })
