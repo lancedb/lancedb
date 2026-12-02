@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import contextlib
 import copy
 from dataclasses import replace
@@ -4800,6 +4800,38 @@ def test_query_sync_interrupted_response_raises(abort):
 
 @pytest.mark.parametrize("sync_api", [False, True], ids=["async", "sync"])
 @pytest.mark.asyncio
+async def test_query_result_rejects_enterprise_counts_without_requests(sync_api):
+    from lancedb.exceptions import UnsupportedMetadata
+
+    requests = []
+
+    def handler(request):
+        requests.append(request.path)
+        if request.path == "/v1/table/test/describe/":
+            request.send_response(200)
+            request.end_headers()
+            request.wfile.write(b'{"version": 7, "schema": {"fields": []}}')
+        else:
+            request.send_response(404)
+            request.end_headers()
+
+    with mock_lancedb_connection(handler) as db:
+        table = db.open_table("test")
+        query = table.search() if sync_api else table._table.query()
+        # Clear the cached schema so an accidental describe is observable.
+        table.checkout_latest()
+        requests.clear()
+        for tracking in [True, 10]:
+            with pytest.raises(UnsupportedMetadata):
+                if sync_api:
+                    query.to_result(track_total_hits=tracking)
+                else:
+                    await query.to_result(track_total_hits=tracking)
+        assert requests == []
+
+
+@pytest.mark.parametrize("sync_api", [False, True], ids=["async", "sync"])
+@pytest.mark.asyncio
 async def test_query_result_interruption_preserves_details(sync_api):
     batch = pa.record_batch({"id": pa.array([1], pa.int32())})
 
@@ -4829,8 +4861,9 @@ async def test_query_result_interruption_preserves_details(sync_api):
         assert not error.is_transport_error
 
 
+@pytest.mark.parametrize("sync_api", [False, True], ids=["async", "sync"])
 @pytest.mark.asyncio
-async def test_query_result_close_interrupts_pending_read():
+async def test_query_result_close_interrupts_pending_read(sync_api):
     from lancedb.exceptions import MetadataCancelled, MetadataPending
 
     release = threading.Event()
@@ -4844,6 +4877,30 @@ async def test_query_result_close_interrupts_pending_read():
 
     with streamed_query_table(write_body) as (table, _):
         try:
+            if sync_api:
+                result = table.search().to_result()
+                assert next(result.batches).num_rows == 1
+                # A competing read is rejected only once the first is in flight.
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    readers = [pool.submit(next, result.batches) for _ in range(2)]
+                    finished, pending = wait(
+                        readers, timeout=3, return_when=FIRST_COMPLETED
+                    )
+                    try:
+                        assert len(finished) == len(pending) == 1
+                        with pytest.raises(RuntimeError, match="read is already"):
+                            finished.pop().result()
+                        with pytest.raises(MetadataPending):
+                            result.metadata()
+                        result.close()
+                        with pytest.raises(MetadataCancelled):
+                            pending.pop().result(timeout=3)
+                        with pytest.raises(MetadataCancelled):
+                            result.metadata()
+                    finally:
+                        release.set()
+                return
+
             result = await table._table.query().to_result()
             assert (await anext(result.batches)).num_rows == 1
             pending = asyncio.create_task(anext(result.batches))

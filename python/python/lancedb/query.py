@@ -312,6 +312,14 @@ def _is_remote_query_table(table: Any) -> bool:
     return not async_table._inner._is_native()
 
 
+def _result_tracking(value: bool | int, table: Any) -> tuple[bool, int | None]:
+    track, cap = _track_total_hits(value)
+    if track and table is not None and _is_remote_query_table(table):
+        # Blob projection preparation may fetch the schema over HTTP.
+        raise UnsupportedMetadata("total_hits is unavailable on LanceDB Enterprise")
+    return track, cap
+
+
 def _query_needs_lance_scanner(builder: Any) -> bool:
     """Whether the query sets options that to_arrow ignores."""
     to_query_object = getattr(builder, "to_query_object", None)
@@ -1641,7 +1649,7 @@ class LanceQueryBuilder(ABC):
         """
         from .table import _should_push_down_query_table
 
-        track, _ = _track_total_hits(track_total_hits)
+        track, _ = _result_tracking(track_total_hits, self._table)
 
         if (
             self._fragments is not None
@@ -4575,7 +4583,7 @@ class AsyncQueryBase(object):
         For example, `async with await query.to_result(track_total_hits=1000) as r`
         exposes `r.batches` and the nonblocking accessor `r.metadata()`.
         """
-        track, cap = _track_total_hits(track_total_hits)
+        track, cap = _result_tracking(track_total_hits, self._table)
         if (
             self._fragments is not None
             or self._fragment_ids is not None

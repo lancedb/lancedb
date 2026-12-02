@@ -18,6 +18,7 @@ import {
   OAuthFlowType,
   RetryError,
   TlsConfig,
+  UnsupportedMetadataError,
   blob,
   connect,
 } from "../lancedb";
@@ -288,8 +289,10 @@ describe("remote connection", () => {
   );
 
   it("reports unsupported operations with backend-neutral errors", async () => {
+    let requests = 0;
     await withMockDatabase(
       (req, res) => {
+        requests++;
         expect(req.url).toBe("/v1/table/test/describe/");
         res.writeHead(200, { "Content-Type": "application/json" }).end(
           JSON.stringify({
@@ -315,6 +318,13 @@ describe("remote connection", () => {
       },
       async (db) => {
         const table = (await db.openTable("test")) as LocalTable;
+        const requestsAfterOpen = requests;
+        for (const trackTotalHits of [true, 10n]) {
+          await expect(
+            table.query().toResult({ trackTotalHits }),
+          ).rejects.toThrow(UnsupportedMetadataError);
+        }
+        expect(requests).toBe(requestsAfterOpen);
         await expect(table.delta(1)).rejects.toThrow(
           "table.delta is only supported on LanceDB Embedded tables",
         );
