@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import cached_property
 from itertools import chain
+from os import PathLike
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -33,7 +34,12 @@ from typing import (
 )
 from urllib.parse import urlparse
 
-from lancedb.scannable import _hf_batches, _register_optional_converters, to_scannable
+from lancedb.scannable import (
+    Scannable,
+    _hf_batches,
+    _register_optional_converters,
+    to_scannable,
+)
 
 from . import __version__
 from ._lancedb import FunctionColumnStatus, _parse_field_path, _uses_sql_subquery_filter
@@ -332,6 +338,7 @@ if TYPE_CHECKING:
     from .db import DBConnection, LanceDBConnection
     from ._lancedb import (
         Table as LanceDBTable,
+        StagedWrite as NativeStagedWrite,
         OptimizeStats,
         CleanupStats,
         CompactionStats,
@@ -701,6 +708,59 @@ def _iterator_to_reader(
     return pa.RecordBatchReader.from_batches(schema, gen())
 
 
+async def _prepare_add_data(
+    data: DATA,
+    schema: pa.Schema,
+    mode: AddMode,
+    on_bad_vectors: Optional[OnBadVectorsType],
+    fill_value: Optional[float],
+) -> Scannable:
+    data = _serialize_json_values(data, schema)
+    blob_table = _blob_input_to_arrow(data, schema)
+    if blob_table is not None:
+        data = blob_table
+    if on_bad_vectors is None:
+        on_bad_vectors = "error"
+    if fill_value is None:
+        fill_value = 0.0
+
+    # _sanitize_data is an old code path, but we will use it until the
+    # new code path is ready.
+    if mode == "overwrite":
+        # For overwrite, apply the same preprocessing as create_table
+        # so vector columns are inferred as FixedSizeList.
+        data, _ = await asyncio.to_thread(
+            sanitize_create_table,
+            data,
+            None,
+            on_bad_vectors=on_bad_vectors,
+            fill_value=fill_value,
+            overwrite_schema=schema,
+        )
+        if blob_v2_column_paths(schema):
+            # Plain bytes cannot be inferred as blob v2. Keep matching blob
+            # fields while allowing other columns to use the inferred schema.
+            target_schema = _preserve_blob_v2_fields(data.schema, schema)
+            data = _cast_to_target_schema(data, target_schema)
+    elif on_bad_vectors != "error" or (
+        schema.metadata is not None and b"embedding_functions" in schema.metadata
+    ):
+        data = await asyncio.to_thread(
+            _sanitize_data,
+            data,
+            schema,
+            metadata=schema.metadata,
+            on_bad_vectors=on_bad_vectors,
+            fill_value=fill_value,
+            allow_subschema=True,
+        )
+    _register_optional_converters()
+    # Converting an iterator peeks at its first item.  A synchronous query in
+    # that iterator schedules work on LOOP, so peeking on LOOP's own thread
+    # would deadlock waiting for itself.
+    return await asyncio.to_thread(to_scannable, data)
+
+
 def _sanitize_data(
     data: "DATA",
     target_schema: Optional[pa.Schema] = None,
@@ -802,9 +862,20 @@ def _cast_to_target_schema(
         )
         reordered_schema = pa.schema(fields, metadata=target_schema.metadata)
 
+    json_string_views = [
+        (index, field)
+        for index, (source, field) in enumerate(zip(reader.schema, reordered_schema))
+        if pa.types.is_string_view(source.type)
+        and pa.types.is_string(field.type)
+        and _field_extension_name(field) == "arrow.json"
+    ]
+
     def gen():
         for batch in reader:
             batch = _coerce_blob_write_columns(batch, reordered_schema)
+            for index, field in json_string_views:
+                column = _cast_json_string_view(batch.column(index))
+                batch = batch.set_column(index, field, column)
             # Table but not RecordBatch has cast.
             cast_batches = (
                 pa.Table.from_batches([batch]).cast(reordered_schema).to_batches()
@@ -1228,6 +1299,14 @@ def _arrow_json_storage_type(input_type: pa.DataType) -> Optional[pa.DataType]:
     return None
 
 
+def _cast_json_string_view(column: pa.Array) -> pa.Array:
+    try:
+        return column.cast(pa.string())
+    except pa.ArrowNotImplementedError:
+        # PyArrow 16 exposes StringView without a StringView-to-Utf8 cast.
+        return pa.array(column.to_pylist(), type=pa.string())
+
+
 def _align_field(field: pa.Field, target_field: pa.Field) -> pa.Field:
     if is_blob_v2_field(target_field):
         source_type = field.type
@@ -1269,7 +1348,8 @@ def _align_field(field: pa.Field, target_field: pa.Field) -> pa.Field:
     # casting the input to that storage type here merely relabels the raw JSON bytes as
     # JSONB. Lance must see arrow.json so it can perform the JSONB encoding.
     if _field_extension_name(target_field) == "lance.json":
-        if _field_extension_name(field) == "arrow.json":
+        input_extension = _field_extension_name(field)
+        if input_extension == "arrow.json":
             return field
         # Plain JSON text, which is what pyarrow infers for a column of `str`, only
         # needs the arrow.json label.
@@ -1284,6 +1364,11 @@ def _align_field(field: pa.Field, target_field: pa.Field) -> pa.Field:
             metadata = dict(target_field.metadata or {})
             metadata[b"ARROW:extension:name"] = b"arrow.json"
             return pa.field(field.name, json_storage, field.nullable, metadata)
+        if input_extension != "lance.json" and not pa.types.is_null(field.type):
+            raise ValueError(
+                f"Column '{field.name}' requires JSON text or an explicit JSON type, "
+                f"got {field.type}"
+            )
     if pa.types.is_struct(target_field.type):
         if pa.types.is_struct(field.type):
             new_type = pa.struct(
@@ -2659,6 +2744,20 @@ class Table(ABC):
         """
         raise NotImplementedError("add is not supported for this table type")
 
+    def begin_write(self, mode: AddMode = "append") -> StagedWrite:
+        """Start a staged append or overwrite on this writable table and branch.
+
+        Share the handle's [id][lancedb.table.StagedWrite.id] with worker
+        processes. They can reopen the same table and branch and stage their
+        inputs. After all worker calls finish, commit once to publish a version.
+        Enterprise requires a server with multipart write support.
+        """
+        raise NotImplementedError("staged writes are not supported for this table type")
+
+    def open_write(self, write_id: str) -> StagedWrite:
+        """Reopen a staged write on its original writable table and branch."""
+        raise NotImplementedError("staged writes are not supported for this table type")
+
     def merge_insert(self, on: Union[str, Iterable[str]]) -> LanceMergeInsertBuilder:
         """
         Returns a [`LanceMergeInsertBuilder`][lancedb.merge.LanceMergeInsertBuilder]
@@ -2727,7 +2826,7 @@ class Table(ABC):
     def search(
         self,
         query: Optional[
-            Union[VEC, str, "PIL.Image.Image", Tuple, FullTextQuery]
+            Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple, FullTextQuery]
         ] = None,
         vector_column_name: Optional[str] = None,
         query_type: QueryType = "auto",
@@ -2771,6 +2870,8 @@ class Table(ABC):
 
             - *default None*.
             Acceptable types are: list, np.ndarray, PIL.Image.Image
+            Use a path object with `query_type="vector"` when the embedding
+            function supports image files.
 
             - If None then the select/where/limit clauses are applied to filter
             the table
@@ -3076,6 +3177,44 @@ class Table(ABC):
         ``table.take_offsets(offsets, with_row_id=True)`` first and pass the
         resulting ``_rowid`` values.
         """
+
+    def take_blob_files(
+        self,
+        column: str,
+        offsets: Sequence[int],
+        *,
+        buffer_size: Optional[int] = None,
+    ) -> "list[Optional[BlobFile]]":
+        """Open seekable Blob files by zero-based position in the visible snapshot.
+
+        Files follow input order, and repeated offsets have independent cursors.
+        A NULL value returns ``None``. A valid empty value returns a file with
+        ``size() == 0``. A negative or out-of-range offset rejects the whole
+        batch. An empty sequence returns ``[]``.
+
+        Offsets refer to this snapshot's live rows. Their meaning can change
+        after deletions or compaction. Returned handles stay bound to the
+        selected snapshot, which must remain available until reads finish.
+
+        ``buffer_size`` controls sequential read-ahead in bytes (default 512 KiB).
+        Set it to 0 to disable read-ahead. Explicit range reads bypass the buffer.
+
+        Embedded supports Blob v1 and v2. Enterprise supports Blob V2 columns
+        on native tables and requires a gateway that verifies query snapshots.
+        Realtime/MemWAL tables are unsupported. When Enterprise direct Blob reads
+        are enabled, eligible ranges at or above the client's threshold may use
+        them. The client threshold defaults to 32 MiB.
+
+        ```python
+        for video in table.take_blob_files("video", [5, 1, 5], buffer_size=0):
+            if video is not None:
+                with video:
+                    header = video.read(4096)
+        ```
+        """
+        raise NotImplementedError(
+            "take_blob_files is not supported for this table type"
+        )
 
     @abstractmethod
     def open_blob_file(
@@ -4986,6 +5125,17 @@ class LanceTable(Table):
             self._table.fetch_blob_files(column, row_ids, buffer_size=buffer_size)
         )
 
+    def take_blob_files(
+        self,
+        column: str,
+        offsets: Sequence[int],
+        *,
+        buffer_size: Optional[int] = None,
+    ) -> "list[Optional[BlobFile]]":
+        return LOOP.run(
+            self._table.take_blob_files(column, offsets, buffer_size=buffer_size)
+        )
+
     def open_blob_file(
         self,
         descriptor: Union[dict, pa.StructScalar, None],
@@ -5974,6 +6124,12 @@ class LanceTable(Table):
             if owns:
                 progress.close()
 
+    def begin_write(self, mode: AddMode = "append") -> StagedWrite:
+        return StagedWrite(LOOP.run(self._table.begin_write(mode)))
+
+    def open_write(self, write_id: str) -> StagedWrite:
+        return StagedWrite(LOOP.run(self._table.open_write(write_id)))
+
     def merge(
         self,
         other_table: Union[LanceTable, DATA],
@@ -6057,7 +6213,9 @@ class LanceTable(Table):
     @overload
     def search(  # type: ignore
         self,
-        query: Optional[Union[VEC, str, "PIL.Image.Image", Tuple]] = None,
+        query: Optional[
+            Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple]
+        ] = None,
         vector_column_name: Optional[str] = None,
         query_type: Literal["vector"] = "vector",
         ordering_field_name: Optional[str] = None,
@@ -6111,7 +6269,7 @@ class LanceTable(Table):
     def search(
         self,
         query: Optional[
-            Union[VEC, str, "PIL.Image.Image", Tuple, FullTextQuery]
+            Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple, FullTextQuery]
         ] = None,
         vector_column_name: Optional[str] = None,
         query_type: QueryType = "auto",
@@ -6152,6 +6310,8 @@ class LanceTable(Table):
 
             - *default None*.
             Acceptable types are: list, np.ndarray, PIL.Image.Image
+            Use a path object with `query_type="vector"` when the embedding
+            function supports image files.
 
             - If None then the
             select/[where][lancedb.query.LanceQueryBuilder.where]/limit clauses
@@ -6434,6 +6594,19 @@ class LanceTable(Table):
         """
         return LOOP.run(self._table.update(values, where=where, updates_sql=values_sql))
 
+    def _uses_python_query_pushdown(self, query: Query) -> bool:
+        # Branch queries run locally: the server-side query protocol can't
+        # carry a branch yet.
+        # TODO: push down server-side once it can (with remote table support).
+        return (
+            _should_push_down_query_table(
+                self._namespace_client, self._pushdown_operations
+            )
+            and not self._route_pushdown_to_rust
+            and self.current_branch() is None
+            and not _requires_local_namespace_execution(query, self._table)
+        )
+
     def _execute_query(
         self,
         query: Query,
@@ -6441,17 +6614,7 @@ class LanceTable(Table):
         batch_size: Optional[int] = None,
         timeout: Optional[timedelta] = None,
     ) -> pa.RecordBatchReader:
-        # Branch queries run locally: the server-side query protocol can't
-        # carry a branch yet.
-        # TODO: push down server-side once it can (with remote table support).
-        if (
-            _should_push_down_query_table(
-                self._namespace_client, self._pushdown_operations
-            )
-            and not self._route_pushdown_to_rust
-            and self.current_branch() is None
-            and not _requires_local_namespace_execution(query, self._table)
-        ):
+        if self._uses_python_query_pushdown(query):
             from lancedb.namespace import _execute_server_side_query
 
             table_id = self._namespace_path + [self.name]
@@ -6498,14 +6661,7 @@ class LanceTable(Table):
         timeout: Optional[timedelta] = None,
     ) -> pa.Table:
         # Keep the Python namespace pushdown path, including its branch rule.
-        if (
-            _should_push_down_query_table(
-                self._namespace_client, self._pushdown_operations
-            )
-            and not self._route_pushdown_to_rust
-            and self.current_branch() is None
-            and not _requires_local_namespace_execution(query, self._table)
-        ):
+        if self._uses_python_query_pushdown(query):
             return self._execute_query(query, timeout=timeout).read_all()
 
         async_query = self._table._sync_query_to_async(query)
@@ -8601,50 +8757,9 @@ class AsyncTable:
 
         """
         schema = await self.schema()
-        data = _serialize_json_values(data, schema)
-        blob_table = _blob_input_to_arrow(data, schema)
-        if blob_table is not None:
-            data = blob_table
-        if on_bad_vectors is None:
-            on_bad_vectors = "error"
-        if fill_value is None:
-            fill_value = 0.0
-
-        # _sanitize_data is an old code path, but we will use it until the
-        # new code path is ready.
-        if mode == "overwrite":
-            # For overwrite, apply the same preprocessing as create_table
-            # so vector columns are inferred as FixedSizeList.
-            data, _ = await asyncio.to_thread(
-                sanitize_create_table,
-                data,
-                None,
-                on_bad_vectors=on_bad_vectors,
-                fill_value=fill_value,
-                overwrite_schema=schema,
-            )
-            if blob_v2_column_paths(schema):
-                # Plain bytes cannot be inferred as blob v2. Keep matching blob
-                # fields while allowing other columns to use the inferred schema.
-                target_schema = _preserve_blob_v2_fields(data.schema, schema)
-                data = _cast_to_target_schema(data, target_schema)
-        elif on_bad_vectors != "error" or (
-            schema.metadata is not None and b"embedding_functions" in schema.metadata
-        ):
-            data = await asyncio.to_thread(
-                _sanitize_data,
-                data,
-                schema,
-                metadata=schema.metadata,
-                on_bad_vectors=on_bad_vectors,
-                fill_value=fill_value,
-                allow_subschema=True,
-            )
-        _register_optional_converters()
-        # Converting an iterator peeks at its first item.  A synchronous query in
-        # that iterator schedules work on LOOP, so peeking on LOOP's own thread
-        # would deadlock waiting for itself.
-        data = await asyncio.to_thread(to_scannable, data)
+        data = await _prepare_add_data(
+            data, schema, mode or "append", on_bad_vectors, fill_value
+        )
         progress, owns = _normalize_progress(progress)
         try:
             return await self._inner.add(
@@ -8665,6 +8780,17 @@ class AsyncTable:
         finally:
             if owns:
                 progress.close()
+
+    async def begin_write(self, mode: AddMode = "append") -> AsyncStagedWrite:
+        """Start a staged append or overwrite.
+
+        See [Table.begin_write][lancedb.table.Table.begin_write].
+        """
+        return AsyncStagedWrite(await self._inner.begin_write(mode))
+
+    async def open_write(self, write_id: str) -> AsyncStagedWrite:
+        """Reopen a staged write on its original writable table and branch."""
+        return AsyncStagedWrite(await self._inner.open_write(write_id))
 
     def merge_insert(self, on: Union[str, Iterable[str]]) -> LanceMergeInsertBuilder:
         """
@@ -8793,7 +8919,7 @@ class AsyncTable:
     @overload
     async def search(
         self,
-        query: Union[VEC, str, "PIL.Image.Image", Tuple, FullTextQuery],
+        query: Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple, FullTextQuery],
         vector_column_name: Optional[str] = None,
         query_type: Literal["vector"] = ...,
         ordering_field_name: Optional[str] = None,
@@ -8805,7 +8931,7 @@ class AsyncTable:
     async def search(
         self,
         query: Optional[
-            Union[VEC, str, "PIL.Image.Image", Tuple, FullTextQuery]
+            Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple, FullTextQuery]
         ] = None,
         vector_column_name: Optional[str] = None,
         query_type: QueryType = "auto",
@@ -8827,6 +8953,8 @@ class AsyncTable:
 
             - *default None*.
             Acceptable types are: list, np.ndarray, PIL.Image.Image
+            Use a path object with `query_type="vector"` when the embedding
+            function supports image files.
 
             - If None then a plain [AsyncQuery][lancedb.query.AsyncQuery] is
             returned, equivalent to calling [query][lancedb.table.AsyncTable.query].
@@ -8879,7 +9007,9 @@ class AsyncTable:
         async def get_embedding_func(
             vector_column_name: Optional[str],
             query_type: QueryType,
-            query: Optional[Union[VEC, str, "PIL.Image.Image", Tuple, FullTextQuery]],
+            query: Optional[
+                Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple, FullTextQuery]
+            ],
         ) -> Tuple[str, EmbeddingFunctionConfig]:
             if isinstance(query, FullTextQuery):
                 query_type = "fts"
@@ -10515,6 +10645,24 @@ class AsyncTable:
         )
         return _wrap_blob_files(handles)
 
+    async def take_blob_files(
+        self,
+        column: str,
+        offsets: Sequence[int],
+        *,
+        buffer_size: Optional[int] = None,
+    ) -> "list[Optional[BlobFile]]":
+        """Open seekable Blob files by position in the visible snapshot.
+
+        See [Table.take_blob_files][lancedb.table.Table.take_blob_files]. Use
+        ``await file.aread()`` to read bytes asynchronously from a returned file.
+        """
+        buffer_size = _validate_blob_buffer_size(buffer_size)
+        handles = await self._inner.take_blob_files(
+            column, offsets, buffer_size=buffer_size
+        )
+        return _wrap_blob_files(handles)
+
     async def open_blob_file(
         self,
         descriptor: Union[dict, pa.StructScalar, None],
@@ -11142,6 +11290,134 @@ class Branches:
         # (LanceTable / RemoteTable) and connection context; `version` is the
         # explicit pin so a remote handle can restore branch+version on reopen.
         return self._parent._wrap_branch_handle(async_table, version)
+
+
+class StagedWrite:
+    """A resumable append or overwrite.
+
+    Created by [Table.begin_write][lancedb.table.Table.begin_write].
+    Share the ID with workers that can reopen the same table and branch.
+    Call [commit][lancedb.table.StagedWrite.commit] once the workers finish.
+    Dropping any handle leaves the write available to other processes.
+    """
+
+    def __init__(self, inner: AsyncStagedWrite):
+        self._async = inner
+
+    @property
+    def id(self) -> str:
+        """The ID to pass to [Table.open_write][lancedb.table.Table.open_write]."""
+        return self._async.id
+
+    def add(
+        self,
+        data: DATA,
+        *,
+        idempotency_key: Optional[str] = None,
+        on_bad_vectors: OnBadVectorsType = "error",
+        fill_value: float = 0.0,
+    ) -> None:
+        """Stage rows without publishing a version. Empty input is a no-op.
+
+        On LanceDB Enterprise, this method rejects non-empty overwrite input
+        with top-level schema metadata before uploading any parts. Field and
+        nested field metadata are supported.
+
+        Use a nonempty key for each worker task and reuse it for the same
+        data on retry. See [AsyncStagedWrite.add][lancedb.table.AsyncStagedWrite.add]
+        for Enterprise limits.
+        """
+        LOOP.run(
+            self._async.add(
+                data,
+                idempotency_key=idempotency_key,
+                on_bad_vectors=on_bad_vectors,
+                fill_value=fill_value,
+            )
+        )
+
+    def commit(self) -> AddResult:
+        """Publish one version and return its number in an AddResult.
+
+        A write with no staged rows fails. Inspect the table if a completion
+        error reports an unknown outcome.
+        """
+        return LOOP.run(self._async.commit())
+
+    def abort(self) -> None:
+        """Discard the staged write. Repeating an abort is safe."""
+        LOOP.run(self._async.abort())
+
+
+class AsyncStagedWrite:
+    """Async staged write.
+
+    Created by [AsyncTable.begin_write][lancedb.table.AsyncTable.begin_write].
+    """
+
+    def __init__(self, inner: NativeStagedWrite):
+        self._inner = inner
+
+    @property
+    def id(self) -> str:
+        """The opaque write ID.
+
+        Pass it to [AsyncTable.open_write][lancedb.table.AsyncTable.open_write].
+        """
+        return self._inner.id()
+
+    async def add(
+        self,
+        data: DATA,
+        *,
+        idempotency_key: Optional[str] = None,
+        on_bad_vectors: OnBadVectorsType = "error",
+        fill_value: float = 0.0,
+    ) -> None:
+        """Stage rows without publishing a version.
+
+        Uses the preprocessing in [AsyncTable.add][lancedb.table.AsyncTable.add].
+        Empty input is a no-op. A nonempty idempotency key lets you retry
+        one task with the same data, order, and batching. Enterprise also
+        requires consistent request byte limits across workers. If changed
+        input produces fewer Enterprise parts, the original trailing parts
+        remain staged.
+
+        On LanceDB Enterprise, this method rejects non-empty overwrite input
+        with top-level schema metadata before uploading any parts. Field and
+        nested field metadata are supported.
+        """
+        schema = await self._inner.input_schema()
+        if isinstance(data, (list, tuple)) and not data:
+            data = pa.Table.from_batches([], schema=schema)
+        elif isinstance(data, Iterator) and not isinstance(data, pa.RecordBatchReader):
+            end = object()
+            first = await asyncio.to_thread(next, data, end)
+            data = (
+                pa.Table.from_batches([], schema=schema)
+                if first is end
+                else chain((first,), data)
+            )
+        prepared = await _prepare_add_data(
+            data, schema, self._inner.mode(), on_bad_vectors, fill_value
+        )
+        try:
+            await self._inner.add(prepared, idempotency_key)
+        except RuntimeError as e:
+            if "Cast error" in str(e) or "Vector column contains NaN" in str(e):
+                raise ValueError(e)
+            raise
+
+    async def commit(self) -> AddResult:
+        """Publish the staged data as one table version.
+
+        See [StagedWrite.commit][lancedb.table.StagedWrite.commit].
+        """
+        return await self._inner.commit()
+
+    async def abort(self) -> None:
+        """Discard the staged write. Repeating an abort is safe."""
+        await self._inner.abort()
 
 
 class TableDelta:

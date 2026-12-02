@@ -2261,6 +2261,141 @@ mod lsm_tests {
     }
 
     #[tokio::test]
+    async fn lsm_merge_insert_validates_nested_json_before_writing() {
+        use arrow_array::{Array, ArrayRef, LargeBinaryArray, ListArray, NullArray, StructArray};
+        use arrow_buffer::OffsetBuffer;
+        use arrow_schema::FieldRef;
+        use lance_arrow::json::{JsonArray, json_field};
+
+        fn docs_batch(ids: Vec<i64>, fields: Vec<(FieldRef, ArrayRef)>) -> RecordBatch {
+            let docs = StructArray::from(fields);
+            let docs_item = Arc::new(Field::new_list_field(docs.data_type().clone(), true));
+            let offsets = OffsetBuffer::from_lengths(std::iter::repeat_n(1, ids.len()));
+            let docs = ListArray::new(docs_item, offsets, Arc::new(docs), None);
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("docs", docs.data_type().clone(), true),
+            ]));
+            RecordBatch::try_new(
+                schema,
+                vec![Arc::new(Int64Array::from(ids)), Arc::new(docs)],
+            )
+            .unwrap()
+        }
+
+        let jsonb = |values: &[Option<&str>]| -> ArrayRef {
+            Arc::new(
+                JsonArray::try_from_iter(values.iter().copied())
+                    .unwrap()
+                    .into_inner(),
+            )
+        };
+        let a = Arc::new(json_field("a", true));
+        let b = Arc::new(json_field("b", true));
+        let seed = docs_batch(
+            vec![1],
+            vec![
+                (a, jsonb(&[Some(r#"{"k":0}"#)])),
+                (b.clone(), jsonb(&[Some(r#"{"k":0}"#)])),
+            ],
+        );
+        let dir = tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let db = connect(uri).execute().await.unwrap();
+        let table = db.create_table("t", seed).execute().await.unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+
+        let a = Arc::new(Field::new("a", DataType::Utf8, true));
+        let source = docs_batch(
+            vec![1, 2],
+            vec![
+                (
+                    a.clone(),
+                    Arc::new(StringArray::from(vec![r#"{"k":9}"#, r#"{"k":10}"#])),
+                ),
+                (
+                    Arc::new(Field::new("b", DataType::LargeBinary, true)),
+                    Arc::new(LargeBinaryArray::from(vec![
+                        br#"{"k":9}"#.as_slice(),
+                        br#"{"k":10}"#.as_slice(),
+                    ])),
+                ),
+            ],
+        );
+        let reader = |batch: RecordBatch| -> Box<dyn RecordBatchReader + Send> {
+            let schema = batch.schema();
+            Box::new(RecordBatchIterator::new([Ok(batch)], schema))
+        };
+        let upsert = |table: &Table| {
+            let mut merge = table.merge_insert(&["id"]);
+            merge
+                .when_matched_update_all(None)
+                .when_not_matched_insert_all();
+            merge
+        };
+        let error = upsert(&table)
+            .execute(reader(source))
+            .await
+            .expect_err("an unmarked binary JSON leaf must be refused");
+        assert!(
+            matches!(&error, Error::InvalidInput { message } if message.contains("field 'b' requires JSON text")),
+            "{error}"
+        );
+
+        table.close_rte_writers().await.unwrap();
+        let reopened = connect(uri)
+            .execute()
+            .await
+            .unwrap()
+            .open_table("t")
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(
+            collect_ids(reopened.query().execute().await.unwrap()).await,
+            vec![1]
+        );
+        let original = reopened.query()
+            .only_if("json_extract(get_field(docs[1], 'a'), '$.k') = '0' AND json_extract(get_field(docs[1], 'b'), '$.k') = '0'")
+            .execute().await.unwrap();
+        assert_eq!(collect_ids(original).await, vec![1]);
+
+        let valid = docs_batch(
+            vec![1],
+            vec![
+                (a.clone(), Arc::new(StringArray::from(vec![r#"{"k":9}"#]))),
+                (b, jsonb(&[Some(r#"{"k":8}"#)])),
+            ],
+        );
+        let null = docs_batch(
+            vec![2],
+            vec![
+                (a, Arc::new(StringArray::from(vec![r#"{"k":10}"#]))),
+                (
+                    Arc::new(Field::new("b", DataType::Null, true)),
+                    Arc::new(NullArray::new(1)),
+                ),
+            ],
+        );
+        for batch in [valid, null] {
+            let result = upsert(&reopened).execute(reader(batch)).await.unwrap();
+            assert_eq!(result.num_rows, 1);
+            assert_eq!(result.version, 0);
+        }
+        reopened.close_rte_writers().await.unwrap();
+        let reopened = db.open_table("t").execute().await.unwrap();
+        let mixed = reopened.query()
+            .only_if("json_extract(get_field(docs[1], 'a'), '$.k') = '9' AND json_extract(get_field(docs[1], 'b'), '$.k') = '8'")
+            .execute().await.unwrap();
+        assert_eq!(collect_ids(mixed).await, vec![1]);
+        let with_null = reopened.query()
+            .only_if("get_field(docs[1], 'b') IS NULL AND json_extract(get_field(docs[1], 'a'), '$.k') = '10'")
+            .execute().await.unwrap();
+        assert_eq!(collect_ids(with_null).await, vec![2]);
+    }
+
+    #[tokio::test]
     async fn lsm_merge_insert_identity() {
         let dir = tempdir().unwrap();
         let conn = connect(dir.path().to_str().unwrap())

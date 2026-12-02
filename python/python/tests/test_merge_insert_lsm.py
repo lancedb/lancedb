@@ -88,6 +88,110 @@ def test_lsm_merge_insert_unsharded(tmp_path):
     assert result.num_rows == 4
 
 
+@pytest.fixture
+def json_rte_table(tmp_path):
+    db = lancedb.connect(tmp_path, read_consistency_interval=timedelta(seconds=0))
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), nullable=False),
+            pa.field("j", pa.string(), metadata={"ARROW:extension:name": "arrow.json"}),
+        ]
+    )
+    table = db.create_table(
+        "json_rte", pa.Table.from_pylist([{"id": 1, "j": '{"k": 1}'}], schema=schema)
+    )
+    table.set_unenforced_primary_key("id")
+    table.enable_rte(RTEWriteSpec.unsharded())
+    return table
+
+
+@pytest.mark.parametrize(
+    "source_type",
+    [
+        pytest.param(pa.string(), id="utf8"),
+        pytest.param(pa.large_string(), id="large-utf8"),
+        pytest.param(pa.string_view(), id="utf8-view"),
+        pytest.param(
+            pa.json_() if hasattr(pa, "json_") else None,
+            marks=pytest.mark.skipif(
+                not hasattr(pa, "json_"), reason="requires PyArrow JSON type"
+            ),
+            id="arrow-json",
+        ),
+    ],
+)
+def test_rte_merge_insert_encodes_json(tmp_path, json_rte_table, source_type):
+    values = ['{"k": 9}', '{"k": 2}', None]
+    if isinstance(source_type, pa.ExtensionType):
+        json_column = pa.ExtensionArray.from_storage(
+            source_type, pa.array(values, type=source_type.storage_type)
+        )
+    else:
+        json_column = pa.array(values, type=source_type)
+    source = pa.table({"id": [1, 2, 3], "j": json_column})
+
+    result = (
+        json_rte_table.merge_insert("id")
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .execute(source)
+    )
+    assert result.num_rows == 3
+    assert result.version == 0
+
+    json_rte_table.close_rte_writers()
+    reopened = lancedb.connect(tmp_path).open_table("json_rte")
+    assert reopened.search().to_arrow().sort_by("id").to_pylist() == [
+        {"id": 1, "j": '{"k":9}'},
+        {"id": 2, "j": '{"k":2}'},
+        {"id": 3, "j": None},
+    ]
+    matched_ids = (
+        reopened.search()
+        .where("json_extract(j, '$.k') IN ('9', '2')")
+        .select(["id"])
+        .to_arrow()
+    )
+    assert sorted(matched_ids["id"].to_pylist()) == [1, 2]
+
+
+@pytest.mark.parametrize("binary_type", [pa.binary(), pa.large_binary()])
+def test_rte_merge_insert_rejects_unmarked_json_bytes(
+    tmp_path, json_rte_table, binary_type
+):
+    source = pa.table(
+        {"id": [1, 2], "j": pa.array([b'{"k": 9}', b'{"k": 2}'], type=binary_type)}
+    )
+    with pytest.raises(
+        ValueError, match="Column 'j' requires JSON text or an explicit JSON type"
+    ):
+        (
+            json_rte_table.merge_insert("id")
+            .when_matched_update_all()
+            .when_not_matched_insert_all()
+            .execute(source)
+        )
+
+    json_rte_table.close_rte_writers()
+    reopened = lancedb.connect(tmp_path).open_table("json_rte")
+    assert reopened.search().to_list() == [{"id": 1, "j": '{"k":1}'}]
+
+
+def test_rte_merge_insert_rejects_invalid_json_before_writing(tmp_path, json_rte_table):
+    source = pa.table({"id": [1, 2], "j": ['{"k": 9}', "invalid JSON"]})
+    with pytest.raises(RuntimeError, match="Failed to encode JSON in field 'j'"):
+        (
+            json_rte_table.merge_insert("id")
+            .when_matched_update_all()
+            .when_not_matched_insert_all()
+            .execute(source.to_reader(max_chunksize=1))
+        )
+
+    json_rte_table.close_rte_writers()
+    reopened = lancedb.connect(tmp_path).open_table("json_rte")
+    assert reopened.search().to_list() == [{"id": 1, "j": '{"k":1}'}]
+
+
 def test_lsm_merge_insert_identity(tmp_path):
     db = lancedb.connect(tmp_path, read_consistency_interval=timedelta(seconds=0))
     table = db.create_table("t", _region_reader([(1, "us"), (2, "us")]))

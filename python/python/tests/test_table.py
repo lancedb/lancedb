@@ -5033,6 +5033,100 @@ def _json_arrow_table(schema, rows):
 
 
 @pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+def test_overwrite_json_column_uses_arrow_input_schema(tmp_db: DBConnection):
+    schema = pa.schema([pa.field("id", pa.string()), pa.field("j", pa.json_())])
+    table = tmp_db.create_table("t", _json_arrow_table(schema, [("a", '{"k": 1}')]))
+
+    plain = pa.table({"id": ["b", "c"], "j": ["plain text", '{"k": 2}']})
+    table.add(plain, mode="overwrite")
+    table = tmp_db.open_table("t")
+    assert table.schema.field("j").equals(plain.schema.field("j"), check_metadata=True)
+    assert table.search().to_arrow().sort_by("id").to_pylist() == plain.to_pylist()
+
+    table.add(_json_arrow_table(schema, [("d", '{"k": 3}')]), mode="overwrite")
+    table = tmp_db.open_table("t")
+    json_field = table.schema.field("j")
+    assert json_field.type == pa.large_binary()
+    assert (json_field.metadata or {}).get(b"ARROW:extension:name") == b"lance.json"
+    assert table.search().where("json_extract(j, '$.k') = '3'").to_list() == [
+        {"id": "d", "j": '{"k":3}'}
+    ]
+
+
+@pytest.mark.parametrize("operation", ["merge_insert", "sanitized_append"])
+def test_json_write_rejects_unmarked_binary(tmp_db: DBConnection, operation):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("j", pa.string(), metadata={"ARROW:extension:name": "arrow.json"}),
+        ]
+    )
+    table = tmp_db.create_table(
+        "t", pa.Table.from_pylist([{"id": 1, "j": '{"k": 1}'}], schema=schema)
+    )
+    source = pa.table(
+        {
+            "id": [1, 2],
+            "j": pa.array([b'{"k": 9}', b'{"k": 2}'], type=pa.large_binary()),
+        }
+    )
+
+    with pytest.raises(
+        ValueError, match="Column 'j' requires JSON text or an explicit JSON type"
+    ):
+        if operation == "merge_insert":
+            (
+                table.merge_insert("id")
+                .when_matched_update_all()
+                .when_not_matched_insert_all()
+                .execute(source)
+            )
+        else:
+            table.add(source, on_bad_vectors="fill")
+
+    assert tmp_db.open_table("t").search().to_list() == [{"id": 1, "j": '{"k":1}'}]
+
+
+@pytest.mark.parametrize("operation", ["sanitized_append", "merge_insert"])
+def test_json_write_with_legacy_string_view(tmp_db: DBConnection, operation):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("j", pa.string(), metadata={"ARROW:extension:name": "arrow.json"}),
+        ]
+    )
+    table = tmp_db.create_table("t", schema=schema)
+    if operation == "merge_insert":
+        table.add([{"id": 1, "j": '{"k": 0}'}])
+
+    source = pa.table(
+        {
+            "id": [1, 2, 3],
+            "j": pa.array(['{"k": 9}', '{   "k": 2   }', None], type=pa.string_view()),
+        }
+    ).to_reader(max_chunksize=1)
+
+    if operation == "merge_insert":
+        (
+            table.merge_insert("id")
+            .when_matched_update_all()
+            .when_not_matched_insert_all()
+            .execute(source)
+        )
+    else:
+        table.add(source, on_bad_vectors="fill")
+
+    reopened = tmp_db.open_table("t")
+    assert reopened.search().to_arrow().sort_by("id").to_pylist() == [
+        {"id": 1, "j": '{"k":9}'},
+        {"id": 2, "j": '{"k":2}'},
+        {"id": 3, "j": None},
+    ]
+    matches = reopened.search().where("json_extract(j, '$.k') IN ('9', '2')").to_list()
+    assert sorted(row["id"] for row in matches) == [1, 2]
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
 @pytest.mark.asyncio
 async def test_merge_insert_encodes_json(mem_db_async: AsyncConnection):
     schema = pa.schema([pa.field("id", pa.string()), pa.field("j", pa.json_())])

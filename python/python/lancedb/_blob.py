@@ -96,7 +96,7 @@ def _normalize_blob_descriptor(value):
 
 
 class BlobFile(io.RawIOBase):
-    """Seekable lazy handle from :meth:`~lancedb.table.Table.fetch_blob_files`.
+    """Seekable lazy handle for one blob value.
 
     Bytes load on ``read``, ``read1``, ``read_range``, or ``read_ranges``, not
     when the handle is opened. Range reads leave the cursor unchanged. Use

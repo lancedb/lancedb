@@ -6,6 +6,7 @@ import json
 import os
 import pickle
 import threading
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import List, Optional, Union
 from unittest.mock import MagicMock, patch
@@ -1301,6 +1302,121 @@ def test_open_clip_opens_percent_encoded_file_uri(tmp_path):
 
     with OpenClipEmbeddings._to_pil(None, image_path.as_uri()) as image:
         assert image.size == (4, 4)
+
+
+def test_open_clip_preserves_image_inputs(tmp_path, monkeypatch):
+    Image = pytest.importorskip("PIL.Image")
+    from lancedb.embeddings import open_clip
+
+    image_path = tmp_path / "image #1%.png"
+    Image.new("RGB", (4, 4)).save(image_path)
+    encoded = image_path.read_bytes()
+    url = "https://example.org/image.png"
+    retrieve = MagicMock(return_value=encoded)
+    monkeypatch.setattr(open_clip, "url_retrieve", retrieve)
+
+    for source in (str(image_path), image_path, encoded, url):
+        with open_clip.OpenClipEmbeddings._to_pil(None, source) as image:
+            assert image.size == (4, 4)
+    retrieve.assert_called_once_with(url)
+
+
+@pytest.fixture
+def open_clip_image_table(tmp_path, monkeypatch):
+    Image = pytest.importorskip("PIL.Image")
+    from lancedb.embeddings import open_clip
+
+    image_path = tmp_path / "frame #1%.png"
+    Image.new("RGB", (4, 4), "red").save(image_path)
+
+    def preprocess(image):
+        assert image.getpixel((0, 0)) == (255, 0, 0)
+        return SimpleNamespace(unsqueeze=lambda _: np.array([1.0, 0.0]))
+
+    preprocess_image = MagicMock(side_effect=preprocess)
+    backend = MagicMock()
+    backend.create_model_and_transforms.return_value = (
+        MagicMock(),
+        None,
+        preprocess_image,
+    )
+    modules = {
+        "open_clip": backend,
+        "torch": SimpleNamespace(no_grad=nullcontext),
+        "PIL.Image": Image,
+    }
+    monkeypatch.setattr(
+        open_clip, "attempt_import_or_raise", lambda name, *_: modules[name]
+    )
+    text_encoder = MagicMock(return_value=np.array([0.0, 1.0]))
+    monkeypatch.setattr(
+        open_clip.OpenClipEmbeddings, "generate_text_embeddings", text_encoder
+    )
+    monkeypatch.setattr(
+        open_clip.OpenClipEmbeddings,
+        "_encode_and_normalize_image",
+        lambda _, tensor: tensor,
+    )
+    embedder = get_registry().get("open-clip").create(max_retries=0)
+
+    class Frames(LanceModel):
+        image_path: str = embedder.SourceField()
+        vector: Vector(embedder.ndims()) = embedder.VectorField()
+
+    text_encoder.reset_mock()
+    return Frames, image_path, text_encoder, preprocess_image
+
+
+def test_open_clip_image_path_search(tmp_path, open_clip_image_table):
+    from PIL import Image
+
+    schema, image_path, text_encoder, preprocess_image = open_clip_image_table
+    db = lancedb.connect(tmp_path / "db")
+    table = db.create_table("frames", schema=schema)
+    table.add([{"image_path": str(image_path)}])
+    table = db.open_table("frames")
+    assert table.to_arrow()["vector"].to_pylist() == [[1.0, 0.0]]
+
+    with Image.open(image_path) as image:
+        for query in (str(image_path), image, image_path):
+            result = table.search(query, query_type="vector").limit(1).to_list()
+            assert result[0]["image_path"] == str(image_path)
+        assert image.getpixel((0, 0)) == (255, 0, 0)
+
+    text_encoder.assert_called_once_with(str(image_path))
+    assert preprocess_image.call_count == 3  # ingestion, PIL query, path query
+
+    corrupt_path = tmp_path / "corrupt.png"
+    corrupt_path.write_bytes(b"invalid image")
+    for path, error in (
+        (tmp_path / "missing.png", FileNotFoundError),
+        (corrupt_path, Image.UnidentifiedImageError),
+    ):
+        with pytest.raises(Exception, match=r"Maximum number of retries") as exc:
+            table.search(path, query_type="vector")
+        assert isinstance(exc.value.__cause__, error)
+    text_encoder.assert_called_once_with(str(image_path))
+
+
+@pytest.mark.asyncio
+async def test_async_open_clip_image_path_search(tmp_path, open_clip_image_table):
+    from PIL import Image
+
+    schema, image_path, text_encoder, preprocess_image = open_clip_image_table
+    db = await lancedb.connect_async(tmp_path / "db")
+    table = await db.create_table("frames", schema=schema)
+    await table.add([{"image_path": str(image_path)}])
+    table = await db.open_table("frames")
+    assert (await table.to_arrow())["vector"].to_pylist() == [[1.0, 0.0]]
+
+    with Image.open(image_path) as image:
+        for query in (str(image_path), image, image_path):
+            search = await table.search(query, query_type="vector")
+            result = await search.limit(1).to_list()
+            assert result[0]["image_path"] == str(image_path)
+
+    text_encoder.assert_called_once_with(str(image_path))
+    assert preprocess_image.call_count == 3  # ingestion, PIL query, path query
 
 
 def test_open_clip_model_in_eval_mode():

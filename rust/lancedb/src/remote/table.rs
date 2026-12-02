@@ -11,6 +11,8 @@ mod prewarm;
 mod profile_tests;
 mod receipt;
 #[cfg(test)]
+mod staged_write_tests;
+#[cfg(test)]
 mod write_tests;
 
 use self::insert::{RemoteWriteExec, WriteOp};
@@ -66,8 +68,8 @@ use crate::{
     index::{AutoIndex, Index, IndexBuilder, IndexConfig},
     query::{AnalyzePlanDistributedMetrics, QueryExecutionOptions},
     table::{
-        AddDataBuilder, BaseTable, OptimizeAction, OptimizeStats, TableDefinition, UpdateBuilder,
-        merge::MergeInsertBuilder,
+        AddDataBuilder, AddDataMode, BaseTable, OptimizeAction, OptimizeStats, StagedWriteId,
+        TableDefinition, UpdateBuilder, merge::MergeInsertBuilder,
     },
 };
 #[cfg(test)]
@@ -82,7 +84,7 @@ use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion_physical_plan::{ExecutionPlan, RecordBatchStream, SendableRecordBatchStream};
 use futures::{StreamExt, TryStreamExt};
 use http::header::{ACCEPT, CONTENT_TYPE};
-use http::{HeaderName, StatusCode};
+use http::{HeaderMap, HeaderName, StatusCode};
 use lance::arrow::json::{JsonDataType, JsonSchema};
 use lance::dataset::refs::TagContents;
 use lance::dataset::scanner::DatasetRecordBatchStream;
@@ -145,6 +147,20 @@ fn check_query_snapshot_response(
 }
 
 const QUERY_VERSION_HEADER: HeaderName = HeaderName::from_static("x-lancedb-query-version");
+
+fn query_response_snapshot(headers: &HeaderMap) -> (Option<u64>, Option<&str>) {
+    let version = headers
+        .get(&QUERY_VERSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|version| *version > 0);
+    let identity = headers
+        .get(QUERY_SNAPSHOT_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| valid_query_snapshot_identity(value));
+    (version, identity)
+}
+
 /// Asks for stream framing, which is decoded as it arrives. Servers that do not
 /// stream query results ignore this and answer with file framing.
 const QUERY_ACCEPT: &str =
@@ -1245,14 +1261,20 @@ impl<S: HttpSend> RemoteTable<S> {
         .await
     }
 
-    async fn schema_read_snapshot(&self, read_snapshot: ReadSnapshot) -> Result<SchemaRef> {
+    fn cached_schema_read_snapshot(&self, read_snapshot: ReadSnapshot) -> Option<SchemaRef> {
         if read_snapshot.freshness.is_current(&self.freshness)
             && let Some(schema) = self.schema_cache.try_get()
             && read_snapshot.freshness.is_current(&self.freshness)
         {
-            return Ok(schema);
+            return Some(schema);
         }
+        None
+    }
 
+    async fn describe_schema_read_snapshot(
+        &self,
+        read_snapshot: ReadSnapshot,
+    ) -> Result<SchemaRef> {
         let description = self.describe_read_snapshot(read_snapshot).await?;
         schema_from_description(description.schema)
     }
@@ -1498,19 +1520,8 @@ impl<S: HttpSend> RemoteTable<S> {
 
         // Legacy version headers are freshness watermarks, not proof that the
         // query and a later Blob read use the same immutable dataset.
-        let query_version = response
-            .headers()
-            .get(&QUERY_VERSION_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-            .filter(|version| *version > 0);
-
-        let query_identity = response
-            .headers()
-            .get(QUERY_SNAPSHOT_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .filter(|value| valid_query_snapshot_identity(value))
-            .map(str::to_owned);
+        let (query_version, query_identity) = query_response_snapshot(response.headers());
+        let query_identity = query_identity.map(str::to_owned);
 
         let stream = match framing {
             ArrowIpcFraming::Stream => {
@@ -1809,6 +1820,29 @@ impl<S: HttpSend> RemoteTable<S> {
         };
 
         Ok(bodies)
+    }
+
+    async fn check_staged_write_available(&self) -> Result<()> {
+        self.check_mutable().await?;
+        if !self.server_version.support_multipart_write() {
+            return Err(Error::NotSupported {
+                message: "staged writes require multipart write support on LanceDB Enterprise"
+                    .into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn staged_write_scope(&self) -> uuid::Uuid {
+        let address = serde_json::json!([
+            self.client.host(),
+            self.db_name,
+            self.client.database_prefix,
+            self.namespace,
+            self.name,
+            self.branch,
+        ]);
+        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, address.to_string().as_bytes())
     }
 
     async fn create_multipart_write(&self, retries: Option<u8>) -> Result<String> {
@@ -2487,6 +2521,36 @@ impl std::error::Error for UnknownWriteOutcome {
     }
 }
 
+fn multipart_outcome_error(upload_id: &str, err: Error) -> Error {
+    let (request_id, status_code) = match &err {
+        Error::Http {
+            request_id,
+            status_code,
+            ..
+        }
+        | Error::Retry {
+            request_id,
+            status_code,
+            ..
+        } => (request_id.clone(), *status_code),
+        _ => return err,
+    };
+    if status_code.is_some_and(|status| !status.is_server_error()) {
+        return err;
+    }
+    log::warn!(
+        "Multipart write {upload_id} completion failed; commit outcome may be unknown: {err}. Check the table before retrying."
+    );
+    Error::Http {
+        request_id,
+        status_code,
+        source: Box::new(UnknownWriteOutcome {
+            upload_id: upload_id.to_owned(),
+            source: err,
+        }),
+    }
+}
+
 impl<S: HttpSend + 'static> RemoteTable<S> {
     fn is_retryable_write_error(&self, err: &Error) -> bool {
         // Transaction conflicts and explicit rate limits reject the write.
@@ -2628,17 +2692,10 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
         let result = match self.complete_multipart_write(&upload_id).await {
             Ok(result) => result,
             Err(err) => {
-                let (request_id, status_code) = match &err {
-                    Error::Http {
-                        request_id,
-                        status_code,
-                        ..
+                let status_code = match &err {
+                    Error::Http { status_code, .. } | Error::Retry { status_code, .. } => {
+                        *status_code
                     }
-                    | Error::Retry {
-                        request_id,
-                        status_code,
-                        ..
-                    } => (request_id.clone(), *status_code),
                     _ => return Err(err),
                 };
                 // These responses positively reject the commit. Cleanup remains
@@ -2658,22 +2715,7 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
                     }
                     return Err(err);
                 }
-                if status_code.is_some_and(|status| !status.is_server_error()) {
-                    return Err(err);
-                }
-                log::warn!(
-                    "Multipart write {} completion failed; commit outcome may be unknown: {}. Check the table before retrying.",
-                    upload_id,
-                    err
-                );
-                return Err(Error::Http {
-                    request_id,
-                    status_code,
-                    source: Box::new(UnknownWriteOutcome {
-                        upload_id,
-                        source: err,
-                    }),
-                });
+                return Err(multipart_outcome_error(&upload_id, err));
             }
         };
         if output.overwrite {
@@ -2813,17 +2855,16 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
 
     /// Parse the response from `/index/list/` into `IndexConfig` entries.
     ///
-    /// When the server returns `index_type` inline, all enriched fields are
-    /// used directly and no further requests are made. When `index_type` is
-    /// absent (legacy servers), a `/index/{name}/stats/` call is made for each
+    /// When the server returns `index_type` inline, no stats calls are needed.
+    /// For legacy responses, a `/index/{name}/stats/` call is made for each
     /// addressable index to retrieve the type. Unsafe legacy names are omitted
     /// because their type cannot be retrieved without changing the URL route.
     async fn parse_index_list_response(
         &self,
         body: &str,
         request_id: &str,
-        schema: &SchemaRef,
         read_snapshot: ReadSnapshot,
+        list_read_version: Option<u64>,
     ) -> Result<Vec<IndexConfig>> {
         use crate::index::IndexType;
 
@@ -2851,7 +2892,7 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
             type_url: Option<String>,
         }
 
-        let response: ListIndicesResponse =
+        let mut response: ListIndicesResponse =
             serde_json::from_str(body).map_err(|err| Error::Http {
                 source: format!(
                     "Failed to parse list_indices response: {}, body: {}",
@@ -2862,22 +2903,69 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
                 status_code: None,
             })?;
 
-        let mut futures = Vec::with_capacity(response.indexes.len());
-        for entry in response.indexes {
-            if entry.index_type.is_none() && encode_index_name(&entry.index_name).is_err() {
-                // Legacy entries need a stats request to determine their type.
-                // Skip unaddressable names without failing the entire listing.
-                continue;
-            }
-            let columns = entry
-                .columns
+        // Legacy entries need an addressable name to look up their type.
+        response.indexes.retain(|entry| {
+            entry.index_type.is_some() || encode_index_name(&entry.index_name).is_ok()
+        });
+        let resolve_columns = |schema: &SchemaRef| {
+            response
+                .indexes
                 .iter()
-                .map(|column| {
-                    resolve_arrow_field_path(schema, column)
-                        .map(|(canonical_column, _)| canonical_column)
+                .map(|entry| {
+                    entry
+                        .columns
+                        .iter()
+                        .map(|column| {
+                            resolve_arrow_field_path(schema, column)
+                                .map(|(canonical_column, _)| canonical_column)
+                        })
+                        .collect::<Result<Vec<_>>>()
                 })
-                .collect::<Result<Vec<_>>>()?;
+                .collect::<Result<Vec<_>>>()
+        };
 
+        let columns_match_wire_paths = |columns: &[Vec<String>]| {
+            use lance_core::datatypes::parse_field_path;
+
+            response
+                .indexes
+                .iter()
+                .zip(columns)
+                .all(|(entry, columns)| {
+                    entry.columns.iter().zip(columns).all(|(wire, resolved)| {
+                        wire == resolved
+                            || parse_field_path(wire)
+                                .ok()
+                                .zip(parse_field_path(resolved).ok())
+                                .is_some_and(|(wire, resolved)| wire == resolved)
+                    })
+                })
+        };
+        let cached = self
+            .cached_schema_read_snapshot(read_snapshot)
+            .map(|schema| resolve_columns(&schema).map(|columns| (schema, columns)));
+        let (schema, columns) = match cached {
+            Some(Ok((schema, columns))) if columns_match_wire_paths(&columns) => (schema, columns),
+            Some(Err(error)) if !matches!(error, Error::Schema { .. }) => return Err(error),
+            _ => {
+                // A cached schema can miss a new column or resolve it to a different
+                // column by case. Keep the original selector and use the list response
+                // version as a lower bound for latest reads.
+                let mut schema_snapshot = read_snapshot;
+                if schema_snapshot.version.is_none() {
+                    schema_snapshot.freshness.min_read_version = schema_snapshot
+                        .freshness
+                        .min_read_version
+                        .max(list_read_version);
+                }
+                let schema = self.describe_schema_read_snapshot(schema_snapshot).await?;
+                let columns = resolve_columns(&schema)?;
+                (schema, columns)
+            }
+        };
+
+        let mut futures = Vec::with_capacity(response.indexes.len());
+        for (entry, columns) in response.indexes.into_iter().zip(columns) {
             let future = async move {
                 if let Some(index_type) = entry.index_type {
                     // Enriched response: all fields available, no stats call needed.
@@ -3646,6 +3734,78 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             status_code: None,
         })
     }
+    async fn begin_staged_write(&self, mode: AddDataMode) -> Result<StagedWriteId> {
+        self.check_staged_write_available().await?;
+        let upload = self.create_multipart_write(None).await?;
+        let upload = uuid::Uuid::parse_str(&upload).map_err(|error| Error::Runtime {
+            message: format!("invalid upload ID returned by LanceDB Enterprise: {error}"),
+        })?;
+        Ok(StagedWriteId {
+            upload,
+            mode,
+            enterprise_scope: Some(self.staged_write_scope()),
+        })
+    }
+
+    async fn open_staged_write(&self, id: &StagedWriteId) -> Result<()> {
+        self.check_staged_write_available().await?;
+        id.validate_scope(Some(self.staged_write_scope()))
+    }
+
+    async fn staged_write_schema(&self, id: &StagedWriteId) -> Result<SchemaRef> {
+        self.open_staged_write(id).await?;
+        self.schema().await
+    }
+
+    async fn stage_add(
+        &self,
+        id: &StagedWriteId,
+        add: AddDataBuilder,
+        key: uuid::Uuid,
+    ) -> Result<()> {
+        self.open_staged_write(id).await?;
+        if add.data.num_rows() == Some(0) {
+            return Ok(());
+        }
+        let table_schema = self.schema().await?;
+        crate::table::computed_columns::ensure_supported_function_metadata(&table_schema)?;
+        let table_def = TableDefinition::try_from_rich_schema(table_schema.clone())?;
+        let output = add.into_plan(&table_schema, &table_def)?;
+        let result = self.send_staged_parts(id.upload, output, key).await;
+        if let Err(error) = &result {
+            self.handle_error_invalidation(error);
+        }
+        result
+    }
+
+    async fn commit_staged_write(&self, id: &StagedWriteId) -> Result<AddResult> {
+        self.open_staged_write(id).await?;
+        let upload_id = id.upload.to_string();
+        let freshness = self.snapshot_freshness_headers();
+        // Completion is sent once. In particular, a timeout or 5xx can occur
+        // after the manifest was published. Only the caller can reconcile it.
+        let result = self
+            .complete_multipart_write(&upload_id)
+            .await
+            .map_err(|error| multipart_outcome_error(&upload_id, error));
+        if matches!(id.mode, AddDataMode::Overwrite)
+            && (result.is_ok()
+                || matches!(&result, Err(Error::Http { source, .. })
+                    if source.downcast_ref::<UnknownWriteOutcome>().is_some()))
+        {
+            self.invalidate_schema_cache();
+        }
+        let result = result?;
+        self.track_write_version(freshness, result.version);
+        Ok(result)
+    }
+
+    async fn abort_staged_write(&self, id: &StagedWriteId) -> Result<()> {
+        self.open_staged_write(id).await?;
+        self.abort_multipart_write(&id.upload.to_string(), None)
+            .await
+    }
+
     async fn add(&self, mut add: AddDataBuilder) -> Result<AddResult> {
         self.check_mutable().await?;
         ensure_remote_add_supports_write_params(add.write_options.lance_write_params.as_ref())?;
@@ -3820,6 +3980,14 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         row_ids: &[u64],
     ) -> Result<Vec<Option<BlobFile>>> {
         self.fetch_blob_files_impl(column, row_ids).await
+    }
+
+    async fn take_blob_files(
+        &self,
+        column: &str,
+        offsets: &[u64],
+    ) -> Result<Vec<Option<BlobFile>>> {
+        self.take_blob_files_impl(column, offsets).await
     }
 
     async fn open_blob_file(&self, descriptor: &crate::blob::BlobDescriptor) -> Result<BlobFile> {
@@ -5061,10 +5229,15 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             .send_with_freshness(request, true, read_snapshot.freshness)
             .await?;
         let response = self.check_table_response(&request_id, response).await?;
+        let list_read_version = response
+            .headers()
+            .get(&VERSION_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|version| *version > 0);
         let body = response.text().await.err_to_http(request_id.clone())?;
-        let schema = self.schema_read_snapshot(read_snapshot).await?;
 
-        self.parse_index_list_response(&body, &request_id, &schema, read_snapshot)
+        self.parse_index_list_response(&body, &request_id, read_snapshot, list_read_version)
             .await
     }
 
@@ -10684,6 +10857,99 @@ mod tests {
     #[case::legacy(false)]
     #[case::enriched(true)]
     #[tokio::test]
+    async fn test_list_indices_with_stale_schema(
+        #[case] enriched: bool,
+        #[values("i", "W")] new_column: &'static str,
+    ) {
+        let old_schema = Schema::new(vec![Field::new("w", DataType::Int32, false)]);
+        let initial_description = describe_response(&old_schema);
+        let new_schema = Schema::new(vec![
+            Field::new("w", DataType::Int32, false),
+            Field::new(new_column, DataType::Int64, true),
+        ]);
+        let updated_description = describe_response(&new_schema);
+        let updated = Arc::new(AtomicBool::new(false));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let table = RemoteTable::new_mock_with_consistency_interval(
+            "my_table".into(),
+            {
+                let updated = updated.clone();
+                let requests = requests.clone();
+                move |request| {
+                    let path = request.url().path();
+                    requests.lock().unwrap().push(path.to_string());
+                    assert!(request.headers().contains_key(MIN_TIMESTAMP_HEADER));
+                    let updated = updated.load(AtomicOrdering::Relaxed);
+                    let mut response = http::Response::builder().status(200);
+                    let body = match path {
+                        "/v1/table/my_table/describe/" => {
+                            assert!(updated, "warm index listing must not describe the table");
+                            let expected_version = if enriched { "3" } else { "1" };
+                            assert_eq!(
+                                request.headers()[MIN_READ_VERSION_HEADER],
+                                expected_version
+                            );
+                            json!({"version": 3, "schema": JsonSchema::try_from(&new_schema).unwrap()})
+                        }
+                        "/v1/table/my_table/index/list/" => {
+                            let index = |name, column| {
+                                let mut entry = json!({"index_name": name, "columns": [column]});
+                                if enriched {
+                                    entry["index_type"] = json!("BTREE");
+                                }
+                                entry
+                            };
+                            let mut indexes = vec![index("w_idx", "`w`")];
+                            if updated {
+                                indexes.push(index("i_idx", new_column));
+                                if enriched {
+                                    response = response.header(VERSION_HEADER, "3");
+                                }
+                            }
+                            json!({"indexes": indexes})
+                        }
+                        "/v1/table/my_table/index/w_idx/stats/"
+                        | "/v1/table/my_table/index/i_idx/stats/"
+                            if !enriched =>
+                        {
+                            json!({"index_type": "BTREE", "num_indexed_rows": 1, "num_unindexed_rows": 0})
+                        }
+                        _ => panic!("unexpected request: {path}"),
+                    };
+                    response.body(body.to_string()).unwrap()
+                }
+            },
+            Some(Duration::ZERO),
+        );
+
+        table.seed_schema(&initial_description);
+        assert_eq!(table.list_indices().await.unwrap()[0].columns, ["w"]);
+        assert_eq!(requests.lock().unwrap().len(), if enriched { 1 } else { 2 });
+
+        updated.store(true, AtomicOrdering::Relaxed);
+        requests.lock().unwrap().clear();
+        let indices = table.list_indices().await.unwrap();
+        assert_eq!(indices.len(), 2);
+        assert_eq!(indices[0].columns, ["w"]);
+        assert_eq!(indices[1].columns, [new_column]);
+        {
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), if enriched { 2 } else { 4 });
+            assert_eq!(requests[1], "/v1/table/my_table/describe/");
+        }
+
+        let fresh = table.with_branch(None);
+        fresh.seed_schema(&updated_description);
+        requests.lock().unwrap().clear();
+        let fresh_indices = fresh.list_indices().await.unwrap();
+        assert_eq!(fresh_indices[1].columns, [new_column]);
+        assert_eq!(requests.lock().unwrap().len(), if enriched { 1 } else { 3 });
+    }
+
+    #[rstest]
+    #[case::legacy(false)]
+    #[case::enriched(true)]
+    #[tokio::test]
     async fn test_list_indices_fts_public_list_path(#[case] enriched: bool) {
         let schema = nested_index_schema();
         let table = Table::new_with_handler("my_table", move |request| {
@@ -12400,7 +12666,7 @@ mod tests {
         seeded.invalidate_schema_cache();
         assert_eq!(
             seeded
-                .schema_read_snapshot(seeded.snapshot_read_state().await)
+                .describe_schema_read_snapshot(seeded.snapshot_read_state().await)
                 .await
                 .unwrap(),
             visible_schema,

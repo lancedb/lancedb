@@ -98,7 +98,7 @@ where
     Python::attach(|py| reader.into_pyarrow(py).map(|obj| obj.unbind()))
 }
 
-fn query_execution_options(
+pub(crate) fn query_execution_options(
     max_batch_length: Option<u32>,
     timeout: Option<Duration>,
 ) -> QueryExecutionOptions {
@@ -760,6 +760,16 @@ impl Query {
         })
     }
 
+    #[pyo3(signature = (track, cap=None))]
+    pub fn execute_with_metadata<'py>(
+        &self,
+        py: Python<'py>,
+        track: bool,
+        cap: Option<std::num::NonZeroU64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        crate::query_result::execute_with_metadata(py, self.inner.clone(), track, cap)
+    }
+
     #[pyo3(signature = (max_batch_length=None, timeout=None))]
     pub fn execute(
         self_: PyRef<'_, Self>,
@@ -890,6 +900,16 @@ impl TakeQuery {
             let schema = inner.output_schema().await.infer_error()?;
             Python::attach(|py| schema.to_pyarrow(py).map(|obj| obj.unbind()))
         })
+    }
+
+    #[pyo3(signature = (track, cap=None))]
+    pub fn execute_with_metadata<'py>(
+        &self,
+        py: Python<'py>,
+        track: bool,
+        cap: Option<std::num::NonZeroU64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        crate::query_result::execute_with_metadata(py, self.inner.clone(), track, cap)
     }
 
     #[pyo3(signature = (max_batch_length=None, timeout=None))]
@@ -1042,6 +1062,23 @@ impl FTSQuery {
             let schema = inner.output_schema().await.infer_error()?;
             Python::attach(|py| schema.to_pyarrow(py).map(|obj| obj.unbind()))
         })
+    }
+
+    #[pyo3(signature = (track, cap=None))]
+    pub fn execute_with_metadata<'py>(
+        &self,
+        py: Python<'py>,
+        track: bool,
+        cap: Option<std::num::NonZeroU64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        crate::query_result::execute_with_metadata(
+            py,
+            self.inner
+                .clone()
+                .full_text_search(self.fts_query_for_execution()),
+            track,
+            cap,
+        )
     }
 
     #[pyo3(signature = (max_batch_length=None, timeout=None))]
@@ -1331,6 +1368,16 @@ impl VectorQuery {
             let schema = inner.output_schema().await.infer_error()?;
             Python::attach(|py| schema.to_pyarrow(py).map(|obj| obj.unbind()))
         })
+    }
+
+    #[pyo3(signature = (track, cap=None))]
+    pub fn execute_with_metadata<'py>(
+        &self,
+        py: Python<'py>,
+        track: bool,
+        cap: Option<std::num::NonZeroU64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        crate::query_result::execute_with_metadata(py, self.inner.clone(), track, cap)
     }
 
     #[pyo3(signature = (max_batch_length=None, timeout=None))]
