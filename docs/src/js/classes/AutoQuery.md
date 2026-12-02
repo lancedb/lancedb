@@ -451,6 +451,38 @@ Empty results retain the query's output schema.
 
 ***
 
+### toResult()
+
+```ts
+toResult(options?): Promise<QueryResult>
+```
+
+Stream one execution and read its metadata after successful exhaustion.
+True requests the exact pre-pagination count. A positive integer requests a cap.
+
+#### Parameters
+
+* **options?**
+
+* **options.trackTotalHits?**: `number` \| `bigint` \| `boolean`
+
+#### Returns
+
+`Promise`&lt;[`QueryResult`](QueryResult.md)&gt;
+
+#### Example
+
+```ts
+const result = await table.query().limit(1).toResult({ trackTotalHits: 100n });
+const hits = (await result.finish()).totalHits;
+```
+
+#### Inherited from
+
+`StandardQueryBase.toResult`
+
+***
+
 ### useRTE()
 
 ```ts

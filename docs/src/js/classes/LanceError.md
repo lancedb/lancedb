@@ -56,6 +56,7 @@ try {
 - [`LanceRuntimeError`](LanceRuntimeError.md)
 - [`NotAComputedColumnError`](NotAComputedColumnError.md)
 - [`NotSupportedError`](NotSupportedError.md)
+- [`UnsupportedMetadataError`](UnsupportedMetadataError.md)
 - [`ObjectStoreError`](ObjectStoreError.md)
 - [`OtherError`](OtherError.md)
 - [`RetryError`](RetryError.md)
