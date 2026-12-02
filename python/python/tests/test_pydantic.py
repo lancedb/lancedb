@@ -381,6 +381,42 @@ def test_dict_rows_write_to_map_columns(mem_db, operation, input_type):
     ]
 
 
+class _TimeKeyRow(LanceModel):
+    id: int
+    values: dict[time, str] = {}
+    nested: dict[str, dict[time, str]] = {}
+
+
+@pytest.mark.parametrize("input_type", ["rows", "pandas"])
+@pytest.mark.parametrize("operation", ["create", "add"])
+@pytest.mark.parametrize("column", ["values", "nested"])
+def test_timezone_aware_time_dict_keys_in_rows_are_rejected(
+    mem_db, operation, input_type, column
+):
+    keys = {
+        time(12, tzinfo=timezone.utc): "utc",
+        time(12, tzinfo=timezone(timedelta(hours=1))): "plus1",
+    }
+    rows = [
+        {
+            "id": 1,
+            "values": keys if column == "values" else {},
+            "nested": {"n": keys} if column == "nested" else {},
+        }
+    ]
+    if input_type == "pandas":
+        import pandas as pd
+
+        data = pd.DataFrame(rows)
+    else:
+        data = rows
+    with pytest.raises(ValueError, match="timezone-naive"):
+        if operation == "create":
+            mem_db.create_table("times", data, schema=_TimeKeyRow)
+        else:
+            mem_db.create_table("times", schema=_TimeKeyRow).add(data)
+
+
 def test_timezone_aware_time_dict_keys_are_rejected(tmp_path):
     import lancedb
 

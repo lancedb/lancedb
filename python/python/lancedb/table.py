@@ -105,7 +105,7 @@ from .functions import (
     RefreshColumnResult as RefreshColumnJobResult,
 )
 from .merge import LanceMergeInsertBuilder
-from .pydantic import LanceModel, model_to_dict
+from .pydantic import LanceModel, _model_value_to_arrow_compatible, model_to_dict
 from .query import (
     FullTextOperator,
     AnalyzePlanDistributedMetrics,
@@ -631,6 +631,9 @@ def _split_map_values(data: Any, schema: Optional[pa.Schema]) -> Tuple[Any, dict
 def _set_map_columns(table: pa.Table, values: dict, schema: pa.Schema) -> pa.Table:
     for name, column_values in values.items():
         field = schema.field(name)
+        # The same conversion as for model rows, which rejects keys and values that
+        # Arrow cannot store losslessly, such as timezone-aware times.
+        column_values = [_model_value_to_arrow_compatible(v) for v in column_values]
         table = table.set_column(
             table.schema.get_field_index(name),
             field,
