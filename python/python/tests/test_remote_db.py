@@ -3882,6 +3882,36 @@ def test_remote_unsupported_legacy_hnsw_pq():
                 )
 
 
+def test_remote_create_index_column_first_with_legacy_params():
+    from lancedb.index import IvfPq
+
+    received_requests = []
+
+    def handler(request):
+        if request.path == "/v1/table/test/create_index/":
+            content_len = int(request.headers.get("Content-Length", 0))
+            received_requests.append(json.loads(request.rfile.read(content_len)))
+            request.send_response(200)
+            request.end_headers()
+        else:
+            remote_unsupported_handler(request)
+
+    with mock_lancedb_connection(handler) as db:
+        table = db.open_table("test")
+        with pytest.warns(DeprecationWarning, match="create_index"):
+            table.create_index(
+                "vector", index_type="IVF_HNSW_SQ", m=10, ef_construction=50
+            )
+        with pytest.raises(ValueError, match="num_partitions"):
+            table.create_index("vector", config=IvfPq(), num_partitions=8)
+
+    assert len(received_requests) == 1
+    assert received_requests[0]["column"] == "vector"
+    assert received_requests[0]["index_type"] == "IVF_HNSW_SQ"
+    assert received_requests[0]["m"] == 10
+    assert received_requests[0]["ef_construction"] == 50
+
+
 def test_remote_python_only_messages():
     with mock_lancedb_connection(remote_unsupported_handler) as db:
         for options in [{"storage_options": {}}, {"index_cache_size": 1}]:
@@ -5500,6 +5530,27 @@ async def test_async_hybrid_zero_limit_sends_no_query(offset):
         with pytest.raises(ValueError, match="k must be positive"):
             await query.to_arrow()
     assert query_ks == []
+
+
+@pytest.mark.parametrize("use_kwarg", [True, False])
+def test_query_sync_hybrid_fast_search(use_kwarg):
+    bodies = []
+
+    def handler(body):
+        bodies.append(body)
+        if "full_text_query" in body:
+            return pa.table({"_rowid": [1], "_score": [0.1]})
+        return pa.table({"_rowid": [1], "_distance": [0.1]})
+
+    with query_test_table(handler) as table:
+        if use_kwarg:
+            query = table.search(query_type="hybrid", fast_search=True)
+        else:
+            query = table.search(query_type="hybrid").fast_search()
+        query.vector([1, 2, 3]).text("puppy").to_list()
+
+    assert len(bodies) == 2
+    assert all(body.get("fast_search") is True for body in bodies)
 
 
 def test_create_client():

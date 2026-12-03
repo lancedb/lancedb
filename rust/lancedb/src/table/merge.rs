@@ -373,8 +373,8 @@ impl MergeInsertBuilder {
     /// alone is not a memory safeguard. Do not treat `false` as a general-purpose
     /// row-rewrite switch.
     ///
-    /// See [How merge insert executes](https://docs.lancedb.com/ingestion/merge-insert#how-merge-insert-executes)
-    /// for the performance and index-coverage tradeoffs.
+    /// See [Lance merge insert write modes](https://docs.rs/lance/latest/lance/dataset/write/merge_insert/enum.MergeInsertWriteMode.html)
+    /// for the tradeoffs between rewriting rows and rewriting columns.
     pub fn use_index(&mut self, use_index: bool) -> &mut Self {
         self.use_index = use_index;
         self
