@@ -2892,6 +2892,71 @@ def test_create_index_legacy_emits_deprecation_warning(
         table.create_index(metric="l2", num_partitions=8, vector_column_name="vector")
 
 
+@pytest.mark.parametrize(
+    "kwargs,expected_config",
+    [
+        (
+            {"index_type": "IVF_HNSW_SQ", "m": 8, "ef_construction": 50},
+            HnswSq(distance_type="l2", m=8, ef_construction=50),
+        ),
+        ({"num_bits": 4}, IvfPq(distance_type="l2", num_bits=4)),
+        ({"max_iterations": 10}, IvfPq(distance_type="l2", max_iterations=10)),
+        ({"sample_rate": 64}, IvfPq(distance_type="l2", sample_rate=64)),
+        (
+            {"target_partition_size": 8192},
+            IvfPq(distance_type="l2", target_partition_size=8192),
+        ),
+        ({"num_partitions": 8}, IvfPq(distance_type="l2", num_partitions=8)),
+    ],
+)
+@patch("lancedb.table.AsyncTable.create_index")
+def test_create_index_column_first_with_legacy_params(
+    mock_create_index, mem_db: DBConnection, kwargs, expected_config
+):
+    # create_index("<column>", index_type=..., ...) must build the requested
+    # index on that column, not the default index with the parameters dropped.
+    table = mem_db.create_table(
+        "test",
+        data=[{"vector": [3.1, 4.1], "emb": [1.0, 2.0]}],
+    )
+
+    with pytest.warns(DeprecationWarning, match="create_index"):
+        table.create_index("emb", **kwargs)
+    mock_create_index.assert_called_with(
+        "emb",
+        replace=True,
+        config=expected_config,
+        wait_timeout=None,
+        name=None,
+        train=True,
+        exist_ok=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"num_partitions": 8},
+        {"index_type": "IVF_HNSW_SQ"},
+        {"m": 8},
+        {"vector_column_name": "emb"},
+        {"target_partition_size": 8192},
+    ],
+)
+@patch("lancedb.table.AsyncTable.create_index")
+def test_create_index_config_rejects_legacy_params(
+    mock_create_index, mem_db: DBConnection, kwargs
+):
+    table = mem_db.create_table(
+        "test",
+        data=[{"vector": [3.1, 4.1], "emb": [1.0, 2.0]}],
+    )
+
+    with pytest.raises(ValueError, match=next(iter(kwargs))):
+        table.create_index("vector", config=IvfPq(), **kwargs)
+    mock_create_index.assert_not_called()
+
+
 @patch("lancedb.table.AsyncTable.create_index")
 def test_create_index_new_api(mock_create_index, mem_db: DBConnection):
     table = mem_db.create_table(

@@ -3882,6 +3882,36 @@ def test_remote_unsupported_legacy_hnsw_pq():
                 )
 
 
+def test_remote_create_index_column_first_with_legacy_params():
+    from lancedb.index import IvfPq
+
+    received_requests = []
+
+    def handler(request):
+        if request.path == "/v1/table/test/create_index/":
+            content_len = int(request.headers.get("Content-Length", 0))
+            received_requests.append(json.loads(request.rfile.read(content_len)))
+            request.send_response(200)
+            request.end_headers()
+        else:
+            remote_unsupported_handler(request)
+
+    with mock_lancedb_connection(handler) as db:
+        table = db.open_table("test")
+        with pytest.warns(DeprecationWarning, match="create_index"):
+            table.create_index(
+                "vector", index_type="IVF_HNSW_SQ", m=10, ef_construction=50
+            )
+        with pytest.raises(ValueError, match="num_partitions"):
+            table.create_index("vector", config=IvfPq(), num_partitions=8)
+
+    assert len(received_requests) == 1
+    assert received_requests[0]["column"] == "vector"
+    assert received_requests[0]["index_type"] == "IVF_HNSW_SQ"
+    assert received_requests[0]["m"] == 10
+    assert received_requests[0]["ef_construction"] == 50
+
+
 def test_remote_python_only_messages():
     with mock_lancedb_connection(remote_unsupported_handler) as db:
         for options in [{"storage_options": {}}, {"index_cache_size": 1}]:
