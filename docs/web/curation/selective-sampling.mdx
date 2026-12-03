@@ -9,6 +9,8 @@ availability:
   enterprise: available
 ---
 
+import { PyGroupedTrainingTakes } from '/snippets/curation_sampling.mdx';
+
 Selective sampling fetches specific, already-known rows -- by row ID, row
 address or offset -- rather than drawing a random fraction of the table.
 Use it to re-fetch rows a previous query identified, resume from a saved
@@ -69,6 +71,12 @@ let rows_by_offset_in_order = tbl
 Both methods return a query builder; call `.to_arrow()`, `.to_list()` or
 similar to execute it.
 
+To include physical row addresses in a LanceDB Embedded Python scan, call
+`tbl.search().with_row_address().to_arrow()`. The async builder supports the
+same option with `await tbl.query().with_row_address().to_arrow()`. The
+`_rowaddr` column is omitted by default. On RTE tables, add `.use_rte(False)`
+to read only the base table and return its physical row addresses.
+
 <Note>
 The guarantees for row IDs below apply to SDK releases containing
 [the ordering fix in #4826](https://github.com/lancedb/lancedb/pull/4826).
@@ -112,6 +120,30 @@ reading the table first. Row IDs require you to already have them, from an
 earlier query's `_rowid` column -- but unlike offsets, a row ID keeps
 addressing the same logical row even after compaction, as long as the
 table has stable row IDs enabled.
+
+### Group training batches {#group-training-batches}
+
+If your Python training sampler produces batches of offsets, combine several
+batches into one `take_offsets` call to reduce LanceDB Enterprise requests.
+Use a dedicated table handle and the version your sampler used to generate the
+offsets. Keep that version checked out for the entire read.
+
+With 256 offsets per training batch, the example reads up to four batches per
+call. It rejects groups larger than 1,024 offsets. Larger groups use fewer
+requests and increase the memory the SDK needs to buffer and reorder results.
+Select only the columns your model needs and size each group for the width of
+those columns.
+
+<CodeBlock filename="Python" language="python" icon="python">
+{PyGroupedTrainingTakes}
+</CodeBlock>
+
+Call `take_training_batches(table, version, offset_batches, ['image', 'label'])`
+with your sampler's batches and the columns you need. The function yields one
+Arrow table per original training batch, with repeats at their original
+positions. A missing offset shortens the result and raises `ValueError` before
+the function yields any batch from that group. Apply the same length check
+when grouping inputs to `take_row_ids`, which omits missing or deleted IDs.
 
 ## From SQL {#sql}
 

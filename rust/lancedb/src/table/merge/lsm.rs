@@ -34,6 +34,7 @@ use lance::dataset::mem_wal::{
     evaluate_sharding_spec, validate_maintained_indexes_with,
 };
 use lance::index::DatasetIndexExt;
+use lance_arrow::json::{convert_json_columns, has_arrow_json_fields};
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_index::mem_wal::{MemWalIndexDetails, ShardingField, ShardingSpec};
 use tokio::sync::RwLock;
@@ -813,6 +814,11 @@ pub(crate) async fn execute_lsm_merge_insert(
 ) -> Result<MergeResult> {
     let dataset = table.dataset.get().await?;
     let target_schema: SchemaRef = Arc::new(ArrowSchema::from(dataset.schema()));
+    let encode_json = new_data
+        .schema()
+        .fields()
+        .iter()
+        .any(|field| has_arrow_json_fields(field));
 
     // Collect, align and shard-validate the whole input before writing
     // anything. `ShardWriter::put` is atomic over the batch vector, so any
@@ -824,6 +830,12 @@ pub(crate) async fn execute_lsm_merge_insert(
         if batch.num_rows() == 0 {
             continue;
         }
+        // The shard writer expects physical storage types, including JSONB.
+        let batch = if encode_json {
+            convert_json_columns(&batch).map_err(|source| Error::Arrow { source })?
+        } else {
+            batch
+        };
         let batch = align_batch_schema(batch, &target_schema)?;
         total_rows += batch.num_rows() as u64;
         batches.push(batch);

@@ -19,6 +19,7 @@ use std::sync::Arc;
 use arrow_array::LargeBinaryArray;
 use arrow_array::builder::LargeBinaryBuilder;
 use arrow_schema::{DataType, Field, Schema};
+use lance::dataset::mem_wal::DatasetMemWalExt;
 use lance::dataset::{BlobRangeRequest as LanceBlobRangeRequest, Dataset, WriteParams};
 use lance_arrow::FieldExt;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
@@ -855,6 +856,33 @@ pub(crate) async fn take_blob_files_aligned(
         Err(err) => return Err(map_blob_take_error(dataset, column, row_ids, err).await),
     };
     ensure_all_row_ids_resolved(dataset, column, row_ids, handles.len()).await?;
+    Ok(handles
+        .into_iter()
+        .map(|handle| handle.map(Into::into))
+        .collect())
+}
+
+pub(crate) async fn take_blob_files_by_offsets(
+    dataset: &Arc<Dataset>,
+    column: &str,
+    offsets: &[u64],
+) -> Result<Vec<Option<BlobFile>>> {
+    ensure_blob_column(dataset.schema(), column)?;
+    if dataset.mem_wal_index_details().await?.is_some() {
+        return Err(Error::NotSupported {
+            message: "take_blob_files does not support Realtime/MemWAL tables".into(),
+        });
+    }
+    // Use the same dataset for validation and opening, including its deletions.
+    let num_rows = dataset.count_rows(None).await? as u64;
+    if let Some(offset) = offsets.iter().find(|&&offset| offset >= num_rows) {
+        return Err(Error::InvalidInput {
+            message: format!(
+                "row offset {offset} is out of range for a snapshot with {num_rows} rows"
+            ),
+        });
+    }
+    let handles = dataset.take_blobs_by_indices(offsets, column).await?;
     Ok(handles
         .into_iter()
         .map(|handle| handle.map(Into::into))

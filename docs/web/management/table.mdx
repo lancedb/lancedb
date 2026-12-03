@@ -795,7 +795,26 @@ Hybrid byte queries require matching snapshot provenance from both responses.
 
 #### Read blobs on demand {#multimodal-read-blobs}
 
-Query the rows you want and pass their `_rowid` values to a fetch method.
+When you have row positions, Python's `take_blob_files` opens seekable handles
+from the table's visible snapshot. This example reads the header at position 5
+and closes the file afterward.
+
+```python
+[video] = table.take_blob_files("video", [5], buffer_size=0)
+if video is not None:
+    with video:
+        header = video.read(4096)
+```
+
+Offsets are zero-based among live rows and may change when the table advances.
+Results follow the input order. Duplicate offsets have independent cursors,
+null blobs return `None`, and empty blobs return a file of size zero. A negative
+or out-of-range offset rejects the whole batch. On an async table, use
+`await table.take_blob_files(...)` and `await file.aread()` for asynchronous reads.
+Enterprise supports Blob V2 columns on native tables with a gateway that
+verifies query snapshots. Realtime/MemWAL tables are unsupported.
+
+When selecting rows with a query, pass their `_rowid` values to a fetch method.
 `fetch_blob_files` opens a seekable handle and loads bytes only when you read.
 The Python example opens the JPEG from the ingest step and reads its EXIF
 Make tag with Pillow. TypeScript and Rust read the first bytes from the handle.
@@ -829,6 +848,11 @@ The other fetch methods load bytes directly:
 - `fetch_blob_ranges` takes `(row_id, offset, length)` requests and returns one
   slice per request, in order. A request list can repeat a row to read more
   than one slice of that blob.
+
+On Enterprise clusters with direct Blob reads enabled, the SDK's default
+threshold for eligible Blob V2 payloads or ranges is **32 MiB (inclusive)**.
+Smaller reads go through LanceDB. Direct reads use parts of up to 16 MiB and
+require the client to reach the object-store endpoint as well as LanceDB.
 
 <CodeGroup>
     <CodeBlock filename="Python" language="Python" icon="python">
@@ -1705,6 +1729,24 @@ First, let's see all the versions we've created:
     </CodeBlock>
 </CodeGroup>
 
+{/*
+Draft for the Python timestamp checkout release.
+
+In Python, pass a `datetime` to `table.checkout(cutoff)` to read a table as of
+that instant. The backend reports the commit times in the current branch's
+version history. Checkout selects the highest retained version whose reported
+time is at or before the cutoff. To read several tables as of the same time,
+capture one cutoff with `datetime.now(timezone.utc)` and pass it to each table.
+If no retained version qualifies, `checkout()` raises `ValueError`.
+
+Some Enterprise servers report commit times in whole milliseconds. Two commits
+on opposite sides of the cutoff can then share a timestamp, and `checkout()`
+selects the higher version. For reproducible reports, record
+`table.current_branch()` and `table.version` for each input after checkout.
+To read the same snapshot again, pass both values to
+`db.open_table(name, branch=branch, version=version)`.
+*/}
+
 #### Restore a Version Snapshot {#versioning-restore-a-version-snapshot}
 
 Now let's restore a captured version snapshot:
@@ -1736,6 +1778,23 @@ page).
 The tags API supports the standard CRUD operations (create, list, update, delete),
 plus checking out by tag name.
 
+A tag identifies both a branch and a version.
+
+On Embedded tables, checking out a tag on another branch selects a read-only
+snapshot on that branch. `checkout_latest()` (Python and Rust) or
+`checkoutLatest()` (TypeScript) returns to the handle's original branch, so later
+writes stay on that branch. Restoring a snapshot from another branch raises an
+error before writing. To restore the tag's snapshot, first open a handle on its
+branch with `branches.checkout()` (Python and TypeScript) or `checkout_branch()`
+(Rust).
+
+On Enterprise tables, a tag must belong to the handle's current branch;
+checking out a tag on another branch raises an error without changing the
+current selection. Obtain a handle for the tag's branch first: in Python, use
+`branch_table = table.branches.checkout("exp")`, then
+`branch_table.checkout("baseline")` to read a tag named `baseline` on `exp`.
+See [Branches](/tables/branching) for more on branch handles.
+
 In Python, `tags.create()` accepts an optional `version`. If you omit it, the
 tag uses the version the table handle currently shows. That includes a handle
 checked out to an older version, so pass `version` explicitly when the tag must
@@ -1760,9 +1819,6 @@ Deleting a tag only removes the label, not the version it points to. After
 deletion, the underlying table version becomes eligible for cleanup again.
 </Note>
 
-{/*
-Draft until the checkpoint-delta API is released.
-
 ### Compute changes since a checkpoint {#versioning-checkpoint-delta}
 
 Use `table.delta(from_version, to_version=None)` to stream the rows inserted,
@@ -1776,7 +1832,7 @@ with stable row IDs enabled, as shown below. If a table does not have them, the
 row-level readers explain how to recreate it with the option. `list_transactions()`
 reports the transactions in the range and works without stable row IDs.
 
-This preview supports Python, TypeScript, and Rust for LanceDB Embedded. The
+LanceDB Embedded supports this API in Python, TypeScript, and Rust. The
 API accepts versions and tags on the current branch only, and rejects tags that
 belong to another branch. TypeScript exposes endpoint and transaction
 `readVersion` values as `bigint`, and reader schemas are available before
@@ -1803,7 +1859,6 @@ range. Branch-vs-main summaries remain a separate `branches.diff()` API.
     {RsVersioningCheckpointDelta}
     </CodeBlock>
 </CodeGroup>
-*/}
 
 {/*
 Draft until branching reaches early access.

@@ -29,6 +29,7 @@ import {
   dataTypeToJson,
   fromDataToBuffer,
   fromTableToBuffer,
+  isArrowTable,
   isMultiVector,
   makeEmptyTable,
   tableFromIPC,
@@ -43,6 +44,7 @@ import {
   toNativeBlobDescriptor,
 } from "./blob";
 import { EmbeddingFunctionConfig, getRegistry } from "./embedding/registry";
+import { bindErrorTranslator } from "./errors";
 import {
   type FunctionErrorRowsOptions,
   type FunctionFailedRow,
@@ -61,7 +63,6 @@ import {
   AddColumnsSql,
   AddResult,
   AlterColumnsResult,
-  BranchContents,
   DeleteResult,
   DropColumnsResult,
   FunctionErrors,
@@ -73,8 +74,10 @@ import {
   IndexStatistics,
   JobFailureInfo,
   RecordBatchIterator as NativeBatchIterator,
+  BranchContents as NativeBranchContents,
   Branches as NativeBranches,
   DeltaRef as NativeDeltaRef,
+  StagedWrite as NativeStagedWrite,
   TableDelta as NativeTableDelta,
   OptimizeStats,
   RTEStats,
@@ -82,11 +85,92 @@ import {
   RefreshColumnResult,
   RefreshMaterializedViewResult,
   TableStatistics,
+  TagContents,
   Tags,
   UpdateFieldMetadataResult,
   UpdateResult,
   Table as _NativeTable,
 } from "./native";
+
+/**
+ * Copies accessor properties from a napi-rs class prototype onto an instance
+ * as own enumerable properties, reusing the same getters and setters. napi-rs
+ * exposes class fields as prototype accessors, which are invisible to
+ * `Object.keys`, object spread and `JSON.stringify`; promoting them to own
+ * properties keeps the class (and `instanceof`) intact while making returned
+ * values serializable.
+ */
+function exposeOwnAccessors<T extends object>(instance: T, keys: string[]): T {
+  const proto = Object.getPrototypeOf(instance);
+  for (const key of keys) {
+    if (Object.prototype.hasOwnProperty.call(instance, key)) continue;
+    const desc = Object.getOwnPropertyDescriptor(proto, key);
+    if (
+      desc !== undefined &&
+      (desc.get !== undefined || desc.set !== undefined)
+    ) {
+      Object.defineProperty(instance, key, {
+        get: desc.get,
+        set: desc.set,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+  }
+  return instance;
+}
+
+// `Tags` is a native napi-rs class returned directly from `Table.tags()`.
+// Post-process `list()` results so each `TagContents` instance carries
+// `version` and `manifestSize` as own enumerable properties.
+const nativeTagsList = Tags.prototype.list;
+Tags.prototype.list = async function (
+  this: Tags,
+): Promise<Record<string, TagContents>> {
+  const tags = await nativeTagsList.call(this);
+  for (const contents of Object.values(tags)) {
+    exposeOwnAccessors(contents, ["version", "manifestSize"]);
+  }
+  return tags;
+};
+
+// Validate tag versions before N-API can silently truncate or wrap them.
+const nativeTagsCreate = Tags.prototype.create;
+Tags.prototype.create = async function (
+  this: Tags,
+  tag: string,
+  version?: number | null,
+): Promise<void> {
+  // An omitted or null version tags the version this handle currently
+  // shows; only a provided version needs validation.
+  if (version !== undefined && version !== null) {
+    validateNonNegativeInteger(version, "version");
+  }
+  return nativeTagsCreate.call(this, tag, version);
+};
+
+const nativeTagsUpdate = Tags.prototype.update;
+Tags.prototype.update = async function (
+  this: Tags,
+  tag: string,
+  version: number,
+): Promise<void> {
+  validateNonNegativeInteger(version, "version");
+  return nativeTagsUpdate.call(this, tag, version);
+};
+
+/**
+ * Validates `numBuckets` for a bucket RTE write spec before it crosses
+ * N-API: the native side requires an integer in [1, 1024].
+ */
+function validateNumBuckets(numBuckets: number | undefined): void {
+  if (
+    numBuckets !== undefined &&
+    !(Number.isSafeInteger(numBuckets) && numBuckets >= 1 && numBuckets <= 1024)
+  ) {
+    throw new Error("numBuckets must be an integer between 1 and 1024");
+  }
+}
 import {
   AutoQuery,
   FullTextQuery,
@@ -95,9 +179,10 @@ import {
   TakeQuery,
   VectorQuery,
   createAutoQuery,
+  createEmbeddingQuery,
   instanceOfFullTextQuery,
 } from "./query";
-import { sanitizeType } from "./sanitize";
+import { sanitizeSchema, sanitizeType } from "./sanitize";
 import { QueryParameters, toParameterBuffer } from "./sql";
 import { IntoSql, toSQL } from "./util";
 export { IndexConfig } from "./native";
@@ -154,8 +239,9 @@ export interface AddDataOptions {
    * asynchronously to the JS event loop and never block the write — a slow
    * callback will queue events rather than back-pressure the writer.
    *
-   * Errors thrown from the callback are logged with `console.warn` and
-   * swallowed — they do not abort the write.
+   * If a callback throws or returns a rejected promise, the error is logged
+   * with `console.warn`. The write neither awaits the callback nor fails
+   * because of it.
    *
    * @example
    * ```ts
@@ -474,6 +560,30 @@ export abstract class Table {
     data: Data,
     options?: Partial<AddDataOptions>,
   ): Promise<AddResult>;
+
+  /**
+   * Start a staged append or overwrite on this writable table and branch.
+   * Share the write ID with workers and commit once after their adds finish.
+   * Enterprise requires a server with multipart write support.
+   * @example
+   * ```ts
+   * const write = await table.beginWrite("append");
+   * const worker = await workerTable.openWrite(write.id);
+   * await worker.add([{ id: 42 }], { idempotencyKey: "task-1" });
+   * const { version } = await write.commit();
+   * ```
+   */
+  async beginWrite(
+    _mode: AddDataOptions["mode"] = "append",
+  ): Promise<StagedWrite> {
+    throw new Error("Staged writes are unavailable for this table type");
+  }
+
+  /** Reopen a staged write on its original writable table and branch. */
+  async openWrite(_writeId: string): Promise<StagedWrite> {
+    throw new Error("Staged writes are unavailable for this table type");
+  }
+
   /**
    * Update existing records in the Table
    * @param opts.values The values to update. The keys are the column names and the values
@@ -554,8 +664,9 @@ export abstract class Table {
    * Indices on scalar columns will speed up filtering (in both
    * vector and non-vector searches)
    *
-   * We currently don't support custom named indexes.
-   * The index name will always be `${column}_idx`.
+   * The index name defaults to `${column}_idx`. Set {@link IndexOptions.name}
+   * to use a custom name.
+   * See {@link IndexOptions.name} for legacy-name cleanup guidance.
    *
    * On LanceDB Embedded tables the index is built before the returned promise
    * resolves. On LanceDB Enterprise tables it resolves once the build is
@@ -1425,6 +1536,12 @@ export abstract class Table {
    *
    * Calling this method will set the table into time-travel mode. If you
    * wish to return to standard mode, call `checkoutLatest`.
+   *
+   * In LanceDB Embedded, a tag can select a read-only snapshot on another branch.
+   * `checkoutLatest()` returns to this handle's original branch. Restoring a
+   * snapshot from another branch is rejected before writing. Use
+   * {@link Branches.checkout} to open that branch before restoring its tag.
+   *
    * @param {number | string} version The version to checkout, could be version number or tag
    * @example
    * ```typescript
@@ -1482,15 +1599,18 @@ export abstract class Table {
   abstract branches(): Promise<Branches>;
 
   /**
-   * The branch this table handle is scoped to, or `null` for the main branch.
+   * The branch of the visible snapshot, or `null` for the main branch.
    *
-   * A handle returned by {@link Branches.create} or {@link Branches.checkout}
-   * reports the branch it targets; a handle opened normally reports `null`.
+   * During Embedded tag time travel, this can differ from the handle's original
+   * branch, which `checkoutLatest()` returns to.
    */
   abstract currentBranch(): string | null;
 
   /**
    * Restore the table to the currently checked out version
+   *
+   * LanceDB Embedded rejects a snapshot on another branch before writing.
+   * Open that branch with {@link Branches.checkout} before restoring its tag.
    *
    * This operation will fail if checkout has not been called previously
    *
@@ -1614,6 +1734,9 @@ export abstract class Table {
   /**
    * List all indices that have been created with {@link Table.createIndex}
    *
+   * On older Enterprise servers, this method omits indices named `.`, `..` or
+   * the empty string because their statistics cannot be requested safely.
+   *
    * On LanceDB Enterprise tables, an index whose build hasn't finished may be
    * missing (vector indices) or listed with 0 indexed rows (scalar and FTS
    * indices), and `numUnindexedRows` may be undefined. Use
@@ -1703,7 +1826,7 @@ export class LocalTable extends Table {
 
   constructor(inner: _NativeTable) {
     super();
-    this.inner = inner;
+    this.inner = bindErrorTranslator(inner);
   }
   get name(): string {
     return this.inner.name;
@@ -1746,19 +1869,23 @@ export class LocalTable extends Table {
       throw new Error("retries must be an integer between 0 and 255");
     }
     const mode = options?.mode ?? "append";
-    const schema = await this.schema();
-
-    const buffer = await fromDataToBuffer(data, undefined, schema);
+    const buffer = await addDataToBuffer(data, mode, () => this.schema());
     // Wrap the user callback so a thrown error doesn't surface as an
     // unhandled exception (the callback fires from a napi threadsafe
     // function — exceptions there crash the process).
     const userProgress = options?.progress;
+    const reportProgressError = (error: unknown) => {
+      console.warn("Table.add progress callback threw:", error);
+    };
     const progress = userProgress
       ? (p: WriteProgress) => {
           try {
-            userProgress(p);
+            const result = userProgress(p);
+            if (result !== undefined) {
+              void Promise.resolve(result).catch(reportProgressError);
+            }
           } catch (e) {
-            console.warn("Table.add progress callback threw:", e);
+            reportProgressError(e);
           }
         }
       : undefined;
@@ -1769,6 +1896,16 @@ export class LocalTable extends Table {
       options?.allowExternalBlobOutsideBases,
       options?.retries,
     );
+  }
+
+  async beginWrite(
+    mode: AddDataOptions["mode"] = "append",
+  ): Promise<StagedWrite> {
+    return new StagedWrite(await this.inner.beginWrite(mode));
+  }
+
+  async openWrite(writeId: string): Promise<StagedWrite> {
+    return new StagedWrite(await this.inner.openWrite(writeId));
   }
 
   async update(
@@ -2041,29 +2178,24 @@ export class LocalTable extends Table {
       });
     }
 
-    const queryPromise = this.getEmbeddingFunctions().then(
-      async (functions) => {
-        // TODO: Support multiple embedding functions
-        const embeddingFunc: EmbeddingFunctionConfig | undefined = functions
-          .values()
-          .next().value;
-        if (!embeddingFunc) {
-          return Promise.reject(
-            new Error("No embedding functions are defined in the table"),
-          );
-        }
-        return await embeddingFunc.function.computeQueryEmbeddings(query);
-      },
-    );
-
-    return this.query().nearestTo(queryPromise);
+    return createEmbeddingQuery(this.inner, async () => {
+      const functions = await this.getEmbeddingFunctions();
+      // TODO: Support multiple embedding functions
+      const embeddingFunc: EmbeddingFunctionConfig | undefined = functions
+        .values()
+        .next().value;
+      if (!embeddingFunc) {
+        throw new Error("No embedding functions are defined in the table");
+      }
+      return await embeddingFunc.function.computeQueryEmbeddings(query);
+    });
   }
 
   vectorSearch(vector: IntoVector | MultiVector): VectorQuery {
     if (isMultiVector(vector)) {
-      const query = this.query().nearestTo(vector[0]);
+      let query = this.query().nearestTo(vector[0]);
       for (const v of vector.slice(1)) {
-        query.addQueryVector(v);
+        query = query.addQueryVector(v);
       }
       return query;
     }
@@ -2285,6 +2417,11 @@ export class LocalTable extends Table {
   }
 
   async enableRTE(spec: RTEWriteSpec): Promise<void> {
+    // Only the bucket write spec uses numBuckets; identity and unsharded
+    // specs ignore it.
+    if (spec.specType === "bucket") {
+      validateNumBuckets(spec.numBuckets);
+    }
     return await this.inner.enableRTE(spec);
   }
 
@@ -2345,6 +2482,7 @@ export class LocalTable extends Table {
     if (typeof version === "string") {
       return this.inner.checkoutTag(version);
     }
+    validateNonNegativeInteger(version, "version");
     return this.inner.checkout(version);
   }
 
@@ -2630,6 +2768,74 @@ export interface CreateBranchOptions {
   fromTag: string;
 }
 
+async function addDataToBuffer(
+  data: Data,
+  mode: AddDataOptions["mode"],
+  inputSchema: () => Promise<Schema>,
+): Promise<Buffer> {
+  const schema =
+    mode === "overwrite" && isArrowTable(data)
+      ? sanitizeSchema(data.schema)
+      : await inputSchema();
+  return fromDataToBuffer(data, undefined, schema);
+}
+
+/**
+ * A resumable append or overwrite created by {@link Table.beginWrite}.
+ * Share the ID with workers that can reopen the same table and branch.
+ * Dropping a handle leaves the write available to other processes.
+ */
+export class StagedWrite {
+  readonly #inner: NativeStagedWrite;
+
+  /** @hidden */
+  constructor(inner: NativeStagedWrite) {
+    this.#inner = bindErrorTranslator(inner);
+  }
+
+  /** The opaque identifier to pass to {@link Table.openWrite}. */
+  get id(): string {
+    return this.#inner.id;
+  }
+
+  /**
+   * Stage rows without publishing a version. Empty input is a no-op.
+   * Use a nonempty idempotency key for each task and reuse it for the same
+   * data, order, and batching on retry. Enterprise uses byte-based chunking
+   * with the configured byte limit. If changed input produces fewer parts,
+   * the original trailing parts remain staged.
+   *
+   * On LanceDB Enterprise, this method rejects non-empty overwrite input
+   * with top-level schema metadata before uploading any parts. Field and
+   * nested field metadata are supported.
+   */
+  async add(data: Data, options?: { idempotencyKey?: string }): Promise<void> {
+    const buffer = await addDataToBuffer(data, this.#inner.mode, async () => {
+      return tableFromIPC(await this.#inner.inputSchema()).schema;
+    });
+    await this.#inner.add(buffer, options?.idempotencyKey);
+  }
+
+  /**
+   * Publish one version and return its number in an AddResult.
+   * A write with no staged rows fails. Inspect the table if a completion
+   * error reports an unknown outcome. On Embedded, a retry of a confirmed
+   * commit returns the published version and resumes cleanup.
+   */
+  async commit(): Promise<AddResult> {
+    return this.#inner.commit();
+  }
+
+  /**
+   * Discard the staged write. Repeating an abort is safe. Current Enterprise
+   * servers leave the unreferenced data files of aborted overwrites for storage
+   * cleanup.
+   */
+  async abort(): Promise<void> {
+    await this.#inner.abort();
+  }
+}
+
 /**
  * A handle for reading changes between two pinned table versions.
  *
@@ -2865,6 +3071,41 @@ class TableDeltaReaderImpl implements TableDeltaReader {
 }
 
 /**
+ * Contents of a table branch.
+ *
+ * This is the shape released in 0.41.0. Newer fields exposed by
+ * {@link Branches.list} are declared on {@link ListedBranchContents} so that
+ * values and interfaces written against the released shape remain assignable.
+ */
+export interface BranchContents {
+  /** Branch this branch was forked from. Absent for direct forks of `main`. */
+  parentBranch?: string;
+  /** Version on the parent branch this branch was forked from. */
+  parentVersion: number;
+  /** Size in bytes of the branch's manifest file. */
+  manifestSize: number;
+}
+
+/**
+ * Branch contents as returned by {@link Branches.list}, with the newer
+ * `createAt` and `metadata` fields guaranteed to be present.
+ */
+export interface ListedBranchContents extends BranchContents {
+  /** Branch creation time in Unix seconds. */
+  createAt: number;
+  /** Application-defined string metadata. */
+  metadata: Record<string, string>;
+}
+
+/**
+ * Runtime class of the branch contents returned by {@link Branches.list}.
+ * Returned instances pass `instanceof BranchContents` checks.
+ */
+export const BranchContents: (new () => BranchContents) & {
+  prototype: BranchContents;
+} = NativeBranchContents;
+
+/**
  * Branch manager for a {@link Table}.
  *
  * Unlike tags, `create` and `checkout` return a new {@link Table} handle scoped
@@ -2878,12 +3119,27 @@ export class Branches {
    * @hidden
    */
   constructor(inner: NativeBranches) {
-    this.#inner = inner;
+    this.#inner = bindErrorTranslator(inner);
   }
 
-  /** List all branches, mapping name to branch metadata. */
-  async list(): Promise<Record<string, BranchContents>> {
-    return await this.#inner.list();
+  /**
+   * List all branches, mapping name to branch metadata.
+   *
+   * Every entry always carries `createAt` (the branch creation time in Unix
+   * seconds) and `metadata` (a string map), in addition to the fork source.
+   */
+  async list(): Promise<Record<string, ListedBranchContents>> {
+    const branches = await this.#inner.list();
+    for (const contents of Object.values(branches)) {
+      exposeOwnAccessors(contents, [
+        "parentBranch",
+        "parentVersion",
+        "createAt",
+        "manifestSize",
+        "metadata",
+      ]);
+    }
+    return branches;
   }
 
   /**
@@ -2935,6 +3191,7 @@ export class Branches {
         ),
       );
     }
+    validateNonNegativeInteger(fromVersion ?? undefined, "fromVersion");
     return new LocalTable(
       await this.#inner.create(name, fromRefOrOptions, fromVersion),
     );
@@ -2948,6 +3205,7 @@ export class Branches {
    * latest and stays writable.
    */
   async checkout(name: string, version?: number): Promise<Table> {
+    validateNonNegativeInteger(version ?? undefined, "version");
     return new LocalTable(await this.#inner.checkout(name, version));
   }
 

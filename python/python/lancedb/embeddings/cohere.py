@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
+import inspect
 import os
 from functools import cached_property
 from importlib.metadata import version
@@ -32,6 +33,21 @@ def _is_redirect_error(error: Exception) -> bool:
     return status is not None and 300 <= status < 400
 
 
+MAX_BATCH_SIZE = 96
+
+
+def _sdk_batches_embed(client) -> bool:
+    """Whether ``client.embed`` already splits its input into batches.
+
+    cohere 4.x clients do so using ``batch_size``; later releases that can batch
+    take a ``batching`` argument. Some 5.x releases do neither.
+    """
+    return (
+        hasattr(client, "batch_size")
+        or "batching" in inspect.signature(client.embed).parameters
+    )
+
+
 @register("cohere")
 class CohereEmbeddingFunction(TextEmbeddingFunction):
     """
@@ -50,6 +66,7 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
             * embed-multilingual-v3.0
             * embed-english-light-v3.0
             * embed-multilingual-light-v3.0
+            * embed-v4.0 (1536-dimensional by default)
 
         The v2.0 models (embed-english-v2.0, embed-english-light-v2.0 and
         embed-multilingual-v2.0) were retired by Cohere on April 4, 2026.
@@ -198,6 +215,9 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
             return 1024
         elif self.name in ["embed-english-light-v3.0", "embed-multilingual-light-v3.0"]:
             return 384
+        elif self.name == "embed-v4.0":
+            # Default output dimension of embed-v4.0
+            return 1536
         elif self.name == "embed-english-v2.0":
             return 4096
         elif self.name == "embed-multilingual-v2.0":
@@ -231,11 +251,22 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
         if self.base_url is not None:
             return self._embed_v2(texts, "search_document")
         self._init_client()
-        rs = CohereEmbeddingFunction.client.embed(
-            texts=texts, model=self.name, **kwargs
-        )
+        client = CohereEmbeddingFunction.client
+        texts = list(texts)
+        # Releases that batch on their own get the full input, which keeps their
+        # concurrent requests. For the others, send one chunk per call.
+        batch_size = MAX_BATCH_SIZE
+        if _sdk_batches_embed(client):
+            batch_size = max(len(texts), 1)
 
-        return [emb for emb in rs.embeddings]
+        embeddings = []
+        for i in range(0, len(texts), batch_size):
+            rs = client.embed(
+                texts=texts[i : i + batch_size], model=self.name, **kwargs
+            )
+            embeddings.extend(rs.embeddings)
+
+        return embeddings
 
     def compute_source_embeddings_with_retry(self, texts: TEXT, *args, **kwargs):
         if self.base_url is None:

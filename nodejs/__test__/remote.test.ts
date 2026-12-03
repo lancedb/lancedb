@@ -10,9 +10,15 @@ import {
   ClientConfig,
   Connection,
   ConnectionOptions,
+  HttpError,
+  LanceError,
+  MetadataCancelledError,
+  MetadataPendingError,
   OAuthConfig,
   OAuthFlowType,
+  RetryError,
   TlsConfig,
+  UnsupportedMetadataError,
   blob,
   connect,
 } from "../lancedb";
@@ -27,6 +33,7 @@ import {
   makeArrowTable,
   tableToIPC,
 } from "../lancedb/arrow";
+import { installLanceErrorTranslation } from "../lancedb/errors";
 import {
   HeaderProvider,
   OAuthHeaderProvider,
@@ -35,6 +42,8 @@ import {
 import { Index } from "../lancedb/indices";
 import type { JobProgress } from "../lancedb/job";
 import { LocalTable } from "../lancedb/table";
+
+type SdkExports = typeof import("../lancedb");
 
 // Test-only header providers
 class CustomProvider extends HeaderProvider {
@@ -283,8 +292,10 @@ describe("remote connection", () => {
   );
 
   it("reports unsupported operations with backend-neutral errors", async () => {
+    let requests = 0;
     await withMockDatabase(
       (req, res) => {
+        requests++;
         expect(req.url).toBe("/v1/table/test/describe/");
         res.writeHead(200, { "Content-Type": "application/json" }).end(
           JSON.stringify({
@@ -309,7 +320,22 @@ describe("remote connection", () => {
         );
       },
       async (db) => {
+        // The second open reuses the server version but starts with a cold schema cache.
+        await db.openTable("test");
         const table = (await db.openTable("test")) as LocalTable;
+        const requestsAfterOpen = requests;
+        for (const trackTotalHits of [true, 10n]) {
+          for (const query of [
+            table.query(),
+            table.search("dog"),
+            table.search("dog", "vector"),
+          ]) {
+            await expect(query.toResult({ trackTotalHits })).rejects.toThrow(
+              UnsupportedMetadataError,
+            );
+          }
+        }
+        expect(requests).toBe(requestsAfterOpen);
         await expect(table.delta(1)).rejects.toThrow(
           "table.delta is only supported on LanceDB Embedded tables",
         );
@@ -331,6 +357,79 @@ describe("remote connection", () => {
       },
     );
   });
+
+  it.each(["interrupted", "closed", "interrupted after SDK reload"])(
+    "preserves the query result terminal state after a batch: %s",
+    async (outcome) => {
+      const serverBatch = makeArrowTable(
+        Array.from({ length: 1063 }, (_, id) => ({ id })),
+      );
+      const ipc = tableToIPC(serverBatch, "stream");
+      let requestId: string | undefined;
+      await withMockDatabase(
+        (req, res) => {
+          if (req.url?.endsWith("/describe/")) {
+            res.writeHead(200).end(
+              JSON.stringify({
+                version: 7,
+                schema: {
+                  fields: [
+                    { name: "id", type: { type: "double" }, nullable: true },
+                  ],
+                },
+              }),
+            );
+          } else if (req.url?.endsWith("/query/")) {
+            req.resume();
+            requestId = String(req.headers["x-request-id"]);
+            res.writeHead(200, {
+              "Content-Type": "application/vnd.apache.arrow.stream",
+              "x-lancedb-version": "7",
+            });
+            res.write(ipc.subarray(0, -8));
+            if (outcome !== "closed") res.end();
+          } else {
+            res.writeHead(404).end();
+          }
+        },
+        async (db) => {
+          const table = await db.openTable("test");
+          const result = await table.query().toResult();
+          expect((await result.next()).value.numRows).toBe(serverBatch.numRows);
+          expect(() => result.metadata()).toThrow(MetadataPendingError);
+          if (outcome === "interrupted after SDK reload") {
+            jest.isolateModules(() => {
+              const reloaded = require("../lancedb") as SdkExports;
+              expect(reloaded.LanceError).not.toBe(LanceError);
+            });
+          }
+          const pending = result.next().finally(() => {
+            if (outcome === "interrupted after SDK reload") {
+              // Restore the shared native prototypes for later tests in this file.
+              installLanceErrorTranslation(require("../lancedb/native.js"));
+            }
+          });
+          if (outcome === "closed") {
+            const cancelled = expect(pending).rejects.toThrow(
+              MetadataCancelledError,
+            );
+            await result.close();
+            await cancelled;
+            expect(() => result.metadata()).toThrow(MetadataCancelledError);
+          } else {
+            await expect(pending).rejects.toBeInstanceOf(LanceError);
+            expect(requestId).toBeTruthy();
+            const details = { code: "ResponseInterrupted", requestId };
+            await expect(pending).rejects.toMatchObject(details);
+            await result.close();
+            expect(() => result.metadata()).toThrow(
+              expect.objectContaining(details),
+            );
+          }
+        },
+      );
+    },
+  );
 
   it("rejects nprobes(0) before sending a query", async () => {
     const requests: string[] = [];
@@ -792,17 +891,55 @@ describe("remote connection", () => {
         try {
           await db.tableNames();
           fail("expected an error");
-          // biome-ignore lint/suspicious/noExplicitAny: skip
-        } catch (e: any) {
+        } catch (e: unknown) {
+          expect(e).toBeInstanceOf(RetryError);
+          if (!(e instanceof RetryError)) {
+            throw e;
+          }
+          expect(e.code).toBe("Retry");
           expect(e.message).toContain("Hit retry limit for request_id=");
-          expect(e.message).toContain("Caused by: Http error");
-          expect(e.message).toContain("500 Internal Server Error");
+          expect(e.message).not.toContain("Caused by:");
+          expect(e.requestId).toEqual(expect.any(String));
+          expect(e.cause).toBeInstanceOf(HttpError);
+          if (!(e.cause instanceof HttpError)) {
+            throw e.cause;
+          }
+          expect(e.cause.message).toContain("Http error");
+          expect(`${e.message}\n${e.cause.message}`).toContain("500");
         }
       },
       {
         clientConfig: {
           retryConfig: { retries: 2 },
         },
+      },
+    );
+  });
+
+  it("reports resource identity supplied only by x-lancedb-resource", async () => {
+    const resource = Buffer.from(
+      // biome-ignore lint/style/useNamingConvention: Flight resource wire format
+      JSON.stringify({ kind: "table", name: "docs", namespace_path: ["ns"] }),
+    ).toString("base64url");
+    await withMockDatabase(
+      (_req, res) => {
+        res
+          .writeHead(400, { "x-lancedb-resource": resource })
+          .end("bad request");
+      },
+      async (db) => {
+        const error = await db.tableNames().then(
+          () => undefined,
+          (e: unknown) => e,
+        );
+        expect(error).toBeInstanceOf(HttpError);
+        if (!(error instanceof HttpError)) {
+          throw error;
+        }
+        expect(error.statusCode).toBe(400);
+        expect(error.resourceKind).toBe("table");
+        expect(error.resourceName).toBe("docs");
+        expect(error.namespacePath).toEqual(["ns"]);
       },
     );
   });
@@ -1930,7 +2067,7 @@ describe("remote connection", () => {
     ]);
   });
 
-  it("uses an explicit type and nested params for remote scalar plugin indexes", async () => {
+  it("sends distinct requests for NGram and scalar plugin indexes", async () => {
     const createIndexBodies: Record<string, unknown>[] = [];
 
     await withMockDatabase(
@@ -1944,6 +2081,7 @@ describe("remote connection", () => {
               schema: {
                 fields: [
                   { name: "id", type: { type: "int32" }, nullable: false },
+                  { name: "text", type: { type: "string" }, nullable: false },
                 ],
               },
             }),
@@ -1967,6 +2105,8 @@ describe("remote connection", () => {
       },
       async (db) => {
         const table = await db.openTable("t");
+        await table.createIndex("text", { config: Index.ngram() });
+        await table.createIndex("text", { config: Index.plugin("ngram") });
         await table.createIndex("id", { config: Index.plugin(" ZoneMap ") });
         await table.createIndex("id", {
           config: Index.plugin("bloomfilter", {
@@ -1984,6 +2124,10 @@ describe("remote connection", () => {
     );
 
     expect(createIndexBodies).toEqual([
+      // biome-ignore lint/style/useNamingConvention: wire format
+      { column: "text", index_type: "NGRAM" },
+      // biome-ignore lint/style/useNamingConvention: wire format
+      { column: "text", index_type: "PLUGIN", plugin_type: "NGRAM" },
       // biome-ignore lint/style/useNamingConvention: wire format
       { column: "id", index_type: "PLUGIN", plugin_type: "ZONEMAP" },
       {
@@ -2013,6 +2157,79 @@ describe("remote connection", () => {
         params: {},
       },
     ]);
+  });
+
+  it.each([
+    ["ZoneMap", () => Index.zoneMap(), { ["index_type"]: "ZONEMAP" }],
+    [
+      "default BloomFilter",
+      () => Index.bloomFilter(),
+      { ["index_type"]: "BLOOM_FILTER" },
+    ],
+    [
+      "BloomFilter numberOfItems",
+      () => Index.bloomFilter({ numberOfItems: 64 }),
+      { ["index_type"]: "BLOOM_FILTER", ["number_of_items"]: 64 },
+    ],
+    [
+      "BloomFilter probability",
+      () => Index.bloomFilter({ probability: 0.01 }),
+      { ["index_type"]: "BLOOM_FILTER", probability: 0.01 },
+    ],
+    [
+      "custom BloomFilter",
+      () => Index.bloomFilter({ numberOfItems: 64, probability: 0.01 }),
+      {
+        ["index_type"]: "BLOOM_FILTER",
+        ["number_of_items"]: 64,
+        probability: 0.01,
+      },
+    ],
+    [
+      "BloomFilter with a large numberOfItems",
+      () => Index.bloomFilter({ numberOfItems: Number.MAX_SAFE_INTEGER }),
+      {
+        ["index_type"]: "BLOOM_FILTER",
+        ["number_of_items"]: Number.MAX_SAFE_INTEGER,
+      },
+    ],
+  ])("sends %s options to remote tables", async (_, config, expected) => {
+    let createIndexBody: Record<string, unknown> | undefined;
+
+    await withMockDatabase(
+      (req, res) => {
+        if (req.url?.endsWith("/describe/")) {
+          res.writeHead(200, { "Content-Type": "application/json" }).end(
+            JSON.stringify({
+              name: "t",
+              version: 1,
+              schema: {
+                fields: [
+                  { name: "id", type: { type: "int64" }, nullable: false },
+                ],
+              },
+            }),
+          );
+        } else if (req.url?.endsWith("/create_index/")) {
+          let raw = "";
+          req.on("data", (chunk) => {
+            raw += chunk;
+          });
+          req.on("end", () => {
+            createIndexBody = JSON.parse(raw);
+            res.writeHead(200).end();
+          });
+        } else {
+          res.writeHead(404).end();
+        }
+      },
+      async (db) => {
+        const table = await db.openTable("t");
+        await table.createIndex("id", { config: config() });
+      },
+    );
+
+    expect(createIndexBody).toEqual({ column: "id", ...expected });
   });
 
   it("diffs and cherry-picks remote branches", async () => {

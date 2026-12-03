@@ -581,6 +581,28 @@ export type BaseTokenizer =
   | `lindera/${string}`;
 
 /**
+ * Options to create a Bloom filter index.
+ */
+export interface BloomFilterOptions {
+  /**
+   * The number of rows covered by each Bloom filter. Must be a positive safe integer.
+   *
+   * Defaults to 8192, unless overridden by Lance's
+   * `LANCE_BLOOMFILTER_DEFAULT_NUMBER_OF_ITEMS` environment variable.
+   */
+  numberOfItems?: number;
+
+  /**
+   * The desired false-positive probability. Must be finite and strictly between zero and one.
+   * Lower values use more space.
+   *
+   * Defaults to 0.00057, unless overridden by Lance's
+   * `LANCE_BLOOMFILTER_DEFAULT_PROBABILITY` environment variable.
+   */
+  probability?: number;
+}
+
+/**
  * Options to create a full text search index
  */
 export interface FtsOptions {
@@ -676,6 +698,57 @@ export interface FtsOptions {
    * the experimental FTS V3 format and may introduce breaking changes.
    */
   blockSize?: 128 | 256;
+
+  /**
+   * The analyzer family to use.
+   *
+   * "code" selects the code analyzer, which is the same as
+   * `baseTokenizer: "code"`. "text" selects a text-family analyzer with the
+   * selected `baseTokenizer`. When it is not set, the analyzer is inferred
+   * from `baseTokenizer`.
+   *
+   * "code" cannot be combined with a `baseTokenizer` other than "simple" or
+   * "code", and "text" cannot be combined with `baseTokenizer: "code"`.
+   */
+  analyzer?: "text" | "code";
+
+  /**
+   * Split code identifiers such as `camelCase` and `snake_case` into subwords.
+   *
+   * Setting this to true requires the code analyzer. The default is false, so
+   * `analyzer: "code"` alone keeps identifiers whole.
+   *
+   * Note: with the default `preserveOriginal`, partial-identifier AND and
+   * phrase queries on JSON columns can miss matches
+   * (https://github.com/lance-format/lance/issues/9674). Spell phrase queries
+   * with the same identifier boundaries as the indexed text
+   * (https://github.com/lance-format/lance/issues/9658).
+   */
+  splitIdentifiers?: boolean;
+
+  /**
+   * Split identifier subwords at letter and number boundaries, for example
+   * `utf8` into `utf` and `8`.
+   *
+   * The code analyzer default is true, but this only takes effect when
+   * `splitIdentifiers` is true.
+   */
+  splitOnNumerics?: boolean;
+
+  /**
+   * Also index the complete identifier next to its subwords.
+   *
+   * The code analyzer default is true, but this only takes effect when
+   * `splitIdentifiers` is true.
+   */
+  preserveOriginal?: boolean;
+
+  /**
+   * Index code operators such as `::`, `->` and `!=`.
+   *
+   * The code analyzer default is false.
+   */
+  indexOperators?: boolean;
 }
 
 /**
@@ -894,6 +967,26 @@ export class Index {
   }
 
   /**
+   * Create an NGram index.
+   *
+   * An `NGram` index is a scalar index on a UTF-8 string column that accelerates
+   * substring filters such as `contains(col, 'needle')`, along with some `LIKE`
+   * and regular-expression predicates. It tokenizes values into overlapping
+   * character trigrams and narrows a scan to the rows that share the query's
+   * trigrams. The exact predicate is then evaluated on those candidates.
+   * Queries shorter than three characters fall back to a scan.
+   *
+   * @example
+   * ```ts
+   * await table.createIndex("text", { config: Index.ngram() });
+   * const rows = await table.query().where("contains(text, 'needle')").toArray();
+   * ```
+   */
+  static ngram() {
+    return new Index(LanceDbIndex.ngram());
+  }
+
+  /**
    * Create a scalar index of a type recognized by a registered database plugin.
    *
    * Use this for index types without a dedicated factory on `Index`.
@@ -925,6 +1018,56 @@ export class Index {
   }
 
   /**
+   * Create a ZoneMap index.
+   *
+   * This index stores min/max summaries for ranges of rows and skips ranges that
+   * cannot match a filter. It works best for numeric or temporal columns whose
+   * values are correlated with row order, such as timestamps or sequential IDs.
+   *
+   * For strings, binary data, and supported types wider than eight bytes, this
+   * index uses per-fragment write seeds. By default, these use version 0 and do
+   * not activate the version 1 table capability.
+   *
+   * A commit that explicitly sets the table configuration key
+   * `lance.zone_write_seeds.version` to `"1"` activates a persistent reader and
+   * writer capability. Upgrade all readers and writers before opting in: clients
+   * that do not support this capability cannot access the resulting snapshots.
+   * Dropping the index or restoring an older version does not remove the
+   * capability from subsequent snapshots.
+   *
+   * @example
+   * ```ts
+   * await table.createIndex("timestamp", { config: Index.zoneMap() });
+   * ```
+   */
+  static zoneMap() {
+    return new Index(LanceDbIndex.zoneMap());
+  }
+
+  /**
+   * Create a Bloom filter index.
+   *
+   * Bloom filters accelerate equality and membership filters by skipping groups
+   * of rows that cannot match. Candidate rows are checked to remove false
+   * positives. This index uses less space than a btree or bitmap index, but does
+   * not accelerate range filters. Unset options use Lance's defaults.
+   *
+   * @example
+   * Tuning a Bloom filter on an Embedded table:
+   *
+   * ```ts
+   * await table.createIndex("id", {
+   *   config: Index.bloomFilter({ numberOfItems: 4096, probability: 0.01 }),
+   * });
+   * ```
+   */
+  static bloomFilter(options?: BloomFilterOptions) {
+    return new Index(
+      LanceDbIndex.bloomFilter(options?.numberOfItems, options?.probability),
+    );
+  }
+
+  /**
    * Create a full text search index
    *
    * A full text search index is an index on a string column, so that you can conduct full
@@ -950,6 +1093,11 @@ export class Index {
         options?.ngramMaxLength,
         options?.prefixOnly,
         options?.blockSize,
+        options?.analyzer,
+        options?.splitIdentifiers,
+        options?.splitOnNumerics,
+        options?.preserveOriginal,
+        options?.indexOperators,
       ),
     );
   }
@@ -1040,6 +1188,10 @@ export interface IndexOptions {
    * Optional custom name for the index.
    *
    * If not provided, a default name will be generated based on the column name.
+   * Existing and generated names remain addressable through index operations,
+   * except that remote tables reject empty names, `.` and `..` to prevent URL
+   * path normalization. Existing `.` or `..` indices on managed tables require
+   * server-side cleanup, or a native connection with direct dataset access.
    */
   name?: string;
 

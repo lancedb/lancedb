@@ -86,7 +86,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .iter()
             .all(|v| v == Some("animals"))
     }));
+    assert_eq!(scan_batches(&table).await?, 3);
     // --8<-- [start:example_tail]
     Ok(())
 }
 // --8<-- [end:example_tail]
+
+// --8<-- [start:scan_batches]
+async fn scan_batches(table: &lancedb::Table) -> lancedb::Result<usize> {
+    use futures::TryStreamExt;
+    use lancedb::query::{ExecutableQuery, QueryBase, QueryExecutionOptions, Select};
+
+    let query = table
+        .query()
+        .select(Select::columns(&["text", "category"]))
+        .with_row_id();
+    let mut options = QueryExecutionOptions::default();
+    options.max_batch_length = 1024;
+
+    let mut batches = query.execute_with_options(options).await?;
+    let mut rows_read = 0;
+    while let Some(batch) = batches.try_next().await? {
+        rows_read += batch.num_rows();
+    }
+    Ok(rows_read)
+}
+// --8<-- [end:scan_batches]

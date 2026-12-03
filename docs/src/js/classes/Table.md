@@ -144,6 +144,35 @@ containing the new version number of the table after altering the columns.
 
 ***
 
+### beginWrite()
+
+```ts
+beginWrite(_mode): Promise<StagedWrite>
+```
+
+Start a staged append or overwrite on this writable table and branch.
+Share the write ID with workers and commit once after their adds finish.
+Enterprise requires a server with multipart write support.
+
+#### Parameters
+
+* **\_mode**: `"append"` \| `"overwrite"` = `"append"`
+
+#### Returns
+
+`Promise`&lt;[`StagedWrite`](StagedWrite.md)&gt;
+
+#### Example
+
+```ts
+const write = await table.beginWrite("append");
+const worker = await workerTable.openWrite(write.id);
+await worker.add([{ id: 42 }], { idempotencyKey: "task-1" });
+const { version } = await write.commit();
+```
+
+***
+
 ### blobColumns()
 
 ```ts
@@ -190,6 +219,11 @@ the `restore` function.
 
 Calling this method will set the table into time-travel mode. If you
 wish to return to standard mode, call `checkoutLatest`.
+
+In LanceDB Embedded, a tag can select a read-only snapshot on another branch.
+`checkoutLatest()` returns to this handle's original branch. Restoring a
+snapshot from another branch is rejected before writing. Use
+[Branches.checkout](Branches.md#checkout) to open that branch before restoring its tag.
 
 #### Parameters
 
@@ -420,8 +454,9 @@ Indices on vector columns will speed up vector searches.
 Indices on scalar columns will speed up filtering (in both
 vector and non-vector searches)
 
-We currently don't support custom named indexes.
-The index name will always be `${column}_idx`.
+The index name defaults to `${column}_idx`. Set [IndexOptions.name](../interfaces/IndexOptions.md#name)
+to use a custom name.
+See [IndexOptions.name](../interfaces/IndexOptions.md#name) for legacy-name cleanup guidance.
 
 On LanceDB Embedded tables the index is built before the returned promise
 resolves. On LanceDB Enterprise tables it resolves once the build is
@@ -520,10 +555,10 @@ account for the replacement caveat described in [Table.createIndex](Table.md#cre
 abstract currentBranch(): null | string
 ```
 
-The branch this table handle is scoped to, or `null` for the main branch.
+The branch of the visible snapshot, or `null` for the main branch.
 
-A handle returned by [Branches.create](Branches.md#create) or [Branches.checkout](Branches.md#checkout)
-reports the branch it targets; a handle opened normally reports `null`.
+During Embedded tag time travel, this can differ from the handle's original
+branch, which `checkoutLatest()` returns to.
 
 #### Returns
 
@@ -1180,6 +1215,9 @@ abstract listIndices(): Promise<IndexConfig[]>
 
 List all indices that have been created with [Table.createIndex](Table.md#createindex)
 
+On older Enterprise servers, this method omits indices named `.`, `..` or
+the empty string because their statistics cannot be requested safely.
+
 On LanceDB Enterprise tables, an index whose build hasn't finished may be
 missing (vector indices) or listed with 0 indexed rows (scalar and FTS
 indices), and `numUnindexedRows` may be undefined. Use
@@ -1287,6 +1325,24 @@ after use.
 #### Returns
 
 `AsyncGenerator`&lt;`null` \| [`BlobFile`](BlobFile.md), `any`, `unknown`&gt;
+
+***
+
+### openWrite()
+
+```ts
+openWrite(_writeId): Promise<StagedWrite>
+```
+
+Reopen a staged write on its original writable table and branch.
+
+#### Parameters
+
+* **\_writeId**: `string`
+
+#### Returns
+
+`Promise`&lt;[`StagedWrite`](StagedWrite.md)&gt;
 
 ***
 
@@ -1667,6 +1723,9 @@ abstract restore(): Promise<void>
 ```
 
 Restore the table to the currently checked out version
+
+LanceDB Embedded rejects a snapshot on another branch before writing.
+Open that branch with [Branches.checkout](Branches.md#checkout) before restoring its tag.
 
 This operation will fail if checkout has not been called previously
 

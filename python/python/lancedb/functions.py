@@ -93,7 +93,7 @@ def _normalize_gpu_request(
     if gpu_class is not None:
         gpu_class = _validate_gpu_class_name(gpu_class)
     if gpu_count is None:
-        gpu_count = 1
+        return True, gpu_class, None
     if isinstance(gpu_count, bool) or not isinstance(gpu_count, int):
         raise ValueError("gpu_count must be a positive integer")
     if not 1 <= gpu_count <= 2**32 - 1:
@@ -784,9 +784,8 @@ class FunctionVersion(_RemoteValue):
     unknown fields inside the open ``image.descriptor`` mapping remain
     available.
 
-    ``name`` and ``namespace_path`` are the Function's parts, as a
-    [SecretReference][lancedb.functions.SecretReference] carries a Secret's;
-    they are what [get_function][lancedb.db.DBConnection.get_function] takes.
+    ``name`` and ``namespace_path`` identify the Function. Pass them to
+    [get_function][lancedb.db.DBConnection.get_function] to look up the Function.
     An empty ``namespace_path`` is the root namespace.
 
     ``source_digest`` identifies the registered source artifact, independently
@@ -803,6 +802,9 @@ class FunctionVersion(_RemoteValue):
     identity was exposed. A missing digest cannot establish a match. Reusing a
     version also requires matching the source and all other registration inputs,
     including signature, Secret bindings, models, and execution controls.
+
+    ``input_storage`` describes the Storage Integration and effective input
+    scope pinned at registration. Unbound versions have no input storage.
 
     ``gpu_class`` records the default GPU pool for this Function version.
     Column/MV creation and refresh can override it independently of the
@@ -835,6 +837,7 @@ class FunctionVersion(_RemoteValue):
     runtime_digest: Optional[str] = None
     signature: FunctionSignature
     secret_bindings: tuple[SecretBinding, ...] = ()
+    input_storage: Optional[Mapping[str, Any]] = None
     created_at_millis: int
     metadata: Mapping[str, str]
     disabled: bool
@@ -1043,6 +1046,9 @@ class FunctionRegistrationRequest(_RemoteValue):
     row_timeout_seconds: Optional[float] = None
     retry_policy: Optional[FunctionRetryPolicy] = None
     secret_bindings: tuple[SecretBinding, ...] = ()
+    storage_integration: Optional[str] = None
+    storage_integration_scope: Optional[str] = None
+    storage_integration_kms_key_arn: Optional[str] = None
     models: tuple[HuggingFaceModel, ...] = ()
     refresh_lock: bool = False
 
@@ -1083,6 +1089,13 @@ class FunctionRegistrationRequest(_RemoteValue):
         """Encode the authored request for Function registration."""
         self._require_authored_runtime(self.runtime)
         return super().to_canonical_json()
+
+    def _with_input_storage(
+        self, options: Mapping[str, str]
+    ) -> FunctionRegistrationRequest:
+        if not options:
+            return self
+        return self._copy(update=options)
 
     def with_refresh_lock(self, refresh_lock: bool) -> FunctionRegistrationRequest:
         """Return this request with the registration-time refresh action set."""
@@ -4046,10 +4059,11 @@ def function(
         any eligible configured GPU class. Use ``"default"`` to select the
         deployment's default pool explicitly.
     gpu_count : int, optional
-        Default GPUs allocated together to each Function worker. Requires ``gpu=True``
-        and defaults to one. Column/MV creation and refresh can override it.
-        Must be a positive integer. Refresh
-        ``total_gpu_count`` limits the total GPUs across the worker fleet.
+        GPUs allocated together to each Function worker. Requires ``gpu=True``
+        and must be a positive integer. When omitted, the registration request
+        leaves the count unset and the server defaults to one. Column/MV
+        creation and refresh can override it. Refresh ``total_gpu_count`` limits
+        the total GPUs across the worker fleet.
     total_cpu_millis : int, optional
         Default total CPU budget for an execution, in millicores (1000 = one
         core). A column/MV declaration or refresh may override this value.
