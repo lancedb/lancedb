@@ -1128,6 +1128,33 @@ def _validate_wand_factor(wand_factor: Optional[float]) -> Optional[float]:
     return wand_factor
 
 
+def _fts_query_text(query: Union[str, FullTextQuery]) -> str:
+    """Return the text of a full-text query, as passed to rerankers.
+
+    Leaf queries give the same text as the native query (a phrase is quoted).
+    A boolean query has no single text, so the texts of its MUST clauses and
+    then its SHOULD clauses are joined with spaces. MUST_NOT clauses describe
+    what to exclude and are left out.
+    """
+    if isinstance(query, str):
+        return query
+    if isinstance(query, PhraseQuery):
+        return f'"{query.query}"'
+    if isinstance(query, (MatchQuery, MultiMatchQuery, CombinedFieldsQuery)):
+        return query.query
+    if isinstance(query, BoostQuery):
+        return _fts_query_text(query.positive)
+    if isinstance(query, BooleanQuery):
+        texts = [
+            _fts_query_text(clause)
+            for occur in (Occur.MUST, Occur.SHOULD)
+            for clause_occur, clause in query.queries
+            if clause_occur == occur
+        ]
+        return " ".join(text for text in texts if text)
+    raise TypeError(f"Unsupported full-text query type: {type(query).__name__}")
+
+
 class FullTextSearchQuery(pydantic.BaseModel):
     """A LanceDB Full Text Search Query
 
@@ -3449,7 +3476,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             results = self._execute_query_prepared(query, timeout=timeout).read_all()
         if self._reranker is not None:
             source = results
-            results = self._reranker.rerank_fts(self._query, results)
+            results = self._reranker.rerank_fts(_fts_query_text(self._query), results)
             check_reranker_result(results)
             results = _merge_query_snapshot(results, source)
         return self._finalize_blob_query_table(
@@ -3868,7 +3895,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             fts_results=fts_results,
             vector_results=vector_results,
             norm=self._norm,
-            fts_query=self._fts_query._query,
+            fts_query=_fts_query_text(self._fts_query._query),
             reranker=self._reranker,
             limit=self._limit or DEFAULT_HYBRID_LIMIT,
             with_row_ids=True,
@@ -5954,6 +5981,11 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
     def get_wand_factor(self) -> Optional[float]:
         return self._inner.get_wand_factor()
 
+    def _reranker_query_text(self) -> str:
+        # get_query() is empty for a boolean query, so derive the text from
+        # the query object, the same way the synchronous builders do.
+        return _fts_query_text(self._inner.to_query_request().full_text_search)
+
     def rerank(
         self,
         reranker: Reranker = RRFReranker(),
@@ -6057,7 +6089,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
             raise
         if self._reranker:
             source = results
-            results = self._reranker.rerank_fts(self.get_query(), results)
+            results = self._reranker.rerank_fts(self._reranker_query_text(), results)
             results = _merge_query_snapshot(results, source)
         return results
 
@@ -6073,7 +6105,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
             raise
         if self._reranker:
             source = results
-            results = self._reranker.rerank_fts(self.get_query(), results)
+            results = self._reranker.rerank_fts(self._reranker_query_text(), results)
             results = _merge_query_snapshot(results, source)
         return results
 
@@ -6098,7 +6130,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
             raise
         if self._reranker:
             source = results
-            results = self._reranker.rerank_fts(self.get_query(), results)
+            results = self._reranker.rerank_fts(self._reranker_query_text(), results)
             results = _merge_query_snapshot(results, source)
         return AsyncRecordBatchReader(results, max_batch_length=max_batch_length)
 
@@ -6834,7 +6866,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
             fts_results=fts_results,
             vector_results=vector_results,
             norm=self._norm,
-            fts_query=fts_query.get_query(),
+            fts_query=fts_query._reranker_query_text(),
             reranker=self._reranker,
             limit=limit,
             with_row_ids=True,
