@@ -12,13 +12,18 @@ dependencies = [
     "tqdm>=4.27.0",
     "lance-namespace>=0.13.0"
 ]
-description = "Embedded database for vector, full-text and hybrid search on Lance tables"
+description = "Multimodal AI data platform: curate, transform, train on and search data in one table, on the open Lance format"
 authors = [{ name = "LanceDB Devs", email = "dev@lancedb.com" }]
 license = { file = "LICENSE" }
 readme = "README.md"
 requires-python = ">=3.11"
 keywords = [
     "lance",
+    "multimodal",
+    "data-curation",
+    "feature-engineering",
+    "training",
+    "pytorch",
     "vector-search",
     "full-text-search",
     "dataset",

@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 290" width="960" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="Your data flows through curate, transform, train and search stages, all on one LanceDB table stored in the Lance format.">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+<path d="M0 0 L10 5 L0 10 z" fill="#8c959f"/></marker></defs>
+<rect x="10" y="40" width="180" height="120" rx="10" fill="#ffffff" stroke="#d0d7de"/>
+<text x="100" y="80" text-anchor="middle" font-size="17" font-weight="600" fill="#1f2328">Your data</text>
+<text x="100" y="106" text-anchor="middle" font-size="13" fill="#59636e">images · video · audio</text>
+<text x="100" y="126" text-anchor="middle" font-size="13" fill="#59636e">text · embeddings</text>
+<text x="100" y="146" text-anchor="middle" font-size="13" fill="#59636e">labels · metadata</text>
+<line x1="192" y1="100" x2="226" y2="100" stroke="#8c959f" stroke-width="2" marker-end="url(#a)"/>
+<rect x="230" y="40" width="162" height="120" rx="10" fill="#ffffff" stroke="#645cfb" stroke-width="1.5"/>
+<path d="M230 50 a10 10 0 0 1 10 -10 h142 a10 10 0 0 1 10 10 v26 h-162 z" fill="#645cfb"/>
+<text x="311.0" y="64" text-anchor="middle" font-size="16" font-weight="600" fill="#ffffff">Curate</text>
+<text x="311.0" y="104" text-anchor="middle" font-size="13" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" fill="#59636e">filter · delete · merge</text>
+<text x="311.0" y="126" text-anchor="middle" font-size="13" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" fill="#59636e">tag versions</text>
+<line x1="394" y1="100" x2="407" y2="100" stroke="#8c959f" stroke-width="2" marker-end="url(#a)"/>
+<line x1="311.0" y1="162" x2="311.0" y2="196" stroke="#645cfb" stroke-width="1.5" stroke-dasharray="4 4"/>
+<rect x="410" y="40" width="162" height="120" rx="10" fill="#ffffff" stroke="#645cfb" stroke-width="1.5"/>
+<path d="M410 50 a10 10 0 0 1 10 -10 h142 a10 10 0 0 1 10 10 v26 h-162 z" fill="#645cfb"/>
+<text x="491.0" y="64" text-anchor="middle" font-size="16" font-weight="600" fill="#ffffff">Transform</text>
+<text x="491.0" y="104" text-anchor="middle" font-size="13" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" fill="#59636e">add_columns</text>
+<text x="491.0" y="126" text-anchor="middle" font-size="13" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" fill="#59636e">backfill features</text>
+<line x1="574" y1="100" x2="587" y2="100" stroke="#8c959f" stroke-width="2" marker-end="url(#a)"/>
+<line x1="491.0" y1="162" x2="491.0" y2="196" stroke="#645cfb" stroke-width="1.5" stroke-dasharray="4 4"/>
+<rect x="590" y="40" width="162" height="120" rx="10" fill="#ffffff" stroke="#645cfb" stroke-width="1.5"/>
+<path d="M590 50 a10 10 0 0 1 10 -10 h142 a10 10 0 0 1 10 10 v26 h-162 z" fill="#645cfb"/>
+<text x="671.0" y="64" text-anchor="middle" font-size="16" font-weight="600" fill="#ffffff">Train</text>
+<text x="671.0" y="104" text-anchor="middle" font-size="13" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" fill="#59636e">PyTorch loader</text>
+<text x="671.0" y="126" text-anchor="middle" font-size="13" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" fill="#59636e">shuffle · splits</text>
+<line x1="754" y1="100" x2="767" y2="100" stroke="#8c959f" stroke-width="2" marker-end="url(#a)"/>
+<line x1="671.0" y1="162" x2="671.0" y2="196" stroke="#645cfb" stroke-width="1.5" stroke-dasharray="4 4"/>
+<rect x="770" y="40" width="162" height="120" rx="10" fill="#ffffff" stroke="#645cfb" stroke-width="1.5"/>
+<path d="M770 50 a10 10 0 0 1 10 -10 h142 a10 10 0 0 1 10 10 v26 h-162 z" fill="#645cfb"/>
+<text x="851.0" y="64" text-anchor="middle" font-size="16" font-weight="600" fill="#ffffff">Search</text>
+<text x="851.0" y="104" text-anchor="middle" font-size="13" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" fill="#59636e">vector · full-text</text>
+<text x="851.0" y="126" text-anchor="middle" font-size="13" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" fill="#59636e">hybrid · filters</text>
+<line x1="851.0" y1="162" x2="851.0" y2="196" stroke="#645cfb" stroke-width="1.5" stroke-dasharray="4 4"/>
+<rect x="230" y="198" width="702" height="70" rx="10" fill="#f1f0ff" stroke="#645cfb" stroke-width="1.5"/>
+<text x="581.0" y="228" text-anchor="middle" font-size="17" font-weight="600" fill="#1f2328">One LanceDB table</text>
+<text x="581.0" y="252" text-anchor="middle" font-size="13" fill="#59636e">open Lance format · local disk or S3 / GCS / Azure · versioned</text>
+</svg>
