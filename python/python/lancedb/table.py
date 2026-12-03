@@ -885,6 +885,42 @@ async def _prepare_add_data(
     return await asyncio.to_thread(to_scannable, data)
 
 
+def _normalize_merge_scannable(
+    base: Scannable,
+    target_schema: pa.Schema,
+    on_bad_vectors: OnBadVectorsType = "error",
+    fill_value: float = 0.0,
+) -> Scannable:
+    """Wrap a Scannable so every scan applies target-schema normalization.
+
+    Preserves `rescannable` and `num_rows` unless `on_bad_vectors == "drop"`,
+    which can reduce row cardinality. Never consumes `base.reader()` during
+    wrapper construction.
+    """
+
+    def _normalize_reader(reader: pa.RecordBatchReader) -> pa.RecordBatchReader:
+        sanitized = _sanitize_data(
+            reader,
+            target_schema,
+            metadata=target_schema.metadata,
+            on_bad_vectors=on_bad_vectors,
+            fill_value=fill_value,
+            allow_subschema=True,
+        )
+        return _drop_nullable_primary_key(sanitized)
+
+    # Probe the normalized output schema using a zero-batch reader so a
+    # one-shot base source is never consumed during wrapper construction.
+    probe = _normalize_reader(pa.RecordBatchReader.from_batches(base.schema, []))
+    num_rows = None if on_bad_vectors == "drop" else base.num_rows
+    return Scannable(
+        schema=probe.schema,
+        num_rows=num_rows,
+        reader=lambda: _normalize_reader(base.reader()),
+        rescannable=base.rescannable,
+    )
+
+
 def _sanitize_data(
     data: "DATA",
     target_schema: Optional[pa.Schema] = None,
@@ -9472,30 +9508,29 @@ class AsyncTable:
             on_bad_vectors = "error"
         if fill_value is None:
             fill_value = 0.0
-        has_json = any(_is_json_field(field) for field in schema)
-        if (
-            on_bad_vectors != "error"
-            or (
-                schema.metadata is not None
-                and b"embedding_functions" in schema.metadata
-            )
-            or has_json
-            or isinstance(new_data, (list, dict, LanceModel))
+        has_blob_v2 = bool(blob_v2_column_paths(schema))
+        if isinstance(new_data, (list, dict, LanceModel)) or (
+            has_blob_v2
+            and _check_for_pandas(new_data)
+            and isinstance(new_data, pd.DataFrame)
         ):
-            data = await asyncio.to_thread(
-                _sanitize_data,
-                new_data,
-                schema,
-                metadata=schema.metadata,
-                on_bad_vectors=on_bad_vectors,
-                fill_value=fill_value,
-                allow_subschema=True,
-            )
-            data = _drop_nullable_primary_key(data)
-            scannable = await asyncio.to_thread(to_scannable, data)
+            # Python objects (JSON dicts/lists, LanceModel, and pandas DataFrames
+            # carrying blob dicts/Blob objects/external URIs) require target-schema
+            # conversion before Arrow construction.
+            reader = await asyncio.to_thread(_into_pyarrow_reader, new_data, schema)
+            arrow_table = await asyncio.to_thread(reader.read_all)
+            base_scannable = await asyncio.to_thread(to_scannable, arrow_table)
         else:
             _register_optional_converters()
-            scannable = await asyncio.to_thread(to_scannable, new_data)
+            base_scannable = await asyncio.to_thread(to_scannable, new_data)
+
+        scannable = await asyncio.to_thread(
+            _normalize_merge_scannable,
+            base_scannable,
+            schema,
+            on_bad_vectors=on_bad_vectors,
+            fill_value=fill_value,
+        )
         return await self._inner.execute_merge_insert(
             scannable,
             dict(
