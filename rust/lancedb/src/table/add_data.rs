@@ -175,14 +175,14 @@ impl AddDataBuilder {
     }
 
     pub async fn execute(self) -> Result<AddResult> {
-        if let Some(parallelism) = self.write_parallelism {
-            if parallelism == 0 || parallelism > MAX_WRITE_PARALLELISM {
-                return Err(Error::InvalidInput {
-                    message: format!(
-                        "write_parallelism must be between 1 and {MAX_WRITE_PARALLELISM}"
-                    ),
-                });
-            }
+        if let Some(parallelism) = self.write_parallelism
+            && (parallelism == 0 || parallelism > MAX_WRITE_PARALLELISM)
+        {
+            return Err(Error::InvalidInput {
+                message: format!(
+                    "write_parallelism must be between 1 and {MAX_WRITE_PARALLELISM}"
+                ),
+            });
         }
 
         self.parent.clone().add(self).await
