@@ -2545,7 +2545,16 @@ impl Table {
         parameters: MergeInsertParams,
         retries: Option<u8>,
     ) -> PyResult<Bound<'a, PyAny>> {
-        let batches: ArrowArrayStreamReader = ArrowArrayStreamReader::from_pyarrow_bound(&data)?;
+        let data: Box<dyn lancedb::data::scannable::Scannable> = if let Ok(scannable) =
+            data.extract::<PyScannable>()
+        {
+            Box::new(scannable)
+        } else {
+            let reader: ArrowArrayStreamReader = ArrowArrayStreamReader::from_pyarrow_bound(&data)?;
+            Box::new(lancedb::data::scannable::RecordBatchReaderScannable::new(
+                Box::new(reader),
+            ))
+        };
         let on = parameters.on.iter().map(|s| s.as_str()).collect::<Vec<_>>();
         let mut builder = self_.inner_ref()?.merge_insert(&on);
         if parameters.when_matched_update_all {
@@ -2578,11 +2587,19 @@ impl Table {
         if let Some(validate_single_shard) = parameters.validate_single_shard {
             builder.validate_single_shard(validate_single_shard);
         }
+        if let Some(source_collect_threshold_bytes) = parameters.source_collect_threshold_bytes {
+            builder.source_collect_threshold_bytes(source_collect_threshold_bytes);
+        }
 
         future_into_py(self_.py(), async move {
-            let res = builder.execute(Box::new(batches)).await.infer_error()?;
+            let res = builder.execute(data).await.infer_error()?;
             Ok(MergeResult::from(res))
         })
+    }
+
+    #[getter]
+    pub fn source_collect_threshold_bytes(&self) -> PyResult<usize> {
+        Ok(self.inner_ref()?.source_collect_threshold_bytes())
     }
 
     pub fn set_unenforced_primary_key<'a>(
@@ -3561,6 +3578,8 @@ pub struct MergeInsertParams {
     use_index: Option<bool>,
     use_rte: Option<bool>,
     validate_single_shard: Option<bool>,
+    #[pyo3(default)]
+    source_collect_threshold_bytes: Option<usize>,
 }
 
 #[pyclass]

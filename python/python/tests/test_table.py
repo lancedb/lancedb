@@ -7732,3 +7732,126 @@ async def test_data_prewarm_job_is_unsupported_locally(tmp_path, asynchronous, m
             NotImplementedError, match="only supported on remote tables"
         ):
             getattr(table, method)(filter="id > 0", concurrency=2)
+
+
+@pytest.mark.asyncio
+async def test_merge_insert_source_collect_threshold_propagation_and_override(tmp_path):
+    default_conn = lancedb.connect(tmp_path / "default_sync")
+    assert getattr(default_conn, "_inner").source_collect_threshold_bytes == 64 * 1024 * 1024
+    default_tbl = default_conn.create_table("t", [{"id": 1, "val": 10}])
+    assert getattr(default_tbl, "_inner").source_collect_threshold_bytes == 64 * 1024 * 1024
+
+    custom_conn = lancedb.connect(
+        tmp_path / "custom_sync", source_collect_threshold_bytes=1024
+    )
+    assert getattr(custom_conn, "_inner").source_collect_threshold_bytes == 1024
+    created = custom_conn.create_table("t", [{"id": 1, "val": 10}])
+    assert getattr(created, "_inner").source_collect_threshold_bytes == 1024
+    opened = custom_conn.open_table("t")
+    assert getattr(opened, "_inner").source_collect_threshold_bytes == 1024
+
+    builder = opened.merge_insert("id").source_collect_threshold_bytes(1)
+    assert builder._source_collect_threshold_bytes == 1
+    reader = pa.RecordBatchReader.from_batches(
+        pa.schema([pa.field("id", pa.int64()), pa.field("val", pa.int64())]),
+        [pa.record_batch({"id": [1, 2], "val": [100, 200]})],
+    )
+    res = (
+        builder.when_matched_update_all().when_not_matched_insert_all().execute(reader)
+    )
+    assert res.num_updated_rows == 1
+    assert res.num_inserted_rows == 1
+
+    async_conn = await lancedb.connect_async(
+        tmp_path / "custom_async", source_collect_threshold_bytes=2048
+    )
+    assert async_conn._inner.source_collect_threshold_bytes == 2048
+    async_tbl = await async_conn.create_table("t", [{"id": 1, "val": 10}])
+    assert getattr(async_tbl, "_inner").source_collect_threshold_bytes == 2048
+    async_opened = await async_conn.open_table("t")
+    assert getattr(async_opened, "_inner").source_collect_threshold_bytes == 2048
+
+    with pytest.raises(ValueError, match="non-negative integer"):
+        lancedb.connect(tmp_path / "neg", source_collect_threshold_bytes=-1)
+    with pytest.raises(ValueError, match="non-negative integer"):
+        await lancedb.connect_async(
+            tmp_path / "bool_async", source_collect_threshold_bytes=True
+        )
+    with pytest.raises(ValueError, match="non-negative integer"):
+        opened.merge_insert("id").source_collect_threshold_bytes(-5)
+
+
+def test_merge_insert_scannable_sources(tmp_path):
+    import pyarrow.dataset as ds
+
+    schema = pa.schema([pa.field("id", pa.int64()), pa.field("val", pa.int64())])
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "sources", pa.table({"id": [1], "val": [10]}, schema=schema)
+    )
+
+    # 1. PyArrow Table
+    table.merge_insert(
+        "id"
+    ).when_matched_update_all().when_not_matched_insert_all().execute(
+        pa.table({"id": [2], "val": [20]}, schema=schema)
+    )
+    # 2. PyArrow RecordBatch
+    table.merge_insert(
+        "id"
+    ).when_matched_update_all().when_not_matched_insert_all().execute(
+        pa.record_batch({"id": [3], "val": [30]}, schema=schema)
+    )
+    # 3. PyArrow RecordBatchReader
+    reader = pa.RecordBatchReader.from_batches(
+        schema, [pa.record_batch({"id": [4], "val": [40]}, schema=schema)]
+    )
+    table.merge_insert(
+        "id"
+    ).when_matched_update_all().when_not_matched_insert_all().execute(reader)
+    # 4. PyArrow Dataset
+    dataset = ds.dataset(pa.table({"id": [5], "val": [50]}, schema=schema))
+    table.merge_insert(
+        "id"
+    ).when_matched_update_all().when_not_matched_insert_all().execute(dataset)
+    # 5. PyArrow Scanner
+    scanner = dataset.scanner()
+    table.merge_insert(
+        "id"
+    ).when_matched_update_all().when_not_matched_insert_all().execute(
+        ds.dataset(pa.table({"id": [6], "val": [60]}, schema=schema)).scanner()
+    )
+    assert scanner is not None
+
+    # 6. Generator / iterable
+    def gen():
+        yield pa.record_batch({"id": [7], "val": [70]}, schema=schema)
+
+    table.merge_insert(
+        "id"
+    ).when_matched_update_all().when_not_matched_insert_all().execute(gen())
+    # 7. Pandas DataFrame
+    import pandas as pd
+
+    table.merge_insert(
+        "id"
+    ).when_matched_update_all().when_not_matched_insert_all().execute(
+        pd.DataFrame({"id": [8], "val": [80]})
+    )
+    # 8. Polars DataFrame (if installed)
+    try:
+        import polars as pl
+    except ImportError:
+        pl = None
+    if pl is not None:
+        table.merge_insert(
+            "id"
+        ).when_matched_update_all().when_not_matched_insert_all().execute(
+            pl.DataFrame({"id": [9], "val": [90]})
+        )
+        expected_ids = list(range(1, 10))
+    else:
+        expected_ids = list(range(1, 9))
+
+    actual_ids = sorted(row["id"] for row in table.to_arrow().to_pylist())
+    assert actual_ids == expected_ids

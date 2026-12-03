@@ -1847,6 +1847,7 @@ def connect_namespace(
     storage_options: Optional[Dict[str, str]] = None,
     session: Optional[Session] = None,
     namespace_client_pushdown_operations: Optional[List[str]] = None,
+    source_collect_threshold_bytes: Optional[int] = None,
 ) -> LanceNamespaceDBConnection:
     """
     Connect to a LanceDB database through a namespace.
@@ -1901,6 +1902,7 @@ def connect_namespace(
                 storage_options=storage_options,
                 session=session,
                 namespace_client_pushdown_operations=namespace_client_pushdown_operations,
+                source_collect_threshold_bytes=source_collect_threshold_bytes,
             )
         )
         return LanceNamespaceDBConnection(
@@ -1937,6 +1939,7 @@ def connect_namespace_async(
     storage_options: Optional[Dict[str, str]] = None,
     session: Optional[Session] = None,
     namespace_client_pushdown_operations: Optional[List[str]] = None,
+    source_collect_threshold_bytes: Optional[int] = None,
 ) -> AsyncLanceNamespaceDBConnection:
     """
     Connect to a LanceDB database through a namespace (returns async connection).
@@ -2004,6 +2007,7 @@ def connect_namespace_async(
                 storage_options=storage_options,
                 session=session,
                 namespace_client_pushdown_operations=namespace_client_pushdown_operations,
+                source_collect_threshold_bytes=source_collect_threshold_bytes,
             )
         )
         return AsyncLanceNamespaceDBConnection(

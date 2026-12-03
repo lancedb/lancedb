@@ -167,6 +167,7 @@ def connect(
     namespace_client_impl: Optional[str] = None,
     namespace_client_properties: Optional[Dict[str, str]] = None,
     namespace_client_pushdown_operations: Optional[List[str]] = None,
+    source_collect_threshold_bytes: Optional[int] = None,
     **kwargs: Any,
 ) -> DBConnection:
     """Connect to a LanceDB database.
@@ -287,6 +288,14 @@ def connect(
     conn : DBConnection
         A connection to a LanceDB database.
     """
+    if source_collect_threshold_bytes is not None and (
+        isinstance(source_collect_threshold_bytes, bool)
+        or not isinstance(source_collect_threshold_bytes, int)
+        or source_collect_threshold_bytes < 0
+    ):
+        raise ValueError(
+            "source_collect_threshold_bytes must be a non-negative integer"
+        )
     if namespace_client_impl is not None:
         if namespace_client_properties is None:
             raise ValueError(
@@ -302,6 +311,7 @@ def connect(
             storage_options=storage_options,
             session=session,
             namespace_client_pushdown_operations=namespace_client_pushdown_operations,
+            source_collect_threshold_bytes=source_collect_threshold_bytes,
         )
 
     if namespace_client_properties is not None and not manifest_enabled:
@@ -368,6 +378,7 @@ def connect(
         session=session,
         manifest_enabled=manifest_enabled,
         namespace_client_properties=namespace_client_properties,
+        source_collect_threshold_bytes=source_collect_threshold_bytes,
     )
 
 
@@ -538,6 +549,7 @@ async def connect_async(
     manifest_enabled: bool = False,
     namespace_client_properties: Optional[Dict[str, str]] = None,
     oauth_config=None,
+    source_collect_threshold_bytes: Optional[int] = None,
 ) -> AsyncConnection:
     """Connect to a LanceDB database.
 
@@ -595,6 +607,10 @@ async def connect_async(
         OAuth configuration for LanceDB Enterprise. This is supported by
         ``connect_async`` only; synchronous ``connect`` uses API key
         authentication for ``db://`` URIs.
+    source_collect_threshold_bytes: int, optional
+        Default threshold in bytes for collecting non-rescannable ``merge_insert``
+        sources in memory before falling back to Lance's replay buffer.
+        Defaults to 64 MiB. Applies to Embedded standard merges.
 
     Examples
     --------
@@ -628,6 +644,14 @@ async def connect_async(
     conn : AsyncConnection
         A connection to a LanceDB database.
     """
+    if source_collect_threshold_bytes is not None and (
+        isinstance(source_collect_threshold_bytes, bool)
+        or not isinstance(source_collect_threshold_bytes, int)
+        or source_collect_threshold_bytes < 0
+    ):
+        raise ValueError(
+            "source_collect_threshold_bytes must be a non-negative integer"
+        )
     if read_consistency_interval is not None:
         read_consistency_interval_secs = read_consistency_interval.total_seconds()
     else:
@@ -652,6 +676,7 @@ async def connect_async(
             manifest_enabled,
             namespace_client_properties,
             oauth_config,
+            source_collect_threshold_bytes,
         )
     )
 

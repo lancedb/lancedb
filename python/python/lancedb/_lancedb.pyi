@@ -153,6 +153,8 @@ class GpuClass:
 
 class Connection(object):
     uri: str
+    @property
+    def source_collect_threshold_bytes(self) -> int: ...
     async def is_open(self): ...
     async def close(self): ...
     def list_namespaces(
@@ -668,10 +670,12 @@ class Table:
     ) -> AddResult: ...
     async def execute_merge_insert(
         self,
-        data: pa.RecordBatchReader,
+        data: Any,
         parameters: Dict[str, Any],
         retries: Optional[int] = None,
     ) -> MergeResult: ...
+    @property
+    def source_collect_threshold_bytes(self) -> int: ...
     async def update(
         self, updates: Dict[str, str], where: Optional[str]
     ) -> UpdateResult: ...
@@ -1047,6 +1051,7 @@ async def connect(
     manifest_enabled: bool = False,
     namespace_client_properties: Optional[Dict[str, str]] = None,
     oauth_config: Optional[Any] = None,
+    source_collect_threshold_bytes: Optional[int] = None,
 ) -> Connection: ...
 def connect_namespace(
     namespace_client_impl: str,
@@ -1055,6 +1060,7 @@ def connect_namespace(
     storage_options: Optional[Dict[str, str]] = None,
     session: Optional[Session] = None,
     namespace_client_pushdown_operations: Optional[List[str]] = None,
+    source_collect_threshold_bytes: Optional[int] = None,
 ) -> Connection: ...
 def connect_namespace_client(
     namespace_client: Any,

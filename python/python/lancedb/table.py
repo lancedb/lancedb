@@ -9472,19 +9472,32 @@ class AsyncTable:
             on_bad_vectors = "error"
         if fill_value is None:
             fill_value = 0.0
-        data = _sanitize_data(
-            new_data,
-            schema,
-            metadata=schema.metadata,
-            on_bad_vectors=on_bad_vectors,
-            fill_value=fill_value,
-            allow_subschema=True,
-        )
-        if isinstance(data, pa.Table):
-            data = pa.RecordBatchReader.from_batches(data.schema, data.to_batches())
-        data = _drop_nullable_primary_key(data)
+        has_json = any(_is_json_field(field) for field in schema)
+        if (
+            on_bad_vectors != "error"
+            or (
+                schema.metadata is not None
+                and b"embedding_functions" in schema.metadata
+            )
+            or has_json
+            or isinstance(new_data, (list, dict, LanceModel))
+        ):
+            data = await asyncio.to_thread(
+                _sanitize_data,
+                new_data,
+                schema,
+                metadata=schema.metadata,
+                on_bad_vectors=on_bad_vectors,
+                fill_value=fill_value,
+                allow_subschema=True,
+            )
+            data = _drop_nullable_primary_key(data)
+            scannable = await asyncio.to_thread(to_scannable, data)
+        else:
+            _register_optional_converters()
+            scannable = await asyncio.to_thread(to_scannable, new_data)
         return await self._inner.execute_merge_insert(
-            data,
+            scannable,
             dict(
                 on=merge._on,
                 when_matched_update_all=merge._when_matched_update_all,
@@ -9497,6 +9510,7 @@ class AsyncTable:
                 use_index=merge._use_index,
                 use_rte=merge._use_rte,
                 validate_single_shard=merge._validate_single_shard,
+                source_collect_threshold_bytes=merge._source_collect_threshold_bytes,
             ),
             retries=retries,
         )

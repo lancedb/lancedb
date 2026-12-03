@@ -1891,6 +1891,7 @@ class LanceDBConnection(DBConnection):
         session: Optional[Session] = None,
         manifest_enabled: bool = False,
         namespace_client_properties: Optional[Dict[str, str]] = None,
+        source_collect_threshold_bytes: Optional[int] = None,
         _inner: Optional[LanceDbConnection] = None,
     ):
         self.storage_options = storage_options
@@ -1947,6 +1948,8 @@ class LanceDBConnection(DBConnection):
                 session,
                 manifest_enabled,
                 namespace_client_properties,
+                None,
+                source_collect_threshold_bytes,
             )
 
         # TODO: It would be nice if we didn't store self.storage_options but it is

@@ -415,6 +415,11 @@ impl MergeInsertBuilder {
         self
     }
 
+    /// Return the configured non-rescannable merge source collection threshold in bytes.
+    pub fn get_source_collect_threshold_bytes(&self) -> usize {
+        self.source_collect_threshold_bytes
+    }
+
     /// Executes the merge insert operation
     ///
     /// Returns version and statistics about the merge operation including the number of rows
@@ -2121,6 +2126,200 @@ mod tests {
         assert_eq!(res.num_updated_rows, 1);
         assert_eq!(res.num_inserted_rows, 54);
         assert_eq!(table.count_rows(None).await.unwrap(), 56);
+    }
+
+    async fn analyze_prepared_merge_source(
+        job: lance::dataset::MergeInsertJob,
+        prepared: super::PreparedMergeSource,
+    ) -> String {
+        match prepared {
+            super::PreparedMergeSource::Provider(provider) => {
+                job.analyze_plan_provider(provider).await.unwrap()
+            }
+            super::PreparedMergeSource::Batches(batches) => {
+                job.analyze_plan_batches(batches).await.unwrap()
+            }
+            super::PreparedMergeSource::Stream(stream) => job.analyze_plan(stream).await.unwrap(),
+        }
+    }
+
+    fn assert_hash_join_builds_on_source_not_target(plan: &str) {
+        let join_idx = plan
+            .find("HashJoinExec:")
+            .unwrap_or_else(|| panic!("expected HashJoinExec in plan:\n{plan}"));
+        let after_join = &plan[join_idx..];
+        let source_pos = after_join
+            .find("ScannableExec")
+            .or_else(|| after_join.find("DataSourceExec"))
+            .unwrap_or_else(|| panic!("expected source scan under HashJoinExec:\n{plan}"));
+        let target_pos = after_join.find("LanceRead").unwrap_or_else(|| {
+            panic!("expected LanceRead target scan under HashJoinExec:\n{plan}")
+        });
+        assert!(
+            source_pos < target_pos,
+            "expected small source to be the HashJoinExec build side (first child before LanceRead):\n{plan}"
+        );
+    }
+
+    #[tokio::test]
+    async fn planner_small_rescannable_and_collected_oneshot_sources_select_source_as_build_side() {
+        use lance::dataset::{MergeInsertBuilder as LanceMergeInsertBuilder, WhenMatched};
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("val", DataType::Int32, false),
+        ]));
+        let n = 10_000i32;
+        let initial = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..n)),
+                Arc::new(Int32Array::from_iter_values(0..n)),
+            ],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("planner_target", initial)
+            .execute()
+            .await
+            .unwrap();
+        let dataset = table.as_native().unwrap().dataset.get().await.unwrap();
+
+        let small_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int32Array::from(vec![100, 200])),
+            ],
+        )
+        .unwrap();
+
+        // 1. Rescannable source -> ScannableProvider with Exact(2) -> source is HashJoinExec build side
+        let prepared_rescannable =
+            super::prepare_merge_source(Box::new(vec![small_batch.clone()]), 64 * 1024 * 1024)
+                .await
+                .unwrap();
+        assert!(matches!(
+            prepared_rescannable,
+            super::PreparedMergeSource::Provider(_)
+        ));
+        let mut builder =
+            LanceMergeInsertBuilder::try_new(dataset.clone(), vec!["id".to_string()]).unwrap();
+        builder
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(lance::dataset::WhenNotMatched::InsertAll)
+            .use_index(false);
+        let plan_rescannable =
+            analyze_prepared_merge_source(builder.try_build().unwrap(), prepared_rescannable).await;
+        assert_hash_join_builds_on_source_not_target(&plan_rescannable);
+
+        // 2. One-shot source under threshold -> Batches with Exact(2) -> source is HashJoinExec build side
+        let reader: Box<dyn RecordBatchReader + Send> =
+            Box::new(RecordBatchIterator::new(vec![Ok(small_batch)], schema));
+        let prepared_oneshot = super::prepare_merge_source(Box::new(reader), 64 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(matches!(
+            prepared_oneshot,
+            super::PreparedMergeSource::Batches(_)
+        ));
+        let mut builder =
+            LanceMergeInsertBuilder::try_new(dataset, vec!["id".to_string()]).unwrap();
+        builder
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(lance::dataset::WhenNotMatched::InsertAll)
+            .use_index(false);
+        let plan_oneshot =
+            analyze_prepared_merge_source(builder.try_build().unwrap(), prepared_oneshot).await;
+        assert_hash_join_builds_on_source_not_target(&plan_oneshot);
+    }
+
+    #[tokio::test]
+    async fn planner_oneshot_over_threshold_routes_through_lance_replay_and_inexact_stats() {
+        use datafusion::execution::context::SessionContext;
+        use datafusion_catalog::TableProvider;
+        use datafusion_common::stats::Precision;
+        use datafusion_physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+        use lance::dataset::{MergeInsertBuilder as LanceMergeInsertBuilder, WhenMatched};
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("val", DataType::Int32, false),
+        ]));
+        let initial = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
+                Arc::new(Int32Array::from(vec![10, 20, 30, 40])),
+            ],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("planner_replay", initial)
+            .execute()
+            .await
+            .unwrap();
+        let dataset = table.as_native().unwrap().dataset.get().await.unwrap();
+
+        let b1 = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int32Array::from(vec![100, 200])),
+            ],
+        )
+        .unwrap();
+        let b2 = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![5])),
+                Arc::new(Int32Array::from(vec![500])),
+            ],
+        )
+        .unwrap();
+        let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            vec![Ok(b1.clone()), Ok(b2)],
+            schema,
+        ));
+        let prepared = super::prepare_merge_source(Box::new(reader), 1)
+            .await
+            .unwrap();
+        assert!(matches!(prepared, super::PreparedMergeSource::Stream(_)));
+
+        let mut builder =
+            LanceMergeInsertBuilder::try_new(dataset, vec!["id".to_string()]).unwrap();
+        builder
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(lance::dataset::WhenNotMatched::InsertAll)
+            .use_index(false);
+        let plan = analyze_prepared_merge_source(builder.try_build().unwrap(), prepared).await;
+        assert!(
+            plan.contains("HashJoinExec"),
+            "expected HashJoinExec in replay plan:\n{plan}"
+        );
+
+        // Verify InexactRowCountProvider exposes Precision::Inexact lower-bound row count.
+        let inner = Arc::new(
+            crate::table::datafusion::scannable_exec::ScannableProvider::new(Box::new(vec![b1])),
+        );
+        let inexact =
+            crate::table::datafusion::scannable_exec::InexactRowCountProvider::new(inner, 2);
+        let ctx = SessionContext::new();
+        let inexact_plan = inexact.scan(&ctx.state(), None, &[], None).await.unwrap();
+        let stats = StatisticsContext::new()
+            .compute(&*inexact_plan, &StatisticsArgs::new())
+            .unwrap();
+        assert_eq!(stats.num_rows, Precision::Inexact(2));
     }
 }
 

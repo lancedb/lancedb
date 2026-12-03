@@ -39,6 +39,7 @@ class LanceMergeInsertBuilder(object):
         self._use_index = True
         self._use_rte = None
         self._validate_single_shard = None
+        self._source_collect_threshold_bytes = None
 
     def when_matched_update_all(
         self, *, where: Optional[str] = None
@@ -171,6 +172,37 @@ class LanceMergeInsertBuilder(object):
             Whether to check every row routes to one shard. Defaults to `True`.
         """
         self._validate_single_shard = validate_single_shard
+        return self
+
+    def source_collect_threshold_bytes(
+        self, threshold_bytes: int
+    ) -> LanceMergeInsertBuilder:
+        """
+        Override the non-rescannable merge source collection threshold in bytes.
+
+        When the source cannot be rescanned (for example a ``RecordBatchReader``
+        or generator), batches are collected in memory up to this threshold so
+        small inputs can use the materialized batch path with exact statistics.
+        If the threshold is exceeded, the consumed prefix and remaining stream
+        are re-chained through Lance's replay path.
+
+        Defaults to the connection's ``source_collect_threshold_bytes`` (64 MiB).
+
+        Parameters
+        ----------
+        threshold_bytes: int
+            Maximum number of array memory bytes to collect before falling back
+            to streaming replay.
+        """
+        if (
+            isinstance(threshold_bytes, bool)
+            or not isinstance(threshold_bytes, int)
+            or threshold_bytes < 0
+        ):
+            raise ValueError(
+                "source_collect_threshold_bytes must be a non-negative integer"
+            )
+        self._source_collect_threshold_bytes = threshold_bytes
         return self
 
     def execute(

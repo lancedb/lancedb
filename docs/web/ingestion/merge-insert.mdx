@@ -254,6 +254,28 @@ safeguard. Confirm that the merge can use the indexed path and profile represent
 your memory limits.
 </Warning>
 
+### Source statistics and collection threshold {#source-statistics}
+
+How `merge_insert` prepares its incoming data depends on whether the source can be scanned more than once:
+
+- **Rescannable sources** (such as Arrow `Table` / `RecordBatch`, `Vec<RecordBatch>`, Polars/Pandas DataFrames, and PyArrow `Dataset` / `Scanner` inputs) preserve their row-count statistics for the join planner and can be rescanned directly if a native write conflict retry occurs.
+- **Rust source forms**: `MergeInsertBuilder::execute` accepts any `IntoScannable` input, including `RecordBatch`, `Vec<RecordBatch>`, `SendableRecordBatchStream`, `Box<dyn RecordBatchReader + Send>` (and concrete `Box<R>` readers such as `Box<RecordBatchIterator<...>>`), and `Box<dyn Scannable>`.
+- **One-shot sources** (such as `RecordBatchReader`, Python generators/iterables, and `SendableRecordBatchStream`) do not expose an upfront row count and cannot be rescanned. For **Embedded standard merges**, LanceDB collects incoming batches in memory up to `source_collect_threshold_bytes` (default **64 MiB**):
+  - If the stream reaches EOF within the threshold, the collected batches are passed as a materialized batch source with exact row-count statistics.
+  - If the collected bytes exceed the threshold (or if the threshold is set to `0`), LanceDB stops buffering in the client wrapper, re-chains the consumed prefix with the remaining stream in order, and hands the stream to Lance's replay buffer (which spills to disk when its own memory budget is exceeded).
+
+You can override the default 64 MiB threshold at the connection level or per merge operation:
+
+- **Python**: `lancedb.connect(..., source_collect_threshold_bytes=...)` / `lancedb.connect_async(..., source_collect_threshold_bytes=...)`, or `table.merge_insert("id").source_collect_threshold_bytes(...)`.
+- **TypeScript**: `connect(uri, { sourceCollectThresholdBytes: ... })`, or `table.mergeInsert("id").sourceCollectThresholdBytes(...)`.
+- **Rust**: `connect(uri).source_collect_threshold_bytes(...)`, or `table.merge_insert(&["id"]).source_collect_threshold_bytes(...)`.
+
+Per-operation overrides take precedence over the connection default.
+
+<Note>
+`source_collect_threshold_bytes` controls Embedded standard merges only (LSM/MemWAL merges are unaffected). On **Enterprise** (`db://`) connections, the client still buffers its source to support HTTP transport retries, so `source_collect_threshold_bytes` does not bound Enterprise client-side memory.
+</Note>
+
 ## Check the merged records {#verify}
 
 Inspect the keys that should have changed, confirm that unrelated rows remain,

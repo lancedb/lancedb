@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use arrow_array::RecordBatch;
 use lancedb::{ipc::ipc_file_to_batches, table::merge::MergeInsertBuilder};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -64,9 +65,31 @@ impl NativeMergeInsertBuilder {
         this
     }
 
+    #[napi]
+    pub fn source_collect_threshold_bytes(&self, bytes: i64) -> napi::Result<Self> {
+        let bytes = usize::try_from(bytes).map_err(|_| {
+            napi::Error::from_reason("sourceCollectThresholdBytes must be non-negative")
+        })?;
+        let mut this = self.clone();
+        this.inner.source_collect_threshold_bytes(bytes);
+        Ok(this)
+    }
+
+    #[napi]
+    pub fn get_source_collect_threshold_bytes(&self) -> napi::Result<i64> {
+        Ok(self.inner.get_source_collect_threshold_bytes() as i64)
+    }
+
     #[napi(catch_unwind)]
     pub async fn execute(&self, buf: Buffer, retries: Option<u32>) -> napi::Result<MergeResult> {
-        let data = ipc_file_to_batches(buf.to_vec()).map_err(|e| convert_error(&e))?;
+        let reader = ipc_file_to_batches(buf.to_vec()).map_err(|e| convert_error(&e))?;
+        let schema = reader.schema();
+        let mut batches: Vec<RecordBatch> = reader
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| convert_error(&lancedb::Error::from(e)))?;
+        if batches.is_empty() {
+            batches.push(RecordBatch::new_empty(schema));
+        }
 
         let mut this = self.clone();
         if let Some(retries) = retries {
@@ -77,7 +100,7 @@ impl NativeMergeInsertBuilder {
 
         let res = this
             .inner
-            .execute(data)
+            .execute(batches)
             .await
             .map_err(|e| convert_error(&e))?;
         Ok(res.into())
