@@ -2,26 +2,30 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 
 use lancedb::ipc::{ipc_file_to_batches, ipc_file_to_schema};
 use lancedb::table::{
-    AddDataMode, ColumnAlteration as LanceColumnAlteration,
+    AddDataMode, ColumnAlteration as LanceColumnAlteration, DeltaRef as LanceDbDeltaRef,
     FieldMetadataUpdate as LanceFieldMetadataUpdate, FtsToken as LanceDbFtsToken,
     FunctionRefreshPlanningConfig as LanceFunctionRefreshPlanningConfig,
-    FunctionRefreshPodResources as LanceFunctionRefreshPodResources,
-    FunctionWorkerResourceBudget as LanceFunctionWorkerResourceBudget, NewColumnTransform, Ref,
-    Table as LanceDbTable,
+    FunctionRefreshPodResources as LanceFunctionRefreshPodResources, NewColumnTransform, Ref,
+    StagedWrite as LanceDbStagedWrite, Table as LanceDbTable, TableDelta as LanceDbTableDelta,
 };
 use napi::Env;
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
 
-use crate::blob::{BlobFile, BlobRangeRequest, copy_blob_buffers, parse_row_ids, spawn_abortable};
+use crate::blob::{
+    BlobDescriptorInput, BlobFile, BlobRangeRequest, copy_blob_buffers, parse_row_ids,
+    spawn_abortable,
+};
 use crate::error::{NapiErrorExt, convert_error};
 use crate::index::Index;
+use crate::iterator::RecordBatchIterator;
 use crate::job::JobFailureInfo;
 use crate::merge::NativeMergeInsertBuilder;
 use crate::query::{Query, TakeQuery, VectorQuery};
@@ -126,6 +130,116 @@ impl CompactionOptions {
     }
 }
 
+/// One endpoint of a table delta: a positive version or a same-branch tag.
+#[napi(object)]
+pub struct DeltaRef {
+    /// A persisted version, expressed as a positive lossless u64 bigint.
+    pub version: Option<BigInt>,
+    /// A tag on the table handle's current branch.
+    pub tag: Option<String>,
+}
+
+impl DeltaRef {
+    fn into_delta_ref(self) -> napi::Result<LanceDbDeltaRef> {
+        match (self.version, self.tag) {
+            (Some(version), None) => {
+                let (negative, value, lossless) = version.get_u64();
+                if negative || !lossless {
+                    return Err(napi::Error::from_reason(
+                        "delta version must be a positive lossless u64 bigint",
+                    ));
+                }
+                if value == 0 {
+                    return Err(napi::Error::from_reason(
+                        "delta version must be greater than zero",
+                    ));
+                }
+                Ok(LanceDbDeltaRef::Version(value))
+            }
+            (None, Some(tag)) => {
+                if tag.is_empty() {
+                    return Err(napi::Error::from_reason(
+                        "delta tag must be a non-empty string",
+                    ));
+                }
+                Ok(LanceDbDeltaRef::Tag(tag))
+            }
+            _ => Err(napi::Error::from_reason(
+                "delta reference must contain exactly one of version or tag",
+            )),
+        }
+    }
+}
+
+/// A committed transaction in a table delta range.
+#[napi(object)]
+pub struct TableDeltaTransaction {
+    pub read_version: BigInt,
+    pub uuid: String,
+    pub operation: String,
+    pub tag: Option<String>,
+    pub transaction_properties: Option<HashMap<String, String>>,
+}
+
+fn parse_add_mode(mode: &str) -> napi::Result<AddDataMode> {
+    match mode {
+        "append" => Ok(AddDataMode::Append),
+        "overwrite" => Ok(AddDataMode::Overwrite),
+        _ => Err(napi::Error::from_reason(format!("Invalid mode: {mode}"))),
+    }
+}
+
+#[napi]
+pub struct StagedWrite {
+    inner: LanceDbStagedWrite,
+}
+
+#[napi]
+impl StagedWrite {
+    #[napi(getter)]
+    pub fn id(&self) -> String {
+        self.inner.id().to_owned()
+    }
+
+    #[napi(getter, ts_return_type = "'append' | 'overwrite'")]
+    pub fn mode(&self) -> &'static str {
+        match self.inner.mode() {
+            AddDataMode::Append => "append",
+            AddDataMode::Overwrite => "overwrite",
+        }
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn input_schema(&self) -> napi::Result<Buffer> {
+        let schema = self.inner.input_schema().await.default_error()?;
+        schema_to_buffer(&schema)
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn add(&self, buf: Buffer, idempotency_key: Option<String>) -> napi::Result<()> {
+        let reader = ipc_file_to_batches(buf.to_vec()).default_error()?;
+        let mut add = self.inner.add(reader);
+        if let Some(key) = idempotency_key {
+            add = add.idempotency_key(key);
+        }
+        add.execute().await.default_error()
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn commit(&self) -> napi::Result<AddResult> {
+        self.inner
+            .commit()
+            .await
+            .map(AddResult::from)
+            .default_error()
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn abort(&self) -> napi::Result<()> {
+        self.inner.abort().await.default_error()
+    }
+}
+
 #[napi]
 pub struct Table {
     // We keep a duplicate of the table name so we can use it for error
@@ -169,6 +283,23 @@ impl Table {
         self.inner.take();
     }
 
+    #[napi(catch_unwind)]
+    pub async fn begin_write(&self, mode: String) -> napi::Result<StagedWrite> {
+        let mode = parse_add_mode(&mode)?;
+        let inner = self.inner_ref()?.begin_write(mode).await.default_error()?;
+        Ok(StagedWrite { inner })
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn open_write(&self, write_id: String) -> napi::Result<StagedWrite> {
+        let inner = self
+            .inner_ref()?
+            .open_write(write_id)
+            .await
+            .default_error()?;
+        Ok(StagedWrite { inner })
+    }
+
     /// Return Schema as empty Arrow IPC file.
     #[napi(catch_unwind)]
     pub async fn schema(&self) -> napi::Result<Buffer> {
@@ -208,13 +339,7 @@ impl Table {
             op = op.retries(retries);
         }
 
-        op = if mode == "append" {
-            op.mode(AddDataMode::Append)
-        } else if mode == "overwrite" {
-            op.mode(AddDataMode::Overwrite)
-        } else {
-            return Err(napi::Error::from_reason(format!("Invalid mode: {}", mode)));
-        };
+        op = op.mode(parse_add_mode(&mode)?);
 
         op = op
             .allow_external_blob_outside_bases(allow_external_blob_outside_bases.unwrap_or(false));
@@ -575,6 +700,21 @@ impl Table {
     }
 
     #[napi(catch_unwind)]
+    pub fn open_blob_file<'env>(
+        &self,
+        env: &'env Env,
+        descriptor: BlobDescriptorInput,
+        signal: Option<AbortSignal>,
+    ) -> napi::Result<PromiseRaw<'env, BlobFile>> {
+        let descriptor = descriptor.into_descriptor()?;
+        let table = self.inner_ref()?.clone();
+        spawn_abortable(env, signal, async move {
+            let file = table.open_blob_file(&descriptor).await.default_error()?;
+            Ok(BlobFile::new(file))
+        })
+    }
+
+    #[napi(catch_unwind)]
     pub fn vector_search(&self, vector: Float32Array) -> napi::Result<VectorQuery> {
         self.query()?.nearest_to(vector)
     }
@@ -633,14 +773,24 @@ impl Table {
         &self,
         column: String,
         options: Option<RefreshColumnOptions>,
+        recovery: Option<FunctionRecoveryOptions>,
     ) -> napi::Result<crate::job::Job> {
-        let options = options.unwrap_or_default().try_into()?;
+        let mut options: lancedb::table::RefreshColumnOptions =
+            options.unwrap_or_default().try_into()?;
+        let typed_result = recovery.is_some();
+        if let Some(recovery) = recovery {
+            recovery.apply(&mut options)?;
+        }
         let job = self
             .inner_ref()?
             .refresh_column_async_with_options(column, options)
             .await
             .default_error()?;
-        Ok(crate::job::Job::new(job))
+        Ok(if typed_result {
+            crate::job::Job::new_typed(job)
+        } else {
+            crate::job::Job::new(job)
+        })
     }
 
     #[napi(catch_unwind)]
@@ -649,18 +799,12 @@ impl Table {
         options: Option<FunctionErrorsOptions>,
     ) -> napi::Result<FunctionErrors> {
         let options = options.unwrap_or_default();
-        let limit = options
-            .limit
-            .map(|limit| {
-                usize::try_from(limit)
-                    .map_err(|_| napi::Error::from_reason("limit must be a non-negative integer"))
-            })
-            .transpose()?;
         let request = lancedb::function::FunctionErrorsRequest {
-            history: false,
+            history: options.history.unwrap_or_default(),
             job_id: options.job_id,
             column: options.column,
-            limit,
+            limit: function_listing_limit(options.limit)?,
+            page_token: options.page_token,
         };
         let errors = self
             .inner_ref()?
@@ -668,6 +812,62 @@ impl Table {
             .await
             .default_error()?;
         Ok(errors.into())
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn quarantine_function_errors(
+        &self,
+        column: String,
+        options: Option<FunctionQuarantineOptions>,
+    ) -> napi::Result<f64> {
+        let options = options.unwrap_or_default();
+        let options = lancedb::function::FunctionQuarantineOptions {
+            quarantined: options.quarantined.unwrap_or(true),
+            job_id: options.job_id,
+            error_type: options.error_type,
+            after_attempts: positive_u32(options.after_attempts, "afterAttempts")?,
+        };
+        let affected = self
+            .inner_ref()?
+            .quarantine_function_errors(&column, options)
+            .await
+            .default_error()?;
+        Ok(affected as f64)
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn function_provenance(
+        &self,
+        column: String,
+        options: Option<FunctionProvenanceOptions>,
+    ) -> napi::Result<FunctionProvenance> {
+        let options = options.unwrap_or_default();
+        let version = match options.version {
+            None => None,
+            Some(Either::A(number)) => Some(positive_safe_integer(number, "version")?),
+            Some(Either::B(bigint)) => {
+                let (negative, value, lossless) = bigint.get_u64();
+                if negative || !lossless || value == 0 {
+                    return Err(napi::Error::from_reason(
+                        "version must be a positive lossless u64 bigint",
+                    ));
+                }
+                Some(value)
+            }
+        };
+        let options = lancedb::function::FunctionProvenanceOptions {
+            version,
+            limit: function_listing_limit(options.limit)?,
+        };
+        let provenance = self
+            .inner_ref()?
+            .function_provenance(&column, options)
+            .await
+            .default_error()?;
+        Ok(FunctionProvenance {
+            records: provenance.records.into_iter().map(Into::into).collect(),
+            truncated: provenance.truncated,
+        })
     }
 
     #[napi(catch_unwind)]
@@ -720,10 +920,16 @@ impl Table {
     }
 
     #[napi(catch_unwind)]
+    #[allow(clippy::too_many_arguments)]
     pub async fn refresh_materialized_view(
         &self,
         source_version: Option<i64>,
         full: Option<bool>,
+        total_cpu_millis: Option<f64>,
+        total_memory_bytes: Option<f64>,
+        total_gpu_count: Option<f64>,
+        gpu_class: Option<String>,
+        gpu_count: Option<f64>,
     ) -> napi::Result<RefreshMaterializedViewResult> {
         let view = lancedb::MaterializedView::from_table(self.inner_ref()?.clone())
             .await
@@ -734,6 +940,30 @@ impl Table {
                 napi::Error::from_reason("sourceVersion must be a non-negative integer")
             })?;
             builder = builder.source_version(version);
+        }
+        let resources: lancedb::table::RefreshColumnOptions = RefreshColumnOptions {
+            total_cpu_millis,
+            total_memory_bytes,
+            total_gpu_count,
+            gpu_class,
+            gpu_count,
+            ..Default::default()
+        }
+        .try_into()?;
+        if let Some(value) = resources.total_cpu_millis {
+            builder = builder.total_cpu_millis(value);
+        }
+        if let Some(value) = resources.total_memory_bytes {
+            builder = builder.total_memory_bytes(value);
+        }
+        if let Some(value) = resources.total_gpu_count {
+            builder = builder.total_gpu_count(value);
+        }
+        if let Some(value) = resources.gpu_class {
+            builder = builder.gpu_class(value);
+        }
+        if let Some(value) = resources.gpu_count {
+            builder = builder.gpu_count(value);
         }
         let result = builder.execute().await.default_error()?;
         Ok(result.into())
@@ -952,6 +1182,19 @@ impl Table {
     #[napi(catch_unwind)]
     pub async fn checkout_latest(&self) -> napi::Result<()> {
         self.inner_ref()?.checkout_latest().await.default_error()
+    }
+
+    /// Compare two persisted versions or same-branch tags.
+    #[napi(catch_unwind)]
+    pub async fn delta(
+        &self,
+        from_version: DeltaRef,
+        to_version: Option<DeltaRef>,
+    ) -> napi::Result<TableDelta> {
+        let from = from_version.into_delta_ref()?;
+        let to = to_version.map(DeltaRef::into_delta_ref).transpose()?;
+        let delta = self.inner_ref()?.delta(from, to).await.default_error()?;
+        Ok(TableDelta::new(delta))
     }
 
     #[napi(catch_unwind)]
@@ -1218,7 +1461,12 @@ pub struct IndexConfig {
 
 impl From<lancedb::index::IndexConfig> for IndexConfig {
     fn from(value: lancedb::index::IndexConfig) -> Self {
-        let index_type = format!("{:?}", value.index_type);
+        // A registered plugin's type is its display name, such as "MinHashLsh",
+        // which `Debug` would render as `Custom("MinHashLsh")`.
+        let index_type = match value.index_type {
+            lancedb::index::IndexType::Custom(name) => name,
+            index_type => format!("{index_type:?}"),
+        };
         Self {
             index_type,
             columns: value.columns,
@@ -1845,18 +2093,76 @@ pub struct FunctionErrorsOptions {
     pub column: Option<String>,
     /// At most this many records (server default 10000, cap 100000).
     pub limit: Option<i64>,
+    /// Include retained historical attempts, including repaired rows. Requires workflow version 1 or later.
+    pub history: Option<bool>,
+    /// Empty starts retained history, including repaired rows, for an exact jobId; otherwise continue that page.
+    pub page_token: Option<String>,
 }
 
-/// Aggregate worker resources for one Enterprise Function refresh.
+fn function_listing_limit(limit: Option<i64>) -> napi::Result<Option<usize>> {
+    limit
+        .map(|limit| {
+            usize::try_from(limit)
+                .map_err(|_| napi::Error::from_reason("limit must be a non-negative integer"))
+        })
+        .transpose()
+}
+
+/// Select current failures to quarantine or release.
 #[napi(object)]
-#[derive(Clone, Debug)]
-pub struct FunctionWorkerResourceBudget {
-    /// Aggregate CPU budget in millicores; 1000 is one CPU.
-    pub cpu_millis: f64,
-    /// Aggregate memory budget in bytes.
-    pub memory_bytes: f64,
-    /// Aggregate GPU budget. Omitted means zero, a CPU-only refresh.
-    pub gpu_count: Option<f64>,
+#[derive(Default)]
+pub struct FunctionQuarantineOptions {
+    /// Quarantine by default. Set false to release failures for later refreshes.
+    pub quarantined: Option<bool>,
+    /// Only failures recorded by this job.
+    pub job_id: Option<String>,
+    /// Only failures with this exception class.
+    pub error_type: Option<String>,
+    /// Only failures with at least this many attempts. Defaults to 1.
+    pub after_attempts: Option<f64>,
+}
+
+/// Snapshot and record limit for a producing-version listing.
+#[napi(object)]
+#[derive(Default)]
+pub struct FunctionProvenanceOptions {
+    /// An exact table version. Defaults to the table handle's read version.
+    pub version: Option<Either<f64, BigInt>>,
+    /// Maximum records to return (server default 10000, cap 100000).
+    pub limit: Option<i64>,
+}
+
+#[napi(object)]
+pub struct FunctionRecoveryOptions {
+    pub retry_errors: Option<bool>,
+    pub retry_job_id: Option<String>,
+    pub retry_error_type: Option<String>,
+    pub include_quarantined: Option<bool>,
+    pub function_version: Option<String>,
+    pub recompute: Option<String>,
+}
+
+impl FunctionRecoveryOptions {
+    fn apply(self, options: &mut lancedb::table::RefreshColumnOptions) -> napi::Result<()> {
+        use lancedb::function::FunctionRecompute;
+        options.retry_errors = self.retry_errors;
+        options.retry_job_id = self.retry_job_id;
+        options.retry_error_type = self.retry_error_type;
+        options.include_quarantined = self.include_quarantined;
+        options.function_version = self.function_version;
+        options.recompute = match self.recompute.as_deref() {
+            None => None,
+            Some("failed") => Some(FunctionRecompute::Failed),
+            Some("all") => Some(FunctionRecompute::All),
+            Some("none") => Some(FunctionRecompute::None),
+            Some(_) => {
+                return Err(napi::Error::from_reason(
+                    "recompute must be 'failed', 'all', or 'none'",
+                ));
+            }
+        };
+        Ok(())
+    }
 }
 
 /// CPU, memory, and ephemeral-storage limits for one Function refresh
@@ -1921,18 +2227,6 @@ fn positive_safe_integer(value: f64, name: &str) -> napi::Result<u64> {
     Ok(value as u64)
 }
 
-fn resource_budget_gpu_count(value: Option<f64>) -> napi::Result<u32> {
-    let Some(value) = value else {
-        return Ok(0);
-    };
-    if !value.is_finite() || value.fract() != 0.0 || !(0.0..=u32::MAX as f64).contains(&value) {
-        return Err(napi::Error::from_reason(
-            "resourceBudget.gpuCount must be an integer between 0 and 4294967295",
-        ));
-    }
-    Ok(value as u32)
-}
-
 fn positive_u32(value: Option<f64>, name: &str) -> napi::Result<Option<u32>> {
     value
         .map(|value| {
@@ -1951,8 +2245,7 @@ fn positive_u32(value: Option<f64>, name: &str) -> napi::Result<Option<u32>> {
 
 /// Options for `Table.refreshColumn` and `Table.refreshColumnAsync`. Every
 /// option is LanceDB Enterprise only; a LanceDB Embedded refresh ignores
-/// `batchSize`, `gpuClass` and `gpuCount` and rejects the rest, including
-/// `resourceBudget`.
+/// `batchSize`, `gpuClass` and `totalGpuCount` and rejects the rest.
 #[napi(object)]
 #[derive(Clone, Debug, Default)]
 pub struct RefreshColumnOptions {
@@ -1971,19 +2264,22 @@ pub struct RefreshColumnOptions {
     pub max_concurrency: Option<f64>,
     /// GPU class for Function workers.
     pub gpu_class: Option<String>,
-    /// Complete aggregate CPU and memory budget for a registered Function
-    /// refresh. `gpuCount` inside the budget defaults to zero.
-    pub resource_budget: Option<FunctionWorkerResourceBudget>,
+    /// Positive GPU count allocated to each Function worker.
+    pub gpu_count: Option<f64>,
+    /// Override the total CPU budget in millicores for this refresh.
+    pub total_cpu_millis: Option<f64>,
+    /// Override the total memory budget in bytes for this refresh.
+    pub total_memory_bytes: Option<f64>,
     /// CPU, memory, and ephemeral-storage limits for the refresh supervisor.
     pub supervisor_resources: Option<FunctionRefreshPodResources>,
     /// Resources and sizing for the refresh planning fleet.
     pub planning_workers: Option<FunctionRefreshPlanningConfig>,
-    /// Positive aggregate GPU budget for Function workers.
-    pub gpu_count: Option<u32>,
+    /// Nonnegative total GPU budget for Function workers.
+    pub total_gpu_count: Option<f64>,
     /// Override retries of failed user-code calls for this refresh.
     pub retry_policy: Option<FunctionRetryPolicy>,
-    /// `"fail"` (default) stops on a row error; `"skip"` writes null and
-    /// records the error, subject to the failure limits.
+    /// `"fail"` stops on a row error; `"skip"` records it and continues,
+    /// subject to the failure limits. The default is server-dependent.
     pub error_policy: Option<String>,
     /// Under a skip policy, fail the job once more than this share of rows
     /// (0 to 1) has failed.
@@ -2014,17 +2310,14 @@ impl TryFrom<RefreshColumnOptions> for lancedb::table::RefreshColumnOptions {
             .transpose()?;
         options.max_concurrency = positive_u32(value.max_concurrency, "maxConcurrency")?;
         options.gpu_class = value.gpu_class;
-        options.resource_budget = value
-            .resource_budget
-            .map(|budget| {
-                Ok::<_, napi::Error>(
-                    LanceFunctionWorkerResourceBudget::new(
-                        positive_safe_integer(budget.cpu_millis, "resourceBudget.cpuMillis")?,
-                        positive_safe_integer(budget.memory_bytes, "resourceBudget.memoryBytes")?,
-                    )
-                    .with_gpu_count(resource_budget_gpu_count(budget.gpu_count)?),
-                )
-            })
+        options.gpu_count = positive_u32(value.gpu_count, "gpuCount")?;
+        options.total_cpu_millis = value
+            .total_cpu_millis
+            .map(|value| positive_safe_integer(value, "totalCpuMillis"))
+            .transpose()?;
+        options.total_memory_bytes = value
+            .total_memory_bytes
+            .map(|value| positive_safe_integer(value, "totalMemoryBytes"))
             .transpose()?;
         options.supervisor_resources = value
             .supervisor_resources
@@ -2078,7 +2371,20 @@ impl TryFrom<RefreshColumnOptions> for lancedb::table::RefreshColumnOptions {
                 ))
             })
             .transpose()?;
-        options.gpu_count = value.gpu_count;
+        options.total_gpu_count = value
+            .total_gpu_count
+            .map(|count| {
+                if !count.is_finite()
+                    || count.fract() != 0.0
+                    || !(0.0..=u32::MAX as f64).contains(&count)
+                {
+                    return Err(napi::Error::from_reason(
+                        "totalGpuCount must be an integer between 0 and 4294967295",
+                    ));
+                }
+                Ok(count as u32)
+            })
+            .transpose()?;
         options.retry_policy = value.retry_policy.map(|policy| {
             let mut converted = lancedb::function::FunctionRetryPolicy::default();
             if let Some(max_attempts) = policy.max_attempts {
@@ -2143,33 +2449,111 @@ pub struct FunctionErrorRecord {
     /// The row's offset within the fragment; absent when the fragment's
     /// detail was capped.
     pub row_offset: Option<i64>,
+    /// Stable row identity when recorded. It survives compaction and rewrite.
+    pub row_id: Option<BigInt>,
+    /// Physical row address at the recorded version. A rewrite can change it.
+    pub row_address: Option<BigInt>,
     pub column: String,
     pub function: String,
     pub function_version: String,
     pub table_version: i64,
     pub error_type: String,
     pub error_message: String,
+    /// Number of failed invocation attempts, when recorded.
+    pub attempts: Option<u32>,
     /// User-code traceback, possibly truncated by the server.
     pub traceback: Option<String>,
     pub created_at_millis: i64,
+    /// First failure time for this row, when recorded.
+    pub first_seen_at_millis: Option<i64>,
+    /// Latest failure time for this row, when recorded.
+    pub last_seen_at_millis: Option<i64>,
+    /// Whether the failure is quarantined. Absent on older listings.
+    pub quarantined: Option<bool>,
+    /// Source identities for a materialized-view Function invocation.
+    #[napi(ts_type = "unknown")]
+    pub input: Option<serde_json::Value>,
 }
 
-impl From<lancedb::function::FunctionErrorRecord> for FunctionErrorRecord {
-    fn from(record: lancedb::function::FunctionErrorRecord) -> Self {
+impl FunctionErrorRecord {
+    fn from_record(record: lancedb::function::FunctionErrorRecord, has_workflow: bool) -> Self {
         Self {
             job_id: record.job_id,
             fragment_id: record.fragment_id as i64,
             row_offset: record.row_offset.map(i64::from),
+            row_id: record.row_id.map(BigInt::from),
+            row_address: record.row_address.map(BigInt::from),
             column: record.column,
             function: record.function,
             function_version: record.function_version,
             table_version: record.table_version as i64,
             error_type: record.error_type,
             error_message: record.error_message,
+            attempts: record.attempts,
             traceback: record.traceback,
             created_at_millis: record.created_at_millis,
+            first_seen_at_millis: record.first_seen_at_millis,
+            last_seen_at_millis: record.last_seen_at_millis,
+            quarantined: has_workflow.then_some(record.quarantined),
+            input: record.input,
         }
     }
+}
+
+/// One cause among the returned Function errors.
+#[napi(object)]
+pub struct FunctionErrorGroup {
+    pub column: String,
+    pub error_type: String,
+    pub error_message: String,
+    pub rows_failed: BigInt,
+}
+
+impl From<lancedb::function::FunctionErrorGroup> for FunctionErrorGroup {
+    fn from(group: lancedb::function::FunctionErrorGroup) -> Self {
+        Self {
+            column: group.column,
+            error_type: group.error_type,
+            error_message: group.error_message,
+            rows_failed: BigInt::from(group.rows_failed),
+        }
+    }
+}
+
+/// The Function and job that produced one stored value.
+#[napi(object)]
+pub struct FunctionValueProvenance {
+    pub column: String,
+    pub job_id: String,
+    pub function_name: String,
+    pub function_version: String,
+    pub row_id: Option<BigInt>,
+    pub row_address: Option<BigInt>,
+    pub source_version: BigInt,
+    pub published_version: BigInt,
+}
+
+impl From<lancedb::function::FunctionValueProvenance> for FunctionValueProvenance {
+    fn from(record: lancedb::function::FunctionValueProvenance) -> Self {
+        Self {
+            column: record.column,
+            job_id: record.job_id,
+            function_name: record.function_name,
+            function_version: record.function_version,
+            row_id: record.row_id.map(BigInt::from),
+            row_address: record.row_address.map(BigInt::from),
+            source_version: BigInt::from(record.source_version),
+            published_version: BigInt::from(record.published_version),
+        }
+    }
+}
+
+/// A bounded producing-version listing for a table snapshot.
+#[napi(object)]
+pub struct FunctionProvenance {
+    pub records: Vec<FunctionValueProvenance>,
+    /// Whether the listing stopped at its limit.
+    pub truncated: bool,
 }
 
 /// A fragment whose per-row error detail was capped: `rowsSkipped` rows
@@ -2196,14 +2580,20 @@ impl From<lancedb::function::FunctionErrorFragment> for FunctionErrorFragment {
 
 /// A table's per-row Function errors.
 #[napi(object)]
-#[derive(Clone, Debug)]
 pub struct FunctionErrors {
+    /// Version of the Enterprise row-failure workflow, if advertised by the server.
+    pub workflow_version: Option<u16>,
+    /// Grouped causes over the returned records, if the server supports the workflow.
+    /// Counts can be incomplete. Check `truncated` and `fragments` before using them as totals.
+    pub error_groups: Option<Vec<FunctionErrorGroup>>,
     /// The recorded rows, newest job first.
     pub records: Vec<FunctionErrorRecord>,
     /// Fragments whose detail was capped.
     pub fragments: Vec<FunctionErrorFragment>,
     /// Whether the listing stopped at its limit.
     pub truncated: bool,
+    /// Continue the same job/filter. Absent for complete pages and older servers.
+    pub page_token: Option<String>,
 }
 
 /// One exact immutable Function revision attached to a table output.
@@ -2318,10 +2708,19 @@ impl From<lancedb::table::FunctionColumnStatus> for FunctionColumnStatus {
 
 impl From<lancedb::function::FunctionErrors> for FunctionErrors {
     fn from(errors: lancedb::function::FunctionErrors) -> Self {
+        let has_workflow = errors.workflow_version.is_some_and(|version| version >= 1);
         Self {
-            records: errors.records.into_iter().map(Into::into).collect(),
+            workflow_version: errors.workflow_version,
+            error_groups: has_workflow
+                .then(|| errors.error_groups.into_iter().map(Into::into).collect()),
+            records: errors
+                .records
+                .into_iter()
+                .map(|record| FunctionErrorRecord::from_record(record, has_workflow))
+                .collect(),
             fragments: errors.fragments.into_iter().map(Into::into).collect(),
             truncated: errors.truncated,
+            page_token: errors.page_token,
         }
     }
 }
@@ -2417,7 +2816,87 @@ pub struct TagContents {
 pub struct BranchContents {
     pub parent_branch: Option<String>,
     pub parent_version: i64,
+    /// Branch creation time in Unix seconds.
+    pub create_at: i64,
     pub manifest_size: i64,
+    metadata: HashMap<String, String>,
+}
+
+#[napi]
+impl BranchContents {
+    /// Application-defined string metadata stored with the branch.
+    ///
+    /// Every key is preserved, including keys like `__proto__` that ordinary
+    /// object assignment would route to the prototype setter.
+    #[napi(getter, ts_return_type = "Record<string, string>")]
+    pub fn metadata(&self, env: Env) -> napi::Result<Object<'static>> {
+        let raw_env = env.raw();
+        let mut raw_obj = std::ptr::null_mut();
+        unsafe {
+            napi::check_status!(
+                napi::sys::napi_create_object(raw_env, &mut raw_obj),
+                "Failed to create metadata object"
+            )?;
+        }
+        for (key, value) in &self.metadata {
+            define_own_data_property(raw_env, raw_obj, key, value)?;
+        }
+        Ok(Object::from_raw(raw_env, raw_obj))
+    }
+
+    #[napi(setter)]
+    pub fn set_metadata(&mut self, metadata: HashMap<String, String>) {
+        self.metadata = metadata;
+    }
+}
+
+/// Defines `key` as an own enumerable data property holding `value`.
+///
+/// napi-rs converts maps with `napi_set_property`, whose `[[Set]]` semantics
+/// send a `__proto__` key to the prototype setter and drop it from the
+/// object's own keys. `napi_define_properties` uses `[[DefineOwnProperty]]`,
+/// which keeps every key.
+fn define_own_data_property(
+    raw_env: napi::sys::napi_env,
+    raw_obj: napi::sys::napi_value,
+    key: &str,
+    value: &str,
+) -> napi::Result<()> {
+    use napi::sys;
+    use std::ffi::CString;
+    use std::ptr;
+
+    let key_c =
+        CString::new(key).map_err(|e| napi::Error::new(napi::Status::InvalidArg, e.to_string()))?;
+    unsafe {
+        let mut raw_value = ptr::null_mut();
+        napi::check_status!(
+            sys::napi_create_string_utf8(
+                raw_env,
+                value.as_ptr().cast(),
+                value.len() as isize,
+                &mut raw_value
+            ),
+            "Failed to create metadata value"
+        )?;
+        let descriptor = sys::napi_property_descriptor {
+            utf8name: key_c.as_ptr(),
+            name: ptr::null_mut(),
+            method: None,
+            getter: None,
+            setter: None,
+            value: raw_value,
+            attributes: sys::PropertyAttributes::enumerable
+                | sys::PropertyAttributes::writable
+                | sys::PropertyAttributes::configurable,
+            data: ptr::null_mut(),
+        };
+        napi::check_status!(
+            sys::napi_define_properties(raw_env, raw_obj, 1, &descriptor),
+            "Failed to define metadata property"
+        )?;
+    }
+    Ok(())
 }
 
 fn from_tag_hint(name: &str, tag: &str) -> String {
@@ -2426,6 +2905,75 @@ fn from_tag_hint(name: &str, tag: &str) -> String {
     format!(
         "If {tag_literal} is a tag, use branches.create({name_literal}, {{ fromTag: {tag_literal} }}) instead of fromRef."
     )
+}
+
+/// A pinned version range with streaming row changes.
+#[napi]
+pub struct TableDelta {
+    inner: Arc<LanceDbTableDelta>,
+}
+
+impl TableDelta {
+    fn new(inner: LanceDbTableDelta) -> Self {
+        Self {
+            inner: Arc::new(inner),
+        }
+    }
+}
+
+#[napi]
+impl TableDelta {
+    #[napi]
+    pub fn begin_version(&self) -> BigInt {
+        BigInt::from(self.inner.begin_version())
+    }
+
+    #[napi]
+    pub fn end_version(&self) -> BigInt {
+        BigInt::from(self.inner.end_version())
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn inserted_rows(&self) -> napi::Result<RecordBatchIterator> {
+        let stream = self.inner.inserted_rows().await.default_error()?;
+        Ok(RecordBatchIterator::new(stream.into()))
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn updated_rows(&self) -> napi::Result<RecordBatchIterator> {
+        let stream = self.inner.updated_rows().await.default_error()?;
+        Ok(RecordBatchIterator::new(stream.into()))
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn upserted_rows(&self) -> napi::Result<RecordBatchIterator> {
+        let stream = self.inner.upserted_rows().await.default_error()?;
+        Ok(RecordBatchIterator::new(stream.into()))
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn deleted_row_ids(&self) -> napi::Result<RecordBatchIterator> {
+        let stream = self.inner.deleted_row_ids().await.default_error()?;
+        Ok(RecordBatchIterator::new(stream.into()))
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn list_transactions(&self) -> napi::Result<Vec<TableDeltaTransaction>> {
+        let transactions = self.inner.list_transactions().await.default_error()?;
+        Ok(transactions
+            .into_iter()
+            .map(|transaction| TableDeltaTransaction {
+                read_version: BigInt::from(transaction.read_version),
+                uuid: transaction.uuid,
+                operation: transaction.operation.name().to_string(),
+                tag: transaction.tag,
+                transaction_properties: transaction
+                    .transaction_properties
+                    .as_ref()
+                    .map(|properties| (**properties).clone()),
+            })
+            .collect())
+    }
 }
 
 /// Tags label table versions with human-readable names.
@@ -2524,7 +3072,9 @@ impl Branches {
                     BranchContents {
                         parent_branch: v.parent_branch,
                         parent_version: v.parent_version as i64,
+                        create_at: v.create_at as i64,
                         manifest_size: v.manifest_size as i64,
+                        metadata: v.metadata,
                     },
                 )
             })

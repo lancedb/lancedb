@@ -491,6 +491,7 @@ _ARROW_TIME_UNITS = {
     "us": "Microsecond",
     "ns": "Nanosecond",
 }
+_SECONDS_PER_NUMPY_UNIT = {"W": 604_800, "D": 86_400, "h": 3600, "m": 60}
 
 
 @value_to_sql.register(pa.DurationScalar)
@@ -543,6 +544,23 @@ def _(value: np.datetime64):
     return value_to_sql(str(np.datetime_as_string(value, unit="ns", timezone="UTC")))
 
 
+@value_to_sql.register(np.timedelta64)
+def _(value: np.timedelta64):
+    if np.isnat(value):
+        return value_to_sql(None)
+    unit, step = np.datetime_data(value.dtype)
+    # A dtype such as timedelta64[2ms] counts pairs of milliseconds.
+    count = int(value.view(np.int64)) * step
+    if unit in _SECONDS_PER_NUMPY_UNIT:
+        count *= _SECONDS_PER_NUMPY_UNIT[unit]
+        unit = "s"
+    elif unit not in _ARROW_TIME_UNITS:
+        raise ValueError(f"Cannot represent NumPy timedelta64 unit {unit!r} in Arrow")
+    if not -(2**63) <= count < 2**63:
+        raise ValueError("timedelta64 value is out of range for a SQL duration")
+    return value_to_sql(pa.scalar(count, type=pa.duration(unit)))
+
+
 def deprecated(func):
     """This is a decorator which can be used to mark functions
     as deprecated. It will result in a warning being emitted
@@ -582,9 +600,9 @@ def add_note(base_exception: BaseException, note: str):
         raise ValueError("Cannot add note to exception")
 
 
-def tbl_to_tensor(tbl: pa.Table):
+def tbl_to_tensor(tbl: Union[pa.Table, pa.RecordBatch]):
     """
-    Convert a PyArrow Table to a PyTorch Tensor.
+    Convert a PyArrow Table or RecordBatch to a PyTorch Tensor.
 
     Each column is converted to a tensor (using zero-copy via DLPack)
     and the columns are then stacked into a single tensor.
@@ -604,10 +622,14 @@ def tbl_to_tensor(tbl: pa.Table):
     """
     torch = attempt_import_or_raise("torch", "torch")
 
-    def to_tensor(col: pa.ChunkedArray):
-        if col.num_chunks > 1:
-            raise Exception("Single batch was too large to fit into a one-chunk table")
-        return torch.from_dlpack(col.chunk(0))
+    def to_tensor(col: Union[pa.Array, pa.ChunkedArray]):
+        if isinstance(col, pa.ChunkedArray):
+            if col.num_chunks > 1:
+                raise Exception(
+                    "Single batch was too large to fit into a one-chunk table"
+                )
+            col = col.chunk(0) if col.num_chunks else pa.array([], type=col.type)
+        return torch.from_dlpack(col)
 
     return torch.stack([to_tensor(tbl.column(i)) for i in range(tbl.num_columns)])
 

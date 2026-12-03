@@ -4,8 +4,11 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+import math
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
+from copy import copy
 from datetime import timedelta
 from enum import Enum
 from typing import (
@@ -29,19 +32,38 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pydantic
+from pydantic_core import PydanticUndefined
 from typing_extensions import Annotated
 
-from lancedb._lancedb import fts_query_to_json
+from lancedb._lancedb import (
+    _parse_field_path,
+    _share_hybrid_subquery_filter,
+    _uses_sql_subquery_filter,
+    fts_query_to_json,
+)
 from lancedb.background_loop import LOOP
 from . import __version__
 from .arrow import AsyncRecordBatchReader
 from .dependencies import pandas as pd
+from .exceptions import UnsupportedMetadata
+from .query_result import AsyncQueryResult, QueryResult, _track_total_hits
 from .expr import Expr
 from .rerankers.base import Reranker
 from .rerankers.rrf import RRFReranker
 from .rerankers.util import check_reranker_result
-from .schema import blob_column_paths, is_blob_like_field, schema_has_blob_field
-from .util import _validate_query_vector, add_note, flatten_columns, get_uri_scheme
+from .schema import (
+    blob_column_paths,
+    is_blob_like_field,
+    schema_has_blob_field,
+    type_contains_map,
+)
+from .util import (
+    _validate_query_vector,
+    add_note,
+    flatten_columns,
+    get_uri_scheme,
+    inf_vector_column_query,
+)
 from . import _wal_hybrid  # WAL-PK-FUSION: delete.
 from ._blob import (
     BLOB_MODE_TO_HANDLING,
@@ -62,7 +84,7 @@ from ._blob import (
 from .types import BlobMode, QueryProjection
 
 if TYPE_CHECKING:
-    import sys
+    from typing import Self
 
     import PIL
     import polars as pl
@@ -77,11 +99,6 @@ if TYPE_CHECKING:
     from .pydantic import LanceModel
     from .table import AsyncTable, Table
 
-    if sys.version_info >= (3, 11):
-        from typing import Self
-    else:
-        from typing_extensions import Self
-
 T = TypeVar("T", bound="LanceModel")
 
 
@@ -94,80 +111,179 @@ def _top_level_alias_key(alias: Any) -> str | None:
     return None
 
 
-def _top_level_alias_keys(alias: Any) -> set[str]:
-    options = alias.choices if isinstance(alias, pydantic.AliasChoices) else (alias,)
-    return {
-        key for option in options if (key := _top_level_alias_key(option)) is not None
-    }
+def _alias_choices(alias: Any) -> tuple[Any, ...]:
+    return (
+        tuple(alias.choices) if isinstance(alias, pydantic.AliasChoices) else (alias,)
+    )
 
 
 def _single_component_alias(alias: Any) -> str | None:
-    # AliasChoices validates against the first matching source, so only use
-    # its first option as a field-name fallback.
-    option = alias.choices[0] if isinstance(alias, pydantic.AliasChoices) else alias
-    if isinstance(option, pydantic.AliasPath) and len(option.path) != 1:
+    if isinstance(alias, pydantic.AliasPath) and len(alias.path) != 1:
         # A nested path needs a structured payload; do not infer one here.
         return None
-    return _top_level_alias_key(option)
+    return _top_level_alias_key(alias)
+
+
+def _has_alias_value(alias: Any, row: dict) -> bool:
+    if isinstance(alias, pydantic.AliasPath):
+        return alias.search_dict_for_path(row) is not PydanticUndefined
+    return isinstance(alias, str) and alias in row
+
+
+def _maps_to_dicts(value: Any, arrow_type: pa.DataType) -> Any:
+    """Turn the maps in `value`, which Arrow returns as key-value pairs, into dicts."""
+    if value is None:
+        return None
+    if pa.types.is_map(arrow_type):
+        return {
+            _maps_to_dicts(key, arrow_type.key_type): _maps_to_dicts(
+                item, arrow_type.item_type
+            )
+            for key, item in value
+        }
+    if pa.types.is_struct(arrow_type):
+        return {
+            field.name: _maps_to_dicts(value[field.name], field.type)
+            for field in arrow_type
+        }
+    if (
+        pa.types.is_list(arrow_type)
+        or pa.types.is_large_list(arrow_type)
+        or pa.types.is_fixed_size_list(arrow_type)
+    ):
+        return [_maps_to_dicts(item, arrow_type.value_type) for item in value]
+    return value
+
+
+def _table_to_rows(table: pa.Table) -> List[dict]:
+    """Rows of `table` as dicts, with map values as dicts as pydantic expects."""
+    rows = table.to_pylist()
+    map_fields = [field for field in table.schema if type_contains_map(field.type)]
+    for row in rows:
+        for field in map_fields:
+            row[field.name] = _maps_to_dicts(row[field.name], field.type)
+    return rows
 
 
 def _rows_to_models(model: type[T], rows: List[dict]) -> List[T]:
     """Build ``model`` instances from result rows.
 
-    A table created from a LanceModel stores each field under its name, while
-    pydantic validates an aliased field by its alias. Pass a row's value under
-    the alias when the row has the field name but none of the aliases, so a
-    model with aliases can read the tables it wrote; rows keyed by any alias
-    still work.
+    A table created from a LanceModel stores each field under its name. Use a
+    flat validation alias for a stored value when no supplied alias resolves.
     """
     if model.model_config.get("validate_by_alias", True) is False:
         # Name-only validation: pydantic reads field names and ignores aliases.
         return [model(**row) for row in rows]
+    # populate_by_name is the pre-2.11 spelling; an explicit new flag wins.
+    if model.model_config.get(
+        "validate_by_name", model.model_config.get("populate_by_name", False)
+    ):
+        return [model(**row) for row in rows]
+
     aliases = {
-        name: field.validation_alias or field.alias
+        name: _alias_choices(field.validation_alias or field.alias)
         for name, field in model.model_fields.items()
     }
-    # populate_by_name is the pre-2.11 spelling; an explicit new flag wins.
-    accepts_by_name = model.model_config.get(
-        "validate_by_name",
-        model.model_config.get("populate_by_name", False),
-    )
     # Every top-level key some field reads, including the first step of an
     # AliasPath and each choice of an AliasChoices.
-    alias_keys = {}
-    for name, alias in aliases.items():
-        keys = _top_level_alias_keys(alias)
-        if not keys or accepts_by_name:
-            keys.add(name)
-        alias_keys[name] = keys
     readers = {}
-    for name, keys in alias_keys.items():
-        for key in keys:
+    for name, choices in aliases.items():
+        keys = {
+            key for alias in choices if (key := _top_level_alias_key(alias)) is not None
+        }
+        for key in keys or {name}:
             readers.setdefault(key, set()).add(name)
-    renames = {
-        name: target
-        for name, alias in aliases.items()
-        if (target := _single_component_alias(alias)) is not None
+
+    renames = {}
+    for name, choices in aliases.items():
         # Do not move a source that another field reads.
-        and target != name
-        and not (readers.get(name, set()) - {name})
-        # Do not add a source that another field accepts. Introducing a shared
-        # alias key could change that field's Pydantic selection.
-        and not (readers.get(target, set()) - {name})
-    }
+        if readers.get(name, set()) - {name}:
+            continue
+        targets = []
+        for index, alias in enumerate(choices):
+            target = _single_component_alias(alias)
+            if target is None:
+                continue
+            # Do not add a key that another field accepts.
+            if target == name or readers.get(target, set()) - {name}:
+                break
+            targets.append((target, index))
+        if targets:
+            renames[name] = targets
+
     for row in rows:
-        for name, target in renames.items():
-            if name in row and not any(key in row for key in alias_keys[name]):
+        for name, targets in renames.items():
+            choices = aliases[name]
+            if name not in row or any(
+                _has_alias_value(alias, row) for alias in choices
+            ):
+                continue
+            for target, index in targets:
+                candidate = {target: row[name]}
+                # Adding a flat alias can make an earlier path under the same
+                # root point inside the stored value instead of to the value.
+                if any(_has_alias_value(alias, candidate) for alias in choices[:index]):
+                    continue
                 row[target] = row.pop(name)
+                break
     return [model(**row) for row in rows]
 
 
 AnalyzePlanDistributedMetrics = Literal["aggregate", "per_worker", "full"]
 _SYNC_VECTOR_QUERY_TYPES = (list, tuple, np.ndarray, pa.Array, pa.ChunkedArray)
 
+
+def _uses_single_list_rrf(reranker: Optional[Reranker]) -> bool:
+    # A subclass can supply its own vector callback with batch semantics.
+    return (
+        isinstance(reranker, RRFReranker)
+        and getattr(reranker.rerank_vector, "__func__", None)
+        is RRFReranker.rerank_vector
+    )
+
+
+def _check_rrf_multivector_column(
+    schema: Optional[pa.Schema], column: Optional[str], dimension: int
+) -> None:
+    if schema is not None:
+        if column is None:
+            column = inf_vector_column_query(schema, dim=dimension)
+        column_type = schema
+        for name in _parse_field_path(column):
+            column_type = column_type.field(name).type
+        if pa.types.is_list(column_type):
+            return
+    raise NotImplementedError(
+        "RRF does not support batched vector searches. Run one query per vector."
+    )
+
+
 # Number of rows a hybrid query returns when no limit was set on it. This
 # mirrors the default the Rust query builder applies to its sub-queries.
 DEFAULT_HYBRID_LIMIT = 10
+
+# Minimum number of rows each side of a hybrid query fetches before rank
+# fusion. Fusion needs a candidate window larger than the page it returns:
+# with only `limit + offset` rows per side, asking for fewer results can
+# return a different top result instead of just a shorter list (#4758).
+DEFAULT_HYBRID_RANK_WINDOW = 50
+
+
+def _hybrid_sub_query_limit(
+    limit: int, offset: int, reranker: Optional[Reranker]
+) -> int:
+    """Number of rows each side of a hybrid query fetches before reranking.
+
+    Each side always fetches the skipped prefix plus the page itself. For the
+    default RRF reranker the window is raised to DEFAULT_HYBRID_RANK_WINDOW so
+    that a smaller page does not change the fused ranking (#4758). Custom and
+    model rerankers keep the caller's `limit + offset` budget, since every
+    candidate is sent to them, and an empty page never gets the floor.
+    """
+    window = limit + offset
+    if limit > 0 and (reranker is None or type(reranker) is RRFReranker):
+        return max(window, DEFAULT_HYBRID_RANK_WINDOW)
+    return window
 
 
 @runtime_checkable
@@ -238,6 +354,25 @@ def _is_remote_query_table(table: Any) -> bool:
     return not async_table._inner._is_native()
 
 
+def _result_tracking(value: bool | int, table: Any) -> tuple[bool, int | None]:
+    track, cap = _track_total_hits(value)
+    if track and table is not None and _is_remote_query_table(table):
+        # Blob projection preparation may fetch the schema over HTTP.
+        raise UnsupportedMetadata("total_hits is unavailable on LanceDB Enterprise")
+    return track, cap
+
+
+def _validate_result_scan(query: LanceQueryBuilder | AsyncQueryBase) -> None:
+    if query._fragments is not None or query._fragment_ids is not None:
+        raise UnsupportedMetadata("to_result does not support fragment selection")
+    if query._with_row_address and (
+        not isinstance(query, (LanceEmptyQueryBuilder, AsyncQuery))
+        or query._table is None
+        or _is_remote_query_table(query._table)
+    ):
+        raise UnsupportedMetadata("row addresses require a plain Embedded scan")
+
+
 def _query_needs_lance_scanner(builder: Any) -> bool:
     """Whether the query sets options that to_arrow ignores."""
     to_query_object = getattr(builder, "to_query_object", None)
@@ -252,6 +387,21 @@ def _query_needs_lance_scanner(builder: Any) -> bool:
         or query.fragment_ids is not None
         or bool(query.with_row_address)
     )
+
+
+def _accepts_blob_mode(fn: Any) -> bool:
+    """Return whether a custom to_arrow override accepts a blob_mode keyword."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return True
+    blob_param = params.get("blob_mode")
+    if blob_param is not None and blob_param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def _raise_unsupported_fragment_constraints(
@@ -966,6 +1116,18 @@ class BooleanQuery(FullTextQuery):
         return FullTextQueryType.BOOLEAN
 
 
+def _validate_wand_factor(wand_factor: Optional[float]) -> Optional[float]:
+    if wand_factor is not None:
+        if wand_factor < 0 or not math.isfinite(wand_factor):
+            raise ValueError("wand_factor must be finite and non-negative")
+        if wand_factor != 1.0:
+            raise ValueError(
+                f"wand_factor must be None or 1.0 (got {wand_factor}); "
+                "non-default factors are currently unsupported "
+            )
+    return wand_factor
+
+
 class FullTextSearchQuery(pydantic.BaseModel):
     """A LanceDB Full Text Search Query
 
@@ -978,14 +1140,27 @@ class FullTextSearchQuery(pydantic.BaseModel):
     query: str | FullTextQuery
         If a string, it is treated as a MatchQuery.
         If a FullTextQuery object, it is used directly.
+    wand_factor: Optional[float]
+        Factor for dynamic pruning in WAND (Weak AND) search.
     operator: FullTextOperator, optional
         Combine terms in a string query using AND or OR (the default).
         Quoted strings keep phrase semantics regardless of the operator.
     """
 
+    model_config = pydantic.ConfigDict(
+        arbitrary_types_allowed=True,
+        validate_assignment=True,
+    )
+
     columns: Optional[List[str]] = None
     query: Union[str, FullTextQuery]
+    wand_factor: Optional[float] = None
     operator: Optional[FullTextOperator] = None
+
+    @pydantic.field_validator("wand_factor")
+    @classmethod
+    def _validate_wand_factor_field(cls, v: Optional[float]) -> Optional[float]:
+        return _validate_wand_factor(v)
 
     @pydantic.model_validator(mode="after")
     def _validate_operator(self) -> Self:
@@ -1118,6 +1293,10 @@ class Query(pydantic.BaseModel):
     # Internal: the sync query layer already prepared blob row ids.
     _blob_row_id_prepared: bool = pydantic.PrivateAttr(default=False)
 
+    # Internal: forces namespace-backed queries to execute against the local
+    # embedded table instead of using QueryTable pushdown.
+    _force_local_namespace: bool = pydantic.PrivateAttr(default=False)
+
     # The name of the vector column to use for vector search.
     vector_column: Optional[str] = None
 
@@ -1218,6 +1397,9 @@ class Query(pydantic.BaseModel):
 
     order_by: Optional[List[ColumnOrdering]] = None
 
+    # False allows a vector or full-text result to arrive in any order.
+    ordered: Optional[bool] = None
+
     # Tri-state storage-order requirement: None preserves the backend default,
     # True requires manifest order, False allows an unordered scan.
     scan_in_order: Optional[bool] = None
@@ -1255,11 +1437,13 @@ class Query(pydantic.BaseModel):
         query.postfilter = req.postfilter
         if req.order_by is not None:
             query.order_by = [ColumnOrdering(**o) for o in req.order_by]
+        query.ordered = None if req.ordered_results else False
         query.scan_in_order = req.scan_in_order
         if req.full_text_search is not None:
             query.full_text_query = FullTextSearchQuery(
                 columns=None,
                 query=req.full_text_search,
+                wand_factor=getattr(req, "wand_factor", None),
             )
         return query
 
@@ -1327,7 +1511,11 @@ class LanceQueryBuilder(ABC):
         if query_type == "hybrid":
             # hybrid fts and vector query
             return LanceHybridQueryBuilder(
-                table, query, vector_column_name, fts_columns=fts_columns
+                table,
+                query,
+                vector_column_name,
+                fts_columns=fts_columns,
+                fast_search=fast_search,
             )
 
         if query is None:
@@ -1347,7 +1535,11 @@ class LanceQueryBuilder(ABC):
 
         if query_type == "hybrid":
             return LanceHybridQueryBuilder(
-                table, query, vector_column_name, fts_columns=fts_columns
+                table,
+                query,
+                vector_column_name,
+                fts_columns=fts_columns,
+                fast_search=fast_search,
             )
 
         if isinstance(query, (str, FullTextQuery)):
@@ -1502,10 +1694,18 @@ class LanceQueryBuilder(ABC):
                 **kwargs,
             )
 
+        table_schema = self._table.schema
+        has_blob_columns = schema_has_blob_field(table_schema)
         output_schema = getattr(self, "output_schema", None)
-        if output_schema is not None and schema_has_blob_field(output_schema()):
+        if (
+            has_blob_columns
+            and output_schema is not None
+            and schema_has_blob_field(output_schema())
+        ):
             if (flatten is None or blob_mode != "lazy") and timeout is None:
-                df = self._plain_scan_to_pandas(blob_mode, flatten=flatten, **kwargs)
+                df = self._plain_scan_to_pandas(
+                    blob_mode, flatten=flatten, _schema=table_schema, **kwargs
+                )
                 if df is not None:
                     return df
             if _query_needs_lance_scanner(self):
@@ -1513,17 +1713,75 @@ class LanceQueryBuilder(ABC):
                     "this query shape cannot use Lance native pandas conversion"
                 )
 
-        arrow_mode = "descriptions" if blob_mode == "lazy" else blob_mode
-        tbl = self._to_arrow_in_mode(timeout, arrow_mode)
+        arrow_mode: BlobMode = "descriptions" if blob_mode == "lazy" else blob_mode
+        tbl = self._to_arrow_in_mode(timeout, arrow_mode, schema=table_schema)
         if (
             blob_mode == "lazy"
             and schema_has_blob_field(tbl.schema)
-            and not blob_v2_projection_sources(self._table.schema, self._columns)
+            and not blob_v2_projection_sources(
+                table_schema if has_blob_columns else self._table.schema,
+                self._columns,
+            )
         ):
             raise _unsupported_blob_pandas_error(
                 "the query has no fetchable blob v2 source"
             )
         return flatten_columns(tbl, flatten).to_pandas(**kwargs)
+
+    def to_result(self, *, track_total_hits: bool | int = False) -> QueryResult:
+        """Stream one query and read its pre-pagination count after EOF.
+
+        Use True for an exact count or a positive integer for a capped count.
+        Use the result as a context manager to cancel an unfinished read.
+        """
+        from .table import LanceTable
+
+        track, _ = _result_tracking(track_total_hits, self._table)
+
+        _validate_result_scan(self)
+        if isinstance(self, LanceFtsQueryBuilder) and self._explicit_zero_limit:
+            # All result paths, including Python reranking and namespace pushdown,
+            # need the empty page. Keep legacy terminals on this builder reusable.
+            self = copy(self)
+            self._limit = 0
+        if (
+            isinstance(self, LanceHybridQueryBuilder)
+            or getattr(self, "_reranker", None) is not None
+        ):
+            if track:
+                raise UnsupportedMetadata(
+                    "total_hits is unavailable for hybrid or rerank"
+                )
+            if isinstance(self, (LanceHybridQueryBuilder, LanceFtsQueryBuilder)):
+                # These rankers already require the complete candidate set.
+                return QueryResult(self.to_arrow().to_reader())
+            return QueryResult(self.to_batches())
+
+        request = self.to_query_object()
+        if isinstance(
+            self._table, LanceTable
+        ) and self._table._uses_python_query_pushdown(request):
+            if track:
+                raise UnsupportedMetadata(
+                    "total_hits is unavailable for namespace pushdown"
+                )
+            if isinstance(self, LanceFtsQueryBuilder):
+                self._table._ensure_no_legacy_fts_index()
+                sources, schema = self._prepare_blob_execution("lazy")
+                return QueryResult(
+                    self._to_batches_prepared(
+                        batch_size=None,
+                        timeout=None,
+                        blob_mode="lazy",
+                        blob_sources=sources,
+                        schema=schema,
+                    )
+                )
+            return QueryResult(self.to_batches())
+        if isinstance(self, LanceFtsQueryBuilder):
+            self._table._ensure_no_legacy_fts_index()
+        query = self._table._table._sync_query_to_async(request)
+        return QueryResult(LOOP.run(query.to_result(track_total_hits=track_total_hits)))
 
     @abstractmethod
     def to_arrow(
@@ -1626,12 +1884,51 @@ class LanceQueryBuilder(ABC):
         validate_blob_mode(blob_mode)
         return self._to_arrow_in_mode(timeout, blob_mode).to_pylist()
 
+    def _uses_builtin_to_arrow(self) -> bool:
+        return (
+            "to_arrow" not in self.__dict__
+            and type(self).to_arrow in _BUILTIN_SYNC_TO_ARROW
+        )
+
+    def _to_arrow_with_schema(
+        self,
+        *,
+        timeout: Optional[timedelta] = None,
+        blob_mode: BlobMode = "lazy",
+        schema: Optional[pa.Schema] = None,
+    ) -> pa.Table:
+        return self.to_arrow(timeout=timeout, blob_mode=blob_mode)
+
     def _to_arrow_in_mode(
-        self, timeout: Optional[timedelta], blob_mode: BlobMode
+        self,
+        timeout: Optional[timedelta],
+        blob_mode: BlobMode,
+        *,
+        schema: Optional[pa.Schema] = None,
     ) -> pa.Table:
         # Older subclasses may not accept blob_mode. Omit it when it has no effect.
-        if blob_mode == "lazy" or not schema_has_blob_field(self._table.schema):
+        if blob_mode == "lazy":
+            if schema is not None and self._uses_builtin_to_arrow():
+                return self._to_arrow_with_schema(
+                    timeout=timeout, blob_mode="lazy", schema=schema
+                )
             return self.to_arrow(timeout=timeout)
+        if schema is None:
+            schema = self._table.schema
+        if not schema_has_blob_field(schema):
+            if self._uses_builtin_to_arrow():
+                tbl = self._to_arrow_with_schema(
+                    timeout=timeout, blob_mode="lazy", schema=schema
+                )
+            else:
+                tbl = self.to_arrow(timeout=timeout)
+            if blob_mode == "bytes":
+                reject_unmatched_blob_outputs(tbl.schema, {})
+            return tbl
+        if self._uses_builtin_to_arrow():
+            return self._to_arrow_with_schema(
+                timeout=timeout, blob_mode=blob_mode, schema=schema
+            )
         return self.to_arrow(timeout=timeout, blob_mode=blob_mode)
 
     def to_pydantic(
@@ -1651,7 +1948,7 @@ class LanceQueryBuilder(ABC):
         -------
         List[LanceModel]
         """
-        return _rows_to_models(model, self.to_arrow(timeout=timeout).to_pylist())
+        return _rows_to_models(model, _table_to_rows(self.to_arrow(timeout=timeout)))
 
     def to_polars(self, *, timeout: Optional[timedelta] = None) -> "pl.DataFrame":
         """
@@ -1828,13 +2125,14 @@ class LanceQueryBuilder(ABC):
         return query
 
     def _prepare_blob_execution(
-        self, blob_mode: BlobMode
+        self, blob_mode: BlobMode, schema: Optional[pa.Schema] = None
     ) -> tuple[dict[str, str], Optional[pa.Schema]]:
         validate_blob_mode(blob_mode)
-        schema = self._table.schema
+        if schema is None:
+            schema = self._table.schema
+        if not schema_has_blob_field(schema):
+            return {}, schema
         if blob_mode == "lazy":
-            if not schema_has_blob_field(schema):
-                return {}, schema
             # Lazy results hide automatic row ids inside projected blob columns.
             return blob_v2_projection_sources(schema, self._columns), schema
         return self._validated_blob_sources(blob_mode, schema), schema
@@ -1926,6 +2224,8 @@ class LanceQueryBuilder(ABC):
             return {}
         if schema is None:
             schema = self._table.schema
+        if not schema_has_blob_field(schema):
+            return {}
         blob_sources = blob_projection_sources(
             schema,
             self._columns,
@@ -1953,7 +2253,9 @@ class LanceQueryBuilder(ABC):
         if blob_mode == "descriptions":
             return strip_auto_row_ids(tbl, blob_sources)
         reject_unmatched_blob_outputs(tbl.schema, blob_sources)
-        if _is_remote_query_table(self._table) and blob_sources:
+        if not blob_sources:
+            return tbl
+        if _is_remote_query_table(self._table):
             version, identity = _remote_blob_snapshot(tbl.schema)
 
             async def fetch_at_version(column, row_ids):
@@ -2025,12 +2327,12 @@ class LanceQueryBuilder(ABC):
         return pa.RecordBatchReader.from_batches(result_schema, batches())
 
     def with_row_address(self, with_row_address: bool = True) -> Self:
-        """Set whether to return row addresses.
+        """Set whether to return physical row addresses in Embedded base-table scans.
 
         Parameters
         ----------
         with_row_address: bool, default True
-            If True, return the _rowaddr column in the results.
+            If True, include the ``_rowaddr`` column in the results.
 
         Returns
         -------
@@ -2289,14 +2591,17 @@ class LanceQueryBuilder(ABC):
         self,
         blob_mode: BlobMode,
         flatten: Optional[Union[int, bool]] = None,
+        *,
+        _schema: Optional[pa.Schema] = None,
         **kwargs,
     ) -> Optional["pd.DataFrame"]:
         query = self.to_query_object()
         if not _query_is_plain_scan(query):
             return None
+        schema = self._table.schema if _schema is None else _schema
         blob_sources = (
             blob_projection_sources(
-                self._table.schema,
+                schema,
                 query.columns,
                 include_legacy=self._can_fetch_plain_legacy_blobs(blob_mode),
             )
@@ -2315,7 +2620,7 @@ class LanceQueryBuilder(ABC):
             (blob_mode == "bytes" and blob_sources)
             or (
                 blob_mode == "descriptions"
-                and blob_v2_projection_sources(self._table.schema, query.columns)
+                and blob_v2_projection_sources(schema, query.columns)
             )
         ):
             return None
@@ -2323,11 +2628,9 @@ class LanceQueryBuilder(ABC):
             dataset = self._table.to_lance()
         except ImportError as err:
             raise _unsupported_blob_pandas_error(str(err)) from err
-        blob_auto_row_id = self._blob_auto_row_id_enabled()
+        blob_auto_row_id = self._blob_auto_row_id_enabled(schema)
         if blob_mode == "bytes":
-            reject_unfetchable_blob_columns(
-                self._table.schema, query.columns, blob_sources
-            )
+            reject_unfetchable_blob_columns(schema, query.columns, blob_sources)
         scanner = dataset.scanner(
             **_scanner_kwargs_for_query(
                 query,
@@ -2358,7 +2661,22 @@ class LanceQueryBuilder(ABC):
         raise NotImplementedError
 
 
-class LanceVectorQueryBuilder(LanceQueryBuilder):
+class _RankedResultOrder:
+    _ordered_results: bool = True
+
+    def ordered_results(self, ordered: bool) -> Self:
+        """Require vector or full-text results in rank order (the default).
+
+        With False, the selected rows and their scores may arrive in any order.
+        Explicit sort keys, pagination and rerankers still receive ranked input.
+
+        Example: `table.search([1.0, 2.0]).limit(100).ordered_results(False)`.
+        """
+        self._ordered_results = ordered
+        return self
+
+
+class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
     """
     Examples
     --------
@@ -2404,6 +2722,7 @@ class LanceVectorQueryBuilder(LanceQueryBuilder):
         self._reranker = None
         self._str_query = str_query
         self._fast_search = fast_search
+        self._force_local_namespace = False
 
     def metric(self, metric: Literal["l2", "cosine", "dot"]) -> LanceVectorQueryBuilder:
         """Set the distance metric to use.
@@ -2422,6 +2741,21 @@ class LanceVectorQueryBuilder(LanceQueryBuilder):
             The LanceQueryBuilder object.
         """
         return self.distance_type(metric)
+
+    def _force_local_namespace_execution(self) -> "LanceVectorQueryBuilder":
+        """Mark this vector query to always execute locally (never namespace pushdown).
+
+        This is an internal method used by LanceHybridQueryBuilder to ensure the
+        vector leg and the FTS leg of a hybrid query share the same local embedded
+        table snapshot when an explicit wand_factor is configured.
+
+        Returns
+        -------
+        LanceVectorQueryBuilder
+            self
+        """
+        self._force_local_namespace = True
+        return self
 
     def distance_type(
         self, distance_type: Literal["l2", "cosine", "dot"]
@@ -2661,8 +2995,17 @@ class LanceVectorQueryBuilder(LanceQueryBuilder):
             ``"bytes"`` returns payload bytes for supported row-addressable blob
             columns and raises for blobs inside lists.
         """
-        blob_sources, schema = self._prepare_blob_execution(blob_mode)
-        if blob_mode != "lazy":
+        return self._to_arrow_with_schema(timeout=timeout, blob_mode=blob_mode)
+
+    def _to_arrow_with_schema(
+        self,
+        *,
+        timeout: Optional[timedelta] = None,
+        blob_mode: BlobMode = "lazy",
+        schema: Optional[pa.Schema] = None,
+    ) -> pa.Table:
+        blob_sources, schema = self._prepare_blob_execution(blob_mode, schema=schema)
+        if blob_mode != "lazy" and (schema is None or schema_has_blob_field(schema)):
             # Materialize in lazy mode so reranking runs once over the full
             # result before the requested aggregate blob conversion.
             return self._finalize_blob_query_table(
@@ -2694,6 +3037,24 @@ class LanceVectorQueryBuilder(LanceQueryBuilder):
             schema=schema,
         )
 
+    def _query_for_scan(
+        self,
+        blob_sources: Optional[dict[str, str]] = None,
+        schema: Optional[pa.Schema] = None,
+    ) -> Query:
+        query = super()._query_for_scan(blob_sources, schema)
+        vectors = query.vector
+        if (
+            _uses_single_list_rrf(self._reranker)
+            and vectors
+            and len(vectors) > 1
+            and isinstance(vectors[0], list)
+        ):
+            if schema is None:
+                schema = self._table.schema
+            _check_rrf_multivector_column(schema, query.vector_column, len(vectors[0]))
+        return query
+
     def to_query_object(self) -> Query:
         """
         Build a Query object
@@ -2703,7 +3064,7 @@ class LanceVectorQueryBuilder(LanceQueryBuilder):
         vector = self._query if isinstance(self._query, list) else self._query.tolist()
         if isinstance(vector[0], np.ndarray):
             vector = [v.tolist() for v in vector]
-        return Query(
+        query = Query(
             vector=vector,
             filter=self._where,
             postfilter=self._postfilter,
@@ -2725,11 +3086,18 @@ class LanceVectorQueryBuilder(LanceQueryBuilder):
             use_rte=self._use_rte,
             offset=self._offset,
             fast_search=self._fast_search,
+            ordered=False
+            if not self._ordered_results and self._reranker is None
+            else None,
             ef=self._ef,
             approx_mode=self._approx_mode,
             bypass_vector_index=self._bypass_vector_index,
             order_by=self._order_by,
         )
+        # Preserve the local-execution requirement when converting to a Query.
+        if self._force_local_namespace:
+            query._force_local_namespace = True
+        return query
 
     def _to_batches_prepared(
         self,
@@ -2893,7 +3261,7 @@ class LanceVectorQueryBuilder(LanceQueryBuilder):
         return self
 
 
-class LanceFtsQueryBuilder(LanceQueryBuilder):
+class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
     """A builder for full text search for LanceDB."""
 
     def __init__(
@@ -2906,6 +3274,7 @@ class LanceFtsQueryBuilder(LanceQueryBuilder):
     ):
         super().__init__(table)
         self._query = query
+        self._explicit_zero_limit = False
         self._phrase_query = False
         self._operator: Optional[FullTextOperator] = None
         # Deprecated compatibility parameter. Native FTS ordering is now
@@ -2916,6 +3285,33 @@ class LanceFtsQueryBuilder(LanceQueryBuilder):
         if isinstance(fts_columns, str):
             fts_columns = [fts_columns]
         self._fts_columns = fts_columns
+        self._wand_factor = None
+
+    def limit(self, limit: int | None) -> Self:
+        # Legacy FTS terminals normalize zero to an unspecified limit. Preserve
+        # the explicit empty page for to_result(), where it still has a count.
+        self._explicit_zero_limit = limit == 0
+        return super().limit(limit)
+
+    def wand_factor(self, wand_factor: Optional[float]) -> LanceFtsQueryBuilder:
+        """Set the WAND factor for full text search.
+
+        Parameters
+        ----------
+        wand_factor: Optional[float]
+            The WAND factor to use, or ``None`` to restore the default.
+
+            .. note::
+                Only ``None`` and ``1.0`` are currently accepted. Non-default
+                values raise ``ValueError`` pending engine support.
+
+        Returns
+        -------
+        LanceFtsQueryBuilder
+            The LanceFtsQueryBuilder object.
+        """
+        self._wand_factor = _validate_wand_factor(wand_factor)
+        return self
 
     def operator(
         self, operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]]
@@ -3006,10 +3402,14 @@ class LanceFtsQueryBuilder(LanceQueryBuilder):
             full_text_query=FullTextSearchQuery(
                 query=self._query_with_phrase_semantics(),
                 columns=self._fts_columns,
+                wand_factor=self._wand_factor,
                 operator=self._operator,
             ),
             offset=self._offset,
             fast_search=self._fast_search,
+            ordered=False
+            if not self._ordered_results and self._reranker is None
+            else None,
             order_by=self._order_by,
         )
 
@@ -3027,12 +3427,23 @@ class LanceFtsQueryBuilder(LanceQueryBuilder):
         timeout: Optional[timedelta] = None,
         blob_mode: BlobMode = "lazy",
     ) -> pa.Table:
-        blob_sources, schema = self._prepare_blob_execution(blob_mode)
+        return self._to_arrow_with_schema(timeout=timeout, blob_mode=blob_mode)
+
+    def _to_arrow_with_schema(
+        self,
+        *,
+        timeout: Optional[timedelta] = None,
+        blob_mode: BlobMode = "lazy",
+        schema: Optional[pa.Schema] = None,
+    ) -> pa.Table:
+        blob_sources, schema = self._prepare_blob_execution(blob_mode, schema=schema)
         self._table._ensure_no_legacy_fts_index()
 
         self._ensure_fragment_constraints_supported("to_arrow()")
         query = self._query_for_scan(blob_sources, schema)
-        if blob_mode == "lazy":
+        if blob_mode == "lazy" or (
+            schema is not None and not schema_has_blob_field(schema)
+        ):
             results = self._execute_arrow_prepared(query, timeout=timeout)
         else:
             results = self._execute_query_prepared(query, timeout=timeout).read_all()
@@ -3078,13 +3489,32 @@ class LanceFtsQueryBuilder(LanceQueryBuilder):
 
 
 class LanceEmptyQueryBuilder(LanceQueryBuilder):
+    def limit(self, limit: Union[int, None]) -> Self:
+        """Set the maximum rows for a plain scan. Zero returns no rows.
+
+        Pass ``None`` to scan without a limit.
+        """
+        if limit == 0:
+            self._limit = 0
+            return self
+        return super().limit(limit)
+
     def to_arrow(
         self,
         *,
         timeout: Optional[timedelta] = None,
         blob_mode: BlobMode = "lazy",
     ) -> pa.Table:
-        blob_sources, schema = self._prepare_blob_execution(blob_mode)
+        return self._to_arrow_with_schema(timeout=timeout, blob_mode=blob_mode)
+
+    def _to_arrow_with_schema(
+        self,
+        *,
+        timeout: Optional[timedelta] = None,
+        blob_mode: BlobMode = "lazy",
+        schema: Optional[pa.Schema] = None,
+    ) -> pa.Table:
+        blob_sources, schema = self._prepare_blob_execution(blob_mode, schema=schema)
         if blob_mode == "bytes" and blob_sources:
             return self._to_batches_prepared(
                 batch_size=None,
@@ -3093,7 +3523,7 @@ class LanceEmptyQueryBuilder(LanceQueryBuilder):
                 blob_sources=blob_sources,
                 schema=schema,
             ).read_all()
-        if blob_mode != "lazy":
+        if blob_mode != "lazy" and (schema is None or schema_has_blob_field(schema)):
             return self._finalize_blob_query_table(
                 self._to_batches_prepared(
                     batch_size=None,
@@ -3128,6 +3558,8 @@ class LanceEmptyQueryBuilder(LanceQueryBuilder):
             unordered. Leave the method uncalled to preserve the backend
             default.
 
+        Notes
+        -----
         An unfiltered plain base-only scan of an Embedded table, pinned to one
         dataset version, returns manifest order by default. RTE tables scan the
         LSM by default and do not provide this guarantee unless
@@ -3233,11 +3665,13 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         query: Optional[Union[str, FullTextQuery]] = None,
         vector_column: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: bool = None,
     ):
         super().__init__(table)
         self._query = query
         self._vector_column = vector_column
         self._fts_columns = fts_columns
+        self._fast_search = fast_search
         self._norm = None
         self._reranker = None
         self._nprobes = None
@@ -3247,13 +3681,14 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         self._refine_factor = None
         self._distance_type = None
         self._phrase_query = None
+        self._wand_factor = None
         self._lower_bound = None
         self._upper_bound = None
         # WAL-PK-FUSION: delete both, and the `with_row_id` override below.
         # Set by `_create_query_builders` when the legs are fused on the key.
         self._pk_fusion: Optional[_wal_hybrid.PkFusion] = None
-        # `_with_row_id` is also turned on by `rerank(return_score="all")` for
-        # the reranker's own use, so it cannot answer "did the caller ask?".
+        # Whether the caller asked for `_rowid`. Distinct from the row ids
+        # `_run_hybrid` always requests on both legs for fusion/reranking.
         self._caller_requested_row_id = False
 
     def order_by(self, ordering: _OrderingInput = None) -> Self:
@@ -3310,9 +3745,10 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
     def with_row_id(self, with_row_id: bool) -> Self:  # WAL-PK-FUSION: delete.
         """Set whether to return row ids.
 
-        Recorded separately from `_with_row_id`, which `rerank(return_score=
-        "all")` also sets for its own use — on an RTE table only a caller who
-        asked is refused, and the reranker still falls back to the primary key.
+        Recorded separately from the row ids `_run_hybrid` requests on both
+        search legs for fusion and reranking — on an RTE table only a caller
+        who asked is refused, and the reranker still falls back to the primary
+        key.
         """
         self._caller_requested_row_id = with_row_id
         return super().with_row_id(with_row_id)
@@ -3333,6 +3769,26 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         self._phrase_query = phrase_query
         return self
 
+    def wand_factor(self, wand_factor: Optional[float]) -> LanceHybridQueryBuilder:
+        """Set the WAND factor for the full text search component.
+
+        Parameters
+        ----------
+        wand_factor: Optional[float]
+            The WAND factor to use, or ``None`` to restore the default.
+
+            .. note::
+                Only ``None`` and ``1.0`` are currently accepted. Non-default
+                values raise ``ValueError`` pending engine support.
+
+        Returns
+        -------
+        LanceHybridQueryBuilder
+            The LanceHybridQueryBuilder object.
+        """
+        self._wand_factor = _validate_wand_factor(wand_factor)
+        return self
+
     def to_query_object(self) -> Query:
         raise NotImplementedError("to_query_object not yet supported on a hybrid query")
 
@@ -3342,7 +3798,16 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         timeout: Optional[timedelta] = None,
         blob_mode: BlobMode = "lazy",
     ) -> pa.Table:
-        blob_sources, schema = self._prepare_blob_execution(blob_mode)
+        return self._to_arrow_with_schema(timeout=timeout, blob_mode=blob_mode)
+
+    def _to_arrow_with_schema(
+        self,
+        *,
+        timeout: Optional[timedelta] = None,
+        blob_mode: BlobMode = "lazy",
+        schema: Optional[pa.Schema] = None,
+    ) -> pa.Table:
+        blob_sources, schema = self._prepare_blob_execution(blob_mode, schema=schema)
         # WAL-PK-FUSION: without the fallback, this body is `_run_hybrid`'s.
         return _wal_hybrid.with_pk_fallback(
             lambda: self._run_hybrid(
@@ -3364,17 +3829,36 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         blob_sources: dict[str, str],
         schema: Optional[pa.Schema],
     ) -> pa.Table:
-        self._create_query_builders()
+        self._create_query_builders(schema=schema)
         fts_query, vector_query = self._fts_query, self._vector_query
         # WAL-PK-FUSION: without the fallback, both legs always ask for row ids.
         if self._pk_fusion is None:
             fts_query = fts_query.with_row_id(True)
             vector_query = vector_query.with_row_id(True)
-        with ThreadPoolExecutor() as executor:
-            fts_future = executor.submit(fts_query.to_arrow, timeout=timeout)
-            vector_future = executor.submit(vector_query.to_arrow, timeout=timeout)
-            fts_results = fts_future.result()
-            vector_results = vector_future.result()
+        if (
+            isinstance(self._where, str)
+            and _uses_sql_subquery_filter(self._where)
+            and not _is_remote_query_table(self._table)
+        ):
+            # Keep the existing Python reranker, but prepare the two native
+            # legs together so they use the same snapshot and eligibility mask.
+            self._table._ensure_no_legacy_fts_index()
+            async_table = self._table._table
+            fts = async_table._sync_query_to_async(fts_query.to_query_object())
+            vec = async_table._sync_query_to_async(vector_query.to_query_object())
+            fts_results, vector_results = LOOP.run(
+                _execute_hybrid_subquery_legs(fts, vec, timeout, schema=schema)
+            )
+        else:
+            with ThreadPoolExecutor() as executor:
+                fts_future = executor.submit(
+                    fts_query._to_arrow_in_mode, timeout, "lazy", schema=schema
+                )
+                vector_future = executor.submit(
+                    vector_query._to_arrow_in_mode, timeout, "lazy", schema=schema
+                )
+                fts_results = fts_future.result()
+                vector_results = vector_future.result()
         if self._pk_fusion is not None:  # WAL-PK-FUSION: delete.
             vector_results, fts_results = self._pk_fusion.stamp(
                 vector_results, fts_results
@@ -3496,7 +3980,9 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             fts_results = fts_results.set_column(
                 score_i,
                 fts_results.field(score_i),
-                LanceHybridQueryBuilder._normalize_scores(fts_results.column(score_i)),
+                LanceHybridQueryBuilder._normalize_scores(
+                    fts_results.column(score_i), tie_value=1.0
+                ),
             )
 
         results = reranker.rerank_hybrid(fts_query, vector_results, fts_results)
@@ -3547,8 +4033,12 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         sort_indices = np.argsort(scores)
         if not ascending:
             sort_indices = sort_indices[::-1]
-        ranks = np.empty_like(sort_indices)
+        ranks = np.empty(len(scores))
         ranks[sort_indices] = np.arange(len(scores)) + 1
+        # Equal scores share the average of their ranks, so the order argsort
+        # happens to put them in does not decide which one counts as better.
+        _, groups, counts = np.unique(scores, return_inverse=True, return_counts=True)
+        ranks = (np.bincount(groups, weights=ranks) / counts)[groups]
         # replace the _score column with the ranks
         _score_idx = results.column_names.index(column)
         results = results.set_column(
@@ -3557,7 +4047,9 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         return results
 
     @staticmethod
-    def _normalize_scores(scores: pa.Array, invert=False) -> pa.Array:
+    def _normalize_scores(
+        scores: pa.Array, invert=False, tie_value: float = 0.0
+    ) -> pa.Array:
         if len(scores) == 0:
             return scores
         # normalize the scores by subtracting the min and dividing by the max
@@ -3566,9 +4058,10 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
 
         if not pc.equal(rng, pa.scalar(0.0)).as_py():
             scores = pc.divide(pc.subtract(scores, min), rng)
-        elif not pc.equal(max, pa.scalar(0.0)).as_py():
-            # If rng is 0, then we at least want the scores to be 0
-            scores = pc.subtract(scores, min)
+        else:
+            # All scores are equal, so they are equally relevant. Distances
+            # tie at 0 (best), while higher-is-better scores tie at 1.
+            scores = pc.add(pc.subtract(scores, min), pa.scalar(tie_value, scores.type))
 
         if invert:
             scores = pc.subtract(1, scores)
@@ -3604,11 +4097,6 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
 
         self._norm = normalize
         self._reranker = reranker
-        if reranker.score == "all":
-            # WAL-PK-FUSION: without the fallback, `self.with_row_id(True)`.
-            # Not through `with_row_id`, which records caller intent: the
-            # reranker's need for row ids must not refuse an RTE table.
-            self._with_row_id = True
 
         return self
 
@@ -3869,6 +4357,20 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         self._bypass_vector_index = True
         return self
 
+    def fast_search(self) -> LanceHybridQueryBuilder:
+        """
+        Skip a flat search of unindexed data in both the vector and the full
+        text search. This will improve search performance but search results
+        will not include unindexed data.
+
+        Returns
+        -------
+        LanceHybridQueryBuilder
+            The LanceHybridQueryBuilder object.
+        """
+        self._fast_search = True
+        return self
+
     def explain_plan(self, verbose: Optional[bool] = False) -> str:
         """Return the execution plan for this query.
 
@@ -3948,7 +4450,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         self._create_query_builders()
         return self._vector_query.output_schema()
 
-    def _create_query_builders(self):
+    def _create_query_builders(self, *, schema: Optional[pa.Schema] = None):
         """Set up and configure the vector and FTS query builders."""
         self._ensure_fragment_constraints_supported("this hybrid query")
         vector_query, fts_query = self._validate_query(
@@ -3967,17 +4469,24 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         # Apply common configurations
         # The final offset/limit window is sliced out of the combined,
         # reranked results, so each sub-query must fetch enough rows to
-        # cover the skipped prefix as well as the window itself.
+        # cover the skipped prefix as well as the window itself. Default RRF
+        # fusion additionally needs a candidate window larger than the
+        # returned page (#4758): with only `limit + offset` rows per side, a
+        # smaller limit can return a different top result instead of just a
+        # shorter list.
         limit = self._limit or DEFAULT_HYBRID_LIMIT
-        sub_query_limit = limit + (self._offset or 0)
+        sub_query_limit = _hybrid_sub_query_limit(
+            limit, self._offset or 0, self._reranker
+        )
         self._vector_query.limit(sub_query_limit)
         self._fts_query.limit(sub_query_limit)
         # WAL-PK-FUSION: without the fallback, select `self._columns` as is.
         self._pk_fusion = None
         columns = self._columns
         if _wal_hybrid.pk_fusion_learned(self._table, self._use_rte):
+            pk_schema = schema if schema is not None else self._table.schema
             self._pk_fusion = _wal_hybrid.PkFusion.for_query(
-                self._table.schema,
+                pk_schema,
                 self._columns,
                 caller_requested_row_id=self._caller_requested_row_id,
             )
@@ -4000,6 +4509,13 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             self._fts_query.use_rte(self._use_rte)
         if self._phrase_query:
             self._fts_query.phrase_query(True)
+        if self._wand_factor is not None:
+            self._fts_query.wand_factor(self._wand_factor)
+            # For non-default WAND factors, keep both hybrid legs on the same
+            # local snapshot. The default factor (1.0) is normalized to None
+            # for execution, so both legs can use standard namespace routing.
+            if self._wand_factor != 1.0:
+                self._vector_query._force_local_namespace_execution()
         if self._distance_type:
             self._vector_query.metric(self._distance_type)
         if self._nprobes is not None:
@@ -4018,6 +4534,9 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             self._vector_query.approx_mode(self._approx_mode)
         if self._bypass_vector_index:
             self._vector_query.bypass_vector_index()
+        if self._fast_search:
+            self._vector_query.fast_search()
+            self._fts_query.fast_search()
         if self._lower_bound is not None or self._upper_bound is not None:
             self._vector_query.distance_range(
                 lower_bound=self._lower_bound, upper_bound=self._upper_bound
@@ -4025,6 +4544,16 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
 
         if self._reranker is None:
             self._reranker = RRFReranker()
+
+
+_BUILTIN_SYNC_TO_ARROW = frozenset(
+    {
+        LanceVectorQueryBuilder.to_arrow,
+        LanceFtsQueryBuilder.to_arrow,
+        LanceEmptyQueryBuilder.to_arrow,
+        LanceHybridQueryBuilder.to_arrow,
+    }
+)
 
 
 class AsyncQueryBase(object):
@@ -4095,14 +4624,20 @@ class AsyncQueryBase(object):
             blob_paths=self._blob_paths,
         )
 
-    async def _maybe_add_blob_row_id(self) -> None:
-        if self._table is None:
+    async def _maybe_add_blob_row_id(self, schema: Optional[pa.Schema] = None) -> None:
+        if self._table is None or self._with_row_id is not None:
+            self._blob_auto_row_id = False
+            self._blob_paths = ()
+            return
+
+        if schema is None:
+            schema = await self._table.schema()
+        if not schema_has_blob_field(schema):
             self._blob_auto_row_id = False
             self._blob_paths = ()
             return
 
         req = self._inner.to_query_request()
-        schema = await self._table.schema()
         projection = _query_request_projection(req)
         self._blob_auto_row_id = blob_auto_row_id_for_scan(
             schema,
@@ -4115,14 +4650,20 @@ class AsyncQueryBase(object):
         self._blob_paths = tuple(blob_v2_projection_sources(schema, projection).keys())
         self._inner.with_row_id()
 
-    def _maybe_add_blob_row_id_sync(self) -> None:
-        if self._table is None:
+    def _maybe_add_blob_row_id_sync(self, schema: Optional[pa.Schema] = None) -> None:
+        if self._table is None or self._with_row_id is not None:
+            self._blob_auto_row_id = False
+            self._blob_paths = ()
+            return
+
+        if schema is None:
+            schema = self._table._schema_sync()
+        if not schema_has_blob_field(schema):
             self._blob_auto_row_id = False
             self._blob_paths = ()
             return
 
         req = self._inner.to_query_request()
-        schema = self._table._schema_sync()
         projection = _query_request_projection(req)
         self._blob_auto_row_id = blob_auto_row_id_for_scan(
             schema,
@@ -4244,6 +4785,29 @@ class AsyncQueryBase(object):
         self._fragment_ids = fragment_ids
         return self
 
+    async def to_result(
+        self, *, track_total_hits: bool | int = False
+    ) -> AsyncQueryResult:
+        """Stream one execution and read its final metadata after successful EOF.
+
+        For example, `async with await query.to_result(track_total_hits=1000) as r`
+        exposes `r.batches` and the nonblocking accessor `r.metadata()`.
+        """
+        track, cap = _result_tracking(track_total_hits, self._table)
+        _validate_result_scan(self)
+        if (
+            isinstance(self, AsyncHybridQuery)
+            or getattr(self, "_reranker", None) is not None
+        ):
+            if track:
+                raise UnsupportedMetadata(
+                    "total_hits is unavailable for hybrid or reranked queries"
+                )
+            return AsyncQueryResult(None, await self.to_batches())
+        if not self._blob_row_id_prepared:
+            await self._maybe_add_blob_row_id()
+        return AsyncQueryResult(await self._inner.execute_with_metadata(track, cap))
+
     async def to_batches(
         self,
         *,
@@ -4285,11 +4849,29 @@ class AsyncQueryBase(object):
         Use ``async for batch in await query.to_batches(blob_mode="bytes")``
         to stream blob payloads and convert each batch with ``batch.to_pandas()``.
         """
-        blob_sources = await self._validated_blob_sources(blob_mode)
+        blob_sources, schema, _ = await self._prepare_blob_execution(blob_mode)
+        return await self._to_batches_prepared(
+            max_batch_length=max_batch_length,
+            timeout=timeout,
+            blob_mode=blob_mode,
+            blob_sources=blob_sources,
+            schema=schema,
+        )
+
+    async def _to_batches_prepared(
+        self,
+        *,
+        max_batch_length: Optional[int] = None,
+        timeout: Optional[timedelta] = None,
+        blob_mode: BlobMode = "lazy",
+        blob_sources: dict[str, str],
+        schema: Optional[pa.Schema] = None,
+    ) -> AsyncRecordBatchReader:
         reader = await self._execute_batches(
             max_batch_length=max_batch_length,
             timeout=timeout,
             blob_sources=blob_sources,
+            schema=schema,
         )
         if blob_mode == "lazy":
             return reader
@@ -4302,7 +4884,9 @@ class AsyncQueryBase(object):
                 tbl = tbl.drop_columns(["_rowid"])
             return tbl
 
-        schema = (await convert(pa.Table.from_batches([], schema=reader.schema))).schema
+        result_schema = (
+            await convert(pa.Table.from_batches([], schema=reader.schema))
+        ).schema
 
         async def batches():
             async for batch in reader:
@@ -4310,17 +4894,18 @@ class AsyncQueryBase(object):
                 for converted in tbl.to_batches():
                     yield converted
 
-        return AsyncRecordBatchReader._from_batches(schema, batches())
+        return AsyncRecordBatchReader._from_batches(result_schema, batches())
 
     async def _execute_eager(
         self,
         *,
         timeout: Optional[timedelta] = None,
+        schema: Optional[pa.Schema] = None,
     ) -> pa.Table:
         """Execute with the native eager collector used by ``to_arrow``."""
         self._ensure_fragment_constraints_supported("to_arrow()")
         if not self._blob_row_id_prepared:
-            await self._maybe_add_blob_row_id()
+            await self._maybe_add_blob_row_id(schema=schema)
         reader = await self._inner.execute_to_reader(None, timeout)
         return pa.Table.from_batches(reader, schema=reader.schema)
 
@@ -4342,6 +4927,7 @@ class AsyncQueryBase(object):
         max_batch_length: Optional[int] = None,
         timeout: Optional[timedelta] = None,
         blob_sources: Optional[dict[str, str]] = None,
+        schema: Optional[pa.Schema] = None,
     ) -> AsyncRecordBatchReader:
         self._ensure_fragment_constraints_supported("to_batches()")
         if (
@@ -4359,9 +4945,10 @@ class AsyncQueryBase(object):
             return await row_id_query._execute_batches(
                 max_batch_length=max_batch_length,
                 timeout=timeout,
+                schema=schema,
             )
         if not self._blob_row_id_prepared:
-            await self._maybe_add_blob_row_id()
+            await self._maybe_add_blob_row_id(schema=schema)
         return AsyncRecordBatchReader(
             await self._inner.execute(
                 max_batch_length=max_batch_length, timeout=timeout
@@ -4376,7 +4963,23 @@ class AsyncQueryBase(object):
         """
         return await self._inner.output_schema()
 
-    async def _validated_blob_sources(self, blob_mode: BlobMode) -> dict[str, str]:
+    def _uses_builtin_to_arrow(self) -> bool:
+        return (
+            "to_arrow" not in self.__dict__
+            and type(self).to_arrow is _BUILTIN_ASYNC_TO_ARROW
+        )
+
+    def _uses_builtin_to_batches(self) -> bool:
+        return (
+            "to_batches" not in self.__dict__
+            and type(self).to_batches is _BUILTIN_ASYNC_TO_BATCHES
+        )
+
+    async def _validated_blob_sources(
+        self,
+        blob_mode: BlobMode,
+        schema: Optional[pa.Schema] = None,
+    ) -> dict[str, str]:
         """Map projected blob outputs to their source columns.
 
         Bytes mode is checked here, before the query runs.
@@ -4385,7 +4988,10 @@ class AsyncQueryBase(object):
         # Lazy needs no mapping, and skipping it saves remote tables a request.
         if blob_mode == "lazy" or self._table is None:
             return {}
-        schema = await self._table.schema()
+        if schema is None:
+            schema = await self._table.schema()
+        if not schema_has_blob_field(schema):
+            return {}
         projection = _query_request_projection(self._inner.to_query_request())
         blob_sources = blob_projection_sources(
             schema,
@@ -4405,6 +5011,30 @@ class AsyncQueryBase(object):
             )
         return blob_sources
 
+    async def _prepare_blob_execution(
+        self,
+        blob_mode: BlobMode,
+        schema: Optional[pa.Schema] = None,
+        has_blob_columns: Optional[bool] = None,
+    ) -> tuple[dict[str, str], Optional[pa.Schema], Optional[bool]]:
+        validate_blob_mode(blob_mode)
+        # Lazy needs no mapping, and skipping it saves remote tables a request.
+        if blob_mode == "lazy" or self._table is None:
+            return {}, schema, has_blob_columns
+        if has_blob_columns is False:
+            return {}, schema, False
+        if schema is None:
+            schema = await self._table.schema()
+        if has_blob_columns is None:
+            has_blob_columns = schema_has_blob_field(schema)
+        if not has_blob_columns:
+            return {}, schema, False
+        return (
+            await self._validated_blob_sources(blob_mode, schema=schema),
+            schema,
+            True,
+        )
+
     async def _blob_output_schema(self) -> pa.Schema:
         return await self.output_schema()
 
@@ -4416,11 +5046,9 @@ class AsyncQueryBase(object):
         if blob_mode == "descriptions":
             return strip_auto_row_ids(tbl, blob_sources)
         reject_unmatched_blob_outputs(tbl.schema, blob_sources)
-        if (
-            self._table is not None
-            and not self._table._inner._is_native()
-            and blob_sources
-        ):
+        if not blob_sources:
+            return tbl
+        if self._table is not None and not self._table._inner._is_native():
             version, identity = _remote_blob_snapshot(tbl.schema)
 
             async def fetch_blobs(column, row_ids):
@@ -4430,6 +5058,69 @@ class AsyncQueryBase(object):
         else:
             fetch_blobs = self._table.fetch_blobs
         return await replace_blob_columns_with_bytes(tbl, blob_sources, fetch_blobs)
+
+    async def _to_arrow_with_blob_sources(
+        self,
+        *,
+        timeout: Optional[timedelta] = None,
+        blob_mode: BlobMode = "lazy",
+        schema: Optional[pa.Schema] = None,
+        has_blob_columns: Optional[bool] = None,
+    ) -> tuple[pa.Table, dict[str, str]]:
+        blob_sources, schema, has_blob_columns = await self._prepare_blob_execution(
+            blob_mode, schema=schema, has_blob_columns=has_blob_columns
+        )
+        if blob_mode == "bytes" and blob_sources:
+            if self._uses_builtin_to_batches():
+                reader = await self._to_batches_prepared(
+                    timeout=timeout,
+                    blob_mode=blob_mode,
+                    blob_sources=blob_sources,
+                    schema=schema,
+                )
+            else:
+                reader = await self.to_batches(timeout=timeout, blob_mode=blob_mode)
+            return (
+                pa.Table.from_batches(await reader.read_all(), schema=reader.schema),
+                blob_sources,
+            )
+        if blob_mode != "lazy" and (
+            not self._uses_builtin_to_batches() or has_blob_columns is not False
+        ):
+            if self._uses_builtin_to_batches():
+                batch_iter = await self._to_batches_prepared(
+                    timeout=timeout,
+                    blob_mode="lazy",
+                    blob_sources={},
+                    schema=schema,
+                )
+            else:
+                batch_iter = await self.to_batches(timeout=timeout)
+            tbl = self._finalize_blob_query_table(
+                pa.Table.from_batches(
+                    await batch_iter.read_all(), schema=batch_iter.schema
+                )
+            )
+        else:
+            tbl = self._finalize_blob_query_table(
+                await self._execute_eager(timeout=timeout, schema=schema)
+            )
+        return (
+            await self._apply_arrow_blob_mode(tbl, blob_mode, blob_sources),
+            blob_sources,
+        )
+
+    async def _to_arrow_prepared(
+        self,
+        *,
+        timeout: Optional[timedelta] = None,
+        blob_mode: BlobMode = "lazy",
+        schema: Optional[pa.Schema] = None,
+    ) -> pa.Table:
+        tbl, _ = await self._to_arrow_with_blob_sources(
+            timeout=timeout, blob_mode=blob_mode, schema=schema
+        )
+        return tbl
 
     async def to_arrow(
         self,
@@ -4458,22 +5149,7 @@ class AsyncQueryBase(object):
             Enterprise queries fetch bytes at the version reported by the query
             response. Namespace query pushdown refuses ``"bytes"``.
         """
-        blob_sources = await self._validated_blob_sources(blob_mode)
-        if blob_mode == "bytes" and blob_sources:
-            reader = await self.to_batches(timeout=timeout, blob_mode=blob_mode)
-            return pa.Table.from_batches(await reader.read_all(), schema=reader.schema)
-        if blob_mode != "lazy":
-            batch_iter = await self.to_batches(timeout=timeout)
-            tbl = self._finalize_blob_query_table(
-                pa.Table.from_batches(
-                    await batch_iter.read_all(), schema=batch_iter.schema
-                )
-            )
-        else:
-            tbl = self._finalize_blob_query_table(
-                await self._execute_eager(timeout=timeout)
-            )
-        return await self._apply_arrow_blob_mode(tbl, blob_mode, blob_sources)
+        return await self._to_arrow_prepared(timeout=timeout, blob_mode=blob_mode)
 
     async def to_list(
         self,
@@ -4562,12 +5238,16 @@ class AsyncQueryBase(object):
                 flatten=flatten, timeout=timeout, blob_mode=blob_mode, **kwargs
             )
 
-        if hasattr(self._inner, "output_schema") and schema_has_blob_field(
-            await self.output_schema()
+        table_schema = await self._table.schema() if self._table is not None else None
+        has_blob_columns = table_schema is None or schema_has_blob_field(table_schema)
+        if (
+            has_blob_columns
+            and hasattr(self._inner, "output_schema")
+            and schema_has_blob_field(await self.output_schema())
         ):
             if (flatten is None or blob_mode != "lazy") and timeout is None:
                 df = await self._plain_scan_to_pandas(
-                    blob_mode, flatten=flatten, **kwargs
+                    blob_mode, flatten=flatten, _schema=table_schema, **kwargs
                 )
                 if df is not None:
                     return df
@@ -4576,16 +5256,41 @@ class AsyncQueryBase(object):
                     "this query shape cannot use Lance native pandas conversion"
                 )
 
-        arrow_mode = "descriptions" if blob_mode == "lazy" else blob_mode
-        tbl = await self.to_arrow(timeout=timeout, blob_mode=arrow_mode)
-        if (
-            blob_mode == "lazy"
-            and schema_has_blob_field(tbl.schema)
-            and not await self._validated_blob_sources("descriptions")
-        ):
-            raise _unsupported_blob_pandas_error(
-                "the query has no fetchable blob v2 source"
+        arrow_mode: BlobMode = "descriptions" if blob_mode == "lazy" else blob_mode
+        validated_blob_sources: Optional[dict[str, str]] = None
+        if self._uses_builtin_to_arrow():
+            tbl, validated_blob_sources = await self._to_arrow_with_blob_sources(
+                timeout=timeout,
+                blob_mode=arrow_mode,
+                schema=table_schema,
+                has_blob_columns=has_blob_columns,
             )
+        elif not has_blob_columns and not _accepts_blob_mode(self.to_arrow):
+            # Older subclasses may not accept blob_mode. Omit it when the table
+            # has no blob columns, then still validate the actual result schema.
+            tbl = await self.to_arrow(timeout=timeout)
+            if arrow_mode == "bytes":
+                reject_unmatched_blob_outputs(tbl.schema, {})
+        else:
+            tbl = await self.to_arrow(timeout=timeout, blob_mode=arrow_mode)
+        if blob_mode == "lazy" and schema_has_blob_field(tbl.schema):
+            if (
+                validated_blob_sources is not None
+                and has_blob_columns
+                and arrow_mode == "descriptions"
+            ):
+                has_v2_source = bool(validated_blob_sources)
+            else:
+                has_v2_source = bool(
+                    await self._validated_blob_sources(
+                        "descriptions",
+                        schema=table_schema if has_blob_columns else None,
+                    )
+                )
+            if not has_v2_source:
+                raise _unsupported_blob_pandas_error(
+                    "the query has no fetchable blob v2 source"
+                )
         return flatten_columns(tbl, flatten).to_pandas(**kwargs)
 
     async def _remote_to_pandas(
@@ -4609,6 +5314,8 @@ class AsyncQueryBase(object):
         self,
         blob_mode: BlobMode,
         flatten: Optional[Union[int, bool]] = None,
+        *,
+        _schema: Optional[pa.Schema] = None,
         **kwargs,
     ) -> Optional["pd.DataFrame"]:
         if self._table is None:
@@ -4618,7 +5325,7 @@ class AsyncQueryBase(object):
         if not _query_is_plain_scan(query):
             return None
 
-        schema = await self._table.schema()
+        schema = await self._table.schema() if _schema is None else _schema
         blob_auto_row_id = blob_auto_row_id_for_scan(
             schema,
             query.columns,
@@ -4725,7 +5432,7 @@ class AsyncQueryBase(object):
         list[LanceModel]
         """
         return _rows_to_models(
-            model, (await self.to_arrow(timeout=timeout)).to_pylist()
+            model, _table_to_rows(await self.to_arrow(timeout=timeout))
         )
 
     async def explain_plan(self, verbose: Optional[bool] = False):
@@ -4779,6 +5486,10 @@ class AsyncQueryBase(object):
         """
         self._ensure_fragment_constraints_supported("analyze_plan()")
         return await self._inner.analyze_plan(distributed_metrics)
+
+
+_BUILTIN_ASYNC_TO_ARROW = AsyncQueryBase.to_arrow
+_BUILTIN_ASYNC_TO_BATCHES = AsyncQueryBase.to_batches
 
 
 class AsyncStandardQuery(AsyncQueryBase):
@@ -4950,6 +5661,13 @@ class AsyncQuery(AsyncStandardQuery):
         super().__init__(inner, table)
         self._inner = inner
 
+    def with_row_address(self, with_row_address: bool = True) -> Self:
+        """Include the ``_rowaddr`` column in Embedded base-table scans."""
+        super().with_row_address(with_row_address)
+        if self._table is not None and self._table._inner._is_native():
+            self._inner._with_row_address(with_row_address)
+        return self
+
     def _execute_batches_sync(
         self,
         *,
@@ -4978,6 +5696,8 @@ class AsyncQuery(AsyncStandardQuery):
             unordered. Leave the method uncalled to preserve the backend
             default.
 
+        Notes
+        -----
         An unfiltered plain base-only scan of an Embedded table, pinned to one
         dataset version, returns manifest order by default. RTE tables scan the
         LSM by default and do not provide this guarantee unless
@@ -5167,7 +5887,22 @@ class AsyncQuery(AsyncStandardQuery):
         )
 
 
-class AsyncFTSQuery(AsyncStandardQuery):
+class _AsyncRankedResultOrder(_RankedResultOrder):
+    _inner: Union[LanceVectorQuery, LanceFTSQuery]
+    _reranker: Optional[Reranker]
+
+    def ordered_results(self, ordered: bool) -> Self:
+        """Control rank order for vector and full-text query output.
+
+        False permits any output order for the selected rows and scores.
+        Explicit sort keys, pagination and rerankers retain their order.
+        """
+        super().ordered_results(ordered)
+        self._inner.ordered_results(ordered or self._reranker is not None)
+        return self
+
+
+class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
     """A query for full text search for LanceDB."""
 
     def __init__(self, inner: LanceFTSQuery, table: Optional["AsyncTable"] = None):
@@ -5195,6 +5930,30 @@ class AsyncFTSQuery(AsyncStandardQuery):
     def get_query(self) -> str:
         return self._inner.get_query()
 
+    def wand_factor(self, wand_factor: Optional[float]) -> AsyncFTSQuery:
+        """Set the WAND factor for full text search.
+
+        Parameters
+        ----------
+        wand_factor: Optional[float]
+            The WAND factor to use, or ``None`` to restore the default.
+
+            .. note::
+                Only ``None`` and ``1.0`` are currently accepted. Non-default
+                values raise ``ValueError`` pending engine support.
+
+        Returns
+        -------
+        AsyncFTSQuery
+            The AsyncFTSQuery object.
+        """
+        _validate_wand_factor(wand_factor)
+        self._inner.wand_factor(wand_factor)
+        return self
+
+    def get_wand_factor(self) -> Optional[float]:
+        return self._inner.get_wand_factor()
+
     def rerank(
         self,
         reranker: Reranker = RRFReranker(),
@@ -5203,6 +5962,7 @@ class AsyncFTSQuery(AsyncStandardQuery):
             raise ValueError("reranker must be an instance of Reranker class.")
 
         self._reranker = reranker
+        self.ordered_results(self._ordered_results)
 
         return self
 
@@ -5288,9 +6048,10 @@ class AsyncFTSQuery(AsyncStandardQuery):
         self,
         *,
         timeout: Optional[timedelta] = None,
+        schema: Optional[pa.Schema] = None,
     ) -> pa.Table:
         try:
-            results = await super()._execute_eager(timeout=timeout)
+            results = await super()._execute_eager(timeout=timeout, schema=schema)
         except Exception as error:
             _add_fts_position_error_note(error)
             raise
@@ -5322,12 +6083,14 @@ class AsyncFTSQuery(AsyncStandardQuery):
         max_batch_length: Optional[int] = None,
         timeout: Optional[timedelta] = None,
         blob_sources: Optional[dict[str, str]] = None,
+        schema: Optional[pa.Schema] = None,
     ) -> AsyncRecordBatchReader:
         try:
             reader = await super()._execute_batches(
                 max_batch_length=max_batch_length,
                 timeout=timeout,
                 blob_sources=blob_sources,
+                schema=schema,
             )
             results = pa.Table.from_batches(await reader.read_all(), reader.schema)
         except Exception as error:
@@ -5578,7 +6341,9 @@ class AsyncVectorQueryBase:
         return self
 
 
-class AsyncVectorQuery(AsyncStandardQuery, AsyncVectorQueryBase):
+class AsyncVectorQuery(
+    _AsyncRankedResultOrder, AsyncStandardQuery, AsyncVectorQueryBase
+):
     def __init__(self, inner: LanceVectorQuery, table: Optional["AsyncTable"] = None):
         """
         Construct an AsyncVectorQuery
@@ -5593,6 +6358,22 @@ class AsyncVectorQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         self._inner = inner
         self._reranker = None
         self._query_string = None
+        self._force_local_namespace: bool = False
+
+    def _force_local_namespace_execution(self) -> "AsyncVectorQuery":
+        """Mark this vector query to always execute locally (never namespace pushdown).
+
+        Internal method used by AsyncHybridQuery to ensure the vector leg and the FTS
+        leg share the same local embedded table snapshot when an explicit wand_factor is
+        configured. Mirrors LanceVectorQueryBuilder._force_local_namespace_execution().
+
+        Returns
+        -------
+        AsyncVectorQuery
+            self
+        """
+        self._force_local_namespace = True
+        return self
 
     def rerank(
         self, reranker: Reranker = RRFReranker(), query_string: Optional[str] = None
@@ -5601,6 +6382,7 @@ class AsyncVectorQuery(AsyncStandardQuery, AsyncVectorQueryBase):
             raise ValueError("reranker must be an instance of Reranker class.")
 
         self._reranker = reranker
+        self.ordered_results(self._ordered_results)
 
         if not self._query_string and not query_string:
             raise ValueError("query_string must be provided to rerank the results.")
@@ -5666,12 +6448,35 @@ class AsyncVectorQuery(AsyncStandardQuery, AsyncVectorQueryBase):
             AsyncHybridQuery(self._inner.nearest_to_text({"query": query}), self._table)
         )
 
+    def _rrf_multivector_input(self) -> Optional[tuple[Optional[str], int]]:
+        if _uses_single_list_rrf(self._reranker):
+            request = self._inner.to_query_request()
+            vectors = request.query_vector
+            if vectors and len(vectors) > 1:
+                return request.column, len(vectors[0])
+        return None
+
+    async def _check_rrf_vector_query(self, schema: Optional[pa.Schema] = None) -> None:
+        if (vector_input := self._rrf_multivector_input()) is not None:
+            if schema is None and self._table is not None:
+                schema = await self._table.schema()
+            _check_rrf_multivector_column(schema, *vector_input)
+
     async def _execute_eager(
         self,
         *,
         timeout: Optional[timedelta] = None,
+        schema: Optional[pa.Schema] = None,
     ) -> pa.Table:
-        results = await super()._execute_eager(timeout=timeout)
+        await self._check_rrf_vector_query(schema=schema)
+        if self._force_local_namespace and self._table is not None:
+            # Preserve local execution for the vector leg so it uses the same
+            # embedded table snapshot as the FTS leg.
+            query = self.to_query_object()
+            query._force_local_namespace = True
+            results = await self._table._execute_arrow(query, timeout=timeout)
+        else:
+            results = await super()._execute_eager(timeout=timeout, schema=schema)
         if self._reranker:
             source = results
             results = self._reranker.rerank_vector(self._query_string, results)
@@ -5683,6 +6488,9 @@ class AsyncVectorQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         *,
         timeout: Optional[timedelta] = None,
     ) -> pa.Table:
+        if (vector_input := self._rrf_multivector_input()) is not None:
+            schema = self._table._schema_sync() if self._table is not None else None
+            _check_rrf_multivector_column(schema, *vector_input)
         results = super()._execute_eager_sync(timeout=timeout)
         if self._reranker:
             source = results
@@ -5696,11 +6504,14 @@ class AsyncVectorQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         max_batch_length: Optional[int] = None,
         timeout: Optional[timedelta] = None,
         blob_sources: Optional[dict[str, str]] = None,
+        schema: Optional[pa.Schema] = None,
     ) -> AsyncRecordBatchReader:
+        await self._check_rrf_vector_query(schema=schema)
         reader = await super()._execute_batches(
             max_batch_length=max_batch_length,
             timeout=timeout,
             blob_sources=blob_sources,
+            schema=schema,
         )
         if self._reranker is None:
             return reader
@@ -5710,6 +6521,33 @@ class AsyncVectorQuery(AsyncStandardQuery, AsyncVectorQueryBase):
             results = self._reranker.rerank_vector(self._query_string, results)
             results = _merge_query_snapshot(results, source)
         return AsyncRecordBatchReader(results, max_batch_length=max_batch_length)
+
+
+async def _execute_hybrid_leg_arrow(
+    leg: AsyncQueryBase,
+    timeout: Optional[timedelta],
+    schema: Optional[pa.Schema],
+) -> pa.Table:
+    if leg._uses_builtin_to_arrow():
+        return await leg._to_arrow_prepared(timeout=timeout, schema=schema)
+    return await leg.to_arrow(timeout=timeout)
+
+
+async def _execute_hybrid_subquery_legs(
+    fts: AsyncFTSQuery,
+    vector: AsyncVectorQuery,
+    timeout: Optional[timedelta],
+    *,
+    schema: Optional[pa.Schema] = None,
+) -> tuple[pa.Table, pa.Table]:
+    fts._inner, vector._inner = await _share_hybrid_subquery_filter(
+        fts._inner, vector._inner
+    )
+    fts_results, vector_results = await asyncio.gather(
+        _execute_hybrid_leg_arrow(fts, timeout, schema),
+        _execute_hybrid_leg_arrow(vector, timeout, schema),
+    )
+    return fts_results, vector_results
 
 
 class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
@@ -5763,7 +6601,54 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
 
         return self
 
+    def wand_factor(self, wand_factor: Optional[float]) -> AsyncHybridQuery:
+        """Set the WAND factor for the full text search component.
+
+        Parameters
+        ----------
+        wand_factor: Optional[float]
+            The WAND factor to use, or ``None`` to restore the default.
+
+            .. note::
+                Only ``None`` and ``1.0`` are currently accepted. Non-default
+                values raise ``ValueError`` pending engine support.
+
+        Returns
+        -------
+        AsyncHybridQuery
+            The AsyncHybridQuery object.
+        """
+        _validate_wand_factor(wand_factor)
+        self._inner.wand_factor(wand_factor)
+        return self
+
+    def get_wand_factor(self) -> Optional[float]:
+        return self._inner.get_wand_factor()
+
+    def _reject_explicit_zero_limit(self) -> None:
+        """Reject an explicit zero limit before any work runs for this query.
+
+        `_run_hybrid` checks the limit that `_create_child_queries`
+        derives, but Blob schema discovery and plan analysis do not go
+        through it, so they call this first instead. The effective limit
+        can sit on either sub-query (see `_create_child_queries`), so look
+        at both.
+        """
+        fts_req = self._inner.to_fts_query().to_query_request()
+        vec_req = self._inner.to_vector_query().to_query_request()
+        limit = fts_req.limit if fts_req.limit is not None else vec_req.limit
+        if limit is None:
+            limit = DEFAULT_HYBRID_LIMIT
+        if limit == 0:
+            raise ValueError(
+                "k must be positive: a hybrid query needs limit(1) or more"
+            )
+
     async def _blob_output_schema(self) -> pa.Schema:
+        # Schema discovery calls output_schema() on the vector leg, which
+        # on a remote table sends the query itself, so an explicit zero
+        # limit has to be rejected before it runs.
+        self._reject_explicit_zero_limit()
         vector_query = AsyncVectorQuery(self._inner.to_vector_query(), self._table)
         return await vector_query.output_schema()
 
@@ -5779,9 +6664,30 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         the hybrid query itself. The key the legs are fused on, if any, is left
         on `self._pk_fusion`.
         """
+        (
+            fts_query,
+            vec_query,
+            limit,
+            offset,
+            _,
+        ) = await self._create_child_queries_with_schema()
+        return fts_query, vec_query, limit, offset
+
+    async def _create_child_queries_with_schema(
+        self,
+        *,
+        schema: Optional[pa.Schema] = None,
+    ) -> Tuple["AsyncFTSQuery", "AsyncVectorQuery", int, int, Optional[pa.Schema]]:
         self._ensure_fragment_constraints_supported("this hybrid query")
         fts_query = AsyncFTSQuery(self._inner.to_fts_query(), self._table)
         vec_query = AsyncVectorQuery(self._inner.to_vector_query(), self._table)
+
+        # A non-default wand_factor forces the FTS leg to execute locally.
+        # Force the vector leg local as well so both legs use the same
+        # embedded table handle and snapshot. The default factor (1.0)
+        # does not require local execution.
+        if self.get_wand_factor() is not None and self.get_wand_factor() != 1.0:
+            vec_query._force_local_namespace_execution()
 
         fts_req = fts_query._inner.to_query_request()
         vec_req = vec_query._inner.to_query_request()
@@ -5799,9 +6705,13 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         # WAL-PK-FUSION: without the fallback, keep only the two `with_row_id`
         # calls.
         self._pk_fusion = None
-        if _wal_hybrid.pk_fusion_learned(self._table, fts_req.use_rte):
+        if self._table is not None and _wal_hybrid.pk_fusion_learned(
+            self._table, fts_req.use_rte
+        ):
+            if schema is None:
+                schema = await self._table.schema()
             self._pk_fusion = _wal_hybrid.PkFusion.for_query(
-                await self._table.schema(),
+                schema,
                 _query_request_projection(fts_req),
                 caller_requested_row_id=self._user_requested_row_id(),
             )
@@ -5821,21 +6731,26 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         # offset() pushes the offset down into both sub-queries, which would make
         # each of them skip its own first `offset` rows. The window has to be
         # taken out of the combined, reranked results instead, so fetch the
-        # skipped prefix here too and slice it off afterwards.
-        fts_query.limit(limit + offset)
-        vec_query.limit(limit + offset)
+        # skipped prefix here too and slice it off afterwards. Default RRF
+        # fusion additionally needs a candidate window larger than the
+        # returned page (#4758), so with that reranker never fetch fewer than
+        # DEFAULT_HYBRID_RANK_WINDOW rows per side.
+        sub_query_limit = _hybrid_sub_query_limit(limit, offset, self._reranker)
+        fts_query.limit(sub_query_limit)
+        vec_query.limit(sub_query_limit)
         fts_query.offset(0)
         vec_query.offset(0)
 
-        return fts_query, vec_query, limit, offset
+        return fts_query, vec_query, limit, offset, schema
 
     async def _execute_eager(
         self,
         *,
         timeout: Optional[timedelta] = None,
+        schema: Optional[pa.Schema] = None,
     ) -> pa.Table:
         self._ensure_fragment_constraints_supported("to_arrow()")
-        reader = await self._execute_batches(timeout=timeout)
+        reader = await self._execute_batches(timeout=timeout, schema=schema)
         return pa.Table.from_batches(await reader.read_all(), schema=reader.schema)
 
     async def _execute_batches(
@@ -5844,6 +6759,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         max_batch_length: Optional[int] = None,
         timeout: Optional[timedelta] = None,
         blob_sources: Optional[dict[str, str]] = None,
+        schema: Optional[pa.Schema] = None,
     ) -> AsyncRecordBatchReader:
         # WAL-PK-FUSION: without the fallback, this body is `_run_hybrid`'s.
         return await _wal_hybrid.with_pk_fallback_async(
@@ -5851,6 +6767,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
                 max_batch_length=max_batch_length,
                 timeout=timeout,
                 blob_sources=blob_sources,
+                schema=schema,
             ),
             self._table,
             fused=lambda: self._pk_fusion is not None,
@@ -5863,29 +6780,51 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         max_batch_length: Optional[int] = None,
         timeout: Optional[timedelta] = None,
         blob_sources: Optional[dict[str, str]] = None,
+        schema: Optional[pa.Schema] = None,
     ) -> AsyncRecordBatchReader:
-        fts_query, vec_query, limit, offset = await self._create_child_queries()
+        (
+            fts_query,
+            vec_query,
+            limit,
+            offset,
+            schema,
+        ) = await self._create_child_queries_with_schema(schema=schema)
+        if limit == 0:
+            # An empty page needs no candidates. Reject it before anything
+            # runs, whatever the offset: building an empty result would need
+            # the output schema, and on a remote table output_schema() itself
+            # sends the vector and full-text queries.
+            raise ValueError(
+                "k must be positive: a hybrid query needs limit(1) or more"
+            )
 
         req = fts_query._inner.to_query_request()
         blob_auto_row_id = bool(blob_sources)
         blob_paths: tuple[str, ...] = ()
         if self._table is not None:
-            schema = await self._table.schema()
-            projection = _query_request_projection(req)
-            blob_auto_row_id = blob_auto_row_id or blob_auto_row_id_for_scan(
-                schema, projection, with_row_id=self._with_row_id
-            )
-            if blob_auto_row_id:
-                blob_paths = tuple(
-                    blob_v2_projection_sources(schema, projection).keys()
+            if schema is None:
+                schema = await self._table.schema()
+            if schema_has_blob_field(schema):
+                projection = _query_request_projection(req)
+                blob_auto_row_id = blob_auto_row_id or blob_auto_row_id_for_scan(
+                    schema, projection, with_row_id=self._with_row_id
                 )
+                if blob_auto_row_id:
+                    blob_paths = tuple(
+                        blob_v2_projection_sources(schema, projection).keys()
+                    )
         self._blob_auto_row_id = blob_auto_row_id
         self._blob_paths = blob_paths
 
-        fts_results, vector_results = await asyncio.gather(
-            fts_query.to_arrow(timeout=timeout),
-            vec_query.to_arrow(timeout=timeout),
-        )
+        if isinstance(req.filter, str) and _uses_sql_subquery_filter(req.filter):
+            fts_results, vector_results = await _execute_hybrid_subquery_legs(
+                fts_query, vec_query, timeout, schema=schema
+            )
+        else:
+            fts_results, vector_results = await asyncio.gather(
+                _execute_hybrid_leg_arrow(fts_query, timeout, schema),
+                _execute_hybrid_leg_arrow(vec_query, timeout, schema),
+            )
         if self._pk_fusion is not None:  # WAL-PK-FUSION: delete.
             vector_results, fts_results = self._pk_fusion.stamp(
                 vector_results, fts_results
@@ -5933,14 +6872,14 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         RRFReranker(K=60)
             ProjectionExec: expr=[vector@0 as vector, text@3 as text, _distance@2 as _distance, _rowid@1 as _rowid]
               LanceRead: uri=..., projection=[text], source=stream(_rowid)
-                GlobalLimitExec: skip=0, fetch=10
+                GlobalLimitExec: skip=0, fetch=50
                   FilterExec: _distance@2 IS NOT NULL
                     SortExec: TopK(fetch=1), expr=[_distance@2 ASC NULLS LAST, _rowid@1 ASC NULLS LAST], preserve_partitioning=[false]
                       KNNVectorDistance: metric=l2
                         LanceRead: uri=..., projection=[vector], num_fragments=..., ...
             ProjectionExec: expr=[vector@2 as vector, text@3 as text, _score@1 as _score, _rowid@0 as _rowid]
               LanceRead: uri=..., projection=[vector, text], source=stream(_rowid)
-                GlobalLimitExec: skip=0, fetch=10
+                GlobalLimitExec: skip=0, fetch=50
                   MatchQuery: column=text, query=[hello]
 
         Parameters
@@ -5982,6 +6921,9 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         -------
         plan : str
         """
+        # Plan analysis executes both legs, so an explicit zero limit has
+        # to be rejected before either of them runs.
+        self._reject_explicit_zero_limit()
         fts_query, vec_query, _, _ = await self._create_child_queries()
 
         results = ["Vector Search Query:"]
@@ -6013,6 +6955,8 @@ class AsyncTakeQuery(AsyncQueryBase):
         self,
         blob_mode: BlobMode,
         flatten: Optional[Union[int, bool]] = None,
+        *,
+        _schema: Optional[pa.Schema] = None,
         **kwargs,
     ) -> Optional["pd.DataFrame"]:
         return None
@@ -6116,6 +7060,12 @@ class BaseQueryBuilder(object):
         This does not execute the query.
         """
         return LOOP.run(self._inner.output_schema())
+
+    def to_result(self, *, track_total_hits: bool | int = False) -> QueryResult:
+        """Execute once and stream the result with optional final metadata."""
+        return QueryResult(
+            LOOP.run(self._inner.to_result(track_total_hits=track_total_hits))
+        )
 
     def to_batches(
         self,

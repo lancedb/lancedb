@@ -742,6 +742,18 @@ struct RemoteListJobRow {
     #[serde(default)]
     created_at_millis: i64,
     #[serde(default)]
+    completed_at_millis: Option<i64>,
+    #[serde(default)]
+    duration_millis: Option<i64>,
+    #[serde(default)]
+    columns: Vec<String>,
+    #[serde(default)]
+    function_name: Option<String>,
+    #[serde(default)]
+    function_version: Option<String>,
+    #[serde(default)]
+    failure: Option<crate::error::JobFailure>,
+    #[serde(default)]
     progress: Option<serde_json::Value>,
     #[serde(default)]
     phase: Option<String>,
@@ -810,6 +822,33 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
         }
         if let Some(seconds) = request.auto_refresh_interval_seconds {
             options.push(format!("auto_refresh_interval_seconds = {seconds}"));
+        }
+        if request.total_cpu_millis == Some(0) || request.total_memory_bytes == Some(0) {
+            return Err(Error::InvalidInput {
+                message: "total_cpu_millis and total_memory_bytes must be positive integers".into(),
+            });
+        }
+        for (key, value) in [
+            ("total_cpu_millis", request.total_cpu_millis),
+            ("total_memory_bytes", request.total_memory_bytes),
+            ("total_gpu_count", request.total_gpu_count.map(u64::from)),
+        ] {
+            if let Some(value) = value {
+                options.push(format!("{key} = {value}"));
+            }
+        }
+
+        if let Some(class) = &request.gpu_class {
+            crate::function::validate_gpu_class_name(class)?;
+            options.push(format!("gpu_class = '{class}'"));
+        }
+        if let Some(count) = request.gpu_count {
+            if count == 0 {
+                return Err(Error::InvalidInput {
+                    message: "gpu_count must be positive".into(),
+                });
+            }
+            options.push(format!("gpu_count = {count}"));
         }
         let name = request.name.replace('"', "\"\"");
         let options = if options.is_empty() {
@@ -996,6 +1035,7 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
                 query: sql,
                 default_namespace_path: namespace_path.to_vec(),
                 parameters: None,
+                options: Default::default(),
             })
             .await?;
         integration_sql::decode_info(&result.reader().await?.try_collect::<Vec<_>>().await?)
@@ -1009,12 +1049,13 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
         let name = integration_sql::object_name(name, namespace_path)?;
         let result = self
             .execute_query_async(ExecuteQueryRequest {
-                query: format!("DESCRIBE STORAGE INTEGRATION {name}"),
+                query: format!("DESCRIBE STORAGE INTEGRATION {name} FORMAT JSON"),
                 default_namespace_path: namespace_path.to_vec(),
                 parameters: None,
+                options: Default::default(),
             })
             .await?;
-        integration_sql::decode_info(&result.reader().await?.try_collect::<Vec<_>>().await?)
+        super::sql::description(result.reader().await?.try_collect::<Vec<_>>().await?)
     }
 
     async fn list_storage_integrations(
@@ -1034,6 +1075,7 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
                 query: format!("DROP STORAGE INTEGRATION {name}"),
                 default_namespace_path: namespace_path.to_vec(),
                 parameters: None,
+                options: Default::default(),
             })
             .await?;
         result.reader().await?.try_collect::<Vec<_>>().await?;
@@ -1371,6 +1413,12 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
                 job_type: row.job_type,
                 state: job_state_to_client(&row.state),
                 created_at_millis: row.created_at_millis,
+                completed_at_millis: row.completed_at_millis,
+                duration_millis: row.duration_millis,
+                columns: row.columns,
+                function_name: row.function_name,
+                function_version: row.function_version,
+                failure: row.failure,
                 progress: row.progress,
                 phase: row.phase,
                 paused: row.paused,
@@ -1766,6 +1814,7 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
                 self.sql_client.clone(),
             ));
             table.seed_blob_ranges_capability(rsp.headers());
+            table.seed_blob_locations_capability(rsp.headers());
             Ok(table)
         } else {
             // Describe the table to confirm it exists before moving on.
@@ -1789,6 +1838,7 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
                 self.sql_client.clone(),
             ));
             table.seed_blob_ranges_capability(&describe_headers);
+            table.seed_blob_locations_capability(&describe_headers);
             // This describe already carries the schema, so hand it to the table
             // instead of making the first schema read fetch it again. A version or
             // branch pin applied after this invalidates the cache.
@@ -2807,7 +2857,9 @@ mod tests {
         let mut bytes = vec![0; 128 * 72 * 1024];
         SmallRng::seed_from_u64(4977).fill_bytes(&mut bytes);
         let strings: Vec<String> = bytes
-            .chunks_exact(72 * 1024)
+            .as_chunks::<{ 72 * 1024 }>()
+            .0
+            .iter()
             .map(|chunk| chunk.iter().map(|b| char::from(b'!' + b % 90)).collect())
             .collect();
         let mut batches = Vec::new();
@@ -4628,7 +4680,7 @@ mod tests {
                     http::Response::builder()
                         .status(200)
                         .body(
-                            r#"{"jobs": [{"job_id": "job-2", "table": "t2", "job_type": "create_index", "state": "succeeded", "created_at_millis": 2000}, {"job_id": "job-3", "table": "t3", "job_type": "create_index", "state": "timed_out", "created_at_millis": 3000}]}"#,
+                            r#"{"jobs": [{"job_id": "job-2", "table": "t2", "job_type": "create_index", "state": "succeeded", "created_at_millis": 2000}, {"job_id": "job-3", "table": "t3", "job_type": "create_index", "state": "timed_out", "created_at_millis": 3000, "completed_at_millis": 3000, "duration_millis": 0, "columns": ["embedding"], "function_name": "features$embed", "function_version": "7", "failure": {"phase": "execute", "message": "worker failed", "retryable": false}}]}"#,
                         )
                         .unwrap()
                 }
@@ -4646,11 +4698,26 @@ mod tests {
         assert_eq!(jobs[0].progress.as_ref().unwrap()["rows_computed"], 4);
         assert_eq!(jobs[0].phase.as_deref(), Some("running"));
         assert!(jobs[0].paused);
+        assert_eq!(jobs[0].completed_at_millis, None);
+        assert_eq!(jobs[0].duration_millis, None);
+        assert!(jobs[0].columns.is_empty());
+        assert_eq!(jobs[0].function_name, None);
+        assert_eq!(jobs[0].function_version, None);
+        assert_eq!(jobs[0].failure, None);
         assert_eq!(jobs[1].job_id, "job-2");
         assert_eq!(jobs[1].state, "finished");
         assert_eq!(jobs[1].created_at_millis, 2000);
         assert_eq!(jobs[2].job_id, "job-3");
         assert_eq!(jobs[2].state, "failed");
+        assert_eq!(jobs[2].completed_at_millis, Some(3000));
+        assert_eq!(jobs[2].duration_millis, Some(0));
+        assert_eq!(jobs[2].columns, ["embedding"]);
+        assert_eq!(jobs[2].function_name.as_deref(), Some("features$embed"));
+        assert_eq!(jobs[2].function_version.as_deref(), Some("7"));
+        let failure = jobs[2].failure.as_ref().unwrap();
+        assert_eq!(failure.message.as_deref(), Some("worker failed"));
+        assert_eq!(failure.retryable, Some(false));
+        assert_eq!(failure.traceback, None);
     }
 
     #[tokio::test]
@@ -5064,6 +5131,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn function_refresh_status_tracks_capacity_without_ending_wait() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let count = polls.clone();
+        let conn = Connection::new_with_handler(move |request| {
+            assert_eq!(request.url().path(), "/v1/jobs/describe");
+            // Open, status while waiting, status after admission, another wait
+            // observed inside wait(), and finally a successful completion.
+            let (state, phase) = match count.fetch_add(1, Ordering::SeqCst) {
+                0 | 1 | 3 => ("IN_PROGRESS", "waiting_for_capacity"),
+                2 => ("IN_PROGRESS", "running"),
+                _ => ("SUCCEEDED", "waiting_for_capacity"),
+            };
+            http::Response::builder()
+                .status(200)
+                .body(
+                    serde_json::json!({
+                        "job_id": "job-1", "job_type": "function_refresh",
+                        "job_state": state, "phase": phase, "creation_ms": 1
+                    })
+                    .to_string(),
+                )
+                .unwrap()
+        });
+        let job = conn.open_job("job-1").await.unwrap();
+        assert_eq!(job.status().await.unwrap(), "waiting_for_capacity");
+        assert_eq!(job.state().as_deref(), Some("running"));
+        assert_eq!(job.status().await.unwrap(), "running");
+        job.wait().await.unwrap();
+        assert_eq!(job.status().await.unwrap(), "finished");
+        assert!(polls.load(Ordering::SeqCst) >= 6);
+    }
+
+    #[tokio::test]
+    async fn capacity_status_requires_an_active_function_refresh() {
+        for (job_type, lifecycle, phase, paused_at) in [
+            (
+                "create_index",
+                "in_progress",
+                Some("waiting_for_capacity"),
+                None,
+            ),
+            (
+                "function_refresh",
+                "in_progress",
+                Some("waiting_for_capacity"),
+                Some(42),
+            ),
+            (
+                "function_refresh",
+                "queued",
+                Some("waiting_for_capacity"),
+                None,
+            ),
+            ("function_refresh", "in_progress", None, None),
+        ] {
+            let conn = Connection::new_with_handler(move |_| {
+                http::Response::builder().status(200).body(
+                    serde_json::json!({
+                        "job_id": "job-1", "job_type": job_type, "job_state": "IN_PROGRESS",
+                        "lifecycle_state": lifecycle, "phase": phase, "paused_at_millis": paused_at
+                    }).to_string()
+                ).unwrap()
+            });
+            let job = conn.open_job("job-1").await.unwrap();
+            assert_eq!(job.status().await.unwrap(), "running");
+        }
+    }
+
+    #[tokio::test]
     async fn test_conn_job_waits_to_done() {
         let polls = Arc::new(AtomicUsize::new(0));
         let polls_ref = polls.clone();
@@ -5101,6 +5237,12 @@ mod tests {
         for seconds in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             let result = db
                 .create_materialized_view_async(CreateMaterializedViewRequest {
+                    gpu_class: Default::default(),
+                    gpu_count: Default::default(),
+                    total_cpu_millis: None,
+                    total_memory_bytes: None,
+                    total_gpu_count: None,
+
                     exist_ok: false,
                     name: "adults".into(),
                     namespace_path: vec![],

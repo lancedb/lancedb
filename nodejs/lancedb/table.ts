@@ -24,22 +24,36 @@ import {
   Field,
   IntoVector,
   MultiVector,
+  RecordBatch,
   Schema,
   dataTypeToJson,
   fromDataToBuffer,
   fromTableToBuffer,
+  isArrowTable,
   isMultiVector,
   makeEmptyTable,
   tableFromIPC,
 } from "./arrow";
 
 import {
+  BlobDescriptor,
   BlobFile,
   BlobRangeRequest,
   BlobReadOptions,
   runWithSignal,
+  toNativeBlobDescriptor,
 } from "./blob";
 import { EmbeddingFunctionConfig, getRegistry } from "./embedding/registry";
+import { bindErrorTranslator } from "./errors";
+import {
+  type FunctionErrorRowsOptions,
+  type FunctionFailedRow,
+  type RefreshColumnJobResult,
+  type RetryFailedOptions,
+  type UpgradeColumnOptions,
+  decodeRefreshColumnJobResult,
+  readFailedRows,
+} from "./function_recovery";
 import { IndexOptions } from "./indices";
 import { Job } from "./job";
 import { validateNonNegativeInteger } from "./materialized_view";
@@ -49,36 +63,126 @@ import {
   AddColumnsSql,
   AddResult,
   AlterColumnsResult,
-  BranchContents,
   DeleteResult,
   DropColumnsResult,
   FunctionErrors,
   FunctionErrorsOptions,
+  FunctionProvenance,
+  FunctionProvenanceOptions,
+  FunctionQuarantineOptions,
   IndexConfig,
   IndexStatistics,
   JobFailureInfo,
+  RecordBatchIterator as NativeBatchIterator,
+  BranchContents as NativeBranchContents,
   Branches as NativeBranches,
+  DeltaRef as NativeDeltaRef,
+  StagedWrite as NativeStagedWrite,
+  TableDelta as NativeTableDelta,
   OptimizeStats,
   RTEStats,
   RefreshColumnOptions,
   RefreshColumnResult,
   RefreshMaterializedViewResult,
   TableStatistics,
+  TagContents,
   Tags,
   UpdateFieldMetadataResult,
   UpdateResult,
   Table as _NativeTable,
 } from "./native";
+
+/**
+ * Copies accessor properties from a napi-rs class prototype onto an instance
+ * as own enumerable properties, reusing the same getters and setters. napi-rs
+ * exposes class fields as prototype accessors, which are invisible to
+ * `Object.keys`, object spread and `JSON.stringify`; promoting them to own
+ * properties keeps the class (and `instanceof`) intact while making returned
+ * values serializable.
+ */
+function exposeOwnAccessors<T extends object>(instance: T, keys: string[]): T {
+  const proto = Object.getPrototypeOf(instance);
+  for (const key of keys) {
+    if (Object.prototype.hasOwnProperty.call(instance, key)) continue;
+    const desc = Object.getOwnPropertyDescriptor(proto, key);
+    if (
+      desc !== undefined &&
+      (desc.get !== undefined || desc.set !== undefined)
+    ) {
+      Object.defineProperty(instance, key, {
+        get: desc.get,
+        set: desc.set,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+  }
+  return instance;
+}
+
+// `Tags` is a native napi-rs class returned directly from `Table.tags()`.
+// Post-process `list()` results so each `TagContents` instance carries
+// `version` and `manifestSize` as own enumerable properties.
+const nativeTagsList = Tags.prototype.list;
+Tags.prototype.list = async function (
+  this: Tags,
+): Promise<Record<string, TagContents>> {
+  const tags = await nativeTagsList.call(this);
+  for (const contents of Object.values(tags)) {
+    exposeOwnAccessors(contents, ["version", "manifestSize"]);
+  }
+  return tags;
+};
+
+// Validate tag versions before N-API can silently truncate or wrap them.
+const nativeTagsCreate = Tags.prototype.create;
+Tags.prototype.create = async function (
+  this: Tags,
+  tag: string,
+  version?: number | null,
+): Promise<void> {
+  // An omitted or null version tags the version this handle currently
+  // shows; only a provided version needs validation.
+  if (version !== undefined && version !== null) {
+    validateNonNegativeInteger(version, "version");
+  }
+  return nativeTagsCreate.call(this, tag, version);
+};
+
+const nativeTagsUpdate = Tags.prototype.update;
+Tags.prototype.update = async function (
+  this: Tags,
+  tag: string,
+  version: number,
+): Promise<void> {
+  validateNonNegativeInteger(version, "version");
+  return nativeTagsUpdate.call(this, tag, version);
+};
+
+/**
+ * Validates `numBuckets` for a bucket RTE write spec before it crosses
+ * N-API: the native side requires an integer in [1, 1024].
+ */
+function validateNumBuckets(numBuckets: number | undefined): void {
+  if (
+    numBuckets !== undefined &&
+    !(Number.isSafeInteger(numBuckets) && numBuckets >= 1 && numBuckets <= 1024)
+  ) {
+    throw new Error("numBuckets must be an integer between 1 and 1024");
+  }
+}
 import {
   AutoQuery,
   FullTextQuery,
   Query,
+  RecordBatchIterator,
   TakeQuery,
   VectorQuery,
   createAutoQuery,
+  createEmbeddingQuery,
   instanceOfFullTextQuery,
 } from "./query";
-import { sanitizeType } from "./sanitize";
+import { sanitizeSchema, sanitizeType } from "./sanitize";
 import { QueryParameters, toParameterBuffer } from "./sql";
 import { IntoSql, toSQL } from "./util";
 export { IndexConfig } from "./native";
@@ -135,8 +239,9 @@ export interface AddDataOptions {
    * asynchronously to the JS event loop and never block the write — a slow
    * callback will queue events rather than back-pressure the writer.
    *
-   * Errors thrown from the callback are logged with `console.warn` and
-   * swallowed — they do not abort the write.
+   * If a callback throws or returns a rejected promise, the error is logged
+   * with `console.warn`. The write neither awaits the callback nor fails
+   * because of it.
    *
    * @example
    * ```ts
@@ -251,6 +356,42 @@ export interface Version {
   version: number;
   timestamp: Date;
   metadata: Record<string, string>;
+}
+
+/**
+ * One endpoint of a table delta: a positive version number/bigint or a tag on
+ * the table handle's current branch.
+ *
+ * Use a `bigint` when the version may exceed `Number.MAX_SAFE_INTEGER`.
+ * Strings are always tags.
+ */
+export type DeltaVersion = number | bigint | string;
+
+/** A committed transaction in a table delta range. */
+export interface TableDeltaTransaction {
+  /** The version the transaction was based on. Exact u64 value. */
+  readVersion: bigint;
+  uuid: string;
+  operation: string;
+  tag?: string;
+  transactionProperties?: Record<string, string>;
+}
+
+/**
+ * A streaming table-delta reader.
+ *
+ * `schema()` is available before consuming the stream, including when the
+ * range is empty. The stream yields Arrow record batches without
+ * materializing the full result.
+ *
+ * A reader owns one native cursor. It is single-use:
+ * `[Symbol.asyncIterator]()` returns the same iterator, concurrent pulls are
+ * serialized, and `return()` releases the native stream on early drop.
+ */
+export interface TableDeltaReader
+  extends AsyncIterable<RecordBatch>,
+    AsyncIterator<RecordBatch> {
+  schema(): Promise<Schema>;
 }
 
 /** Token produced by the tokenizer configured on a full-text search index. */
@@ -419,6 +560,30 @@ export abstract class Table {
     data: Data,
     options?: Partial<AddDataOptions>,
   ): Promise<AddResult>;
+
+  /**
+   * Start a staged append or overwrite on this writable table and branch.
+   * Share the write ID with workers and commit once after their adds finish.
+   * Enterprise requires a server with multipart write support.
+   * @example
+   * ```ts
+   * const write = await table.beginWrite("append");
+   * const worker = await workerTable.openWrite(write.id);
+   * await worker.add([{ id: 42 }], { idempotencyKey: "task-1" });
+   * const { version } = await write.commit();
+   * ```
+   */
+  async beginWrite(
+    _mode: AddDataOptions["mode"] = "append",
+  ): Promise<StagedWrite> {
+    throw new Error("Staged writes are unavailable for this table type");
+  }
+
+  /** Reopen a staged write on its original writable table and branch. */
+  async openWrite(_writeId: string): Promise<StagedWrite> {
+    throw new Error("Staged writes are unavailable for this table type");
+  }
+
   /**
    * Update existing records in the Table
    * @param opts.values The values to update. The keys are the column names and the values
@@ -499,8 +664,9 @@ export abstract class Table {
    * Indices on scalar columns will speed up filtering (in both
    * vector and non-vector searches)
    *
-   * We currently don't support custom named indexes.
-   * The index name will always be `${column}_idx`.
+   * The index name defaults to `${column}_idx`. Set {@link IndexOptions.name}
+   * to use a custom name.
+   * See {@link IndexOptions.name} for legacy-name cleanup guidance.
    *
    * On LanceDB Embedded tables the index is built before the returned promise
    * resolves. On LanceDB Enterprise tables it resolves once the build is
@@ -819,6 +985,48 @@ export abstract class Table {
   ): Promise<(BlobFile | null)[]>;
 
   /**
+   * Opens a lazy handle from a source-bearing SQL `blob_descriptor` result.
+   *
+   * The descriptor's source pins the table version, branch, column and row
+   * identity, so opening does not change this table's checkout. Null
+   * descriptors return `null`. Payload bytes load only when the returned
+   * handle is read. Pass {@link BlobReadOptions.signal} to cancel the open.
+   *
+   * @example
+   * ```ts
+   * const rows = await table
+   *   .query()
+   *   .select({ video: "blob_descriptor(video)" })
+   *   .toArray();
+   * const handle = await table.openBlobFile(rows[0].video);
+   * if (handle) {
+   *   const header = await handle.readRange(0n, 16n);
+   *   await handle.close();
+   * }
+   * ```
+   */
+  async openBlobFile(
+    _descriptor: BlobDescriptor | null,
+    _options?: BlobReadOptions,
+  ): Promise<BlobFile | null> {
+    throw new Error("openBlobFile is not supported on this table type");
+  }
+
+  /**
+   * Opens source-bearing descriptors in iteration order, preserving nulls.
+   * Handles open lazily as the iterable advances. Close each non-null handle
+   * after use.
+   */
+  async *openBlobFiles(
+    descriptors: Iterable<BlobDescriptor | null>,
+    options?: BlobReadOptions,
+  ): AsyncGenerator<BlobFile | null> {
+    for (const descriptor of descriptors) {
+      yield await this.openBlobFile(descriptor, options);
+    }
+  }
+
+  /**
    * Create a search query to find the nearest neighbors
    * of the given query
    * @param {string | IntoVector} query - the query, a vector or string
@@ -921,26 +1129,18 @@ export abstract class Table {
    * `REFRESH COLUMN ... WHERE ... WITH (...)` form: `where` narrows the rows,
    * `errorPolicy`, `maxFailedFraction`, `maxFailedRows`, `rowTimeoutSeconds`
    * and `initTimeoutSeconds` govern failing rows. `batchSize`, `gpuClass`,
-   * `maxConcurrency`, `resourceBudget`, `supervisorResources`,
+   * `maxConcurrency`, `totalCpuMillis`, `totalMemoryBytes`, `supervisorResources`,
    * `planningWorkers` and `maxExecutorProcessesPerWorker` size registered
    * Function refreshes. `retryPolicy` overrides user-code retries only when
    * repeating partial work is safe; set `maxAttempts: 1` to disable retries.
    * `maxConcurrency` overrides the registered default for this logical
    * execution only and is a positive integer; it is not an account-wide
-   * quota. A `resourceBudget` requires `cpuMillis` and
-   * `memoryBytes`; its `gpuCount` defaults to zero for a CPU-only Function.
-   * `supervisorResources` and each `planningWorkers.resources` entry require
-   * positive `cpuMillis`, `memoryBytes` and `ephemeralStorageBytes`.
-   * `planningWorkers` also requires positive `maxWorkers`,
-   * `rowsPerWorker` and `fragmentsPerWorker`.
-   * The budget applies only to this explicit refresh and does not configure
-   * a later automatic refresh.
-   * `gpuCount` at the top level is the shorthand that preserves the
-   * deployment defaults for CPU and memory, and cannot be combined with
-   * `resourceBudget`. `numWorkers` applies only to expression columns; use
-   * `resourceBudget` for registered Functions. All are LanceDB Enterprise
-   * only; a LanceDB Embedded refresh rejects every option other than
-   * `batchSize`, `gpuClass` and `gpuCount`.
+   * quota. `totalCpuMillis`, `totalMemoryBytes`, and `totalGpuCount` override
+   * their corresponding execution-wide resource limits independently. Unset
+   * values inherit column defaults, then Function defaults, then deployment
+   * defaults. A zero GPU limit is valid for CPU-only Functions.
+   * `supervisorResources` and `planningWorkers.resources` are per-pod sizes.
+   * `numWorkers` applies only to expression columns.
    * `publicationIntervalRows` opts into publishing completed Function split
    * ranges once their accumulated unpublished rows reach the threshold.
    * It must be a positive safe integer and requires non-Blob Function outputs.
@@ -950,10 +1150,8 @@ export abstract class Table {
    * ```ts
    * const job = await table.refreshColumnAsync("embedding", {
    *   where: "published_at > '2026-01-01'",
-   *   resourceBudget: {
-   *     cpuMillis: 8000,
-   *     memoryBytes: 16 * 1024 ** 3,
-   *   },
+   *   totalCpuMillis: 8000,
+   *   totalMemoryBytes: 16 * 1024 ** 3,
    *   maxConcurrency: 4,
    *   publicationIntervalRows: 10000,
    *   errorPolicy: "skip",
@@ -970,25 +1168,86 @@ export abstract class Table {
   ): Promise<Job>;
 
   /**
-   * The per-row errors Function refreshes recorded on this table.
+   * List the per-row errors recorded by Function refreshes on this table.
    *
-   * A refresh running under a skip policy records each row it skipped with
-   * the input that failed and the error. This lists those records, newest
-   * job first, plus a summary for any fragment whose per-row detail was
-   * capped. LanceDB Enterprise only; reading errors needs read
-   * access to the table, since a message carries the value that failed.
-   * @param {FunctionErrorsOptions} options Optional filters: `jobId`,
-   * `column`, and `limit` (server default 10000, cap 100000).
-   * @returns {Promise<FunctionErrors>} The records, the capped fragments,
-   * and whether the listing stopped at its limit.
+   * On LanceDB Enterprise with workflow version 1 or later, the default
+   * lists current failures. Set `history: true` to include retained attempts
+   * for repaired rows. Older deployments keep their existing default listing.
+   * Reading errors requires table read access because messages can include the
+   * input that failed. `errorGroups` describes the returned records.
+   *
    * @example
    * ```ts
-   * const { records, truncated } = await table.functionErrors({ column: "embedding" });
+   * const errors = await table.functionErrors({ column: "embedding" });
+   * console.log(errors.records, errors.errorGroups);
    * ```
    */
   abstract functionErrors(
     options?: FunctionErrorsOptions,
   ): Promise<FunctionErrors>;
+
+  /**
+   * Read current failing inputs, one result per error record.
+   * Requires a complete LanceDB Enterprise workflow version 1 listing with
+   * row identities. Throws if a failed row is no longer addressable in the
+   * table's read snapshot. For materialized views, see the source identities
+   * on each error record returned by {@link Table#functionErrors}.
+   */
+  async functionErrorRows(
+    options?: FunctionErrorRowsOptions,
+  ): Promise<FunctionFailedRow[]> {
+    const { columns, column, jobId, limit } = options ?? {};
+    const errors = await this.functionErrors({ column, jobId, limit });
+    return readFailedRows(this, errors, columns);
+  }
+
+  /**
+   * Start a job to retry exactly the current failures of one Function column.
+   * Filters apply on the server. Quarantined rows are excluded by default.
+   * Requires LanceDB Enterprise Function failure workflow version 1 or later.
+   */
+  async retryFailed(
+    _column: string,
+    _options?: RetryFailedOptions,
+  ): Promise<Job<RefreshColumnJobResult>> {
+    throw new Error("retryFailed is not supported on this table type");
+  }
+
+  /**
+   * Start an upgrade to an existing immutable Function version and choose
+   * which rows to recompute. New and changed inputs use the new version.
+   * Requires LanceDB Enterprise Function failure workflow version 1 or later.
+   */
+  async upgradeColumn(
+    _column: string,
+    _options: UpgradeColumnOptions,
+  ): Promise<Job<RefreshColumnJobResult>> {
+    throw new Error("upgradeColumn is not supported on this table type");
+  }
+
+  /**
+   * Quarantine current failures and return the number of affected rows.
+   * Set `quarantined: false` to release them for future refreshes.
+   * Requires LanceDB Enterprise Function failure workflow version 1 or later.
+   */
+  async quarantineFailed(
+    _column: string,
+    _options?: FunctionQuarantineOptions,
+  ): Promise<number> {
+    throw new Error("quarantineFailed is not supported on this table type");
+  }
+
+  /**
+   * Read the producing Function version and job for each returned value.
+   * Check `truncated` before treating the result as a complete listing.
+   * Requires LanceDB Enterprise Function failure workflow version 1 or later.
+   */
+  async functionProvenance(
+    _column: string,
+    _options?: FunctionProvenanceOptions,
+  ): Promise<FunctionProvenance> {
+    throw new Error("functionProvenance is not supported on this table type");
+  }
 
   /**
    * Return exact freshness status for Function-backed output columns.
@@ -1026,6 +1285,11 @@ export abstract class Table {
   abstract refreshMaterializedView(
     sourceVersion?: number,
     full?: boolean,
+    totalCpuMillis?: number,
+    totalMemoryBytes?: number,
+    totalGpuCount?: number,
+    gpuClass?: string,
+    gpuCount?: number,
   ): Promise<RefreshMaterializedViewResult>;
 
   /** @ignore */
@@ -1272,6 +1536,12 @@ export abstract class Table {
    *
    * Calling this method will set the table into time-travel mode. If you
    * wish to return to standard mode, call `checkoutLatest`.
+   *
+   * In LanceDB Embedded, a tag can select a read-only snapshot on another branch.
+   * `checkoutLatest()` returns to this handle's original branch. Restoring a
+   * snapshot from another branch is rejected before writing. Use
+   * {@link Branches.checkout} to open that branch before restoring its tag.
+   *
    * @param {number | string} version The version to checkout, could be version number or tag
    * @example
    * ```typescript
@@ -1329,15 +1599,18 @@ export abstract class Table {
   abstract branches(): Promise<Branches>;
 
   /**
-   * The branch this table handle is scoped to, or `null` for the main branch.
+   * The branch of the visible snapshot, or `null` for the main branch.
    *
-   * A handle returned by {@link Branches.create} or {@link Branches.checkout}
-   * reports the branch it targets; a handle opened normally reports `null`.
+   * During Embedded tag time travel, this can differ from the handle's original
+   * branch, which `checkoutLatest()` returns to.
    */
   abstract currentBranch(): string | null;
 
   /**
    * Restore the table to the currently checked out version
+   *
+   * LanceDB Embedded rejects a snapshot on another branch before writing.
+   * Open that branch with {@link Branches.checkout} before restoring its tag.
    *
    * This operation will fail if checkout has not been called previously
    *
@@ -1349,6 +1622,43 @@ export abstract class Table {
    * out state and the read_consistency_interval, if any, will apply.
    */
   abstract restore(): Promise<void>;
+
+  /**
+   * Compare two persisted versions or same-branch tags on an Embedded table.
+   *
+   * `fromVersion` is exclusive and `toVersion` is inclusive. Omitting
+   * `toVersion` uses the version currently visible through this handle,
+   * including a checked-out version. The endpoints are fixed when the delta is
+   * created.
+   *
+   * Row readers require stable row IDs at both endpoints. Create the table with
+   * `storageOptions: { new_table_enable_stable_row_ids: "true" }` to enable
+   * them. `listTransactions()` works without stable row IDs.
+   *
+   * Row readers reject ranges containing a Restore, or ranges whose transaction
+   * history cannot prove they are restore-free. Recompute the checkpoint with a
+   * full rescan and reinitialize it at the range end version.
+   *
+   * LanceDB Enterprise tables reject this operation.
+   *
+   * @example
+   * const delta = await table.delta("baseline");
+   * const reader = delta.insertedRows();
+   * console.log((await reader.schema()).fields.map((field) => field.name));
+   * for await (const batch of reader) {
+   *   console.log(batch.getChild("id")?.toJSON());
+   * }
+   * console.log(await delta.listTransactions());
+   */
+  async delta(
+    // biome-ignore lint/correctness/noUnusedVariables: retain the public parameter name in generated docs
+    fromVersion: DeltaVersion,
+    // biome-ignore lint/correctness/noUnusedVariables: retain the public parameter name in generated docs
+    toVersion?: DeltaVersion,
+  ): Promise<TableDelta> {
+    throw new Error("table.delta is only supported on LanceDB Embedded tables");
+  }
+
   /**
    * Submit durable remote cleanup through SQL VACUUM and return after acceptance.
    * Requires table Ownership and parent Usage. Retention inherits from the table
@@ -1423,6 +1733,9 @@ export abstract class Table {
   abstract optimize(options?: Partial<OptimizeOptions>): Promise<OptimizeStats>;
   /**
    * List all indices that have been created with {@link Table.createIndex}
+   *
+   * On older Enterprise servers, this method omits indices named `.`, `..` or
+   * the empty string because their statistics cannot be requested safely.
    *
    * On LanceDB Enterprise tables, an index whose build hasn't finished may be
    * missing (vector indices) or listed with 0 indexed rows (scalar and FTS
@@ -1513,7 +1826,7 @@ export class LocalTable extends Table {
 
   constructor(inner: _NativeTable) {
     super();
-    this.inner = inner;
+    this.inner = bindErrorTranslator(inner);
   }
   get name(): string {
     return this.inner.name;
@@ -1556,19 +1869,23 @@ export class LocalTable extends Table {
       throw new Error("retries must be an integer between 0 and 255");
     }
     const mode = options?.mode ?? "append";
-    const schema = await this.schema();
-
-    const buffer = await fromDataToBuffer(data, undefined, schema);
+    const buffer = await addDataToBuffer(data, mode, () => this.schema());
     // Wrap the user callback so a thrown error doesn't surface as an
     // unhandled exception (the callback fires from a napi threadsafe
     // function — exceptions there crash the process).
     const userProgress = options?.progress;
+    const reportProgressError = (error: unknown) => {
+      console.warn("Table.add progress callback threw:", error);
+    };
     const progress = userProgress
       ? (p: WriteProgress) => {
           try {
-            userProgress(p);
+            const result = userProgress(p);
+            if (result !== undefined) {
+              void Promise.resolve(result).catch(reportProgressError);
+            }
           } catch (e) {
-            console.warn("Table.add progress callback threw:", e);
+            reportProgressError(e);
           }
         }
       : undefined;
@@ -1579,6 +1896,16 @@ export class LocalTable extends Table {
       options?.allowExternalBlobOutsideBases,
       options?.retries,
     );
+  }
+
+  async beginWrite(
+    mode: AddDataOptions["mode"] = "append",
+  ): Promise<StagedWrite> {
+    return new StagedWrite(await this.inner.beginWrite(mode));
+  }
+
+  async openWrite(writeId: string): Promise<StagedWrite> {
+    return new StagedWrite(await this.inner.openWrite(writeId));
   }
 
   async update(
@@ -1790,6 +2117,19 @@ export class LocalTable extends Table {
     );
   }
 
+  async openBlobFile(
+    descriptor: BlobDescriptor | null,
+    options?: BlobReadOptions,
+  ): Promise<BlobFile | null> {
+    if (descriptor == null) {
+      return null;
+    }
+    const file = await runWithSignal(options?.signal, (signal) =>
+      this.inner.openBlobFile(toNativeBlobDescriptor(descriptor), signal),
+    );
+    return BlobFile.fromNative(file);
+  }
+
   query(): Query {
     return new Query(this.inner);
   }
@@ -1838,29 +2178,24 @@ export class LocalTable extends Table {
       });
     }
 
-    const queryPromise = this.getEmbeddingFunctions().then(
-      async (functions) => {
-        // TODO: Support multiple embedding functions
-        const embeddingFunc: EmbeddingFunctionConfig | undefined = functions
-          .values()
-          .next().value;
-        if (!embeddingFunc) {
-          return Promise.reject(
-            new Error("No embedding functions are defined in the table"),
-          );
-        }
-        return await embeddingFunc.function.computeQueryEmbeddings(query);
-      },
-    );
-
-    return this.query().nearestTo(queryPromise);
+    return createEmbeddingQuery(this.inner, async () => {
+      const functions = await this.getEmbeddingFunctions();
+      // TODO: Support multiple embedding functions
+      const embeddingFunc: EmbeddingFunctionConfig | undefined = functions
+        .values()
+        .next().value;
+      if (!embeddingFunc) {
+        throw new Error("No embedding functions are defined in the table");
+      }
+      return await embeddingFunc.function.computeQueryEmbeddings(query);
+    });
   }
 
   vectorSearch(vector: IntoVector | MultiVector): VectorQuery {
     if (isMultiVector(vector)) {
-      const query = this.query().nearestTo(vector[0]);
+      let query = this.query().nearestTo(vector[0]);
       for (const v of vector.slice(1)) {
-        query.addQueryVector(v);
+        query = query.addQueryVector(v);
       }
       return query;
     }
@@ -1939,7 +2274,56 @@ export class LocalTable extends Table {
     options?: FunctionErrorsOptions,
   ): Promise<FunctionErrors> {
     validateNonNegativeInteger(options?.limit, "limit");
-    return await this.inner.functionErrors(options);
+    return this.inner.functionErrors(options);
+  }
+
+  override async retryFailed(
+    column: string,
+    options?: RetryFailedOptions,
+  ): Promise<Job<RefreshColumnJobResult>> {
+    const {
+      errorType,
+      jobId,
+      includeQuarantined,
+      functionVersion,
+      ...refresh
+    } = options ?? {};
+    const job = await this.inner.refreshColumnAsync(column, refresh, {
+      retryErrors: true,
+      retryErrorType: errorType,
+      retryJobId: jobId,
+      includeQuarantined,
+      functionVersion,
+      recompute: functionVersion === undefined ? undefined : "failed",
+    });
+    return new Job(job, decodeRefreshColumnJobResult);
+  }
+
+  override async upgradeColumn(
+    column: string,
+    options: UpgradeColumnOptions,
+  ): Promise<Job<RefreshColumnJobResult>> {
+    const { version, recompute = "all", ...refresh } = options;
+    const job = await this.inner.refreshColumnAsync(column, refresh, {
+      functionVersion: version,
+      recompute,
+    });
+    return new Job(job, decodeRefreshColumnJobResult);
+  }
+
+  override async quarantineFailed(
+    column: string,
+    options?: FunctionQuarantineOptions,
+  ): Promise<number> {
+    return this.inner.quarantineFunctionErrors(column, options);
+  }
+
+  override async functionProvenance(
+    column: string,
+    options?: FunctionProvenanceOptions,
+  ): Promise<FunctionProvenance> {
+    validateNonNegativeInteger(options?.limit, "limit");
+    return this.inner.functionProvenance(column, options);
   }
 
   async functionColumnStatuses(
@@ -1970,8 +2354,21 @@ export class LocalTable extends Table {
   async refreshMaterializedView(
     sourceVersion?: number,
     full?: boolean,
+    totalCpuMillis?: number,
+    totalMemoryBytes?: number,
+    totalGpuCount?: number,
+    gpuClass?: string,
+    gpuCount?: number,
   ): Promise<RefreshMaterializedViewResult> {
-    return await this.inner.refreshMaterializedView(sourceVersion, full);
+    return await this.inner.refreshMaterializedView(
+      sourceVersion,
+      full,
+      totalCpuMillis,
+      totalMemoryBytes,
+      totalGpuCount,
+      gpuClass,
+      gpuCount,
+    );
   }
 
   async materializedViewDefinition(): Promise<string> {
@@ -2020,6 +2417,11 @@ export class LocalTable extends Table {
   }
 
   async enableRTE(spec: RTEWriteSpec): Promise<void> {
+    // Only the bucket write spec uses numBuckets; identity and unsharded
+    // specs ignore it.
+    if (spec.specType === "bucket") {
+      validateNumBuckets(spec.numBuckets);
+    }
     return await this.inner.enableRTE(spec);
   }
 
@@ -2080,11 +2482,24 @@ export class LocalTable extends Table {
     if (typeof version === "string") {
       return this.inner.checkoutTag(version);
     }
+    validateNonNegativeInteger(version, "version");
     return this.inner.checkout(version);
   }
 
   async checkoutLatest(): Promise<void> {
     await this.inner.checkoutLatest();
+  }
+
+  async delta(
+    fromVersion: DeltaVersion,
+    toVersion?: DeltaVersion,
+  ): Promise<TableDelta> {
+    return new TableDelta(
+      await this.inner.delta(
+        toNativeDeltaRef(fromVersion),
+        toVersion === undefined ? undefined : toNativeDeltaRef(toVersion),
+      ),
+    );
   }
 
   async listVersions(): Promise<Version[]> {
@@ -2353,6 +2768,343 @@ export interface CreateBranchOptions {
   fromTag: string;
 }
 
+async function addDataToBuffer(
+  data: Data,
+  mode: AddDataOptions["mode"],
+  inputSchema: () => Promise<Schema>,
+): Promise<Buffer> {
+  const schema =
+    mode === "overwrite" && isArrowTable(data)
+      ? sanitizeSchema(data.schema)
+      : await inputSchema();
+  return fromDataToBuffer(data, undefined, schema);
+}
+
+/**
+ * A resumable append or overwrite created by {@link Table.beginWrite}.
+ * Share the ID with workers that can reopen the same table and branch.
+ * Dropping a handle leaves the write available to other processes.
+ */
+export class StagedWrite {
+  readonly #inner: NativeStagedWrite;
+
+  /** @hidden */
+  constructor(inner: NativeStagedWrite) {
+    this.#inner = bindErrorTranslator(inner);
+  }
+
+  /** The opaque identifier to pass to {@link Table.openWrite}. */
+  get id(): string {
+    return this.#inner.id;
+  }
+
+  /**
+   * Stage rows without publishing a version. Empty input is a no-op.
+   * Use a nonempty idempotency key for each task and reuse it for the same
+   * data, order, and batching on retry. Enterprise uses byte-based chunking
+   * with the configured byte limit. If changed input produces fewer parts,
+   * the original trailing parts remain staged.
+   *
+   * On LanceDB Enterprise, this method rejects non-empty overwrite input
+   * with top-level schema metadata before uploading any parts. Field and
+   * nested field metadata are supported.
+   */
+  async add(data: Data, options?: { idempotencyKey?: string }): Promise<void> {
+    const buffer = await addDataToBuffer(data, this.#inner.mode, async () => {
+      return tableFromIPC(await this.#inner.inputSchema()).schema;
+    });
+    await this.#inner.add(buffer, options?.idempotencyKey);
+  }
+
+  /**
+   * Publish one version and return its number in an AddResult.
+   * A write with no staged rows fails. Inspect the table if a completion
+   * error reports an unknown outcome. On Embedded, a retry of a confirmed
+   * commit returns the published version and resumes cleanup.
+   */
+  async commit(): Promise<AddResult> {
+    return this.#inner.commit();
+  }
+
+  /**
+   * Discard the staged write. Repeating an abort is safe. Current Enterprise
+   * servers leave the unreferenced data files of aborted overwrites for storage
+   * cleanup.
+   */
+  async abort(): Promise<void> {
+    await this.#inner.abort();
+  }
+}
+
+/**
+ * A handle for reading changes between two pinned table versions.
+ *
+ * Created by {@link Table.delta}. Endpoints are fixed at creation; later writes
+ * or tag moves do not change this delta.
+ */
+export class TableDelta {
+  readonly #inner: NativeTableDelta;
+
+  /**
+   * Construct a table-delta handle. Internal use only.
+   * @hidden
+   */
+  constructor(inner: NativeTableDelta) {
+    this.#inner = inner;
+  }
+
+  /** The exclusive start version, as an exact u64 bigint. */
+  get beginVersion(): bigint {
+    return this.#inner.beginVersion();
+  }
+
+  /** The inclusive end version, as an exact u64 bigint. */
+  get endVersion(): bigint {
+    return this.#inner.endVersion();
+  }
+
+  /** Stream rows inserted in `(beginVersion, endVersion]`. */
+  insertedRows(): TableDeltaReader {
+    return tableDeltaReader(() => this.#inner.insertedRows());
+  }
+
+  /** Stream rows updated in `(beginVersion, endVersion]`. */
+  updatedRows(): TableDeltaReader {
+    return tableDeltaReader(() => this.#inner.updatedRows());
+  }
+
+  /** Stream inserted and updated rows in `(beginVersion, endVersion]`. */
+  upsertedRows(): TableDeltaReader {
+    return tableDeltaReader(() => this.#inner.upsertedRows());
+  }
+
+  /** Stream deleted row IDs. Each batch has one `_rowid: uint64` column. */
+  deletedRowIds(): TableDeltaReader {
+    return tableDeltaReader(() => this.#inner.deletedRowIds());
+  }
+
+  /** List readable transactions committed in `(beginVersion, endVersion]`. */
+  async listTransactions(): Promise<TableDeltaTransaction[]> {
+    const transactions = await this.#inner.listTransactions();
+    return transactions.map((transaction) => ({
+      readVersion: transaction.readVersion,
+      uuid: transaction.uuid,
+      operation: transaction.operation,
+      tag: transaction.tag ?? undefined,
+      transactionProperties: transaction.transactionProperties ?? undefined,
+    }));
+  }
+}
+
+function toNativeDeltaRef(value: DeltaVersion): NativeDeltaRef {
+  if (typeof value === "string") {
+    if (value.length === 0) {
+      throw new Error("delta tag must be a non-empty string");
+    }
+    return { tag: value };
+  }
+  if (typeof value === "bigint") {
+    if (value <= 0n) {
+      throw new Error("delta version must be a positive u64 bigint");
+    }
+    return { version: value };
+  }
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(
+      "delta version must be a positive safe integer; use bigint for larger versions",
+    );
+  }
+  return { version: BigInt(value) };
+}
+
+function tableDeltaReader(
+  open: () => Promise<NativeBatchIterator>,
+): TableDeltaReader {
+  return new TableDeltaReaderImpl(open);
+}
+
+class TableDeltaReaderImpl implements TableDeltaReader {
+  readonly #open: () => Promise<NativeBatchIterator>;
+  #setup?: Promise<NativeBatchIterator>;
+  #schema?: Schema;
+  #schemaSetup?: Promise<Schema>;
+  #iterator?: AsyncIterator<RecordBatch>;
+  #error?: unknown;
+  #done = false;
+  #pullQueue: Promise<void> = Promise.resolve();
+
+  constructor(open: () => Promise<NativeBatchIterator>) {
+    this.#open = open;
+  }
+
+  [Symbol.asyncIterator](): AsyncIterator<RecordBatch> {
+    return this;
+  }
+
+  async schema(): Promise<Schema> {
+    if (this.#schema !== undefined) {
+      return this.#schema;
+    }
+    if (this.#error !== undefined) {
+      throw this.#error;
+    }
+    if (this.#schemaSetup === undefined) {
+      this.#schemaSetup = this.#loadSchema();
+    }
+    return this.#schemaSetup;
+  }
+
+  async #loadSchema(): Promise<Schema> {
+    try {
+      const native = await this.#getNative();
+      const schema = tableFromIPC(await native.schema()).schema;
+      this.#schema = schema;
+      return schema;
+    } catch (error) {
+      return this.#fail(error);
+    }
+  }
+
+  next(): Promise<IteratorResult<RecordBatch>> {
+    return this.#serialize(() => this.#pull());
+  }
+
+  async return(): Promise<IteratorResult<RecordBatch>> {
+    await this.#serialize(async () => {
+      this.#done = true;
+      await this.#release();
+    });
+    return { done: true, value: undefined };
+  }
+
+  async throw(error?: unknown): Promise<IteratorResult<RecordBatch>> {
+    await this.#serialize(async () => {
+      this.#done = true;
+      await this.#release();
+    });
+    throw error;
+  }
+
+  async #pull(): Promise<IteratorResult<RecordBatch>> {
+    if (this.#error !== undefined) {
+      throw this.#error;
+    }
+    if (this.#done) {
+      return { done: true, value: undefined };
+    }
+
+    // Capture the schema before polling the reader's shared native iterator.
+    await this.schema();
+    try {
+      const result = await this.#getIterator().next();
+      if (result.done) {
+        this.#done = true;
+        await this.#release();
+      }
+      return result;
+    } catch (error) {
+      return this.#fail(error);
+    }
+  }
+
+  #getIterator(): AsyncIterator<RecordBatch> {
+    if (this.#iterator === undefined) {
+      this.#iterator = RecordBatchIterator(this.#getNative())[
+        Symbol.asyncIterator
+      ]();
+    }
+    return this.#iterator;
+  }
+
+  async #getNative(): Promise<NativeBatchIterator> {
+    if (this.#error !== undefined) {
+      throw this.#error;
+    }
+    if (this.#done) {
+      throw new Error("table delta reader is already consumed");
+    }
+    if (this.#setup === undefined) {
+      try {
+        this.#setup = this.#open();
+      } catch (error) {
+        return this.#fail(error);
+      }
+    }
+    try {
+      return await this.#setup;
+    } catch (error) {
+      return this.#fail(error);
+    }
+  }
+
+  async #fail(error: unknown): Promise<never> {
+    if (this.#error === undefined) {
+      this.#done = true;
+      this.#error = error;
+      await this.#release();
+    }
+    throw this.#error;
+  }
+
+  async #release(): Promise<void> {
+    const iterator = this.#iterator;
+    this.#iterator = undefined;
+    this.#setup = undefined;
+    if (iterator?.return !== undefined) {
+      try {
+        await iterator.return();
+      } catch {
+        // The native stream already failed or completed; releasing the
+        // reference is enough.
+      }
+    }
+  }
+
+  #serialize<T>(operation: () => Promise<T>): Promise<T> {
+    const next = this.#pullQueue.then(operation, operation);
+    this.#pullQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+}
+
+/**
+ * Contents of a table branch.
+ *
+ * This is the shape released in 0.41.0. Newer fields exposed by
+ * {@link Branches.list} are declared on {@link ListedBranchContents} so that
+ * values and interfaces written against the released shape remain assignable.
+ */
+export interface BranchContents {
+  /** Branch this branch was forked from. Absent for direct forks of `main`. */
+  parentBranch?: string;
+  /** Version on the parent branch this branch was forked from. */
+  parentVersion: number;
+  /** Size in bytes of the branch's manifest file. */
+  manifestSize: number;
+}
+
+/**
+ * Branch contents as returned by {@link Branches.list}, with the newer
+ * `createAt` and `metadata` fields guaranteed to be present.
+ */
+export interface ListedBranchContents extends BranchContents {
+  /** Branch creation time in Unix seconds. */
+  createAt: number;
+  /** Application-defined string metadata. */
+  metadata: Record<string, string>;
+}
+
+/**
+ * Runtime class of the branch contents returned by {@link Branches.list}.
+ * Returned instances pass `instanceof BranchContents` checks.
+ */
+export const BranchContents: (new () => BranchContents) & {
+  prototype: BranchContents;
+} = NativeBranchContents;
+
 /**
  * Branch manager for a {@link Table}.
  *
@@ -2367,12 +3119,27 @@ export class Branches {
    * @hidden
    */
   constructor(inner: NativeBranches) {
-    this.#inner = inner;
+    this.#inner = bindErrorTranslator(inner);
   }
 
-  /** List all branches, mapping name to branch metadata. */
-  async list(): Promise<Record<string, BranchContents>> {
-    return await this.#inner.list();
+  /**
+   * List all branches, mapping name to branch metadata.
+   *
+   * Every entry always carries `createAt` (the branch creation time in Unix
+   * seconds) and `metadata` (a string map), in addition to the fork source.
+   */
+  async list(): Promise<Record<string, ListedBranchContents>> {
+    const branches = await this.#inner.list();
+    for (const contents of Object.values(branches)) {
+      exposeOwnAccessors(contents, [
+        "parentBranch",
+        "parentVersion",
+        "createAt",
+        "manifestSize",
+        "metadata",
+      ]);
+    }
+    return branches;
   }
 
   /**
@@ -2424,6 +3191,7 @@ export class Branches {
         ),
       );
     }
+    validateNonNegativeInteger(fromVersion ?? undefined, "fromVersion");
     return new LocalTable(
       await this.#inner.create(name, fromRefOrOptions, fromVersion),
     );
@@ -2437,6 +3205,7 @@ export class Branches {
    * latest and stays writable.
    */
   async checkout(name: string, version?: number): Promise<Table> {
+    validateNonNegativeInteger(version ?? undefined, "version");
     return new LocalTable(await this.#inner.checkout(name, version));
   }
 

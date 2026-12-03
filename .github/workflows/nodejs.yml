@@ -42,6 +42,12 @@ jobs:
       with:
         fetch-depth: 0
         lfs: true
+    - name: Set up Python
+      uses: actions/setup-python@v6
+      with:
+        # The workspace-wide Clippy run below builds the PyO3 bindings, whose
+        # minimum supported interpreter is 3.11. Ubuntu 22.04 defaults to 3.10.
+        python-version: "3.11"
     - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       with:
         version: 11.1.1
@@ -127,6 +133,7 @@ jobs:
         # make napi-rs treat `--profile ci` as a cargo passthrough arg.
         pnpm build:debug --profile ci --features ${{ matrix.features }}
         pnpm tsc
+        pnpm run typecheck:tests
     - name: Setup examples
       working-directory: nodejs/examples
       run: pnpm install --frozen-lockfile
@@ -157,7 +164,7 @@ jobs:
         NODE_OPTIONS: "--experimental-vm-modules"
       # Invoke the installed jest binary directly; the pnpm shim is set up
       # against the build-phase Node, not the version selected above.
-      run: node_modules/.bin/jest --verbose
+      run: node_modules/.bin/jest --verbose --runInBand
     - name: Test examples
       working-directory: ./
       env:
@@ -228,6 +235,7 @@ jobs:
         # `require("apache-arrow/package.json")` is blocked by the package's exports map.
         node -p "'apache-arrow resolved to ' + JSON.parse(require('fs').readFileSync('node_modules/apache-arrow/package.json')).version"
         pnpm tsc
+        pnpm run typecheck:tests
     - name: Test
       env:
         # Newer @smithy/core uses dynamic ESM imports.

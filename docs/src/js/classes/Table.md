@@ -144,6 +144,35 @@ containing the new version number of the table after altering the columns.
 
 ***
 
+### beginWrite()
+
+```ts
+beginWrite(_mode): Promise<StagedWrite>
+```
+
+Start a staged append or overwrite on this writable table and branch.
+Share the write ID with workers and commit once after their adds finish.
+Enterprise requires a server with multipart write support.
+
+#### Parameters
+
+* **\_mode**: `"append"` \| `"overwrite"` = `"append"`
+
+#### Returns
+
+`Promise`&lt;[`StagedWrite`](StagedWrite.md)&gt;
+
+#### Example
+
+```ts
+const write = await table.beginWrite("append");
+const worker = await workerTable.openWrite(write.id);
+await worker.add([{ id: 42 }], { idempotencyKey: "task-1" });
+const { version } = await write.commit();
+```
+
+***
+
 ### blobColumns()
 
 ```ts
@@ -190,6 +219,11 @@ the `restore` function.
 
 Calling this method will set the table into time-travel mode. If you
 wish to return to standard mode, call `checkoutLatest`.
+
+In LanceDB Embedded, a tag can select a read-only snapshot on another branch.
+`checkoutLatest()` returns to this handle's original branch. Restoring a
+snapshot from another branch is rejected before writing. Use
+[Branches.checkout](Branches.md#checkout) to open that branch before restoring its tag.
 
 #### Parameters
 
@@ -420,8 +454,9 @@ Indices on vector columns will speed up vector searches.
 Indices on scalar columns will speed up filtering (in both
 vector and non-vector searches)
 
-We currently don't support custom named indexes.
-The index name will always be `${column}_idx`.
+The index name defaults to `${column}_idx`. Set [IndexOptions.name](../interfaces/IndexOptions.md#name)
+to use a custom name.
+See [IndexOptions.name](../interfaces/IndexOptions.md#name) for legacy-name cleanup guidance.
 
 On LanceDB Embedded tables the index is built before the returned promise
 resolves. On LanceDB Enterprise tables it resolves once the build is
@@ -520,10 +555,10 @@ account for the replacement caveat described in [Table.createIndex](Table.md#cre
 abstract currentBranch(): null | string
 ```
 
-The branch this table handle is scoped to, or `null` for the main branch.
+The branch of the visible snapshot, or `null` for the main branch.
 
-A handle returned by [Branches.create](Branches.md#create) or [Branches.checkout](Branches.md#checkout)
-reports the branch it targets; a handle opened normally reports `null`.
+During Embedded tag time travel, this can differ from the handle's original
+branch, which `checkoutLatest()` returns to.
 
 #### Returns
 
@@ -549,6 +584,53 @@ Delete the rows that satisfy the predicate.
 
 A promise that resolves to an object
 containing the new version number of the table
+
+***
+
+### delta()
+
+```ts
+delta(fromVersion, toVersion?): Promise<TableDelta>
+```
+
+Compare two persisted versions or same-branch tags on an Embedded table.
+
+`fromVersion` is exclusive and `toVersion` is inclusive. Omitting
+`toVersion` uses the version currently visible through this handle,
+including a checked-out version. The endpoints are fixed when the delta is
+created.
+
+Row readers require stable row IDs at both endpoints. Create the table with
+`storageOptions: { new_table_enable_stable_row_ids: "true" }` to enable
+them. `listTransactions()` works without stable row IDs.
+
+Row readers reject ranges containing a Restore, or ranges whose transaction
+history cannot prove they are restore-free. Recompute the checkpoint with a
+full rescan and reinitialize it at the range end version.
+
+LanceDB Enterprise tables reject this operation.
+
+#### Parameters
+
+* **fromVersion**: [`DeltaVersion`](../type-aliases/DeltaVersion.md)
+
+* **toVersion?**: [`DeltaVersion`](../type-aliases/DeltaVersion.md)
+
+#### Returns
+
+`Promise`&lt;[`TableDelta`](TableDelta.md)&gt;
+
+#### Example
+
+```ts
+const delta = await table.delta("baseline");
+const reader = delta.insertedRows();
+console.log((await reader.schema()).fields.map((field) => field.name));
+for await (const batch of reader) {
+  console.log(batch.getChild("id")?.toJSON());
+}
+console.log(await delta.listTransactions());
+```
 
 ***
 
@@ -905,38 +987,78 @@ that version; a latest handle retains normal read-freshness behavior.
 
 ***
 
+### functionErrorRows()
+
+```ts
+functionErrorRows(options?): Promise<FunctionFailedRow[]>
+```
+
+Read current failing inputs, one result per error record.
+Requires a complete LanceDB Enterprise workflow version 1 listing with
+row identities. Throws if a failed row is no longer addressable in the
+table's read snapshot. For materialized views, see the source identities
+on each error record returned by [Table#functionErrors](Table.md#functionerrors).
+
+#### Parameters
+
+* **options?**: [`FunctionErrorRowsOptions`](../interfaces/FunctionErrorRowsOptions.md)
+
+#### Returns
+
+`Promise`&lt;[`FunctionFailedRow`](../interfaces/FunctionFailedRow.md)[]&gt;
+
+***
+
 ### functionErrors()
 
 ```ts
 abstract functionErrors(options?): Promise<FunctionErrors>
 ```
 
-The per-row errors Function refreshes recorded on this table.
+List the per-row errors recorded by Function refreshes on this table.
 
-A refresh running under a skip policy records each row it skipped with
-the input that failed and the error. This lists those records, newest
-job first, plus a summary for any fragment whose per-row detail was
-capped. LanceDB Enterprise only; reading errors needs read
-access to the table, since a message carries the value that failed.
+On LanceDB Enterprise with workflow version 1 or later, the default
+lists current failures. Set `history: true` to include retained attempts
+for repaired rows. Older deployments keep their existing default listing.
+Reading errors requires table read access because messages can include the
+input that failed. `errorGroups` describes the returned records.
 
 #### Parameters
 
 * **options?**: [`FunctionErrorsOptions`](../interfaces/FunctionErrorsOptions.md)
-    Optional filters: `jobId`,
-    `column`, and `limit` (server default 10000, cap 100000).
 
 #### Returns
 
 `Promise`&lt;[`FunctionErrors`](../interfaces/FunctionErrors.md)&gt;
 
-The records, the capped fragments,
-and whether the listing stopped at its limit.
-
 #### Example
 
 ```ts
-const { records, truncated } = await table.functionErrors({ column: "embedding" });
+const errors = await table.functionErrors({ column: "embedding" });
+console.log(errors.records, errors.errorGroups);
 ```
+
+***
+
+### functionProvenance()
+
+```ts
+functionProvenance(_column, _options?): Promise<FunctionProvenance>
+```
+
+Read the producing Function version and job for each returned value.
+Check `truncated` before treating the result as a complete listing.
+Requires LanceDB Enterprise Function failure workflow version 1 or later.
+
+#### Parameters
+
+* **\_column**: `string`
+
+* **\_options?**: [`FunctionProvenanceOptions`](../interfaces/FunctionProvenanceOptions.md)
+
+#### Returns
+
+`Promise`&lt;[`FunctionProvenance`](../interfaces/FunctionProvenance.md)&gt;
 
 ***
 
@@ -1093,6 +1215,9 @@ abstract listIndices(): Promise<IndexConfig[]>
 
 List all indices that have been created with [Table.createIndex](Table.md#createindex)
 
+On older Enterprise servers, this method omits indices named `.`, `..` or
+the empty string because their statistics cannot be requested safely.
+
 On LanceDB Enterprise tables, an index whose build hasn't finished may be
 missing (vector indices) or listed with 0 indexed rows (scalar and FTS
 indices), and `numUnindexedRows` may be undefined. Use
@@ -1139,6 +1264,85 @@ rows depending on how they match.
 #### Returns
 
 [`MergeInsertBuilder`](MergeInsertBuilder.md)
+
+***
+
+### openBlobFile()
+
+```ts
+openBlobFile(_descriptor, _options?): Promise<null | BlobFile>
+```
+
+Opens a lazy handle from a source-bearing SQL `blob_descriptor` result.
+
+The descriptor's source pins the table version, branch, column and row
+identity, so opening does not change this table's checkout. Null
+descriptors return `null`. Payload bytes load only when the returned
+handle is read. Pass BlobReadOptions.signal to cancel the open.
+
+#### Parameters
+
+* **\_descriptor**: `null` \| [`BlobDescriptor`](../interfaces/BlobDescriptor.md)
+
+* **\_options?**: [`BlobReadOptions`](../type-aliases/BlobReadOptions.md)
+
+#### Returns
+
+`Promise`&lt;`null` \| [`BlobFile`](BlobFile.md)&gt;
+
+#### Example
+
+```ts
+const rows = await table
+  .query()
+  .select({ video: "blob_descriptor(video)" })
+  .toArray();
+const handle = await table.openBlobFile(rows[0].video);
+if (handle) {
+  const header = await handle.readRange(0n, 16n);
+  await handle.close();
+}
+```
+
+***
+
+### openBlobFiles()
+
+```ts
+openBlobFiles(descriptors, options?): AsyncGenerator<null | BlobFile, any, unknown>
+```
+
+Opens source-bearing descriptors in iteration order, preserving nulls.
+Handles open lazily as the iterable advances. Close each non-null handle
+after use.
+
+#### Parameters
+
+* **descriptors**: `Iterable`&lt;`null` \| [`BlobDescriptor`](../interfaces/BlobDescriptor.md)&gt;
+
+* **options?**: [`BlobReadOptions`](../type-aliases/BlobReadOptions.md)
+
+#### Returns
+
+`AsyncGenerator`&lt;`null` \| [`BlobFile`](BlobFile.md), `any`, `unknown`&gt;
+
+***
+
+### openWrite()
+
+```ts
+openWrite(_writeId): Promise<StagedWrite>
+```
+
+Reopen a staged write on its original writable table and branch.
+
+#### Parameters
+
+* **\_writeId**: `string`
+
+#### Returns
+
+`Promise`&lt;[`StagedWrite`](StagedWrite.md)&gt;
 
 ***
 
@@ -1303,6 +1507,28 @@ Prewarm an index in the table.
 
 ***
 
+### quarantineFailed()
+
+```ts
+quarantineFailed(_column, _options?): Promise<number>
+```
+
+Quarantine current failures and return the number of affected rows.
+Set `quarantined: false` to release them for future refreshes.
+Requires LanceDB Enterprise Function failure workflow version 1 or later.
+
+#### Parameters
+
+* **\_column**: `string`
+
+* **\_options?**: [`FunctionQuarantineOptions`](../interfaces/FunctionQuarantineOptions.md)
+
+#### Returns
+
+`Promise`&lt;`number`&gt;
+
+***
+
 ### query()
 
 ```ts
@@ -1433,26 +1659,18 @@ LanceDB Enterprise it is the server's backfill job.
     `REFRESH COLUMN ... WHERE ... WITH (...)` form: `where` narrows the rows,
     `errorPolicy`, `maxFailedFraction`, `maxFailedRows`, `rowTimeoutSeconds`
     and `initTimeoutSeconds` govern failing rows. `batchSize`, `gpuClass`,
-    `maxConcurrency`, `resourceBudget`, `supervisorResources`,
+    `maxConcurrency`, `totalCpuMillis`, `totalMemoryBytes`, `supervisorResources`,
     `planningWorkers` and `maxExecutorProcessesPerWorker` size registered
     Function refreshes. `retryPolicy` overrides user-code retries only when
     repeating partial work is safe; set `maxAttempts: 1` to disable retries.
     `maxConcurrency` overrides the registered default for this logical
     execution only and is a positive integer; it is not an account-wide
-    quota. A `resourceBudget` requires `cpuMillis` and
-    `memoryBytes`; its `gpuCount` defaults to zero for a CPU-only Function.
-    `supervisorResources` and each `planningWorkers.resources` entry require
-    positive `cpuMillis`, `memoryBytes` and `ephemeralStorageBytes`.
-    `planningWorkers` also requires positive `maxWorkers`,
-    `rowsPerWorker` and `fragmentsPerWorker`.
-    The budget applies only to this explicit refresh and does not configure
-    a later automatic refresh.
-    `gpuCount` at the top level is the shorthand that preserves the
-    deployment defaults for CPU and memory, and cannot be combined with
-    `resourceBudget`. `numWorkers` applies only to expression columns; use
-    `resourceBudget` for registered Functions. All are LanceDB Enterprise
-    only; a LanceDB Embedded refresh rejects every option other than
-    `batchSize`, `gpuClass` and `gpuCount`.
+    quota. `totalCpuMillis`, `totalMemoryBytes`, and `totalGpuCount` override
+    their corresponding execution-wide resource limits independently. Unset
+    values inherit column defaults, then Function defaults, then deployment
+    defaults. A zero GPU limit is valid for CPU-only Functions.
+    `supervisorResources` and `planningWorkers.resources` are per-pod sizes.
+    `numWorkers` applies only to expression columns.
     `publicationIntervalRows` opts into publishing completed Function split
     ranges once their accumulated unpublished rows reach the threshold.
     It must be a positive safe integer and requires non-Blob Function outputs.
@@ -1468,10 +1686,8 @@ LanceDB Enterprise it is the server's backfill job.
 ```ts
 const job = await table.refreshColumnAsync("embedding", {
   where: "published_at > '2026-01-01'",
-  resourceBudget: {
-    cpuMillis: 8000,
-    memoryBytes: 16 * 1024 ** 3,
-  },
+  totalCpuMillis: 8000,
+  totalMemoryBytes: 16 * 1024 ** 3,
   maxConcurrency: 4,
   publicationIntervalRows: 10000,
   errorPolicy: "skip",
@@ -1508,6 +1724,9 @@ abstract restore(): Promise<void>
 
 Restore the table to the currently checked out version
 
+LanceDB Embedded rejects a snapshot on another branch before writing.
+Open that branch with [Branches.checkout](Branches.md#checkout) before restoring its tag.
+
 This operation will fail if checkout has not been called previously
 
 This operation will overwrite the latest version of the table with a
@@ -1520,6 +1739,28 @@ out state and the read_consistency_interval, if any, will apply.
 #### Returns
 
 `Promise`&lt;`void`&gt;
+
+***
+
+### retryFailed()
+
+```ts
+retryFailed(_column, _options?): Promise<Job<RefreshColumnJobResult>>
+```
+
+Start a job to retry exactly the current failures of one Function column.
+Filters apply on the server. Quarantined rows are excluded by default.
+Requires LanceDB Enterprise Function failure workflow version 1 or later.
+
+#### Parameters
+
+* **\_column**: `string`
+
+* **\_options?**: [`RetryFailedOptions`](../interfaces/RetryFailedOptions.md)
+
+#### Returns
+
+`Promise`&lt;[`Job`](Job.md)&lt;[`RefreshColumnJobResult`](../interfaces/RefreshColumnJobResult.md)&gt;&gt;
 
 ***
 
@@ -1892,6 +2133,28 @@ await table.updateTableOverrides({
   job_types: { compaction: { enabled: false } },
 });
 ```
+
+***
+
+### upgradeColumn()
+
+```ts
+upgradeColumn(_column, _options): Promise<Job<RefreshColumnJobResult>>
+```
+
+Start an upgrade to an existing immutable Function version and choose
+which rows to recompute. New and changed inputs use the new version.
+Requires LanceDB Enterprise Function failure workflow version 1 or later.
+
+#### Parameters
+
+* **\_column**: `string`
+
+* **\_options**: [`UpgradeColumnOptions`](../interfaces/UpgradeColumnOptions.md)
+
+#### Returns
+
+`Promise`&lt;[`Job`](Job.md)&lt;[`RefreshColumnJobResult`](../interfaces/RefreshColumnJobResult.md)&gt;&gt;
 
 ***
 

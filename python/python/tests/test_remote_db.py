@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
-from concurrent.futures import ThreadPoolExecutor
+import asyncio
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import contextlib
 import copy
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 import http.server
 import io
 import inspect
@@ -467,6 +468,61 @@ async def test_merge_retry_override_isolation(sync_api):
     else:
         async with mock_lancedb_connection_async(handler, **config) as db:
             await check(await db.open_table("test"))
+
+
+@pytest.mark.parametrize("sync_api", [False, True])
+@pytest.mark.asyncio
+async def test_merge_insert_nullable_source_into_primary_key(sync_api):
+    # The table's primary key marker must not reach the server on a nullable
+    # source field: Lance rejects that schema before merging.
+    sent = []
+
+    def handler(request):
+        if request.path == "/v1/table/test/describe/":
+            key = {"lance-schema:unenforced-primary-key:position": "1"}
+            fields = [
+                {
+                    "name": "id",
+                    "type": {"type": "int64"},
+                    "nullable": False,
+                    "metadata": key,
+                },
+                {"name": "n", "type": {"type": "int64"}, "nullable": True},
+            ]
+            send_json(request, {"version": 1, "schema": {"fields": fields}})
+            return
+        assert urlparse(request.path).path == "/v1/table/test/merge_insert/"
+        body = bytearray()
+        if request.headers.get("Transfer-Encoding") == "chunked":
+            while size := int(request.rfile.readline().split(b";")[0], 16):
+                body.extend(request.rfile.read(size))
+                request.rfile.read(2)
+        else:
+            body.extend(
+                request.rfile.read(int(request.headers.get("Content-Length", 0)))
+            )
+        sent.append(pa.ipc.open_stream(body).read_all())
+        send_json(request, {"version": 2})
+
+    rows = [{"id": 1, "n": 10}, {"id": 2, "n": 20}]
+    if sync_api:
+        with mock_lancedb_connection(handler) as db:
+            merge = db.open_table("test").merge_insert("id")
+            merge.when_matched_update_all().when_not_matched_insert_all().execute(rows)
+    else:
+        async with mock_lancedb_connection_async(handler) as db:
+            merge = (await db.open_table("test")).merge_insert("id")
+            await (
+                merge.when_matched_update_all()
+                .when_not_matched_insert_all()
+                .execute(rows)
+            )
+
+    assert len(sent) == 1
+    assert sent[0].to_pylist() == rows
+    key = sent[0].schema.field("id")
+    assert key.nullable
+    assert not key.metadata
 
 
 @pytest.fixture
@@ -1013,6 +1069,34 @@ async def test_async_checkout():
         assert await table.count_rows() == 200
         await table.checkout_latest()
         assert await table.count_rows() == 300
+
+
+def test_remote_checkout_timestamp():
+    def handler(request):
+        if request.path == "/v1/table/test/version/list/":
+            # Two versions share the cutoff. The next commit is one nanosecond later.
+            payload = {
+                "versions": [
+                    {"version": 5, "timestamp": "2024-01-02T03:04:05.123456001Z"},
+                    {"version": 4, "timestamp": "2024-01-02T03:04:05.123456Z"},
+                    {"version": 3, "timestamp": "2024-01-02T03:04:05.123456Z"},
+                ]
+            }
+        else:
+            assert request.path == "/v1/table/test/describe/"
+            body = json.loads(request.rfile.read() or b"{}")
+            payload = {"version": body.get("version") or 5, "schema": {"fields": []}}
+        request.send_response(200)
+        request.end_headers()
+        request.wfile.write(json.dumps(payload).encode())
+
+    with mock_lancedb_connection(handler) as db:
+        table = db.open_table("test")
+        cutoff = datetime.fromisoformat("2024-01-02T04:04:05.123456+01:00")
+        table.checkout(cutoff)
+        assert table.version == 4
+        table.checkout(cutoff + timedelta(microseconds=1))
+        assert table.version == 5
 
 
 def _branch_open_handler(request):
@@ -2331,7 +2415,7 @@ def test_remote_create_index_async_returns_job():
     with mock_lancedb_connection(handler) as db:
         table = db.create_table("test", [{"id": 1}])
         job = table.create_index_async("id", config=BTree())
-        assert job.id == "job-1"
+        assert job.id() == "job-1"
         observed = []
         assert job.wait(timeout=timedelta(seconds=30), progress=observed.append) is None
         assert len(describe_calls) == 2
@@ -2353,13 +2437,11 @@ def test_remote_create_index_async_returns_job():
         {"batch_size": 8},
         {"max_concurrency": 3},
         {"publication_interval_rows": 60},
-        {"resource_budget": {"cpu_millis": 2000, "memory_bytes": 4 * 1024**3}},
+        {"total_cpu_millis": 2000, "total_memory_bytes": 4 * 1024**3},
         {
-            "resource_budget": {
-                "cpu_millis": 8000,
-                "memory_bytes": 16 * 1024**3,
-                "gpu_count": 2,
-            }
+            "total_cpu_millis": 8000,
+            "total_memory_bytes": 16 * 1024**3,
+            "total_gpu_count": 2,
         },
         {
             "supervisor_resources": {
@@ -2378,7 +2460,7 @@ def test_remote_create_index_async_returns_job():
                 "fragments_per_worker": 8,
             },
         },
-        {"gpu_class": "a10g", "gpu_count": 2},
+        {"gpu_class": "a10g", "total_gpu_count": 2},
         {
             "retry_policy": {"transient": True, "max_attempts": 3},
             "error_policy": "skip",
@@ -2392,6 +2474,7 @@ def test_remote_create_index_async_returns_job():
             "row_timeout_seconds": 30,
             "init_timeout_seconds": 120,
             "num_workers": 4,
+            "max_job_attempts": 4,
             "max_executor_processes_per_worker": 2,
         },
     ],
@@ -2416,14 +2499,11 @@ async def test_remote_refresh_async_returns_typed_terminal_result(
                 expected["batch_size"] = refresh_kwargs["batch_size"]
             if refresh_kwargs.get("gpu_class") is not None:
                 expected["gpu_class"] = refresh_kwargs["gpu_class"]
-            if refresh_kwargs.get("gpu_count") is not None:
-                expected["gpu_count"] = refresh_kwargs["gpu_count"]
-            if refresh_kwargs.get("resource_budget") is not None:
-                budget = refresh_kwargs["resource_budget"]
-                expected["resource_budget"] = {
-                    **budget,
-                    "gpu_count": budget.get("gpu_count", 0),
-                }
+            if refresh_kwargs.get("total_gpu_count") is not None:
+                expected["total_gpu_count"] = refresh_kwargs["total_gpu_count"]
+            for key in ("total_cpu_millis", "total_memory_bytes"):
+                if refresh_kwargs.get(key) is not None:
+                    expected[key] = refresh_kwargs[key]
             for key in ("supervisor_resources", "planning_workers"):
                 if refresh_kwargs.get(key) is not None:
                     expected[key] = refresh_kwargs[key]
@@ -2442,6 +2522,7 @@ async def test_remote_refresh_async_returns_typed_terminal_result(
                 "row_timeout_seconds",
                 "init_timeout_seconds",
                 "num_workers",
+                "max_job_attempts",
                 "max_executor_processes_per_worker",
             ):
                 if refresh_kwargs.get(key) is not None:
@@ -2499,19 +2580,69 @@ async def test_remote_refresh_async_returns_typed_terminal_result(
         async with mock_lancedb_connection_async(handler) as db:
             table = await db.create_table("test", [{"id": 1}])
             job = await table.refresh_column_async("derived", **refresh_kwargs)
-            assert job.id == "refresh-1"
+            assert job.id() == "refresh-1"
             result = await job.wait(timeout=timedelta(seconds=30))
     else:
         with mock_lancedb_connection(handler) as db:
             table = db.create_table("test", [{"id": 1}])
             job = table.refresh_column_async("derived", **refresh_kwargs)
-            assert job.id == "refresh-1"
+            assert job.id() == "refresh-1"
             result = job.wait(timeout=timedelta(seconds=30))
 
     assert isinstance(result, lancedb.RefreshColumnResult)
     assert result.model_dump(exclude_defaults=True) == terminal_result
     assert result.rows_filled == 12
     assert result.version == 8
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_table", [True, False])
+async def test_resume_refresh_returns_typed_successor(async_table):
+    terminal = {
+        "rows_assigned": 12,
+        "rows_failed": 0,
+        "rows_remaining": 0,
+        "source_version": 7,
+        "published_version": 8,
+    }
+
+    def handler(request):
+        length = int(request.headers.get("Content-Length", 0))
+        body = json.loads(request.rfile.read(length)) if length else {}
+        if request.path == "/v1/table/test/describe/":
+            response = {"version": 1, "schema": {"fields": []}}
+        elif request.path == "/v1/table/test/resume_refresh":
+            assert body == {"job_id": "failed"}
+            response = {"job_id": "successor"}
+        elif request.path == "/v1/jobs/describe":
+            assert body["job_id"] == "successor"
+            response = {
+                "job_id": "successor",
+                "job_type": "function_refresh",
+                "job_state": "DONE",
+                "result": terminal,
+            }
+        else:
+            raise AssertionError(f"Unexpected request: {request.path}")
+        request.send_response(200)
+        request.send_header("Content-Type", "application/json")
+        request.end_headers()
+        request.wfile.write(json.dumps(response).encode())
+
+    if async_table:
+        async with mock_lancedb_connection_async(handler) as db:
+            table = await db.open_table("test")
+            job = await table.resume_refresh("failed")
+            result = await job.wait(timeout=timedelta(seconds=30))
+    else:
+        with mock_lancedb_connection(handler) as db:
+            table = db.open_table("test")
+            job = table.resume_refresh("failed")
+            result = job.wait(timeout=timedelta(seconds=30))
+
+    assert job.id() == "successor"
+    assert isinstance(result, lancedb.RefreshColumnResult)
+    assert result.model_dump(exclude_defaults=True) == terminal
 
 
 def test_remote_refresh_async_forwards_progress_from_submitted_handle():
@@ -2605,8 +2736,7 @@ def test_remote_refresh_async_forwards_progress_from_submitted_handle():
         ({"gpu_class": "H100"}, "gpu_class"),
         ({"gpu_class": "-a10g"}, "gpu_class"),
         ({"gpu_class": "a_b"}, "gpu_class"),
-        ({"gpu_count": 0}, "gpu_count"),
-        ({"gpu_count": -1}, "gpu_count"),
+        ({"total_gpu_count": -1}, "total_gpu_count"),
         ({"retry_policy": {"transient": True, "max_attempts": 0}}, "retry_policy"),
         ({"error_policy": "retry"}, "error_policy"),
         ({"where": "  "}, "where"),
@@ -2623,37 +2753,8 @@ def test_remote_refresh_async_forwards_progress_from_submitted_handle():
         ({"max_concurrency": 2**32}, "max_concurrency"),
         ({"num_workers": 0}, "num_workers"),
         (
-            {"resource_budget": {"cpu_millis": 1000}},
-            "resource_budget.memory_bytes",
-        ),
-        (
-            {
-                "resource_budget": {
-                    "cpu_millis": 0,
-                    "memory_bytes": 1,
-                }
-            },
-            "resource_budget.cpu_millis",
-        ),
-        (
-            {
-                "resource_budget": {
-                    "cpu_millis": 1000,
-                    "memory_bytes": 1,
-                },
-                "gpu_count": 1,
-            },
-            "gpu_count cannot be combined with resource_budget",
-        ),
-        (
-            {
-                "resource_budget": {
-                    "cpu_millis": 1000,
-                    "memory_bytes": 1,
-                    "unknown": 1,
-                }
-            },
-            "unsupported key 'unknown'",
+            {"total_cpu_millis": 0, "total_memory_bytes": 1},
+            "total_cpu_millis",
         ),
         (
             {
@@ -2673,17 +2774,6 @@ def test_remote_refresh_async_forwards_progress_from_submitted_handle():
                 }
             },
             "supervisor_resources.ephemeral_storage_bytes",
-        ),
-        (
-            {
-                "supervisor_resources": {
-                    "cpu_millis": 1,
-                    "memory_bytes": 1,
-                    "ephemeral_storage_bytes": 1,
-                    "unknown": 1,
-                }
-            },
-            "unsupported key 'unknown'",
         ),
         (
             {
@@ -3032,12 +3122,12 @@ async def test_remote_job_wait_recovers_from_disconnection(sync, failure):
         with mock_lancedb_connection(handler, **config) as db:
             job = db.open_job("job-1")
             assert job.wait(timeout=timedelta(seconds=5)) is None
-            assert job.state == "finished"
+            assert job.state() == "finished"
     else:
         async with mock_lancedb_connection_async(handler, **config) as db:
             job = await db.open_job("job-1")
             assert await job.wait(timeout=timedelta(seconds=5)) is None
-            assert job.state == "finished"
+            assert job.state() == "finished"
     assert polls == 5
 
 
@@ -3171,23 +3261,23 @@ async def test_reopened_refresh_job_wait_returns_typed_result(
     if sync:
         with mock_lancedb_connection(handler) as db:
             job = db.open_job("refresh-1")
-            assert job.id == "refresh-1"
-            assert job.spec == {"column": "derived"}
+            assert job.id() == "refresh-1"
+            assert job.spec() == {"column": "derived"}
             result = job.wait(timeout=timedelta(seconds=5), progress=observed.append)
             assert job.wait() == result
             job.refresh()
-            assert job.result == terminal_result
+            assert job.result() == terminal_result
     else:
         async with mock_lancedb_connection_async(handler) as db:
             job = await db.open_job("refresh-1")
-            assert job.id == "refresh-1"
-            assert job.spec == {"column": "derived"}
+            assert job.id() == "refresh-1"
+            assert job.spec() == {"column": "derived"}
             result = await job.wait(
                 timeout=timedelta(seconds=5), progress=observed.append
             )
             assert await job.wait() == result
             await job.refresh()
-            assert job.result == terminal_result
+            assert job.result() == terminal_result
 
     assert isinstance(result, lancedb.RefreshColumnResult)
     assert result == lancedb.RefreshColumnResult.model_validate(terminal_result)
@@ -3256,12 +3346,12 @@ async def test_reopened_unit_job_ignores_additive_result_payload(sync):
         with mock_lancedb_connection(handler) as db:
             job = db.open_job("index-1")
             assert job.wait() is None
-            assert job.result == terminal_result
+            assert job.result() == terminal_result
     else:
         async with mock_lancedb_connection_async(handler) as db:
             job = await db.open_job("index-1")
             assert await job.wait() is None
-            assert job.result == terminal_result
+            assert job.result() == terminal_result
 
 
 @pytest.mark.parametrize("payload", [b"{", b"{}"])
@@ -3399,9 +3489,9 @@ async def test_remote_job_wait_preserves_terminal_build(sync, with_terminal_serv
     expected += " (in function_refresh_attempt_failed)"
     assert str(caught.value) == expected
     assert caught.value.job_id == "job-provenance"
-    assert job.failure.message == message
-    assert job.failure.traceback == "Traceback: original user code"
-    assert job.result == result
+    assert job.failure().message == message
+    assert job.failure().traceback == "Traceback: original user code"
+    assert job.result() == result
 
 
 @pytest.mark.parametrize("server_version", ["0.2.0", "0.6.0"])
@@ -3515,6 +3605,74 @@ def test_remote_create_rtree_index():
             "index_type": "RTREE",
             "name": "geom_rtree",
             "page_size": 1024,
+        },
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_remote_scalar_plugin_nests_params(use_async):
+    from lancedb.index import ScalarPlugin
+
+    received_requests = []
+
+    def handler(request):
+        request.send_response(200)
+        request.send_header("Content-Type", "application/json")
+        request.end_headers()
+        if request.path == "/v1/table/test/describe/":
+            fields = [{"name": "id", "type": {"type": "int32"}, "nullable": False}]
+            request.wfile.write(
+                json.dumps({"version": 1, "schema": {"fields": fields}}).encode()
+            )
+        elif request.path == "/v1/table/test/create_index/":
+            received_requests.append(read_json_body(request))
+            request.wfile.write(b"{}")
+        else:
+            raise AssertionError(f"Unexpected request: {request.path}")
+
+    cases = [
+        (ScalarPlugin(" ZoneMap "), {}),
+        (
+            ScalarPlugin("bloomfilter", {"number_of_items": 4096, "column": "not_id"}),
+            {"name": "id_bloom", "replace": False},
+        ),
+        (ScalarPlugin("bloomfilter", '{"probability": 0.01}'), {}),
+        (ScalarPlugin("zonemap", {}), {}),
+    ]
+
+    if use_async:
+        async with mock_lancedb_connection_async(handler) as db:
+            table = await db.open_table("test")
+            for config, options in cases:
+                await table.create_index("id", config=config, **options)
+    else:
+        with mock_lancedb_connection(handler) as db:
+            table = db.open_table("test")
+            for config, options in cases:
+                table.create_index("id", config=config, **options)
+
+    assert received_requests == [
+        {"column": "id", "index_type": "PLUGIN", "plugin_type": "ZONEMAP"},
+        {
+            "column": "id",
+            "index_type": "PLUGIN",
+            "plugin_type": "BLOOMFILTER",
+            "name": "id_bloom",
+            "replace": False,
+            "params": {"number_of_items": 4096, "column": "not_id"},
+        },
+        {
+            "column": "id",
+            "index_type": "PLUGIN",
+            "plugin_type": "BLOOMFILTER",
+            "params": {"probability": 0.01},
+        },
+        {
+            "column": "id",
+            "index_type": "PLUGIN",
+            "plugin_type": "ZONEMAP",
+            "params": {},
         },
     ]
 
@@ -3730,12 +3888,18 @@ def test_remote_python_only_messages():
             with pytest.raises(NotImplementedError, match=next(iter(options))):
                 db.open_table("test", **options)
         table = db.open_table("test")
-        for method in ["to_arrow", "to_pandas", "to_polars"]:
+        for method, guidance in {
+            "to_arrow": (
+                "Use table.search().to_batches() to stream results or "
+                "table.search().to_arrow() to materialize them."
+            ),
+            "to_pandas": "Use table.search().to_pandas() instead.",
+            "to_polars": "Use table.search().to_polars() instead.",
+        }.items():
             with pytest.raises(NotImplementedError) as error:
                 getattr(table, method)()
             assert str(error.value) == (
-                f"{method}() is not supported in LanceDB Enterprise. "
-                f"Use table.search().{method}() instead."
+                f"{method}() is not supported in LanceDB Enterprise. {guidance}"
             )
         for method, expected in {
             "compact_files": "compact_files() is a no-op in LanceDB Enterprise.",
@@ -4552,10 +4716,27 @@ def streamed_query_table(write_body):
         yield db.open_table("test"), queries
 
 
-def test_query_sync_to_batches_yields_before_the_body_is_complete():
-    batches = [pa.record_batch({"id": pa.array([i], pa.int32())}) for i in range(3)]
+@pytest.mark.parametrize(
+    ("batch_size", "use_result"),
+    [(None, False), (0, False), (37, False), (1024, False), (None, True)],
+)
+def test_query_sync_batches_yield_before_the_body_is_complete(batch_size, use_result):
+    server_batch_sizes = [1063, 81]
+    values = list(range(sum(server_batch_sizes)))
+    row_ids = [(1 << 32) + 2 * value for value in values]
+    results = pa.record_batch(
+        {
+            "id": pa.array(values, pa.int32()),
+            "_rowid": pa.array(row_ids, pa.uint64()),
+        }
+    )
+    first_server_size = server_batch_sizes[0]
+    batches = [
+        results.slice(0, first_server_size),
+        results.slice(first_server_size),
+    ]
     body = _arrow_stream(batches)
-    # The schema and first batch, without the 8-byte end-of-stream marker.
+    # Send the schema and first server batch without the end-of-stream marker.
     head = _arrow_stream(batches[:1])[:-8]
     first_batch_read = threading.Event()
     waited_for_client = []
@@ -4567,13 +4748,26 @@ def test_query_sync_to_batches_yields_before_the_body_is_complete():
         request.wfile.write(body[len(head) :])
 
     with streamed_query_table(write_body) as (table, queries):
-        reader = table.search().to_batches()
-        assert reader.read_next_batch()["id"].to_pylist() == [0]
+        query = table.search().select(["id"]).with_row_id(True)
+        reader = (
+            query.to_result() if use_result else query.to_batches(batch_size=batch_size)
+        )
+        first_batch = next(reader)
         first_batch_read.set()
-        assert reader.read_all()["id"].to_pylist() == [1, 2]
+        received = [first_batch, *reader]
+
+    sizes = [batch.num_rows for batch in received]
+    if batch_size:
+        assert all(0 < size <= batch_size for size in sizes)
+    else:
+        assert sizes == server_batch_sizes
+    result = pa.Table.from_batches(received)
+    assert result["id"].to_pylist() == values
+    assert result["_rowid"].to_pylist() == row_ids
 
     # The wait times out if the client needs the whole body for the first batch.
     assert waited_for_client == [True]
+    assert len(queries) == 1
     assert queries[0]["Accept"] == (
         "application/vnd.apache.arrow.stream, application/vnd.apache.arrow.file;q=0.9"
     )
@@ -4581,8 +4775,9 @@ def test_query_sync_to_batches_yields_before_the_body_is_complete():
 
 @pytest.mark.parametrize("abort", [False, True], ids=["clean_end", "abort"])
 def test_query_sync_interrupted_response_raises(abort):
-    batches = [pa.record_batch({"id": pa.array([i], pa.int32())}) for i in range(3)]
-    head = _arrow_stream(batches[:1])[:-8]
+    values = list(range(45))
+    batch = pa.record_batch({"id": pa.array(values, pa.int32())})
+    head = _arrow_stream([batch])[:-8]
 
     def write_body(request):
         if abort:
@@ -4593,17 +4788,138 @@ def test_query_sync_interrupted_response_raises(abort):
         request.wfile.write(head)
 
     with streamed_query_table(write_body) as (table, queries):
-        reader = table.search().to_batches()
-        assert reader.read_next_batch()["id"].to_pylist() == [0]
+        reader = table.search().to_batches(batch_size=37)
+        received = []
         with pytest.raises(ResponseInterruptedError) as exc_info:
-            reader.read_next_batch()
+            for batch in reader:
+                received.extend(batch["id"].to_pylist())
 
+    assert received == values
     error = exc_info.value
     assert isinstance(error, HttpError)
-    assert (error.batches, error.rows, error.table_version) == (1, 1, 7)
+    assert (error.batches, error.rows, error.table_version) == (1, len(values), 7)
     assert error.request_id == queries[0]["x-request-id"]
     assert error.is_transport_error is abort
     assert len(queries) == 1
+
+
+@pytest.mark.parametrize("sync_api", [False, True], ids=["async", "sync"])
+@pytest.mark.asyncio
+async def test_query_result_rejects_enterprise_counts_without_requests(sync_api):
+    from lancedb.exceptions import UnsupportedMetadata
+
+    requests = []
+
+    def handler(request):
+        requests.append(request.path)
+        if request.path == "/v1/table/test/describe/":
+            request.send_response(200)
+            request.end_headers()
+            request.wfile.write(b'{"version": 7, "schema": {"fields": []}}')
+        else:
+            request.send_response(404)
+            request.end_headers()
+
+    with mock_lancedb_connection(handler) as db:
+        table = db.open_table("test")
+        query = table.search() if sync_api else table._table.query()
+        # Clear the cached schema so an accidental describe is observable.
+        table.checkout_latest()
+        requests.clear()
+        for tracking in [True, 10]:
+            with pytest.raises(UnsupportedMetadata):
+                if sync_api:
+                    query.to_result(track_total_hits=tracking)
+                else:
+                    await query.to_result(track_total_hits=tracking)
+        assert requests == []
+
+
+@pytest.mark.parametrize("sync_api", [False, True], ids=["async", "sync"])
+@pytest.mark.asyncio
+async def test_query_result_interruption_preserves_details(sync_api):
+    batch = pa.record_batch({"id": pa.array([1], pa.int32())})
+
+    def write_body(request):
+        request.end_headers()
+        request.wfile.write(_arrow_stream([batch])[:-8])
+
+    with streamed_query_table(write_body) as (table, queries):
+        if sync_api:
+            result = table.search().to_result()
+            assert next(result.batches)["id"].to_pylist() == [1]
+            with pytest.raises(ResponseInterruptedError) as read:
+                next(result.batches)
+            result.close()
+        else:
+            result = await table._table.query().to_result()
+            assert (await anext(result.batches))["id"].to_pylist() == [1]
+            with pytest.raises(ResponseInterruptedError) as read:
+                await anext(result.batches)
+            await result.close()
+        with pytest.raises(ResponseInterruptedError) as metadata:
+            result.metadata()
+    assert len(queries) == 1
+    for error in [read.value, metadata.value]:
+        assert error.request_id == queries[0]["x-request-id"]
+        assert (error.batches, error.rows, error.table_version) == (1, 1, 7)
+        assert not error.is_transport_error
+
+
+@pytest.mark.parametrize("sync_api", [False, True], ids=["async", "sync"])
+@pytest.mark.asyncio
+async def test_query_result_close_interrupts_pending_read(sync_api):
+    from lancedb.exceptions import MetadataCancelled, MetadataPending
+
+    release = threading.Event()
+    batch = pa.record_batch({"id": pa.array([1], pa.int32())})
+
+    def write_body(request):
+        request.end_headers()
+        request.wfile.write(_arrow_stream([batch])[:-8])
+        request.wfile.flush()
+        release.wait(10)
+
+    with streamed_query_table(write_body) as (table, _):
+        try:
+            if sync_api:
+                result = table.search().to_result()
+                assert next(result.batches).num_rows == 1
+                # A competing read is rejected only once the first is in flight.
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    readers = [pool.submit(next, result.batches) for _ in range(2)]
+                    finished, pending = wait(
+                        readers, timeout=3, return_when=FIRST_COMPLETED
+                    )
+                    try:
+                        assert len(finished) == len(pending) == 1
+                        with pytest.raises(RuntimeError, match="read is already"):
+                            finished.pop().result()
+                        with pytest.raises(MetadataPending):
+                            result.metadata()
+                        result.close()
+                        with pytest.raises(MetadataCancelled):
+                            pending.pop().result(timeout=3)
+                        with pytest.raises(MetadataCancelled):
+                            result.metadata()
+                    finally:
+                        release.set()
+                return
+
+            result = await table._table.query().to_result()
+            assert (await anext(result.batches)).num_rows == 1
+            pending = asyncio.create_task(anext(result.batches))
+            await asyncio.sleep(0)
+            assert not pending.done()
+            with pytest.raises(MetadataPending):
+                result.metadata()
+            await asyncio.wait_for(result.close(), 3)
+            with pytest.raises(MetadataCancelled):
+                await asyncio.wait_for(pending, 3)
+            with pytest.raises(MetadataCancelled):
+                result.metadata()
+        finally:
+            release.set()
 
 
 @pytest.mark.parametrize("query_type", ["auto", "vector", "hybrid"])
@@ -5063,6 +5379,9 @@ def test_query_sync_fts_document_granularity():
 
 
 def test_query_sync_hybrid():
+    # With the default RRF reranker each side fetches at least
+    # DEFAULT_HYBRID_RANK_WINDOW (50) rows before fusion (#4758), so a
+    # limit of 42 sends k=50 on both requests.
     def handler(body):
         if "full_text_query" in body:
             # FTS query
@@ -5071,7 +5390,7 @@ def test_query_sync_hybrid():
                     "query": "puppy",
                     "columns": [],
                 },
-                "k": 42,
+                "k": 50,
                 "vector": [],
                 "prefilter": True,
                 "with_row_id": True,
@@ -5081,7 +5400,7 @@ def test_query_sync_hybrid():
         else:
             # Vector query
             assert body == {
-                "k": 42,
+                "k": 50,
                 "prefilter": True,
                 "refine_factor": None,
                 "vector": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
@@ -5103,6 +5422,105 @@ def test_query_sync_hybrid():
         handler, vector_columns={"vector": 10}, embedding_functions=[config]
     ) as table:
         (table.search("puppy", query_type="hybrid").limit(42).to_list())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offset", [0, 2])
+async def test_async_hybrid_zero_limit_sends_no_query(offset):
+    # An explicit limit(0) is rejected before schema discovery or retrieval,
+    # so the remote client never sends a /query/ request for an empty page.
+    query_ks = []
+
+    def handler(request):
+        if request.path.endswith("/describe/"):
+            data = json.dumps(
+                {
+                    "version": 1,
+                    "schema": {
+                        "fields": [
+                            {
+                                "name": "text",
+                                "type": {"type": "string"},
+                                "nullable": True,
+                            },
+                            {
+                                "name": "vector",
+                                "type": {
+                                    "type": "fixed_size_list",
+                                    "length": 2,
+                                    "fields": [
+                                        {
+                                            "name": "item",
+                                            "type": {"type": "float"},
+                                            "nullable": True,
+                                        }
+                                    ],
+                                },
+                                "nullable": True,
+                            },
+                        ]
+                    },
+                }
+            ).encode()
+            content_type = "application/json"
+        elif request.path.endswith("/query/"):
+            length = int(request.headers["Content-Length"])
+            body = json.loads(request.rfile.read(length))
+            query_ks.append(body["k"])
+            score = "_score" if "full_text_query" in body else "_distance"
+            table = pa.table(
+                {
+                    "_rowid": pa.array([1], type=pa.uint64()),
+                    score: pa.array([1.0], type=pa.float32()),
+                }
+            )
+            sink = pa.BufferOutputStream()
+            with pa.ipc.new_file(sink, table.schema) as writer:
+                writer.write_table(table)
+            data = sink.getvalue().to_pybytes()
+            content_type = "application/vnd.apache.arrow.file"
+        else:
+            request.send_response(404)
+            request.end_headers()
+            return
+        request.send_response(200)
+        request.send_header("Content-Type", content_type)
+        request.end_headers()
+        request.wfile.write(data)
+
+    async with mock_lancedb_connection_async(handler) as db:
+        table = await db.open_table("test")
+        query = (
+            table.query()
+            .nearest_to([0.5, 0.5])
+            .nearest_to_text("match")
+            .offset(offset)
+            .limit(0)
+        )
+        with pytest.raises(ValueError, match="k must be positive"):
+            await query.to_arrow()
+    assert query_ks == []
+
+
+@pytest.mark.parametrize("use_kwarg", [True, False])
+def test_query_sync_hybrid_fast_search(use_kwarg):
+    bodies = []
+
+    def handler(body):
+        bodies.append(body)
+        if "full_text_query" in body:
+            return pa.table({"_rowid": [1], "_score": [0.1]})
+        return pa.table({"_rowid": [1], "_distance": [0.1]})
+
+    with query_test_table(handler) as table:
+        if use_kwarg:
+            query = table.search(query_type="hybrid", fast_search=True)
+        else:
+            query = table.search(query_type="hybrid").fast_search()
+        query.vector([1, 2, 3]).text("puppy").to_list()
+
+    assert len(bodies) == 2
+    assert all(body.get("fast_search") is True for body in bodies)
 
 
 def test_create_client():
@@ -6983,10 +7401,29 @@ def test_remote_connection_jobs_surface():
                         dict(
                             job_id="job-2",
                             table="t2",
-                            job_type="create_index",
+                            job_type="function_refresh",
                             state="succeeded",
                             created_at_millis=2000,
-                        )
+                            completed_at_millis=2000,
+                            duration_millis=0,
+                            columns=["embedding"],
+                            function_name="features$embed",
+                            function_version="7",
+                        ),
+                        dict(
+                            job_id="job-3",
+                            table="t2",
+                            job_type="function_refresh",
+                            state="failed",
+                            created_at_millis=3000,
+                            completed_at_millis=3200,
+                            duration_millis=200,
+                            failure=dict(
+                                phase="execute",
+                                message="worker failed",
+                                retryable=False,
+                            ),
+                        ),
                     ]
                 )
             request.send_response(200)
@@ -7084,7 +7521,7 @@ def test_remote_connection_jobs_surface():
 
     with mock_lancedb_connection(handler) as db:
         jobs = list(db.list_jobs())
-        assert [job.job_id for job in jobs] == ["job-1", "job-2"]
+        assert [job.job_id for job in jobs] == ["job-1", "job-2", "job-3"]
         assert jobs[0].state == "running"
         assert jobs[0].table == "t1"
         assert jobs[0].progress == {
@@ -7098,6 +7535,24 @@ def test_remote_connection_jobs_surface():
         }
         assert jobs[0].paused is True
         assert jobs[1].state == "finished"
+        assert jobs[0].completed_at_millis is None
+        assert jobs[0].duration_millis is None
+        assert jobs[0].columns == []
+        assert jobs[0].function_name is None
+        assert jobs[0].function_version is None
+        assert jobs[0].failure is None
+        assert jobs[1].completed_at_millis == 2000
+        assert jobs[1].duration_millis == 0
+        assert jobs[1].columns == ["embedding"]
+        assert jobs[1].function_name == "features$embed"
+        assert jobs[1].function_version == "7"
+        assert jobs[1].failure is None
+        assert jobs[2].state == "failed"
+        assert jobs[2].duration_millis == 200
+        assert jobs[2].failure.phase == "execute"
+        assert jobs[2].failure.message == "worker failed"
+        assert jobs[2].failure.retryable is False
+        assert jobs[2].failure.traceback is None
 
         assert db.cancel_job("job-1") is True
         assert db.cancel_job("missing") is False
@@ -7109,14 +7564,14 @@ def test_remote_connection_jobs_surface():
         with pytest.raises(JobNotFoundError, match="missing"):
             db.open_job("missing")
         finished = db.open_job("job-2")
-        assert finished.state == "finished"
-        assert finished.result == {"rows_assigned": 1000000, "rows_failed": 0}
+        assert finished.state() == "finished"
+        assert finished.result() == {"rows_assigned": 1000000, "rows_failed": 0}
 
         job = db.open_job("job-1")
-        assert job.id == "job-1"
+        assert job.id() == "job-1"
         # Opening already populated the handle.
-        assert job.state == "failed"
-        assert job.spec == {"column": "vec"}
+        assert job.state() == "failed"
+        assert job.spec() == {"column": "vec"}
         progress = job.progress()
         assert progress["state"] == "failed"
         assert progress["rows_computed"] == 4
@@ -7125,12 +7580,12 @@ def test_remote_connection_jobs_surface():
         assert progress["queue_reason"] == "waiting for capacity"
         assert progress["waiting_for_job_id"] == "job-maintenance"
         assert progress["paused_at_millis"] == 1200
-        assert job.failure.message == "worker died"
-        assert job.failure.traceback == (
+        assert job.failure().message == "worker died"
+        assert job.failure().traceback == (
             "Traceback (most recent call last):\nRuntimeError: worker died"
         )
-        assert job.failure.sql_job_id == "sql-job-1"
-        assert repr(job.failure) == (
+        assert job.failure().sql_job_id == "sql-job-1"
+        assert repr(job.failure()) == (
             'JobFailureInfo(phase="execute", message="worker died", retryable=True, '
             'sql_job_id="sql-job-1")'
         )
@@ -7145,7 +7600,13 @@ def test_remote_connection_jobs_surface():
         assert finished.progress()["paused"] is False
 
 
-def test_remote_job_handle_reports_its_own_detail():
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("refresh_method", ["checkout_latest", "refresh"])
+@pytest.mark.parametrize("terminal_state", ["DONE", "FAILED"])
+async def test_remote_job_handle_reports_its_own_detail(
+    is_async, refresh_method, terminal_state
+):
     schema = pa.schema([("state", pa.string())])
     batch = pa.record_batch([pa.array(["claim_complete"])], schema=schema)
     sink = pa.BufferOutputStream()
@@ -7153,27 +7614,25 @@ def test_remote_job_handle_reports_its_own_detail():
         writer.write_batch(batch)
     events_body = sink.getvalue().to_pybytes()
     event_payloads = []
+    descriptions = []
+    description = dict(
+        job_id="job-1",
+        job_type="refresh_column",
+        job_state="IN_PROGRESS",
+        creation_ms=2000,
+        spec=dict(column="vec"),
+    )
 
     def handler(request):
         content_len = int(request.headers.get("Content-Length", 0))
         body = request.rfile.read(content_len) if content_len > 0 else b""
         payload = json.loads(body) if body else {}
         if request.path == "/v1/jobs/describe":
+            descriptions.append(payload)
             request.send_response(200)
             request.send_header("Content-Type", "application/json")
             request.end_headers()
-            request.wfile.write(
-                json.dumps(
-                    dict(
-                        job_id="job-1",
-                        job_type="refresh_column",
-                        job_state="DONE",
-                        creation_ms=2000,
-                        spec=dict(column="vec"),
-                        result=dict(rows_assigned=1000000),
-                    )
-                ).encode()
-            )
+            request.wfile.write(json.dumps(description).encode())
         elif request.path == "/v1/jobs/query_events":
             event_payloads.append(payload)
             request.send_response(200)
@@ -7184,45 +7643,88 @@ def test_remote_job_handle_reports_its_own_detail():
             request.send_response(404)
             request.end_headers()
 
-    with mock_lancedb_connection(handler) as db:
-        job = db.open_job("job-1")
+    async def check_job(db):
+        job = (
+            await db.open_job("job-1")
+            if is_async
+            else await asyncio.to_thread(db.open_job, "job-1")
+        )
 
         # Opening populates the handle in the same round trip.
-        assert job.state == "finished"
-        job.refresh()
-        assert job.job_type == "refresh_column"
-        assert job.creation_ms == 2000
-        assert job.spec == {"column": "vec"}
-        assert job.result == {"rows_assigned": 1000000}
-        assert job.failure is None
+        assert job.state() == "running"
+        assert job.result() is None
+        assert job.failure() is None
+        description["job_state"] = terminal_state
+        expected_result = (
+            {"rows_assigned": 1000000} if terminal_state == "DONE" else None
+        )
+        description["result"] = expected_result
+        if terminal_state == "FAILED":
+            description["failure"] = {"phase": "execute", "message": "worker failed"}
+        assert job.state() == "running"
+        assert job.result() is None
+        assert job.failure() is None
+        assert len(descriptions) == 1
+
+        refresh = getattr(job, refresh_method)
+        if is_async:
+            assert await refresh() is None
+        else:
+            assert await asyncio.to_thread(refresh) is None
+        expected_state = "finished" if terminal_state == "DONE" else "failed"
+        assert job.state() == expected_state
+        assert job.job_type() == "refresh_column"
+        assert job.creation_ms() == 2000
+        assert job.spec() == {"column": "vec"}
+        assert job.result() == expected_result
+        if terminal_state == "FAILED":
+            assert job.failure().phase == "execute"
+            assert job.failure().message == "worker failed"
+        else:
+            assert job.failure() is None
         # The JSON payloads stay reachable, but as internal APIs.
         assert json.loads(job._spec_json) == {"column": "vec"}
-        assert json.loads(job._result_json) == {"rows_assigned": 1000000}
+        if expected_result is not None:
+            assert json.loads(job._result_json) == expected_result
+            assert repr(job) == "\n".join(
+                [
+                    f"{type(job).__name__}(",
+                    "    id='job-1',",
+                    "    state='finished',",
+                    "    job_type='refresh_column',",
+                    "    creation_ms=2000,",
+                    "    spec={'column': 'vec'},",
+                    "    result={'rows_assigned': 1000000},",
+                    ")",
+                ]
+            )
+            assert "failure" not in repr(job)
 
-        assert repr(job) == "\n".join(
-            [
-                "Job(",
-                "    id='job-1',",
-                "    state='finished',",
-                "    job_type='refresh_column',",
-                "    creation_ms=2000,",
-                "    spec={'column': 'vec'},",
-                "    result={'rows_assigned': 1000000},",
-                ")",
-            ]
+        events = (
+            await job.events(filter="state = 'claim_complete'", limit=500)
+            if is_async
+            else await asyncio.to_thread(
+                job.events, filter="state = 'claim_complete'", limit=500
+            )
         )
-        # Nothing it does not know shows up.
-        assert "failure" not in repr(job)
-
-        events = job.events(filter="state = 'claim_complete'", limit=500)
         assert isinstance(events, pa.Table)
         assert events.column("state").to_pylist() == ["claim_complete"]
+        assert len(descriptions) == 2
+        assert job.state() == expected_state
+        assert job.result() == expected_result
         # The handle supplies job_id; the caller only narrows the query.
         assert event_payloads[-1] == {
             "job_id": "job-1",
             "limit": 500,
             "filter": "state = 'claim_complete'",
         }
+
+    if is_async:
+        async with mock_lancedb_connection_async(handler) as db:
+            await check_job(db)
+    else:
+        with mock_lancedb_connection(handler) as db:
+            await check_job(db)
 
 
 @pytest.mark.parametrize("is_async", [False, True])
@@ -7588,28 +8090,31 @@ async def test_remote_add_function_columns_forwards_auto_refresh_resource_budget
             request.send_response(404)
             request.end_headers()
 
-    budget = {"cpu_millis": 2_000, "memory_bytes": 4 * 1024**3}
+    budget = {"total_cpu_millis": 2_000, "total_memory_bytes": 4 * 1024**3}
     with mock_lancedb_connection(handler) as db:
         table = db.open_table("test")
         table.add_columns(
             {"embedding": application},
-            auto_refresh_resource_budget=budget,
+            total_cpu_millis=(budget).get("total_cpu_millis"),
+            total_memory_bytes=(budget).get("total_memory_bytes"),
+            total_gpu_count=(budget).get("total_gpu_count"),
         )
 
     async with mock_lancedb_connection_async(handler) as db:
         table = await db.open_table("test")
         await table.add_columns(
             {"embedding": application},
-            auto_refresh_resource_budget=budget,
+            total_cpu_millis=(budget).get("total_cpu_millis"),
+            total_memory_bytes=(budget).get("total_memory_bytes"),
+            total_gpu_count=(budget).get("total_gpu_count"),
         )
 
     assert len(bodies) == 2
     for body in bodies:
         assert body["auto_refresh_enabled"] is True
-        assert body["auto_refresh_resource_budget"] == {
-            **budget,
-            "gpu_count": 0,
-        }
+        for key, value in budget.items():
+            assert body[key] == value
+        assert "total_gpu_count" not in body
         assert body["new_columns"] == [{"name": "embedding", "all_null": True}]
 
 
@@ -8489,12 +8994,12 @@ async def test_remote_data_prewarm_sql_receipt_and_durable_job(asynchronous, mod
                 job = await table.prewarm_data_async(
                     ["attrs.score"], filter="id >= 8", concurrency=4
                 )
-                assert job.id == "warming-job"
+                assert job.id() == "warming-job"
                 assert not polls
                 assert (await job.wait()).table_version == 42
                 await job.refresh()
-                assert job.spec["table_version"] == 42
-                reopened = await db.open_job(job.id)
+                assert job.spec()["table_version"] == 42
+                reopened = await db.open_job(job.id())
                 assert (await reopened.wait()).executors_completed == 2
                 assert (await job.progress())["executors_completed"] == 2
                 assert (await job.wait()).bytes_read is None
@@ -8516,12 +9021,12 @@ async def test_remote_data_prewarm_sql_receipt_and_durable_job(asynchronous, mod
                 job = table.prewarm_data_async(
                     ["attrs.score"], filter="id >= 8", concurrency=4
                 )
-                assert job.id == "warming-job"
+                assert job.id() == "warming-job"
                 assert not polls
                 assert job.wait().table_version == 42
                 job.refresh()
-                assert job.spec["table_version"] == 42
-                assert db.open_job(job.id).wait().executors_completed == 2
+                assert job.spec()["table_version"] == 42
+                assert db.open_job(job.id()).wait().executors_completed == 2
                 assert job.progress()["executors_completed"] == 2
                 assert job.wait().bytes_read is None
     assert len(server.tickets) == 1
@@ -8647,7 +9152,7 @@ async def test_prewarm_bound_parameters_reach_flight(asynchronous, method, named
             assert result.table_version == 42
             assert result.pruning.selected_fragments == 1
         else:
-            assert result.id == "bound-job"
+            assert result.id() == "bound-job"
     ((command, received),) = server.calls
     assert b"PREWARM" in command and predicate.encode() in command
     if method == "explain_prewarm_data":
@@ -8762,7 +9267,7 @@ async def test_remote_compaction_job_result_and_reopen(asynchronous, outcome):
             job = await table.compact_async(
                 compaction_options={"target_rows_per_fragment": 100}
             )
-            assert job.id == "compacting-job" and not polls
+            assert job.id() == "compacting-job" and not polls
             if outcome in ("missing", "FAILED", "CANCELLED"):
                 with pytest.raises(
                     Exception,
@@ -8775,7 +9280,7 @@ async def test_remote_compaction_job_result_and_reopen(asynchronous, outcome):
                     await job.wait()
             else:
                 stats = await job.wait()
-                reopened = await db.open_job(job.id)
+                reopened = await db.open_job(job.id())
                 assert await reopened.wait() == stats
         else:
             db = lancedb.connect(**kwargs)
@@ -8783,7 +9288,7 @@ async def test_remote_compaction_job_result_and_reopen(asynchronous, outcome):
             job = table.compact_async(
                 compaction_options={"target_rows_per_fragment": 100}
             )
-            assert job.id == "compacting-job" and not polls
+            assert job.id() == "compacting-job" and not polls
             if outcome in ("missing", "FAILED", "CANCELLED"):
                 with pytest.raises(
                     Exception,
@@ -8796,7 +9301,7 @@ async def test_remote_compaction_job_result_and_reopen(asynchronous, outcome):
                     job.wait()
             else:
                 stats = job.wait()
-                assert db.open_job(job.id).wait() == stats
+                assert db.open_job(job.id()).wait() == stats
         if outcome in ("counts", "legacy", "partial", "bounded", "no_op"):
             from lancedb.compaction import CompactionResult
 
@@ -8986,3 +9491,186 @@ def test_remote_prewarm_preview_reports_old_server_format_support():
         ):
             table.explain_prewarm_data()
     assert len(server.tickets) == 1
+
+
+@pytest.mark.parametrize("async_table", [False, True])
+@pytest.mark.asyncio
+async def test_paged_function_errors_retain_history_and_expose_continuation(
+    async_table,
+):
+    received = []
+
+    def handler(request):
+        length = int(request.headers.get("content-length", 0))
+        body = json.loads(request.rfile.read(length)) if length else {}
+        if request.path == "/v1/table/test/describe/":
+            response = {"version": 8, "schema": {"fields": []}}
+        else:
+            assert request.path == "/v1/table/test/errors"
+            received.append(body)
+            response = {
+                "records": [],
+                "fragments": [],
+                "truncated": False,
+                "workflow_version": 1,
+                "page_token": "next",
+            }
+        request.send_response(200)
+        request.send_header("Content-Type", "application/json")
+        request.end_headers()
+        request.wfile.write(json.dumps(response).encode())
+
+    if async_table:
+        async with mock_lancedb_connection_async(handler) as db:
+            table = await db.open_table("test")
+            errors = await table.function_errors(job_id="attempt-1", page_token="")
+            assert errors.page_token == "next"
+            with pytest.raises(ValueError, match="current failures"):
+                await errors.rows()
+    else:
+        with mock_lancedb_connection(handler) as db:
+            table = db.open_table("test")
+            errors = table.function_errors(job_id="attempt-1", page_token="")
+            assert errors.page_token == "next"
+            with pytest.raises(ValueError, match="current failures"):
+                errors.rows()
+    assert received == [{"job_id": "attempt-1", "page_token": "", "history": True}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_api", [False, True])
+@pytest.mark.parametrize("kind", ["cpu", "memory", "gpu"])
+@pytest.mark.parametrize("submitted_job", [False, True])
+async def test_function_profile_capture_wait_and_retained_export(
+    sync_api, kind, submitted_job, tmp_path
+):
+    state = {"polls": 0, "finished": False}
+    paths = []
+    profile = {
+        "profile_id": "profile-1",
+        "job_id": "job-1",
+        "worker_id": "worker-1",
+        "execution_epoch": 3,
+        "session_slot": 2,
+        "kind": kind,
+        "duration_seconds": 2,
+        "status": "pending",
+        "requested_at_millis": 1000,
+        "deadline_at_millis": 46000,
+        "expires_at_millis": 3601000,
+        "completed_at_millis": None,
+        "error": None,
+        "artifact_id": None,
+    }
+    artifacts = {
+        "cpu": {
+            "$schema": "https://www.speedscope.app/file-format-schema.json",
+            "shared": {"frames": [{"name": "work"}]},
+            "profiles": [],
+        },
+        "memory": {
+            "format": "lancedb.tracemalloc.v1",
+            "allocations": [{"size_bytes": 4096}],
+            "truncated": False,
+        },
+        "gpu": {
+            "format": "lancedb.cuda.v1",
+            "traceEvents": [{"name": "compute", "ph": "X", "ts": 10, "dur": 2}],
+            "truncated": True,
+        },
+    }
+
+    def handler(request):
+        paths.append(request.path)
+        assert request.headers["x-api-key"] == "fake"
+        assert request.headers["x-lancedb-database"] == "dev"
+        length = int(request.headers.get("Content-Length", 0))
+        body = json.loads(request.rfile.read(length)) if length else {}
+        if request.path == "/v1/table/test/describe/":
+            result = {"version": 1, "schema": {"fields": []}}
+        elif request.path == "/v1/table/test/backfill_column":
+            assert body["column"] == "result"
+            result = {"job_id": "job-1"}
+        elif request.path == "/v1/jobs/describe":
+            result = {
+                "job_id": "job-1",
+                "job_type": "function_refresh",
+                "job_state": "DONE" if state["finished"] else "IN_PROGRESS",
+            }
+        elif request.path == "/v1/jobs/profile/capture":
+            assert body == {
+                "job_id": "job-1",
+                "worker_id": "worker-1",
+                "session_slot": 2,
+                "kind": kind,
+                "duration_seconds": 2.0,
+            }
+            result = profile
+        elif request.path == "/v1/jobs/profile/status":
+            assert body == {"job_id": "job-1", "profile_id": "profile-1"}
+            state["polls"] += 1
+            result = dict(
+                profile,
+                status="complete" if state["polls"] > 1 else "capturing",
+                artifact_id="profile-1" if state["polls"] > 1 else None,
+            )
+        elif request.path == "/v1/jobs/profile/artifact":
+            assert body == {"job_id": "job-1", "profile_id": "profile-1"}
+            result = artifacts[kind]
+        else:
+            raise AssertionError(f"Unexpected request: {request.path}")
+        request.send_response(
+            200 if request.path != "/v1/jobs/profile/capture" else 202
+        )
+        request.send_header("Content-Type", "application/json")
+        request.end_headers()
+        request.wfile.write(json.dumps(result).encode())
+
+    async def exercise(db):
+        async def invoke(function, *args, **kwargs):
+            if sync_api:
+                return await asyncio.to_thread(function, *args, **kwargs)
+            return await function(*args, **kwargs)
+
+        if submitted_job:
+            table = await invoke(db.open_table, "test")
+            job = await invoke(table.refresh_column_async, "result")
+            await invoke(job.refresh)
+        else:
+            job = await invoke(db.open_job, "job-1")
+        capture = await invoke(
+            job.capture_profile,
+            "worker-1",
+            kind=kind,
+            duration=timedelta(seconds=2),
+            session_slot=2,
+        )
+        assert capture.profile_id == "profile-1"
+        assert capture.worker_id == "worker-1"
+        assert capture.session_slot == 2
+        assert capture.execution_epoch == 3
+        assert capture.status == "pending"
+        completed = await invoke(
+            job.wait_for_profile,
+            capture.profile_id,
+            timeout=timedelta(seconds=2),
+            poll_interval=timedelta(milliseconds=10),
+        )
+        assert completed.status == "complete"
+        assert job.state() == "running"
+        state["finished"] = True
+        await invoke(job.refresh)
+        assert job.state() == "finished"
+        assert await invoke(job.profile_artifact, capture.profile_id) == artifacts[kind]
+        path = tmp_path / "profile.json"
+        await invoke(job.export_profile, capture.profile_id, path)
+        assert json.loads(path.read_text()) == artifacts[kind]
+        assert paths.count("/v1/jobs/describe") == 2
+        assert not any(path.endswith("/cancel") for path in paths)
+
+    if sync_api:
+        with mock_lancedb_connection(handler) as db:
+            await exercise(db)
+    else:
+        async with mock_lancedb_connection_async(handler) as db:
+            await exercise(db)

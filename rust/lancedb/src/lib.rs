@@ -50,6 +50,8 @@
 //!   the `metrics` facade for bridging metrics into OpenTelemetry or similar.
 //! - `test-fixtures` - Expose shared golden data through `test_fixtures` for
 //!   downstream compatibility tests. Disabled by default.
+//! - `serde` - Convert between Rust structs and Arrow data with `from_structs`,
+//!   `from_structs_with_schema` and `IntoStructs` in the [`arrow`] module.
 //!
 //! ### Quick Start
 //!
@@ -237,7 +239,7 @@ pub use blob::{BlobRangeRequest, blob, is_blob};
 pub use connection::{ConnectNamespaceBuilder, Connection};
 pub use error::{Error, JobFailure, Result};
 pub use function::FunctionVersion;
-pub use job::Job;
+pub use job::{Job, JobState};
 pub use lance::table::format::BasePath;
 use lance_index::vector::ApproxMode as LanceApproxMode;
 use lance_linalg::distance::DistanceType as LanceDistanceType;
@@ -250,7 +252,7 @@ pub use materialized_view::{
 /// a built-in pull-based adapter.
 #[cfg(feature = "metrics")]
 pub use metrics;
-pub use table::{FtsToken, Table};
+pub use table::{FtsToken, StagedAddBuilder, StagedWrite, Table};
 
 /// Gate local execution without hiding client types or metadata protections.
 pub(crate) fn require_experimental_functions() -> Result<()> {

@@ -549,6 +549,7 @@
             "group": "SQL Reference",
             "pages": [
               "sql/index",
+              "sql/describe",
               "sql/pagination",
               "sql/data-types",
               {
@@ -624,6 +625,7 @@
             "group": "Embedding Providers",
             "pages": [
               "integrations/embedding/huggingface",
+              "integrations/embedding/assetfeed",
               "integrations/embedding/aws",
               "integrations/embedding/cohere",
               "integrations/embedding/colpali",
@@ -645,6 +647,7 @@
             "group": "Rerankers",
             "pages": [
               "integrations/reranking/answerdotai",
+              "integrations/reranking/assetfeed",
               "integrations/reranking/cohere",
               "integrations/reranking/colbert",
               "integrations/reranking/jina",
@@ -662,7 +665,8 @@
               "integrations/data/pandas_and_pyarrow",
               "integrations/data/polars_arrow",
               "integrations/data/dlt",
-              "integrations/data/voxel51"
+              "integrations/data/voxel51",
+              "integrations/data/firecrawl"
             ]
           },
           {
@@ -676,6 +680,7 @@
               "integrations/ai/llamaIndex",
               "integrations/ai/genkit",
               "integrations/ai/kiln",
+              "integrations/ai/mastra",
               "integrations/ai/prompttools",
               "integrations/ai/synthetic-data-kit",
               "integrations/ai/vscode"

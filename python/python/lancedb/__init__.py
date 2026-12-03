@@ -40,7 +40,7 @@ from .remote.db import RemoteDBConnection
 from .expr import Expr, col, lit, func
 from .schema import BasePath, blob, blob_uri_array, vector
 from ._blob_reader import BlobReader as BlobReader
-from .job import AsyncJob, Job
+from .job import AsyncJob, Job, JobState
 from .sql import AsyncQuery as AsyncSqlQuery
 from .sql import Query as SqlQuery
 from .sql import QueryDescription
@@ -78,7 +78,7 @@ from .materialized_view import (
 )
 from .view import ViewDescription as ViewDescription
 from .graph import PropertyGraph, PropertyGraphDescription
-from .table import AsyncTable, CompactionOptions, Table
+from .table import AsyncStagedWrite, AsyncTable, CompactionOptions, StagedWrite, Table
 from .query import ColumnOrdering as ColumnOrdering
 from .types import BaseTokenizerType
 from ._lancedb import Session
@@ -677,6 +677,8 @@ __all__ = [
     "AsyncSqlQuery",
     "AsyncLanceNamespaceDBConnection",
     "AsyncTable",
+    "AsyncStagedWrite",
+    "StagedWrite",
     "CompactionOptions",
     "FtsToken",
     "FunctionColumnAutoRefreshStatus",
@@ -701,6 +703,7 @@ __all__ = [
     "vector",
     "DBConnection",
     "Job",
+    "JobState",
     "QueryDescription",
     "SqlQuery",
     "LanceDBConnection",

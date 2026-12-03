@@ -8,23 +8,30 @@ mod ipc_stream;
 mod optimize;
 mod prewarm;
 #[cfg(test)]
+mod profile_tests;
+mod receipt;
+#[cfg(test)]
+mod staged_write_tests;
+#[cfg(test)]
 mod write_tests;
 
 use self::insert::{RemoteWriteExec, WriteOp};
+use self::receipt::JobReceipt;
 use super::client::RequestResultExt;
 use super::client::{HttpSend, RestfulLanceDbClient, Sender};
 use super::db::ServerVersion;
 use super::sql::SqlClient;
 use super::{ARROW_FILE_CONTENT_TYPE, ARROW_STREAM_CONTENT_TYPE, extract_job_id};
 use crate::blob::BlobFile;
+#[cfg(test)]
+use crate::data::scannable::RecordBatchReaderScannable;
 use crate::data::scannable::{PeekedScannable, Scannable, estimate_write_partitions};
 use crate::error::{HttpErrorSource, RemoteErrorMetadata};
 use crate::expr::expr_to_sql_string;
-use crate::index::Index;
 use crate::index::IndexStatistics;
 use crate::index::scalar::{FtsQuery, Operator};
 use crate::index::waiter::{MAX_WAIT, wait_for_index};
-use crate::job::Job;
+use crate::job::{FunctionProfile, FunctionProfileOptions, Job};
 use crate::materialized_view::{MaterializedViewInfo, RefreshMaterializedViewResult};
 use crate::query::wal_fusion::PkFusionMemory; // WAL-PK-FUSION: delete.
 use crate::query::{QueryFilter, QueryRequest, Select, VectorQueryRequest};
@@ -53,20 +60,21 @@ use crate::table::{AnyQuery, Filter, Predicate, PreprocessingOutput, TableStatis
 use crate::utils::background_cache::BackgroundCache;
 use crate::utils::{
     MaxBatchLengthStream, TimeoutStream, public_fts_field_path_by_id, resolve_arrow_field_path,
-    resolve_arrow_fts_field_path, supported_btree_data_type, supported_vector_data_type,
-    validate_fts_field,
+    resolve_arrow_fts_field_path, validate_fts_field,
 };
 use crate::{DistanceType, Error};
 use crate::{
     error::Result,
-    index::{IndexBuilder, IndexConfig},
+    index::{AutoIndex, Index, IndexBuilder, IndexConfig},
     query::{AnalyzePlanDistributedMetrics, QueryExecutionOptions},
     table::{
-        AddDataBuilder, BaseTable, OptimizeAction, OptimizeStats, TableDefinition, UpdateBuilder,
-        merge::MergeInsertBuilder,
+        AddDataBuilder, AddDataMode, BaseTable, OptimizeAction, OptimizeStats, StagedWriteId,
+        TableDefinition, UpdateBuilder, merge::MergeInsertBuilder,
     },
 };
-use arrow_array::{LargeBinaryArray, RecordBatch, RecordBatchReader};
+#[cfg(test)]
+use arrow_array::RecordBatchReader;
+use arrow_array::{LargeBinaryArray, RecordBatch};
 use arrow_ipc::reader::FileReader;
 use arrow_schema::{DataType, SchemaRef};
 use async_trait::async_trait;
@@ -76,7 +84,7 @@ use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion_physical_plan::{ExecutionPlan, RecordBatchStream, SendableRecordBatchStream};
 use futures::{StreamExt, TryStreamExt};
 use http::header::{ACCEPT, CONTENT_TYPE};
-use http::{HeaderName, StatusCode};
+use http::{HeaderMap, HeaderName, StatusCode};
 use lance::arrow::json::{JsonDataType, JsonSchema};
 use lance::dataset::refs::TagContents;
 use lance::dataset::scanner::DatasetRecordBatchStream;
@@ -85,6 +93,7 @@ use lance_core::datatypes::Schema as LanceSchema;
 use lance_datafusion::exec::{OneShotExec, execute_plan};
 use reqwest::{RequestBuilder, Response};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::pin::Pin;
@@ -99,6 +108,18 @@ const MIN_TIMESTAMP_HEADER: HeaderName = HeaderName::from_static("x-lancedb-min-
 const MIN_READ_VERSION_HEADER: HeaderName = HeaderName::from_static("x-lancedb-min-read-version");
 const VERSION_HEADER: HeaderName = HeaderName::from_static("x-lancedb-version");
 const QUERY_SNAPSHOT_HEADER: &str = "x-lancedb-query-snapshot";
+
+/// Encode an index name as one safe path segment.
+fn encode_index_name(name: &str) -> Result<Cow<'_, str>> {
+    // Percent-encoding preserves dot segments, which URL parsing would normalize
+    // into another route. All other name characters are safe after encoding.
+    if matches!(name, "" | "." | "..") {
+        return Err(Error::InvalidInput {
+            message: format!("Illegal index name '{name}' in remote route."),
+        });
+    }
+    Ok(urlencoding::encode(name))
+}
 
 fn valid_query_snapshot_identity(value: &str) -> bool {
     value.strip_prefix("v1:").is_some_and(|digest| {
@@ -126,6 +147,20 @@ fn check_query_snapshot_response(
 }
 
 const QUERY_VERSION_HEADER: HeaderName = HeaderName::from_static("x-lancedb-query-version");
+
+fn query_response_snapshot(headers: &HeaderMap) -> (Option<u64>, Option<&str>) {
+    let version = headers
+        .get(&QUERY_VERSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|version| *version > 0);
+    let identity = headers
+        .get(QUERY_SNAPSHOT_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| valid_query_snapshot_identity(value));
+    (version, identity)
+}
+
 /// Asks for stream framing, which is decoded as it arrives. Servers that do not
 /// stream query results ignore this and answer with file framing.
 const QUERY_ACCEPT: &str =
@@ -161,6 +196,22 @@ fn fts_query_requires_document_granularity_support(query: &FtsQuery) -> bool {
             .chain(&query.should)
             .chain(&query.must_not)
             .any(fts_query_requires_document_granularity_support),
+    }
+}
+
+fn contains_combined_fields(query: &FtsQuery) -> bool {
+    match query {
+        FtsQuery::CombinedFields(_) => true,
+        FtsQuery::Boost(query) => {
+            contains_combined_fields(&query.positive) || contains_combined_fields(&query.negative)
+        }
+        FtsQuery::Boolean(query) => query
+            .must
+            .iter()
+            .chain(&query.should)
+            .chain(&query.must_not)
+            .any(contains_combined_fields),
+        FtsQuery::Match(_) | FtsQuery::MultiMatch(_) | FtsQuery::Phrase(_) => false,
     }
 }
 
@@ -330,6 +381,22 @@ impl<S: HttpSend> crate::job::JobHandle for FreshnessJob<S> {
         crate::job::JobHandle::stack(&self.inner, worker_id).await
     }
 
+    async fn capture_profile(
+        &self,
+        worker_id: &str,
+        options: FunctionProfileOptions,
+    ) -> Result<FunctionProfile> {
+        crate::job::JobHandle::capture_profile(&self.inner, worker_id, options).await
+    }
+
+    async fn profile_status(&self, profile_id: &str) -> Result<FunctionProfile> {
+        crate::job::JobHandle::profile_status(&self.inner, profile_id).await
+    }
+
+    async fn profile_artifact(&self, profile_id: &str) -> Result<serde_json::Value> {
+        crate::job::JobHandle::profile_artifact(&self.inner, profile_id).await
+    }
+
     async fn events(
         &self,
         request: crate::job::JobEventsRequest,
@@ -383,6 +450,16 @@ impl<S: HttpSend> crate::job::JobHandle for FreshnessJob<S> {
     async fn cancel(&self) -> Result<()> {
         crate::job::JobHandle::cancel(&self.inner).await
     }
+
+    async fn retry(&self) -> Result<Box<dyn crate::job::JobHandle>> {
+        Ok(Box::new(Self {
+            inner: self.inner.retry_attempt().await?,
+            freshness: self.freshness.clone(),
+            version: self.version.clone(),
+            tracked_result: self.tracked_result,
+            freshness_request: self.freshness_request,
+        }))
+    }
 }
 
 /// A registry-backed materialized-view refresh. Registry completion is only
@@ -421,6 +498,22 @@ impl<S: HttpSend> crate::job::JobHandle for MaterializedViewRefreshJob<S> {
 
     async fn stack(&self, worker_id: &str) -> Result<serde_json::Value> {
         crate::job::JobHandle::stack(&self.inner, worker_id).await
+    }
+
+    async fn capture_profile(
+        &self,
+        worker_id: &str,
+        options: FunctionProfileOptions,
+    ) -> Result<FunctionProfile> {
+        crate::job::JobHandle::capture_profile(&self.inner, worker_id, options).await
+    }
+
+    async fn profile_status(&self, profile_id: &str) -> Result<FunctionProfile> {
+        crate::job::JobHandle::profile_status(&self.inner, profile_id).await
+    }
+
+    async fn profile_artifact(&self, profile_id: &str) -> Result<serde_json::Value> {
+        crate::job::JobHandle::profile_artifact(&self.inner, profile_id).await
     }
 
     async fn events(
@@ -655,6 +748,8 @@ pub struct RemoteTable<S: HttpSend = Sender> {
     schema_cache: BackgroundCache<SchemaRef, Error>,
     // Only a successful describe can opt into the batched range protocol.
     blob_ranges_supported: Arc<AtomicBool>,
+    // Only a successful describe can opt into presigned direct Blob reads.
+    blob_locations_supported: Arc<AtomicBool>,
     // WAL-PK-FUSION: delete, with its initializers below.
     wal_pk_fusion: PkFusionMemory,
     freshness: Arc<Mutex<FreshnessState>>,
@@ -719,6 +814,12 @@ impl<S: HttpSend> RemoteTable<S> {
 
     async fn submit_create_index(&self, mut index: IndexBuilder) -> Result<Option<String>> {
         self.check_mutable().await?;
+        if index.progress.is_some() {
+            return Err(Error::NotSupported {
+                message: "IndexBuilder::progress is only supported for LanceDB Embedded tables. For LanceDB Enterprise, use execute_async() and Job::wait_with_progress()."
+                    .into(),
+            });
+        }
         let mut request = self
             .client
             .post(&format!("/v1/table/{}/create_index/", self.identifier));
@@ -798,6 +899,12 @@ impl<S: HttpSend> RemoteTable<S> {
             Index::NGram(p) => ("NGRAM", Some(to_json(p)?)),
             Index::BloomFilter(p) => ("BLOOM_FILTER", Some(to_json(p)?)),
             Index::RTree(p) => ("RTREE", Some(to_json(p)?)),
+            // Keep generic plugin requests distinct from built-in index handling.
+            // The plugin's params are nested below rather than flattened.
+            Index::Plugin(p) => {
+                body["plugin_type"] = p.index_type().to_uppercase().into();
+                ("PLUGIN", None)
+            }
             Index::FTS(p) => {
                 validate_fts_field(&field)?;
                 let mut params = to_json(p)?;
@@ -806,23 +913,19 @@ impl<S: HttpSend> RemoteTable<S> {
                 }
                 ("FTS", Some(params))
             }
-            Index::Auto => {
-                if supported_vector_data_type(field.data_type()) {
+            Index::Auto => match AutoIndex::resolve(&field) {
+                Some(AutoIndex::IvfPq) => {
                     body[METRIC_TYPE_KEY] =
                         serde_json::Value::String(DistanceType::L2.to_string().to_lowercase());
                     ("IVF_PQ", None)
-                } else if supported_btree_data_type(field.data_type()) {
-                    ("BTREE", None)
-                } else {
+                }
+                Some(AutoIndex::BTree) => ("BTREE", None),
+                None => {
                     return Err(Error::NotSupported {
-                        message: format!(
-                            "there are no indices supported for the field `{}` with the data type {}",
-                            field.name(),
-                            field.data_type()
-                        ),
+                        message: AutoIndex::unsupported_message(&field),
                     });
                 }
-            }
+            },
             Index::IvfHnswPq(_) => {
                 return Err(Error::NotSupported {
                     message: "IVF_HNSW_PQ is not supported in LanceDB Enterprise. Please use IVF_HNSW_SQ instead.".into(),
@@ -835,6 +938,14 @@ impl<S: HttpSend> RemoteTable<S> {
             for (key, value) in params.as_object().expect("params should be a JSON object") {
                 body[key] = value.clone();
             }
+        }
+        // A plugin's params are arbitrary, so they go under a single `params`
+        // key. Flattened, they could overwrite request fields such as `column`,
+        // `name`, `replace` or `branch`.
+        if let Index::Plugin(plugin) = &index.index
+            && let Some(params) = plugin.parameters()
+        {
+            body["params"] = serde_json::Value::Object(params.clone());
         }
         self.apply_branch_body(&mut body);
 
@@ -876,6 +987,45 @@ impl<S: HttpSend> RemoteTable<S> {
         Ok(job_id)
     }
 
+    async fn submit_refresh(
+        &self,
+        operation: &str,
+        mut body: serde_json::Value,
+    ) -> Result<Job<crate::function::RefreshColumnResult>> {
+        self.apply_branch_body(&mut body);
+        let request = self
+            .client
+            .post(&format!("/v1/table/{}/{operation}", self.identifier))
+            .json(&body);
+        let (request_id, response) = self.send(request, true).await?;
+        // Preserve dependency errors: a deleted bound Function also returns 404.
+        let response = self
+            .client
+            .check_response(&request_id, response)
+            .await
+            .inspect_err(|error| self.handle_error_invalidation(error))?;
+        let body = response.text().await.err_to_http(request_id.clone())?;
+
+        #[derive(serde::Deserialize)]
+        struct RefreshJobResponse {
+            job_id: String,
+        }
+        let response: RefreshJobResponse =
+            serde_json::from_str(&body).map_err(|e| Error::Http {
+                source: format!("Failed to parse {operation} response: {}", e).into(),
+                request_id,
+                status_code: None,
+            })?;
+
+        Ok(Job::new_typed(Box::new(FreshnessJob {
+            inner: RemoteJob::new(self.client.clone(), response.job_id),
+            freshness: self.freshness.clone(),
+            version: self.version.clone(),
+            tracked_result: TrackedJobResult::RefreshColumn,
+            freshness_request: self.snapshot_freshness_headers(),
+        })))
+    }
+
     fn index_job(&self, job_id: String) -> Job {
         Job::new(Box::new(FreshnessJob {
             inner: RemoteJob::new(self.client.clone(), job_id),
@@ -907,6 +1057,7 @@ impl<S: HttpSend> RemoteTable<S> {
             location: RwLock::new(None),
             schema_cache: BackgroundCache::new(SCHEMA_CACHE_TTL, SCHEMA_CACHE_REFRESH_WINDOW),
             blob_ranges_supported: Arc::new(AtomicBool::new(false)),
+            blob_locations_supported: Arc::new(AtomicBool::new(false)),
             wal_pk_fusion: PkFusionMemory::default(),
             freshness: Arc::new(Mutex::new(FreshnessState::default())),
             branch: None,
@@ -921,6 +1072,20 @@ impl<S: HttpSend> RemoteTable<S> {
                 .is_some_and(|value| value == "1"),
             AtomicOrdering::Relaxed,
         );
+    }
+
+    pub(super) fn seed_blob_locations_capability(&self, headers: &http::HeaderMap) {
+        self.blob_locations_supported.store(
+            headers
+                .get("x-lancedb-blob-locations")
+                .is_some_and(|value| value == "1"),
+            AtomicOrdering::Relaxed,
+        );
+    }
+
+    fn seed_blob_capabilities(&self, headers: &http::HeaderMap) {
+        self.seed_blob_ranges_capability(headers);
+        self.seed_blob_locations_capability(headers);
     }
 
     /// Seed the schema cache from a `describe` body the caller already fetched.
@@ -954,6 +1119,7 @@ impl<S: HttpSend> RemoteTable<S> {
             location: RwLock::new(None),
             schema_cache: BackgroundCache::new(SCHEMA_CACHE_TTL, SCHEMA_CACHE_REFRESH_WINDOW),
             blob_ranges_supported: self.blob_ranges_supported.clone(),
+            blob_locations_supported: self.blob_locations_supported.clone(),
             wal_pk_fusion: PkFusionMemory::default(),
             freshness: Arc::new(Mutex::new(FreshnessState::default())),
             branch,
@@ -977,6 +1143,75 @@ impl<S: HttpSend> RemoteTable<S> {
         if let Some(branch) = &self.branch {
             body["branch"] = serde_json::Value::String(branch.clone());
         }
+    }
+
+    async fn submit_function_declarations(
+        &self,
+        plans: Vec<crate::table::computed_columns::FunctionDeclarationPlan>,
+        options: crate::table::computed_columns::ComputedColumnOptions,
+    ) -> Result<AddColumnsResult> {
+        let new_columns = plans
+            .iter()
+            .flat_map(|plan| &plan.outputs)
+            .map(|output| serde_json::json!({"name": output.output_name, "all_null": true}))
+            .collect::<Vec<_>>();
+        let mut body = serde_json::json!({
+            "new_columns": new_columns,
+            "auto_refresh_enabled": options.auto_refresh_enabled,
+        });
+        if let [plan] = plans.as_slice() {
+            body["function"] = serde_json::json!(plan);
+        } else {
+            body["functions"] = serde_json::json!(plans);
+        }
+        if let Some(interval) = options.auto_refresh_interval_seconds {
+            body["auto_refresh_interval_seconds"] = serde_json::json!(interval);
+        }
+        for (key, value) in [
+            ("total_cpu_millis", options.total_cpu_millis),
+            ("total_memory_bytes", options.total_memory_bytes),
+            ("total_gpu_count", options.total_gpu_count.map(u64::from)),
+        ] {
+            if let Some(value) = value {
+                body[key] = serde_json::json!(value);
+            }
+        }
+        if let Some(class) = &options.gpu_class {
+            body["gpu_class"] = serde_json::json!(class);
+        }
+        if let Some(count) = options.gpu_count {
+            body["gpu_count"] = serde_json::json!(count);
+        }
+        self.apply_branch_body(&mut body);
+        let request = self
+            .client
+            .post(&format!("/v1/table/{}/add_columns/", self.identifier))
+            .json(&body);
+        let freshness_request = self.snapshot_freshness_headers();
+        let (request_id, response) = self
+            .send_with_freshness(request, true, freshness_request)
+            .await?;
+        // A Function declaration can return 404 for the Function rather than the table.
+        let response = self
+            .client
+            .check_response(&request_id, response)
+            .await
+            .inspect_err(|error| self.handle_error_invalidation(error))?;
+        let body = response.text().await.err_to_http(request_id.clone())?;
+
+        if body.trim().is_empty() {
+            return Ok(AddColumnsResult { version: 0 });
+        }
+
+        let result: AddColumnsResult = serde_json::from_str(&body).map_err(|e| Error::Http {
+            source: format!("Failed to parse add Function columns response: {e}").into(),
+            request_id,
+            status_code: None,
+        })?;
+
+        self.invalidate_schema_cache();
+        self.track_write_version(freshness_request, result.version);
+        Ok(result)
     }
 
     async fn require_function_failure_workflow(&self) -> Result<()> {
@@ -1026,14 +1261,20 @@ impl<S: HttpSend> RemoteTable<S> {
         .await
     }
 
-    async fn schema_read_snapshot(&self, read_snapshot: ReadSnapshot) -> Result<SchemaRef> {
+    fn cached_schema_read_snapshot(&self, read_snapshot: ReadSnapshot) -> Option<SchemaRef> {
         if read_snapshot.freshness.is_current(&self.freshness)
             && let Some(schema) = self.schema_cache.try_get()
             && read_snapshot.freshness.is_current(&self.freshness)
         {
-            return Ok(schema);
+            return Some(schema);
         }
+        None
+    }
 
+    async fn describe_schema_read_snapshot(
+        &self,
+        read_snapshot: ReadSnapshot,
+    ) -> Result<SchemaRef> {
         let description = self.describe_read_snapshot(read_snapshot).await?;
         schema_from_description(description.schema)
     }
@@ -1083,7 +1324,7 @@ impl<S: HttpSend> RemoteTable<S> {
     }
 
     /// Resolve a tag to its `(branch, version)` coordinate via the `tags/version`
-    /// endpoint, since the `/branches/create` contract accepts no `from_tag`.
+    /// endpoint.
     async fn resolve_tag_ref(&self, tag: &str) -> Result<(Option<String>, u64)> {
         let request = self
             .client
@@ -1130,11 +1371,15 @@ impl<S: HttpSend> RemoteTable<S> {
         };
 
         let response = self.check_table_response(&request_id, response).await?;
-        self.seed_blob_ranges_capability(response.headers());
+        self.seed_blob_capabilities(response.headers());
+        let batch_function_declaration = response
+            .headers()
+            .get("x-lancedb-batch-function-declaration")
+            .is_some_and(|value| value == "1");
 
         match response.text().await {
             Ok(body) => {
-                let description: TableDescription =
+                let mut description: TableDescription =
                     serde_json::from_str(&body).map_err(|e| Error::Http {
                         source: format!("Failed to parse table description: {}", e).into(),
                         request_id,
@@ -1143,6 +1388,7 @@ impl<S: HttpSend> RemoteTable<S> {
                 if let Some(freshness_request) = freshness_request {
                     freshness_request.observe_version(&self.freshness, description.version);
                 }
+                description.batch_function_declaration = batch_function_declaration;
                 Ok(description)
             }
             Err(err) => {
@@ -1274,19 +1520,8 @@ impl<S: HttpSend> RemoteTable<S> {
 
         // Legacy version headers are freshness watermarks, not proof that the
         // query and a later Blob read use the same immutable dataset.
-        let query_version = response
-            .headers()
-            .get(&QUERY_VERSION_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-            .filter(|version| *version > 0);
-
-        let query_identity = response
-            .headers()
-            .get(QUERY_SNAPSHOT_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .filter(|value| valid_query_snapshot_identity(value))
-            .map(str::to_owned);
+        let (query_version, query_identity) = query_response_snapshot(response.headers());
+        let query_identity = query_identity.map(str::to_owned);
 
         let stream = match framing {
             ArrowIpcFraming::Stream => {
@@ -1335,6 +1570,9 @@ impl<S: HttpSend> RemoteTable<S> {
             });
         }
         body["prefilter"] = params.prefilter.into();
+        if !params.ordered_results {
+            body["ordered"] = serde_json::Value::Bool(false);
+        }
         // Only forward use_rte when explicitly set; a server that predates it
         // ignores the field and routes as it would by default.
         if let Some(use_rte) = params.use_rte {
@@ -1426,6 +1664,12 @@ impl<S: HttpSend> RemoteTable<S> {
                     "query": full_text_search.query.clone(),
                 });
             } else {
+                if contains_combined_fields(&full_text_search.query) {
+                    return Err(Error::NotSupported {
+                        message: "CombinedFields queries require LanceDB Enterprise server version 0.3.0 or later"
+                            .into(),
+                    });
+                }
                 let has_and = match &full_text_search.query {
                     FtsQuery::Match(query) => query.operator == Operator::And,
                     FtsQuery::MultiMatch(query) => query
@@ -1465,12 +1709,23 @@ impl<S: HttpSend> RemoteTable<S> {
         Ok(())
     }
 
+    fn validate_vector_query_options(query: &VectorQueryRequest) -> Result<()> {
+        query.validate_search_effort()?;
+        query.validate_query_parallelism()?;
+        if query.query_parallelism.is_some() {
+            return Err(Error::NotSupported {
+                message: "Enterprise vector search does not support query_parallelism".into(),
+            });
+        }
+        Ok(())
+    }
+
     fn apply_vector_query_params(
         &self,
         mut body: serde_json::Value,
         query: &VectorQueryRequest,
     ) -> Result<Vec<serde_json::Value>> {
-        query.validate_search_effort()?;
+        Self::validate_vector_query_options(query)?;
         self.apply_query_params(&mut body, &query.base)?;
 
         // Apply general parameters, before we dispatch based on number of query vectors.
@@ -1565,6 +1820,29 @@ impl<S: HttpSend> RemoteTable<S> {
         };
 
         Ok(bodies)
+    }
+
+    async fn check_staged_write_available(&self) -> Result<()> {
+        self.check_mutable().await?;
+        if !self.server_version.support_multipart_write() {
+            return Err(Error::NotSupported {
+                message: "staged writes require multipart write support on LanceDB Enterprise"
+                    .into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn staged_write_scope(&self) -> uuid::Uuid {
+        let address = serde_json::json!([
+            self.client.host(),
+            self.db_name,
+            self.client.database_prefix,
+            self.namespace,
+            self.name,
+            self.branch,
+        ]);
+        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, address.to_string().as_bytes())
     }
 
     async fn create_multipart_write(&self, retries: Option<u8>) -> Result<String> {
@@ -1719,7 +1997,26 @@ impl<S: HttpSend> RemoteTable<S> {
         &self,
         query: &AnyQuery,
         options: &QueryExecutionOptions,
-    ) -> Result<Vec<Pin<Box<dyn RecordBatchStream + Send>>>> {
+    ) -> Result<(
+        Vec<SendableRecordBatchStream>,
+        Option<(tokio::time::Instant, Duration)>,
+    )> {
+        if let AnyQuery::VectorQuery(query) = query
+            && query.query_vector.len() > 1
+            && query.base.reranker.is_some()
+            && query.base.full_text_search.is_none()
+        {
+            // Reject unsupported options before fetching the vector column schema.
+            Self::validate_vector_query_options(query)?;
+            // Older servers execute one independent search per vector.
+            query.validate_rerank_batch(!self.server_version.support_multivector())?;
+            let schema = self.schema().await?;
+            let schema = lance_core::datatypes::Schema::try_from(schema.as_ref())?;
+            let (_, vector_type, _) =
+                query.resolve_vector_column(&schema, query.query_vector[0].len())?;
+            query.validate_rerank_batch(!matches!(vector_type, DataType::List(_)))?;
+        }
+
         let mut request = self
             .client
             .post(&format!("/v1/table/{}/query/", self.identifier))
@@ -1783,7 +2080,7 @@ impl<S: HttpSend> RemoteTable<S> {
                     == first.schema().metadata().get("lancedb:query_snapshot")
             })
         });
-        Ok(streams
+        let streams = streams
             .into_iter()
             .map(|stream| {
                 // Ordinary descriptor queries remain usable during an upgrade.
@@ -1804,7 +2101,8 @@ impl<S: HttpSend> RemoteTable<S> {
                     None => stream,
                 }
             })
-            .collect())
+            .collect();
+        Ok((streams, deadline))
     }
 
     fn prepare_query_bodies(
@@ -1917,6 +2215,8 @@ struct TableDescription {
     version: u64,
     schema: JsonSchema,
     location: Option<String>,
+    #[serde(skip)]
+    batch_function_declaration: bool,
 }
 
 /// Keep server-owned Function assignment columns out of client schemas.
@@ -2021,6 +2321,7 @@ fn unwrap_shared_error(arc: Arc<Error>) -> Error {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_schema<S: HttpSend>(
     client: &RestfulLanceDbClient<S>,
     identifier: &str,
@@ -2029,6 +2330,7 @@ async fn fetch_schema<S: HttpSend>(
     branch: Option<String>,
     freshness: Arc<Mutex<FreshnessState>>,
     blob_ranges_supported: Arc<AtomicBool>,
+    blob_locations_supported: Arc<AtomicBool>,
 ) -> Result<SchemaRef> {
     let mut body = serde_json::json!({ "version": read_snapshot.version });
     if let Some(branch) = &branch {
@@ -2050,6 +2352,13 @@ async fn fetch_schema<S: HttpSend>(
         response
             .headers()
             .get("x-lancedb-blob-ranges")
+            .is_some_and(|value| value == "1"),
+        AtomicOrdering::Relaxed,
+    );
+    blob_locations_supported.store(
+        response
+            .headers()
+            .get("x-lancedb-blob-locations")
             .is_some_and(|value| value == "1"),
         AtomicOrdering::Relaxed,
     );
@@ -2111,6 +2420,7 @@ mod test_utils {
                 location: RwLock::new(None),
                 schema_cache: BackgroundCache::new(SCHEMA_CACHE_TTL, SCHEMA_CACHE_REFRESH_WINDOW),
                 blob_ranges_supported: Arc::new(AtomicBool::new(false)),
+                blob_locations_supported: Arc::new(AtomicBool::new(false)),
                 wal_pk_fusion: PkFusionMemory::default(),
                 freshness: Arc::new(Mutex::new(FreshnessState::default())),
                 branch: None,
@@ -2140,6 +2450,7 @@ mod test_utils {
                 location: RwLock::new(None),
                 schema_cache: BackgroundCache::new(SCHEMA_CACHE_TTL, SCHEMA_CACHE_REFRESH_WINDOW),
                 blob_ranges_supported: Arc::new(AtomicBool::new(false)),
+                blob_locations_supported: Arc::new(AtomicBool::new(false)),
                 wal_pk_fusion: PkFusionMemory::default(),
                 freshness: Arc::new(Mutex::new(FreshnessState::default())),
                 branch: None,
@@ -2178,6 +2489,7 @@ mod test_utils {
                 location: RwLock::new(None),
                 schema_cache: BackgroundCache::new(SCHEMA_CACHE_TTL, SCHEMA_CACHE_REFRESH_WINDOW),
                 blob_ranges_supported: Arc::new(AtomicBool::new(false)),
+                blob_locations_supported: Arc::new(AtomicBool::new(false)),
                 wal_pk_fusion: PkFusionMemory::default(),
                 freshness: Arc::new(Mutex::new(FreshnessState::default())),
                 branch: None,
@@ -2206,6 +2518,36 @@ impl std::fmt::Display for UnknownWriteOutcome {
 impl std::error::Error for UnknownWriteOutcome {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.source)
+    }
+}
+
+fn multipart_outcome_error(upload_id: &str, err: Error) -> Error {
+    let (request_id, status_code) = match &err {
+        Error::Http {
+            request_id,
+            status_code,
+            ..
+        }
+        | Error::Retry {
+            request_id,
+            status_code,
+            ..
+        } => (request_id.clone(), *status_code),
+        _ => return err,
+    };
+    if status_code.is_some_and(|status| !status.is_server_error()) {
+        return err;
+    }
+    log::warn!(
+        "Multipart write {upload_id} completion failed; commit outcome may be unknown: {err}. Check the table before retrying."
+    );
+    Error::Http {
+        request_id,
+        status_code,
+        source: Box::new(UnknownWriteOutcome {
+            upload_id: upload_id.to_owned(),
+            source: err,
+        }),
     }
 }
 
@@ -2350,17 +2692,10 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
         let result = match self.complete_multipart_write(&upload_id).await {
             Ok(result) => result,
             Err(err) => {
-                let (request_id, status_code) = match &err {
-                    Error::Http {
-                        request_id,
-                        status_code,
-                        ..
+                let status_code = match &err {
+                    Error::Http { status_code, .. } | Error::Retry { status_code, .. } => {
+                        *status_code
                     }
-                    | Error::Retry {
-                        request_id,
-                        status_code,
-                        ..
-                    } => (request_id.clone(), *status_code),
                     _ => return Err(err),
                 };
                 // These responses positively reject the commit. Cleanup remains
@@ -2380,22 +2715,7 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
                     }
                     return Err(err);
                 }
-                if status_code.is_some_and(|status| !status.is_server_error()) {
-                    return Err(err);
-                }
-                log::warn!(
-                    "Multipart write {} completion failed; commit outcome may be unknown: {}. Check the table before retrying.",
-                    upload_id,
-                    err
-                );
-                return Err(Error::Http {
-                    request_id,
-                    status_code,
-                    source: Box::new(UnknownWriteOutcome {
-                        upload_id,
-                        source: err,
-                    }),
-                });
+                return Err(multipart_outcome_error(&upload_id, err));
             }
         };
         if output.overwrite {
@@ -2446,8 +2766,12 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
             let exec = insert.clone();
             let ctx = task_ctx.clone();
             let tracker = tracker.clone();
+            // Register the partition before it is scheduled: a partition that is
+            // queued but never polled still counts as an unfinished writer, so
+            // completion cannot fire while it is pending.
+            let guard = tracker.as_ref().map(|t| t.track_task());
             join_set.spawn(async move {
-                let _guard = tracker.as_ref().map(|t| t.track_task());
+                let _guard = guard;
                 let mut stream = exec
                     .execute(partition, ctx)
                     .map_err(|e| -> Error { e.into() })?;
@@ -2505,7 +2829,8 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
         index_name: &str,
         read_snapshot: ReadSnapshot,
     ) -> Result<Option<IndexStatistics>> {
-        let encoded_name = urlencoding::encode(index_name);
+        // This also guards the stats requests made while listing indices on legacy servers.
+        let encoded_name = encode_index_name(index_name)?;
         let mut body = serde_json::json!({ "version": read_snapshot.version });
         self.apply_branch_body(&mut body);
         let request = self
@@ -2534,16 +2859,16 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
 
     /// Parse the response from `/index/list/` into `IndexConfig` entries.
     ///
-    /// When the server returns `index_type` inline, all enriched fields are
-    /// used directly and no further requests are made. When `index_type` is
-    /// absent (legacy servers), a `/index/{name}/stats/` call is made for each
-    /// index to retrieve the type.
+    /// When the server returns `index_type` inline, no stats calls are needed.
+    /// For legacy responses, a `/index/{name}/stats/` call is made for each
+    /// addressable index to retrieve the type. Unsafe legacy names are omitted
+    /// because their type cannot be retrieved without changing the URL route.
     async fn parse_index_list_response(
         &self,
         body: &str,
         request_id: &str,
-        schema: &SchemaRef,
         read_snapshot: ReadSnapshot,
+        list_read_version: Option<u64>,
     ) -> Result<Vec<IndexConfig>> {
         use crate::index::IndexType;
 
@@ -2571,7 +2896,7 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
             type_url: Option<String>,
         }
 
-        let response: ListIndicesResponse =
+        let mut response: ListIndicesResponse =
             serde_json::from_str(body).map_err(|err| Error::Http {
                 source: format!(
                     "Failed to parse list_indices response: {}, body: {}",
@@ -2582,17 +2907,69 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
                 status_code: None,
             })?;
 
-        let mut futures = Vec::with_capacity(response.indexes.len());
-        for entry in response.indexes {
-            let columns = entry
-                .columns
+        // Legacy entries need an addressable name to look up their type.
+        response.indexes.retain(|entry| {
+            entry.index_type.is_some() || encode_index_name(&entry.index_name).is_ok()
+        });
+        let resolve_columns = |schema: &SchemaRef| {
+            response
+                .indexes
                 .iter()
-                .map(|column| {
-                    resolve_arrow_field_path(schema, column)
-                        .map(|(canonical_column, _)| canonical_column)
+                .map(|entry| {
+                    entry
+                        .columns
+                        .iter()
+                        .map(|column| {
+                            resolve_arrow_field_path(schema, column)
+                                .map(|(canonical_column, _)| canonical_column)
+                        })
+                        .collect::<Result<Vec<_>>>()
                 })
-                .collect::<Result<Vec<_>>>()?;
+                .collect::<Result<Vec<_>>>()
+        };
 
+        let columns_match_wire_paths = |columns: &[Vec<String>]| {
+            use lance_core::datatypes::parse_field_path;
+
+            response
+                .indexes
+                .iter()
+                .zip(columns)
+                .all(|(entry, columns)| {
+                    entry.columns.iter().zip(columns).all(|(wire, resolved)| {
+                        wire == resolved
+                            || parse_field_path(wire)
+                                .ok()
+                                .zip(parse_field_path(resolved).ok())
+                                .is_some_and(|(wire, resolved)| wire == resolved)
+                    })
+                })
+        };
+        let cached = self
+            .cached_schema_read_snapshot(read_snapshot)
+            .map(|schema| resolve_columns(&schema).map(|columns| (schema, columns)));
+        let (schema, columns) = match cached {
+            Some(Ok((schema, columns))) if columns_match_wire_paths(&columns) => (schema, columns),
+            Some(Err(error)) if !matches!(error, Error::Schema { .. }) => return Err(error),
+            _ => {
+                // A cached schema can miss a new column or resolve it to a different
+                // column by case. Keep the original selector and use the list response
+                // version as a lower bound for latest reads.
+                let mut schema_snapshot = read_snapshot;
+                if schema_snapshot.version.is_none() {
+                    schema_snapshot.freshness.min_read_version = schema_snapshot
+                        .freshness
+                        .min_read_version
+                        .max(list_read_version);
+                }
+                let schema = self.describe_schema_read_snapshot(schema_snapshot).await?;
+                let columns = resolve_columns(&schema)?;
+                (schema, columns)
+            }
+        };
+
+        let mut futures = Vec::with_capacity(response.indexes.len());
+        for (entry, columns) in response.indexes.into_iter().zip(columns) {
             let future = async move {
                 if let Some(index_type) = entry.index_type {
                     // Enriched response: all fields available, no stats call needed.
@@ -2836,6 +3213,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             version,
             schema,
             location,
+            ..
         } = description;
         let schema = schema_from_description(schema)?;
         let snapshot = self.with_branch(self.branch.clone());
@@ -2854,6 +3232,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             version,
             schema,
             location,
+            ..
         } = description;
         let schema = schema_from_description(schema)?;
         let snapshot = self.with_branch(self.branch.clone());
@@ -2952,13 +3331,6 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
     }
 
     async fn list_versions(&self) -> Result<Vec<Version>> {
-        let request = self.apply_branch_query(
-            self.client
-                .post(&format!("/v1/table/{}/version/list/", self.identifier)),
-        );
-        let (request_id, response) = self.send(request, true).await?;
-        let response = self.check_table_response(&request_id, response).await?;
-
         // Servers report the creation time either as an RFC 3339 `timestamp`
         // (direct-table path) or as `timestamp_millis` in milliseconds since
         // epoch (namespace-backed path), and may omit `metadata`.
@@ -2975,23 +3347,30 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         #[derive(Deserialize)]
         struct ListVersionsResponse {
             versions: Vec<VersionEntry>,
+            page_token: Option<String>,
         }
 
-        let body = response.text().await.err_to_http(request_id.clone())?;
-        let body: ListVersionsResponse =
-            serde_json::from_str(&body).map_err(|err| Error::Http {
-                source: format!(
-                    "Failed to parse list_versions response: {}, body: {}",
-                    err, body
-                )
-                .into(),
-                request_id: request_id.clone(),
-                status_code: None,
-            })?;
+        let path = format!("/v1/table/{}/version/list/", self.identifier);
+        let mut versions = Vec::new();
+        let mut page_token: Option<String> = None;
+        let mut seen_tokens = HashSet::new();
+        loop {
+            let mut request = self.apply_branch_query(self.client.post(&path));
+            if let Some(token) = &page_token {
+                request = request.query(&[("page_token", token)]);
+            }
+            let (request_id, response) = self.send(request, true).await?;
+            let response = self.check_table_response(&request_id, response).await?;
+            let body = response.text().await.err_to_http(request_id.clone())?;
+            let page: ListVersionsResponse =
+                serde_json::from_str(&body).map_err(|err| Error::Http {
+                    source: format!("Failed to parse list_versions response: {err}, body: {body}")
+                        .into(),
+                    request_id: request_id.clone(),
+                    status_code: None,
+                })?;
 
-        body.versions
-            .into_iter()
-            .map(|entry| {
+            for entry in page.versions {
                 let timestamp = entry
                     .timestamp
                     .or_else(|| {
@@ -3009,14 +3388,26 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
                         request_id: request_id.clone(),
                         status_code: None,
                     })?;
-                Ok(Version {
+                versions.push(Version {
                     version: entry.version,
                     timestamp,
                     metadata: entry.metadata,
                     manifest_size: entry.manifest_size,
-                })
-            })
-            .collect()
+                });
+            }
+
+            let Some(next) = page.page_token.filter(|token| !token.is_empty()) else {
+                return Ok(versions);
+            };
+            if !seen_tokens.insert(next.clone()) {
+                return Err(Error::Http {
+                    source: "list_versions response repeated a page_token".into(),
+                    request_id,
+                    status_code: None,
+                });
+            }
+            page_token = Some(next);
+        }
     }
 
     async fn schema(&self) -> Result<SchemaRef> {
@@ -3032,6 +3423,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             let branch = self.branch.clone();
             let freshness = self.freshness.clone();
             let blob_ranges_supported = self.blob_ranges_supported.clone();
+            let blob_locations_supported = self.blob_locations_supported.clone();
 
             match self
                 .schema_cache
@@ -3044,6 +3436,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
                         branch,
                         freshness,
                         blob_ranges_supported,
+                        blob_locations_supported,
                     )
                     .await
                 })
@@ -3345,6 +3738,78 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             status_code: None,
         })
     }
+    async fn begin_staged_write(&self, mode: AddDataMode) -> Result<StagedWriteId> {
+        self.check_staged_write_available().await?;
+        let upload = self.create_multipart_write(None).await?;
+        let upload = uuid::Uuid::parse_str(&upload).map_err(|error| Error::Runtime {
+            message: format!("invalid upload ID returned by LanceDB Enterprise: {error}"),
+        })?;
+        Ok(StagedWriteId {
+            upload,
+            mode,
+            enterprise_scope: Some(self.staged_write_scope()),
+        })
+    }
+
+    async fn open_staged_write(&self, id: &StagedWriteId) -> Result<()> {
+        self.check_staged_write_available().await?;
+        id.validate_scope(Some(self.staged_write_scope()))
+    }
+
+    async fn staged_write_schema(&self, id: &StagedWriteId) -> Result<SchemaRef> {
+        self.open_staged_write(id).await?;
+        self.schema().await
+    }
+
+    async fn stage_add(
+        &self,
+        id: &StagedWriteId,
+        add: AddDataBuilder,
+        key: uuid::Uuid,
+    ) -> Result<()> {
+        self.open_staged_write(id).await?;
+        if add.data.num_rows() == Some(0) {
+            return Ok(());
+        }
+        let table_schema = self.schema().await?;
+        crate::table::computed_columns::ensure_supported_function_metadata(&table_schema)?;
+        let table_def = TableDefinition::try_from_rich_schema(table_schema.clone())?;
+        let output = add.into_plan(&table_schema, &table_def)?;
+        let result = self.send_staged_parts(id.upload, output, key).await;
+        if let Err(error) = &result {
+            self.handle_error_invalidation(error);
+        }
+        result
+    }
+
+    async fn commit_staged_write(&self, id: &StagedWriteId) -> Result<AddResult> {
+        self.open_staged_write(id).await?;
+        let upload_id = id.upload.to_string();
+        let freshness = self.snapshot_freshness_headers();
+        // Completion is sent once. In particular, a timeout or 5xx can occur
+        // after the manifest was published. Only the caller can reconcile it.
+        let result = self
+            .complete_multipart_write(&upload_id)
+            .await
+            .map_err(|error| multipart_outcome_error(&upload_id, error));
+        if matches!(id.mode, AddDataMode::Overwrite)
+            && (result.is_ok()
+                || matches!(&result, Err(Error::Http { source, .. })
+                    if source.downcast_ref::<UnknownWriteOutcome>().is_some()))
+        {
+            self.invalidate_schema_cache();
+        }
+        let result = result?;
+        self.track_write_version(freshness, result.version);
+        Ok(result)
+    }
+
+    async fn abort_staged_write(&self, id: &StagedWriteId) -> Result<()> {
+        self.open_staged_write(id).await?;
+        self.abort_multipart_write(&id.upload.to_string(), None)
+            .await
+    }
+
     async fn add(&self, mut add: AddDataBuilder) -> Result<AddResult> {
         self.check_mutable().await?;
         ensure_remote_add_supports_write_params(add.write_options.lance_write_params.as_ref())?;
@@ -3432,7 +3897,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
                 .await;
         }
 
-        let streams = self.execute_query(query, &options).await?;
+        let (streams, _) = self.execute_query(query, &options).await?;
         if streams.len() == 1 {
             let stream = streams.into_iter().next().unwrap();
             Ok(Arc::new(OneShotExec::new(stream)))
@@ -3470,24 +3935,31 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             return Ok(DatasetRecordBatchStream::new(inner));
         }
 
-        let streams = self.execute_query(query, &options).await?;
-
-        if streams.len() == 1 {
-            Ok(DatasetRecordBatchStream::new(
-                streams.into_iter().next().unwrap(),
-            ))
+        let (streams, deadline) = self.execute_query(query, &options).await?;
+        let stream = if streams.len() == 1 {
+            streams.into_iter().next().unwrap()
         } else {
             let stream_execs = streams
                 .into_iter()
                 .map(|stream| Arc::new(OneShotExec::new(stream)) as Arc<dyn ExecutionPlan>)
                 .collect();
             let plan = create_multi_vector_plan(stream_execs)?;
+            execute_plan(plan, Default::default())?
+        };
 
-            Ok(DatasetRecordBatchStream::new(execute_plan(
-                plan,
-                Default::default(),
-            )?))
+        if options.use_server_batch_length || options.max_batch_length == 0 {
+            return Ok(DatasetRecordBatchStream::new(stream));
         }
+
+        // A multi-vector plan can coalesce batches, so cap the final output.
+        let stream = MaxBatchLengthStream::new_boxed(stream, options.max_batch_length as usize);
+        // Keep the original deadline when the consumer reads buffered slices.
+        let stream: SendableRecordBatchStream = if let Some((deadline, timeout)) = deadline {
+            Box::pin(TimeoutStream::with_deadline(stream, timeout, deadline))
+        } else {
+            stream
+        };
+        Ok(DatasetRecordBatchStream::new(stream))
     }
 
     async fn blob_columns(&self) -> Result<Vec<String>> {
@@ -3512,6 +3984,14 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         row_ids: &[u64],
     ) -> Result<Vec<Option<BlobFile>>> {
         self.fetch_blob_files_impl(column, row_ids).await
+    }
+
+    async fn take_blob_files(
+        &self,
+        column: &str,
+        offsets: &[u64],
+    ) -> Result<Vec<Option<BlobFile>>> {
+        self.take_blob_files_impl(column, offsets).await
     }
 
     async fn open_blob_file(&self, descriptor: &crate::blob::BlobDescriptor) -> Result<BlobFile> {
@@ -3736,7 +4216,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
     async fn merge_insert(
         &self,
         mut params: MergeInsertBuilder,
-        new_data: Box<dyn RecordBatchReader + Send>,
+        mut new_data: Box<dyn Scannable>,
     ) -> Result<MergeResult> {
         params.canonicalize_filters()?;
         self.check_mutable().await?;
@@ -3759,8 +4239,8 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         // loop can re-execute the plan (and re-stream the body) on each retry.
         // This mirrors the old `send_streaming(with_retry=true)` path, which
         // likewise buffered the reader to support retries.
-        let schema = RecordBatchReader::schema(new_data.as_ref());
-        let mut batches = new_data.collect::<std::result::Result<Vec<_>, _>>()?;
+        let schema = new_data.schema();
+        let mut batches = new_data.scan_as_stream().try_collect::<Vec<_>>().await?;
         // An empty reader still carries a schema. Keep it in an empty batch so
         // the buffered source remains scannable and can be replayed on retries.
         if batches.is_empty() {
@@ -4077,22 +4557,19 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         // Resolve the tag without attaching freshness headers; a stale
         // `min_version` from a previous write should not ride along on an
         // explicit time-travel request.
-        let request = self
-            .client
-            .post(&format!("/v1/table/{}/tags/version/", self.identifier));
-        let version = self
-            .resolve_tag_version_with_request(tag, request, false)
-            .await?;
+        let (branch, version) = self.resolve_tag_ref(tag).await?;
+        if branch != self.branch {
+            return Err(Error::InvalidInput {
+                message: format!(
+                    "Tag '{tag}' belongs to branch '{}', but this table handle is scoped to branch '{}'. Check out the tag's branch first.",
+                    branch.as_deref().unwrap_or("main"),
+                    self.branch.as_deref().unwrap_or("main"),
+                ),
+            });
+        }
 
-        let mut write_guard = self.version.write().await;
-        // Commit the selector and its freshness mode while holding the selector
-        // write lock, with no cancellation point between the two updates.
-        self.reset_freshness(None, true);
-        *write_guard = Some(version);
-        self.invalidate_schema_cache();
-        drop(write_guard);
-
-        Ok(())
+        // Validate the version before pinning the handle.
+        self.checkout(version).await
     }
     /// Only `OptimizeAction::Compact` with supported `options` and no custom
     /// `remap_options` is supported remotely: it submits a durable
@@ -4193,6 +4670,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
                 query: statement,
                 default_namespace_path: self.namespace.clone(),
                 parameters: None,
+                options: Default::default(),
             })
             .await
             .map_err(cleanup::map_error)?;
@@ -4217,24 +4695,15 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
                 message: "manual cleanup requires a Flight SQL endpoint and SQL VACUUM support"
                     .into(),
             })?;
-        let query = client
+        let submission = client
             .execute(crate::database::ExecuteQueryRequest {
                 query: statement,
                 default_namespace_path: self.namespace.clone(),
                 parameters: None,
+                options: Default::default(),
             })
-            .await
-            .map_err(cleanup::map_error)?;
-        let mut reader = query.reader().await.map_err(cleanup::map_error)?;
-        let mut batches = Vec::new();
-        while let Some(batch) = reader.try_next().await.map_err(cleanup::map_error)? {
-            batches.push(batch);
-        }
-        let job_id = cleanup::receipt(&batches)?;
-        Ok(Job::new_typed(Box::new(RemoteJob::new(
-            self.client.clone(),
-            job_id,
-        ))))
+            .await;
+        JobReceipt::Cleanup.accept(submission, &self.client).await
     }
 
     async fn compact_async(
@@ -4249,28 +4718,15 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             .ok_or_else(|| Error::NotSupported {
                 message: "compaction jobs require a Flight SQL endpoint".into(),
             })?;
-        let query = client
+        let submission = client
             .execute(crate::database::ExecuteQueryRequest {
                 query: statement,
                 default_namespace_path: self.namespace.clone(),
                 parameters: None,
+                options: Default::default(),
             })
-            .await
-            .map_err(optimize::map_optimize_error)?;
-        let mut reader = query.reader().await.map_err(optimize::map_optimize_error)?;
-        let mut batches = Vec::new();
-        while let Some(batch) = reader
-            .try_next()
-            .await
-            .map_err(optimize::map_optimize_error)?
-        {
-            batches.push(batch);
-        }
-        let job_id = optimize::receipt(&batches)?;
-        Ok(Job::new_typed(Box::new(RemoteJob::new(
-            self.client.clone(),
-            job_id,
-        ))))
+            .await;
+        JobReceipt::Compact.accept(submission, &self.client).await
     }
 
     async fn add_columns(
@@ -4418,64 +4874,24 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             application,
             output_name,
         )?;
-        let new_columns = plan
-            .outputs
-            .iter()
-            .map(|output| {
-                serde_json::json!({
-                    "name": output.output_name,
-                    "all_null": true,
-                })
-            })
-            .collect::<Vec<_>>();
-        let mut body = serde_json::json!({
-            "new_columns": new_columns,
-            "auto_refresh_enabled": options.auto_refresh_enabled,
-            "function": {
-                "application": plan.application,
-                "binding_metadata_version": plan.binding_metadata_version,
-                "input_bindings": plan.input_bindings,
-                "input_schema": plan.input_schema,
-                "output_schema": plan.output_schema,
-                "outputs": plan.outputs,
-            },
-        });
-        if let Some(interval) = options.auto_refresh_interval_seconds {
-            body["auto_refresh_interval_seconds"] = serde_json::json!(interval);
-        }
-        if let Some(budget) = options.auto_refresh_resource_budget {
-            body["auto_refresh_resource_budget"] = serde_json::json!(budget);
-        }
-        self.apply_branch_body(&mut body);
-        let request = self
-            .client
-            .post(&format!("/v1/table/{}/add_columns/", self.identifier))
-            .json(&body);
-        let freshness_request = self.snapshot_freshness_headers();
-        let (request_id, response) = self
-            .send_with_freshness(request, true, freshness_request)
-            .await?;
-        // A Function declaration can return 404 for the Function rather than the table.
-        let response = self
-            .client
-            .check_response(&request_id, response)
-            .await
-            .inspect_err(|error| self.handle_error_invalidation(error))?;
-        let body = response.text().await.err_to_http(request_id.clone())?;
+        self.submit_function_declarations(vec![plan], options).await
+    }
 
-        if body.trim().is_empty() {
-            return Ok(AddColumnsResult { version: 0 });
+    async fn add_function_bindings(
+        &self,
+        bindings: &[(crate::function::FunctionApplication, Option<String>)],
+        options: crate::table::computed_columns::ComputedColumnOptions,
+    ) -> Result<AddColumnsResult> {
+        self.check_mutable().await?;
+        let description = self.describe().await?;
+        if !description.batch_function_declaration {
+            return Err(Error::NotSupported {
+                message: "This LanceDB Enterprise server does not support declaring multiple Function bindings in one call".into(),
+            });
         }
-
-        let result: AddColumnsResult = serde_json::from_str(&body).map_err(|e| Error::Http {
-            source: format!("Failed to parse add Function columns response: {e}").into(),
-            request_id,
-            status_code: None,
-        })?;
-
-        self.invalidate_schema_cache();
-        self.track_write_version(freshness_request, result.version);
-        Ok(result)
+        let schema = schema_from_description(description.schema)?;
+        let plans = crate::table::computed_columns::plan_function_bindings(&schema, bindings)?;
+        self.submit_function_declarations(plans, options).await
     }
 
     async fn refresh_column(&self, _column: &str) -> Result<RefreshColumnResult> {
@@ -4510,37 +4926,16 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             message: format!("failed to serialize refresh options: {e}"),
         })?;
         body["column"] = serde_json::json!(column);
-        self.apply_branch_body(&mut body);
-        let request = self
-            .client
-            .post(&format!("/v1/table/{}/backfill_column", self.identifier))
-            .json(&body);
-        let (request_id, response) = self.send(request, true).await?;
-        // Preserve dependency errors: a deleted bound Function also returns 404.
-        let response = self
-            .client
-            .check_response(&request_id, response)
+        self.submit_refresh("backfill_column", body).await
+    }
+
+    async fn resume_refresh(
+        &self,
+        job_id: &str,
+    ) -> Result<Job<crate::function::RefreshColumnResult>> {
+        self.check_mutable().await?;
+        self.submit_refresh("resume_refresh", serde_json::json!({ "job_id": job_id }))
             .await
-            .inspect_err(|error| self.handle_error_invalidation(error))?;
-        let body = response.text().await.err_to_http(request_id.clone())?;
-
-        #[derive(serde::Deserialize)]
-        struct BackfillResponse {
-            job_id: String,
-        }
-        let response: BackfillResponse = serde_json::from_str(&body).map_err(|e| Error::Http {
-            source: format!("Failed to parse backfill_column response: {}", e).into(),
-            request_id,
-            status_code: None,
-        })?;
-
-        Ok(Job::new_typed(Box::new(FreshnessJob {
-            inner: RemoteJob::new(self.client.clone(), response.job_id),
-            freshness: self.freshness.clone(),
-            version: self.version.clone(),
-            tracked_result: TrackedJobResult::RefreshColumn,
-            freshness_request: self.snapshot_freshness_headers(),
-        })))
     }
 
     async fn function_errors(
@@ -4550,8 +4945,9 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         if request.history {
             self.require_function_failure_workflow().await?;
         }
+        let paged = request.page_token.is_some();
         let mut body = serde_json::json!({});
-        if request.history {
+        if request.history || paged {
             body["history"] = serde_json::json!(true);
         }
         if let Some(job_id) = &request.job_id {
@@ -4563,6 +4959,9 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         if let Some(limit) = request.limit {
             body["limit"] = serde_json::json!(limit);
         }
+        if let Some(token) = &request.page_token {
+            body["page_token"] = serde_json::json!(token);
+        }
         self.apply_branch_body(&mut body);
         let request = self
             .client
@@ -4571,11 +4970,16 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         let (request_id, response) = self.send(request, true).await?;
         let response = self.check_table_response(&request_id, response).await?;
         let body = response.text().await.err_to_http(request_id.clone())?;
-        serde_json::from_str(&body).map_err(|e| Error::Http {
-            source: format!("Failed to parse errors response: {}", e).into(),
-            request_id,
-            status_code: None,
-        })
+        let errors: crate::function::FunctionErrors =
+            serde_json::from_str(&body).map_err(|e| Error::Http {
+                source: format!("Failed to parse errors response: {}", e).into(),
+                request_id,
+                status_code: None,
+            })?;
+        if paged && errors.truncated && errors.page_token.is_none() {
+            return Err(Error::NotSupported {message: "server truncated Function errors without a page token; paged errors require server support".to_string()});
+        }
+        Ok(errors)
     }
 
     async fn quarantine_function_errors(
@@ -4829,10 +5233,15 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             .send_with_freshness(request, true, read_snapshot.freshness)
             .await?;
         let response = self.check_table_response(&request_id, response).await?;
+        let list_read_version = response
+            .headers()
+            .get(&VERSION_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|version| *version > 0);
         let body = response.text().await.err_to_http(request_id.clone())?;
-        let schema = self.schema_read_snapshot(read_snapshot).await?;
 
-        self.parse_index_list_response(&body, &request_id, &schema, read_snapshot)
+        self.parse_index_list_response(&body, &request_id, read_snapshot, list_read_version)
             .await
     }
 
@@ -4842,7 +5251,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
     }
 
     async fn drop_index(&self, index_name: &str) -> Result<()> {
-        let encoded_name = urlencoding::encode(index_name);
+        let encoded_name = encode_index_name(index_name)?;
         let request = self.apply_branch_query(self.client.post(&format!(
             "/v1/table/{}/index/{encoded_name}/drop/",
             self.identifier
@@ -4858,7 +5267,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
     }
 
     async fn prewarm_index(&self, index_name: &str) -> Result<()> {
-        let encoded_name = urlencoding::encode(index_name);
+        let encoded_name = encode_index_name(index_name)?;
         let request = self.apply_branch_query(self.client.post(&format!(
             "/v1/table/{}/index/{encoded_name}/prewarm/",
             self.identifier
@@ -4900,25 +5309,15 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
                 message: "data prewarm requires a Flight SQL endpoint and SQL PREWARM support"
                     .into(),
             })?;
-        let query = client
+        let submission = client
             .execute_prewarm(crate::database::ExecuteQueryRequest {
                 query: statement,
                 default_namespace_path: self.namespace.clone(),
                 parameters: options.parameters,
+                options: Default::default(),
             })
-            .await
-            .map_err(prewarm::map_error)?;
-        let mut reader = query.reader().await.map_err(prewarm::map_error)?;
-        let mut batches = Vec::new();
-        while let Some(batch) = reader.try_next().await.map_err(prewarm::map_error)? {
-            batches.push(batch);
-        }
-        let (job_id, _table_version) = prewarm::receipt(&batches)?;
-        // Construct lazily: submission must not require an HTTP status round trip.
-        Ok(Job::new_typed(Box::new(RemoteJob::new(
-            self.client.clone(),
-            job_id,
-        ))))
+            .await;
+        JobReceipt::Prewarm.accept(submission, &self.client).await
     }
 
     async fn explain_prewarm_data(
@@ -4944,6 +5343,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
                 query: statement,
                 default_namespace_path: self.namespace.clone(),
                 parameters: options.parameters,
+                options: Default::default(),
             })
             .await
             .map_err(prewarm::map_explain_error)?;
@@ -5483,7 +5883,13 @@ mod tests {
             ),
             Field::new(
                 "payload",
-                DataType::Struct(vec![Field::new("text", DataType::Utf8, false)].into()),
+                DataType::Struct(
+                    vec![
+                        Field::new("text", DataType::Utf8, false),
+                        Field::new("bytes", DataType::Binary, false),
+                    ]
+                    .into(),
+                ),
                 false,
             ),
             Field::new(
@@ -6389,7 +6795,11 @@ mod tests {
 
         let mut merge = table.merge_insert(&["some_col"]);
         merge.when_matched_update_all(Some(r#"target."A" > 0"#.into()));
-        let result = table.base_table().merge_insert(merge, data).await.unwrap();
+        let result = table
+            .base_table()
+            .merge_insert(merge, Box::new(RecordBatchReaderScannable::new(data)))
+            .await
+            .unwrap();
 
         assert_eq!(result.version, if old_server { 0 } else { 43 });
         if !old_server {
@@ -6615,7 +7025,11 @@ mod tests {
         let mut merge = table.merge_insert(&["shard_key", "id"]);
         merge.when_matched_update_all(None);
         merge.when_not_matched_insert_all();
-        let result = table.base_table().merge_insert(merge, data).await.unwrap();
+        let result = table
+            .base_table()
+            .merge_insert(merge, Box::new(RecordBatchReaderScannable::new(data)))
+            .await
+            .unwrap();
 
         assert_eq!(result.num_inserted_rows, 3);
     }
@@ -6639,7 +7053,7 @@ mod tests {
         let merge = table.merge_insert(&["id", "id"]);
         let err = table
             .base_table()
-            .merge_insert(merge, data)
+            .merge_insert(merge, Box::new(RecordBatchReaderScannable::new(data)))
             .await
             .unwrap_err();
         assert!(
@@ -8225,6 +8639,41 @@ mod tests {
             .unwrap();
     }
 
+    #[rstest]
+    #[tokio::test]
+    async fn test_ranked_result_order_on_wire(
+        #[values(false, true)] fts: bool,
+        #[values(false, true)] ordered: bool,
+        #[values(0, 1)] offset: usize,
+    ) {
+        let table = Table::new_with_handler("my_table", move |request| {
+            let body: serde_json::Value =
+                serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+            let expected = (!ordered && offset == 0).then_some(serde_json::Value::Bool(false));
+            assert_eq!(body.get("ordered"), expected.as_ref());
+            let data = RecordBatch::new_empty(Arc::new(Schema::new(vec![Field::new(
+                "id",
+                DataType::Int32,
+                false,
+            )])));
+            http::Response::builder()
+                .status(200)
+                .header(CONTENT_TYPE, ARROW_FILE_CONTENT_TYPE)
+                .body(write_ipc_file(&data))
+                .unwrap()
+        });
+        let query = table.query().ordered_results(ordered).offset(offset);
+        let stream = if fts {
+            query
+                .full_text_search(FullTextSearchQuery::new("dog".into()))
+                .execute()
+                .await
+        } else {
+            query.nearest_to(vec![1.0, 2.0]).unwrap().execute().await
+        };
+        stream.unwrap().try_collect::<Vec<_>>().await.unwrap();
+    }
+
     #[tokio::test]
     async fn test_query_fts_default_values() {
         let expected_data = RecordBatch::try_new(
@@ -8360,6 +8809,112 @@ mod tests {
             .search_effort(effort);
         assert!(matches!(result, Err(Error::InvalidInput { message })
             if message.contains("search_effort must be finite and in [0, 1]")));
+    }
+
+    #[rstest]
+    #[case(-1)]
+    #[case(0)]
+    #[case(1)]
+    #[case(4)]
+    #[tokio::test]
+    async fn test_explicit_query_parallelism_is_unsupported_on_enterprise(
+        #[case] parallelism: i32,
+    ) {
+        let table =
+            Table::new_with_handler::<&str>("my_table", |_| panic!("unsupported query sent"));
+        let error = table
+            .query()
+            .nearest_to(vec![0.1, 0.2])
+            .unwrap()
+            .query_parallelism(parallelism)
+            .unwrap()
+            .execute()
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(error, Error::NotSupported { message } if message.contains("query_parallelism"))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_query_parallelism_with_reranking_is_rejected_before_enterprise_schema_lookup() {
+        let table = Table::new_with_handler_version::<&str>(
+            "my_table",
+            semver::Version::new(0, 2, 0),
+            |request| {
+                panic!(
+                    "unsupported query sent a request to {}",
+                    request.url().path()
+                )
+            },
+        );
+        let query = table
+            .query()
+            .nearest_to(vec![0.1, 0.2])
+            .unwrap()
+            .add_query_vector(vec![0.3, 0.4])
+            .unwrap()
+            .query_parallelism(1)
+            .unwrap()
+            .rerank(Arc::new(crate::rerankers::rrf::RRFReranker::default()));
+        let error = query.execute().await.err().unwrap();
+        assert!(
+            matches!(error, Error::NotSupported { message } if message.contains("query_parallelism"))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_unset_query_parallelism_on_enterprise() {
+        let table = Table::new_with_handler("my_table", |request| {
+            assert!(
+                request_body_json(&request)
+                    .get("query_parallelism")
+                    .is_none()
+            );
+            let batch = RecordBatch::try_new(
+                Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)])),
+                vec![Arc::new(Int32Array::from(vec![1]))],
+            )
+            .unwrap();
+            http::Response::builder()
+                .status(200)
+                .header(CONTENT_TYPE, ARROW_FILE_CONTENT_TYPE)
+                .body(write_ipc_file(&batch))
+                .unwrap()
+        });
+        let batches: Vec<_> = table
+            .query()
+            .nearest_to(vec![0.1, 0.2])
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches[0].num_rows(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_query_parallelism_invalid_request_never_reaches_remote() {
+        let table = Table::new_with_handler::<&str>("my_table", |_| panic!("invalid request sent"));
+        let mut request = table
+            .query()
+            .nearest_to(vec![0.1, 0.2])
+            .unwrap()
+            .into_request();
+        request.query_parallelism = Some(-2);
+        let error = table
+            .base_table()
+            .create_plan(&AnyQuery::VectorQuery(request), Default::default())
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("query_parallelism must be >= -1")
+        );
     }
 
     #[tokio::test]
@@ -8940,6 +9495,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_query_combined_fields_requires_structured_fts() {
+        use lance_index::scalar::inverted::query::{
+            BooleanQuery, BoostQuery, CombinedFieldsQuery, Occur,
+        };
+
+        let table = Table::new_with_handler_version::<&str>(
+            "my_table",
+            semver::Version::new(0, 2, 0),
+            |request| {
+                panic!(
+                    "unexpected legacy FTS request: {:?}",
+                    request_body_json(&request)
+                )
+            },
+        );
+        let combined: FtsQuery =
+            CombinedFieldsQuery::try_new("hello world".into(), vec!["title".into(), "text".into()])
+                .unwrap()
+                .into();
+        let term: FtsQuery = MatchQuery::new("hello".into())
+            .with_column(Some("title".into()))
+            .into();
+        let boosted = BoostQuery::new(term.clone(), combined.clone(), None).into();
+        for query in [
+            combined.clone(),
+            BooleanQuery::new(vec![(Occur::Must, combined.clone())]).into(),
+            BooleanQuery::new(vec![(Occur::Should, combined.clone())]).into(),
+            BooleanQuery::new(vec![(Occur::MustNot, boosted)]).into(),
+            BoostQuery::new(combined, term, None).into(),
+        ] {
+            let result = table
+                .query()
+                .full_text_search(FullTextSearchQuery::new_query(query))
+                .execute()
+                .await;
+            assert!(matches!(result, Err(Error::NotSupported { message })
+                if message.contains("CombinedFields") && message.contains("0.3.0")));
+        }
+    }
+
+    #[tokio::test]
     async fn test_query_combined_fields_uses_structured_fts() {
         use lance_index::scalar::inverted::query::CombinedFieldsQuery;
 
@@ -8953,8 +9549,8 @@ mod tests {
                         "combined_fields": {
                             "query": "hello world",
                             "columns": ["title", "text"],
-                            "boost": [1.0, 1.0],
-                            "operator": "Or"
+                            "boost": [2.0, 1.0],
+                            "operator": "And"
                         }
                     })
                 );
@@ -8979,6 +9575,9 @@ mod tests {
                     vec!["title".into(), "text".into()],
                 )
                 .unwrap()
+                .try_with_boosts(vec![2.0, 1.0])
+                .unwrap()
+                .with_operator(Operator::And)
                 .into(),
             ))
             .execute()
@@ -9123,6 +9722,28 @@ mod tests {
         // We don't guarantee order.
         assert!(query_index.values().contains(&0));
         assert!(query_index.values().contains(&1));
+    }
+
+    #[rstest::rstest]
+    #[case::execute(false)]
+    #[case::execute_async(true)]
+    #[tokio::test]
+    async fn test_create_index_progress_not_supported(#[case] background: bool) {
+        let table = Table::new_with_handler("my_table", |_| -> http::Response<String> {
+            panic!("unsupported index progress callbacks must not send requests to the server");
+        });
+        let builder = table
+            .create_index(&["vector"], Index::Auto)
+            .progress(Arc::new(lance::index::NoopIndexBuildProgress));
+        let result = if background {
+            builder.execute_async().await.map(|_| ())
+        } else {
+            builder.execute().await
+        };
+        assert_not_supported_error(
+            result.unwrap_err(),
+            "IndexBuilder::progress is only supported for LanceDB Embedded tables. For LanceDB Enterprise, use execute_async() and Job::wait_with_progress().",
+        );
     }
 
     #[tokio::test]
@@ -9443,7 +10064,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_create_index_forwards_replace_false_on_existing_route() {
+    async fn test_create_index_forwards_name_and_replace_false_on_existing_route() {
         let table = Table::new_with_handler("my_table", move |request| {
             assert_eq!(request.method(), "POST");
             match request.url().path() {
@@ -9458,6 +10079,7 @@ mod tests {
                     let body = request.body().unwrap().as_bytes().unwrap();
                     let body: serde_json::Value = serde_json::from_slice(body).unwrap();
                     assert_eq!(body["replace"], json!(false));
+                    assert_eq!(body["name"], json!("a_idx-1..v2"));
 
                     http::Response::builder()
                         .status(200)
@@ -9471,9 +10093,107 @@ mod tests {
         table
             .create_index(&["a"], Index::BTree(Default::default()))
             .replace(false)
+            .name("a_idx-1..v2".to_string())
             .execute()
             .await
             .unwrap();
+    }
+
+    /// Generic index requests use `PLUGIN` and a separate `plugin_type`. Params
+    /// stay nested so they cannot replace routing fields or request metadata.
+    #[tokio::test]
+    async fn test_create_plugin_index_nests_params() {
+        use crate::index::scalar::PluginIndexBuilder;
+
+        let colliding_params = json!({
+            "column": "not_a",
+            "name": "not_my_index",
+            "replace": true,
+            "index_type": "BTREE",
+            "plugin_type": "ZONEMAP",
+            "branch": "not_my_branch",
+            "keys": ["label", "confidence"],
+        });
+        let cases = [
+            (
+                PluginIndexBuilder::new(" ZoneMap ").unwrap(),
+                None,
+                true,
+                json!({"column": "a", "index_type": "PLUGIN", "plugin_type": "ZONEMAP"}),
+            ),
+            (
+                PluginIndexBuilder::new("BloomFilter")
+                    .unwrap()
+                    .params(json!({"number_of_items": 4096}))
+                    .unwrap(),
+                None,
+                true,
+                json!({
+                    "column": "a",
+                    "index_type": "PLUGIN",
+                    "plugin_type": "BLOOMFILTER",
+                    "params": {"number_of_items": 4096},
+                }),
+            ),
+            (
+                PluginIndexBuilder::new("listelement")
+                    .unwrap()
+                    .params(colliding_params.clone())
+                    .unwrap(),
+                Some("my_index"),
+                false,
+                json!({
+                    "column": "a",
+                    "index_type": "PLUGIN",
+                    "plugin_type": "LISTELEMENT",
+                    "name": "my_index",
+                    "replace": false,
+                    "params": colliding_params,
+                }),
+            ),
+            (
+                PluginIndexBuilder::new("zonemap")
+                    .unwrap()
+                    .params(json!({}))
+                    .unwrap(),
+                None,
+                true,
+                json!({"column": "a", "index_type": "PLUGIN", "plugin_type": "ZONEMAP", "params": {}}),
+            ),
+        ];
+
+        for (plugin, name, replace, expected_body) in cases {
+            let table = Table::new_with_handler("my_table", move |request| {
+                assert_eq!(request.method(), "POST");
+                match request.url().path() {
+                    "/v1/table/my_table/describe/" => {
+                        let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+                        http::Response::builder()
+                            .status(200)
+                            .body(describe_response(&schema))
+                            .unwrap()
+                    }
+                    "/v1/table/my_table/create_index/" => {
+                        let body = request.body().unwrap().as_bytes().unwrap();
+                        let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+                        assert_eq!(body, expected_body);
+                        http::Response::builder()
+                            .status(200)
+                            .body("{}".to_string())
+                            .unwrap()
+                    }
+                    path => panic!("Unexpected path: {}", path),
+                }
+            });
+
+            let mut builder = table
+                .create_index(&["a"], Index::Plugin(plugin))
+                .replace(replace);
+            if let Some(name) = name {
+                builder = builder.name(name.to_string());
+            }
+            builder.execute().await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -9879,6 +10599,10 @@ mod tests {
                 "index_type": "IVF_PQ",
                 "metric_type": "l2",
             }),
+            json!({
+                "column": "payload.bytes",
+                "index_type": "BTREE",
+            }),
             {
                 let mut body = serde_json::to_value(InvertedIndexParams::default()).unwrap();
                 body["column"] = "payload.text".into();
@@ -9965,6 +10689,11 @@ mod tests {
             .unwrap();
         table
             .create_index(&["Image.Embedding"], Index::Auto)
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["Payload.Bytes"], Index::Auto)
             .execute()
             .await
             .unwrap();
@@ -10126,6 +10855,99 @@ mod tests {
             },
         ];
         assert_eq!(indices, expected);
+    }
+
+    #[rstest]
+    #[case::legacy(false)]
+    #[case::enriched(true)]
+    #[tokio::test]
+    async fn test_list_indices_with_stale_schema(
+        #[case] enriched: bool,
+        #[values("i", "W")] new_column: &'static str,
+    ) {
+        let old_schema = Schema::new(vec![Field::new("w", DataType::Int32, false)]);
+        let initial_description = describe_response(&old_schema);
+        let new_schema = Schema::new(vec![
+            Field::new("w", DataType::Int32, false),
+            Field::new(new_column, DataType::Int64, true),
+        ]);
+        let updated_description = describe_response(&new_schema);
+        let updated = Arc::new(AtomicBool::new(false));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let table = RemoteTable::new_mock_with_consistency_interval(
+            "my_table".into(),
+            {
+                let updated = updated.clone();
+                let requests = requests.clone();
+                move |request| {
+                    let path = request.url().path();
+                    requests.lock().unwrap().push(path.to_string());
+                    assert!(request.headers().contains_key(MIN_TIMESTAMP_HEADER));
+                    let updated = updated.load(AtomicOrdering::Relaxed);
+                    let mut response = http::Response::builder().status(200);
+                    let body = match path {
+                        "/v1/table/my_table/describe/" => {
+                            assert!(updated, "warm index listing must not describe the table");
+                            let expected_version = if enriched { "3" } else { "1" };
+                            assert_eq!(
+                                request.headers()[MIN_READ_VERSION_HEADER],
+                                expected_version
+                            );
+                            json!({"version": 3, "schema": JsonSchema::try_from(&new_schema).unwrap()})
+                        }
+                        "/v1/table/my_table/index/list/" => {
+                            let index = |name, column| {
+                                let mut entry = json!({"index_name": name, "columns": [column]});
+                                if enriched {
+                                    entry["index_type"] = json!("BTREE");
+                                }
+                                entry
+                            };
+                            let mut indexes = vec![index("w_idx", "`w`")];
+                            if updated {
+                                indexes.push(index("i_idx", new_column));
+                                if enriched {
+                                    response = response.header(VERSION_HEADER, "3");
+                                }
+                            }
+                            json!({"indexes": indexes})
+                        }
+                        "/v1/table/my_table/index/w_idx/stats/"
+                        | "/v1/table/my_table/index/i_idx/stats/"
+                            if !enriched =>
+                        {
+                            json!({"index_type": "BTREE", "num_indexed_rows": 1, "num_unindexed_rows": 0})
+                        }
+                        _ => panic!("unexpected request: {path}"),
+                    };
+                    response.body(body.to_string()).unwrap()
+                }
+            },
+            Some(Duration::ZERO),
+        );
+
+        table.seed_schema(&initial_description);
+        assert_eq!(table.list_indices().await.unwrap()[0].columns, ["w"]);
+        assert_eq!(requests.lock().unwrap().len(), if enriched { 1 } else { 2 });
+
+        updated.store(true, AtomicOrdering::Relaxed);
+        requests.lock().unwrap().clear();
+        let indices = table.list_indices().await.unwrap();
+        assert_eq!(indices.len(), 2);
+        assert_eq!(indices[0].columns, ["w"]);
+        assert_eq!(indices[1].columns, [new_column]);
+        {
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), if enriched { 2 } else { 4 });
+            assert_eq!(requests[1], "/v1/table/my_table/describe/");
+        }
+
+        let fresh = table.with_branch(None);
+        fresh.seed_schema(&updated_description);
+        requests.lock().unwrap().clear();
+        let fresh_indices = fresh.list_indices().await.unwrap();
+        assert_eq!(fresh_indices[1].columns, [new_column]);
+        assert_eq!(requests.lock().unwrap().len(), if enriched { 1 } else { 3 });
     }
 
     #[rstest]
@@ -10761,6 +11583,95 @@ mod tests {
         assert_eq!(versions[1].manifest_size, None);
     }
 
+    #[tokio::test]
+    async fn test_checkout_as_of_paginated_history() {
+        const TOKEN: &str = "page/2+?";
+        let pages = Arc::new(AtomicUsize::new(0));
+        let list_requests = pages.clone();
+        let table = RemoteTable::new_mock(
+            "my_table".into(),
+            move |request| {
+                assert_eq!(request.method(), "POST");
+                let response = match request.url().path() {
+                    "/v1/table/my_table/version/list/" => {
+                        let query: HashMap<_, _> = request.url().query_pairs().collect();
+                        assert_eq!(query.get("branch").map(|v| v.as_ref()), Some("exp"));
+                        let token = query.get("page_token").map(|v| v.as_ref());
+                        match list_requests.fetch_add(1, Ordering::SeqCst) {
+                            0 => {
+                                assert_eq!(token, None);
+                                json!({
+                                    "versions": [{"version": 1, "timestamp_millis": 1000}],
+                                    "page_token": TOKEN
+                                })
+                            }
+                            1 => {
+                                assert_eq!(token, Some(TOKEN));
+                                json!({
+                                    "versions": [{"version": 2, "timestamp_millis": 2000}],
+                                    "page_token": ""
+                                })
+                            }
+                            _ => panic!("unexpected version-list request"),
+                        }
+                    }
+                    "/v1/table/my_table/describe/" => {
+                        let body = request_body_json(&request);
+                        assert_eq!(body["branch"], "exp");
+                        assert_eq!(body["version"], 2);
+                        json!({"version": 2, "schema": {"fields": []}})
+                    }
+                    path => panic!("unexpected path: {path}"),
+                };
+                http::Response::builder()
+                    .status(200)
+                    .body(response.to_string())
+                    .unwrap()
+            },
+            None,
+        )
+        .with_branch(Some("exp".into()));
+
+        let cutoff = DateTime::from_timestamp_millis(2500).unwrap();
+        table.checkout_as_of(cutoff).await.unwrap();
+        assert_eq!(table.version().await.unwrap(), 2);
+        assert_eq!(pages.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_list_versions_rejects_repeated_page_token() {
+        let pages = Arc::new(AtomicUsize::new(0));
+        let list_requests = pages.clone();
+        let table = Table::new_with_handler("my_table", move |request| {
+            assert_eq!(request.url().path(), "/v1/table/my_table/version/list/");
+            let query: HashMap<_, _> = request.url().query_pairs().collect();
+            let token = query.get("page_token").map(|v| v.as_ref());
+            let response = match list_requests.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    assert_eq!(token, None);
+                    json!({
+                        "versions": [{"version": 1, "timestamp_millis": 1000}],
+                        "page_token": "second"
+                    })
+                }
+                1 => {
+                    assert_eq!(token, Some("second"));
+                    json!({"versions": [], "page_token": "third"})
+                }
+                2 => {
+                    assert_eq!(token, Some("third"));
+                    json!({"versions": [], "page_token": "third"})
+                }
+                _ => panic!("requested a page after its token was repeated"),
+            };
+            http::Response::new(response.to_string())
+        });
+
+        let err = table.list_versions().await.unwrap_err();
+        assert!(err.to_string().contains("repeated a page_token"), "{err}");
+        assert_eq!(pages.load(Ordering::SeqCst), 3);
+    }
+
     /// Namespace-backed servers report `timestamp_millis` instead of
     /// `timestamp`, and may omit `metadata` entirely.
     #[tokio::test]
@@ -11252,9 +12163,13 @@ mod tests {
                 .add_columns()
                 .computed("doubled", "x * 2")
                 .computed_options(crate::table::computed_columns::ComputedColumnOptions {
+                    gpu_class: Default::default(),
+                    gpu_count: Default::default(),
                     auto_refresh_enabled: false,
                     auto_refresh_interval_seconds: interval,
-                    auto_refresh_resource_budget: None,
+                    total_cpu_millis: None,
+                    total_memory_bytes: None,
+                    total_gpu_count: None,
                 })
                 .execute()
                 .await
@@ -11335,6 +12250,78 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.version, 8);
+    }
+
+    #[rstest]
+    #[case::supported(Some("1"))]
+    #[case::older_server(None)]
+    #[case::unknown_version(Some("2"))]
+    #[tokio::test]
+    async fn test_declare_function_bindings_in_one_request(
+        #[case] capability: Option<&'static str>,
+    ) {
+        let table = Table::new_with_handler("my_table", move |request| {
+            match request.url().path() {
+                "/v1/table/my_table/describe/" => {
+                    let mut response = http::Response::builder().status(200);
+                    if let Some(value) = capability {
+                        response = response.header("x-lancedb-batch-function-declaration", value);
+                    }
+                    response.body(r#"{"version":1,"schema":{"fields":[{"name":"text","nullable":true,"type":{"type":"string"}}]}}"#).unwrap()
+                }
+                "/v1/table/my_table/add_columns/" => {
+                    assert_eq!(capability, Some("1"));
+                    let body: serde_json::Value =
+                        serde_json::from_slice(request.body().unwrap().as_bytes().unwrap())
+                            .unwrap();
+                    assert!(body.get("function").is_none());
+                    assert_eq!(
+                        body["new_columns"],
+                        serde_json::json!([
+                            {"name":"leaf","all_null":true}, {"name":"root","all_null":true}
+                        ])
+                    );
+                    let functions = body["functions"].as_array().unwrap();
+                    assert_eq!(functions.len(), 2);
+                    for (plan, (input, output, nullable)) in functions
+                        .iter()
+                        .zip([("root", "leaf", false), ("text", "root", true)])
+                    {
+                        assert_eq!(
+                            plan["input_bindings"][0],
+                            serde_json::json!({
+                                "parameter":"x", "field_path":input, "arrow_type":"utf8", "nullable":nullable
+                            })
+                        );
+                        assert_eq!(plan["outputs"][0]["output_name"], output);
+                        assert_eq!(plan["output_schema"]["fields"][0]["name"], output);
+                    }
+                    http::Response::builder()
+                        .status(200)
+                        .body(r#"{"version":2}"#)
+                        .unwrap()
+                }
+                path => panic!("Unexpected path: {path}"),
+            }
+        });
+        let bindings = [("root", "leaf"), ("text", "root")].map(|(input, output)| {
+            let value = serde_json::json!({
+                "function":{"name":"normalize","version":"1","object_id":"fixture","location":"memory:///fixture","manifest_digest":"sha256:7e22f815b6648e14f093a3979a8e5a2082fa773ebe1ec84b135cae7e84d6f8e6"},
+                "inputs":[{"parameter":"x","kind":"column","value":{"path":input}}],
+                "output":{"kind":"scalar","arrow_type":"utf8","nullable":false}
+            });
+            (crate::function::FunctionApplication::from_json(&value.to_string()).unwrap(), Some(output.to_string()))
+        });
+        let result = table
+            .add_columns()
+            .function_bindings(bindings)
+            .execute()
+            .await;
+        if capability == Some("1") {
+            assert_eq!(result.unwrap().version, 2);
+        } else {
+            assert!(matches!(result, Err(crate::Error::NotSupported { .. })));
+        }
     }
 
     #[tokio::test]
@@ -11683,7 +12670,7 @@ mod tests {
         seeded.invalidate_schema_cache();
         assert_eq!(
             seeded
-                .schema_read_snapshot(seeded.snapshot_read_state().await)
+                .describe_schema_read_snapshot(seeded.snapshot_read_state().await)
                 .await
                 .unwrap(),
             visible_schema,
@@ -11841,11 +12828,11 @@ mod tests {
                 ))
                 .unwrap();
                 expected["auto_refresh_enabled"] = serde_json::json!(true);
-                expected["auto_refresh_resource_budget"] = serde_json::json!({
-                    "cpu_millis": 8_000,
-                    "memory_bytes": 17_179_869_184_u64,
-                    "gpu_count": 2,
-                });
+                expected["total_cpu_millis"] = serde_json::json!(8000);
+                expected["total_memory_bytes"] = serde_json::json!(17179869184_u64);
+                expected["total_gpu_count"] = serde_json::json!(2);
+                expected["gpu_class"] = serde_json::json!("any");
+                expected["gpu_count"] = serde_json::json!(2);
                 assert_eq!(actual, expected);
                 http::Response::builder()
                     .status(200)
@@ -11874,12 +12861,13 @@ mod tests {
             .add_columns()
             .function(application)
             .computed_options(crate::table::computed_columns::ComputedColumnOptions {
+                gpu_class: Some("any".into()),
+                gpu_count: Some(2),
                 auto_refresh_enabled: true,
                 auto_refresh_interval_seconds: None,
-                auto_refresh_resource_budget: Some(
-                    crate::table::FunctionWorkerResourceBudget::new(8_000, 17_179_869_184)
-                        .with_gpu_count(2),
-                ),
+                total_cpu_millis: Some(8000),
+                total_memory_bytes: Some(17179869184),
+                total_gpu_count: Some(2),
             })
             .execute()
             .await
@@ -12084,7 +13072,7 @@ mod tests {
                 serde_json::json!({
                     "column": "quality",
                     "gpu_class": "a10g",
-                    "gpu_count": 2,
+                    "total_gpu_count": 2,
                 })
             );
             http::Response::builder()
@@ -12094,7 +13082,7 @@ mod tests {
         });
         let options = RefreshColumnOptions::default()
             .gpu_class("a10g")
-            .gpu_count(2);
+            .total_gpu_count(2);
         let job = table
             .refresh_column_async_with_options("quality", options)
             .await
@@ -12107,7 +13095,7 @@ mod tests {
     #[case(Some(2), 2)]
     #[tokio::test]
     async fn test_refresh_column_async_resource_budget(
-        #[case] gpu_count: Option<u32>,
+        #[case] total_gpu_count: Option<u32>,
         #[case] expected_gpu_count: u32,
     ) {
         use crate::table::{FunctionWorkerResourceBudget, RefreshColumnOptions};
@@ -12118,11 +13106,9 @@ mod tests {
                 request_body_json(&request),
                 serde_json::json!({
                     "column": "quality",
-                    "resource_budget": {
-                        "cpu_millis": 8_000,
-                        "memory_bytes": 17_179_869_184_u64,
-                        "gpu_count": expected_gpu_count,
-                    },
+                    "total_cpu_millis": 8_000,
+                        "total_memory_bytes": 17_179_869_184_u64,
+                        "total_gpu_count": expected_gpu_count,
                 })
             );
             http::Response::builder()
@@ -12131,13 +13117,16 @@ mod tests {
                 .unwrap()
         });
         let mut budget = FunctionWorkerResourceBudget::new(8_000, 17_179_869_184);
-        if let Some(gpu_count) = gpu_count {
-            budget = budget.with_gpu_count(gpu_count);
+        if let Some(total_gpu_count) = total_gpu_count {
+            budget = budget.with_total_gpu_count(total_gpu_count);
         }
         let job = table
             .refresh_column_async_with_options(
                 "quality",
-                RefreshColumnOptions::default().resource_budget(budget),
+                RefreshColumnOptions::default()
+                    .total_cpu_millis((budget).total_cpu_millis)
+                    .total_memory_bytes((budget).total_memory_bytes)
+                    .total_gpu_count((budget).total_gpu_count),
             )
             .await
             .unwrap();
@@ -12311,6 +13300,10 @@ mod tests {
                 "max_concurrency",
             ),
             (
+                RefreshColumnOptions::default().max_job_attempts(0),
+                "max_job_attempts",
+            ),
+            (
                 RefreshColumnOptions::default().max_executor_processes_per_worker(0),
                 "max_executor_processes_per_worker",
             ),
@@ -12395,22 +13388,23 @@ mod tests {
                 RefreshColumnOptions::default().gpu_class("-a10g"),
                 "gpu_class",
             ),
-            (RefreshColumnOptions::default().gpu_count(0), "gpu_count"),
             (
                 RefreshColumnOptions::default()
-                    .resource_budget(FunctionWorkerResourceBudget::new(0, 1)),
-                "resource_budget.cpu_millis",
+                    .total_cpu_millis((FunctionWorkerResourceBudget::new(0, 1)).total_cpu_millis)
+                    .total_memory_bytes(
+                        (FunctionWorkerResourceBudget::new(0, 1)).total_memory_bytes,
+                    )
+                    .total_gpu_count((FunctionWorkerResourceBudget::new(0, 1)).total_gpu_count),
+                "total_cpu_millis",
             ),
             (
                 RefreshColumnOptions::default()
-                    .resource_budget(FunctionWorkerResourceBudget::new(1, 0)),
-                "resource_budget.memory_bytes",
-            ),
-            (
-                RefreshColumnOptions::default()
-                    .resource_budget(FunctionWorkerResourceBudget::new(1, 1))
-                    .gpu_count(1),
-                "gpu_count cannot be combined with resource_budget",
+                    .total_cpu_millis((FunctionWorkerResourceBudget::new(1, 0)).total_cpu_millis)
+                    .total_memory_bytes(
+                        (FunctionWorkerResourceBudget::new(1, 0)).total_memory_bytes,
+                    )
+                    .total_gpu_count((FunctionWorkerResourceBudget::new(1, 0)).total_gpu_count),
+                "total_memory_bytes",
             ),
         ] {
             let error = table
@@ -13639,6 +14633,84 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn retrying_a_refresh_preserves_result_decoding_and_read_freshness() {
+        let saw_version = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = saw_version.clone();
+        let table = Table::new_with_handler("my_table", move |request| {
+            let body = match request.url().path() {
+                "/v1/table/my_table/backfill_column" => r#"{"job_id":"attempt-1"}"#.to_string(),
+                "/v1/jobs/retry" => {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(request.body().unwrap().as_bytes().unwrap())
+                            .unwrap();
+                    assert_eq!(body["job_id"], "attempt-1");
+                    r#"{"job_id":"attempt-2"}"#.to_string()
+                }
+                "/v1/jobs/describe" => refresh_done("attempt-2"),
+                "/v1/table/my_table/count_rows/" => {
+                    observed.store(
+                        request
+                            .headers()
+                            .get("x-lancedb-min-read-version")
+                            .and_then(|value| value.to_str().ok())
+                            == Some("8"),
+                        Ordering::SeqCst,
+                    );
+                    "1".to_string()
+                }
+                path => panic!("unexpected path {path}"),
+            };
+            http::Response::builder()
+                .status(if request.url().path().ends_with("backfill_column") {
+                    202
+                } else {
+                    200
+                })
+                .body(body)
+                .unwrap()
+        });
+        let submitted = table.refresh_column_async("doubled").await.unwrap();
+        let retry = submitted.retry().await.unwrap();
+        assert_eq!(retry.id(), Some("attempt-2"));
+        assert_eq!(retry.wait().await.unwrap().rows_assigned, 12);
+        table.count_rows(None).await.unwrap();
+        assert!(saw_version.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn paged_row_errors_preserve_tokens_and_refuse_silent_truncation() {
+        for legacy in [false, true] {
+            let table = Table::new_with_handler("my_table", move |request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+                assert_eq!(body["page_token"], "");
+                assert_eq!(body["history"], true);
+                assert_eq!(body["job_id"], "attempt-1");
+                let mut response = json!({"records":[],"fragments":[],"truncated":true});
+                if !legacy {
+                    response["page_token"] = json!("next");
+                }
+                http::Response::builder()
+                    .status(200)
+                    .body(response.to_string())
+                    .unwrap()
+            });
+            let result = table
+                .function_errors(
+                    crate::function::FunctionErrorsRequest::new()
+                        .job_id("attempt-1")
+                        .page_token(""),
+                )
+                .await;
+            if legacy {
+                assert!(matches!(result, Err(Error::NotSupported { .. })));
+            } else {
+                assert_eq!(result.unwrap().page_token.as_deref(), Some("next"));
+            }
+        }
+    }
+
     /// Index submissions use the same freshness wrapper. Its wait must forward
     /// observations and retain the successful-wait timestamp bookkeeping.
     #[tokio::test]
@@ -14084,36 +15156,45 @@ mod tests {
         assert!(error.to_string().contains("SQL"));
     }
 
+    #[rstest]
+    #[case("my_index", "my_index")]
+    #[case("café_idx", "caf%C3%A9_idx")] // spellchecker:disable-line
+    #[case("my/index", "my%2Findex")]
     #[tokio::test]
-    async fn test_prewarm_index_sends_the_checked_out_branch() {
+    async fn test_prewarm_index_sends_the_checked_out_branch(
+        #[case] index_name: &str,
+        #[case] encoded_name: &str,
+    ) {
         use lance::dataset::refs::Ref;
 
-        let table =
-            Table::new_with_handler_version("my_table", semver::Version::new(0, 5, 0), |request| {
-                match request.url().path() {
-                    "/v1/table/my_table/branches/create/" => {
-                        http::Response::builder().status(200).body("{}").unwrap()
-                    }
-                    "/v1/table/my_table/index/my_index/prewarm/" => {
-                        let branch = request
-                            .url()
-                            .query_pairs()
-                            .find(|(key, _)| key == "branch")
-                            .map(|(_, value)| value.into_owned());
-                        assert_eq!(branch.as_deref(), Some("feature/dev"));
-                        http::Response::builder()
-                            .status(202)
-                            .body(r#"{"job_id":"prewarm-job"}"#)
-                            .unwrap()
-                    }
-                    path => panic!("unexpected request path: {path}"),
+        let expected_path = format!("/v1/table/my_table/index/{encoded_name}/prewarm/");
+        let table = Table::new_with_handler_version(
+            "my_table",
+            semver::Version::new(0, 5, 0),
+            move |request| match request.url().path() {
+                "/v1/table/my_table/branches/create/" => {
+                    http::Response::builder().status(200).body("{}").unwrap()
                 }
-            });
+                path if path == expected_path => {
+                    let branch = request
+                        .url()
+                        .query_pairs()
+                        .find(|(key, _)| key == "branch")
+                        .map(|(_, value)| value.into_owned());
+                    assert_eq!(branch.as_deref(), Some("feature/dev"));
+                    http::Response::builder()
+                        .status(202)
+                        .body(r#"{"job_id":"prewarm-job"}"#)
+                        .unwrap()
+                }
+                path => panic!("unexpected request path: {path}"),
+            },
+        );
         let branch = table
             .create_branch("feature/dev", Ref::Version(None, None))
             .await
             .unwrap();
-        branch.prewarm_index("my_index").await.unwrap();
+        branch.prewarm_index(index_name).await.unwrap();
     }
 
     #[tokio::test]
@@ -14145,39 +15226,258 @@ mod tests {
         assert!(matches!(e, Error::IndexNotFound { .. }));
     }
 
-    /// Index names are unvalidated, so reserved characters must be
-    /// percent-encoded or they restructure the request path.
     #[tokio::test]
-    async fn test_per_index_paths_encode_reserved_characters() {
-        const NAME: &str = "my/index?a#b c";
-        const PREFIX: &str = "/v1/table/my_table/index/my%2Findex%3Fa%23b%20c";
+    async fn test_generated_index_name_remains_addressable() {
+        let conn = crate::connect("memory://").execute().await.unwrap();
+        let batch = record_batch!(("café", Int32, [1])).unwrap();
+        let schema = batch.schema();
+        let native = conn
+            .create_table("my_table", batch)
+            .execute()
+            .await
+            .unwrap();
+        native
+            .create_index(&["café"], Index::Auto)
+            .execute()
+            .await
+            .unwrap();
+        let generated_name = native.list_indices().await.unwrap()[0].name.clone();
+        assert_eq!(generated_name, "café_idx");
+        let version = native.version().await.unwrap();
+        native
+            .create_index(&["café"], Index::Auto)
+            .name(generated_name.clone())
+            .exist_ok(true)
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(native.version().await.unwrap(), version);
 
-        let table = Table::new_with_handler("my_table", |request| {
-            assert_eq!(request.url().path(), format!("{PREFIX}/stats/"));
-            let body = serde_json::json!({
-              "num_indexed_rows": 1,
-              "num_unindexed_rows": 0,
-              "index_type": "IVF_PQ",
-              "distance_type": "l2"
+        for enriched in [true, false] {
+            let schema = schema.clone();
+            let table = Table::new_with_handler("my_table", move |request| {
+                let body = match request.url().path() {
+                    "/v1/table/my_table/describe/" => describe_response(&schema),
+                    "/v1/table/my_table/create_index/" => {
+                        let body: serde_json::Value =
+                            serde_json::from_slice(request.body().unwrap().as_bytes().unwrap())
+                                .unwrap();
+                        assert!(body.get("name").is_none());
+                        "{}".to_string()
+                    }
+                    "/v1/table/my_table/index/list/" => {
+                        let mut entry = json!({"index_name": "café_idx", "columns": ["café"]});
+                        if enriched {
+                            entry["index_type"] = json!("BTREE");
+                        }
+                        json!({"indexes": [entry]}).to_string()
+                    }
+                    "/v1/table/my_table/index/caf%C3%A9_idx/stats/" => json!({
+                        "num_indexed_rows": 1,
+                        "num_unindexed_rows": 0,
+                        "index_type": "BTREE"
+                    })
+                    .to_string(),
+                    "/v1/table/my_table/index/caf%C3%A9_idx/drop/"
+                    | "/v1/table/my_table/index/caf%C3%A9_idx/prewarm/" => "{}".to_string(),
+                    path => panic!("Unexpected request: {path}"),
+                };
+                http::Response::builder().status(200).body(body).unwrap()
             });
+            table
+                .create_index(&["café"], Index::Auto)
+                .execute()
+                .await
+                .unwrap();
+            assert_eq!(table.list_indices().await.unwrap()[0].name, generated_name);
+            assert!(table.index_stats(&generated_name).await.unwrap().is_some());
+            table.prewarm_index(&generated_name).await.unwrap();
+            table
+                .wait_for_index(&[&generated_name], Duration::from_secs(1))
+                .await
+                .unwrap();
+            table.drop_index(&generated_name).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_unsafe_index_paths_never_send_requests() {
+        let table = Table::new_with_handler("my_table", |request| -> http::Response<String> {
+            panic!("Unsafe index name sent a request to {}", request.url());
+        });
+
+        for name in ["..", ".", ""] {
+            for result in [
+                table.drop_index(name).await,
+                table.prewarm_index(name).await,
+                table.index_stats(name).await.map(|_| ()),
+            ] {
+                assert!(
+                    matches!(result, Err(Error::InvalidInput { .. })),
+                    "Expected invalid input for {name:?}, got {result:?}"
+                );
+            }
+        }
+    }
+
+    #[rstest]
+    #[case("..", false)]
+    #[case(".", false)]
+    #[case("", false)]
+    #[case("..", true)]
+    #[case(".", true)]
+    #[case("", true)]
+    #[tokio::test]
+    async fn test_list_indices_with_legacy_index_name(
+        #[case] legacy_name: &'static str,
+        #[case] enriched: bool,
+    ) {
+        let table = Table::new_with_handler("my_table", move |request| {
+            let body = match request.url().path() {
+                "/v1/table/my_table/describe/" => {
+                    let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+                    describe_response(&schema)
+                }
+                "/v1/table/my_table/index/list/" => {
+                    let mut entries = vec![
+                        json!({"index_name": legacy_name, "columns": ["a"]}),
+                        json!({"index_name": "Customer lookup", "columns": ["a"]}),
+                        json!({"index_name": "café_idx", "columns": ["a"]}),
+                    ];
+                    if enriched {
+                        for entry in &mut entries {
+                            entry["index_type"] = json!("BTREE");
+                        }
+                    }
+                    json!({"indexes": entries}).to_string()
+                }
+                "/v1/table/my_table/index/Customer%20lookup/stats/"
+                | "/v1/table/my_table/index/caf%C3%A9_idx/stats/" => json!({
+                    "num_indexed_rows": 1,
+                    "num_unindexed_rows": 0,
+                    "index_type": "BTREE"
+                })
+                .to_string(),
+                path => panic!("Legacy index name caused an unexpected request to {path}"),
+            };
+            http::Response::builder().status(200).body(body).unwrap()
+        });
+        let indices = table.list_indices().await.unwrap();
+        let expected = if enriched {
+            vec![legacy_name, "Customer lookup", "café_idx"]
+        } else {
+            vec!["Customer lookup", "café_idx"]
+        };
+        assert_eq!(
+            indices
+                .iter()
+                .map(|index| index.name.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        table
+            .wait_for_index(&["Customer lookup", "café_idx"], Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[rstest]
+    #[case("Customer lookup", "Customer%20lookup", false)]
+    #[case("Customer lookup", "Customer%20lookup", true)]
+    #[case("café_idx", "caf%C3%A9_idx", false)] // spellchecker:disable-line
+    #[case("café_idx", "caf%C3%A9_idx", true)] // spellchecker:disable-line
+    #[tokio::test]
+    async fn test_custom_index_names_remote_lifecycle(
+        #[case] name: &'static str,
+        #[case] encoded_name: &str,
+        #[case] background: bool,
+    ) {
+        let prefix = format!("/v1/table/my_table/index/{encoded_name}");
+        let table = Table::new_with_handler("my_table", move |request| {
+            let body = match request.url().path() {
+                "/v1/table/my_table/describe/" => {
+                    describe_response(&Schema::new(vec![Field::new("a", DataType::Int32, false)]))
+                }
+                "/v1/table/my_table/create_index/" => {
+                    let body = request_body_json(&request);
+                    assert_eq!(body["name"], name);
+                    assert_eq!(body["replace"], false);
+                    assert_eq!(request.url().query(), Some("exist_ok=true"));
+                    "{}".to_string()
+                }
+                "/v1/table/my_table/index/list/" => json!({"indexes": [{
+                    "index_name": name, "columns": ["a"], "index_type": "BTREE"
+                }]})
+                .to_string(),
+                path if path == format!("{prefix}/stats/") => json!({
+                    "num_indexed_rows": 1, "num_unindexed_rows": 0, "index_type": "BTREE"
+                })
+                .to_string(),
+                path if path == format!("{prefix}/drop/")
+                    || path == format!("{prefix}/prewarm/") =>
+                {
+                    "{}".to_string()
+                }
+                path => panic!("Unexpected index route: {path}"),
+            };
+            http::Response::builder().status(200).body(body).unwrap()
+        });
+        for _ in 0..2 {
+            let builder = table
+                .create_index(&["a"], Index::Auto)
+                .name(name.to_string())
+                .exist_ok(true);
+            if background {
+                builder.execute_async().await.unwrap().wait().await.unwrap();
+            } else {
+                builder.execute().await.unwrap();
+            }
+        }
+        assert_eq!(table.list_indices().await.unwrap()[0].name, name);
+        assert!(table.index_stats(name).await.unwrap().is_some());
+        table.prewarm_index(name).await.unwrap();
+        table
+            .wait_for_index(&[name], Duration::from_secs(1))
+            .await
+            .unwrap();
+        table.drop_index(name).await.unwrap();
+    }
+
+    #[rstest]
+    #[case("my_index-1..v2", "my_index-1..v2")]
+    #[case("café_idx", "caf%C3%A9_idx")] // spellchecker:disable-line
+    #[case("my/index", "my%2Findex")]
+    #[case("my\\index", "my%5Cindex")]
+    #[case("%2e%2e", "%252e%252e")]
+    #[case("my/index?a#b c", "my%2Findex%3Fa%23b%20c")]
+    #[tokio::test]
+    async fn test_per_index_paths_preserve_existing_names(
+        #[case] name: &str,
+        #[case] encoded_name: &str,
+    ) {
+        let prefix = format!("/v1/table/my_table/index/{encoded_name}");
+        let table = Table::new_with_handler("my_table", move |request| {
+            let path = request.url().path();
+            let suffix = path
+                .strip_prefix(&prefix)
+                .unwrap_or_else(|| panic!("Unexpected index route: {path}"));
+            let body = match suffix {
+                "/stats/" => json!({
+                    "num_indexed_rows": 1,
+                    "num_unindexed_rows": 0,
+                    "index_type": "BTREE"
+                }),
+                "/drop/" | "/prewarm/" => json!({}),
+                _ => panic!("Unexpected index route: {path}"),
+            };
             http::Response::builder()
                 .status(200)
-                .body(serde_json::to_string(&body).unwrap())
+                .body(body.to_string())
                 .unwrap()
         });
-        assert!(table.index_stats(NAME).await.unwrap().is_some());
-
-        let table = Table::new_with_handler("my_table", |request| {
-            assert_eq!(request.url().path(), format!("{PREFIX}/drop/"));
-            http::Response::builder().status(200).body("{}").unwrap()
-        });
-        table.drop_index(NAME).await.unwrap();
-
-        let table = Table::new_with_handler("my_table", |request| {
-            assert_eq!(request.url().path(), format!("{PREFIX}/prewarm/"));
-            http::Response::builder().status(200).body("{}").unwrap()
-        });
-        table.prewarm_index(NAME).await.unwrap();
+        assert!(table.index_stats(name).await.unwrap().is_some());
+        table.prewarm_index(name).await.unwrap();
+        table.drop_index(name).await.unwrap();
     }
 
     #[tokio::test]
@@ -15806,12 +17106,13 @@ mod tests {
             .checkout_tag("v2")
             .await
             .expect("checkout_tag should succeed");
+        assert_eq!(call_count.load(Ordering::SeqCst), 2);
 
         // Schema call after checkout_tag should re-fetch (cache was invalidated)
         let schema3 = table.schema().await.unwrap();
         assert_eq!(
             call_count.load(Ordering::SeqCst),
-            2,
+            3,
             "Cache should have been invalidated and re-fetched"
         );
         assert_ne!(
@@ -17745,12 +19046,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_freshness_checkout_tag_resolve_sends_no_min_version() {
-        // Same invariant for checkout_tag: the tag-resolve request must not
-        // pick up a stale min_version from a prior write.
+    async fn test_freshness_checkout_tag_validation_sends_no_min_version() {
+        // Neither the tag lookup nor the version validation should pick up a
+        // stale min_version from a prior write.
         let (handler, captured) = path_capturing_handler(|path| match path {
             "/v1/table/my_table/update/" => r#"{"rows_updated":1,"version":7}"#.to_string(),
             "/v1/table/my_table/tags/version/" => r#"{"version":5}"#.to_string(),
+            "/v1/table/my_table/describe/" => r#"{"version":5,"schema":{"fields":[]}}"#.to_string(),
             _ => panic!("unexpected path: {}", path),
         });
         let table = Table::new_with_handler("my_table", handler);
@@ -17759,14 +19061,20 @@ mod tests {
         table.checkout_tag("v_initial").await.unwrap();
 
         let captured = captured.lock().unwrap();
-        let resolve_headers = captured
-            .get("/v1/table/my_table/tags/version/")
-            .expect("tags/version should have been called by checkout_tag");
-        assert!(
-            !resolve_headers.contains_key("x-lancedb-min-version"),
-            "checkout_tag resolve must not carry stale min_version",
-        );
-        assert!(!resolve_headers.contains_key("x-lancedb-min-timestamp"));
+        for path in [
+            "/v1/table/my_table/tags/version/",
+            "/v1/table/my_table/describe/",
+        ] {
+            let headers = captured
+                .get(path)
+                .expect("checkout_tag should call endpoint");
+            assert!(
+                !headers.contains_key("x-lancedb-min-version"),
+                "{path} must not carry stale min_version",
+            );
+            assert!(!headers.contains_key("x-lancedb-min-timestamp"));
+            assert!(!headers.contains_key("x-lancedb-min-read-version"));
+        }
     }
 
     #[tokio::test]
@@ -18632,6 +19940,221 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case(None, Some("exp"))]
+    #[case(Some("exp"), None)]
+    #[case(Some("exp"), Some("main"))]
+    #[case(Some("exp"), Some("other"))]
+    #[tokio::test]
+    async fn test_checkout_tag_rejects_other_branch(
+        #[case] handle_branch: Option<&'static str>,
+        #[case] tag_branch: Option<&'static str>,
+        #[values(None, Some(1))] initial_version: Option<u64>,
+    ) {
+        let table = RemoteTable::new_mock(
+            "my_table".to_string(),
+            move |request| {
+                let body = request_body_json(&request);
+                let response = match request.url().path() {
+                    "/v1/table/my_table/tags/version/" => {
+                        assert_eq!(body, json!({"tag": "cross_branch"}));
+                        json!({"branch": tag_branch, "version": 2}).to_string()
+                    }
+                    "/v1/table/my_table/describe/" => {
+                        assert_eq!(body["branch"].as_str(), handle_branch);
+                        assert_eq!(body["version"].as_u64(), initial_version);
+                        json!({"version": initial_version.unwrap_or(7), "schema": {"fields": []}})
+                            .to_string()
+                    }
+                    "/v1/table/my_table/count_rows/" => {
+                        assert_eq!(body["branch"].as_str(), handle_branch);
+                        assert_eq!(body["version"].as_u64(), initial_version);
+                        "3".to_string()
+                    }
+                    path => panic!("unexpected request: {path}"),
+                };
+                http::Response::builder()
+                    .status(200)
+                    .body(response)
+                    .unwrap()
+            },
+            None,
+        )
+        .with_branch(handle_branch.map(String::from));
+        if let Some(version) = initial_version {
+            table.checkout(version).await.unwrap();
+        } else {
+            table.checkout_latest().await.unwrap();
+        }
+        let schema = table.schema().await.unwrap();
+        let before = table.snapshot_read_state().await;
+
+        let error = table.checkout_tag("cross_branch").await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains("cross_branch"), "{message}");
+        assert!(message.contains(tag_branch.unwrap_or("main")), "{message}");
+        assert!(
+            message.contains(handle_branch.unwrap_or("main")),
+            "{message}"
+        );
+
+        let after = table.snapshot_read_state().await;
+        assert_eq!(after.version, before.version);
+        assert_eq!(
+            after.freshness_state.generation,
+            before.freshness_state.generation
+        );
+        assert_eq!(after.freshness_state.pinned, before.freshness_state.pinned);
+        assert_eq!(
+            after.freshness_state.min_version,
+            before.freshness_state.min_version
+        );
+        assert_eq!(
+            after.freshness_state.min_read_version,
+            before.freshness_state.min_read_version
+        );
+        assert_eq!(
+            after.freshness_state.checkout_baseline,
+            before.freshness_state.checkout_baseline
+        );
+        assert_eq!(table.current_branch().as_deref(), handle_branch);
+        assert!(Arc::ptr_eq(&schema, &table.schema().await.unwrap()));
+        assert_eq!(table.count_rows(None).await.unwrap(), 3);
+    }
+
+    #[rstest]
+    #[case(None, None)]
+    #[case(None, Some("main"))]
+    #[case(None, Some(""))]
+    #[case(None, Some(" main "))]
+    #[case(Some("exp"), Some("exp"))]
+    #[tokio::test]
+    async fn test_checkout_tag_on_same_branch(
+        #[case] handle_branch: Option<&'static str>,
+        #[case] tag_branch: Option<&'static str>,
+    ) {
+        let table = RemoteTable::new_mock(
+            "my_table".to_string(),
+            move |request| {
+                let body = request_body_json(&request);
+                let response = match request.url().path() {
+                    "/v1/table/my_table/tags/version/" => {
+                        assert_eq!(body, json!({"tag": "snapshot"}));
+                        json!({"branch": tag_branch, "version": 2}).to_string()
+                    }
+                    "/v1/table/my_table/describe/" => {
+                        assert_eq!(body["branch"].as_str(), handle_branch);
+                        assert_eq!(body["version"], 2);
+                        for header in [
+                            MIN_VERSION_HEADER,
+                            MIN_READ_VERSION_HEADER,
+                            MIN_TIMESTAMP_HEADER,
+                        ] {
+                            assert!(!request.headers().contains_key(header));
+                        }
+                        r#"{"version":2,"schema":{"fields":[]}}"#.to_string()
+                    }
+                    "/v1/table/my_table/count_rows/" => {
+                        assert_eq!(body["branch"].as_str(), handle_branch);
+                        if body["version"].is_null() {
+                            "4".to_string()
+                        } else {
+                            assert_eq!(body["version"], 2);
+                            "3".to_string()
+                        }
+                    }
+                    path => panic!("unexpected request: {path}"),
+                };
+                http::Response::builder()
+                    .status(200)
+                    .body(response)
+                    .unwrap()
+            },
+            None,
+        )
+        .with_branch(handle_branch.map(String::from));
+
+        table.checkout_latest().await.unwrap();
+        table.checkout_tag("snapshot").await.unwrap();
+        assert_eq!(table.count_rows(None).await.unwrap(), 3);
+        assert_eq!(table.current_branch().as_deref(), handle_branch);
+        table.checkout_latest().await.unwrap();
+        assert_eq!(table.count_rows(None).await.unwrap(), 4);
+        assert_eq!(table.current_branch().as_deref(), handle_branch);
+    }
+
+    #[rstest]
+    #[case(None)]
+    #[case(Some("exp"))]
+    #[tokio::test]
+    async fn test_checkout_tag_missing_version_leaves_handle_unchanged(
+        #[case] branch: Option<&'static str>,
+        #[values(None, Some(1))] initial_version: Option<u64>,
+    ) {
+        let table = RemoteTable::new_mock(
+            "my_table".to_string(),
+            move |request| {
+                let body = request_body_json(&request);
+                if request.url().path() == "/v1/table/my_table/tags/version/" {
+                    return http::Response::builder()
+                        .status(200)
+                        .body(json!({"branch": branch, "version": 99}).to_string())
+                        .unwrap();
+                }
+                assert_eq!(body["branch"].as_str(), branch);
+                if body["version"] == 99 {
+                    assert_eq!(request.url().path(), "/v1/table/my_table/describe/");
+                    return http::Response::builder()
+                        .status(404)
+                        .body("not found".to_string())
+                        .unwrap();
+                }
+                assert_eq!(body["version"].as_u64(), initial_version);
+                let response = match request.url().path() {
+                    "/v1/table/my_table/describe/" => {
+                        json!({"version": initial_version.unwrap_or(7), "schema": {"fields": []}})
+                            .to_string()
+                    }
+                    "/v1/table/my_table/count_rows/" => "3".to_string(),
+                    path => panic!("unexpected request: {path}"),
+                };
+                http::Response::builder()
+                    .status(200)
+                    .body(response)
+                    .unwrap()
+            },
+            None,
+        )
+        .with_branch(branch.map(String::from));
+        if let Some(version) = initial_version {
+            table.checkout(version).await.unwrap();
+        } else {
+            table.checkout_latest().await.unwrap();
+        }
+        let schema = table.schema().await.unwrap();
+        let before = table.snapshot_read_state().await;
+
+        let error = table.checkout_tag("missing_version").await.unwrap_err();
+        assert!(matches!(error, Error::TableNotFound { .. }), "{error:?}");
+        assert!(error.to_string().contains("version: 99"));
+        let after = table.snapshot_read_state().await;
+        assert_eq!(after.version, before.version);
+        assert_eq!(
+            after.freshness_state.generation,
+            before.freshness_state.generation
+        );
+        assert_eq!(
+            after.freshness_state.checkout_baseline,
+            before.freshness_state.checkout_baseline
+        );
+        // HTTP errors invalidate the schema cache, but the refreshed schema
+        // must still come from the original selector.
+        assert_eq!(schema, table.schema().await.unwrap());
+        assert_eq!(table.current_branch().as_deref(), branch);
+        assert_eq!(table.count_rows(None).await.unwrap(), 3);
+    }
+
     #[tokio::test]
     async fn test_checkout_branch_validates_via_list() {
         let table = Table::new_with_handler("my_table", |request| {
@@ -18645,6 +20168,33 @@ mod tests {
         });
         let branch = table.checkout_branch("exp", None).await.unwrap();
         assert_eq!(branch.current_branch(), Some("exp".to_string()));
+    }
+
+    #[tokio::test]
+    async fn resume_refresh_preserves_the_branch_and_server_rejection() {
+        let table = Table::new_with_handler("my_table", |request| {
+            match request.url().path() {
+            "/v1/table/my_table/branches/list/" => http::Response::builder()
+                .status(200)
+                .body(r#"{"branches":{"exp":{"parentBranch":null,"parentVersion":1,"createAt":1,"manifestSize":1}}}"#)
+                .unwrap(),
+            "/v1/table/my_table/resume_refresh" => {
+                let payload: serde_json::Value = serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+                assert_eq!(payload, json!({"job_id":"failed","branch":"exp"}));
+                http::Response::builder()
+                    .status(400)
+                    .body("Check the external result before issuing another refresh")
+                    .unwrap()
+            }
+            path => panic!("unexpected path {path}"),
+        }
+        });
+        let branch = table.checkout_branch("exp", None).await.unwrap();
+        let error = branch.resume_refresh("failed").await.unwrap_err();
+        assert!(
+            error.to_string().contains("Check the external result"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
