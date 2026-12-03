@@ -123,6 +123,11 @@ The results of a full text search are ordered by relevance measured by BM25.
 
 You can combine filters with full text search.
 
+Option names that are not part of [FtsOptions](../interfaces/FtsOptions.md) throw, so a misspelled
+option such as `splitIdentifier` fails here instead of silently building an
+index with the default settings. If you share one options object between
+`Index.fts()` and other calls, pass only the FTS options:
+
 #### Parameters
 
 * **options?**: `Partial`&lt;[`FtsOptions`](../interfaces/FtsOptions.md)&gt;
@@ -130,6 +135,16 @@ You can combine filters with full text search.
 #### Returns
 
 [`Index`](Index.md)
+
+#### Example
+
+```ts
+const { name, ...ftsOptions } = { lowercase: true, name: "body_fts" };
+await table.createIndex("body", {
+  name,
+  config: Index.fts(ftsOptions),
+});
+```
 
 ***
 
