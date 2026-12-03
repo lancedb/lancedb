@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import threading
-from unittest.mock import Mock
 from uuid import UUID
 
 import numpy as np
@@ -339,6 +338,8 @@ class SqlParameterExtensionType(pa.ExtensionType):
 def test_execute_query_rejects_nested_extension_scalar_types(
     wrap_type, named, monkeypatch
 ):
+    from unittest.mock import Mock
+
     parameter_type = wrap_type(pa.fixed_shape_tensor(pa.float32(), [2]))
     scalar_class = (
         pa.ExtensionScalar
