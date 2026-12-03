@@ -27,6 +27,8 @@ keywords = [
     "pytorch",
     "full-text-search",
     "versioning",
+    "vector-search",
+    "dataset",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",

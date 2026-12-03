@@ -9,7 +9,10 @@
     "vector-database",
     "vector database",
     "search",
-    "ann"
+    "ann",
+    "database",
+    "lancedb",
+    "vector"
   ],
   "private": false,
   "version": "0.43.0-beta.3",
