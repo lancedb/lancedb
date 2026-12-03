@@ -285,8 +285,32 @@ async def test_async_query_preserves_arrow_scalars_with_nulls(value, named):
     assert sent.column(0)[0].equals(value)
 
 
+@pytest.fixture
+def struct_parameter_type():
+    class SqlStructType(pa.ExtensionType):
+        def __init__(self, storage_type):
+            super().__init__(storage_type, "lancedb.test.sql_struct")
+
+        def __arrow_ext_serialize__(self):
+            return b""
+
+        @classmethod
+        def __arrow_ext_deserialize__(cls, storage_type, serialized):
+            return cls(storage_type)
+
+    storage_type = pa.struct([("time", pa.time64("ns")), ("id", pa.int16())])
+    extension_type = SqlStructType(storage_type)
+    pa.register_extension_type(extension_type)
+    try:
+        yield extension_type
+    finally:
+        pa.unregister_extension_type(extension_type.extension_name)
+
+
 @pytest.mark.parametrize("named", [False, True])
-def test_parameters_reach_the_server_as_the_values_that_were_sent(named):
+def test_parameters_reach_the_server_as_the_values_that_were_sent(
+    named, struct_parameter_type
+):
     """A round trip through the bindings against a Flight server that answers
     each exchange with the parameter row it received."""
     flight = pytest.importorskip("pyarrow.flight")
@@ -310,6 +334,10 @@ def test_parameters_reach_the_server_as_the_values_that_were_sent(named):
     tensors = pa.ExtensionArray.from_storage(
         tensor_type, pa.array([[0.5, 1.25], None], type=tensor_type.storage_type)
     )
+    struct_storage = pa.array(
+        [{"time": 1001, "id": 7}, None], type=struct_parameter_type.storage_type
+    )
+    structs = pa.ExtensionArray.from_storage(struct_parameter_type, struct_storage)
     parameters = {
         "vector": vector,
         "k": 10,
@@ -320,6 +348,8 @@ def test_parameters_reach_the_server_as_the_values_that_were_sent(named):
         "nested_list": pa.scalar([[1, None], None], pa.list_(pa.list_(pa.int64()))),
         "tensor": tensors[0],
         "null_tensor": tensors[1],
+        "struct_extension": structs[0],
+        "null_struct_extension": structs[1],
     }
     with EchoServer() as server:
         db = lancedb.connect(
@@ -357,6 +387,15 @@ def test_parameters_reach_the_server_as_the_values_that_were_sent(named):
         value = parameters[name]
         assert echoed.schema.field(name).type == value.type
         assert echoed.column(name)[0].equals(value)
+
+    for row, name in enumerate(("struct_extension", "null_struct_extension")):
+        extension = echoed.column(name).combine_chunks()
+        assert extension.type == struct_parameter_type
+        assert extension[0].is_valid == (row == 0)
+        storage = extension.storage
+        assert storage.field("time").type == pa.time64("ns")
+        assert storage.field("id").type == pa.int16()
+        assert storage.equals(struct_storage.slice(row, 1))
 
 
 @pytest.mark.parametrize("job_id", [None, "sql-job-1"])

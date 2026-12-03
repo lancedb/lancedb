@@ -28,9 +28,14 @@ also ``$<name>``.
 
 def _parameter_array(value: Any) -> pa.Array:
     """One parameter as a one-element array of its own type."""
-    if isinstance(value, pa.ExtensionScalar) and value.is_valid:
-        # PyArrow 16 cannot repeat a valid extension scalar directly.
-        storage = pa.repeat(value.value, 1)
+    if isinstance(value, pa.ExtensionScalar):
+        # On PyArrow 16, repeating extension scalars can fail for valid values
+        # or omit storage children for null structs.
+        if value.is_valid:
+            storage = pa.repeat(value.value, 1)
+        else:
+            # The stubs omit the generic DataType overload for nulls.
+            storage = pa.nulls(1, type=cast(Any, value.type.storage_type))
         return pa.ExtensionArray.from_storage(value.type, storage)
     if isinstance(value, pa.Scalar):
         # The stubs omit the generic Scalar overload supported at runtime.
