@@ -65,7 +65,7 @@ Store images, video, audio, text and embeddings next to their metadata, in the s
 
 ## Already have a Lance dataset?
 
-Every Lance dataset is already a LanceDB table. LanceDB Embedded opens it in place:
+Every Lance dataset is already a LanceDB table:
 
 ```python
 db = lancedb.connect("/data")

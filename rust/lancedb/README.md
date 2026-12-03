@@ -12,7 +12,7 @@ runs from a laptop to petabytes.
 - **Train**: stream shuffled, split batches into your training loop.
 - **Search**: vector, full-text and hybrid search with SQL filters.
 
-Every Lance dataset is already a LanceDB table. LanceDB Embedded opens it in place:
+Every Lance dataset is already a LanceDB table:
 
 ```rust
 let db = lancedb::connect("/data").execute().await?;
