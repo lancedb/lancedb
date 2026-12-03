@@ -114,6 +114,7 @@ export {
   OpenTableOptions,
   CreateNamespaceOptions,
   DropNamespaceOptions,
+  DropTableOptions,
   CreateNamespaceResponse,
   DropNamespaceResponse,
   DescribeNamespaceResponse,
