@@ -1566,6 +1566,124 @@ mod tests {
         }
     }
 
+    fn client_for_redirect_test(base: &str) -> RestfulLanceDbClient<super::Sender> {
+        use super::*;
+        RestfulLanceDbClient::try_new(
+            &parse_db_url("db://test").unwrap(),
+            "us-east-2",
+            Some(base.to_string()),
+            HeaderMap::from_iter([(
+                HeaderName::from_static("x-api-key"),
+                HeaderValue::from_static("redirect-sentinel"),
+            )]),
+            ClientConfig {
+                retry_config: RetryConfig {
+                    retries: Some(0),
+                    connect_retries: Some(0),
+                    read_retries: Some(0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cross_origin_redirect_does_not_reach_target() {
+        use super::*;
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+        let configured = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other_base = format!("http://{}", other.local_addr().unwrap());
+        let client =
+            client_for_redirect_test(&format!("http://{}", configured.local_addr().unwrap()));
+
+        let redirector = tokio::spawn(async move {
+            let (mut socket, _) = configured.accept().await.unwrap();
+            read_object_store_request(&mut socket).await;
+            let response = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {other_base}/v1/table/\r\nContent-Length: 0\r\n\r\n"
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let target = tokio::spawn(async move {
+            let (mut socket, _) = other.accept().await.unwrap();
+            let request = read_object_store_request(&mut socket).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+            request
+        });
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.send(client.get("/v1/table/")),
+        )
+        .await
+        .expect("request must not hang");
+        redirector.await.unwrap();
+
+        // Give a followed redirect time to land before checking the target.
+        let reached = tokio::time::timeout(Duration::from_millis(500), target).await;
+        if let Ok(request) = reached {
+            let request = request.unwrap();
+            assert!(
+                !request
+                    .iter()
+                    .any(|line| line.to_ascii_lowercase().starts_with("x-api-key:")),
+                "API key was forwarded to a different origin: {request:?}"
+            );
+            panic!("client followed a redirect to a different origin");
+        }
+        assert!(
+            result.is_err(),
+            "a cross-origin redirect must surface as an error"
+        );
+    }
+
+    #[tokio::test]
+    async fn same_origin_redirect_is_followed_with_credentials() {
+        use super::*;
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            client_for_redirect_test(&format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for response in [
+                &b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /v1/moved/\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"[..],
+                &b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}"[..],
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                requests.push(read_object_store_request(&mut socket).await);
+                socket.write_all(response).await.unwrap();
+            }
+            requests
+        });
+
+        let (_, response) = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.send(client.get("/v1/table/")),
+        )
+        .await
+        .expect("request must not hang")
+        .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+        let requests = server.await.unwrap();
+        assert_eq!(requests[1][0], "GET /v1/moved/ HTTP/1.1\r\n");
+        assert!(
+            requests[1]
+                .iter()
+                .any(|line| line == "x-api-key: redirect-sentinel\r\n")
+        );
+    }
+
     #[tokio::test]
     async fn object_store_reads_after_an_idle_pooled_connection_resets() {
         use super::*;
