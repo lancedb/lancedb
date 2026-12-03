@@ -53,7 +53,11 @@ async function main() {
       pad_token: "[PAD]",
     },
   );
-  transformers.AutoTokenizer.from_pretrained = async () => tokenizer;
+  let tokenizerCalls = 0;
+  transformers.AutoTokenizer.from_pretrained = async () => (texts, options) => {
+    tokenizerCalls++;
+    return tokenizer(texts, options);
+  };
   transformers.AutoModel.from_pretrained = async () => ({
     config: {
       // biome-ignore lint/style/useNamingConvention: Transformers model config.
@@ -101,11 +105,19 @@ async function main() {
     const table = await db.createEmptyTable("embeddings", schema);
     const error = /input at index 0 has no valid tokens/;
     await assert.rejects(embedding.computeSourceEmbeddings(texts), error);
+    const callsBeforeAdd = tokenizerCalls;
     await assert.rejects(table.add(texts.map((text) => ({ text }))), error);
+    assert.equal(tokenizerCalls - callsBeforeAdd, 1);
     assert.equal(await table.countRows(), 0);
     await table.add([{ text: "long longer" }]);
     const [row] = await table.query().toArray();
     assert.deepEqual([...row.vector], [4, 8]);
+
+    for (const mode of ["auto", "vector"]) {
+      const callsBeforeSearch = tokenizerCalls;
+      await assert.rejects(table.search("", mode).limit(1).toArray(), error);
+      assert.equal(tokenizerCalls - callsBeforeSearch, 1);
+    }
   } finally {
     db.close();
     rmSync(directory, { recursive: true, force: true });
