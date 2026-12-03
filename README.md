@@ -1,21 +1,21 @@
 <div align="center">
 
-<img src="docs/src/assets/lancedb.png" alt="LanceDB" width="50%">
+<a href="https://lancedb.com"><img src="docs/src/assets/readme/banner.svg" alt="LanceDB: the data platform for multimodal AI. Curate, transform, train on and search your data, all in one table." width="100%"></a>
 
-# The data platform for multimodal AI
+[![PyPI](https://img.shields.io/pypi/v/lancedb?label=pypi&color=ff5c2b)](https://pypi.org/project/lancedb/)
+[![npm](https://img.shields.io/npm/v/@lancedb/lancedb?label=npm&color=ff5c2b)](https://www.npmjs.com/package/@lancedb/lancedb)
+[![crates.io](https://img.shields.io/crates/v/lancedb?label=crates.io&color=ff5c2b)](https://crates.io/crates/lancedb)
+[![Docs](https://img.shields.io/badge/docs-docs.lancedb.com-ff5c2b)](https://docs.lancedb.com)
 
-**Curate, transform, train on and search your data, all in one table.<br>
-Built on the open [Lance format](https://lance.org), it runs from a laptop to petabytes.**
-
-[![PyPI](https://img.shields.io/pypi/v/lancedb?label=pypi&color=645cfb)](https://pypi.org/project/lancedb/)
-[![npm](https://img.shields.io/npm/v/@lancedb/lancedb?label=npm&color=645cfb)](https://www.npmjs.com/package/@lancedb/lancedb)
-[![crates.io](https://img.shields.io/crates/v/lancedb?label=crates.io&color=645cfb)](https://crates.io/crates/lancedb)
-
-[**Docs**](https://docs.lancedb.com) ✦ [**Quickstart**](https://docs.lancedb.com/quickstart) ✦ [**Blog**](https://blog.lancedb.com/) ✦ [**Discord**](https://discord.gg/zMM32dvNtd) ✦ [**X**](https://twitter.com/lancedb)
+[![Website](https://img.shields.io/badge/-Website-100000?style=for-the-badge&labelColor=ff5c2b&color=ff5c2b)](https://lancedb.com/)
+[![Blog](https://img.shields.io/badge/Blog-100000?style=for-the-badge&labelColor=ff5c2b&color=ff5c2b)](https://blog.lancedb.com/)
+[![Discord](https://img.shields.io/badge/-Discord-100000?style=for-the-badge&logo=discord&logoColor=white&labelColor=ff5c2b&color=ff5c2b)](https://discord.gg/zMM32dvNtd)
+[![Twitter](https://img.shields.io/badge/-Twitter-100000?style=for-the-badge&logo=x&logoColor=white&labelColor=ff5c2b&color=ff5c2b)](https://twitter.com/lancedb)
+[![LinkedIn](https://img.shields.io/badge/-LinkedIn-100000?style=for-the-badge&logo=linkedin&logoColor=white&labelColor=ff5c2b&color=ff5c2b)](https://www.linkedin.com/company/lancedb/)
 
 </div>
 
-<br>
+**LanceDB is the data platform for multimodal AI.** Curate, transform, train on and search your data, all in one table. Built on the open [Lance format](https://lance.org), it runs from a laptop to petabytes.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/src/assets/readme/pipeline-dark.svg">
