@@ -20,13 +20,12 @@ requires-python = ">=3.11"
 keywords = [
     "lance",
     "multimodal",
-    "data-curation",
-    "feature-engineering",
     "training",
+    "data-curation",
+    "vector-database",
+    "feature-engineering",
     "pytorch",
-    "vector-search",
     "full-text-search",
-    "dataset",
     "versioning",
 ]
 classifiers = [

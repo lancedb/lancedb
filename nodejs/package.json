@@ -2,15 +2,13 @@
   "name": "@lancedb/lancedb",
   "description": "LanceDB: Multimodal AI data platform: curate, transform, train on and search data in one table, on the open Lance format",
   "keywords": [
-    "database",
     "lance",
-    "lancedb",
     "multimodal",
-    "data-curation",
     "training",
-    "search",
-    "vector",
+    "data-curation",
+    "vector-database",
     "vector database",
+    "search",
     "ann"
   ],
   "private": false,

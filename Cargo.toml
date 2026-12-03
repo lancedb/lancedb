@@ -14,7 +14,7 @@ authors = ["LanceDB Devs <dev@lancedb.com>"]
 license = "Apache-2.0"
 repository = "https://github.com/lancedb/lancedb"
 description = "Multimodal AI data platform: curate, transform, train on and search data in one table, on the open Lance format"
-keywords = ["lance", "database", "multimodal", "training", "vector"]
+keywords = ["lance", "multimodal", "training", "data-curation", "vector-database"]
 categories = ["database-implementations"]
 rust-version = "1.98.0"
 
