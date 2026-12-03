@@ -161,17 +161,46 @@ impl Scannable for RecordBatchReaderScannable {
 
         // Bridge the blocking RecordBatchReader to an async stream via a channel.
         let (tx, rx) = tokio::sync::mpsc::channel::<crate::Result<RecordBatch>>(2);
-        tokio::task::spawn_blocking(move || {
-            for batch in reader {
-                if tx.blocking_send(batch.map_err(Into::into)).is_err() {
-                    break;
+        let handle = tokio::task::spawn_blocking(move || {
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for batch in reader {
+                    if tx.blocking_send(batch.map_err(Into::into)).is_err() {
+                        return;
+                    }
                 }
+            }))
+            .is_err();
+            if panicked {
+                // A panic in the reader must not look like a clean EOF: the
+                // write path would otherwise commit a silently truncated input.
+                let _ = tx.blocking_send(Err(Error::Runtime {
+                    message: "RecordBatchReader panicked while producing a batch".to_string(),
+                }));
             }
         });
-        let stream = futures::stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|batch| (batch, rx))
-        })
-        .fuse();
+        let stream =
+            futures::stream::unfold((rx, Some(handle)), |(mut rx, mut handle)| async move {
+                if let Some(item) = rx.recv().await {
+                    return Some((item, (rx, handle)));
+                }
+                // The channel closed: only a clean exit of the reader task is
+                // an EOF. A failed task is an error, never a truncated stream.
+                match handle.take() {
+                    Some(handle) => match handle.await {
+                        Ok(()) => None,
+                        Err(join_error) => Some((
+                            Err(Error::Runtime {
+                                message: format!(
+                                    "RecordBatchReader blocking task failed: {join_error}"
+                                ),
+                            }),
+                            (rx, None),
+                        )),
+                    },
+                    None => None,
+                }
+            })
+            .fuse();
         Box::pin(SimpleRecordBatchStream { schema, stream })
     }
 }
