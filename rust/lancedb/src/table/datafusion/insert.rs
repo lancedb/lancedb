@@ -17,12 +17,12 @@ use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion_physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
 };
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use lance::Dataset;
 use lance::dataset::transaction::{Operation, Transaction};
 use lance::dataset::{CommitBuilder, InsertBuilder, WriteParams, WriteProgressFn};
 use lance::io::exec::utils::InstrumentedRecordBatchStreamAdapter;
-use lance_table::format::Fragment;
+use lance_table::format::{DataFile, Fragment};
 
 use crate::table::dataset::DatasetConsistencyWrapper;
 use crate::table::write_progress::WriteProgressTracker;
@@ -70,6 +70,136 @@ fn merge_transactions(mut transactions: Vec<Transaction>) -> Option<Transaction>
     Some(first)
 }
 
+/// Fragments written by insert partitions that have not been published.
+///
+/// A failed or cancelled insert drops the transactions that describe these
+/// fragments. Nothing else references their data files, so remove them here
+/// instead of waiting for an explicit cleanup.
+#[derive(Debug)]
+struct UncommittedInsert {
+    dataset: Arc<Dataset>,
+    inner: Mutex<UncommittedInsertInner>,
+}
+
+#[derive(Debug, Default)]
+struct UncommittedInsertInner {
+    transactions: Vec<Transaction>,
+    rejected: Vec<Transaction>,
+    aborted: bool,
+}
+
+enum PartitionFinish {
+    Pending,
+    Commit(Vec<Transaction>),
+    Aborted,
+}
+
+impl UncommittedInsert {
+    fn new(dataset: Arc<Dataset>) -> Self {
+        Self {
+            dataset,
+            inner: Mutex::new(UncommittedInsertInner::default()),
+        }
+    }
+
+    fn finish(&self, transaction: Transaction, total_partitions: usize) -> PartitionFinish {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.aborted {
+            inner.rejected.push(transaction);
+            return PartitionFinish::Aborted;
+        }
+        inner.transactions.push(transaction);
+        if inner.transactions.len() == total_partitions {
+            PartitionFinish::Commit(std::mem::take(&mut inner.transactions))
+        } else {
+            PartitionFinish::Pending
+        }
+    }
+
+    async fn abort(&self) {
+        let transactions = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.aborted = true;
+            let mut transactions = std::mem::take(&mut inner.transactions);
+            transactions.append(&mut inner.rejected);
+            transactions
+        };
+        cleanup_transactions(&self.dataset, transactions).await;
+    }
+}
+
+impl Drop for UncommittedInsert {
+    fn drop(&mut self) {
+        let transactions = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.aborted = true;
+            let mut transactions = std::mem::take(&mut inner.transactions);
+            transactions.append(&mut inner.rejected);
+            transactions
+        };
+        if transactions.is_empty() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            log::warn!(
+                "Could not schedule cleanup of {} uncommitted insert transaction(s): no Tokio runtime",
+                transactions.len()
+            );
+            return;
+        };
+        let dataset = self.dataset.clone();
+        handle.spawn(async move {
+            cleanup_transactions(&dataset, transactions).await;
+        });
+    }
+}
+
+async fn cleanup_transactions(dataset: &Dataset, transactions: Vec<Transaction>) {
+    for transaction in transactions {
+        for fragment in operation_fragments(&transaction.operation) {
+            for file in &fragment.files {
+                if let Err(error) = cleanup_data_file(dataset, file).await {
+                    log::warn!(
+                        "Failed to clean up uncommitted insert data file '{}': {error}",
+                        file.path
+                    );
+                }
+            }
+        }
+    }
+}
+
+async fn cleanup_data_file(dataset: &Dataset, file: &DataFile) -> lance::Result<()> {
+    let (store, data_path) = dataset.resolve_data_file_location(file).await?;
+    if let Some(stem) = file
+        .path
+        .strip_suffix(".lance")
+        .filter(|stem| !stem.is_empty() && !stem.contains('/'))
+    {
+        let parent: object_store::path::Path = data_path
+            .parts()
+            .take(data_path.parts_count() - 1)
+            .collect();
+        let blob_dir = parent.join(stem);
+        let mut blobs = store.inner.list(Some(&blob_dir));
+        while let Some(blob) = blobs.try_next().await? {
+            delete_if_present(&store, &blob.location).await?;
+        }
+    }
+    delete_if_present(&store, &data_path).await
+}
+
+async fn delete_if_present(
+    store: &lance_io::object_store::ObjectStore,
+    path: &object_store::path::Path,
+) -> lance::Result<()> {
+    match store.delete(path).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.is_not_found() => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// ExecutionPlan for inserting data into a native LanceDB table.
 ///
 /// This plan executes inserts by:
@@ -84,7 +214,7 @@ pub struct InsertExec {
     write_params: WriteParams,
     tracker: Option<Arc<WriteProgressTracker>>,
     properties: Arc<PlanProperties>,
-    partial_transactions: Arc<Mutex<Vec<Transaction>>>,
+    uncommitted: Arc<UncommittedInsert>,
     metrics: ExecutionPlanMetricsSet,
 }
 
@@ -114,6 +244,7 @@ impl InsertExec {
             Boundedness::Bounded,
         );
 
+        let uncommitted = Arc::new(UncommittedInsert::new(dataset.clone()));
         Self {
             ds_wrapper,
             dataset,
@@ -121,9 +252,14 @@ impl InsertExec {
             write_params,
             tracker,
             properties: Arc::new(properties),
-            partial_transactions: Arc::new(Mutex::new(Vec::with_capacity(num_partitions))),
+            uncommitted,
             metrics: ExecutionPlanMetricsSet::new(),
         }
+    }
+
+    /// Remove data files written by partitions that were never committed.
+    pub(crate) async fn abort(&self) {
+        self.uncommitted.abort().await;
     }
 }
 
@@ -198,7 +334,7 @@ impl ExecutionPlan for InsertExec {
         let input_plan = self.input.clone();
         let dataset = self.dataset.clone();
         let mut write_params = self.write_params.clone();
-        let partial_transactions = self.partial_transactions.clone();
+        let uncommitted = self.uncommitted.clone();
         let total_partitions = self.input.output_partitioning().partition_count();
         let ds_wrapper = self.ds_wrapper.clone();
         let tracker = self.tracker.clone();
@@ -245,27 +381,23 @@ impl ExecutionPlan for InsertExec {
                 }));
             }
 
-            let transaction = InsertBuilder::new(dataset.clone())
+            let transaction = match InsertBuilder::new(dataset.clone())
                 .with_params(&write_params)
                 .execute_uncommitted_stream(input_stream)
-                .await?;
-
-            let num_rows = count_rows_from_operation(&transaction.operation);
-
-            let to_commit = {
-                // Don't hold the lock over an await point.
-                let mut txns = partial_transactions
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                txns.push(transaction);
-                if txns.len() == total_partitions {
-                    Some(std::mem::take(&mut *txns))
-                } else {
-                    None
+                .await
+            {
+                Ok(transaction) => transaction,
+                Err(error) => {
+                    // Another partition may already have written fragments.
+                    uncommitted.abort().await;
+                    return Err(error.into());
                 }
             };
 
-            if let Some(transactions) = to_commit
+            let num_rows = count_rows_from_operation(&transaction.operation);
+
+            if let PartitionFinish::Commit(transactions) =
+                uncommitted.finish(transaction, total_partitions)
                 && let Some(merged_txn) = merge_transactions(transactions)
             {
                 let new_dataset = CommitBuilder::new(dataset.clone())
