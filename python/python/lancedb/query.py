@@ -51,7 +51,12 @@ from .expr import Expr
 from .rerankers.base import Reranker
 from .rerankers.rrf import RRFReranker
 from .rerankers.util import check_reranker_result
-from .schema import blob_column_paths, is_blob_like_field, schema_has_blob_field
+from .schema import (
+    blob_column_paths,
+    is_blob_like_field,
+    schema_has_blob_field,
+    type_contains_map,
+)
 from .util import (
     _validate_query_vector,
     add_note,
@@ -123,6 +128,41 @@ def _has_alias_value(alias: Any, row: dict) -> bool:
     if isinstance(alias, pydantic.AliasPath):
         return alias.search_dict_for_path(row) is not PydanticUndefined
     return isinstance(alias, str) and alias in row
+
+
+def _maps_to_dicts(value: Any, arrow_type: pa.DataType) -> Any:
+    """Turn the maps in `value`, which Arrow returns as key-value pairs, into dicts."""
+    if value is None:
+        return None
+    if pa.types.is_map(arrow_type):
+        return {
+            _maps_to_dicts(key, arrow_type.key_type): _maps_to_dicts(
+                item, arrow_type.item_type
+            )
+            for key, item in value
+        }
+    if pa.types.is_struct(arrow_type):
+        return {
+            field.name: _maps_to_dicts(value[field.name], field.type)
+            for field in arrow_type
+        }
+    if (
+        pa.types.is_list(arrow_type)
+        or pa.types.is_large_list(arrow_type)
+        or pa.types.is_fixed_size_list(arrow_type)
+    ):
+        return [_maps_to_dicts(item, arrow_type.value_type) for item in value]
+    return value
+
+
+def _table_to_rows(table: pa.Table) -> List[dict]:
+    """Rows of `table` as dicts, with map values as dicts as pydantic expects."""
+    rows = table.to_pylist()
+    map_fields = [field for field in table.schema if type_contains_map(field.type)]
+    for row in rows:
+        for field in map_fields:
+            row[field.name] = _maps_to_dicts(row[field.name], field.type)
+    return rows
 
 
 def _rows_to_models(model: type[T], rows: List[dict]) -> List[T]:
@@ -1900,7 +1940,7 @@ class LanceQueryBuilder(ABC):
         -------
         List[LanceModel]
         """
-        return _rows_to_models(model, self.to_arrow(timeout=timeout).to_pylist())
+        return _rows_to_models(model, _table_to_rows(self.to_arrow(timeout=timeout)))
 
     def to_polars(self, *, timeout: Optional[timedelta] = None) -> "pl.DataFrame":
         """
@@ -5365,7 +5405,7 @@ class AsyncQueryBase(object):
         list[LanceModel]
         """
         return _rows_to_models(
-            model, (await self.to_arrow(timeout=timeout)).to_pylist()
+            model, _table_to_rows(await self.to_arrow(timeout=timeout))
         )
 
     async def explain_plan(self, verbose: Optional[bool] = False):
