@@ -10,7 +10,6 @@ use futures::future::BoxFuture;
 
 use crate::Result;
 use crate::database::Database;
-use crate::error::Error;
 
 /// Configure dropping a table with [`super::Connection::drop_table`].
 ///
@@ -49,8 +48,8 @@ impl DropTableBuilder {
 
     /// Succeed without error when the table does not exist.
     ///
-    /// Defaults to false, which reports [`Error::TableNotFound`] for a missing
-    /// table. Older LanceDB Enterprise servers answer a drop of a missing table
+    /// Defaults to false, which reports [`Error::TableNotFound`](crate::Error::TableNotFound)
+    /// for a missing table. Older LanceDB Enterprise servers answer a drop of a missing table
     /// with success, so against them a missing table is never reported and this
     /// setting has no effect. On an Enterprise cluster that drops tables in the
     /// background, dropping a table again while the earlier drop is still
@@ -70,13 +69,14 @@ impl DropTableBuilder {
 
 impl DropTableRequest {
     async fn execute(self) -> Result<()> {
-        match self
-            .database
-            .drop_table(&self.name, &self.namespace_path)
-            .await
-        {
-            Err(Error::TableNotFound { .. }) if self.ignore_missing => Ok(()),
-            result => result,
+        if self.ignore_missing {
+            self.database
+                .drop_table_if_exists(&self.name, &self.namespace_path)
+                .await
+        } else {
+            self.database
+                .drop_table(&self.name, &self.namespace_path)
+                .await
         }
     }
 }

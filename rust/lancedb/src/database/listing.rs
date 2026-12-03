@@ -752,7 +752,8 @@ impl ListingDatabase {
 
     /// Drop each of `names`. With `ignore_missing`, a name with no table counts as
     /// dropped, which is what a bulk drop needs when another caller removed a table
-    /// after it was listed.
+    /// after it was listed, and what a single drop asks for with
+    /// [`Database::drop_table_if_exists`].
     async fn drop_tables(&self, names: Vec<String>, ignore_missing: bool) -> Result<()> {
         let object_store_params = ObjectStoreParams {
             storage_options_accessor: if self.storage_options.is_empty() {
@@ -1371,6 +1372,16 @@ impl Database for ListingDatabase {
         self.drop_tables(vec![name.to_string()], false).await
     }
 
+    async fn drop_table_if_exists(&self, name: &str, namespace_path: &[String]) -> Result<()> {
+        if !namespace_path.is_empty() {
+            return self
+                .namespace_database()
+                .drop_table_if_exists(name, namespace_path)
+                .await;
+        }
+        self.drop_tables(vec![name.to_string()], true).await
+    }
+
     #[allow(deprecated)]
     async fn drop_all_tables(&self, namespace_path: &[String]) -> Result<()> {
         // Check if namespace parameter is provided
@@ -1923,6 +1934,42 @@ mod tests {
             matches!(result, Err(Error::TableNotFound { .. })),
             "{result:?}"
         );
+    }
+
+    /// On an object store, a drop that ignores a missing table skips the listing that only
+    /// detects one, leaving the listing that finds the objects to delete.
+    #[tokio::test]
+    async fn test_drop_table_ignore_missing_skips_existence_listing() {
+        let uri = format!("memory:///drop-ignore-missing-{}", uuid::Uuid::new_v4());
+        let conn = crate::connect(&uri).execute().await.unwrap();
+        let db = conn
+            .database()
+            .as_any()
+            .downcast_ref::<ListingDatabase>()
+            .unwrap();
+        create_tables(db, &["checked", "unchecked"]).await;
+        let lists = || {
+            db.object_store
+                .io_tracker()
+                .incremental_stats()
+                .requests
+                .iter()
+                .filter(|request| request.method == "list")
+                .count()
+        };
+
+        lists();
+        conn.drop_table("checked", &[]).await.unwrap();
+        assert_eq!(lists(), 2);
+        conn.drop_table("unchecked", &[])
+            .ignore_missing(true)
+            .await
+            .unwrap();
+        assert_eq!(lists(), 1);
+        conn.drop_table("unchecked", &[])
+            .ignore_missing(true)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
