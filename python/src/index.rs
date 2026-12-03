@@ -7,20 +7,20 @@ use lancedb::index::vector::{
     IvfPqIndexBuilder, IvfRqIndexBuilder, IvfSqIndexBuilder,
 };
 use lancedb::index::{
+    Index as LanceDbIndex, IndexType,
     scalar::{
         BTreeIndexBuilder, BloomFilterIndexBuilder, DocumentGranularity, FmIndexBuilder,
         FtsIndexBuilder, NGramIndexBuilder, PluginIndexBuilder, RTreeIndexBuilder,
         ZoneMapIndexBuilder,
     },
-    Index as LanceDbIndex, IndexType,
 };
-use pyo3::types::PyStringMethods;
 use pyo3::IntoPyObject;
+use pyo3::types::PyStringMethods;
 use pyo3::{
+    Bound, FromPyObject, Py, PyAny, PyResult, Python,
     exceptions::{PyKeyError, PyValueError},
     intern, pyclass, pymethods,
     types::{PyAnyMethods, PyString},
-    Bound, FromPyObject, Py, PyAny, PyResult, Python,
 };
 
 use crate::util::parse_distance_type;
