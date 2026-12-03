@@ -3,6 +3,7 @@
 
 from abc import ABC, abstractmethod
 import copy
+import re
 from typing import List, Optional, Tuple, Union
 
 from lancedb.util import add_note
@@ -11,6 +12,15 @@ import pyarrow as pa
 from pydantic import BaseModel, Field, PrivateAttr
 
 from .utils import TEXT, retry_with_exponential_backoff
+
+
+# Names that mark a string inside a nested setting, such as an HTTP header, as a
+# credential. The match is case-insensitive and covers `Authorization`,
+# `X-API-Key`, `api_key`, `access_token`, `password` and similar.
+_NESTED_CREDENTIAL_NAME = re.compile(
+    r"authorization|api[-_]?key|token|secret|password|passwd|cookie|credential|^auth$",
+    re.IGNORECASE,
+)
 
 
 class UntrustedEmbeddingConfigError(PermissionError):
@@ -53,7 +63,7 @@ class EmbeddingFunction(BaseModel, ABC):
         """
         from .registry import EmbeddingFunctionRegistry
 
-        resolved_kwargs = cls.__resolveVariables(kwargs)
+        resolved_kwargs = cls.__resolveVariables(kwargs, reject_nested_credentials=True)
         instance = cls(**resolved_kwargs)
         instance._original_args = dict(kwargs)
         if (
@@ -75,9 +85,14 @@ class EmbeddingFunction(BaseModel, ABC):
         return cls.__resolveVariables(args)
 
     @classmethod
-    def __resolveVariables(cls, args: dict) -> dict:
+    def __resolveVariables(cls, args: dict, reject_nested_credentials=False) -> dict:
         """
-        Resolve variables in the args
+        Resolve variables in the args.
+
+        With `reject_nested_credentials`, a string under a credential-like name
+        inside a dict or list setting, such as `default_headers`, must be a
+        `$var:` reference. Config being restored from table metadata is not
+        checked, so tables that already hold such values stay readable.
         """
         from .registry import EmbeddingFunctionRegistry
 
@@ -86,6 +101,11 @@ class EmbeddingFunction(BaseModel, ABC):
         registry = EmbeddingFunctionRegistry.get_instance()
         sensitive_keys = cls.sensitive_keys()
         for k, v in new_args.items():
+            if isinstance(v, (dict, list, tuple)):
+                new_args[k] = cls._resolve_nested(
+                    registry, k, v, reject_nested_credentials
+                )
+                continue
             if isinstance(v, str) and not v.startswith("$var:") and k in sensitive_keys:
                 exc = ValueError(
                     f"Sensitive key '{k}' cannot be set to a hardcoded value"
@@ -115,6 +135,60 @@ class EmbeddingFunction(BaseModel, ABC):
                     except KeyError:
                         new_args[k] = default
         return new_args
+
+    @classmethod
+    def _resolve_nested(cls, registry, key, value, reject_credentials):
+        """
+        Resolve `$var:` references inside a dict, list or tuple setting.
+
+        `key` is the name the value sits under, which decides whether a plain
+        string there is a hardcoded credential.
+        """
+        if isinstance(value, dict):
+            return {
+                k: cls._resolve_nested(registry, k, v, reject_credentials)
+                for k, v in value.items()
+            }
+        if isinstance(value, (list, tuple)):
+            resolved = [
+                cls._resolve_nested(registry, key, v, reject_credentials) for v in value
+            ]
+            return resolved if isinstance(value, list) else tuple(resolved)
+        if not isinstance(value, str):
+            return value
+        if value.startswith("$var:"):
+            return cls._resolve_var(registry, value)
+        if (
+            reject_credentials
+            and isinstance(key, str)
+            and _NESTED_CREDENTIAL_NAME.search(key)
+        ):
+            exc = ValueError(
+                f"Sensitive key '{key}' cannot be set to a hardcoded value"
+            )
+            add_note(exc, "Help: Use $var: to set sensitive keys to variables")
+            raise exc
+        return value
+
+    @staticmethod
+    def _resolve_var(registry, value: str):
+        parts = value[5:].split(":", maxsplit=1)
+        if len(parts) == 1:
+            try:
+                return registry.get_var(parts[0])
+            except KeyError:
+                exc = ValueError("Variable '{}' not found in registry".format(parts[0]))
+                add_note(
+                    exc,
+                    "Help: Variables are reset in new Python sessions. "
+                    "Use `registry.set_var` to set variables.",
+                )
+                raise exc
+        name, default = parts
+        try:
+            return registry.get_var(name)
+        except KeyError:
+            return default
 
     @staticmethod
     def sensitive_keys() -> List[str]:

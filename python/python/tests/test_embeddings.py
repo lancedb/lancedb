@@ -246,6 +246,68 @@ def test_embedding_function_variables():
     assert func.safe_model_dump()["secret_key"] == "$var:secret"
 
 
+@pytest.mark.parametrize(
+    "name,kwargs,key",
+    [
+        (
+            "openai",
+            {"default_headers": {"Authorization": "Bearer sk-1"}},
+            "Authorization",
+        ),
+        ("openai", {"default_headers": {"x-api-key": "sk-1"}}, "x-api-key"),
+        (
+            "ollama",
+            {"ollama_client_kwargs": {"headers": {"Authorization": "Bearer sk-1"}}},
+            "Authorization",
+        ),
+        ("ollama", {"ollama_client_kwargs": {"auth": ["user", "pw"]}}, "auth"),
+    ],
+)
+def test_nested_credentials_cannot_be_hardcoded(name, kwargs, key):
+    registry = EmbeddingFunctionRegistry.get_instance()
+
+    with pytest.raises(
+        ValueError, match=f"Sensitive key '{key}' cannot be set to a hardcoded value"
+    ):
+        registry.get(name).create(**kwargs)
+
+
+def test_nested_credentials_use_variables_and_are_not_serialized():
+    registry = EmbeddingFunctionRegistry.get_instance()
+    registry.set_var("gateway_token", "Bearer sk-secret")
+
+    func = registry.get("openai").create(
+        default_headers={
+            "Authorization": "$var:gateway_token",
+            "X-Request-Source": "ci",
+        }
+    )
+
+    assert func.default_headers["Authorization"] == "Bearer sk-secret"
+    dumped = func.safe_model_dump()
+    assert dumped["default_headers"]["Authorization"] == "$var:gateway_token"
+    assert "sk-secret" not in str(dumped)
+
+
+def test_nested_settings_that_are_not_credentials_are_allowed():
+    registry = EmbeddingFunctionRegistry.get_instance()
+
+    registry.get("openai").create(default_headers={"X-Request-Source": "ci"})
+    func = registry.get("ollama").create(
+        options={"num_predict": 8, "max_tokens": 5}, ollama_client_kwargs={"timeout": 5}
+    )
+    assert func.options["max_tokens"] == 5
+
+
+def test_restoring_existing_metadata_with_nested_credentials_still_works():
+    # Tables written before this check may already hold a hardcoded header.
+    # Opening them must keep working; only creating a new config is checked.
+    cls = EmbeddingFunctionRegistry.get_instance().get("openai")
+    args = {"default_headers": {"Authorization": "Bearer old"}}
+
+    assert cls._resolve_variables(args) == args
+
+
 def test_openai_variables_survive_metadata_round_trip():
     registry = EmbeddingFunctionRegistry.get_instance()
 
