@@ -306,6 +306,10 @@ def test_parameters_reach_the_server_as_the_values_that_were_sent(named):
             writer.close()
 
     vector = np.array([0.1, 1e-45, -0.0], dtype=np.float32)
+    tensor_type = pa.fixed_shape_tensor(pa.float32(), [2])
+    tensors = pa.ExtensionArray.from_storage(
+        tensor_type, pa.array([[0.5, 1.25], None], type=tensor_type.storage_type)
+    )
     parameters = {
         "vector": vector,
         "k": 10,
@@ -314,6 +318,8 @@ def test_parameters_reach_the_server_as_the_values_that_were_sent(named):
         "null_list": pa.scalar(None, pa.list_(pa.int64())),
         "null_map": pa.scalar(None, pa.map_(pa.string(), pa.int64())),
         "nested_list": pa.scalar([[1, None], None], pa.list_(pa.list_(pa.int64()))),
+        "tensor": tensors[0],
+        "null_tensor": tensors[1],
     }
     with EchoServer() as server:
         db = lancedb.connect(
@@ -340,7 +346,14 @@ def test_parameters_reach_the_server_as_the_values_that_were_sent(named):
     assert echoed.column("k").to_pylist() == [10]
     assert echoed.schema.field("time").type == pa.time64("ns")
     assert echoed.column("time").cast(pa.int64()).to_pylist() == [1001]
-    for name in ["null_vector", "null_list", "null_map", "nested_list"]:
+    for name in (
+        "null_vector",
+        "null_list",
+        "null_map",
+        "nested_list",
+        "tensor",
+        "null_tensor",
+    ):
         value = parameters[name]
         assert echoed.schema.field(name).type == value.type
         assert echoed.column(name)[0].equals(value)
