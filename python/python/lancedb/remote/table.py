@@ -85,11 +85,12 @@ from ..table import (
     CompactionResult,
     IndexStatistics,
     Query,
+    StagedWrite,
     Table,
     TableDelta,
     Tags,
 )
-from ..types import BaseTokenizerType, ScalarIndexType
+from ..types import AddMode, BaseTokenizerType, ScalarIndexType
 from ..util import infer_vector_column_name
 
 if TYPE_CHECKING:
@@ -826,6 +827,12 @@ class RemoteTable(Table):
         finally:
             if owns:
                 progress.close()
+
+    def begin_write(self, mode: AddMode = "append") -> StagedWrite:
+        return StagedWrite(LOOP.run(self._table.begin_write(mode)))
+
+    def open_write(self, write_id: str) -> StagedWrite:
+        return StagedWrite(LOOP.run(self._table.open_write(write_id)))
 
     def search(
         self,

@@ -126,6 +126,87 @@ impl Scannable for Vec<RecordBatch> {
     }
 }
 
+pub struct RecordBatchReaderScannable {
+    reader: Option<Box<dyn RecordBatchReader + Send>>,
+    schema: SchemaRef,
+}
+
+impl RecordBatchReaderScannable {
+    pub fn new(reader: Box<dyn RecordBatchReader + Send>) -> Self {
+        let schema = RecordBatchReader::schema(reader.as_ref());
+        Self {
+            reader: Some(reader),
+            schema,
+        }
+    }
+}
+
+impl Scannable for RecordBatchReaderScannable {
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+
+    fn scan_as_stream(&mut self) -> SendableRecordBatchStream {
+        let schema = self.schema.clone();
+        let Some(reader) = self.reader.take() else {
+            return Box::pin(SimpleRecordBatchStream {
+                schema,
+                stream: once(async {
+                    Err(Error::InvalidInput {
+                        message: "Reader has already been consumed".to_string(),
+                    })
+                }),
+            });
+        };
+
+        // Bridge the blocking RecordBatchReader to an async stream via a channel.
+        let (tx, rx) = tokio::sync::mpsc::channel::<crate::Result<RecordBatch>>(2);
+        let handle = tokio::task::spawn_blocking(move || {
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for batch in reader {
+                    if tx.blocking_send(batch.map_err(Into::into)).is_err() {
+                        return;
+                    }
+                }
+            }))
+            .is_err();
+            if panicked {
+                // A panic in the reader must not look like a clean EOF: the
+                // write path would otherwise commit a silently truncated input.
+                let _ = tx.blocking_send(Err(Error::Runtime {
+                    message: "RecordBatchReader panicked while producing a batch".to_string(),
+                }));
+            }
+        });
+        let stream =
+            futures::stream::unfold((rx, Some(handle)), |(mut rx, mut handle)| async move {
+                if let Some(item) = rx.recv().await {
+                    return Some((item, (rx, handle)));
+                }
+                // The channel closed: only a clean exit of the reader task is
+                // an EOF. A failed task is an error, never a truncated stream.
+                match handle.take() {
+                    Some(handle) => match handle.await {
+                        Ok(()) => None,
+                        Err(join_error) => Some((
+                            Err(Error::Runtime {
+                                message: format!(
+                                    "RecordBatchReader blocking task failed: {join_error}"
+                                ),
+                            }),
+                            (rx, None),
+                        )),
+                    },
+                    None => None,
+                }
+            })
+            .fuse();
+        Box::pin(SimpleRecordBatchStream { schema, stream })
+    }
+}
+
+// Preserve the existing trait implementation for callers that explicitly use
+// `Box<dyn RecordBatchReader + Send>` with APIs other than merge_insert.
 impl Scannable for Box<dyn RecordBatchReader + Send> {
     fn schema(&self) -> SchemaRef {
         RecordBatchReader::schema(self.as_ref())
@@ -133,34 +214,57 @@ impl Scannable for Box<dyn RecordBatchReader + Send> {
 
     fn scan_as_stream(&mut self) -> SendableRecordBatchStream {
         let schema = Scannable::schema(self);
+        RecordBatchReaderScannable::new(std::mem::replace(
+            self,
+            Box::new(RecordBatchIterator::new(
+                vec![Err(ArrowError::InvalidArgumentError(
+                    "Reader has already been consumed".into(),
+                ))],
+                schema,
+            )),
+        ))
+        .scan_as_stream()
+    }
+}
 
-        // Swap self with a reader that errors on iteration, so a second call
-        // produces a clear error instead of silently returning empty data.
-        let err_reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
-            vec![Err(ArrowError::InvalidArgumentError(
-                "Reader has already been consumed".into(),
-            ))],
-            schema.clone(),
-        ));
-        let reader = std::mem::replace(self, err_reader);
+pub trait IntoScannable {
+    fn into_scannable(self) -> Box<dyn Scannable>;
+}
 
-        // Bridge the blocking RecordBatchReader to an async stream via a channel.
-        let (tx, rx) = tokio::sync::mpsc::channel::<crate::Result<RecordBatch>>(2);
-        tokio::task::spawn_blocking(move || {
-            for batch_result in reader {
-                let result = batch_result.map_err(Into::into);
-                if tx.blocking_send(result).is_err() {
-                    break;
-                }
-            }
-        });
+impl IntoScannable for RecordBatch {
+    fn into_scannable(self) -> Box<dyn Scannable> {
+        Box::new(self)
+    }
+}
 
-        let stream = futures::stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|batch| (batch, rx))
-        })
-        .fuse();
+impl IntoScannable for Vec<RecordBatch> {
+    fn into_scannable(self) -> Box<dyn Scannable> {
+        Box::new(self)
+    }
+}
 
-        Box::pin(SimpleRecordBatchStream { schema, stream })
+impl IntoScannable for SendableRecordBatchStream {
+    fn into_scannable(self) -> Box<dyn Scannable> {
+        Box::new(self)
+    }
+}
+
+impl IntoScannable for Box<dyn Scannable> {
+    fn into_scannable(self) -> Box<dyn Scannable> {
+        self
+    }
+}
+
+impl<R: RecordBatchReader + Send + 'static> IntoScannable for Box<R> {
+    fn into_scannable(self) -> Box<dyn Scannable> {
+        let reader: Box<dyn RecordBatchReader + Send> = self;
+        Box::new(RecordBatchReaderScannable::new(reader))
+    }
+}
+
+impl IntoScannable for Box<dyn RecordBatchReader + Send> {
+    fn into_scannable(self) -> Box<dyn Scannable> {
+        Box::new(RecordBatchReaderScannable::new(self))
     }
 }
 
@@ -526,7 +630,7 @@ pub(crate) fn estimate_write_partitions(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::record_batch;
+    use arrow_array::{RecordBatchIterator, record_batch};
     use futures::TryStreamExt;
 
     #[tokio::test]
@@ -566,6 +670,16 @@ mod tests {
         assert_eq!(result2[1], batches[1]);
     }
 
+    #[test]
+    fn test_vec_batch_num_rows() {
+        let batches = vec![
+            record_batch!(("id", Int64, [0, 1])).unwrap(),
+            record_batch!(("id", Int64, [2, 3, 4])).unwrap(),
+        ];
+        assert_eq!(batches.num_rows(), Some(5));
+        assert!(batches.rescannable());
+    }
+
     #[tokio::test]
     async fn test_vec_batch_empty_errors() {
         let mut empty: Vec<RecordBatch> = vec![];
@@ -594,6 +708,35 @@ mod tests {
         let result2 = stream2.next().await;
         assert!(result2.is_some());
         assert!(result2.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn test_record_batch_reader_adapter_preserves_schema_and_errors_once() {
+        let batch = record_batch!(("id", Int64, [0, 1])).unwrap();
+        let schema = batch.schema();
+        let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            vec![Ok(batch.clone())],
+            schema.clone(),
+        ));
+        let mut source = RecordBatchReaderScannable::new(reader);
+
+        assert_eq!(source.schema(), schema);
+        assert!(!source.rescannable());
+        assert_eq!(
+            source
+                .scan_as_stream()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap(),
+            vec![batch]
+        );
+
+        let error = source
+            .scan_as_stream()
+            .try_collect::<Vec<_>>()
+            .await
+            .expect_err("second scan must fail");
+        assert!(error.to_string().contains("already been consumed"));
     }
 
     #[tokio::test]
@@ -1124,6 +1267,21 @@ mod tests {
                 matches!(&err, Error::InvalidInput { message } if message.contains("score")),
                 "expected InvalidInput about missing 'score' column, got: {err:?}"
             );
+        }
+
+        #[tokio::test]
+        async fn test_record_batch_reader_scannable_empty_reader_fused_after_eof() {
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+            let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+                Vec::<std::result::Result<RecordBatch, ArrowError>>::new(),
+                schema.clone(),
+            ));
+            let mut scannable = RecordBatchReaderScannable::new(reader);
+            assert_eq!(scannable.schema(), schema);
+
+            let mut stream = scannable.scan_as_stream();
+            assert!(stream.next().await.is_none());
+            assert!(stream.next().await.is_none());
         }
     }
 

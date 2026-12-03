@@ -3767,7 +3767,9 @@ mod tests {
             .base_table()
             .merge_insert(
                 merge,
-                Box::new(RecordBatchIterator::new(vec![Ok(source)], schema.clone())),
+                Box::new(crate::data::scannable::RecordBatchReaderScannable::new(
+                    Box::new(RecordBatchIterator::new(vec![Ok(source)], schema.clone())),
+                )),
             )
             .await
             .unwrap();

@@ -1695,6 +1695,58 @@ def test_watsonx_reranker_nullable_documents(tmp_path, mocker, texts, expected_i
         reranker._client.generate.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("texts", "expected_ids"),
+    [
+        (["first document", None, "last document"], [2, 0]),
+        ([None, None, None], []),
+    ],
+)
+def test_cross_encoder_reranker_nullable_documents(
+    tmp_path, mocker, texts, expected_ids
+):
+    pytest.importorskip("torch")
+    table = lancedb.connect(tmp_path).create_table(
+        "documents",
+        pa.table(
+            {
+                "id": [0, 1, 2],
+                "text": pa.array(texts, type=pa.string()),
+                "vector": pa.array(
+                    [[0.0, 0.0], [0.5, 0.0], [1.0, 0.0]],
+                    type=pa.list_(pa.float32(), 2),
+                ),
+            }
+        ),
+    )
+    reranker = CrossEncoderReranker(device="cpu", return_score="all")
+    reranker.model = mocker.Mock()
+
+    def predict(pairs, **kwargs):
+        assert pairs == [
+            ["Which document is last?", "first document"],
+            ["Which document is last?", "last document"],
+        ]
+        return [0.7, 0.9]
+
+    reranker.model.predict.side_effect = predict
+    result = (
+        table.search([0.0, 0.0])
+        .limit(3)
+        .rerank(reranker, query_string="Which document is last?")
+        .to_arrow()
+    )
+
+    assert result["id"].to_pylist() == expected_ids
+    assert result.schema.field("_relevance_score").type == pa.float32()
+    assert "_distance" in result.column_names
+    if expected_ids:
+        assert result["_relevance_score"].to_pylist() == pytest.approx([0.9, 0.7])
+        reranker.model.predict.assert_called_once()
+    else:
+        reranker.model.predict.assert_not_called()
+
+
 class _QueryRecordingReranker(RRFReranker):
     def __init__(self):
         super().__init__()

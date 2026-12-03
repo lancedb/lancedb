@@ -78,7 +78,7 @@ from .materialized_view import (
 )
 from .view import ViewDescription as ViewDescription
 from .graph import PropertyGraph, PropertyGraphDescription
-from .table import AsyncTable, CompactionOptions, Table
+from .table import AsyncStagedWrite, AsyncTable, CompactionOptions, StagedWrite, Table
 from .query import ColumnOrdering as ColumnOrdering
 from .types import BaseTokenizerType
 from ._lancedb import Session
@@ -677,6 +677,8 @@ __all__ = [
     "AsyncSqlQuery",
     "AsyncLanceNamespaceDBConnection",
     "AsyncTable",
+    "AsyncStagedWrite",
+    "StagedWrite",
     "CompactionOptions",
     "FtsToken",
     "FunctionColumnAutoRefreshStatus",

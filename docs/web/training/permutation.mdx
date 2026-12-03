@@ -80,6 +80,12 @@ To include newly appended rows, build a new `Permutation` (and any `StreamingDat
 against the updated table. Permutations written before this behavior shipped continue to
 read as they did before.
 
+## Sort memory for permutation builds
+
+The permutation sort runs on the SDK client for both Embedded and Enterprise tables. Its memory pool defaults to
+100 MiB. If a permutation sort runs out of memory, set `LANCEDB_PERM_BUILDER_MEMORY_LIMIT` to a byte count in the
+client environment. Shuffle buffers and the materialized permutation can use additional client memory.
+
 ## Output formats {#output-formats}
 
 By default, a `Table` data loader emits Arrow data. `collate_fn` is PyTorch's batching hook: PyTorch calls it to

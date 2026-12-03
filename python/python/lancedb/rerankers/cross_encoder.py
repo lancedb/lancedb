@@ -16,6 +16,8 @@ class CrossEncoderReranker(Reranker):
     Reranks the results using a cross encoder model. The cross encoder model is
     used to score the query and each result. The results are then sorted by the score.
 
+    Rows with null values in ``column`` are omitted from the reranked results.
+
     Parameters
     ----------
     model_name : str, default "cross-encoder/ms-marco-TinyBERT-L-6"
@@ -77,6 +79,9 @@ class CrossEncoderReranker(Reranker):
         return cross_encoder
 
     def _rerank(self, result_set: pa.Table, query: str):
+        if len(result_set) > 0 and result_set[self.column].null_count:
+            # The model can only score text, so rows without it are left out.
+            result_set = result_set.filter(result_set[self.column].is_valid())
         result_set = self._handle_empty_results(result_set)
         if len(result_set) == 0:
             return result_set
