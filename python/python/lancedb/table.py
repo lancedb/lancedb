@@ -9509,8 +9509,10 @@ class AsyncTable:
         if fill_value is None:
             fill_value = 0.0
         has_blob_v2 = bool(blob_v2_column_paths(schema))
+        has_map = any(type_contains_map(field.type) for field in schema)
+
         if isinstance(new_data, (list, dict, LanceModel)) or (
-            has_blob_v2
+            (has_blob_v2 or has_map)
             and _check_for_pandas(new_data)
             and isinstance(new_data, pd.DataFrame)
         ):

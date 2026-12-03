@@ -7787,6 +7787,51 @@ async def test_merge_insert_source_collect_threshold_propagation_and_override(tm
         opened.merge_insert("id").source_collect_threshold_bytes(-5)
 
 
+def test_merge_insert_pandas_map_column(tmp_path):
+    pd = pytest.importorskip("pandas")
+
+    db = lancedb.connect(tmp_path)
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("attrs", pa.map_(pa.string(), pa.int64())),
+        ]
+    )
+    table = db.create_table(
+        "pandas_map_merge",
+        pa.Table.from_pylist([{"id": 1, "attrs": [("before", 1)]}], schema=schema),
+    )
+    source = pd.DataFrame([{"id": 1, "attrs": {"after": 2}}])
+
+    result = table.merge_insert("id").when_matched_update_all().execute(source)
+
+    assert result.num_updated_rows == 1
+    assert table.to_arrow().to_pylist() == [{"id": 1, "attrs": [("after", 2)]}]
+
+
+@pytest.mark.asyncio
+async def test_merge_insert_pandas_map_column_async(tmp_path):
+    pd = pytest.importorskip("pandas")
+
+    db = await lancedb.connect_async(tmp_path)
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("attrs", pa.map_(pa.string(), pa.int64())),
+        ]
+    )
+    table = await db.create_table(
+        "pandas_map_merge",
+        pa.Table.from_pylist([{"id": 1, "attrs": [("before", 1)]}], schema=schema),
+    )
+    source = pd.DataFrame([{"id": 1, "attrs": {"after": 2}}])
+
+    result = await table.merge_insert("id").when_matched_update_all().execute(source)
+
+    assert result.num_updated_rows == 1
+    assert (await table.to_arrow()).to_pylist() == [{"id": 1, "attrs": [("after", 2)]}]
+
+
 def test_merge_insert_scannable_sources(tmp_path):
     import pyarrow.dataset as ds
 
