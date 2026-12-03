@@ -36,7 +36,7 @@ import torch
 from lancedb.streaming import StreamingDataset
 
 db = lancedb.connect("./data")              # a local folder or s3://bucket/path
-tbl = db.create_table("images", data)       # or db.open_table("images") for an existing images.lance
+tbl = db.create_table("images", data)       # or db.open_table("images")
 
 # Curate: drop low-quality rows
 tbl.delete("width < 256 OR caption IS NULL")
@@ -54,7 +54,7 @@ hits = tbl.search(query_embedding).where("aspect_ratio > 1.5").limit(10).to_pand
 
 ## What you can do
 
-| | | |
+| Stage | What you can do | Docs |
 |---|---|---|
 | **Curate** | Filter, sample, merge and delete rows. Tag and time-travel versions, so every experiment is reproducible. | [Curation →](https://docs.lancedb.com/curation) |
 | **Transform** | Add and backfill feature columns without rewriting the table, even when it holds images, video and embeddings. | [Feature engineering →](https://docs.lancedb.com/feature-engineering) |
