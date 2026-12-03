@@ -7883,7 +7883,7 @@ def test_merge_insert_scannable_sources(tmp_path):
     ).when_matched_update_all().when_not_matched_insert_all().execute(gen())
     expected_ids = list(range(1, 8))
 
-    # 7. Pandas DataFrame (if installed; preserves num_rows and rescannable on non-blob tables)
+    # 7. Pandas DataFrame (if installed)
     try:
         import pandas as pd
     except ImportError:
