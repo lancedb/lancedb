@@ -9392,10 +9392,12 @@ class AsyncTable:
         if query.scan_in_order is not None:
             async_query = async_query.scan_in_order(query.scan_in_order)
 
-        if query.vector:
-            async_query = async_query.nearest_to(query.vector).distance_range(
-                query.lower_bound, query.upper_bound
-            )
+        if query.vector is not None and len(query.vector) > 0:
+            async_query = async_query.nearest_to(query.vector)
+            if query.lower_bound is not None or query.upper_bound is not None:
+                async_query = async_query.distance_range(
+                    query.lower_bound, query.upper_bound
+                )
             if query.distance_type is not None:
                 async_query = async_query.distance_type(query.distance_type)
             if query.nprobes is not None:

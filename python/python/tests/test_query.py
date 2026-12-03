@@ -2036,7 +2036,7 @@ def test_query_builder_with_different_vector_column():
     table.to_lance.return_value = ds
     builder.to_arrow()
     expected = Query(
-        vector=query,
+        vector=pa.array([4.0, 8.0], type=pa.float32()),
         filter="b < 10",
         limit=2,
         distance_type="cosine",
@@ -4546,3 +4546,646 @@ async def test_reranker_synthesized_blob_column_validated_in_to_pandas(
     await kw_async.to_pandas()
     await kw_async.to_pandas(blob_mode="bytes")
     assert recorded_modes == ["descriptions", "bytes"]
+
+
+def _obj_array(*items):
+    arr = np.empty(len(items), dtype=object)
+    for i, item in enumerate(items):
+        arr[i] = item
+    assert arr.ndim == 1 and arr.dtype == object
+    return arr
+
+
+def _fsl(rows, value_type, *, offset=0):
+    arr = pa.array(rows, type=pa.list_(value_type, len(rows[0])))
+    return arr.slice(offset) if offset else arr
+
+
+def _list_arr(rows, value_type, *, large=False, offset=0):
+    list_type = pa.large_list(value_type) if large else pa.list_(value_type)
+    arr = pa.array(rows, type=list_type)
+    return arr.slice(offset) if offset else arr
+
+
+def _tensor_arr(arr):
+    return pa.FixedShapeTensorArray.from_numpy_ndarray(arr)
+
+
+@pytest.mark.asyncio
+async def test_query_vector_validation_and_json_roundtrip(mem_db, mem_db_async):
+    import pydantic
+
+    v1 = pa.array([1.0, 2.0], type=pa.float32())
+    v2 = pa.array([3.0, 4.0], type=pa.float32())
+    fsl = _fsl([[1.0, 2.0], [3.0, 4.0]], pa.float32())
+
+    q_arr, q_fsl, q_list = Query(vector=v1), Query(vector=fsl), Query(vector=[v1, v2])
+    assert q_arr.vector is v1 and q_arr.model_dump()["vector"] is v1
+    assert q_fsl.vector is fsl and q_fsl.model_dump()["vector"] is fsl
+    assert q_list.vector == [v1, v2] and q_list.vector[0] is v1
+    for q, expected in (
+        (q_arr, [1.0, 2.0]),
+        (q_fsl, [[1.0, 2.0], [3.0, 4.0]]),
+        (q_list, [[1.0, 2.0], [3.0, 4.0]]),
+    ):
+        assert q.model_dump(mode="json")["vector"] == expected
+        assert Query.model_validate_json(q.model_dump_json()).vector == expected
+
+    f16_1d = pa.array(np.array([1.0, 2.0], dtype=np.float16))
+    f16_flat = pa.array(np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float16))
+    for vec, expected in (
+        (f16_1d, [1.0, 2.0]),
+        (pa.FixedSizeListArray.from_arrays(f16_flat, 2), [[1.0, 2.0], [3.0, 4.0]]),
+        (pa.ListArray.from_arrays([0, 2], f16_1d), [[1.0, 2.0]]),
+        (pa.LargeListArray.from_arrays([0, 2], f16_1d), [[1.0, 2.0]]),
+        ([f16_1d], [[1.0, 2.0]]),
+        (_tensor_arr(np.array([[1.0, 2.0]], dtype=np.float16)), [[1.0, 2.0]]),
+    ):
+        q = Query(vector=vec)
+        dumped = q.model_dump(mode="json")["vector"]
+        assert dumped == expected
+        flat = (
+            [x for row in dumped for x in row]
+            if isinstance(dumped[0], list)
+            else dumped
+        )
+        assert all(type(x) is float for x in flat)
+        assert Query.model_validate_json(q.model_dump_json()).vector == expected
+
+    rows = [{"id": 1, "vector": [1.0, 2.0]}, {"id": 2, "vector": [3.0, 4.0]}]
+    sync_tbl = mem_db.create_table("qjson_s", rows)
+    async_tbl = await mem_db_async.create_table("qjson_a", rows)
+    for q, expected in (
+        (sync_tbl.search([1.0, 2.0]).to_query_object(), [1.0, 2.0]),
+        (sync_tbl.search(f16_1d).to_query_object(), [1.0, 2.0]),
+        (async_tbl.vector_search([1.0, 2.0]).to_query_object(), [[1.0, 2.0]]),
+    ):
+        assert Query.model_validate_json(q.model_dump_json()).vector == expected
+
+    for invalid in ("bad", 123, [1.0, "bad"], [v1, "bad"]):
+        with pytest.raises(pydantic.ValidationError):
+            Query(vector=invalid)
+
+
+@pytest.mark.asyncio
+async def test_vector_dispatch_zero_copy_public_api_and_scanner(
+    mem_db, mem_db_async, monkeypatch
+):
+    from lancedb.query import _query_needs_lance_scanner
+
+    rows = [
+        {"id": 1, "text": "alpha", "vector": [1.0, 0.0]},
+        {"id": 2, "text": "beta", "vector": [0.0, 1.0]},
+    ]
+    tbl = mem_db.create_table("zc_s", rows)
+    atbl = await mem_db_async.create_table("zc_a", rows)
+
+    vec1 = np.array([1.0, 0.0], dtype=np.float32)
+    vec2 = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
+    pa_vec = pa.array([1.0, 0.0], type=pa.float32())
+    arr1 = tbl.search(vec1)._execution_query_object().vector
+    arr2 = tbl.search(vec2)._execution_query_object().vector
+    assert arr1.buffers()[1].address == vec1.ctypes.data
+    assert isinstance(arr2, pa.FixedSizeListArray)
+    assert arr2.values.buffers()[1].address == vec2.ctypes.data
+    assert tbl.search(pa_vec)._execution_query_object().vector is pa_vec
+
+    obj_batch = _obj_array(
+        np.array([1.0, 2.0], dtype=np.float32), np.array([3.0, 4.0], dtype=np.float32)
+    )
+    assert tbl.search(vec2).to_query_object().vector == [[1.0, 0.0], [0.0, 1.0]]
+    assert tbl.search(pa_vec).to_query_object().vector == [1.0, 0.0]
+    assert tbl.search(
+        _fsl([[1.0, 0.0], [0.0, 1.0]], pa.float32())
+    ).to_query_object().vector == [[1.0, 0.0], [0.0, 1.0]]
+    assert tbl.search(obj_batch).to_query_object().vector == [[1.0, 2.0], [3.0, 4.0]]
+
+    # Subclass, instance, and class monkeypatches of to_query_object are honored
+    # during both execution and _query_needs_lance_scanner.
+    calls = []
+
+    class CustomVecBuilder(LanceVectorQueryBuilder):
+        def to_query_object(self) -> Query:
+            calls.append("subclass")
+            q = super().to_query_object()
+            q.limit = 1
+            return q
+
+    class CustomFragBuilder(LanceVectorQueryBuilder):
+        def to_query_object(self) -> Query:
+            calls.append("subclass-frag")
+            return Query(vector=[1.0, 0.0], fragment_ids=[0])
+
+    assert len(CustomVecBuilder(tbl, vec1, "vector").to_arrow()) == 1
+    assert _query_needs_lance_scanner(CustomFragBuilder(tbl, vec1, "vector")) is True
+
+    inst = tbl.search(vec1)
+    orig_bound = inst.to_query_object
+    inst.to_query_object = lambda: calls.append("instance") or orig_bound()
+    inst.limit(1).to_arrow()
+    inst.to_query_object = lambda: Query(vector=[1.0, 0.0], fragment_ids=[0])
+    assert _query_needs_lance_scanner(inst) is True
+
+    orig_cls = LanceVectorQueryBuilder.to_query_object
+
+    def patched_cls(self):
+        calls.append("class")
+        q = orig_cls(self)
+        q.limit = 1
+        q.fragment_ids = [0]
+        return q
+
+    monkeypatch.setattr(LanceVectorQueryBuilder, "to_query_object", patched_cls)
+    cls_builder = tbl.search(vec1)
+    assert _query_needs_lance_scanner(cls_builder) is True
+    assert len(cls_builder.to_arrow()) == 1
+    assert {"subclass", "subclass-frag", "instance", "class"} <= set(calls)
+    monkeypatch.undo()
+
+    # Built-in scanner checks (including hybrid NotImplementedError parity).
+    hybrid = tbl.search(query_type="hybrid").vector(vec1).text("alpha")
+    hybrid._fragments, hybrid._fragment_ids, hybrid._with_row_address = [], [0], True
+    assert _query_needs_lance_scanner(hybrid) is False
+
+    for builder in (
+        tbl.search(vec1),
+        tbl.search(),
+        tbl.search("alpha", query_type="fts"),
+        atbl.query(),
+        tbl.take_row_ids([0]),
+    ):
+        assert _query_needs_lance_scanner(builder) is False
+        builder.with_row_address(True)
+        assert _query_needs_lance_scanner(builder) is True
+
+
+_VALID_VECTOR_CASES = [
+    ("f16", lambda: np.array([1.0, 0.0], dtype=np.float16), False),
+    ("f32", lambda: np.array([1.0, 0.0], dtype=np.float32), False),
+    ("f64", lambda: np.array([1.0, 0.0], dtype=np.float64), False),
+    ("i32", lambda: np.array([1, 0], dtype=np.int32), False),
+    ("bool-list", lambda: [True, False], False),
+    ("bool-np", lambda: np.array([True, False], dtype=np.bool_), False),
+    ("bool-pa", lambda: pa.array([True, False]), False),
+    ("pa-f32", lambda: pa.array([1.0, 0.0], type=pa.float32()), False),
+    ("chunked-f32", lambda: pa.chunked_array([[1.0], [0.0]], type=pa.float32()), False),
+    ("tuple", lambda: (1.0, 0.0), False),
+    ("big-endian-f4", lambda: np.array([1.0, 0.0], dtype=">f4"), False),
+    ("2d-1xD", lambda: np.array([[1.0, 0.0]], dtype=np.float32), False),
+    ("2d-c", lambda: np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32), True),
+    ("2d-f64", lambda: np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float64), True),
+    ("2d-f16", lambda: np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float16), True),
+    (
+        "2d-fortran",
+        lambda: np.asfortranarray([[1.0, 0.0], [0.0, 1.0]], np.float32),
+        True,
+    ),
+    (
+        "2d-strided",
+        lambda: np.array(
+            [[1.0, 9.0, 0.0], [9.0, 9.0, 9.0], [0.0, 9.0, 1.0]], dtype=np.float32
+        )[::2, ::2],
+        True,
+    ),
+    ("fsl", lambda: _fsl([[1.0, 0.0], [0.0, 1.0]], pa.float32()), True),
+    (
+        "fsl-sliced",
+        lambda: _fsl([[9.0, 9.0], [1.0, 0.0], [0.0, 1.0]], pa.float32(), offset=1),
+        True,
+    ),
+    (
+        "fsl-f64-sliced",
+        lambda: _fsl([[9.0, 9.0], [1.0, 0.0], [0.0, 1.0]], pa.float64(), offset=1),
+        True,
+    ),
+    (
+        "tensor-1d",
+        lambda: _tensor_arr(np.array([[1.0, 0.0], [0.0, 1.0]], np.float32)),
+        True,
+    ),
+    ("list-arr", lambda: _list_arr([[1.0, 0.0], [0.0, 1.0]], pa.float32()), True),
+    (
+        "list-sliced",
+        lambda: _list_arr([[9.0, 9.0], [1.0, 0.0], [0.0, 1.0]], pa.float32(), offset=1),
+        True,
+    ),
+    (
+        "large-list-sliced",
+        lambda: _list_arr(
+            [[9.0, 9.0], [1.0, 0.0], [0.0, 1.0]], pa.float32(), large=True, offset=1
+        ),
+        True,
+    ),
+    (
+        "list-np",
+        lambda: [np.array([1.0, 0.0], np.float32), np.array([0.0, 1.0], np.float32)],
+        True,
+    ),
+    (
+        "list-pa",
+        lambda: [
+            pa.array([1.0, 0.0], pa.float32()),
+            pa.array([0.0, 1.0], pa.float32()),
+        ],
+        True,
+    ),
+    (
+        "obj-1d-batch",
+        lambda: _obj_array(
+            np.array([1.0, 0.0], np.float32), np.array([0.0, 1.0], np.float32)
+        ),
+        True,
+    ),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case_id,make_vec,expected_batch",
+    _VALID_VECTOR_CASES,
+    ids=[c[0] for c in _VALID_VECTOR_CASES],
+)
+async def test_vector_dispatch_dtypes_and_shapes(
+    mem_db, mem_db_async, case_id, make_vec, expected_batch
+):
+    rows = [{"id": 1, "vector": [1.0, 0.0]}, {"id": 2, "vector": [0.0, 1.0]}]
+    tbl = mem_db.create_table(f"s_{case_id}", rows)
+    atbl = await mem_db_async.create_table(f"a_{case_id}", rows)
+
+    for res in (
+        tbl.search(make_vec()).limit(1).to_arrow(),
+        await atbl.vector_search(make_vec()).limit(1).to_arrow(),
+    ):
+        assert ("query_index" in res.column_names) is expected_batch
+        if expected_batch:
+            assert dict(zip(res["query_index"].to_pylist(), res["id"].to_pylist())) == {
+                0: 1,
+                1: 2,
+            }
+        else:
+            assert res["id"].to_pylist() == [1]
+
+
+@pytest.mark.asyncio
+async def test_vector_dispatch_binary_generator_and_column_inference(
+    mem_db, mem_db_async
+):
+    bin_data = pa.table(
+        {
+            "id": [1, 2],
+            "vector": pa.array([[1, 2, 3, 4], [255, 0, 0, 0]], pa.list_(pa.uint8(), 4)),
+        },
+        schema=pa.schema([("id", pa.int64()), ("vector", pa.list_(pa.uint8(), 4))]),
+    )
+    btbl = mem_db.create_table("bin_s", bin_data)
+    batbl = await mem_db_async.create_table("bin_a", bin_data)
+    for q, is_batch in (
+        (np.array([1, 2, 3, 4], dtype=np.uint8), False),
+        (pa.array([1, 2, 3, 4], type=pa.uint8()), False),
+        (np.array([[1, 2, 3, 4], [255, 0, 0, 0]], dtype=np.uint8), True),
+    ):
+        for res in (
+            btbl.search(q).distance_type("hamming").limit(1).to_arrow(),
+            await batbl.vector_search(q).distance_type("hamming").limit(1).to_arrow(),
+        ):
+            if is_batch:
+                assert dict(
+                    zip(res["query_index"].to_pylist(), res["id"].to_pylist())
+                ) == {0: 1, 1: 2}
+            else:
+                assert res["id"].to_pylist() == [1]
+
+    atbl = await mem_db_async.create_table(
+        "gen", [{"id": 1, "vector": [1.0, 2.0]}, {"id": 2, "vector": [9.0, 9.0]}]
+    )
+    assert (await atbl.vector_search(float(x) for x in [1, 2]).limit(1).to_arrow())[
+        "id"
+    ].to_pylist() == [1]
+
+    mtbl = mem_db.create_table(
+        "multi_col",
+        schema=pa.schema(
+            [("v2", pa.list_(pa.float32(), 2)), ("v4", pa.list_(pa.float32(), 4))]
+        ),
+    )
+    assert (
+        mtbl.search(_tensor_arr(np.ones((2, 4), np.float32)))
+        .to_query_object()
+        .vector_column
+        == "v4"
+    )
+    assert (
+        mtbl.search(
+            [pa.array([1.0] * 4, pa.float32()), pa.array([2.0] * 4, pa.float32())]
+        )
+        .to_query_object()
+        .vector_column
+        == "v4"
+    )
+
+
+@pytest.mark.asyncio
+async def test_vector_dispatch_string_coercion_and_fallback(mem_db, mem_db_async):
+    import json
+    from lancedb.query import _cast_to_float32
+
+    rows = [{"id": 1, "vector": [1.0, 2.0]}, {"id": 2, "vector": [9.0, 9.0]}]
+    tbl = mem_db.create_table("str_s", rows)
+    atbl = await mem_db_async.create_table("str_a", rows)
+
+    for vec in (
+        ["1.0", "2.0"],
+        np.array(["1.0", "2.0"]),
+        pa.array(["1.0", "2.0"]),
+        pa.array(["1.0", "2.0"], type=pa.large_string()),
+        pa.array(["1.0", "2.0"], type=pa.string_view()),
+        _fsl([["bad", "bad"], ["1.0", "2.0"]], pa.string(), offset=1),
+        _fsl([["bad", "bad"], ["1.0", "2.0"]], pa.string_view(), offset=1),
+        _list_arr([["bad", "bad"], ["1.0", "2.0"]], pa.string(), offset=1),
+        _list_arr([["bad", "bad"], ["1.0", "2.0"]], pa.string_view(), offset=1),
+    ):
+        builder = tbl.search(vec).limit(1)
+        exec_q = builder._execution_query_object()
+        exec_vec = exec_q.vector
+        if isinstance(exec_vec, pa.FixedSizeListArray):
+            assert exec_vec.type.value_type == pa.float32()
+        elif isinstance(exec_vec, list):
+            assert all(v.type == pa.float32() for v in exec_vec)
+        else:
+            assert exec_vec.type == pa.float32()
+        dumped = json.loads(exec_q.model_dump_json())["vector"]
+        flat = dumped[0] if isinstance(dumped[0], list) else dumped
+        assert all(isinstance(x, (int, float)) for x in flat)
+        assert builder.to_arrow()["id"].to_pylist() == [1]
+        assert (await atbl.vector_search(vec).limit(1).to_arrow())[
+            "id"
+        ].to_pylist() == [1]
+
+    for bad in (
+        ["1.0", "bad"],
+        [["1.0", "bad"], ["1.0", "2.0"]],
+        np.array(["1.0", "bad"]),
+        pa.array(["1.0", "bad"]),
+        pa.array(["1.0", "bad"], type=pa.string_view()),
+    ):
+        with pytest.raises(ValueError):
+            tbl.search(bad)
+        with pytest.raises(ValueError):
+            await atbl.vector_search(bad).to_arrow()
+
+    class _FakeStringView:
+        type = pa.string_view()
+
+        def __init__(self, values, fail_string_cast: bool):
+            self._values, self._fail_string_cast = values, fail_string_cast
+
+        def cast(self, target_type):
+            if target_type == pa.float32():
+                raise pa.ArrowNotImplementedError("no utf8_view -> float32")
+            if self._fail_string_cast:
+                raise pa.ArrowNotImplementedError("no utf8_view -> utf8")
+            return pa.array(self._values, type=pa.string())
+
+        def to_pylist(self):
+            return list(self._values)
+
+    for fail_string_cast in (False, True):
+        out = _cast_to_float32(_FakeStringView(["1.5", "2.5"], fail_string_cast))
+        assert out.type == pa.float32() and out.to_pylist() == [1.5, 2.5]
+
+
+_EMPTY_VECTOR_CASES = [
+    ("empty-list", lambda: []),
+    ("empty-tuple", lambda: ()),
+    ("empty-np", lambda: np.array([])),
+    ("empty-pa", lambda: pa.array([], pa.float32())),
+    ("empty-chunked", lambda: pa.chunked_array([], pa.float32())),
+    ("nested-list", lambda: [[]]),
+    ("nested-np", lambda: [np.array([])]),
+    ("nested-2x0", lambda: [np.empty((2, 0))]),
+    ("nested-pa", lambda: [pa.array([], pa.float32())]),
+    ("obj-empty", lambda: _obj_array(np.array([1.0, 2.0], np.float32), np.array([]))),
+    ("pa-list-empty", lambda: pa.array([[]], pa.list_(pa.float32()))),
+    ("np-0x4", lambda: np.empty((0, 4))),
+    ("np-2x0", lambda: np.empty((2, 0))),
+    ("fsl-len0", lambda: pa.array([], pa.list_(pa.float32(), 2))),
+    ("fsl-dim0", lambda: pa.array([[]], type=pa.list_(pa.float32(), 0))),
+]
+
+
+@pytest.mark.parametrize(
+    "case_id,make_empty", _EMPTY_VECTOR_CASES, ids=[c[0] for c in _EMPTY_VECTOR_CASES]
+)
+def test_vector_dispatch_rejects_empty_sync(mem_db, case_id, make_empty):
+    from lancedb.util import _validate_query_vector
+
+    _validate_query_vector("")
+    tbl = mem_db.create_table(f"empty_{case_id}", [{"vector": [1.0, 2.0]}])
+    with pytest.raises(ValueError, match="Query vector must not be empty"):
+        tbl.search(make_empty())
+
+
+_INVALID_VECTOR_CASES = [
+    ("null-1d", lambda: [1.0, None]),
+    ("null-lead", lambda: [None, [1.0, 2.0]]),
+    ("null-trail", lambda: [[1.0, 2.0], None]),
+    ("obj-null-lead", lambda: _obj_array(None, np.array([1.0, 2.0], np.float32))),
+    ("obj-null-trail", lambda: _obj_array(np.array([1.0, 2.0], np.float32), None)),
+    ("pa-null", lambda: pa.array([1.0, None], pa.float32())),
+    (
+        "pa-list-null",
+        lambda: [
+            pa.array([1.0, None], pa.float32()),
+            pa.array([2.0, 3.0], pa.float32()),
+        ],
+    ),
+    ("fsl-outer-null", lambda: pa.array([None, [1.0, 2.0]], pa.list_(pa.float32(), 2))),
+    (
+        "fsl-inner-null",
+        lambda: pa.array([[1.0, None], [2.0, 3.0]], pa.list_(pa.float32(), 2)),
+    ),
+    ("list-outer-null", lambda: pa.array([None, [1.0, 2.0]], pa.list_(pa.float32()))),
+    (
+        "list-inner-null",
+        lambda: pa.array([[1.0, None], [2.0, 3.0]], pa.list_(pa.float32())),
+    ),
+    ("nan", lambda: [1.0, float("nan")]),
+    ("pos-inf", lambda: [1.0, float("inf")]),
+    ("neg-inf", lambda: [1.0, float("-inf")]),
+    ("f64-overflow", lambda: np.array([1.0, 1e300], dtype=np.float64)),
+    ("0d", lambda: np.array(1.0)),
+    ("0d-obj", lambda: np.array(1.0, dtype=object)),
+    ("list-0d", lambda: [np.array(1.0)]),
+    ("obj-0d", lambda: _obj_array(np.array(1.0))),
+    ("inhom-num", lambda: [[1.0, 2.0], 3.0]),
+    ("inhom-np", lambda: [np.array([1.0, 2.0]), 3.0]),
+    ("inhom-str", lambda: [[1.0, 2.0], "bad"]),
+    ("inhom-lead-num", lambda: [3.0, [1.0, 2.0]]),
+    ("inhom-lead-str", lambda: ["bad", [1.0, 2.0]]),
+    ("complex64", lambda: np.array([1 + 2j, 3 + 4j], dtype=np.complex64)),
+    ("complex128-2d", lambda: np.array([[1 + 2j, 3 + 4j]], dtype=np.complex128)),
+    ("void-1d", lambda: np.zeros(2, dtype="V8")),
+    ("void-2d", lambda: np.zeros((2, 2), dtype="V8")),
+    ("struct-obj", lambda: np.zeros(2, dtype=[("a", "f4"), ("b", "O")])),
+    ("obj-dict-1d", lambda: np.array([1.0, {}], dtype=object)),
+    ("obj-dict-2d", lambda: np.array([[1.0, {}]], dtype=object)),
+    ("3d-np", lambda: np.zeros((2, 2, 2))),
+    ("3d-list", lambda: [[[1.0, 2.0]]]),
+    ("list-of-fsl", lambda: [_fsl([[1.0, 2.0]], pa.float32())]),
+    (
+        "list-fsl-type",
+        lambda: pa.array([[[1.0, 2.0]]], pa.list_(pa.list_(pa.float32(), 2))),
+    ),
+    (
+        "fsl-tensor",
+        lambda: pa.FixedSizeListArray.from_arrays(
+            _tensor_arr(np.ones((2, 2), np.float32)), 1
+        ),
+    ),
+    (
+        "list-tensor",
+        lambda: pa.ListArray.from_arrays(
+            [0, 1], _tensor_arr(np.ones((1, 2), np.float32))
+        ),
+    ),
+    ("tensor-rank2", lambda: _tensor_arr(np.ones((1, 2, 2), np.float32))),
+    ("struct-2d", lambda: np.zeros((2, 2), dtype=[("a", "f4"), ("b", "f4")])),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case_id,make_bad", _INVALID_VECTOR_CASES, ids=[c[0] for c in _INVALID_VECTOR_CASES]
+)
+async def test_vector_dispatch_rejects_invalid_vectors(
+    mem_db, mem_db_async, case_id, make_bad
+):
+    rows = [{"id": 1, "vector": [1.0, 2.0]}]
+    tbl = mem_db.create_table(f"inv_s_{case_id}", rows)
+    atbl = await mem_db_async.create_table(f"inv_a_{case_id}", rows)
+
+    bad = make_bad()
+    if case_id == "obj-0d":
+        assert bad.ndim == 1 and bad.dtype == object and bad[0].ndim == 0
+
+    with pytest.raises(ValueError):
+        tbl.search(make_bad()).to_arrow()
+    with pytest.raises(ValueError):
+        await atbl.vector_search(make_bad()).to_arrow()
+
+
+@pytest.mark.asyncio
+async def test_vector_query_add_query_vector_rejects_null_and_bad_string(mem_db_async):
+    atbl = await mem_db_async.create_table("vq_null", [{"id": 1, "vector": [1.0, 2.0]}])
+    vq = atbl.query()._inner.nearest_to(pa.array([1.0, 2.0], pa.float32()))
+    with pytest.raises(ValueError, match="non-null"):
+        vq.add_query_vector(pa.array([1.0, None], pa.float32()))
+    with pytest.raises(ValueError):
+        vq.add_query_vector(pa.array(["1.0", "bad"]))
+
+
+@pytest.mark.asyncio
+async def test_vector_dispatch_multivector_rrf_hybrid_fts_and_embeddings(tmp_path):
+    from PIL import Image
+    from lancedb.embeddings.base import EmbeddingFunction
+
+    db = lancedb.connect(tmp_path / "mv")
+    mv_tbl = db.create_table(
+        "mv",
+        pa.table(
+            {
+                "id": [1, 2],
+                "vector": pa.array(
+                    [[[1.0, 0.0], [0.0, 1.0]], [[0.0, 1.0], [1.0, 1.0]]],
+                    type=pa.list_(pa.list_(pa.float32(), 2)),
+                ),
+            }
+        ),
+    )
+    q2d = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
+    qfsl = _fsl([[1.0, 0.0], [0.0, 1.0]], pa.float32())
+    assert (
+        len(mv_tbl.search(q2d).rerank(RRFReranker(), query_string="q").to_arrow()) == 2
+    )
+    assert (
+        len(mv_tbl.search(qfsl).rerank(RRFReranker(), query_string="q").to_arrow()) == 2
+    )
+
+    fsl_tbl = db.create_table(
+        "fsl", [{"id": 1, "vector": [1.0, 0.0]}, {"id": 2, "vector": [0.0, 1.0]}]
+    )
+    with pytest.raises(NotImplementedError, match="RRF does not support batched"):
+        fsl_tbl.search(q2d).rerank(RRFReranker(), query_string="q").to_arrow()
+
+    try:
+
+        @register("pr4-pil-embed")
+        class _PilEmbed(EmbeddingFunction):
+            mode: str = "ndarray"
+
+            def ndims(self):
+                return 2
+
+            def compute_source_embeddings(self, images, *args, **kwargs):
+                return [[1.0, 0.0] for _ in images]
+
+            def compute_query_embeddings(self, query, *args, **kwargs):
+                assert isinstance(query, Image.Image)
+                if self.mode == "ndarray":
+                    return [np.array([1.0, 0.0], dtype=np.float32)]
+                if self.mode == "list":
+                    return [[1.0, 0.0]]
+                return [[[1.0, 0.0], [0.0, 1.0]]]
+
+        img = Image.new("RGB", (2, 2))
+        for mode in ("ndarray", "list", "batch"):
+            fn = get_registry().get("pr4-pil-embed").create(mode=mode)
+
+            class _ImgModel(LanceModel):
+                label: str = fn.SourceField()
+                vector: Vector(2) = fn.VectorField()
+
+            itbl = db.create_table(
+                f"img_{mode}", [{"label": "a"}, {"label": "b"}], schema=_ImgModel
+            )
+            assert len(itbl.search(img).limit(1).to_arrow()) == (
+                2 if mode == "batch" else 1
+            )
+    finally:
+        get_registry()._functions.pop("pr4-pil-embed", None)
+
+    h_rows = [
+        {"id": 1, "text": "alpha", "vector": [1.0, 0.0]},
+        {"id": 2, "text": "alpha", "vector": [0.0, 1.0]},
+    ]
+    htbl = db.create_table("hybrid", h_rows)
+    htbl.create_index("text", config=FTS())
+    db.create_table("acl", [{"id": 2}])
+
+    vec_pa = pa.array([1.0, 0.0], pa.float32())
+    h_query = htbl.search(query_type="hybrid").vector(vec_pa).text("alpha")
+    assert len(h_query.limit(2).to_arrow()) == 2
+    assert htbl.search(query_type="hybrid").vector(vec_pa).text("alpha").where(
+        "id IN (SELECT id FROM acl)"
+    ).limit(2).to_arrow()["id"].to_pylist() == [2]
+    assert "KNNVectorDistance" in h_query.explain_plan()
+    assert "Vector Search Plan:" in h_query.analyze_plan()
+    with pytest.raises(ValueError, match="Query vector must not be empty"):
+        htbl.search(query_type="hybrid").vector([]).text("alpha").to_arrow()
+    with pytest.raises(
+        ValueError, match="Vector query must be either a string or a vector"
+    ):
+        htbl.search(query_type="hybrid").vector(123).text("alpha").to_arrow()
+
+    adb = await lancedb.connect_async(tmp_path / "afts")
+    afts_tbl = await adb.create_table("hybrid", h_rows)
+    await afts_tbl.create_index("text", config=FTS())
+    for batch_q in (q2d, qfsl):
+        res = (
+            await afts_tbl.query()
+            .nearest_to_text("alpha")
+            .nearest_to(batch_q)
+            .limit(1)
+            .to_arrow()
+        )
+        assert len(res) >= 1

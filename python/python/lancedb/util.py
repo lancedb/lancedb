@@ -297,12 +297,46 @@ def infer_vector_column_dim(data_type: pa.DataType) -> Optional[int]:
     return None
 
 
+def _unwrap_rank1_tensor_type(dtype: pa.DataType) -> pa.DataType:
+    if isinstance(dtype, pa.FixedShapeTensorType) and len(dtype.shape) == 1:
+        return dtype.storage_type
+    return dtype
+
+
 def _validate_query_vector(query: Any) -> None:
     """Reject empty vector inputs before vector-column inference or execution."""
-    if (isinstance(query, list) and not query) or (
-        isinstance(query, np.ndarray) and query.size == 0
-    ):
-        raise ValueError("Query vector must not be empty")
+    if isinstance(query, (list, tuple)):
+        if not query:
+            raise ValueError("Query vector must not be empty")
+        if isinstance(query[0], (list, tuple, np.ndarray, pa.Array, pa.ChunkedArray)):
+            for item in query:
+                _validate_query_vector(item)
+        return
+    if isinstance(query, np.ndarray):
+        if query.size == 0:
+            raise ValueError("Query vector must not be empty")
+        if (
+            query.dtype == object
+            and query.ndim == 1
+            and len(query) > 0
+            and isinstance(
+                query[0], (list, tuple, np.ndarray, pa.Array, pa.ChunkedArray)
+            )
+        ):
+            for item in query:
+                _validate_query_vector(item)
+        return
+    if isinstance(query, (pa.Array, pa.ChunkedArray)):
+        if len(query) == 0:
+            raise ValueError("Query vector must not be empty")
+        dtype = _unwrap_rank1_tensor_type(query.type)
+        if pa.types.is_fixed_size_list(dtype) and dtype.list_size == 0:
+            raise ValueError("Query vector must not be empty")
+        if pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
+            import pyarrow.compute as pc
+
+            if pc.any(pc.equal(pc.list_value_length(query), 0)).as_py():
+                raise ValueError("Query vector must not be empty")
 
 
 def _query_vector_dim(query: Optional[Any]) -> Optional[int]:
@@ -311,19 +345,28 @@ def _query_vector_dim(query: Optional[Any]) -> Optional[int]:
     if isinstance(query, np.ndarray):
         if query.ndim == 0:
             return None
+        if query.dtype == object and query.ndim == 1 and len(query) > 0:
+            first = query[0]
+            if isinstance(first, np.ndarray):
+                return first.shape[-1] if first.ndim > 0 else None
+            if isinstance(first, (list, tuple, pa.Array, pa.ChunkedArray)):
+                return _query_vector_dim(first)
         return query.shape[-1]
     if isinstance(query, (pa.Array, pa.ChunkedArray)):
         if len(query) == 0:
             return None
-        if pa.types.is_fixed_size_list(query.type):
-            return query.type.list_size
-        if pa.types.is_list(query.type) or pa.types.is_large_list(query.type):
+        dtype = _unwrap_rank1_tensor_type(query.type)
+        if pa.types.is_fixed_size_list(dtype):
+            return dtype.list_size
+        if pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
             first = query[0].as_py()
             return len(first) if first is not None else None
         return len(query)
     if isinstance(query, (list, tuple)) and query:
         first = query[0]
-        if isinstance(first, (list, tuple, np.ndarray)):
+        if isinstance(first, np.ndarray):
+            return first.shape[-1] if first.ndim > 0 else None
+        if isinstance(first, (list, tuple, pa.Array, pa.ChunkedArray)):
             return len(first)
         return len(query)
     return None
