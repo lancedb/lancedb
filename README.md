@@ -94,20 +94,51 @@ PyTorch · Pandas · Polars · DuckDB · Apache Arrow · [LeRobot](https://docs.
 
 ## SDKs
 
-| Language | Install | Reference |
-|---|---|---|
-| Python | `pip install lancedb` | [Python SDK](https://lancedb.github.io/lancedb/python/python/) |
-| TypeScript | `npm i @lancedb/lancedb` | [TypeScript SDK](https://lancedb.github.io/lancedb/js/globals/) |
-| Rust | `cargo add lancedb` | [docs.rs](https://docs.rs/lancedb/latest/lancedb/) |
-| REST | n/a | [REST API](https://docs.lancedb.com/api-reference/rest) |
+| Interface | Documentation |
+|-----------|---------------|
+| Python SDK | https://lancedb.github.io/lancedb/python/python/ |
+| Typescript SDK | https://lancedb.github.io/lancedb/js/globals/ |
+| Rust SDK | https://docs.rs/lancedb/latest/lancedb/index.html |
+| REST API | https://docs.lancedb.com/api-reference/rest |
 
-## Contributing
+## **Star LanceDB to get updates!**
 
-Contributions are welcome. Browse the [GitHub issues](https://github.com/lancedb/lancedb/issues), or bring questions and ideas to [Discord](https://discord.gg/zMM32dvNtd).
+<details>
+<summary>⭐ Click here ⭐  to see how fast we're growing!</summary>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=lancedb/lancedb&theme=dark&type=Date">
+  <img width="100%" src="https://api.star-history.com/svg?repos=lancedb/lancedb&theme=dark&type=Date">
+</picture>
+</details>
+
+## **Join Us and Contribute**
+
+We welcome contributions from everyone! Whether you're a developer, researcher, or just someone who wants to help out. 
+
+If you have any suggestions or feature requests, please feel free to open an issue on GitHub or discuss it on our [**Discord**](https://discord.gg/G5DcmnZWKB) server.
+
+[**Check out the GitHub Issues**](https://github.com/lancedb/lancedb/issues) if you would like to work on the features that are planned for the future. If you have any suggestions or feature requests, please feel free to open an issue on GitHub. 
+
+## **Contributors**
 
 <a href="https://github.com/lancedb/lancedb/graphs/contributors">
   <img src="https://contrib.rocks/image?repo=lancedb/lancedb" />
 </a>
+
+
+## **Stay in Touch With Us**
+<div align="center">
+
+</br>
+
+[![Website](https://img.shields.io/badge/-Website-100000?style=for-the-badge&labelColor=ff5c2b&color=ff5c2b)](https://lancedb.com/)
+[![Blog](https://img.shields.io/badge/Blog-100000?style=for-the-badge&labelColor=ff5c2b&color=ff5c2b)](https://blog.lancedb.com/)
+[![Discord](https://img.shields.io/badge/-Discord-100000?style=for-the-badge&logo=discord&logoColor=white&labelColor=ff5c2b&color=ff5c2b)](https://discord.gg/zMM32dvNtd)
+[![Twitter](https://img.shields.io/badge/-Twitter-100000?style=for-the-badge&logo=x&logoColor=white&labelColor=ff5c2b&color=ff5c2b)](https://twitter.com/lancedb)
+[![LinkedIn](https://img.shields.io/badge/-LinkedIn-100000?style=for-the-badge&logo=linkedin&logoColor=white&labelColor=ff5c2b&color=ff5c2b)](https://www.linkedin.com/company/lancedb/)
+
+</div>
+
 
 ## License
 
