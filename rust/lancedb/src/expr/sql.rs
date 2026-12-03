@@ -4,6 +4,7 @@
 use std::{
     any::TypeId,
     collections::{HashMap, HashSet},
+    fmt::Write as _,
 };
 
 use arrow_array::types::{
@@ -89,23 +90,37 @@ pub fn canonicalize_sql_predicate(predicate: &str) -> crate::Result<String> {
     let dialect = PredicateDialect::default();
     let tokens = Tokenizer::new(&dialect, predicate)
         .with_unescape(false)
-        .tokenize()
+        .tokenize_with_location()
         .map_err(|err| crate::Error::InvalidInput {
             message: format!("invalid SQL predicate: {err}"),
         })?;
 
-    Ok(tokens
-        .into_iter()
-        .map(|token| match token {
+    let mut output = String::with_capacity(predicate.len());
+    for token in tokens {
+        match token.token {
             Token::Word(word) if word.quote_style == Some('"') => {
                 // with_unescape(false) retains doubled double quotes. Decode
                 // those before escaping any backticks for Lance's delimiter.
-                let identifier = word.value.replace("\"\"", "\"").replace('`', "``");
-                format!("`{identifier}`")
+                output.push('`');
+                let mut chars = word.value.chars().peekable();
+                while let Some(ch) = chars.next() {
+                    match ch {
+                        '"' if chars.peek() == Some(&'"') => {
+                            chars.next();
+                            output.push('"');
+                        }
+                        '`' => output.push_str("``"),
+                        other => output.push(other),
+                    }
+                }
+                output.push('`');
             }
-            other => other.to_string(),
-        })
-        .collect())
+            other => {
+                let _ = write!(output, "{other}");
+            }
+        }
+    }
+    Ok(output)
 }
 
 /// Prefixes for placeholder strings inserted in place of literals. Chosen to
@@ -459,5 +474,35 @@ mod tests {
     fn rejects_unterminated_double_quoted_identifier() {
         let error = canonicalize_sql_predicate(r#""PartyAbbrev = 'D'"#).unwrap_err();
         assert!(matches!(error, crate::Error::InvalidInput { .. }));
+    }
+
+    #[test]
+    fn canonicalize_sql_predicate_is_idempotent_and_normalizes_neq() {
+        assert_eq!(canonicalize_sql_predicate("id != 5").unwrap(), "id <> 5");
+        assert_eq!(
+            canonicalize_sql_predicate(r#""a`b" = 1"#).unwrap(),
+            "`a``b` = 1"
+        );
+        assert_eq!(
+            canonicalize_sql_predicate(r#""a""b" != 1"#).unwrap(),
+            "`a\"b` <> 1"
+        );
+        assert_eq!(
+            canonicalize_sql_predicate(r#""a""`b" = 'x != y'"#).unwrap(),
+            "`a\"``b` = 'x != y'"
+        );
+
+        for predicate in [
+            "id != 5",
+            r#""a`b" = 1"#,
+            r#""a""b" = 1"#,
+            r#""PartyAbbrev" = 'D' AND "MetaData"."userId" != 5"#,
+            r#"name = 'Alice "Ace"' AND `quoted"field` = 1"#,
+            r#"path = '\' AND "PartyAbbrev" = 'D' -- comment"#,
+        ] {
+            let once = canonicalize_sql_predicate(predicate).unwrap();
+            let twice = canonicalize_sql_predicate(&once).unwrap();
+            assert_eq!(twice, once, "predicate was not idempotent: {predicate}");
+        }
     }
 }

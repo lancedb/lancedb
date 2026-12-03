@@ -2085,7 +2085,7 @@ impl<S: HttpSend> RemoteTable<S> {
         let mut base_body = serde_json::json!({ "version": version });
         self.apply_branch_body(&mut base_body);
 
-        match &query {
+        match query.as_ref() {
             AnyQuery::Query(query) => {
                 let mut body = base_body.clone();
                 self.apply_query_params(&mut body, query)?;
