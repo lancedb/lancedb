@@ -144,6 +144,7 @@ export {
   IndexOptions,
   IvfPqOptions,
   IvfRqOptions,
+  IvfSqOptions,
   IvfFlatOptions,
   HnswPqOptions,
   HnswSqOptions,

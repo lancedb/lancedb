@@ -243,6 +243,35 @@ currently is also a memory intensive operation.
 
 ***
 
+### ivfSq()
+
+```ts
+static ivfSq(options?): Index
+```
+
+Create an IvfSq index
+
+IVF-SQ (Scalar Quantization) compresses vectors using scalar quantization
+and organizes the quantized vectors into IVF partitions. It offers a
+balance between search speed and storage efficiency while keeping good
+recall.
+
+The partitioning process is called IVF and the `num_partitions` parameter
+controls how many groups to create.
+
+Note that training an IVF SQ index on a large dataset is a slow operation and
+currently is also a memory intensive operation.
+
+#### Parameters
+
+* **options?**: `Partial`&lt;[`IvfSqOptions`](../interfaces/IvfSqOptions.md)&gt;
+
+#### Returns
+
+[`Index`](Index.md)
+
+***
+
 ### labelList()
 
 ```ts
