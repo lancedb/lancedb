@@ -65,20 +65,12 @@ Store images, video, audio, text and embeddings next to their metadata, in the s
 
 ## Already have a Lance dataset?
 
-LanceDB Embedded opens it in place, with no copy or conversion. Connect to the parent folder and open the table by its folder name, without `.lance`:
+Every Lance dataset is already a LanceDB table. LanceDB Embedded opens it in place:
 
 ```python
 db = lancedb.connect("/data")
 tbl = db.open_table("frames")   # opens /data/frames.lance
 ```
-
-If the folder doesn't end in `.lance`, or its name has characters a table name can't use (only letters, numbers, `_`, `-` and `.` are allowed), pass the path instead:
-
-```python
-tbl = db.open_table("frames", location="s3://bucket/datasets/frames")
-```
-
-LanceDB Enterprise imports an existing Lance dataset with one `CREATE TABLE AS SELECT`. See [Import datasets](https://docs.lancedb.com/ingestion/import).
 
 ## LanceDB and Lance
 

@@ -12,7 +12,7 @@ runs from a laptop to petabytes.
 - **Train**: stream shuffled, split batches into your training loop.
 - **Search**: vector, full-text and hybrid search with SQL filters.
 
-Already have a Lance dataset? LanceDB Embedded opens it in place, with no conversion:
+Every Lance dataset is already a LanceDB table. LanceDB Embedded opens it in place:
 `/data/frames.lance` opens with `connect("/data")` and `open_table("frames")`.
 
 Docs: https://docs.lancedb.com
