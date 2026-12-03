@@ -12,6 +12,7 @@ Advanced data loading scenarios can be handled by the `StreamingDataset`. This o
 
 <CodeGroup>
 ```py Python icon=Python
+import lancedb
 import torch
 from lancedb.streaming import StreamingDataset
 
@@ -153,6 +154,10 @@ ds = StreamingDataset(
 )
 ```
 </CodeGroup>
+
+If you already have a sampler that produces batches of offsets, you can
+[group several training batches into one take](/curation/selective-sampling#group-training-batches)
+against a fixed table version.
 
 ## Transforming {#transforming}
 

@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import contextlib
 import copy
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 import http.server
 import io
 import inspect
@@ -468,6 +468,61 @@ async def test_merge_retry_override_isolation(sync_api):
     else:
         async with mock_lancedb_connection_async(handler, **config) as db:
             await check(await db.open_table("test"))
+
+
+@pytest.mark.parametrize("sync_api", [False, True])
+@pytest.mark.asyncio
+async def test_merge_insert_nullable_source_into_primary_key(sync_api):
+    # The table's primary key marker must not reach the server on a nullable
+    # source field: Lance rejects that schema before merging.
+    sent = []
+
+    def handler(request):
+        if request.path == "/v1/table/test/describe/":
+            key = {"lance-schema:unenforced-primary-key:position": "1"}
+            fields = [
+                {
+                    "name": "id",
+                    "type": {"type": "int64"},
+                    "nullable": False,
+                    "metadata": key,
+                },
+                {"name": "n", "type": {"type": "int64"}, "nullable": True},
+            ]
+            send_json(request, {"version": 1, "schema": {"fields": fields}})
+            return
+        assert urlparse(request.path).path == "/v1/table/test/merge_insert/"
+        body = bytearray()
+        if request.headers.get("Transfer-Encoding") == "chunked":
+            while size := int(request.rfile.readline().split(b";")[0], 16):
+                body.extend(request.rfile.read(size))
+                request.rfile.read(2)
+        else:
+            body.extend(
+                request.rfile.read(int(request.headers.get("Content-Length", 0)))
+            )
+        sent.append(pa.ipc.open_stream(body).read_all())
+        send_json(request, {"version": 2})
+
+    rows = [{"id": 1, "n": 10}, {"id": 2, "n": 20}]
+    if sync_api:
+        with mock_lancedb_connection(handler) as db:
+            merge = db.open_table("test").merge_insert("id")
+            merge.when_matched_update_all().when_not_matched_insert_all().execute(rows)
+    else:
+        async with mock_lancedb_connection_async(handler) as db:
+            merge = (await db.open_table("test")).merge_insert("id")
+            await (
+                merge.when_matched_update_all()
+                .when_not_matched_insert_all()
+                .execute(rows)
+            )
+
+    assert len(sent) == 1
+    assert sent[0].to_pylist() == rows
+    key = sent[0].schema.field("id")
+    assert key.nullable
+    assert not key.metadata
 
 
 @pytest.fixture
@@ -1014,6 +1069,34 @@ async def test_async_checkout():
         assert await table.count_rows() == 200
         await table.checkout_latest()
         assert await table.count_rows() == 300
+
+
+def test_remote_checkout_timestamp():
+    def handler(request):
+        if request.path == "/v1/table/test/version/list/":
+            # Two versions share the cutoff. The next commit is one nanosecond later.
+            payload = {
+                "versions": [
+                    {"version": 5, "timestamp": "2024-01-02T03:04:05.123456001Z"},
+                    {"version": 4, "timestamp": "2024-01-02T03:04:05.123456Z"},
+                    {"version": 3, "timestamp": "2024-01-02T03:04:05.123456Z"},
+                ]
+            }
+        else:
+            assert request.path == "/v1/table/test/describe/"
+            body = json.loads(request.rfile.read() or b"{}")
+            payload = {"version": body.get("version") or 5, "schema": {"fields": []}}
+        request.send_response(200)
+        request.end_headers()
+        request.wfile.write(json.dumps(payload).encode())
+
+    with mock_lancedb_connection(handler) as db:
+        table = db.open_table("test")
+        cutoff = datetime.fromisoformat("2024-01-02T04:04:05.123456+01:00")
+        table.checkout(cutoff)
+        assert table.version == 4
+        table.checkout(cutoff + timedelta(microseconds=1))
+        assert table.version == 5
 
 
 def _branch_open_handler(request):
@@ -3805,12 +3888,18 @@ def test_remote_python_only_messages():
             with pytest.raises(NotImplementedError, match=next(iter(options))):
                 db.open_table("test", **options)
         table = db.open_table("test")
-        for method in ["to_arrow", "to_pandas", "to_polars"]:
+        for method, guidance in {
+            "to_arrow": (
+                "Use table.search().to_batches() to stream results or "
+                "table.search().to_arrow() to materialize them."
+            ),
+            "to_pandas": "Use table.search().to_pandas() instead.",
+            "to_polars": "Use table.search().to_polars() instead.",
+        }.items():
             with pytest.raises(NotImplementedError) as error:
                 getattr(table, method)()
             assert str(error.value) == (
-                f"{method}() is not supported in LanceDB Enterprise. "
-                f"Use table.search().{method}() instead."
+                f"{method}() is not supported in LanceDB Enterprise. {guidance}"
             )
         for method, expected in {
             "compact_files": "compact_files() is a no-op in LanceDB Enterprise.",
@@ -4627,10 +4716,27 @@ def streamed_query_table(write_body):
         yield db.open_table("test"), queries
 
 
-def test_query_sync_to_batches_yields_before_the_body_is_complete():
-    batches = [pa.record_batch({"id": pa.array([i], pa.int32())}) for i in range(3)]
+@pytest.mark.parametrize(
+    ("batch_size", "use_result"),
+    [(None, False), (0, False), (37, False), (1024, False), (None, True)],
+)
+def test_query_sync_batches_yield_before_the_body_is_complete(batch_size, use_result):
+    server_batch_sizes = [1063, 81]
+    values = list(range(sum(server_batch_sizes)))
+    row_ids = [(1 << 32) + 2 * value for value in values]
+    results = pa.record_batch(
+        {
+            "id": pa.array(values, pa.int32()),
+            "_rowid": pa.array(row_ids, pa.uint64()),
+        }
+    )
+    first_server_size = server_batch_sizes[0]
+    batches = [
+        results.slice(0, first_server_size),
+        results.slice(first_server_size),
+    ]
     body = _arrow_stream(batches)
-    # The schema and first batch, without the 8-byte end-of-stream marker.
+    # Send the schema and first server batch without the end-of-stream marker.
     head = _arrow_stream(batches[:1])[:-8]
     first_batch_read = threading.Event()
     waited_for_client = []
@@ -4642,13 +4748,26 @@ def test_query_sync_to_batches_yields_before_the_body_is_complete():
         request.wfile.write(body[len(head) :])
 
     with streamed_query_table(write_body) as (table, queries):
-        reader = table.search().to_batches()
-        assert reader.read_next_batch()["id"].to_pylist() == [0]
+        query = table.search().select(["id"]).with_row_id(True)
+        reader = (
+            query.to_result() if use_result else query.to_batches(batch_size=batch_size)
+        )
+        first_batch = next(reader)
         first_batch_read.set()
-        assert reader.read_all()["id"].to_pylist() == [1, 2]
+        received = [first_batch, *reader]
+
+    sizes = [batch.num_rows for batch in received]
+    if batch_size:
+        assert all(0 < size <= batch_size for size in sizes)
+    else:
+        assert sizes == server_batch_sizes
+    result = pa.Table.from_batches(received)
+    assert result["id"].to_pylist() == values
+    assert result["_rowid"].to_pylist() == row_ids
 
     # The wait times out if the client needs the whole body for the first batch.
     assert waited_for_client == [True]
+    assert len(queries) == 1
     assert queries[0]["Accept"] == (
         "application/vnd.apache.arrow.stream, application/vnd.apache.arrow.file;q=0.9"
     )
@@ -4656,8 +4775,9 @@ def test_query_sync_to_batches_yields_before_the_body_is_complete():
 
 @pytest.mark.parametrize("abort", [False, True], ids=["clean_end", "abort"])
 def test_query_sync_interrupted_response_raises(abort):
-    batches = [pa.record_batch({"id": pa.array([i], pa.int32())}) for i in range(3)]
-    head = _arrow_stream(batches[:1])[:-8]
+    values = list(range(45))
+    batch = pa.record_batch({"id": pa.array(values, pa.int32())})
+    head = _arrow_stream([batch])[:-8]
 
     def write_body(request):
         if abort:
@@ -4668,17 +4788,138 @@ def test_query_sync_interrupted_response_raises(abort):
         request.wfile.write(head)
 
     with streamed_query_table(write_body) as (table, queries):
-        reader = table.search().to_batches()
-        assert reader.read_next_batch()["id"].to_pylist() == [0]
+        reader = table.search().to_batches(batch_size=37)
+        received = []
         with pytest.raises(ResponseInterruptedError) as exc_info:
-            reader.read_next_batch()
+            for batch in reader:
+                received.extend(batch["id"].to_pylist())
 
+    assert received == values
     error = exc_info.value
     assert isinstance(error, HttpError)
-    assert (error.batches, error.rows, error.table_version) == (1, 1, 7)
+    assert (error.batches, error.rows, error.table_version) == (1, len(values), 7)
     assert error.request_id == queries[0]["x-request-id"]
     assert error.is_transport_error is abort
     assert len(queries) == 1
+
+
+@pytest.mark.parametrize("sync_api", [False, True], ids=["async", "sync"])
+@pytest.mark.asyncio
+async def test_query_result_rejects_enterprise_counts_without_requests(sync_api):
+    from lancedb.exceptions import UnsupportedMetadata
+
+    requests = []
+
+    def handler(request):
+        requests.append(request.path)
+        if request.path == "/v1/table/test/describe/":
+            request.send_response(200)
+            request.end_headers()
+            request.wfile.write(b'{"version": 7, "schema": {"fields": []}}')
+        else:
+            request.send_response(404)
+            request.end_headers()
+
+    with mock_lancedb_connection(handler) as db:
+        table = db.open_table("test")
+        query = table.search() if sync_api else table._table.query()
+        # Clear the cached schema so an accidental describe is observable.
+        table.checkout_latest()
+        requests.clear()
+        for tracking in [True, 10]:
+            with pytest.raises(UnsupportedMetadata):
+                if sync_api:
+                    query.to_result(track_total_hits=tracking)
+                else:
+                    await query.to_result(track_total_hits=tracking)
+        assert requests == []
+
+
+@pytest.mark.parametrize("sync_api", [False, True], ids=["async", "sync"])
+@pytest.mark.asyncio
+async def test_query_result_interruption_preserves_details(sync_api):
+    batch = pa.record_batch({"id": pa.array([1], pa.int32())})
+
+    def write_body(request):
+        request.end_headers()
+        request.wfile.write(_arrow_stream([batch])[:-8])
+
+    with streamed_query_table(write_body) as (table, queries):
+        if sync_api:
+            result = table.search().to_result()
+            assert next(result.batches)["id"].to_pylist() == [1]
+            with pytest.raises(ResponseInterruptedError) as read:
+                next(result.batches)
+            result.close()
+        else:
+            result = await table._table.query().to_result()
+            assert (await anext(result.batches))["id"].to_pylist() == [1]
+            with pytest.raises(ResponseInterruptedError) as read:
+                await anext(result.batches)
+            await result.close()
+        with pytest.raises(ResponseInterruptedError) as metadata:
+            result.metadata()
+    assert len(queries) == 1
+    for error in [read.value, metadata.value]:
+        assert error.request_id == queries[0]["x-request-id"]
+        assert (error.batches, error.rows, error.table_version) == (1, 1, 7)
+        assert not error.is_transport_error
+
+
+@pytest.mark.parametrize("sync_api", [False, True], ids=["async", "sync"])
+@pytest.mark.asyncio
+async def test_query_result_close_interrupts_pending_read(sync_api):
+    from lancedb.exceptions import MetadataCancelled, MetadataPending
+
+    release = threading.Event()
+    batch = pa.record_batch({"id": pa.array([1], pa.int32())})
+
+    def write_body(request):
+        request.end_headers()
+        request.wfile.write(_arrow_stream([batch])[:-8])
+        request.wfile.flush()
+        release.wait(10)
+
+    with streamed_query_table(write_body) as (table, _):
+        try:
+            if sync_api:
+                result = table.search().to_result()
+                assert next(result.batches).num_rows == 1
+                # A competing read is rejected only once the first is in flight.
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    readers = [pool.submit(next, result.batches) for _ in range(2)]
+                    finished, pending = wait(
+                        readers, timeout=3, return_when=FIRST_COMPLETED
+                    )
+                    try:
+                        assert len(finished) == len(pending) == 1
+                        with pytest.raises(RuntimeError, match="read is already"):
+                            finished.pop().result()
+                        with pytest.raises(MetadataPending):
+                            result.metadata()
+                        result.close()
+                        with pytest.raises(MetadataCancelled):
+                            pending.pop().result(timeout=3)
+                        with pytest.raises(MetadataCancelled):
+                            result.metadata()
+                    finally:
+                        release.set()
+                return
+
+            result = await table._table.query().to_result()
+            assert (await anext(result.batches)).num_rows == 1
+            pending = asyncio.create_task(anext(result.batches))
+            await asyncio.sleep(0)
+            assert not pending.done()
+            with pytest.raises(MetadataPending):
+                result.metadata()
+            await asyncio.wait_for(result.close(), 3)
+            with pytest.raises(MetadataCancelled):
+                await asyncio.wait_for(pending, 3)
+            with pytest.raises(MetadataCancelled):
+                result.metadata()
+        finally:
+            release.set()
 
 
 @pytest.mark.parametrize("query_type", ["auto", "vector", "hybrid"])
@@ -5138,6 +5379,9 @@ def test_query_sync_fts_document_granularity():
 
 
 def test_query_sync_hybrid():
+    # With the default RRF reranker each side fetches at least
+    # DEFAULT_HYBRID_RANK_WINDOW (50) rows before fusion (#4758), so a
+    # limit of 42 sends k=50 on both requests.
     def handler(body):
         if "full_text_query" in body:
             # FTS query
@@ -5146,7 +5390,7 @@ def test_query_sync_hybrid():
                     "query": "puppy",
                     "columns": [],
                 },
-                "k": 42,
+                "k": 50,
                 "vector": [],
                 "prefilter": True,
                 "with_row_id": True,
@@ -5156,7 +5400,7 @@ def test_query_sync_hybrid():
         else:
             # Vector query
             assert body == {
-                "k": 42,
+                "k": 50,
                 "prefilter": True,
                 "refine_factor": None,
                 "vector": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
@@ -5178,6 +5422,84 @@ def test_query_sync_hybrid():
         handler, vector_columns={"vector": 10}, embedding_functions=[config]
     ) as table:
         (table.search("puppy", query_type="hybrid").limit(42).to_list())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offset", [0, 2])
+async def test_async_hybrid_zero_limit_sends_no_query(offset):
+    # An explicit limit(0) is rejected before schema discovery or retrieval,
+    # so the remote client never sends a /query/ request for an empty page.
+    query_ks = []
+
+    def handler(request):
+        if request.path.endswith("/describe/"):
+            data = json.dumps(
+                {
+                    "version": 1,
+                    "schema": {
+                        "fields": [
+                            {
+                                "name": "text",
+                                "type": {"type": "string"},
+                                "nullable": True,
+                            },
+                            {
+                                "name": "vector",
+                                "type": {
+                                    "type": "fixed_size_list",
+                                    "length": 2,
+                                    "fields": [
+                                        {
+                                            "name": "item",
+                                            "type": {"type": "float"},
+                                            "nullable": True,
+                                        }
+                                    ],
+                                },
+                                "nullable": True,
+                            },
+                        ]
+                    },
+                }
+            ).encode()
+            content_type = "application/json"
+        elif request.path.endswith("/query/"):
+            length = int(request.headers["Content-Length"])
+            body = json.loads(request.rfile.read(length))
+            query_ks.append(body["k"])
+            score = "_score" if "full_text_query" in body else "_distance"
+            table = pa.table(
+                {
+                    "_rowid": pa.array([1], type=pa.uint64()),
+                    score: pa.array([1.0], type=pa.float32()),
+                }
+            )
+            sink = pa.BufferOutputStream()
+            with pa.ipc.new_file(sink, table.schema) as writer:
+                writer.write_table(table)
+            data = sink.getvalue().to_pybytes()
+            content_type = "application/vnd.apache.arrow.file"
+        else:
+            request.send_response(404)
+            request.end_headers()
+            return
+        request.send_response(200)
+        request.send_header("Content-Type", content_type)
+        request.end_headers()
+        request.wfile.write(data)
+
+    async with mock_lancedb_connection_async(handler) as db:
+        table = await db.open_table("test")
+        query = (
+            table.query()
+            .nearest_to([0.5, 0.5])
+            .nearest_to_text("match")
+            .offset(offset)
+            .limit(0)
+        )
+        with pytest.raises(ValueError, match="k must be positive"):
+            await query.to_arrow()
+    assert query_ks == []
 
 
 def test_create_client():

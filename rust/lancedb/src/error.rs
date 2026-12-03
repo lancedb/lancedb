@@ -513,7 +513,7 @@ pub enum Error {
     ))]
     ResponseInterrupted {
         request_id: String,
-        /// Batches returned before the interruption.
+        /// Arrow batches decoded from the server before the interruption.
         batches: u64,
         /// Rows in those batches.
         rows: u64,
@@ -709,6 +709,11 @@ impl Error {
     /// Copy supported errors without flattening sources retained by a shared plan
     /// or schema cache.
     pub(crate) fn clone_shared(&self) -> Option<Self> {
+        if let Self::Timeout { message } = self {
+            return Some(Self::Timeout {
+                message: message.clone(),
+            });
+        }
         #[cfg(feature = "remote")]
         match self {
             Self::Http {
@@ -820,6 +825,16 @@ impl From<polars::prelude::PolarsError> for Error {
     fn from(source: polars::prelude::PolarsError) -> Self {
         Self::Other {
             message: "Error in Polars DataFrame integration.".to_string(),
+            source: Some(Box::new(source)),
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl From<serde_arrow::Error> for Error {
+    fn from(source: serde_arrow::Error) -> Self {
+        Self::Other {
+            message: format!("Error in serde Arrow integration: {source}"),
             source: Some(Box::new(source)),
         }
     }

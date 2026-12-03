@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import timedelta
+from datetime import datetime, timedelta
 import deprecation
 import logging
 from functools import cached_property, wraps
@@ -17,6 +17,7 @@ from typing import (
     Iterable,
     List,
     Optional,
+    Sequence,
     Union,
     Literal,
     overload,
@@ -84,16 +85,18 @@ from ..table import (
     CompactionResult,
     IndexStatistics,
     Query,
+    StagedWrite,
     Table,
     TableDelta,
     Tags,
 )
-from ..types import BaseTokenizerType, ScalarIndexType
+from ..types import AddMode, BaseTokenizerType, ScalarIndexType
 from ..util import infer_vector_column_name
 
 if TYPE_CHECKING:
     import lance
     import polars as pl
+    from .._lancedb import OptimizeStats
 
 
 def _deprecated_keyword(old_name: str, new_name: str):
@@ -306,7 +309,8 @@ class RemoteTable(Table):
         validate_blob_mode(blob_mode)
         raise NotImplementedError(
             "to_arrow() is not supported in LanceDB Enterprise. "
-            "Use table.search().to_arrow() instead."
+            "Use table.search().to_batches() to stream results or "
+            "table.search().to_arrow() to materialize them."
         )
 
     def to_pandas(self, blob_mode: BlobMode = "lazy", **kwargs):
@@ -331,8 +335,11 @@ class RemoteTable(Table):
             "Use table.search().to_polars() instead."
         )
 
-    def checkout(self, version: Union[int, str]):
-        """Check out a version number or tag as a read-only view in place.
+    def checkout(self, version: Union[int, str, datetime]):
+        """Check out a version number, tag, or timestamp as a read-only view in place.
+
+        A timestamp selects the highest retained version on this branch whose
+        reported commit time is at or before the cutoff.
 
         A tag must belong to this handle's current branch. To read a tag on
         another branch, first obtain that branch's handle with
@@ -774,7 +781,7 @@ class RemoteTable(Table):
 
             - pandas.DataFrame
 
-            - pyarrow.Table or pyarrow.RecordBatch
+            - pyarrow.Table, pyarrow.RecordBatch, or pyarrow.RecordBatchReader
         mode: str
             The mode to use when writing the data. Valid values are
             "append" and "overwrite".
@@ -821,9 +828,15 @@ class RemoteTable(Table):
             if owns:
                 progress.close()
 
+    def begin_write(self, mode: AddMode = "append") -> StagedWrite:
+        return StagedWrite(LOOP.run(self._table.begin_write(mode)))
+
+    def open_write(self, write_id: str) -> StagedWrite:
+        return StagedWrite(LOOP.run(self._table.open_write(write_id)))
+
     def search(
         self,
-        query: Union[VEC, str] = None,
+        query: Union[VEC, str, os.PathLike[str]] = None,
         vector_column_name: Optional[str] = None,
         query_type="auto",
         ordering_field_name: Optional[str] = None,
@@ -867,6 +880,8 @@ class RemoteTable(Table):
 
             - *default None*.
             Acceptable types are: list, np.ndarray, PIL.Image.Image
+            Use a path object with `query_type="vector"` when the embedding
+            function supports image files.
 
         vector_column_name: str, optional
             The name of the vector column to search.
@@ -1169,7 +1184,7 @@ class RemoteTable(Table):
         delete_unverified: bool = False,
         retrain: bool = False,
         compaction_options: Optional[CompactionOptions] = None,
-    ):
+    ) -> OptimizeStats:
         """Compact the table's data files via a durable, asynchronous
         Enterprise job. Pruning old versions and index optimization are not
         yet supported remotely, so this call skips them and returns
@@ -1664,6 +1679,17 @@ class RemoteTable(Table):
     ) -> "list[Optional[BlobFile]]":
         return LOOP.run(
             self._table.fetch_blob_files(column, row_ids, buffer_size=buffer_size)
+        )
+
+    def take_blob_files(
+        self,
+        column: str,
+        offsets: Sequence[int],
+        *,
+        buffer_size: Optional[int] = None,
+    ) -> "list[Optional[BlobFile]]":
+        return LOOP.run(
+            self._table.take_blob_files(column, offsets, buffer_size=buffer_size)
         )
 
     def open_blob_file(

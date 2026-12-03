@@ -7,6 +7,9 @@ use std::{
 };
 
 mod lsm;
+mod subquery_filter;
+
+pub(crate) use subquery_filter::PreparedSubquery;
 
 use super::NativeTable;
 use crate::connection::NamespaceClientPushdownOperation;
@@ -14,13 +17,15 @@ use crate::error::{Error, Result};
 use crate::expr::expr_to_sql_string;
 use crate::index::scalar::{FtsQuery, Operator as FullTextOperator};
 use crate::query::{
-    DEFAULT_TOP_K, QueryExecutionOptions, QueryFilter, QueryRequest, Select, VectorQueryRequest,
+    DEFAULT_TOP_K, MetadataRequest, QueryExecutionOptions, QueryFilter, QueryRequest, QueryResult,
+    Select, VectorQueryRequest,
 };
-use crate::utils::{MaxBatchLengthStream, TimeoutStream, default_vector_column};
+use crate::utils::{MaxBatchLengthStream, TimeoutStream};
 use arrow::array::{AsArray, FixedSizeListBuilder, Float32Builder};
 use arrow::datatypes::{Float32Type, UInt8Type};
 use arrow_array::Array;
 use arrow_schema::{DataType, Schema};
+use datafusion_common::tree_node::TreeNode;
 use datafusion_common::{Column, DataFusionError, ScalarValue, SchemaError};
 use datafusion_expr::Operator;
 use datafusion_physical_expr::expressions::{BinaryExpr, Column as PhysicalColumn, Literal};
@@ -65,9 +70,27 @@ impl AnyQuery {
         }
     }
 
-    /// Canonicalize any raw SQL filter immediately before backend dispatch.
+    fn requests_row_address(&self) -> bool {
+        matches!(self, Self::Query(request)
+            if request.with_row_address && request.full_text_search.is_none() && !request.has_take())
+    }
+
+    /// Canonicalize the query immediately before backend dispatch.
     pub(crate) fn canonicalized(&self) -> Result<Self> {
         let mut query = self.clone();
+        if !query.base().ordered_results {
+            let standalone_search = match &query {
+                Self::Query(base) => base.full_text_search.is_some() && !base.has_take(),
+                Self::VectorQuery(vector) => {
+                    vector.query_vector.len() == 1 && vector.base.full_text_search.is_none()
+                }
+            };
+            let base = query.base_mut();
+            base.ordered_results = !standalone_search
+                || base.reranker.is_some()
+                || base.offset.unwrap_or(0) > 0
+                || base.order_by.as_ref().is_some_and(|keys| !keys.is_empty());
+        }
         if let Some(QueryFilter::Sql(predicate)) = &mut query.base_mut().filter {
             *predicate = crate::expr::canonicalize_sql_predicate(predicate)?;
         }
@@ -93,17 +116,18 @@ pub async fn execute_query(
     execute_generic_query(table, &query, options).await
 }
 
-async fn can_execute_namespace_query(table: &NativeTable, query: &AnyQuery) -> Result<bool> {
-    if !(table
-        .pushdown_operations
-        .contains(&NamespaceClientPushdownOperation::QueryTable)
+fn allows_namespace_query(table: &NativeTable, query: &AnyQuery) -> bool {
+    table.pushdown_operations.contains(&NamespaceClientPushdownOperation::QueryTable)
         && table.namespace_client.is_some()
         && table.dataset.current_branch().is_none()
         // NsQueryTableRequest has no version field, so a pushed-down query would
         // read latest and ignore the pin.
         && table.dataset.time_travel_version().is_none()
-        && !requires_local_namespace_execution(query))
-    {
+        && !requires_local_namespace_execution(query)
+}
+
+async fn can_execute_namespace_query(table: &NativeTable, query: &AnyQuery) -> Result<bool> {
+    if !allows_namespace_query(table, query) {
         return Ok(false);
     }
     // An RTE write spec means reads auto-route through the LSM scanner in
@@ -119,11 +143,14 @@ async fn can_execute_namespace_query(table: &NativeTable, query: &AnyQuery) -> R
 
 fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
     // The namespace QueryTable request cannot represent approx_mode, search_effort,
-    // use_rte, order_by or scan_in_order. For use_rte that is worse than a tuning miss:
-    // RTE read routing lives only in `create_plan`, so a pushed-down query would return
-    // stale base-only data. A dropped order_by would return the wrong top-K rows, and a
-    // dropped ordered scan would silently stop guaranteeing manifest order.
-    if query.base().use_rte.is_some()
+    // query_parallelism, use_rte, order_by, scan_in_order or row addresses.
+    // RTE read routing lives only in `create_plan`, so a pushed-down query would
+    // return stale base-only data.
+    // Dropping order_by changes the top-K rows, and dropping scan_in_order loses
+    // the guarantee of manifest order.
+    if subquery_filter::predicate(query.base().filter.as_ref()).is_some()
+        || query.requests_row_address()
+        || query.base().use_rte.is_some()
         || query.base().has_take()
         || query.base().scan_in_order == Some(true)
         || query
@@ -134,15 +161,58 @@ fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
     {
         return true;
     }
-    if matches!(query, AnyQuery::Query(query) if query.fast_search && query.full_text_search.is_some())
+
+    // wand_factor=1.0 is equivalent to the default (None), so it can use
+    // namespace pushdown. Only non-default factors require local execution
+    // because QueryTable cannot represent wand_factor. Non-default factors
+    // are currently rejected by the public API
+    if query
+        .base()
+        .full_text_search
+        .as_ref()
+        .and_then(|fts| fts.wand_factor)
+        .is_some_and(|wf| wf != 1.0)
     {
         return true;
     }
+
     matches!(
         query,
+        AnyQuery::Query(query)
+            if query.fast_search && query.full_text_search.is_some()
+    ) || matches!(
+        query,
         AnyQuery::VectorQuery(vector_query)
-            if vector_query.approx_mode.is_some() || vector_query.search_effort.is_some()
+            if vector_query.approx_mode.is_some()
+                || vector_query.search_effort.is_some()
+                || vector_query.query_parallelism.is_some()
     )
+}
+
+/// Returns whether an Embedded SQL filter needs cross-table eligibility resolution.
+#[doc(hidden)]
+pub fn uses_sql_subquery_filter(sql: &str) -> bool {
+    subquery_filter::parse_predicate(sql).is_some()
+}
+
+pub(crate) async fn prepare_hybrid_subquery(
+    table: &NativeTable,
+    query: &QueryRequest,
+) -> Result<Option<Arc<PreparedSubquery>>> {
+    let Some(predicate) = subquery_filter::predicate(query.filter.as_ref()) else {
+        return Ok(None);
+    };
+    query.check_filter()?;
+    let dataset = table.dataset.get().await?;
+    // Let create_plan report the ordinary validation error for an LSM scan.
+    if query.use_rte == Some(true)
+        || (query.use_rte.is_none() && dataset.mem_wal_index_details().await?.is_some())
+    {
+        return Ok(None);
+    }
+    Ok(Some(Arc::new(
+        PreparedSubquery::try_new(table, dataset, query, predicate, true).await?,
+    )))
 }
 
 pub async fn analyze_query_plan(
@@ -226,14 +296,19 @@ pub async fn create_plan(
             .await;
     }
 
+    let with_row_address = query.requests_row_address();
     let query = match query {
         AnyQuery::VectorQuery(query) => query,
         AnyQuery::Query(query) => VectorQueryRequest::from_plain_query(query),
     };
     query.base.check_filter()?;
     query.validate_search_effort()?;
+    query.validate_query_parallelism()?;
 
-    let ds_ref = table.dataset.get().await?;
+    let ds_ref = match &query.base.prepared_subquery {
+        Some(prepared) => prepared.dataset.clone(),
+        None => table.dataset.get().await?,
+    };
 
     // RTE read routing driven by `use_rte`:
     //   * unset  — route through the LSM scanner iff the table carries a write spec
@@ -254,26 +329,31 @@ pub async fn create_plan(
         None => has_spec,
     };
     if use_rte {
+        if with_row_address {
+            return Err(Error::NotSupported {
+                message: "with_row_address() requires a base-table scan. Use use_rte(false) to read only the base table.".into(),
+            });
+        }
+        if subquery_filter::predicate(query.base.filter.as_ref()).is_some() {
+            return Err(Error::NotSupported {
+                message: "SQL subquery filters require a base table scan. Use use_rte(false) to search the base table.".into(),
+            });
+        }
         return lsm::create_lsm_plan(table, ds_ref, query).await;
     }
 
     let schema = ds_ref.schema();
-    let mut column = query.column.clone();
-
     let mut query_vector = query.query_vector.first().cloned();
+    let vector_column = query_vector
+        .as_ref()
+        .map(|vector| query.resolve_vector_column(schema, vector.len()))
+        .transpose()?;
     let mut is_batch_query = false;
-    if query.query_vector.len() > 1 {
-        if column.is_none() {
-            // Infer a vector column with the same dimension of the query vector.
-            let arrow_schema = Schema::from(schema);
-            column = Some(default_vector_column(
-                &arrow_schema,
-                Some(query.query_vector[0].len() as i32),
-            )?);
-        }
-        let (vector_type, element_type) =
-            lance::index::vector::utils::get_vector_type(schema, column.as_ref().unwrap())?;
-        let is_list_vector = matches!(&vector_type, DataType::List(_));
+    if let Some((_, vector_type, element_type)) = &vector_column
+        && query.query_vector.len() > 1
+    {
+        let is_list_vector = matches!(vector_type, DataType::List(_));
+        query.validate_rerank_batch(!is_list_vector)?;
         let is_binary = matches!(element_type, DataType::UInt8);
         if is_list_vector || (query.base.offset.unwrap_or(0) == 0 && !is_binary) {
             // Lance distinguishes these cases from the vector column type: a
@@ -336,15 +416,7 @@ pub async fn create_plan(
 
     let mut scanner: Scanner = ds_ref.scan();
 
-    if let Some(query_vector) = query_vector {
-        let column = if let Some(col) = column {
-            col
-        } else {
-            let arrow_schema = Schema::from(schema);
-            default_vector_column(&arrow_schema, Some(query_vector.len() as i32))?
-        };
-
-        let (_, element_type) = lance::index::vector::utils::get_vector_type(schema, &column)?;
+    if let (Some(query_vector), Some((column, _, element_type))) = (query_vector, vector_column) {
         let is_binary = matches!(element_type, DataType::UInt8);
         let top_k = query
             .base
@@ -386,6 +458,43 @@ pub async fn create_plan(
         }
     }
 
+    let eligibility = configure_scanner(
+        table,
+        &ds_ref,
+        &query,
+        &mut scanner,
+        &options,
+        is_batch_query,
+        with_row_address,
+    )
+    .await?;
+
+    if let Some(eligibility) = eligibility {
+        // Planning can translate the bounds for ANN. The deferred scanner
+        // must start with the original bounds for its exact fallback.
+        let mut preview_scanner = scanner.clone();
+        let preview = create_scanner_plan(&mut preview_scanner, schema, &query).await?;
+        return Ok(Arc::new(subquery_filter::SubqueryPrefilterExec::new(
+            eligibility,
+            scanner,
+            query,
+            preview,
+        )));
+    }
+    create_scanner_plan(&mut scanner, schema, &query).await
+}
+
+async fn configure_scanner(
+    table: &NativeTable,
+    ds_ref: &Arc<lance::Dataset>,
+    query: &VectorQueryRequest,
+    scanner: &mut Scanner,
+    options: &QueryExecutionOptions,
+    is_batch_query: bool,
+    with_row_address: bool,
+) -> Result<Option<Arc<PreparedSubquery>>> {
+    scanner.ordered_results(query.base.ordered_results);
+
     // For a batch query, `nearest` already applies k to each query vector.
     // Adding Scanner's global limit would truncate the combined result to k rows.
     if !is_batch_query {
@@ -406,6 +515,9 @@ pub async fn create_plan(
 
     if let Some(ef) = query.ef {
         scanner.ef(ef);
+    }
+    if let Some(parallelism) = query.query_parallelism {
+        scanner.query_parallelism(parallelism);
     }
 
     scanner.distance_range(query.lower_bound, query.upper_bound);
@@ -432,6 +544,9 @@ pub async fn create_plan(
     if query.base.with_row_id {
         scanner.with_row_id();
     }
+    if with_row_address {
+        scanner.with_row_address();
+    }
 
     if options.max_batch_length > 0 {
         scanner.batch_size(options.max_batch_length as usize);
@@ -441,10 +556,26 @@ pub async fn create_plan(
         scanner.fast_search();
     }
 
+    let mut eligibility = query.base.prepared_subquery.clone();
     if let Some(filter) = &query.base.filter {
         match filter {
             QueryFilter::Sql(sql) => {
-                scanner.filter(sql)?;
+                if eligibility.is_none() {
+                    if let Some(predicate) = subquery_filter::predicate(Some(filter)) {
+                        eligibility = Some(Arc::new(
+                            PreparedSubquery::try_new(
+                                table,
+                                ds_ref.clone(),
+                                &query.base,
+                                predicate,
+                                false,
+                            )
+                            .await?,
+                        ));
+                    } else {
+                        scanner.filter(sql)?;
+                    }
+                }
             }
             QueryFilter::Substrait(substrait) => {
                 scanner.filter_substrait(substrait)?;
@@ -486,19 +617,104 @@ pub async fn create_plan(
         }
     }
 
+    Ok(eligibility)
+}
+
+pub(crate) async fn execute_with_metadata(
+    table: &NativeTable,
+    query: &QueryRequest,
+    options: QueryExecutionOptions,
+    fields: MetadataRequest,
+) -> Result<QueryResult> {
+    let query = AnyQuery::Query(query.clone()).canonicalized()?;
+    validate_scan_in_order(&query)?;
+    let request = query.base();
+    request.check_filter()?;
+    if request.has_take()
+        || request.reranker.is_some()
+        || request.norm.is_some()
+        || request.prepared_subquery.is_some()
+        || subquery_filter::predicate(request.filter.as_ref()).is_some()
+    {
+        return Err(Error::metadata_unsupported(
+            "total_hits requires a row-level scan or lexical predicate",
+        ));
+    }
+    let dataset = table.dataset.get().await?;
+    let uses_rte = match request.use_rte {
+        Some(enabled) => enabled,
+        None => dataset.mem_wal_index_details().await?.is_some(),
+    };
+    if uses_rte {
+        return Err(Error::metadata_unsupported(
+            "total_hits is unavailable for RTE scans",
+        ));
+    }
+    if allows_namespace_query(table, &query) {
+        return Err(Error::metadata_unsupported(
+            "namespace query pushdown does not provide total_hits",
+        ));
+    }
+    let mut scanner = dataset.scan();
+    let with_row_address = query.requests_row_address();
+    let query = VectorQueryRequest::from_plain_query(request.clone());
+    if configure_scanner(
+        table,
+        &dataset,
+        &query,
+        &mut scanner,
+        &options,
+        false,
+        with_row_address,
+    )
+    .await?
+    .is_some()
+    {
+        return Err(Error::metadata_unsupported(
+            "total_hits is unavailable for cross-table subqueries",
+        ));
+    }
+    let result = scanner
+        .try_into_stream_with_metadata(fields)
+        .await
+        .map_err(|error| match error {
+            lance::dataset::scanner::MetadataExecutionError::UnsupportedMetadata(message) => {
+                Error::metadata_unsupported(message)
+            }
+            lance::dataset::scanner::MetadataExecutionError::Execution(source) => {
+                enrich_lance_field_not_found(source, dataset.schema())
+            }
+            other => Error::External {
+                source: Box::new(other),
+            },
+        })?;
+    Ok(QueryResult::from_embedded(result, options))
+}
+
+async fn create_scanner_plan(
+    scanner: &mut Scanner,
+    schema: &lance_core::datatypes::Schema,
+    query: &VectorQueryRequest,
+) -> Result<Arc<dyn ExecutionPlan>> {
     let mut plan = scanner
         .create_plan()
         .await
         .map_err(|error| enrich_lance_field_not_found(error, schema))?;
+    if query.query_parallelism.is_some() && plan.exists(|node| Ok(node.is::<ANNIvfBatchExec>()))? {
+        return Err(Error::NotSupported {
+            message: "query_parallelism is unsupported by the batch IVF search plan".into(),
+        });
+    }
     let normalized_l2_indices = normalized_l2_ann_indices(plan.as_ref()).await?;
     if !normalized_l2_indices.is_empty() {
         // Rebuild only the affected ANN nodes with internal normalized squared-L2
         // bounds. Exact branches keep the public cosine bounds from `plan`.
-        let internal_plan = if query.lower_bound.is_some() || query.upper_bound.is_some() {
-            scanner.distance_range(
-                query.lower_bound.map(|bound| bound / COSINE_ANN_SCALE),
-                query.upper_bound.map(|bound| bound / COSINE_ANN_SCALE),
-            );
+        let candidate_bounds = (
+            query.lower_bound.map(|bound| bound / COSINE_ANN_SCALE),
+            query.upper_bound.map(|bound| bound / COSINE_ANN_SCALE),
+        );
+        let internal_plan = if candidate_bounds != (None, None) {
+            scanner.distance_range(candidate_bounds.0, candidate_bounds.1);
             scanner
                 .create_plan()
                 .await
@@ -506,7 +722,12 @@ pub async fn create_plan(
         } else {
             plan.clone()
         };
-        plan = normalize_ann_branches(plan, internal_plan, &normalized_l2_indices)?;
+        plan = normalize_ann_branches(
+            plan,
+            internal_plan,
+            &normalized_l2_indices,
+            candidate_bounds,
+        )?;
     }
 
     Ok(plan)
@@ -717,7 +938,7 @@ pub(super) async fn normalize_cosine_ann_branches(
     if normalized_l2_indices.is_empty() {
         return Ok(plan);
     }
-    normalize_ann_branches(plan.clone(), plan, &normalized_l2_indices)
+    normalize_ann_branches(plan.clone(), plan, &normalized_l2_indices, (None, None))
 }
 
 fn find_ann_plans<'a>(plan: &'a dyn ExecutionPlan, ann_plans: &mut Vec<AnnExecRef<'a>>) {
@@ -749,11 +970,16 @@ fn normalize_ann_branches(
     public_plan: Arc<dyn ExecutionPlan>,
     internal_plan: Arc<dyn ExecutionPlan>,
     normalized_l2_indices: &HashSet<uuid::Uuid>,
+    candidate_bounds: (Option<f32>, Option<f32>),
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let mut internal_ann_plans = VecDeque::new();
     collect_ann_plans(&internal_plan, &mut internal_ann_plans);
-    let normalized =
-        replace_ann_branches(public_plan, &mut internal_ann_plans, normalized_l2_indices)?;
+    let normalized = replace_ann_branches(
+        public_plan,
+        &mut internal_ann_plans,
+        normalized_l2_indices,
+        candidate_bounds,
+    )?;
     if !internal_ann_plans.is_empty() {
         return Err(Error::Runtime {
             message: "internal and public vector plans contained different ANN branches"
@@ -767,6 +993,7 @@ fn replace_ann_branches(
     public_plan: Arc<dyn ExecutionPlan>,
     internal_ann_plans: &mut VecDeque<Arc<dyn ExecutionPlan>>,
     normalized_l2_indices: &HashSet<uuid::Uuid>,
+    candidate_bounds: (Option<f32>, Option<f32>),
 ) -> Result<Arc<dyn ExecutionPlan>> {
     if let Some(public_ann) = AnnExecRef::from_plan(public_plan.as_ref()) {
         let internal_plan = internal_ann_plans
@@ -809,14 +1036,33 @@ fn replace_ann_branches(
                     .to_string(),
             });
         }
-        return scale_distance_column(internal_plan, COSINE_ANN_SCALE);
+        // Lance can already translate the original bounds for exact rescoring
+        // (including an unindexed tail). Its sibling flat/exact nodes still
+        // need the public bounds. Select the candidate node independently.
+        let query = public_ann.query();
+        let candidates = if query.lower_bound.map(f32::to_bits)
+            == candidate_bounds.0.map(f32::to_bits)
+            && query.upper_bound.map(f32::to_bits) == candidate_bounds.1.map(f32::to_bits)
+        {
+            public_plan
+        } else {
+            internal_plan
+        };
+        return scale_distance_column(candidates, COSINE_ANN_SCALE);
     }
 
     let children = public_plan
         .children()
         .into_iter()
         .cloned()
-        .map(|child| replace_ann_branches(child, internal_ann_plans, normalized_l2_indices))
+        .map(|child| {
+            replace_ann_branches(
+                child,
+                internal_ann_plans,
+                normalized_l2_indices,
+                candidate_bounds,
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
     Ok(replace_children_if_necessary(public_plan, children)?)
 }
@@ -959,6 +1205,21 @@ fn namespace_fts_query(fts: &FullTextSearchQuery) -> Result<Box<QueryTableReques
 /// Convert an AnyQuery to the namespace QueryTableRequest format.
 fn convert_to_namespace_query(query: &AnyQuery) -> Result<NsQueryTableRequest> {
     query.base().check_filter()?;
+    // The namespace QueryTable serializer cannot represent wand_factor.
+    // The default value (1.0) is equivalent to None, so it is safe to push down.
+    // Reject other explicit values because they cannot be preserved by QueryTable.
+    if query
+        .base()
+        .full_text_search
+        .as_ref()
+        .and_then(|fts| fts.wand_factor)
+        .is_some_and(|wf| wf != 1.0)
+    {
+        return Err(Error::NotSupported {
+            message: "namespace QueryTable does not support non-default wand_factor; execute the query locally"
+                .to_string(),
+        });
+    }
     match query {
         AnyQuery::VectorQuery(vq) => {
             // Extract the query vector(s)
@@ -998,6 +1259,11 @@ fn convert_to_namespace_query(query: &AnyQuery) -> Result<NsQueryTableRequest> {
             };
 
             // Check for unsupported features
+            if vq.query_parallelism.is_some() {
+                return Err(Error::NotSupported {
+                    message: "namespace QueryTable does not support query_parallelism; execute the query locally".to_string(),
+                });
+            }
             if vq.search_effort.is_some() {
                 return Err(Error::NotSupported {
                     message: "namespace QueryTable does not support search_effort; execute the query locally".to_string(),
@@ -1263,6 +1529,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn metadata_unordered_fts_preserves_ranked_page() -> Result<()> {
+        use crate::query::{HitRelation, TrackTotalHits};
+        use std::num::NonZeroU64;
+
+        fn scored_ids(batches: &[RecordBatch]) -> Vec<(i32, u32)> {
+            batches
+                .iter()
+                .flat_map(|batch| {
+                    let ids = batch["id"].as_primitive::<arrow_array::types::Int32Type>();
+                    let scores = batch["_score"].as_primitive::<Float32Type>();
+                    ids.values()
+                        .iter()
+                        .zip(scores.values().iter())
+                        .map(|(&id, &score)| (id, score.to_bits()))
+                })
+                .collect()
+        }
+
+        // Equal document lengths and distinct term frequencies yield an unambiguous cutoff.
+        let text = [
+            "dog fish fish fish",
+            "dog dog dog fish",
+            "dog dog dog dog",
+            "dog dog fish fish",
+            "fish fish fish fish",
+        ];
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4])) as ArrayRef,
+            ),
+            (
+                "text",
+                Arc::new(StringArray::from_iter_values(text)) as ArrayRef,
+            ),
+        ])?;
+        let db = crate::connect("memory://metadata_unordered_fts")
+            .execute()
+            .await?;
+        let table = db.create_table("docs", batch).execute().await?;
+        table
+            .create_index(&["text"], crate::index::Index::FTS(Default::default()))
+            .execute()
+            .await?;
+        let search = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("dog".into()));
+        let ranked = scored_ids(&search.execute().await?.try_collect::<Vec<_>>().await?);
+        assert_eq!(
+            ranked.iter().map(|row| row.0).collect::<Vec<_>>(),
+            [2, 1, 3, 0]
+        );
+
+        let native = table.as_native().unwrap();
+        let dataset = native.dataset.get().await?;
+        for offset in [0, 1] {
+            let query = search
+                .clone()
+                .ordered_results(false)
+                .limit(2)
+                .offset(offset);
+            let request = AnyQuery::Query(query.current_request().clone()).canonicalized()?;
+            let request = VectorQueryRequest::from_plain_query(request.base().clone());
+            let mut scanner = dataset.scan();
+            let options = QueryExecutionOptions::default();
+            assert!(
+                configure_scanner(
+                    native,
+                    &dataset,
+                    &request,
+                    &mut scanner,
+                    &options,
+                    false,
+                    false
+                )
+                .await?
+                .is_none()
+            );
+            let plan = scanner.explain_plan(false).await?;
+            assert_eq!(plan.contains("output_order=heap"), offset == 0, "{plan}");
+
+            for (mode, hits) in [
+                (TrackTotalHits::Off, None),
+                (TrackTotalHits::Exact, Some((4, HitRelation::Exact))),
+                (
+                    TrackTotalHits::UpTo(NonZeroU64::new(3).unwrap()),
+                    Some((3, HitRelation::GreaterThanOrEqual)),
+                ),
+            ] {
+                let result = query
+                    .execute_with_metadata(
+                        options.clone(),
+                        MetadataRequest::new().track_total_hits(mode),
+                    )
+                    .await?;
+                let metadata = result.metadata_handle();
+                let mut actual = scored_ids(&result.try_collect::<Vec<_>>().await?);
+                let mut expected = ranked[offset..offset + 2].to_vec();
+                if offset == 0 {
+                    actual.sort_unstable();
+                    expected.sort_unstable();
+                }
+                assert_eq!(actual, expected, "{mode:?}, offset={offset}");
+                assert_eq!(
+                    metadata
+                        .metadata()
+                        .unwrap()
+                        .total_hits
+                        .map(|h| (h.value, h.relation)),
+                    hits
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_parse_arrow_ipc_response_handles_file_and_stream() {
         use arrow_array::{Int32Array, RecordBatch};
         use arrow_ipc::writer::{FileWriter, StreamWriter};
@@ -1378,6 +1761,16 @@ mod tests {
             ));
         }
 
+        for parallelism in [-1, 0, 1, 4] {
+            let query = AnyQuery::VectorQuery(VectorQueryRequest {
+                query_vector: vec![Arc::new(Float32Array::from(vec![1.0, 2.0]))],
+                query_parallelism: Some(parallelism),
+                ..Default::default()
+            });
+            assert!(requires_local_namespace_execution(&query));
+            assert!(matches!(convert_to_namespace_query(&query),
+                Err(Error::NotSupported { message }) if message.contains("query_parallelism")));
+        }
         let nprobes_query = AnyQuery::VectorQuery(VectorQueryRequest {
             query_vector: vec![Arc::new(Float32Array::from(vec![1.0, 2.0]))],
             nprobes: Some(20),
@@ -1431,6 +1824,76 @@ mod tests {
         let request = convert_to_namespace_query(&explicitly_unbounded_query).unwrap();
         assert_eq!(request.nprobes, Some(8));
         assert_eq!(request.maximum_nprobes, Some(0));
+    }
+
+    #[test]
+    fn test_namespace_query_wand_factor_pushdown_compatibility() {
+        let fts = lance_index::scalar::FullTextSearchQuery::new("test".into());
+        let default_query = AnyQuery::Query(QueryRequest {
+            full_text_search: Some(fts),
+            ..Default::default()
+        });
+        assert!(!requires_local_namespace_execution(&default_query));
+
+        let mut fts_with_wand = lance_index::scalar::FullTextSearchQuery::new("test".into());
+        fts_with_wand.wand_factor = Some(1.5);
+        let wand_query = AnyQuery::Query(QueryRequest {
+            full_text_search: Some(fts_with_wand.clone()),
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&wand_query));
+
+        let mut fts_with_wand_1_0 = lance_index::scalar::FullTextSearchQuery::new("test".into());
+        fts_with_wand_1_0.wand_factor = Some(1.0);
+        let wand_1_0_query = AnyQuery::Query(QueryRequest {
+            full_text_search: Some(fts_with_wand_1_0.clone()),
+            ..Default::default()
+        });
+        assert!(!requires_local_namespace_execution(&wand_1_0_query));
+        assert!(convert_to_namespace_query(&wand_1_0_query).is_ok());
+
+        let default_hybrid = AnyQuery::VectorQuery(VectorQueryRequest {
+            query_vector: vec![Arc::new(Float32Array::from(vec![1.0, 2.0]))],
+            base: QueryRequest {
+                full_text_search: Some(lance_index::scalar::FullTextSearchQuery::new(
+                    "test".into(),
+                )),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(!requires_local_namespace_execution(&default_hybrid));
+        assert!(convert_to_namespace_query(&default_hybrid).is_ok());
+
+        let wand_hybrid = AnyQuery::VectorQuery(VectorQueryRequest {
+            query_vector: vec![Arc::new(Float32Array::from(vec![1.0, 2.0]))],
+            base: QueryRequest {
+                full_text_search: Some(fts_with_wand),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&wand_hybrid));
+
+        let wand_1_0_hybrid = AnyQuery::VectorQuery(VectorQueryRequest {
+            query_vector: vec![Arc::new(Float32Array::from(vec![1.0, 2.0]))],
+            base: QueryRequest {
+                full_text_search: Some(fts_with_wand_1_0),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(!requires_local_namespace_execution(&wand_1_0_hybrid));
+        assert!(convert_to_namespace_query(&wand_1_0_hybrid).is_ok());
+
+        assert!(matches!(
+            convert_to_namespace_query(&wand_query),
+            Err(Error::NotSupported { message }) if message.contains("wand_factor")
+        ));
+        assert!(matches!(
+            convert_to_namespace_query(&wand_hybrid),
+            Err(Error::NotSupported { message }) if message.contains("wand_factor")
+        ));
     }
 
     #[test]
@@ -1774,6 +2237,116 @@ mod tests {
             self.query_table_calls.fetch_add(1, Ordering::SeqCst);
             panic!("query must not be pushed down to namespace query_table");
         }
+    }
+
+    #[tokio::test]
+    async fn test_fts_reranks_namespace_query_table_candidates_once() {
+        use crate::rerankers::{Reranker, rrf::RRFReranker};
+
+        #[derive(Debug)]
+        struct FtsNamespace {
+            candidates: bytes::Bytes,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl LanceNamespace for FtsNamespace {
+            fn namespace_id(&self) -> String {
+                "fts-test".to_string()
+            }
+
+            async fn query_table(
+                &self,
+                request: NsQueryTableRequest,
+            ) -> lance::Result<bytes::Bytes> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(request.k, 2);
+                assert_eq!(request.vector.single_vector, Some(vec![]));
+                let fts = request.full_text_query.unwrap();
+                assert_eq!(fts.string_query.unwrap().query, "dog");
+                Ok(self.candidates.clone())
+            }
+        }
+
+        #[derive(Debug, Default)]
+        struct FtsReranker(AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl Reranker for FtsReranker {
+            async fn rerank_fts(
+                &self,
+                query: &str,
+                candidates: RecordBatch,
+            ) -> Result<RecordBatch> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(query, "dog");
+                RRFReranker::default().rerank_fts(query, candidates).await
+            }
+
+            async fn rerank_hybrid(
+                &self,
+                _: &str,
+                _: RecordBatch,
+                _: RecordBatch,
+            ) -> Result<RecordBatch> {
+                panic!("unexpected hybrid rerank");
+            }
+        }
+
+        let candidates = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int32Array::from(vec![42, 7])) as ArrayRef),
+            (
+                "_score",
+                Arc::new(Float32Array::from(vec![2.0, 1.0])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let namespace = Arc::new(FtsNamespace {
+            candidates: crate::ipc::batches_to_ipc_file(&[candidates])
+                .unwrap()
+                .into(),
+            calls: AtomicUsize::new(0),
+        });
+        let db = crate::connect("memory://").execute().await.unwrap();
+        let table = db
+            .create_table(
+                "pushed_fts",
+                RecordBatch::try_from_iter([(
+                    "id",
+                    Arc::new(Int32Array::from(vec![0])) as ArrayRef,
+                )])
+                .unwrap(),
+            )
+            .execute()
+            .await
+            .unwrap();
+        let mut native = table.as_native().unwrap().clone();
+        native.namespace_client = Some(namespace.clone());
+        native
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+        let table = crate::Table::new(Arc::new(native), table.database().clone());
+
+        let reranker = Arc::new(FtsReranker::default());
+        // This table has no text column or index. Success requires QueryTable.
+        let query = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("dog".into()))
+            .select(Select::columns(&["id"]))
+            .limit(2)
+            .rerank(reranker.clone());
+        let batches = query
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_i32(&batches), vec![42, 7]);
+        let scores = batches[0]["_relevance_score"].as_primitive::<Float32Type>();
+        assert_eq!(scores.values().as_ref(), &[1.0 / 61.0, 1.0 / 62.0]);
+        assert_eq!(namespace.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(reranker.0.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -2441,7 +3014,7 @@ mod tests {
                 }
             }
 
-            let batched_ranged = table
+            let ranged_batch = table
                 .vector_search(query_vector.as_slice())
                 .unwrap()
                 .add_query_vector(query_vector.as_slice())
@@ -2449,25 +3022,30 @@ mod tests {
                 .nprobes(1)
                 .unwrap()
                 .limit(1)
-                .distance_range(None, Some(nearest + 1e-5))
-                .execute()
-                .await
-                .unwrap()
-                .try_collect::<Vec<_>>()
-                .await
-                .unwrap();
-            let batched_ranged_distances = batch_distances_by_query(&batched_ranged, 2);
-            for (query_index, query_distances) in batched_ranged_distances.into_iter().enumerate() {
-                assert_eq!(
-                    query_distances.len(),
-                    1,
-                    "public cosine range must return one hit for query {query_index}"
-                );
-                assert!(
-                    (query_distances[0] - nearest).abs() < 1e-5,
-                    "ranged batch distance {} for query {query_index} must match {nearest}",
-                    query_distances[0]
-                );
+                .distance_range(Some(nearest - 1e-5), Some(nearest + 1e-5));
+            for query in [ranged_batch.clone(), ranged_batch.refine_factor(1)] {
+                let batched_ranged = query
+                    .execute()
+                    .await
+                    .unwrap()
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap();
+                let batched_ranged_distances = batch_distances_by_query(&batched_ranged, 2);
+                for (query_index, query_distances) in
+                    batched_ranged_distances.into_iter().enumerate()
+                {
+                    assert_eq!(
+                        query_distances.len(),
+                        1,
+                        "public cosine range must return one hit for query {query_index}"
+                    );
+                    assert!(
+                        (query_distances[0] - nearest).abs() < 1e-5,
+                        "ranged batch distance {} for query {query_index} must match {nearest}",
+                        query_distances[0]
+                    );
+                }
             }
         }
 
@@ -2476,7 +3054,7 @@ mod tests {
             .unwrap()
             .limit(1)
             .refine_factor(1)
-            .distance_range(None, Some(nearest + 1e-5))
+            .distance_range(Some(nearest - 1e-5), Some(nearest + 1e-5))
             .execute()
             .await
             .unwrap()
@@ -2535,11 +3113,23 @@ mod tests {
         .unwrap();
         table.add(appended).execute().await.unwrap();
 
-        let mixed = table
+        let mixed_query = table
             .vector_search(query_vector.as_slice())
             .unwrap()
             .limit(5)
-            .distance_range(None, Some(nearest + 1e-5))
+            .distance_range(Some(nearest - 1e-5), Some(nearest + 1e-5));
+        let exact = mixed_query
+            .clone()
+            // Bypassing the index also skips its metric selection.
+            .distance_type(crate::DistanceType::Cosine)
+            .bypass_vector_index()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let mixed = mixed_query
             .execute()
             .await
             .unwrap()
@@ -2549,6 +3139,19 @@ mod tests {
         let mixed_distances = distances(&mixed);
         assert_eq!(mixed_distances.len(), 1);
         assert!((mixed_distances[0] - nearest).abs() < 1e-5);
+        let ids = |batches: &[RecordBatch]| -> Vec<i32> {
+            batches
+                .iter()
+                .flat_map(|batch| {
+                    batch["id"]
+                        .as_primitive::<Int32Type>()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect()
+        };
+        assert_eq!(ids(&mixed), ids(&exact));
     }
 
     #[tokio::test]

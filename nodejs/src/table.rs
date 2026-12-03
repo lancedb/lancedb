@@ -12,7 +12,7 @@ use lancedb::table::{
     FieldMetadataUpdate as LanceFieldMetadataUpdate, FtsToken as LanceDbFtsToken,
     FunctionRefreshPlanningConfig as LanceFunctionRefreshPlanningConfig,
     FunctionRefreshPodResources as LanceFunctionRefreshPodResources, NewColumnTransform, Ref,
-    Table as LanceDbTable, TableDelta as LanceDbTableDelta,
+    StagedWrite as LanceDbStagedWrite, Table as LanceDbTable, TableDelta as LanceDbTableDelta,
 };
 use napi::Env;
 use napi::bindgen_prelude::*;
@@ -181,6 +181,65 @@ pub struct TableDeltaTransaction {
     pub transaction_properties: Option<HashMap<String, String>>,
 }
 
+fn parse_add_mode(mode: &str) -> napi::Result<AddDataMode> {
+    match mode {
+        "append" => Ok(AddDataMode::Append),
+        "overwrite" => Ok(AddDataMode::Overwrite),
+        _ => Err(napi::Error::from_reason(format!("Invalid mode: {mode}"))),
+    }
+}
+
+#[napi]
+pub struct StagedWrite {
+    inner: LanceDbStagedWrite,
+}
+
+#[napi]
+impl StagedWrite {
+    #[napi(getter)]
+    pub fn id(&self) -> String {
+        self.inner.id().to_owned()
+    }
+
+    #[napi(getter, ts_return_type = "'append' | 'overwrite'")]
+    pub fn mode(&self) -> &'static str {
+        match self.inner.mode() {
+            AddDataMode::Append => "append",
+            AddDataMode::Overwrite => "overwrite",
+        }
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn input_schema(&self) -> napi::Result<Buffer> {
+        let schema = self.inner.input_schema().await.default_error()?;
+        schema_to_buffer(&schema)
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn add(&self, buf: Buffer, idempotency_key: Option<String>) -> napi::Result<()> {
+        let reader = ipc_file_to_batches(buf.to_vec()).default_error()?;
+        let mut add = self.inner.add(reader);
+        if let Some(key) = idempotency_key {
+            add = add.idempotency_key(key);
+        }
+        add.execute().await.default_error()
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn commit(&self) -> napi::Result<AddResult> {
+        self.inner
+            .commit()
+            .await
+            .map(AddResult::from)
+            .default_error()
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn abort(&self) -> napi::Result<()> {
+        self.inner.abort().await.default_error()
+    }
+}
+
 #[napi]
 pub struct Table {
     // We keep a duplicate of the table name so we can use it for error
@@ -224,6 +283,23 @@ impl Table {
         self.inner.take();
     }
 
+    #[napi(catch_unwind)]
+    pub async fn begin_write(&self, mode: String) -> napi::Result<StagedWrite> {
+        let mode = parse_add_mode(&mode)?;
+        let inner = self.inner_ref()?.begin_write(mode).await.default_error()?;
+        Ok(StagedWrite { inner })
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn open_write(&self, write_id: String) -> napi::Result<StagedWrite> {
+        let inner = self
+            .inner_ref()?
+            .open_write(write_id)
+            .await
+            .default_error()?;
+        Ok(StagedWrite { inner })
+    }
+
     /// Return Schema as empty Arrow IPC file.
     #[napi(catch_unwind)]
     pub async fn schema(&self) -> napi::Result<Buffer> {
@@ -263,13 +339,7 @@ impl Table {
             op = op.retries(retries);
         }
 
-        op = if mode == "append" {
-            op.mode(AddDataMode::Append)
-        } else if mode == "overwrite" {
-            op.mode(AddDataMode::Overwrite)
-        } else {
-            return Err(napi::Error::from_reason(format!("Invalid mode: {}", mode)));
-        };
+        op = op.mode(parse_add_mode(&mode)?);
 
         op = op
             .allow_external_blob_outside_bases(allow_external_blob_outside_bases.unwrap_or(false));
@@ -2746,7 +2816,87 @@ pub struct TagContents {
 pub struct BranchContents {
     pub parent_branch: Option<String>,
     pub parent_version: i64,
+    /// Branch creation time in Unix seconds.
+    pub create_at: i64,
     pub manifest_size: i64,
+    metadata: HashMap<String, String>,
+}
+
+#[napi]
+impl BranchContents {
+    /// Application-defined string metadata stored with the branch.
+    ///
+    /// Every key is preserved, including keys like `__proto__` that ordinary
+    /// object assignment would route to the prototype setter.
+    #[napi(getter, ts_return_type = "Record<string, string>")]
+    pub fn metadata(&self, env: Env) -> napi::Result<Object<'static>> {
+        let raw_env = env.raw();
+        let mut raw_obj = std::ptr::null_mut();
+        unsafe {
+            napi::check_status!(
+                napi::sys::napi_create_object(raw_env, &mut raw_obj),
+                "Failed to create metadata object"
+            )?;
+        }
+        for (key, value) in &self.metadata {
+            define_own_data_property(raw_env, raw_obj, key, value)?;
+        }
+        Ok(Object::from_raw(raw_env, raw_obj))
+    }
+
+    #[napi(setter)]
+    pub fn set_metadata(&mut self, metadata: HashMap<String, String>) {
+        self.metadata = metadata;
+    }
+}
+
+/// Defines `key` as an own enumerable data property holding `value`.
+///
+/// napi-rs converts maps with `napi_set_property`, whose `[[Set]]` semantics
+/// send a `__proto__` key to the prototype setter and drop it from the
+/// object's own keys. `napi_define_properties` uses `[[DefineOwnProperty]]`,
+/// which keeps every key.
+fn define_own_data_property(
+    raw_env: napi::sys::napi_env,
+    raw_obj: napi::sys::napi_value,
+    key: &str,
+    value: &str,
+) -> napi::Result<()> {
+    use napi::sys;
+    use std::ffi::CString;
+    use std::ptr;
+
+    let key_c =
+        CString::new(key).map_err(|e| napi::Error::new(napi::Status::InvalidArg, e.to_string()))?;
+    unsafe {
+        let mut raw_value = ptr::null_mut();
+        napi::check_status!(
+            sys::napi_create_string_utf8(
+                raw_env,
+                value.as_ptr().cast(),
+                value.len() as isize,
+                &mut raw_value
+            ),
+            "Failed to create metadata value"
+        )?;
+        let descriptor = sys::napi_property_descriptor {
+            utf8name: key_c.as_ptr(),
+            name: ptr::null_mut(),
+            method: None,
+            getter: None,
+            setter: None,
+            value: raw_value,
+            attributes: sys::PropertyAttributes::enumerable
+                | sys::PropertyAttributes::writable
+                | sys::PropertyAttributes::configurable,
+            data: ptr::null_mut(),
+        };
+        napi::check_status!(
+            sys::napi_define_properties(raw_env, raw_obj, 1, &descriptor),
+            "Failed to define metadata property"
+        )?;
+    }
+    Ok(())
 }
 
 fn from_tag_hint(name: &str, tag: &str) -> String {
@@ -2922,7 +3072,9 @@ impl Branches {
                     BranchContents {
                         parent_branch: v.parent_branch,
                         parent_version: v.parent_version as i64,
+                        create_at: v.create_at as i64,
                         manifest_size: v.manifest_size as i64,
+                        metadata: v.metadata,
                     },
                 )
             })

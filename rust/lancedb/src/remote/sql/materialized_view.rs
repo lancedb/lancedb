@@ -7,7 +7,7 @@ use arrow_array::{Array, StringArray};
 use futures::TryStreamExt;
 
 use super::receipt::ReceiptRow;
-use super::{SqlClient, objects::description};
+use super::{SqlClient, SqlSubmission, objects::description};
 use crate::database::ExecuteQueryRequest;
 use crate::error::{Error, Result};
 use crate::listing::{ListingOptions, ListingPage};
@@ -37,14 +37,14 @@ impl SqlClient {
         namespace: Vec<String>,
     ) -> Result<MaterializedViewJobSubmission> {
         let submitted = self
-            .execute_with_materialized_view_job_handle(
+            .execute_with_submission(
                 ExecuteQueryRequest {
                     query: statement,
                     default_namespace_path: namespace,
                     parameters: None,
                     options: Default::default(),
                 },
-                true,
+                SqlSubmission::MaterializedViewJob,
             )
             .await?;
         if !submitted.materialized_view_job_handle_supported {
