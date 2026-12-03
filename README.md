@@ -35,21 +35,21 @@ import lancedb
 import torch
 from lancedb.streaming import StreamingDataset
 
-db = lancedb.connect("./data")           # a local folder or s3://bucket/path
-tbl = db.create_table("clips", data)     # or db.open_table("clips") for an existing clips.lance
+db = lancedb.connect("./data")              # a local folder or s3://bucket/path
+tbl = db.create_table("images", data)       # or db.open_table("images") for an existing images.lance
 
-# Curate: drop bad rows, tag the version you train on
-tbl.delete("caption IS NULL")
-tbl.tags.create("clean-v1", tbl.version)
+# Curate: drop low-quality rows
+tbl.delete("width < 256 OR caption IS NULL")
 
-# Transform: add a column without rewriting the others
-tbl.add_columns({"caption_len": "length(caption)"})
+# Transform: add a feature column without rewriting the image bytes
+tbl.add_columns({"aspect_ratio": "CAST(width AS FLOAT) / height"})
 
-# Train: stream shuffled batches into PyTorch
-loader = torch.utils.data.DataLoader(StreamingDataset(tbl, shuffle_seed=42), batch_size=32)
+# Train: pin this version, then stream shuffled batches into PyTorch
+tbl.tags.create("train-v1", tbl.version)
+loader = torch.utils.data.DataLoader(StreamingDataset(tbl, shuffle_seed=42), batch_size=64)
 
-# Search: vector search with a filter, on the same table
-hits = tbl.search(query_vec).where("caption_len > 20").limit(5).to_pandas()
+# Search: find similar images, filtered on the new feature
+hits = tbl.search(query_embedding).where("aspect_ratio > 1.5").limit(10).to_pandas()
 ```
 
 ## What you can do
@@ -63,14 +63,22 @@ hits = tbl.search(query_vec).where("caption_len > 20").limit(5).to_pandas()
 
 Store images, video, audio, text and embeddings next to their metadata, in the same table.
 
-## Already have a `.lance` dataset?
+## Already have a Lance dataset?
 
-Every `.lance` dataset is already a LanceDB table. Open it by its parent folder and name, with no conversion step:
+LanceDB Embedded opens it in place, with no copy or conversion. Connect to the parent folder and open the table by its folder name, without `.lance`:
 
 ```python
 db = lancedb.connect("/data")
 tbl = db.open_table("frames")   # opens /data/frames.lance
 ```
+
+If the folder doesn't end in `.lance`, or its name has characters a table name can't use (only letters, numbers, `_`, `-` and `.` are allowed), pass the path instead:
+
+```python
+tbl = db.open_table("frames", location="s3://bucket/datasets/frames")
+```
+
+LanceDB Enterprise imports an existing Lance dataset with one `CREATE TABLE AS SELECT`. See [Import datasets](https://docs.lancedb.com/ingestion/import).
 
 ## LanceDB and Lance
 

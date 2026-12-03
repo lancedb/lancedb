@@ -9,22 +9,35 @@ runs from a laptop to petabytes.
 - **Train**: stream shuffled, split batches into your training loop.
 - **Search**: vector, full-text and hybrid search with SQL filters.
 
-Every `.lance` dataset is already a LanceDB table: `/data/frames.lance` opens with
-`connect("/data")` and `open_table("frames")`.
+Already have a Lance dataset? LanceDB Embedded opens it in place, with no conversion:
+`/data/frames.lance` opens with `connect("/data")` and `open_table("frames")`.
 
 Docs: https://docs.lancedb.com
 
 ```python
 import lancedb
+import torch
 from lancedb.streaming import StreamingDataset
 
-db = lancedb.connect("./data")           # a local folder or s3://bucket/path
-tbl = db.open_table("clips")             # opens ./data/clips.lance
+db = lancedb.connect("./data")              # a local folder or s3://bucket/path
+tbl = db.open_table("images")               # opens ./data/images.lance
 
-tbl.add_columns({"caption_len": "length(caption)"})       # transform
-dataset = StreamingDataset(tbl, shuffle_seed=42)            # train (PyTorch-compatible)
-hits = tbl.search(query_vec).where("caption_len > 20").limit(5).to_pandas()  # search
+# Curate: drop low-quality rows
+tbl.delete("width < 256 OR caption IS NULL")
+
+# Transform: add a feature column without rewriting the image bytes
+tbl.add_columns({"aspect_ratio": "CAST(width AS FLOAT) / height"})
+
+# Train: pin this version, then stream shuffled batches into PyTorch
+tbl.tags.create("train-v1", tbl.version)
+loader = torch.utils.data.DataLoader(StreamingDataset(tbl, shuffle_seed=42), batch_size=64)
+
+# Search: find similar images, filtered on the new feature
+hits = tbl.search(query_embedding).where("aspect_ratio > 1.5").limit(10).to_pandas()
 ```
+
+If a Lance dataset's folder doesn't end in `.lance`, open it by path:
+`db.open_table("frames", location="s3://bucket/datasets/frames")`.
 
 ## Installation
 
