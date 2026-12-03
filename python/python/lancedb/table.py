@@ -2378,7 +2378,8 @@ class Table(ABC):
         config : IndexConfigType, optional
             The index configuration object. If provided, uses the new unified API.
             Can be one of: IvfFlat, IvfPq, IvfSq, IvfRq, HnswPq, HnswSq,
-            BTree, Bitmap, LabelList, Fm, NGram, ZoneMap, RTree, ScalarPlugin, BloomFilter, FTS.
+            BTree, Bitmap, LabelList, Fm, NGram, ZoneMap, RTree, ScalarPlugin,
+            BloomFilter, FTS.
         replace : bool, default True
             Whether to replace an existing index on this column.
         exist_ok : bool, default False
@@ -5722,7 +5723,8 @@ class LanceTable(Table):
         config : IndexConfigType, optional
             The index configuration object. If provided, uses the new unified API.
             Can be one of: IvfFlat, IvfPq, IvfSq, IvfRq, HnswPq, HnswSq,
-            BTree, Bitmap, LabelList, Fm, NGram, ZoneMap, RTree, ScalarPlugin, BloomFilter, FTS.
+            BTree, Bitmap, LabelList, Fm, NGram, ZoneMap, RTree, ScalarPlugin,
+            BloomFilter, FTS.
         replace : bool, default True
             Whether to replace an existing index on this column.
         exist_ok : bool, default False

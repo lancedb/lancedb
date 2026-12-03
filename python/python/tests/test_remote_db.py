@@ -3609,6 +3609,47 @@ def test_remote_create_rtree_index():
     ]
 
 
+def test_remote_create_bloom_filter_index():
+    from lancedb.index import BloomFilter
+
+    received_requests = []
+
+    def handler(request):
+        request.send_response(200)
+        request.send_header("Content-Type", "application/json")
+        request.end_headers()
+        if request.path == "/v1/table/test/describe/":
+            fields = [{"name": "user_id", "type": {"type": "int64"}, "nullable": False}]
+            request.wfile.write(
+                json.dumps({"version": 1, "schema": {"fields": fields}}).encode()
+            )
+        elif request.path == "/v1/table/test/create_index/":
+            received_requests.append(read_json_body(request))
+            request.wfile.write(b"{}")
+        else:
+            raise AssertionError(f"Unexpected request: {request.path}")
+
+    with mock_lancedb_connection(handler) as db:
+        table = db.open_table("test")
+        table.create_index("user_id", config=BloomFilter())
+        table.create_index(
+            "user_id",
+            config=BloomFilter(number_of_items=4096, probability=0.01),
+            name="user_id_bloom",
+        )
+
+    assert received_requests == [
+        {"column": "user_id", "index_type": "BLOOM_FILTER"},
+        {
+            "column": "user_id",
+            "index_type": "BLOOM_FILTER",
+            "name": "user_id_bloom",
+            "number_of_items": 4096,
+            "probability": 0.01,
+        },
+    ]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True])
 async def test_remote_scalar_plugin_nests_params(use_async):

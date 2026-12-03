@@ -7,12 +7,12 @@ use lancedb::index::vector::{
     IvfPqIndexBuilder, IvfRqIndexBuilder, IvfSqIndexBuilder,
 };
 use lancedb::index::{
-    Index as LanceDbIndex, IndexType,
     scalar::{
         BTreeIndexBuilder, BloomFilterIndexBuilder, DocumentGranularity, FmIndexBuilder,
         FtsIndexBuilder, NGramIndexBuilder, PluginIndexBuilder, RTreeIndexBuilder,
         ZoneMapIndexBuilder,
     },
+    Index as LanceDbIndex, IndexType,
 };
 use pyo3::types::PyStringMethods;
 use pyo3::IntoPyObject;
