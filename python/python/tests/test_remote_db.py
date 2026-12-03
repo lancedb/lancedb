@@ -5502,6 +5502,27 @@ async def test_async_hybrid_zero_limit_sends_no_query(offset):
     assert query_ks == []
 
 
+@pytest.mark.parametrize("use_kwarg", [True, False])
+def test_query_sync_hybrid_fast_search(use_kwarg):
+    bodies = []
+
+    def handler(body):
+        bodies.append(body)
+        if "full_text_query" in body:
+            return pa.table({"_rowid": [1], "_score": [0.1]})
+        return pa.table({"_rowid": [1], "_distance": [0.1]})
+
+    with query_test_table(handler) as table:
+        if use_kwarg:
+            query = table.search(query_type="hybrid", fast_search=True)
+        else:
+            query = table.search(query_type="hybrid").fast_search()
+        query.vector([1, 2, 3]).text("puppy").to_list()
+
+    assert len(bodies) == 2
+    assert all(body.get("fast_search") is True for body in bodies)
+
+
 def test_create_client():
     mandatory_args = {
         "uri": "db://dev",
