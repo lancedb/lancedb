@@ -126,6 +126,68 @@ impl Scannable for Vec<RecordBatch> {
     }
 }
 
+/// Byte budget for the blocking-reader bridge.
+///
+/// Bounds the producer plus the channel queue by bytes, not just by batch
+/// count: two very large batches would otherwise pin an unbounded amount of
+/// memory. The budget is released when the consumer receives a batch, so one
+/// batch may be in flight downstream on top of this limit.
+const READER_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+
+struct ByteBudget {
+    limit: usize,
+    used: std::sync::Mutex<usize>,
+    available: std::sync::Condvar,
+}
+
+impl ByteBudget {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            limit: limit.max(1),
+            used: std::sync::Mutex::new(0),
+            available: std::sync::Condvar::new(),
+        })
+    }
+
+    fn acquire(self: &Arc<Self>, bytes: usize) -> ByteBudgetGuard {
+        let oversized = bytes >= self.limit;
+        let charge = if oversized { self.limit } else { bytes.max(1) };
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        if oversized {
+            // A batch larger than the whole budget cannot be admitted alongside
+            // anything else: wait for the bridge to drain, then let it through
+            // alone instead of deadlocking on an impossible permit.
+            while *used > 0 {
+                used = self.available.wait(used).unwrap_or_else(|e| e.into_inner());
+            }
+            *used = self.limit;
+        } else {
+            while *used + charge > self.limit {
+                used = self.available.wait(used).unwrap_or_else(|e| e.into_inner());
+            }
+            *used += charge;
+        }
+        ByteBudgetGuard {
+            budget: self.clone(),
+            charge,
+        }
+    }
+}
+
+struct ByteBudgetGuard {
+    budget: Arc<ByteBudget>,
+    charge: usize,
+}
+
+impl Drop for ByteBudgetGuard {
+    fn drop(&mut self) {
+        let mut used = self.budget.used.lock().unwrap_or_else(|e| e.into_inner());
+        *used = used.saturating_sub(self.charge);
+        drop(used);
+        self.budget.available.notify_all();
+    }
+}
+
 pub struct RecordBatchReaderScannable {
     reader: Option<Box<dyn RecordBatchReader + Send>>,
     schema: SchemaRef,
@@ -160,31 +222,48 @@ impl Scannable for RecordBatchReaderScannable {
         };
 
         // Bridge the blocking RecordBatchReader to an async stream via a channel.
-        let (tx, rx) = tokio::sync::mpsc::channel::<crate::Result<RecordBatch>>(2);
+        let (tx, rx) =
+            tokio::sync::mpsc::channel::<(crate::Result<RecordBatch>, Option<ByteBudgetGuard>)>(2);
+        let budget = ByteBudget::new(READER_BUFFER_BYTES);
         let handle = tokio::task::spawn_blocking(move || {
             let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 for batch in reader {
-                    if tx.blocking_send(batch.map_err(Into::into)).is_err() {
-                        return;
+                    match batch {
+                        Ok(batch) => {
+                            // Hold a byte permit until this batch leaves the
+                            // bridge, so the producer cannot run ahead.
+                            let permit = budget.acquire(batch.get_array_memory_size());
+                            if tx.blocking_send((Ok(batch), Some(permit))).is_err() {
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            if tx.blocking_send((Err(err.into()), None)).is_err() {
+                                return;
+                            }
+                        }
                     }
                 }
             }))
             .is_err();
             if panicked {
-                // A panic in the reader must not look like a clean EOF: the
-                // write path would otherwise commit a silently truncated input.
-                let _ = tx.blocking_send(Err(Error::Runtime {
-                    message: "RecordBatchReader panicked while producing a batch".to_string(),
-                }));
+                // A panic in the reader must not become a clean EOF: the write
+                // path would otherwise commit a silently truncated input.
+                let _ = tx.blocking_send((
+                    Err(Error::Runtime {
+                        message: "RecordBatchReader panicked while producing a batch".to_string(),
+                    }),
+                    None,
+                ));
             }
         });
         let stream =
             futures::stream::unfold((rx, Some(handle)), |(mut rx, mut handle)| async move {
-                if let Some(item) = rx.recv().await {
+                if let Some((item, permit)) = rx.recv().await {
+                    // Release the budget once the batch leaves the bridge.
+                    drop(permit);
                     return Some((item, (rx, handle)));
                 }
-                // The channel closed: only a clean exit of the reader task is
-                // an EOF. A failed task is an error, never a truncated stream.
                 match handle.take() {
                     Some(handle) => match handle.await {
                         Ok(()) => None,
