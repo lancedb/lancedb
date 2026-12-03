@@ -1525,11 +1525,11 @@ mod tests {
         let build_with_tiny_sort_budget = |strategy: SplitStrategy, shuffle: ShuffleStrategy| {
             let base = base.clone();
             async move {
-                let perm = PermutationBuilder::new(base)
+                let (perm, _) = PermutationBuilder::new(base)
                     .with_split_strategy(strategy, None)
                     .with_shuffle_strategy(shuffle)
                     .with_temp_dir(TemporaryDirectory::None)
-                    .build_with_sort_memory_limit(1)
+                    .build_inner(1, false)
                     .await
                     .unwrap();
                 read_permutation_columns(&perm).await
@@ -1817,7 +1817,7 @@ mod tests {
                 .with_split_strategy(strategy.clone(), None)
                 .with_shuffle_strategy(shuffle.clone())
                 .with_temp_dir(TemporaryDirectory::None)
-                .build_with_sort_memory_limit(1)
+                .build_inner(1, false)
                 .await
                 .expect_err(&format!(
                     "expected sort_by_column to fail with 1-byte budget for {name}"
@@ -1828,11 +1828,11 @@ mod tests {
                 "expected LANCEDB_PERM_BUILDER_MEMORY_LIMIT in error for {name}, got: {err}"
             );
 
-            let perm = PermutationBuilder::new(base.clone())
+            let (perm, _) = PermutationBuilder::new(base.clone())
                 .with_split_strategy(strategy, None)
                 .with_shuffle_strategy(shuffle)
                 .with_temp_dir(TemporaryDirectory::None)
-                .build_with_sort_memory_limit(DEFAULT_MEMORY_LIMIT)
+                .build_inner(DEFAULT_MEMORY_LIMIT, false)
                 .await
                 .unwrap_or_else(|e| {
                     panic!("expected default budget build to succeed for {name}: {e}")
