@@ -20,6 +20,8 @@ class ColbertReranker(AnswerdotaiRerankers):
     **kwargs
         Additional keyword arguments to pass to the model, for example, 'device'.
         See AnswerDotAI/rerankers for more information.
+
+    Rows with null values in ``column`` are omitted from the reranked results.
     """
 
     def __init__(
