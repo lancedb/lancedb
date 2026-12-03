@@ -6544,6 +6544,13 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         # Set by `_create_child_queries` when the legs are fused on the key.
         self._pk_fusion: Optional[_wal_hybrid.PkFusion] = None
 
+    def order_by(
+        self, column: str, *, ascending: bool = True, nulls_first: bool = True
+    ) -> AsyncHybridQuery:
+        raise NotImplementedError(
+            "order_by is not supported for hybrid queries; sort the returned results after reranking instead."
+        )
+
     def rerank(
         self, reranker: Reranker = RRFReranker(), normalize: str = "score"
     ) -> AsyncHybridQuery:
