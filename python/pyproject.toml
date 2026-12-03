@@ -19,16 +19,16 @@ readme = "README.md"
 requires-python = ">=3.11"
 keywords = [
     "lance",
+    "vector-search",
+    "full-text-search",
+    "dataset",
+    "versioning",
     "multimodal",
     "training",
     "data-curation",
     "vector-database",
     "feature-engineering",
     "pytorch",
-    "full-text-search",
-    "versioning",
-    "vector-search",
-    "dataset",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
