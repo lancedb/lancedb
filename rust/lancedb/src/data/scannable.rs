@@ -299,21 +299,19 @@ impl Scannable for polars::frame::DataFrame {
     }
 
     fn scan_as_stream(&mut self) -> SendableRecordBatchStream {
-        let schema = Scannable::schema(self);
-        let batches: crate::Result<Vec<RecordBatch>> =
-            match crate::arrow::PolarsDataFrameRecordBatchReader::new(self.clone()) {
-                Err(e) => Err(e),
-                Ok(reader) => reader.map(|b| b.map_err(Into::into)).collect(),
-            };
-        match batches {
+        match crate::arrow::PolarsDataFrameRecordBatchReader::new(self.clone()) {
+            Ok(reader) if tokio::runtime::Handle::try_current().is_ok() => {
+                RecordBatchReaderScannable::new(Box::new(reader)).scan_as_stream()
+            }
+            // A DataFrame can also be scanned without a Tokio runtime.
+            Ok(reader) => Box::pin(SimpleRecordBatchStream {
+                schema: RecordBatchReader::schema(&reader),
+                stream: futures::stream::iter(reader.map(|batch| batch.map_err(Into::into))),
+            }),
             Err(e) => Box::pin(SimpleRecordBatchStream {
-                schema,
+                schema: Arc::new(arrow_schema::Schema::empty()),
                 stream: once(async move { Err(e) }),
             }),
-            Ok(batches) => {
-                let stream = futures::stream::iter(batches.into_iter().map(Ok));
-                Box::pin(SimpleRecordBatchStream { schema, stream })
-            }
         }
     }
 
@@ -1338,6 +1336,42 @@ mod tests {
             // Can be scanned again.
             let batches2: Vec<RecordBatch> = df.scan_as_stream().try_collect().await.unwrap();
             assert_eq!(batches2.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
+        }
+
+        #[tokio::test]
+        async fn test_dataframe_streams_chunks_and_can_restart() {
+            use arrow_array::{cast::AsArray, types::Int32Type};
+
+            let chunk = |id: i32| DataFrame::new(vec![Series::new("id", &[id])]).unwrap();
+            let mut df = chunk(0);
+            let chunk_count = 64;
+            for id in 1..chunk_count {
+                df.vstack_mut(&chunk(id)).unwrap();
+            }
+
+            let mut stream = df.scan_as_stream();
+            let first = stream.try_next().await.unwrap().unwrap();
+            assert_eq!(first.column(0).as_primitive::<Int32Type>().values(), &[0]);
+            // Each converted batch holds a reference to the reader's schema.
+            // A paused consumer should not keep a converted batch for every chunk.
+            assert!(Arc::strong_count(&first.schema()) < chunk_count as usize);
+            drop(stream);
+
+            let mut stream = df.scan_as_stream();
+            for id in 0..chunk_count {
+                let batch = stream.try_next().await.unwrap().unwrap();
+                assert_eq!(batch.column(0).as_primitive::<Int32Type>().values(), &[id]);
+            }
+            assert!(stream.try_next().await.unwrap().is_none());
+        }
+
+        #[test]
+        fn test_dataframe_can_scan_without_tokio() {
+            let mut df = make_df();
+            let batches: Vec<RecordBatch> =
+                futures::executor::block_on(df.scan_as_stream().try_collect()).unwrap();
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].num_rows(), df.height());
         }
     }
 }
