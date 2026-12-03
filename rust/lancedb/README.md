@@ -13,7 +13,11 @@ runs from a laptop to petabytes.
 - **Search**: vector, full-text and hybrid search with SQL filters.
 
 Every Lance dataset is already a LanceDB table. LanceDB Embedded opens it in place:
-`/data/frames.lance` opens with `connect("/data")` and `open_table("frames")`.
+
+```rust
+let db = lancedb::connect("/data").execute().await?;
+let tbl = db.open_table("frames").execute().await?; // opens /data/frames.lance
+```
 
 Docs: https://docs.lancedb.com
 
