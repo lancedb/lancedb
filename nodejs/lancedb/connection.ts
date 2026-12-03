@@ -168,6 +168,14 @@ export interface DropNamespaceOptions {
   behavior?: "restrict" | "cascade";
 }
 
+export interface DropTableOptions {
+  /**
+   * If true, dropping a table that does not exist succeeds instead of
+   * throwing. Defaults to false.
+   */
+  ignoreMissing?: boolean;
+}
+
 export interface RenameTableOptions {
   /**
    * The namespace path of the table being renamed. Defaults to the root
@@ -464,10 +472,21 @@ export abstract class Connection {
 
   /**
    * Drop an existing table.
+   *
+   * Throws if the table does not exist, unless `options.ignoreMissing` is set.
+   * Older LanceDB Enterprise servers answer a drop of a missing table with
+   * success, so against them a missing table is never reported. On an
+   * Enterprise cluster that drops tables in the background, dropping a table
+   * again while the earlier drop is still cleaning up also succeeds.
    * @param {string} name The name of the table to drop.
    * @param {string[]} namespacePath The namespace path of the table (defaults to root namespace).
+   * @param {Partial<DropTableOptions>} options Additional options.
    */
-  abstract dropTable(name: string, namespacePath?: string[]): Promise<void>;
+  abstract dropTable(
+    name: string,
+    namespacePath?: string[],
+    options?: Partial<DropTableOptions>,
+  ): Promise<void>;
 
   /**
    * Start dropping a table and return its cleanup job.
@@ -986,8 +1005,16 @@ export class LocalConnection extends Connection {
     return new LocalTable(innerTable);
   }
 
-  async dropTable(name: string, namespacePath?: string[]): Promise<void> {
-    return this.inner.dropTable(name, namespacePath ?? []);
+  async dropTable(
+    name: string,
+    namespacePath?: string[],
+    options?: Partial<DropTableOptions>,
+  ): Promise<void> {
+    return this.inner.dropTable(
+      name,
+      namespacePath ?? [],
+      options?.ignoreMissing ?? false,
+    );
   }
 
   async dropTableAsync(name: string, namespacePath?: string[]): Promise<Job> {

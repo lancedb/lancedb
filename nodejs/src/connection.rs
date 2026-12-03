@@ -573,10 +573,12 @@ impl Connection {
         &self,
         name: String,
         namespace_path: Option<Vec<String>>,
+        ignore_missing: Option<bool>,
     ) -> napi::Result<()> {
         let ns = namespace_path.unwrap_or_default();
         self.get_inner()?
             .drop_table(&name, &ns)
+            .ignore_missing(ignore_missing.unwrap_or(false))
             .await
             .default_error()
     }

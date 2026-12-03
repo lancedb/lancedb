@@ -17,6 +17,7 @@ import {
   OAuthConfig,
   OAuthFlowType,
   RetryError,
+  TableNotFoundError,
   TlsConfig,
   UnsupportedMetadataError,
   blob,
@@ -109,6 +110,69 @@ async function withMockDatabase(
 }
 
 describe("remote connection", () => {
+  it("reports a missing table on drop unless ignoreMissing", async () => {
+    const requests: string[] = [];
+    await withMockDatabase(
+      (req, res) => {
+        requests.push(req.url ?? "");
+        res
+          .writeHead(404, {
+            "Content-Type": "application/json",
+            "x-lancedb-error-code": "table_not_found",
+          })
+          .end(
+            JSON.stringify({ code: 4, error: "Table 'missing' was not found" }),
+          );
+      },
+      async (db) => {
+        const error = await db.dropTable("missing").catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(TableNotFoundError);
+        expect((error as Error).message).toContain(
+          "Table 'missing' was not found",
+        );
+        await expect(
+          db.dropTable("missing", ["ns"], { ignoreMissing: true }),
+        ).resolves.toBeUndefined();
+      },
+    );
+    expect(requests).toEqual([
+      "/v1/table/missing/drop/",
+      "/v1/table/ns$missing/drop/",
+    ]);
+  });
+
+  it("keeps a 404 that does not report a missing table", async () => {
+    await withMockDatabase(
+      (_req, res) => {
+        res
+          .writeHead(404, { "Content-Type": "application/json" })
+          .end(JSON.stringify({ code: 1, error: "Namespace 'ns' not found" }));
+      },
+      async (db) => {
+        const error = await db
+          .dropTable("t", ["ns"], { ignoreMissing: true })
+          .catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(HttpError);
+        expect(error).not.toBeInstanceOf(TableNotFoundError);
+        expect((error as Error).message).toContain("Namespace 'ns' not found");
+      },
+    );
+  });
+
+  it("treats an older server's 200 for a missing table as success", async () => {
+    await withMockDatabase(
+      (_req, res) => {
+        res.writeHead(200, { "Content-Type": "application/json" }).end("{}");
+      },
+      async (db) => {
+        await expect(db.dropTable("missing")).resolves.toBeUndefined();
+        await expect(
+          db.dropTable("missing", [], { ignoreMissing: true }),
+        ).resolves.toBeUndefined();
+      },
+    );
+  });
+
   it.each([
     { dataStorageVersion: "2.0" },
     { enableV2ManifestPaths: false },

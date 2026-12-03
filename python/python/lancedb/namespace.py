@@ -862,10 +862,19 @@ class LanceNamespaceDBConnection(DBConnection):
         )
 
     @override
-    def drop_table(self, name: str, namespace_path: Optional[List[str]] = None):
+    def drop_table(
+        self,
+        name: str,
+        namespace_path: Optional[List[str]] = None,
+        ignore_missing: bool = False,
+    ):
         if namespace_path is None:
             namespace_path = []
-        LOOP.run(self._inner.drop_table(name, namespace_path=namespace_path))
+        LOOP.run(
+            self._inner.drop_table(
+                name, namespace_path=namespace_path, ignore_missing=ignore_missing
+            )
+        )
 
     @override
     def drop_table_async(
@@ -1522,11 +1531,21 @@ class AsyncLanceNamespaceDBConnection:
             name, namespace_path=namespace_path
         )
 
-    async def drop_table(self, name: str, namespace_path: Optional[List[str]] = None):
-        """Drop a table from the namespace."""
+    async def drop_table(
+        self,
+        name: str,
+        namespace_path: Optional[List[str]] = None,
+        ignore_missing: bool = False,
+    ):
+        """Drop a table from the namespace.
+
+        A missing table raises ``ValueError`` unless ``ignore_missing`` is True.
+        """
         if namespace_path is None:
             namespace_path = []
-        await self._inner.drop_table(name, namespace_path=namespace_path)
+        await self._inner.drop_table(
+            name, namespace_path=namespace_path, ignore_missing=ignore_missing
+        )
 
     async def drop_table_async(
         self, name: str, namespace_path: Optional[List[str]] = None
