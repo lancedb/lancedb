@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import threading
+from unittest.mock import Mock
 from uuid import UUID
 
 import numpy as np
@@ -188,11 +189,21 @@ def test_execute_query_async_rejects_invalid_namespace_components(
 
 def test_positional_parameters_keep_their_types():
     vector = np.array([0.1, 0.2, 0.3], dtype=np.float32)
+    dictionary_type = pa.dictionary(pa.int8(), pa.string())
+    dictionary_value = pa.array(["a"], type=dictionary_type)[0]
     batch = to_parameter_batch(
-        [42, 1.5, "a", np.float32(0.25), vector, pa.scalar(7, pa.int16())]
+        [
+            42,
+            1.5,
+            "a",
+            np.float32(0.25),
+            vector,
+            pa.scalar(7, pa.int16()),
+            dictionary_value,
+        ]
     )
     assert batch.num_rows == 1
-    assert batch.schema.names == ["1", "2", "3", "4", "5", "6"]
+    assert batch.schema.names == ["1", "2", "3", "4", "5", "6", "7"]
     assert batch.schema.types == [
         pa.int64(),
         pa.float64(),
@@ -200,7 +211,9 @@ def test_positional_parameters_keep_their_types():
         pa.float32(),
         pa.list_(pa.float32(), 3),
         pa.int16(),
+        dictionary_type,
     ]
+    assert batch.column(6)[0].equals(dictionary_value)
     sent = batch.column(4).flatten().to_numpy()
     assert sent.dtype == np.float32
     assert sent.tobytes() == vector.tobytes()
@@ -285,21 +298,75 @@ async def test_async_query_preserves_arrow_scalars_with_nulls(value, named):
     assert sent.column(0)[0].equals(value)
 
 
+class SqlParameterExtensionType(pa.ExtensionType):
+    def __init__(self, storage_type):
+        super().__init__(storage_type, "lancedb.test.sql_parameter")
+
+    def __arrow_ext_serialize__(self):
+        return b""
+
+    @classmethod
+    def __arrow_ext_deserialize__(cls, storage_type, serialized):
+        return cls(storage_type)
+
+
+@pytest.mark.parametrize(
+    "wrap_type",
+    [
+        pytest.param(SqlParameterExtensionType, id="extension-storage"),
+        pytest.param(
+            lambda child: SqlParameterExtensionType(
+                pa.struct([("value", pa.list_(child))])
+            ),
+            id="extension-storage-fields",
+        ),
+        pytest.param(lambda child: pa.struct([("value", child)]), id="struct"),
+        pytest.param(lambda child: pa.list_(child, 2), id="fixed-size-list"),
+        pytest.param(lambda child: pa.map_(pa.string(), child), id="map"),
+        pytest.param(lambda child: pa.dictionary(pa.int8(), child), id="dictionary"),
+        pytest.param(
+            lambda child: pa.dense_union(
+                [pa.field("id", pa.int16()), pa.field("value", child)]
+            ),
+            id="union",
+        ),
+        pytest.param(
+            lambda child: pa.run_end_encoded(pa.int16(), child), id="run-end-encoded"
+        ),
+    ],
+)
+@pytest.mark.parametrize("named", [False, True], ids=["positional", "named"])
+def test_execute_query_rejects_nested_extension_scalar_types(
+    wrap_type, named, monkeypatch
+):
+    parameter_type = wrap_type(pa.fixed_shape_tensor(pa.float32(), [2]))
+    scalar_class = (
+        pa.ExtensionScalar
+        if isinstance(parameter_type, pa.BaseExtensionType)
+        else pa.Scalar
+    )
+    # A type-only stand-in keeps the test out of native scalar conversion.
+    parameter = Mock(spec=scalar_class, type=parameter_type, is_valid=False)
+
+    def unexpected_array_construction(*args, **kwargs):
+        pytest.fail("reject unsupported scalar types before constructing an array")
+
+    monkeypatch.setattr(pa, "repeat", unexpected_array_construction)
+    monkeypatch.setattr(pa, "nulls", unexpected_array_construction)
+    monkeypatch.setattr(pa, "array", unexpected_array_construction)
+    with pytest.raises(
+        pa.ArrowNotImplementedError, match="nested Arrow extension types"
+    ):
+        remote_connection().execute_query(
+            "SELECT $value" if named else "SELECT $1",
+            parameters={"value": parameter} if named else [parameter],
+        )
+
+
 @pytest.fixture
 def struct_parameter_type():
-    class SqlStructType(pa.ExtensionType):
-        def __init__(self, storage_type):
-            super().__init__(storage_type, "lancedb.test.sql_struct")
-
-        def __arrow_ext_serialize__(self):
-            return b""
-
-        @classmethod
-        def __arrow_ext_deserialize__(cls, storage_type, serialized):
-            return cls(storage_type)
-
     storage_type = pa.struct([("time", pa.time64("ns")), ("id", pa.int16())])
-    extension_type = SqlStructType(storage_type)
+    extension_type = SqlParameterExtensionType(storage_type)
     pa.register_extension_type(extension_type)
     try:
         yield extension_type
