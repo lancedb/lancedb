@@ -7956,6 +7956,7 @@ def test_merge_insert_generates_embeddings_and_preserves_rescannable(
     from lancedb.table import _normalize_merge_scannable
 
     func = EmbeddingFunctionRegistry.get_instance().get("test").create()
+
     class EmbedModel(LanceModel):
         id: int
         text: str = func.SourceField()
