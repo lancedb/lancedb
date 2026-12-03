@@ -1351,7 +1351,7 @@ mod tests {
         let out_field = projected.schema().field(0).clone();
         assert_eq!(
             Some(out_field.clone()),
-            super::json_write_target(&input_field, &table_field)
+            super::json_write_target(&input_field, &table_field).unwrap()
         );
         let DataType::List(item) = out_field.data_type() else {
             panic!("expected a list, got {}", out_field.data_type());
