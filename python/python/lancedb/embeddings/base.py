@@ -63,7 +63,7 @@ class EmbeddingFunction(BaseModel, ABC):
         """
         from .registry import EmbeddingFunctionRegistry
 
-        resolved_kwargs = cls.__resolveVariables(kwargs, reject_nested_credentials=True)
+        resolved_kwargs = cls.__resolveVariables(kwargs, strict_credentials=True)
         instance = cls(**resolved_kwargs)
         instance._original_args = dict(kwargs)
         if (
@@ -85,14 +85,16 @@ class EmbeddingFunction(BaseModel, ABC):
         return cls.__resolveVariables(args)
 
     @classmethod
-    def __resolveVariables(cls, args: dict, reject_nested_credentials=False) -> dict:
+    def __resolveVariables(cls, args: dict, strict_credentials=False) -> dict:
         """
         Resolve variables in the args.
 
-        With `reject_nested_credentials`, a string under a credential-like name
-        inside a dict or list setting, such as `default_headers`, must be a
-        `$var:` reference. Config being restored from table metadata is not
-        checked, so tables that already hold such values stay readable.
+        With `strict_credentials`, a sensitive key, or a string under a
+        credential-like name inside a dict or list setting such as
+        `default_headers`, must be a `$var:` reference with no `:default`,
+        since a default would be saved in the table metadata as the credential.
+        Config being restored from table metadata is not checked, so tables
+        that already hold such values stay readable.
         """
         from .registry import EmbeddingFunctionRegistry
 
@@ -102,9 +104,7 @@ class EmbeddingFunction(BaseModel, ABC):
         sensitive_keys = cls.sensitive_keys()
         for k, v in new_args.items():
             if isinstance(v, (dict, list, tuple)):
-                new_args[k] = cls._resolve_nested(
-                    registry, k, v, reject_nested_credentials
-                )
+                new_args[k] = cls._resolve_nested(registry, k, v, strict_credentials)
                 continue
             if isinstance(v, str) and not v.startswith("$var:") and k in sensitive_keys:
                 exc = ValueError(
@@ -112,6 +112,15 @@ class EmbeddingFunction(BaseModel, ABC):
                 )
                 add_note(exc, "Help: Use $var: to set sensitive keys to variables")
                 raise exc
+
+            if (
+                strict_credentials
+                and k in sensitive_keys
+                and isinstance(v, str)
+                and v.startswith("$var:")
+                and ":" in v[5:]
+            ):
+                raise cls._credential_default_error(k)
 
             if isinstance(v, str) and v.startswith("$var:"):
                 parts = v[5:].split(":", maxsplit=1)
@@ -156,19 +165,26 @@ class EmbeddingFunction(BaseModel, ABC):
             return resolved if isinstance(value, list) else tuple(resolved)
         if not isinstance(value, str):
             return value
+        is_credential = isinstance(key, str) and _NESTED_CREDENTIAL_NAME.search(key)
         if value.startswith("$var:"):
+            if reject_credentials and is_credential and ":" in value[5:]:
+                raise cls._credential_default_error(key)
             return cls._resolve_var(registry, value)
-        if (
-            reject_credentials
-            and isinstance(key, str)
-            and _NESTED_CREDENTIAL_NAME.search(key)
-        ):
+        if reject_credentials and is_credential:
             exc = ValueError(
                 f"Sensitive key '{key}' cannot be set to a hardcoded value"
             )
             add_note(exc, "Help: Use $var: to set sensitive keys to variables")
             raise exc
         return value
+
+    @staticmethod
+    def _credential_default_error(key) -> ValueError:
+        exc = ValueError(
+            f"Sensitive key '{key}' must use a registry variable without a default"
+        )
+        add_note(exc, "Help: Use $var:name, not $var:name:default, for credentials")
+        return exc
 
     @staticmethod
     def _resolve_var(registry, value: str):
