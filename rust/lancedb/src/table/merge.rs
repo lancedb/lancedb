@@ -2199,7 +2199,6 @@ mod tests {
         )
         .unwrap();
 
-        // 1. Rescannable source -> ScannableProvider with Exact(2) -> source is HashJoinExec build side
         let prepared_rescannable =
             super::prepare_merge_source(Box::new(vec![small_batch.clone()]), 64 * 1024 * 1024)
                 .await
@@ -2218,7 +2217,6 @@ mod tests {
             analyze_prepared_merge_source(builder.try_build().unwrap(), prepared_rescannable).await;
         assert_hash_join_builds_on_source_not_target(&plan_rescannable);
 
-        // 2. One-shot source under threshold -> Batches with Exact(2) -> source is HashJoinExec build side
         let reader: Box<dyn RecordBatchReader + Send> =
             Box::new(RecordBatchIterator::new(vec![Ok(small_batch)], schema));
         let prepared_oneshot = super::prepare_merge_source(Box::new(reader), 64 * 1024 * 1024)
@@ -2308,7 +2306,6 @@ mod tests {
             "expected HashJoinExec in replay plan:\n{plan}"
         );
 
-        // Verify InexactRowCountProvider exposes Precision::Inexact lower-bound row count.
         let inner = Arc::new(
             crate::table::datafusion::scannable_exec::ScannableProvider::new(Box::new(vec![b1])),
         );
