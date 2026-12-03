@@ -146,33 +146,40 @@ class EmbeddingFunction(BaseModel, ABC):
         return new_args
 
     @classmethod
-    def _resolve_nested(cls, registry, key, value, reject_credentials):
+    def _resolve_nested(cls, registry, key, value, reject_credentials, credential=None):
         """
         Resolve `$var:` references inside a dict, list or tuple setting.
 
-        `key` is the name the value sits under, which decides whether a plain
-        string there is a hardcoded credential.
+        `credential` is the name of the enclosing setting that marks everything
+        under it as a credential, such as `cookies`, so a value is a credential
+        when its own name or any parent's name is credential-like.
         """
+        if (
+            credential is None
+            and isinstance(key, str)
+            and _NESTED_CREDENTIAL_NAME.search(key)
+        ):
+            credential = key
         if isinstance(value, dict):
             return {
-                k: cls._resolve_nested(registry, k, v, reject_credentials)
+                k: cls._resolve_nested(registry, k, v, reject_credentials, credential)
                 for k, v in value.items()
             }
         if isinstance(value, (list, tuple)):
             resolved = [
-                cls._resolve_nested(registry, key, v, reject_credentials) for v in value
+                cls._resolve_nested(registry, key, v, reject_credentials, credential)
+                for v in value
             ]
             return resolved if isinstance(value, list) else tuple(resolved)
         if not isinstance(value, str):
             return value
-        is_credential = isinstance(key, str) and _NESTED_CREDENTIAL_NAME.search(key)
         if value.startswith("$var:"):
-            if reject_credentials and is_credential and ":" in value[5:]:
-                raise cls._credential_default_error(key)
+            if reject_credentials and credential and ":" in value[5:]:
+                raise cls._credential_default_error(credential)
             return cls._resolve_var(registry, value)
-        if reject_credentials and is_credential:
+        if reject_credentials and credential:
             exc = ValueError(
-                f"Sensitive key '{key}' cannot be set to a hardcoded value"
+                f"Sensitive key '{credential}' cannot be set to a hardcoded value"
             )
             add_note(exc, "Help: Use $var: to set sensitive keys to variables")
             raise exc
