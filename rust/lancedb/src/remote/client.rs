@@ -51,6 +51,33 @@ pub fn redact_sensitive_headers(headers: &mut HeaderMap) {
     }
 }
 
+const MAX_REDIRECTS: usize = 10;
+
+/// Follow redirects only within the origin (scheme, host and port) of the
+/// original request.
+///
+/// reqwest's default policy strips only standard credential headers such as
+/// `Authorization` on a cross-host redirect. Requests carry `x-api-key`, user
+/// headers and header-provider tokens, which it would forward to the new host.
+/// reqwest cannot strip arbitrary headers from a redirect, so a cross-origin
+/// redirect is an error instead.
+fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() > MAX_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        let original = attempt.previous().first().map(|url| url.origin());
+        if original.as_ref() == Some(&attempt.url().origin()) {
+            attempt.follow()
+        } else {
+            attempt.error(
+                "refusing to follow a redirect to a different origin; \
+                 configure the client with the final endpoint URL",
+            )
+        }
+    })
+}
+
 /// Configuration for TLS/mTLS settings.
 #[derive(Clone, Debug)]
 pub struct TlsConfig {
@@ -661,6 +688,7 @@ impl RestfulLanceDbClient<Sender> {
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
         let client = client_builder
+            .redirect(same_origin_redirect_policy())
             .default_headers(default_headers)
             .user_agent(client_config.user_agent.clone())
             .build()
