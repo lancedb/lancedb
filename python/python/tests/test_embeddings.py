@@ -272,6 +272,42 @@ def test_nested_credentials_cannot_be_hardcoded(name, kwargs, key):
         registry.get(name).create(**kwargs)
 
 
+@pytest.mark.parametrize(
+    "name,kwargs,key",
+    [
+        ("openai", {"api_key": "$var:missing_key:sk-inline"}, "api_key"),
+        (
+            "openai",
+            {"default_headers": {"Authorization": "$var:missing_tok:Bearer sk-1"}},
+            "Authorization",
+        ),
+        (
+            "ollama",
+            {"ollama_client_kwargs": {"headers": {"X-Api-Key": "$var:k:sk-1"}}},
+            "X-Api-Key",
+        ),
+    ],
+)
+def test_credentials_cannot_carry_an_inline_default(name, kwargs, key):
+    registry = EmbeddingFunctionRegistry.get_instance()
+
+    with pytest.raises(
+        ValueError,
+        match=f"Sensitive key '{key}' must use a registry variable without a default",
+    ):
+        registry.get(name).create(**kwargs)
+
+
+def test_non_credential_variables_may_still_have_defaults():
+    registry = EmbeddingFunctionRegistry.get_instance()
+
+    func = registry.get("openai").create(
+        default_headers={"X-Request-Source": "$var:missing_src:ci"}
+    )
+
+    assert func.default_headers["X-Request-Source"] == "ci"
+
+
 def test_nested_credentials_use_variables_and_are_not_serialized():
     registry = EmbeddingFunctionRegistry.get_instance()
     registry.set_var("gateway_token", "Bearer sk-secret")
