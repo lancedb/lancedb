@@ -268,10 +268,33 @@ impl ExecutionPlan for InsertExec {
             if let Some(transactions) = to_commit
                 && let Some(merged_txn) = merge_transactions(transactions)
             {
-                let new_dataset = CommitBuilder::new(dataset.clone())
-                    .execute(merged_txn)
-                    .await?;
-                ds_wrapper.update(new_dataset);
+                #[cfg(feature = "test-fixtures")]
+                commit_hook::before_commit().await;
+
+                // Commit and publish the new dataset version in a task that is
+                // *not* owned by the caller's future. If the caller cancels
+                // while the commit is in flight, dropping this handle detaches
+                // the task instead of aborting it, so a commit that landed on
+                // storage still refreshes the shared table handle. Without this
+                // the handle can stay stale ("committed but invisible") until
+                // the next successful write or a re-open.
+                let commit_dataset = dataset.clone();
+                let commit_wrapper = ds_wrapper.clone();
+                let commit_task = tokio::spawn(async move {
+                    let new_dataset = CommitBuilder::new(commit_dataset)
+                        .execute(merged_txn)
+                        .await?;
+                    #[cfg(feature = "test-fixtures")]
+                    commit_hook::commit_before_update().await;
+                    commit_wrapper.update(new_dataset);
+                    #[cfg(feature = "test-fixtures")]
+                    commit_hook::after_commit().await;
+                    Ok::<(), lance::Error>(())
+                });
+                commit_task
+                    .await
+                    .map_err(|join_error| DataFusionError::External(Box::new(join_error)))?
+                    .map_err(|err| DataFusionError::External(Box::new(err)))?;
             }
 
             Ok(RecordBatch::try_new(
@@ -490,5 +513,85 @@ mod tests {
         // Verify: should have 1 + 2 + 2 + 3 = 8 rows
         table.checkout_latest().await.unwrap();
         assert_eq!(table.count_rows(None).await.unwrap(), 8);
+    }
+}
+
+/// Deterministic barriers around the commit step, for cancellation tests.
+///
+/// Enabled only with the `test-fixtures` feature: a test installs a hook, the
+/// last partition blocks before/after `CommitBuilder::execute`, and the test
+/// decides when (and whether) the commit proceeds.
+#[cfg(feature = "test-fixtures")]
+pub mod commit_hook {
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    use tokio::sync::Semaphore;
+
+    /// Barrier pair for one commit step.
+    ///
+    /// `*_reached` gains a permit when the writer arrives; the writer then
+    /// waits for a permit on `*_gate` before continuing.
+    pub struct CommitHook {
+        pub before_reached: Arc<Semaphore>,
+        pub before_gate: Arc<Semaphore>,
+        pub after_reached: Arc<Semaphore>,
+        pub after_gate: Arc<Semaphore>,
+        /// Between a successful commit and the in-memory wrapper update.
+        pub commit_before_update_reached: Arc<Semaphore>,
+        pub commit_before_update_gate: Arc<Semaphore>,
+    }
+
+    impl CommitHook {
+        pub fn new() -> Arc<Self> {
+            Arc::new(Self {
+                before_reached: Arc::new(Semaphore::new(0)),
+                before_gate: Arc::new(Semaphore::new(0)),
+                after_reached: Arc::new(Semaphore::new(0)),
+                after_gate: Arc::new(Semaphore::new(0)),
+                commit_before_update_reached: Arc::new(Semaphore::new(0)),
+                commit_before_update_gate: Arc::new(Semaphore::new(0)),
+            })
+        }
+    }
+
+    static HOOK: OnceLock<Mutex<Option<Arc<CommitHook>>>> = OnceLock::new();
+
+    fn slot() -> &'static Mutex<Option<Arc<CommitHook>>> {
+        HOOK.get_or_init(|| Mutex::new(None))
+    }
+
+    /// Install a hook for the next commit.
+    pub fn install(hook: Arc<CommitHook>) {
+        *slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    /// Remove the installed hook.
+    pub fn clear() {
+        *slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn current() -> Option<Arc<CommitHook>> {
+        slot().lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(crate) async fn before_commit() {
+        if let Some(hook) = current() {
+            hook.before_reached.add_permits(1);
+            let _ = hook.before_gate.acquire().await;
+        }
+    }
+
+    pub(crate) async fn commit_before_update() {
+        if let Some(hook) = current() {
+            hook.commit_before_update_reached.add_permits(1);
+            let _ = hook.commit_before_update_gate.acquire().await;
+        }
+    }
+
+    pub(crate) async fn after_commit() {
+        if let Some(hook) = current() {
+            hook.after_reached.add_permits(1);
+            let _ = hook.after_gate.acquire().await;
+        }
     }
 }
