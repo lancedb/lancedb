@@ -505,6 +505,12 @@ def _query_request_projection(req: "PyQueryRequest") -> QueryProjection:
     return req.select
 
 
+def _inner_query_projection(inner: Any) -> QueryProjection:
+    if hasattr(inner, "_projection"):
+        return inner._projection()
+    return _query_request_projection(inner.to_query_request())
+
+
 def _scanner_kwargs_for_query(
     query: Query,
     blob_mode: BlobMode,
@@ -4664,8 +4670,7 @@ class AsyncQueryBase(object):
             self._blob_paths = ()
             return
 
-        req = self._inner.to_query_request()
-        projection = _query_request_projection(req)
+        projection = _inner_query_projection(self._inner)
         self._blob_auto_row_id = blob_auto_row_id_for_scan(
             schema,
             projection,
@@ -4690,8 +4695,7 @@ class AsyncQueryBase(object):
             self._blob_paths = ()
             return
 
-        req = self._inner.to_query_request()
-        projection = _query_request_projection(req)
+        projection = _inner_query_projection(self._inner)
         self._blob_auto_row_id = blob_auto_row_id_for_scan(
             schema,
             projection,
@@ -4703,20 +4707,33 @@ class AsyncQueryBase(object):
         self._blob_paths = tuple(blob_v2_projection_sources(schema, projection).keys())
         self._inner.with_row_id()
 
+    def _needs_lance_scanner(self) -> bool:
+        if (
+            "to_query_object" not in self.__dict__
+            and type(self).to_query_object is _BUILTIN_ASYNC_TO_QUERY_OBJECT
+        ):
+            return (
+                self._fragments is not None
+                or self._fragment_ids is not None
+                or bool(self._with_row_address)
+            )
+        return _query_needs_lance_scanner(self)
+
     async def _can_fetch_plain_legacy_blobs(self, blob_mode: BlobMode) -> bool:
-        if blob_mode != "bytes" or self._table is None:
+        if (
+            blob_mode != "bytes"
+            or self._table is None
+            or getattr(self, "_reranker", None) is not None
+            or self._needs_lance_scanner()
+            or not self._table._inner._is_native()
+            or not _supports_blob_fetch(self._table, self._table._pushdown_operations)
+        ):
             return False
         try:
             query = self.to_query_object()
         except NotImplementedError:
             return False
-        return (
-            _query_is_plain_blob_scan(query)
-            and getattr(self, "_reranker", None) is None
-            and not _query_needs_lance_scanner(self)
-            and self._table._inner._is_native()
-            and _supports_blob_fetch(self._table, self._table._pushdown_operations)
-        )
+        return _query_is_plain_blob_scan(query)
 
     def select(self, columns: Union[List[str], dict[str, str]]) -> Self:
         """
@@ -4894,17 +4911,25 @@ class AsyncQueryBase(object):
         blob_sources: dict[str, str],
         schema: Optional[pa.Schema] = None,
     ) -> AsyncRecordBatchReader:
-        reader = await self._execute_batches(
-            max_batch_length=max_batch_length,
-            timeout=timeout,
-            blob_sources=blob_sources,
-            schema=schema,
-        )
+        prev_blob_row_id_prepared = self._blob_row_id_prepared
+        if blob_mode == "descriptions":
+            self._blob_row_id_prepared = True
+        try:
+            reader = await self._execute_batches(
+                max_batch_length=max_batch_length,
+                timeout=timeout,
+                blob_sources=blob_sources if blob_mode == "bytes" else {},
+                schema=schema,
+            )
+        finally:
+            self._blob_row_id_prepared = prev_blob_row_id_prepared
         if blob_mode == "lazy":
             return reader
 
         async def convert(tbl: pa.Table) -> pa.Table:
-            if not (blob_mode == "bytes" and blob_sources):
+            if blob_mode != "descriptions" and not (
+                blob_mode == "bytes" and blob_sources
+            ):
                 tbl = self._finalize_blob_query_table(tbl)
             tbl = await self._apply_arrow_blob_mode(tbl, blob_mode, blob_sources)
             if not self._user_requested_row_id() and "_rowid" in tbl.column_names:
@@ -5019,7 +5044,7 @@ class AsyncQueryBase(object):
             schema = await self._table.schema()
         if not schema_has_blob_field(schema):
             return {}
-        projection = _query_request_projection(self._inner.to_query_request())
+        projection = _inner_query_projection(self._inner)
         blob_sources = blob_projection_sources(
             schema,
             projection,
@@ -5278,7 +5303,7 @@ class AsyncQueryBase(object):
                 )
                 if df is not None:
                     return df
-            if _query_needs_lance_scanner(self):
+            if self._needs_lance_scanner():
                 raise _unsupported_blob_pandas_error(
                     "this query shape cannot use Lance native pandas conversion"
                 )
@@ -5374,7 +5399,7 @@ class AsyncQueryBase(object):
             get_uri_scheme(await self._table.uri()) == "memory"
         ):
             return None
-        if not _query_needs_lance_scanner(self) and (
+        if not self._needs_lance_scanner() and (
             (blob_mode == "bytes" and blob_sources)
             or (
                 blob_mode == "descriptions"
@@ -5517,6 +5542,7 @@ class AsyncQueryBase(object):
 
 _BUILTIN_ASYNC_TO_ARROW = AsyncQueryBase.to_arrow
 _BUILTIN_ASYNC_TO_BATCHES = AsyncQueryBase.to_batches
+_BUILTIN_ASYNC_TO_QUERY_OBJECT = AsyncQueryBase.to_query_object
 
 
 class AsyncStandardQuery(AsyncQueryBase):
@@ -5982,8 +6008,11 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
         return self._inner.get_wand_factor()
 
     def _reranker_query_text(self) -> str:
-        # get_query() is empty for a boolean query, so derive the text from
-        # the query object, the same way the synchronous builders do.
+        # get_query() is empty for a boolean query, so derive the reranker text
+        # directly in Rust without cloning the full request or constructing
+        # Python FullTextQuery dataclasses.
+        if hasattr(self._inner, "_reranker_query_text"):
+            return self._inner._reranker_query_text()
         return _fts_query_text(self._inner.to_query_request().full_text_search)
 
     def rerank(
@@ -6133,6 +6162,19 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
             results = self._reranker.rerank_fts(self._reranker_query_text(), results)
             results = _merge_query_snapshot(results, source)
         return AsyncRecordBatchReader(results, max_batch_length=max_batch_length)
+
+    async def _can_fetch_plain_legacy_blobs(self, blob_mode: BlobMode) -> bool:
+        return False
+
+    async def _plain_scan_to_pandas(
+        self,
+        blob_mode: BlobMode,
+        flatten: Optional[Union[int, bool]] = None,
+        *,
+        _schema: Optional[pa.Schema] = None,
+        **kwargs,
+    ) -> Optional["pd.DataFrame"]:
+        return None
 
 
 class AsyncVectorQueryBase:
@@ -6482,10 +6524,25 @@ class AsyncVectorQuery(
 
     def _rrf_multivector_input(self) -> Optional[tuple[Optional[str], int]]:
         if _uses_single_list_rrf(self._reranker):
+            if hasattr(self._inner, "_multivector_meta"):
+                return self._inner._multivector_meta()
             request = self._inner.to_query_request()
             vectors = request.query_vector
             if vectors and len(vectors) > 1:
                 return request.column, len(vectors[0])
+        return None
+
+    async def _can_fetch_plain_legacy_blobs(self, blob_mode: BlobMode) -> bool:
+        return False
+
+    async def _plain_scan_to_pandas(
+        self,
+        blob_mode: BlobMode,
+        flatten: Optional[Union[int, bool]] = None,
+        *,
+        _schema: Optional[pa.Schema] = None,
+        **kwargs,
+    ) -> Optional["pd.DataFrame"]:
         return None
 
     async def _check_rrf_vector_query(self, schema: Optional[pa.Schema] = None) -> None:
@@ -6657,6 +6714,19 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
     def get_wand_factor(self) -> Optional[float]:
         return self._inner.get_wand_factor()
 
+    async def _can_fetch_plain_legacy_blobs(self, blob_mode: BlobMode) -> bool:
+        return False
+
+    async def _plain_scan_to_pandas(
+        self,
+        blob_mode: BlobMode,
+        flatten: Optional[Union[int, bool]] = None,
+        *,
+        _schema: Optional[pa.Schema] = None,
+        **kwargs,
+    ) -> Optional["pd.DataFrame"]:
+        return None
+
     def _reject_explicit_zero_limit(self) -> None:
         """Reject an explicit zero limit before any work runs for this query.
 
@@ -6666,9 +6736,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         can sit on either sub-query (see `_create_child_queries`), so look
         at both.
         """
-        fts_req = self._inner.to_fts_query().to_query_request()
-        vec_req = self._inner.to_vector_query().to_query_request()
-        limit = fts_req.limit if fts_req.limit is not None else vec_req.limit
+        limit, _ = self._inner._limit_offset()
         if limit is None:
             limit = DEFAULT_HYBRID_LIMIT
         if limit == 0:
@@ -6721,30 +6789,26 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         if self.get_wand_factor() is not None and self.get_wand_factor() != 1.0:
             vec_query._force_local_namespace_execution()
 
-        fts_req = fts_query._inner.to_query_request()
-        vec_req = vec_query._inner.to_query_request()
-
         # Only one of the two sub-queries carries the limit when it was never
         # set explicitly: nearest_to()/nearest_to_text() build the sibling query
         # from scratch, and that is where the default gets filled in. Which one
         # that is depends on the order the hybrid query was built in, so look at
         # both rather than at a single side.
-        limit = fts_req.limit if fts_req.limit is not None else vec_req.limit
+        limit, offset = self._inner._limit_offset()
         if limit is None:
             limit = DEFAULT_HYBRID_LIMIT
-        offset = fts_req.offset or vec_req.offset or 0
 
         # WAL-PK-FUSION: without the fallback, keep only the two `with_row_id`
         # calls.
         self._pk_fusion = None
         if self._table is not None and _wal_hybrid.pk_fusion_learned(
-            self._table, fts_req.use_rte
+            self._table, self._inner._use_rte()
         ):
             if schema is None:
                 schema = await self._table.schema()
             self._pk_fusion = _wal_hybrid.PkFusion.for_query(
                 schema,
-                _query_request_projection(fts_req),
+                _inner_query_projection(self._inner),
                 caller_requested_row_id=self._user_requested_row_id(),
             )
         if self._pk_fusion is None:
@@ -6752,10 +6816,10 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
             vec_query.with_row_id()
         else:
             # Ask for the key columns instead, and never for `_rowid`.
-            # `select` carries the whole projection; `select_source_columns`
-            # keeps only plain column references, so rebuilding from it would
-            # drop computed ones.
-            columns = self._pk_fusion.inject(fts_req.select)
+            # `_select()` carries the whole projection; `_projection()` keeps
+            # only plain column references, so rebuilding from it would drop
+            # computed ones.
+            columns = self._pk_fusion.inject(self._inner._select())
             if self._pk_fusion.injected:
                 fts_query.select(columns)
                 vec_query.select(columns)
@@ -6830,14 +6894,13 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
                 "k must be positive: a hybrid query needs limit(1) or more"
             )
 
-        req = fts_query._inner.to_query_request()
         blob_auto_row_id = bool(blob_sources)
         blob_paths: tuple[str, ...] = ()
         if self._table is not None:
             if schema is None:
                 schema = await self._table.schema()
             if schema_has_blob_field(schema):
-                projection = _query_request_projection(req)
+                projection = _inner_query_projection(fts_query._inner)
                 blob_auto_row_id = blob_auto_row_id or blob_auto_row_id_for_scan(
                     schema, projection, with_row_id=self._with_row_id
                 )
@@ -6847,8 +6910,13 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
                     )
         self._blob_auto_row_id = blob_auto_row_id
         self._blob_paths = blob_paths
+        # `_run_hybrid` has resolved blob row-id requirements for all blob modes
+        # (and `PkFusion.for_query` rejects projected blobs on RTE tables), so
+        # child legs do not need to re-probe blob state.
+        fts_query._blob_row_id_prepared = True
+        vec_query._blob_row_id_prepared = True
 
-        if isinstance(req.filter, str) and _uses_sql_subquery_filter(req.filter):
+        if fts_query._inner._has_sql_subquery_filter():
             fts_results, vector_results = await _execute_hybrid_subquery_legs(
                 fts_query, vec_query, timeout, schema=schema
             )
@@ -6982,6 +7050,9 @@ class AsyncTakeQuery(AsyncQueryBase):
         """
         self._inner.use_rte(enable)
         return self
+
+    async def _can_fetch_plain_legacy_blobs(self, blob_mode: BlobMode) -> bool:
+        return False
 
     async def _plain_scan_to_pandas(
         self,

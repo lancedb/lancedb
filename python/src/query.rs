@@ -858,6 +858,10 @@ impl Query {
     pub fn to_query_request(&self) -> PyQueryRequest {
         PyQueryRequest::from(AnyQuery::Query(self.inner.clone().into_request()))
     }
+
+    pub fn _projection(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        query_request_projection(py, &self.inner.current_request().select)
+    }
 }
 
 #[pyclass]
@@ -973,6 +977,10 @@ impl TakeQuery {
 
     pub fn to_query_request(&self) -> PyQueryRequest {
         PyQueryRequest::from(AnyQuery::Query(self.inner.clone().into_request()))
+    }
+
+    pub fn _projection(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        query_request_projection(py, &self.inner.current_request().select)
     }
 }
 
@@ -1217,6 +1225,18 @@ impl FTSQuery {
         req.full_text_search = Some(self.fts_query.clone());
         PyQueryRequest::from(AnyQuery::Query(req))
     }
+
+    pub fn _projection(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        query_request_projection(py, &self.inner.current_request().select)
+    }
+
+    pub fn _reranker_query_text(&self) -> String {
+        fts_query_reranker_text(&self.fts_query.query)
+    }
+
+    pub fn _has_sql_subquery_filter(&self) -> PyResult<bool> {
+        query_request_has_sql_subquery_filter(self.inner.current_request().filter.as_ref())
+    }
 }
 
 #[pyclass(from_py_object)]
@@ -1454,6 +1474,19 @@ impl VectorQuery {
     pub fn to_query_request(&self) -> PyQueryRequest {
         PyQueryRequest::from(AnyQuery::VectorQuery(self.inner.clone().into_request()))
     }
+
+    pub fn _projection(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        query_request_projection(py, &self.inner.current_request().base.select)
+    }
+
+    pub fn _multivector_meta(&self) -> Option<(Option<String>, usize)> {
+        let req = self.inner.current_request();
+        if req.query_vector.len() > 1 {
+            Some((req.column.clone(), req.query_vector[0].len()))
+        } else {
+            None
+        }
+    }
 }
 
 #[pyclass]
@@ -1626,6 +1659,25 @@ impl HybridQuery {
         req.upper_bound = vec_req.upper_bound;
         req
     }
+
+    pub fn _projection(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        query_request_projection(py, &self.inner_fts.inner.current_request().select)
+    }
+
+    pub fn _select(&self) -> PySelect {
+        PySelect(self.inner_fts.inner.current_request().select.clone())
+    }
+
+    pub fn _limit_offset(&self) -> (Option<usize>, usize) {
+        hybrid_limit_offset(
+            self.inner_fts.inner.current_request(),
+            &self.inner_vec.inner.current_request().base,
+        )
+    }
+
+    pub fn _use_rte(&self) -> Option<bool> {
+        self.inner_fts.inner.current_request().use_rte
+    }
 }
 
 /// Share a fresh eligibility plan without changing Python's reranking path.
@@ -1657,6 +1709,77 @@ pub fn fts_query_to_json(query_obj: &Bound<'_, PyAny>) -> PyResult<String> {
     })
 }
 
+fn query_request_projection(py: Python<'_>, select: &Select) -> PyResult<Py<PyAny>> {
+    match select {
+        Select::All => Ok(py.None()),
+        Select::Columns(columns) => Ok(columns.into_pyobject(py)?.into_any().unbind()),
+        Select::Dynamic(columns) => Ok(columns.into_pyobject(py)?.into_any().unbind()),
+        Select::Expr(pairs) => {
+            if let Some(source_cols) = PySelect::source_columns(select)
+                && !source_cols.is_empty()
+            {
+                return Ok(source_cols.into_pyobject(py)?.into_any().unbind());
+            }
+            let sql_pairs: PyResult<Vec<(&str, String)>> = pairs
+                .iter()
+                .map(|(name, expr)| {
+                    lancedb::expr::expr_to_sql_string(expr)
+                        .map(|sql| (name.as_str(), sql))
+                        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+                })
+                .collect();
+            Ok(sql_pairs?.into_pyobject(py)?.into_any().unbind())
+        }
+    }
+}
+
+fn query_request_has_sql_subquery_filter(filter: Option<&QueryFilter>) -> PyResult<bool> {
+    match filter {
+        Some(QueryFilter::Sql(sql)) => Ok(lancedb::table::query::uses_sql_subquery_filter(sql)),
+        Some(QueryFilter::Datafusion(expr)) => {
+            let sql = lancedb::expr::expr_to_sql_string(expr)
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            Ok(lancedb::table::query::uses_sql_subquery_filter(&sql))
+        }
+        Some(QueryFilter::Substrait(_)) | None => Ok(false),
+    }
+}
+
+fn fts_query_reranker_text(query: &FtsQuery) -> String {
+    match query {
+        FtsQuery::Match(q) => q.terms.clone(),
+        FtsQuery::Phrase(q) => format!("\"{}\"", q.terms),
+        FtsQuery::Boost(q) => fts_query_reranker_text(&q.positive),
+        FtsQuery::MultiMatch(q) => q
+            .match_queries
+            .first()
+            .map(|m| m.terms.clone())
+            .unwrap_or_default(),
+        FtsQuery::CombinedFields(q) => q.terms().to_string(),
+        FtsQuery::Boolean(q) => q
+            .must
+            .iter()
+            .chain(q.should.iter())
+            .map(fts_query_reranker_text)
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
+}
+
+fn hybrid_limit_offset(
+    fts_req: &lancedb::query::QueryRequest,
+    vec_req: &lancedb::query::QueryRequest,
+) -> (Option<usize>, usize) {
+    let limit = fts_req.limit.or(vec_req.limit);
+    let offset = fts_req
+        .offset
+        .filter(|&o| o != 0)
+        .or(vec_req.offset)
+        .unwrap_or(0);
+    (limit, offset)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1671,5 +1794,122 @@ mod tests {
 
         assert_eq!(original_fts_query.wand_factor, Some(0.8));
         assert_eq!(count_fts_query.wand_factor, None);
+    }
+
+    #[test]
+    fn test_hybrid_limit_offset_precedence() {
+        let mut fts = lancedb::query::QueryRequest::default();
+        let mut vec = lancedb::query::QueryRequest::default();
+        assert_eq!(hybrid_limit_offset(&fts, &vec), (None, 0));
+
+        fts.limit = Some(0);
+        vec.limit = Some(10);
+        assert_eq!(hybrid_limit_offset(&fts, &vec), (Some(0), 0));
+
+        fts.limit = None;
+        vec.limit = Some(0);
+        assert_eq!(hybrid_limit_offset(&fts, &vec), (Some(0), 0));
+
+        fts.offset = Some(0);
+        vec.offset = Some(5);
+        assert_eq!(hybrid_limit_offset(&fts, &vec), (Some(0), 5));
+
+        fts.offset = Some(3);
+        vec.offset = Some(5);
+        assert_eq!(hybrid_limit_offset(&fts, &vec), (Some(0), 3));
+    }
+
+    #[test]
+    fn test_query_request_has_sql_subquery_filter_variants() {
+        assert!(!query_request_has_sql_subquery_filter(None).unwrap());
+
+        let plain_sql = QueryFilter::Sql("id > 1".to_string());
+        assert!(!query_request_has_sql_subquery_filter(Some(&plain_sql)).unwrap());
+
+        let subquery_sql = QueryFilter::Sql("id IN (SELECT id FROM t)".to_string());
+        assert!(query_request_has_sql_subquery_filter(Some(&subquery_sql)).unwrap());
+
+        let df_filter = QueryFilter::Datafusion(lancedb::expr::col("id").gt(lancedb::expr::lit(1)));
+        assert!(!query_request_has_sql_subquery_filter(Some(&df_filter)).unwrap());
+
+        let substrait_filter = QueryFilter::Substrait(Arc::from([1u8, 2, 3]));
+        assert!(!query_request_has_sql_subquery_filter(Some(&substrait_filter)).unwrap());
+    }
+
+    #[test]
+    fn test_fts_query_reranker_text_variants() {
+        assert_eq!(
+            fts_query_reranker_text(&FtsQuery::Match(MatchQuery::new("hello world".to_string()))),
+            "hello world"
+        );
+        assert_eq!(
+            fts_query_reranker_text(&FtsQuery::Phrase(PhraseQuery::new(
+                "exact phrase".to_string()
+            ))),
+            "\"exact phrase\""
+        );
+
+        let boost = FtsQuery::Boost(BoostQuery::new(
+            MatchQuery::new("positive terms".to_string()).into(),
+            MatchQuery::new("negative terms".to_string()).into(),
+            Some(0.5),
+        ));
+        assert_eq!(fts_query_reranker_text(&boost), "positive terms");
+
+        let multi_match =
+            MultiMatchQuery::try_new("multi terms".to_string(), vec!["text".into()]).unwrap();
+        assert_eq!(
+            fts_query_reranker_text(&FtsQuery::MultiMatch(multi_match)),
+            "multi terms"
+        );
+
+        let mut empty_mm = MultiMatchQuery::try_new("hello".into(), vec!["text".into()]).unwrap();
+        empty_mm.match_queries.clear();
+        assert_eq!(fts_query_reranker_text(&FtsQuery::MultiMatch(empty_mm)), "");
+
+        let combined = CombinedFieldsQuery::try_new(
+            "combined terms".to_string(),
+            vec!["title".into(), "body".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            fts_query_reranker_text(&FtsQuery::CombinedFields(combined)),
+            "combined terms"
+        );
+
+        let nested_boolean = FtsQuery::Boolean(BooleanQuery::new(vec![
+            (
+                Occur::Should,
+                PhraseQuery::new("should phrase".to_string()).into(),
+            ),
+            (Occur::Must, MatchQuery::new("must one".to_string()).into()),
+            (
+                Occur::MustNot,
+                MatchQuery::new("excluded".to_string()).into(),
+            ),
+            (Occur::Must, MatchQuery::new(String::new()).into()),
+            (
+                Occur::Should,
+                BooleanQuery::new(vec![
+                    (
+                        Occur::Must,
+                        MatchQuery::new("nested must".to_string()).into(),
+                    ),
+                    (
+                        Occur::Should,
+                        MatchQuery::new("nested should".to_string()).into(),
+                    ),
+                    (
+                        Occur::MustNot,
+                        MatchQuery::new("nested excluded".to_string()).into(),
+                    ),
+                ])
+                .into(),
+            ),
+        ]));
+        assert_eq!(
+            fts_query_reranker_text(&nested_boolean),
+            "must one \"should phrase\" nested must nested should"
+        );
     }
 }

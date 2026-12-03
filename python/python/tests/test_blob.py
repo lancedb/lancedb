@@ -21,8 +21,10 @@ from lancedb._blob import (
 )
 from lancedb.expr import col
 from lancedb.index import FTS
+from lancedb.query import AsyncQuery, Query
 from lancedb.rerankers import Reranker
 from lancedb.schema import blob_column_paths, blob_v2_column_paths
+from test_eager_collector import _CountingInnerProxy
 
 
 _HIDE_LANCE_BLOB = """\
@@ -3717,3 +3719,175 @@ def test_namespace_refresh_layers_caller_scoped_options(tmp_path):
     assert reopened.fetch_blob_ranges("video", [(row_id, 4, 6)]).to_pylist() == [
         payload[4:10]
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["vector", "fts", "hybrid", "take"])
+@pytest.mark.parametrize("blob_mode", ["lazy", "descriptions", "bytes"])
+@pytest.mark.parametrize("terminal", ["to_arrow", "to_pandas", "to_batches"])
+async def test_async_non_plain_blob_queries_avoid_to_query_request(
+    shape, blob_mode, terminal
+):
+    if terminal == "to_pandas":
+        pytest.importorskip("pandas")
+
+    db = await lancedb.connect_async("memory:///")
+    table = await _hybrid_blob_table_async(db)
+
+    if shape == "take":
+        query = table.take_offsets([0, 1]).select(["id", "image"])
+    else:
+        query = table.query()
+        if shape in ("vector", "hybrid"):
+            query = query.nearest_to([1.0, 0.0])
+        if shape in ("fts", "hybrid"):
+            query = query.nearest_to_text("hello")
+        query = query.select(["id", "image"]).limit(2)
+
+    proxy = _CountingInnerProxy(query._inner, wrap_children=(shape == "hybrid"))
+    query._inner = proxy
+
+    if terminal == "to_arrow":
+        tbl = await query.to_arrow(blob_mode=blob_mode)
+        assert "_rowid" not in tbl.column_names
+        if blob_mode == "lazy":
+            assert "_lance_row_id" in tbl.schema.field("image").type.names
+            assert sorted(tbl["id"].to_pylist()) == [1, 2]
+        elif blob_mode == "descriptions":
+            assert "_lance_row_id" not in tbl.schema.field("image").type.names
+            assert sorted(tbl["id"].to_pylist()) == [1, 2]
+        else:
+            assert {row["id"]: row["image"] for row in tbl.to_pylist()} == {
+                1: b"alpha",
+                2: b"beta",
+            }
+    elif terminal == "to_batches":
+        reader = await query.to_batches(max_batch_length=1, blob_mode=blob_mode)
+        batches = await reader.read_all()
+        tbl = pa.Table.from_batches(batches, schema=reader.schema)
+        if blob_mode == "lazy":
+            assert "_rowid" in reader.schema.names
+            assert "_lance_row_id" not in str(reader.schema)
+            assert sorted(tbl["id"].to_pylist()) == [1, 2]
+        elif blob_mode == "descriptions":
+            assert "_rowid" not in reader.schema.names
+            assert "_lance_row_id" not in str(reader.schema)
+            assert sorted(tbl["id"].to_pylist()) == [1, 2]
+        else:
+            assert "_rowid" not in reader.schema.names
+            assert {row["id"]: row["image"] for row in tbl.to_pylist()} == {
+                1: b"alpha",
+                2: b"beta",
+            }
+    else:
+        df = await query.to_pandas(blob_mode=blob_mode)
+        assert "_rowid" not in df.columns
+        images = dict(zip(df["id"], df["image"]))
+        if blob_mode == "bytes":
+            assert images == {1: b"alpha", 2: b"beta"}
+        else:
+            assert sorted(images) == [1, 2]
+            assert all(
+                isinstance(img, dict) and "_lance_row_id" not in img
+                for img in images.values()
+            )
+
+    assert proxy.to_query_request_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_async_plain_blob_scan_avoids_to_query_request_and_reuses_builder():
+    db = await lancedb.connect_async("memory:///")
+    table = await _hybrid_blob_table_async(db)
+
+    for blob_mode in ("lazy", "descriptions"):
+        for terminal in ("to_arrow", "to_batches"):
+            query = table.query().where("id < 3").select(["id", "image"])
+            proxy = _CountingInnerProxy(query._inner)
+            query._inner = proxy
+            if terminal == "to_arrow":
+                tbl = await query.to_arrow(blob_mode=blob_mode)
+                assert "_rowid" not in tbl.column_names
+                assert sorted(tbl["id"].to_pylist()) == [1, 2]
+                assert ("_lance_row_id" in tbl.schema.field("image").type.names) == (
+                    blob_mode == "lazy"
+                )
+            else:
+                reader = await query.to_batches(blob_mode=blob_mode)
+                tbl = pa.Table.from_batches(
+                    await reader.read_all(), schema=reader.schema
+                )
+                assert sorted(tbl["id"].to_pylist()) == [1, 2]
+                assert ("_rowid" in reader.schema.names) == (blob_mode == "lazy")
+                assert "_lance_row_id" not in str(reader.schema)
+            assert proxy.to_query_request_calls == 0
+
+    # Transition 1: descriptions -> select(["id"]) -> lazy (no "_rowid" leak).
+    q1 = table.query().where("id < 3").select(["id", "image"])
+    p1 = _CountingInnerProxy(q1._inner)
+    q1._inner = p1
+    r1 = await q1.to_batches(blob_mode="descriptions")
+    await r1.read_all()
+    assert "_rowid" not in r1.schema.names
+    q1.select(["id"])
+    r1_next = await q1.to_batches(blob_mode="lazy")
+    await r1_next.read_all()
+    assert r1_next.schema.names == ["id"]
+    assert p1.to_query_request_calls == 0
+
+    # Transition 2: descriptions -> lazy to_batches (keeps auto "_rowid").
+    q2 = table.query().where("id < 3").select(["id", "image"])
+    p2 = _CountingInnerProxy(q2._inner)
+    q2._inner = p2
+    r2 = await q2.to_batches(blob_mode="descriptions")
+    await r2.read_all()
+    assert "_rowid" not in r2.schema.names
+    r2_next = await q2.to_batches(blob_mode="lazy")
+    await r2_next.read_all()
+    assert "_rowid" in r2_next.schema.names
+    assert p2.to_query_request_calls == 0
+
+    # Transition 3: descriptions -> lazy to_arrow
+    # (stashes "_lance_row_id", drops "_rowid").
+    q3 = table.query().where("id < 3").select(["id", "image"])
+    p3 = _CountingInnerProxy(q3._inner)
+    q3._inner = p3
+    r3 = await q3.to_batches(blob_mode="descriptions")
+    await r3.read_all()
+    assert "_rowid" not in r3.schema.names
+    t3 = await q3.to_arrow(blob_mode="lazy")
+    assert "_lance_row_id" in t3.schema.field("image").type.names
+    assert "_rowid" not in t3.column_names
+    assert p3.to_query_request_calls == 0
+
+    # _needs_lance_scanner honors built-in fast path AND instance/class overrides.
+    q_default = table.query()
+    p_default = _CountingInnerProxy(q_default._inner)
+    q_default._inner = p_default
+    assert q_default._needs_lance_scanner() is False
+    q_default.with_row_address(True)
+    assert q_default._needs_lance_scanner() is True
+    assert p_default.to_query_request_calls == 0
+
+    q_inst = table.query()
+    inst_calls = 0
+
+    def inst_to_query_object():
+        nonlocal inst_calls
+        inst_calls += 1
+        return Query(with_row_address=True)
+
+    q_inst.to_query_object = inst_to_query_object
+    assert q_inst._needs_lance_scanner() is True
+    assert inst_calls == 1
+
+    class _CustomQuery(AsyncQuery):
+        class_calls = 0
+
+        def to_query_object(self) -> Query:
+            type(self).class_calls += 1
+            return Query(fragment_ids=[0])
+
+    q_cls = _CustomQuery(table.query()._inner, table)
+    assert q_cls._needs_lance_scanner() is True
+    assert _CustomQuery.class_calls == 1
