@@ -22,6 +22,7 @@ import pyarrow as pa
 import pyarrow.fs as pa_fs
 
 from ._lancedb import validate_table_name as native_validate_table_name
+from .dependencies import _check_for_pandas, pandas as pd
 
 
 def safe_import_adlfs():
@@ -366,6 +367,10 @@ def infer_vector_column_name(
 
 @singledispatch
 def value_to_sql(value):
+    # pandas.NA (the missing value of nullable dtypes such as Int64) has its own
+    # type, which cannot be registered without importing pandas.
+    if _check_for_pandas(value) and value is pd.NA:
+        return value_to_sql(None)
     raise NotImplementedError("SQL conversion is not implemented for this type")
 
 
