@@ -13,6 +13,8 @@ class AnswerdotaiRerankers(Reranker):
     All supported reranker model types can be found here:
     - https://github.com/AnswerDotAI/rerankers
 
+    Rows with null values in ``column`` are omitted from the reranked results.
+
 
     Parameters
     ----------
@@ -27,8 +29,6 @@ class AnswerdotaiRerankers(Reranker):
     **kwargs
         Additional keyword arguments to pass to the model. For example, 'device'.
         See AnswerDotAI/rerankers for more information.
-
-    Rows with null values in ``column`` are omitted from the reranked results.
     """
 
     def __init__(

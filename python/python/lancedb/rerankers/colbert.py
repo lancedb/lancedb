@@ -9,6 +9,8 @@ class ColbertReranker(AnswerdotaiRerankers):
     """
     Reranks the results using the ColBERT model.
 
+    Rows with null values in ``column`` are omitted from the reranked results.
+
     Parameters
     ----------
     model_name : str, default "colbert" (colbert-ir/colbert-v2.0)
@@ -20,8 +22,6 @@ class ColbertReranker(AnswerdotaiRerankers):
     **kwargs
         Additional keyword arguments to pass to the model, for example, 'device'.
         See AnswerDotAI/rerankers for more information.
-
-    Rows with null values in ``column`` are omitted from the reranked results.
     """
 
     def __init__(
