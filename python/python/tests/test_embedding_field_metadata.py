@@ -5,6 +5,7 @@ import copy
 
 import lancedb
 import pytest
+from lancedb.embeddings import EmbeddingFunctionConfig
 from lancedb.embeddings.base import TextEmbeddingFunction
 from lancedb.embeddings.registry import get_registry
 from lancedb.pydantic import LanceModel, Vector
@@ -121,6 +122,35 @@ def test_one_function_rejects_unpairable_source_columns(tmp_path, local_embeddin
 
     with pytest.raises(ValueError, match=r"\(title, body\).*\(vector\)"):
         lancedb.connect(tmp_path).create_table("docs", schema=Doc)
+
+
+@pytest.mark.parametrize("data_kind", ["dicts", "models", "model_batches"])
+def test_create_table_embedding_config_overrides_model_inference(
+    tmp_path, local_embedding, data_kind
+):
+    function = LocalEmbedding.create(max_retries=0)
+
+    class Doc(LanceModel):
+        title: str = function.SourceField()
+        body: str = function.SourceField()
+        vector: Vector(2) | None = function.VectorField(default=None)
+
+    rows = [{"title": "alpha", "body": "beta"}, {"title": "beta", "body": "alpha"}]
+    data = rows
+    if data_kind != "dicts":
+        models = [Doc(**row) for row in rows]
+        data = ([model] for model in models) if data_kind == "model_batches" else models
+
+    config = EmbeddingFunctionConfig(
+        source_column="title", vector_column="vector", function=function
+    )
+    lancedb.connect(tmp_path).create_table(
+        "docs", data, schema=Doc, embedding_functions=[config]
+    )
+
+    table = lancedb.connect(tmp_path).open_table("docs")
+    assert table.embedding_functions["vector"].source_column == "title"
+    assert table.to_arrow()["vector"].to_pylist() == [[1.0, 0.0], [0.0, 1.0]]
 
 
 def test_separate_functions_embed_their_own_source_columns(tmp_path, local_embedding):
