@@ -2766,8 +2766,12 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
             let exec = insert.clone();
             let ctx = task_ctx.clone();
             let tracker = tracker.clone();
+            // Register the partition before it is scheduled: a partition that is
+            // queued but never polled still counts as an unfinished writer, so
+            // completion cannot fire while it is pending.
+            let guard = tracker.as_ref().map(|t| t.track_task());
             join_set.spawn(async move {
-                let _guard = tracker.as_ref().map(|t| t.track_task());
+                let _guard = guard;
                 let mut stream = exec
                     .execute(partition, ctx)
                     .map_err(|e| -> Error { e.into() })?;
