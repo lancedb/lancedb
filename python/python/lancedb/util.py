@@ -428,6 +428,9 @@ def _(value: Enum):
 
 @value_to_sql.register(datetime)
 def _(value: datetime):
+    # pandas.NaT is a datetime instance, and the only one not equal to itself.
+    if value != value:
+        return value_to_sql(None)
     return f"'{value.isoformat()}'"
 
 

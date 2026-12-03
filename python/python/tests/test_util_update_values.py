@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import lancedb
 import numpy as np
@@ -206,6 +206,32 @@ async def test_update_numpy_date_column_async(tmp_path, unit):
     assert (await table.to_arrow())["day"].to_pylist() == [
         value.astype("datetime64[D]").item()
     ]
+
+
+NAT_COLUMNS = [
+    pa.array([datetime(2025, 1, 1)], type=pa.timestamp("ns")),
+    pa.array([timedelta(seconds=1)], type=pa.duration("ns")),
+    pa.array(["2025-01-01"]),
+]
+
+
+@pytest.mark.parametrize("column", NAT_COLUMNS, ids=lambda column: str(column.type))
+def test_update_pandas_nat(tmp_path, column):
+    pd = pytest.importorskip("pandas")
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("times", pa.table({"time": column}))
+    table.update(values={"time": pd.NaT})
+    assert table.to_arrow()["time"].to_pylist() == [None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("column", NAT_COLUMNS, ids=lambda column: str(column.type))
+async def test_update_pandas_nat_async(tmp_path, column):
+    pd = pytest.importorskip("pandas")
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("times", pa.table({"time": column}))
+    await table.update({"time": pd.NaT})
+    assert (await table.to_arrow())["time"].to_pylist() == [None]
 
 
 @pytest.mark.parametrize("timezone", [None, "UTC", "America/New_York", "Asia/Tokyo"])
