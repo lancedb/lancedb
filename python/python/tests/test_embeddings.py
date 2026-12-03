@@ -298,6 +298,49 @@ def test_credentials_cannot_carry_an_inline_default(name, kwargs, key):
         registry.get(name).create(**kwargs)
 
 
+@pytest.mark.parametrize(
+    "kwargs,key",
+    [
+        # The names inside a credential-like setting need not look like one.
+        ({"ollama_client_kwargs": {"cookies": {"session": "abc123"}}}, "cookies"),
+        ({"ollama_client_kwargs": {"auth": {"user": "u", "pass": "p"}}}, "auth"),
+        (
+            {"ollama_client_kwargs": {"cookies": {"session": "$var:c:abc123"}}},
+            "cookies",
+        ),
+    ],
+)
+def test_values_under_a_credential_setting_are_credentials(kwargs, key):
+    registry = EmbeddingFunctionRegistry.get_instance()
+
+    with pytest.raises(ValueError, match=f"Sensitive key '{key}' "):
+        registry.get("ollama").create(**kwargs)
+
+
+def test_credentials_under_a_credential_setting_stay_out_of_table_metadata():
+    registry = EmbeddingFunctionRegistry.get_instance()
+    registry.set_var("session_cookie", "session-secret-xyz")
+    registry.set_var("gateway_token", "Bearer token-secret-xyz")
+
+    functions = [
+        registry.get("ollama").create(
+            ollama_client_kwargs={"cookies": {"session": "$var:session_cookie"}}
+        ),
+        registry.get("openai").create(
+            default_headers={"Authorization": "$var:gateway_token"}
+        ),
+    ]
+
+    for i, func in enumerate(functions):
+        conf = EmbeddingFunctionConfig(
+            function=func, source_column="text", vector_column=f"vector{i}"
+        )
+        table_metadata = registry.get_table_metadata([conf])
+        stored = str(table_metadata["embedding_functions"])
+        assert "secret-xyz" not in stored
+        assert "$var:" in stored
+
+
 def test_non_credential_variables_may_still_have_defaults():
     registry = EmbeddingFunctionRegistry.get_instance()
 
