@@ -636,6 +636,7 @@ def test_split_hash(mem_db):
     data = permutation_tbl.search(None).to_arrow().to_pydict()
     split_ids = data["split_id"]
     assert set(split_ids) == {0, 1}
+    assert split_ids == sorted(split_ids)
 
     # Verify that each split has roughly 50 rows (allowing for hash variance)
     split_0_count = split_ids.count(0)
@@ -653,6 +654,9 @@ def test_split_hash(mem_db):
 
     data2 = perm2.search(None).to_arrow().to_pydict()
     assert data["split_id"] == data2["split_id"]  # Should be identical
+    assert dict(zip(data["row_id"], data["split_id"])) == dict(
+        zip(data2["row_id"], data2["split_id"])
+    )
 
 
 def test_split_hash_default_discard_weight_matches_zero(mem_db):
@@ -753,6 +757,7 @@ def test_split_calculated(mem_db):
     data = permutation_tbl.search(None).to_arrow().to_pydict()
     row_ids = data["row_id"]
     split_ids = data["split_id"]
+    assert split_ids == sorted(split_ids)
 
     # Verify the calculation: each row's split_id should equal row_id % 3
     for i, (row_id, split_id) in enumerate(zip(row_ids, split_ids)):
@@ -1350,12 +1355,14 @@ def test_iter_skip_last_batch(some_permutation: Permutation):
         assert len(batch) == batch_size
 
 
-def test_iter_keeps_rows_from_short_reader_batches(some_table: Table):
+def test_iter_keeps_rows_from_short_reader_batches(
+    mem_db: DBConnection, some_table: Table
+):
     """A filtered split read can yield short batches before the end."""
-    perm_tbl = (
-        permutation_builder(some_table)
-        .split_hash(["id"], [1, 1], discard_weight=0)
-        .execute()
+    row_ids = permutation_builder(some_table).execute().to_arrow()["row_id"]
+    split_ids = pa.array([i % 2 for i in range(len(row_ids))], type=pa.uint64())
+    perm_tbl = mem_db.create_table(
+        "interleaved_perm", pa.table({"row_id": row_ids, "split_id": split_ids})
     )
     permutation = Permutation.from_tables(some_table, perm_tbl, 0)
     num_rows = permutation.num_rows
@@ -1364,6 +1371,16 @@ def test_iter_keeps_rows_from_short_reader_batches(some_table: Table):
     ]
     batch_size = 37
     assert num_rows % batch_size != 0
+
+    async def read_raw_batch_sizes():
+        stream = await permutation.reader.read(
+            permutation.selection, batch_size=batch_size
+        )
+        return [batch.num_rows async for batch in stream]
+
+    raw_sizes = LOOP.run(read_raw_batch_sizes())
+    assert len(raw_sizes) > 1
+    assert any(0 < size < batch_size for size in raw_sizes[:-1])
 
     batches = list(permutation.iter(batch_size, skip_last_batch=False))
     assert [len(batch) for batch in batches[:-1]] == [batch_size] * (len(batches) - 1)
@@ -2127,8 +2144,8 @@ def test_permutation_is_stable_when_remote_scan_order_varies():
 
     def split_of_each_row(permutation_tbl):
         # Sequential splits are assigned by position, so a reversed scan would put
-        # the last rows in split 0.  Compare the mapping rather than the table order,
-        # which the split-id sort does not pin down.
+        # the last rows in split 0.  Compare the row_id -> split_id mapping across
+        # builds.
         rows = permutation_tbl.search(None).to_arrow().to_pydict()
         return dict(zip(rows["row_id"], rows["split_id"]))
 
@@ -2158,7 +2175,7 @@ def test_permutation_over_remote_table():
         permutation = Permutation.from_tables(table, permutation_tbl, 0)
         assert permutation.num_rows == server.num_rows // 2
 
-        # Compare against the permutation's own order; the split-id sort is not stable.
+        # Compare taken offsets against the permutation table's split-0 row order.
         rows = permutation_tbl.search(None).to_arrow().to_pydict()
         split0 = [
             row_id
