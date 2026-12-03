@@ -87,7 +87,7 @@ from .functions import (
     RefreshColumnResult as RefreshColumnJobResult,
 )
 from .merge import LanceMergeInsertBuilder
-from .pydantic import LanceModel, model_to_dict, pydantic_to_schema
+from .pydantic import LanceModel, model_to_dict
 from .query import (
     AnalyzePlanDistributedMetrics,
     AsyncFTSQuery,
@@ -494,15 +494,6 @@ def _blob_input_to_arrow(data: Any, schema: Optional[pa.Schema]) -> Optional[pa.
             table.schema.get_field_index(field.name), field, column
         )
     return table
-
-
-def _model_to_arrow_schema(
-    model: type[LanceModel], embedding_metadata: Optional[dict]
-) -> pa.Schema:
-    if b"embedding_functions" in _merge_metadata(embedding_metadata):
-        # The caller has already supplied the source and vector mappings.
-        return pydantic_to_schema(model)
-    return model.to_arrow_schema()
 
 
 def _into_pyarrow_reader(
@@ -1258,6 +1249,17 @@ def _infer_subschema(
         fields.append(new_field)
 
     return fields
+
+
+def _model_to_arrow_schema(
+    model: type[LanceModel], embedding_metadata: Optional[dict]
+) -> pa.Schema:
+    if b"embedding_functions" in _merge_metadata(embedding_metadata):
+        from .pydantic import pydantic_to_schema
+
+        # The caller has already supplied the source and vector mappings.
+        return pydantic_to_schema(model)
+    return model.to_arrow_schema()
 
 
 def sanitize_create_table(
