@@ -13,6 +13,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import cached_property
+from itertools import chain
+from os import PathLike
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -32,7 +34,12 @@ from typing import (
 )
 from urllib.parse import urlparse
 
-from lancedb.scannable import _hf_batches, _register_optional_converters, to_scannable
+from lancedb.scannable import (
+    Scannable,
+    _hf_batches,
+    _register_optional_converters,
+    to_scannable,
+)
 
 from . import __version__
 from ._lancedb import FunctionColumnStatus, _parse_field_path, _uses_sql_subquery_filter
@@ -46,7 +53,7 @@ from ._blob import (
     validate_blob_mode,
 )
 from .types import BlobMode
-from lancedb.arrow import AsyncRecordBatchReader, peek_reader
+from lancedb.arrow import AsyncRecordBatchReader
 from lancedb.sql import QueryParameters, to_parameter_batch
 from lancedb.background_loop import LOOP, embedding_executor
 from lancedb.prewarm import PrewarmDataPlan, PrewarmDataResult
@@ -98,7 +105,7 @@ from .functions import (
     RefreshColumnResult as RefreshColumnJobResult,
 )
 from .merge import LanceMergeInsertBuilder
-from .pydantic import LanceModel, model_to_dict
+from .pydantic import LanceModel, _model_value_to_arrow_compatible, model_to_dict
 from .query import (
     FullTextOperator,
     AnalyzePlanDistributedMetrics,
@@ -132,6 +139,7 @@ from .schema import (
     is_blob_v2_field,
     row_addressable_blob_v2_paths,
     schema_has_blob_field,
+    type_contains_map,
 )
 from .resources import _resource_options
 
@@ -142,7 +150,9 @@ def _should_push_down_query_table(
     return namespace_client is not None and "QueryTable" in pushdown_operations
 
 
-def _requires_local_namespace_execution(query: Query) -> bool:
+def _requires_local_namespace_execution(
+    query: Query, table: Optional[AsyncTable] = None
+) -> bool:
     # The namespace QueryTable request does not support these query options.
     _fts_wand = (
         query.full_text_query.wand_factor if query.full_text_query is not None else None
@@ -152,6 +162,13 @@ def _requires_local_namespace_execution(query: Query) -> bool:
         (isinstance(query.filter, str) and _uses_sql_subquery_filter(query.filter))
         or query.take_offsets is not None
         or query.take_row_ids is not None
+        or (
+            query.with_row_address
+            and query.vector is None
+            and query.full_text_query is None
+            and table is not None
+            and table._inner._is_native()
+        )
         or query.search_effort is not None
         or query.approx_mode is not None
         # The namespace QueryTable request has no order_by field. Pushing a
@@ -322,6 +339,7 @@ if TYPE_CHECKING:
     from .db import DBConnection, LanceDBConnection
     from ._lancedb import (
         Table as LanceDBTable,
+        StagedWrite as NativeStagedWrite,
         OptimizeStats,
         CleanupStats,
         CompactionStats,
@@ -571,6 +589,129 @@ def _blob_input_to_arrow(data: Any, schema: Optional[pa.Schema]) -> Optional[pa.
     return table
 
 
+def _split_map_values(data: Any, schema: Optional[pa.Schema]) -> Tuple[Any, dict]:
+    """Take the values of map fields out of Python rows or a pandas DataFrame.
+
+    Arrow infers a dict as a struct, which cannot be cast to a map, and fails on
+    dicts with non-string keys. The values are converted with the target type
+    instead, by `_set_map_columns`.
+    """
+    if schema is None:
+        return data, {}
+    if isinstance(data, list):
+        names = [
+            field.name
+            for field in schema
+            if type_contains_map(field.type)
+            and any(isinstance(row, dict) and field.name in row for row in data)
+        ]
+        if not names:
+            return data, {}
+        values = {name: [row.get(name) for row in data] for name in names}
+        return [{**row, **{name: None for name in names}} for row in data], values
+    names = [
+        field.name
+        for field in schema
+        if type_contains_map(field.type) and field.name in data.columns
+    ]
+    if not names:
+        return data, {}
+    values = {
+        name: [
+            None
+            if value is pd.NA or isinstance(value, float) and np.isnan(value)
+            else value
+            for value in data[name]
+        ]
+        for name in names
+    }
+    return data.assign(**{name: None for name in names}), values
+
+
+def _map_input_type(target_type: pa.DataType, values: list) -> pa.DataType:
+    """The type of `values` with the map and struct layout of `target_type`.
+
+    Other types are inferred from the values, so that `_cast_to_target_schema`
+    checks and encodes them as for any other input. Map keys take the target key
+    type after a checked cast, because PyArrow 16 cannot cast map keys.
+    """
+    if not type_contains_map(target_type):
+        return pa.array(values).type
+    present = [value for value in values if value is not None]
+    if pa.types.is_map(target_type):
+        pairs = [
+            pair
+            for value in present
+            for pair in (value.items() if isinstance(value, dict) else value)
+        ]
+        pa.array([key for key, _ in pairs]).cast(target_type.key_type)
+        return pa.map_(
+            target_type.key_type,
+            _map_input_type(target_type.item_type, [item for _, item in pairs]),
+        )
+    if pa.types.is_struct(target_type):
+        types = {field.name: field.type for field in target_type}
+        names = list(types)
+        names += sorted({key for value in present for key in value} - set(names))
+        return pa.struct(
+            [
+                (
+                    name,
+                    _map_input_type(
+                        types.get(name, pa.null()),
+                        [value.get(name) for value in present],
+                    ),
+                )
+                for name in names
+            ]
+        )
+    return pa.list_(
+        _map_input_type(
+            target_type.value_type, [item for value in present for item in value]
+        )
+    )
+
+
+def _set_map_columns(table: pa.Table, values: dict, schema: pa.Schema) -> pa.Table:
+    for name, column_values in values.items():
+        target_type = schema.field(name).type
+        # The same conversion as for model rows, which rejects keys and values that
+        # Arrow cannot store losslessly, such as timezone-aware times.
+        column_values = [_model_value_to_arrow_compatible(v) for v in column_values]
+        input_type = _map_input_type(target_type, column_values)
+        table = table.set_column(
+            table.schema.get_field_index(name),
+            pa.field(name, input_type),
+            pa.array(column_values, type=input_type),
+        )
+    return table
+
+
+def _rows_to_arrow(data: Any, schema: Optional[pa.Schema]) -> Optional[pa.Table]:
+    """Convert Python rows or a pandas DataFrame whose blob or map fields need the
+    target schema.
+
+    Returns None when no column needs it, so the caller can infer every type.
+    """
+    is_rows = isinstance(data, list) and data and isinstance(data[0], dict)
+    is_frame = _check_for_pandas(data) and isinstance(data, pd.DataFrame)
+    if not (is_rows or is_frame):
+        return _blob_input_to_arrow(data, schema)
+    data, map_values = _split_map_values(data, schema)
+    table = _blob_input_to_arrow(data, schema)
+    if not map_values:
+        return table
+    if table is None:
+        table = (
+            pa.Table.from_pylist(data)
+            if is_rows
+            else pa.Table.from_pandas(
+                data, preserve_index=False
+            ).replace_schema_metadata(None)
+        )
+    return _set_map_columns(table, map_values, schema)
+
+
 def _into_pyarrow_reader(
     data, schema: Optional[pa.Schema] = None
 ) -> pa.RecordBatchReader:
@@ -613,12 +754,12 @@ def _into_pyarrow_reader(
             return pa.Table.from_batches(data).to_reader()
         else:
             data = _serialize_json_values(data, schema)
-            table = _blob_input_to_arrow(data, schema)
+            table = _rows_to_arrow(data, schema)
             return (
                 table if table is not None else pa.Table.from_pylist(data)
             ).to_reader()
     elif _check_for_pandas(data) and isinstance(data, pd.DataFrame):
-        table = _blob_input_to_arrow(data, schema)
+        table = _rows_to_arrow(data, schema)
         if table is None:
             table = pa.Table.from_pandas(data, preserve_index=False)
         # Do not serialize Pandas metadata
@@ -691,6 +832,59 @@ def _iterator_to_reader(
     return pa.RecordBatchReader.from_batches(schema, gen())
 
 
+async def _prepare_add_data(
+    data: DATA,
+    schema: pa.Schema,
+    mode: AddMode,
+    on_bad_vectors: Optional[OnBadVectorsType],
+    fill_value: Optional[float],
+) -> Scannable:
+    data = _serialize_json_values(data, schema)
+    typed_table = _rows_to_arrow(data, schema)
+    if typed_table is not None:
+        data = typed_table
+    if on_bad_vectors is None:
+        on_bad_vectors = "error"
+    if fill_value is None:
+        fill_value = 0.0
+
+    # _sanitize_data is an old code path, but we will use it until the
+    # new code path is ready.
+    if mode == "overwrite":
+        # For overwrite, apply the same preprocessing as create_table
+        # so vector columns are inferred as FixedSizeList.
+        data, _ = await asyncio.to_thread(
+            sanitize_create_table,
+            data,
+            None,
+            on_bad_vectors=on_bad_vectors,
+            fill_value=fill_value,
+            overwrite_schema=schema,
+        )
+        if blob_v2_column_paths(schema):
+            # Plain bytes cannot be inferred as blob v2. Keep matching blob
+            # fields while allowing other columns to use the inferred schema.
+            target_schema = _preserve_blob_v2_fields(data.schema, schema)
+            data = _cast_to_target_schema(data, target_schema)
+    elif on_bad_vectors != "error" or (
+        schema.metadata is not None and b"embedding_functions" in schema.metadata
+    ):
+        data = await asyncio.to_thread(
+            _sanitize_data,
+            data,
+            schema,
+            metadata=schema.metadata,
+            on_bad_vectors=on_bad_vectors,
+            fill_value=fill_value,
+            allow_subschema=True,
+        )
+    _register_optional_converters()
+    # Converting an iterator peeks at its first item.  A synchronous query in
+    # that iterator schedules work on LOOP, so peeking on LOOP's own thread
+    # would deadlock waiting for itself.
+    return await asyncio.to_thread(to_scannable, data)
+
+
 def _sanitize_data(
     data: "DATA",
     target_schema: Optional[pa.Schema] = None,
@@ -699,6 +893,7 @@ def _sanitize_data(
     fill_value: float = 0.0,
     *,
     allow_subschema: bool = False,
+    overwrite_schema: Optional[pa.Schema] = None,
 ) -> pa.RecordBatchReader:
     """
     Handle input data, applying all standard transformations.
@@ -720,6 +915,10 @@ def _sanitize_data(
         If True, the input table is allowed to omit columns from the target schema.
         The target schema will be filtered to only include columns that are present
         in the input table before casting.
+    overwrite_schema : Optional[pa.Schema], default None
+        For an overwrite, use existing fixed-size vector fields as a fallback
+        for parent nullability. Infer the replacement types and dimensions from
+        the incoming data.
     metadata : Optional[dict], default None
         The embedding metadata to add to the schema.
     on_bad_vectors : Literal["error", "drop", "fill", "null"], default "error"
@@ -745,6 +944,7 @@ def _sanitize_data(
         fill_value=fill_value,
         target_schema=target_schema,
         metadata=metadata,
+        overwrite_schema=overwrite_schema,
     )
 
     if target_schema is None:
@@ -786,9 +986,20 @@ def _cast_to_target_schema(
         )
         reordered_schema = pa.schema(fields, metadata=target_schema.metadata)
 
+    json_string_views = [
+        (index, field)
+        for index, (source, field) in enumerate(zip(reader.schema, reordered_schema))
+        if pa.types.is_string_view(source.type)
+        and pa.types.is_string(field.type)
+        and _field_extension_name(field) == "arrow.json"
+    ]
+
     def gen():
         for batch in reader:
             batch = _coerce_blob_write_columns(batch, reordered_schema)
+            for index, field in json_string_views:
+                column = _cast_json_string_view(batch.column(index))
+                batch = batch.set_column(index, field, column)
             # Table but not RecordBatch has cast.
             cast_batches = (
                 pa.Table.from_batches([batch]).cast(reordered_schema).to_batches()
@@ -1212,6 +1423,14 @@ def _arrow_json_storage_type(input_type: pa.DataType) -> Optional[pa.DataType]:
     return None
 
 
+def _cast_json_string_view(column: pa.Array) -> pa.Array:
+    try:
+        return column.cast(pa.string())
+    except pa.ArrowNotImplementedError:
+        # PyArrow 16 exposes StringView without a StringView-to-Utf8 cast.
+        return pa.array(column.to_pylist(), type=pa.string())
+
+
 def _align_field(field: pa.Field, target_field: pa.Field) -> pa.Field:
     if is_blob_v2_field(target_field):
         source_type = field.type
@@ -1253,7 +1472,8 @@ def _align_field(field: pa.Field, target_field: pa.Field) -> pa.Field:
     # casting the input to that storage type here merely relabels the raw JSON bytes as
     # JSONB. Lance must see arrow.json so it can perform the JSONB encoding.
     if _field_extension_name(target_field) == "lance.json":
-        if _field_extension_name(field) == "arrow.json":
+        input_extension = _field_extension_name(field)
+        if input_extension == "arrow.json":
             return field
         # Plain JSON text, which is what pyarrow infers for a column of `str`, only
         # needs the arrow.json label.
@@ -1268,12 +1488,17 @@ def _align_field(field: pa.Field, target_field: pa.Field) -> pa.Field:
             metadata = dict(target_field.metadata or {})
             metadata[b"ARROW:extension:name"] = b"arrow.json"
             return pa.field(field.name, json_storage, field.nullable, metadata)
+        if input_extension != "lance.json" and not pa.types.is_null(field.type):
+            raise ValueError(
+                f"Column '{field.name}' requires JSON text or an explicit JSON type, "
+                f"got {field.type}"
+            )
     if pa.types.is_struct(target_field.type):
         if pa.types.is_struct(field.type):
             new_type = pa.struct(
                 _align_field_types(
-                    field.type.fields,
-                    target_field.type.fields,
+                    list(field.type),
+                    list(target_field.type),
                 )
             )
         else:
@@ -1372,6 +1597,8 @@ def sanitize_create_table(
     metadata=None,
     on_bad_vectors: OnBadVectorsType = "error",
     fill_value: float = 0.0,
+    *,
+    overwrite_schema: Optional[pa.Schema] = None,
 ):
     if inspect.isclass(schema) and issubclass(schema, LanceModel):
         # convert LanceModel to pyarrow schema
@@ -1388,6 +1615,7 @@ def sanitize_create_table(
             metadata=metadata,
             on_bad_vectors=on_bad_vectors,
             fill_value=fill_value,
+            overwrite_schema=overwrite_schema,
         )
         schema = data.schema
     else:
@@ -1461,7 +1689,6 @@ def _append_vector_columns(
     if not functions:
         return reader
 
-    target_schema = schema
     fields = list(reader.schema)
     for vector_column, conf in functions.items():
         if vector_column not in reader.schema.names:
@@ -1471,7 +1698,7 @@ def _append_vector_columns(
                 dtype = pa.list_(pa.float32(), conf.function.ndims())
                 field = pa.field(vector_column, type=dtype, nullable=True)
             fields.append(field)
-    schema = pa.schema(fields, metadata=reader.schema.metadata)
+    output_schema = pa.schema(fields, metadata=reader.schema.metadata)
 
     def gen():
         for batch in reader:
@@ -1482,42 +1709,46 @@ def _append_vector_columns(
                     col_data = func.compute_source_embeddings_with_retry(
                         batch[conf.source_column]
                     )
-                    # Replace vectors with wrong length (including empty lists
-                    # returned for inputs like empty strings) with None so that
-                    # _handle_bad_vectors can process them according to the
-                    # on_bad_vectors policy instead of crashing when PyArrow
-                    # tries to cast them into a fixed-size list array.
-                    # A fixed-size column already records the width, so only ask
-                    # the function when it doesn't. Tables can use models whose
-                    # dimension the function doesn't know.
-                    field = schema.field(vector_column)
-                    if (
-                        target_schema is not None
-                        and vector_column in target_schema.names
-                    ):
-                        field = target_schema.field(vector_column)
+                    field = output_schema.field(vector_column)
+                    sanitize_type = (
+                        schema.field(vector_column).type
+                        if schema is not None and vector_column in schema.names
+                        else field.type
+                    )
+                    # A fixed-size input array must be built at its own width.
+                    # Sanitization can then apply the target column's width.
                     if pa.types.is_fixed_size_list(field.type):
                         expected_ndims = field.type.list_size
+                    elif pa.types.is_fixed_size_list(sanitize_type):
+                        expected_ndims = sanitize_type.list_size
                     else:
-                        expected_ndims = conf.function.ndims()
+                        expected_ndims = func.ndims()
+                    # Only floating-point vectors go through bad-vector
+                    # sanitization. Use a marker that lets it distinguish
+                    # generation failures from valid null parents. For types
+                    # it skips, such as binary vectors, keep a null parent so
+                    # the failure is never stored as a searchable vector.
+                    invalid_vector = (
+                        [None] * expected_ndims
+                        if _is_floating_list_type(sanitize_type)
+                        else None
+                    )
                     col_data = [
-                        v if v is not None and len(v) == expected_ndims else None
+                        v
+                        if v is not None and len(v) == expected_ndims
+                        else invalid_vector
                         for v in col_data
                     ]
+                    array = pa.array(col_data, type=field.type)
                     if no_vector_column:
-                        batch = batch.append_column(
-                            schema.field(vector_column),
-                            pa.array(col_data, type=schema.field(vector_column).type),
-                        )
+                        batch = batch.append_column(field, array)
                     else:
                         batch = batch.set_column(
-                            batch.column_names.index(vector_column),
-                            schema.field(vector_column),
-                            pa.array(col_data, type=schema.field(vector_column).type),
+                            batch.column_names.index(vector_column), field, array
                         )
             yield batch
 
-    return pa.RecordBatchReader.from_batches(schema, gen())
+    return pa.RecordBatchReader.from_batches(output_schema, gen())
 
 
 def _table_path(base: str, table_name: str) -> str:
@@ -1562,7 +1793,7 @@ class Table(ABC):
     Examples
     --------
 
-    Create using [DBConnection.create_table][lancedb.DBConnection.create_table]
+    Create using [DBConnection.create_table][lancedb.db.DBConnection.create_table]
     (more examples in that method's documentation).
 
     >>> import lancedb
@@ -2581,7 +2812,7 @@ class Table(ABC):
 
             - pandas.DataFrame
 
-            - pyarrow.Table or pyarrow.RecordBatch
+            - pyarrow.Table, pyarrow.RecordBatch, or pyarrow.RecordBatchReader
         mode: str
             The mode to use when writing the data. Valid values are
             "append" and "overwrite". Overwrite adopts explicitly declared blob
@@ -2636,6 +2867,20 @@ class Table(ABC):
             An object containing the new version number of the table after adding data.
         """
         raise NotImplementedError("add is not supported for this table type")
+
+    def begin_write(self, mode: AddMode = "append") -> StagedWrite:
+        """Start a staged append or overwrite on this writable table and branch.
+
+        Share the handle's [id][lancedb.table.StagedWrite.id] with worker
+        processes. They can reopen the same table and branch and stage their
+        inputs. After all worker calls finish, commit once to publish a version.
+        Enterprise requires a server with multipart write support.
+        """
+        raise NotImplementedError("staged writes are not supported for this table type")
+
+    def open_write(self, write_id: str) -> StagedWrite:
+        """Reopen a staged write on its original writable table and branch."""
+        raise NotImplementedError("staged writes are not supported for this table type")
 
     def merge_insert(self, on: Union[str, Iterable[str]]) -> LanceMergeInsertBuilder:
         """
@@ -2705,7 +2950,7 @@ class Table(ABC):
     def search(
         self,
         query: Optional[
-            Union[VEC, str, "PIL.Image.Image", Tuple, FullTextQuery]
+            Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple, FullTextQuery]
         ] = None,
         vector_column_name: Optional[str] = None,
         query_type: QueryType = "auto",
@@ -2749,6 +2994,8 @@ class Table(ABC):
 
             - *default None*.
             Acceptable types are: list, np.ndarray, PIL.Image.Image
+            Use a path object with `query_type="vector"` when the embedding
+            function supports image files.
 
             - If None then the select/where/limit clauses are applied to filter
             the table
@@ -3054,6 +3301,44 @@ class Table(ABC):
         ``table.take_offsets(offsets, with_row_id=True)`` first and pass the
         resulting ``_rowid`` values.
         """
+
+    def take_blob_files(
+        self,
+        column: str,
+        offsets: Sequence[int],
+        *,
+        buffer_size: Optional[int] = None,
+    ) -> "list[Optional[BlobFile]]":
+        """Open seekable Blob files by zero-based position in the visible snapshot.
+
+        Files follow input order, and repeated offsets have independent cursors.
+        A NULL value returns ``None``. A valid empty value returns a file with
+        ``size() == 0``. A negative or out-of-range offset rejects the whole
+        batch. An empty sequence returns ``[]``.
+
+        Offsets refer to this snapshot's live rows. Their meaning can change
+        after deletions or compaction. Returned handles stay bound to the
+        selected snapshot, which must remain available until reads finish.
+
+        ``buffer_size`` controls sequential read-ahead in bytes (default 512 KiB).
+        Set it to 0 to disable read-ahead. Explicit range reads bypass the buffer.
+
+        Embedded supports Blob v1 and v2. Enterprise supports Blob V2 columns
+        on native tables and requires a gateway that verifies query snapshots.
+        Realtime/MemWAL tables are unsupported. When Enterprise direct Blob reads
+        are enabled, eligible ranges at or above the client's threshold may use
+        them. The client threshold defaults to 32 MiB.
+
+        ```python
+        for video in table.take_blob_files("video", [5, 1, 5], buffer_size=0):
+            if video is not None:
+                with video:
+                    header = video.read(4096)
+        ```
+        """
+        raise NotImplementedError(
+            "take_blob_files is not supported for this table type"
+        )
 
     @abstractmethod
     def open_blob_file(
@@ -3411,7 +3696,7 @@ class Table(ABC):
         delete_unverified: bool = False,
         retrain: bool = False,
         compaction_options: Optional[CompactionOptions] = None,
-    ):
+    ) -> OptimizeStats:
         """
         Optimize the on-disk data and indices for better performance.
 
@@ -3470,6 +3755,15 @@ class Table(ABC):
             ``target_rows_per_fragment`` from the expected row size to bound later
             passes. This does not cap the first pass over an existing oversized
             fragment; see [CompactionOptions][lancedb.table.CompactionOptions].
+
+        Returns
+        -------
+        OptimizeStats
+            The statistics of the optimization operation, containing:
+            - compaction: Statistics from file compaction (fragments and
+              files removed/added).
+            - prune: Statistics from pruning old versions (bytes and old
+              versions removed).
 
         Notes
         -----
@@ -4955,6 +5249,17 @@ class LanceTable(Table):
             self._table.fetch_blob_files(column, row_ids, buffer_size=buffer_size)
         )
 
+    def take_blob_files(
+        self,
+        column: str,
+        offsets: Sequence[int],
+        *,
+        buffer_size: Optional[int] = None,
+    ) -> "list[Optional[BlobFile]]":
+        return LOOP.run(
+            self._table.take_blob_files(column, offsets, buffer_size=buffer_size)
+        )
+
     def open_blob_file(
         self,
         descriptor: Union[dict, pa.StructScalar, None],
@@ -5943,6 +6248,12 @@ class LanceTable(Table):
             if owns:
                 progress.close()
 
+    def begin_write(self, mode: AddMode = "append") -> StagedWrite:
+        return StagedWrite(LOOP.run(self._table.begin_write(mode)))
+
+    def open_write(self, write_id: str) -> StagedWrite:
+        return StagedWrite(LOOP.run(self._table.open_write(write_id)))
+
     def merge(
         self,
         other_table: Union[LanceTable, DATA],
@@ -6026,7 +6337,9 @@ class LanceTable(Table):
     @overload
     def search(  # type: ignore
         self,
-        query: Optional[Union[VEC, str, "PIL.Image.Image", Tuple]] = None,
+        query: Optional[
+            Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple]
+        ] = None,
         vector_column_name: Optional[str] = None,
         query_type: Literal["vector"] = "vector",
         ordering_field_name: Optional[str] = None,
@@ -6080,7 +6393,7 @@ class LanceTable(Table):
     def search(
         self,
         query: Optional[
-            Union[VEC, str, "PIL.Image.Image", Tuple, FullTextQuery]
+            Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple, FullTextQuery]
         ] = None,
         vector_column_name: Optional[str] = None,
         query_type: QueryType = "auto",
@@ -6121,6 +6434,8 @@ class LanceTable(Table):
 
             - *default None*.
             Acceptable types are: list, np.ndarray, PIL.Image.Image
+            Use a path object with `query_type="vector"` when the embedding
+            function supports image files.
 
             - If None then the
             select/[where][lancedb.query.LanceQueryBuilder.where]/limit clauses
@@ -6403,6 +6718,19 @@ class LanceTable(Table):
         """
         return LOOP.run(self._table.update(values, where=where, updates_sql=values_sql))
 
+    def _uses_python_query_pushdown(self, query: Query) -> bool:
+        # Branch queries run locally: the server-side query protocol can't
+        # carry a branch yet.
+        # TODO: push down server-side once it can (with remote table support).
+        return (
+            _should_push_down_query_table(
+                self._namespace_client, self._pushdown_operations
+            )
+            and not self._route_pushdown_to_rust
+            and self.current_branch() is None
+            and not _requires_local_namespace_execution(query, self._table)
+        )
+
     def _execute_query(
         self,
         query: Query,
@@ -6410,17 +6738,7 @@ class LanceTable(Table):
         batch_size: Optional[int] = None,
         timeout: Optional[timedelta] = None,
     ) -> pa.RecordBatchReader:
-        # Branch queries run locally: the server-side query protocol can't
-        # carry a branch yet.
-        # TODO: push down server-side once it can (with remote table support).
-        if (
-            _should_push_down_query_table(
-                self._namespace_client, self._pushdown_operations
-            )
-            and not self._route_pushdown_to_rust
-            and self.current_branch() is None
-            and not _requires_local_namespace_execution(query)
-        ):
+        if self._uses_python_query_pushdown(query):
             from lancedb.namespace import _execute_server_side_query
 
             table_id = self._namespace_path + [self.name]
@@ -6467,14 +6785,7 @@ class LanceTable(Table):
         timeout: Optional[timedelta] = None,
     ) -> pa.Table:
         # Keep the Python namespace pushdown path, including its branch rule.
-        if (
-            _should_push_down_query_table(
-                self._namespace_client, self._pushdown_operations
-            )
-            and not self._route_pushdown_to_rust
-            and self.current_branch() is None
-            and not _requires_local_namespace_execution(query)
-        ):
+        if self._uses_python_query_pushdown(query):
             return self._execute_query(query, timeout=timeout).read_all()
 
         async_query = self._table._sync_query_to_async(query)
@@ -6599,7 +6910,7 @@ class LanceTable(Table):
         delete_unverified: bool = False,
         retrain: bool = False,
         compaction_options: Optional[CompactionOptions] = None,
-    ):
+    ) -> OptimizeStats:
         """
         Optimize the on-disk data and indices for better performance.
 
@@ -6644,6 +6955,15 @@ class LanceTable(Table):
             passes. This does not cap the first pass over an existing oversized
             fragment; see [CompactionOptions][lancedb.table.CompactionOptions].
 
+        Returns
+        -------
+        OptimizeStats
+            The statistics of the optimization operation, containing:
+            - compaction: Statistics from file compaction (fragments and
+              files removed/added).
+            - prune: Statistics from pruning old versions (bytes and old
+              versions removed).
+
         Notes
         -----
         The frequency an application should call optimize is based on the frequency of
@@ -6652,7 +6972,7 @@ class LanceTable(Table):
         you have added or modified 100,000 or more records or run more than 20 data
         modification operations.
         """
-        LOOP.run(
+        return LOOP.run(
             self._table._do_optimize(
                 _optimize_cleanup_since_ms(cleanup_older_than, retrain),
                 delete_unverified,
@@ -7104,8 +7424,12 @@ def _handle_bad_vectors(
     fill_value: float = 0.0,
     target_schema: Optional[pa.Schema] = None,
     metadata: Optional[dict] = None,
+    *,
+    overwrite_schema: Optional[pa.Schema] = None,
 ) -> pa.RecordBatchReader:
-    vector_columns = _find_vector_columns(reader.schema, target_schema, metadata)
+    vector_columns = _find_vector_columns(
+        reader.schema, target_schema, metadata, overwrite_schema=overwrite_schema
+    )
     if not vector_columns:
         return reader
 
@@ -7116,7 +7440,7 @@ def _handle_bad_vectors(
             pending_dims = []
             for vector_column in vector_columns:
                 dim = vector_column["expected_dim"]
-                if target_schema is not None and dim is None:
+                if dim is None:
                     dim = _infer_vector_dim(batch[vector_column["name"]])
                     pending_dims.append(vector_column)
                 batch = _handle_bad_vector_column(
@@ -7126,6 +7450,7 @@ def _handle_bad_vectors(
                     fill_value=fill_value,
                     expected_dim=dim,
                     expected_value_type=vector_column["expected_value_type"],
+                    preserve_parent_nulls=vector_column["preserve_parent_nulls"],
                 )
             for vector_column in pending_dims:
                 if vector_column["expected_dim"] is None:
@@ -7152,49 +7477,68 @@ def _find_vector_columns(
     reader_schema: pa.Schema,
     target_schema: Optional[pa.Schema],
     metadata: Optional[dict],
+    *,
+    overwrite_schema: Optional[pa.Schema] = None,
 ) -> List[dict]:
+    active_metadata = _merge_metadata(
+        target_schema.metadata if target_schema is not None else None, metadata
+    )
+    embedding_function_columns = set(
+        EmbeddingFunctionRegistry.get_instance().parse_functions(active_metadata).keys()
+    )
     if target_schema is None:
+        existing_fields = (
+            {field.name: field for field in overwrite_schema}
+            if overwrite_schema is not None
+            else {}
+        )
         vector_columns = []
         for field in reader_schema:
-            named_vector_col = (
-                _is_list_like(field.type)
-                and pa.types.is_floating(field.type.value_type)
-                and field.name == VECTOR_COLUMN_NAME
-            )
-            likely_vector_col = (
-                pa.types.is_fixed_size_list(field.type)
-                and pa.types.is_floating(field.type.value_type)
-                and (field.type.list_size >= 10)
-            )
-            if named_vector_col or likely_vector_col:
+            if not _is_floating_list_type(field.type):
+                continue
+
+            fixed_size = pa.types.is_fixed_size_list(field.type)
+            if (
+                field.name in embedding_function_columns
+                or _name_suggests_vector_column(field.name)
+                or (fixed_size and field.type.list_size >= 10)
+            ):
+                # Typed input declares its own nullability. For inferred list
+                # input on overwrite, carry forward the old null policy only.
+                declared_field = (
+                    field if fixed_size else existing_fields.get(field.name)
+                )
                 vector_columns.append(
                     {
                         "name": field.name,
-                        "expected_dim": None,
+                        "expected_dim": field.type.list_size if fixed_size else None,
                         "expected_value_type": None,
+                        "preserve_parent_nulls": (
+                            declared_field is not None
+                            and declared_field.nullable
+                            and pa.types.is_fixed_size_list(declared_field.type)
+                            and pa.types.is_floating(declared_field.type.value_type)
+                        ),
                     }
                 )
         return vector_columns
 
     reader_column_names = set(reader_schema.names)
-    active_metadata = _merge_metadata(target_schema.metadata, metadata)
-    embedding_function_columns = set(
-        EmbeddingFunctionRegistry.get_instance().parse_functions(active_metadata).keys()
-    )
     vector_columns = []
     for field in target_schema:
         if field.name not in reader_column_names:
             continue
-        if not _is_list_like(field.type) or not pa.types.is_floating(
-            field.type.value_type
-        ):
+        if not _is_floating_list_type(field.type):
             continue
 
         reader_field = reader_schema.field(field.name)
         named_vector_col = (
             field.name in embedding_function_columns
             or field.name == VECTOR_COLUMN_NAME
-            or (field.name == "embedding" and pa.types.is_fixed_size_list(field.type))
+            or (
+                pa.types.is_fixed_size_list(field.type)
+                and _name_suggests_vector_column(field.name)
+            )
         )
         typed_fixed_vector_col = (
             pa.types.is_fixed_size_list(reader_field.type)
@@ -7212,6 +7556,9 @@ def _find_vector_columns(
                         else None
                     ),
                     "expected_value_type": field.type.value_type,
+                    "preserve_parent_nulls": (
+                        field.nullable and pa.types.is_fixed_size_list(field.type)
+                    ),
                 }
             )
 
@@ -7262,6 +7609,7 @@ def _handle_bad_vector_column(
     fill_value: float = 0.0,
     expected_dim: Optional[int] = None,
     expected_value_type: Optional[pa.DataType] = None,
+    preserve_parent_nulls: bool = False,
 ) -> pa.RecordBatch:
     """
     Ensure that the vector column exists and has type fixed_size_list(float)
@@ -7314,13 +7662,12 @@ def _handle_bad_vector_column(
             return data
 
     is_null = pc.is_null(vec_arr)
-    # pc.list_value_length returns null for null list entries, so
-    # pc.not_equal(null, dim) also returns null. Use or_kleene so that
-    # True OR null = True (Kleene three-valued logic), ensuring null vectors
-    # are counted as wrong-dim.
-    has_wrong_dim = pc.or_kleene(
-        is_null,
+    # Null parent lists are valid in a declared nullable fixed-size column.
+    # Null child elements and incorrect dimensions still follow the bad-vector
+    # policy. For other vector columns retain the existing parent-null behavior.
+    has_wrong_dim = pc.fill_null(
         pc.not_equal(pc.list_value_length(vec_arr), dim),
+        not preserve_parent_nulls,
     )
 
     has_bad_vectors = pc.any(has_nan).as_py() or pc.any(has_wrong_dim).as_py()
@@ -7357,6 +7704,10 @@ def _handle_bad_vector_column(
                     "`fill_value` must not be None if `on_bad_vectors` is 'fill'"
                 )
             vec_arr = _fill_bad_vector_values(vec_arr, dim, fill_value)
+            if preserve_parent_nulls:
+                vec_arr = pc.if_else(
+                    is_null, pa.scalar(None, type=vec_arr.type), vec_arr
+                )
         else:
             raise ValueError(f"Invalid value for on_bad_vectors: {on_bad_vectors}")
 
@@ -7424,6 +7775,10 @@ def _is_list_like(data_type: pa.DataType) -> bool:
     )
 
 
+def _is_floating_list_type(data_type: pa.DataType) -> bool:
+    return _is_list_like(data_type) and pa.types.is_floating(data_type.value_type)
+
+
 def _merge_metadata(*metadata_dicts: Optional[dict]) -> dict:
     merged = {}
     for metadata in metadata_dicts:
@@ -7457,10 +7812,14 @@ def _infer_target_schema(
 
         if _name_suggests_vector_column(field.name) and is_list_type:
             if peeked is None:
-                try:
-                    peeked, reader = peek_reader(reader)
-                except StopIteration:
-                    return schema, reader
+                # Sanitization can remove every row in an earlier batch. Peek
+                # at the first surviving batch rather than inferring from no rows.
+                peeked = next((batch for batch in reader if batch.num_rows), None)
+                if peeked is None:
+                    return schema, pa.RecordBatchReader.from_batches(schema, [])
+                reader = pa.RecordBatchReader.from_batches(
+                    schema, chain([peeked], reader)
+                )
             # Use the most common length of the list as the dimensions
             dim = _modal_list_size(peeked.column(i))
 
@@ -7562,13 +7921,13 @@ class AsyncTable:
     An AsyncTable is a collection of Records in a LanceDB Database.
 
     An AsyncTable can be obtained from the
-    [AsyncConnection.create_table][lancedb.AsyncConnection.create_table] and
-    [AsyncConnection.open_table][lancedb.AsyncConnection.open_table] methods.
+    [AsyncConnection.create_table][lancedb.db.AsyncConnection.create_table] and
+    [AsyncConnection.open_table][lancedb.db.AsyncConnection.open_table] methods.
 
     An AsyncTable object is expected to be long lived and reused for multiple
     operations. AsyncTable objects will cache a certain amount of index data in memory.
     This cache will be freed when the Table is garbage collected.  To eagerly free the
-    cache you can call the [close][lancedb.AsyncTable.close] method.  Once the
+    cache you can call the [close][lancedb.table.AsyncTable.close] method.  Once the
     AsyncTable is closed, it cannot be used for any further operations.
 
     An AsyncTable can also be used as a context manager, and will automatically close
@@ -7578,7 +7937,7 @@ class AsyncTable:
     Examples
     --------
 
-    Create using [AsyncConnection.create_table][lancedb.AsyncConnection.create_table]
+    Create using [AsyncConnection.create_table][lancedb.db.AsyncConnection.create_table]
     (more examples in that method's documentation).
 
     >>> import lancedb
@@ -7637,8 +7996,8 @@ class AsyncTable:
 
         You should not create AsyncTable objects directly.
 
-        Use [AsyncConnection.create_table][lancedb.AsyncConnection.create_table] and
-        [AsyncConnection.open_table][lancedb.AsyncConnection.open_table] to obtain
+        Use [AsyncConnection.create_table][lancedb.db.AsyncConnection.create_table] and
+        [AsyncConnection.open_table][lancedb.db.AsyncConnection.open_table] to obtain
         Table objects."""
         self._inner = table
         self._namespace_path = namespace_path or []
@@ -8493,7 +8852,7 @@ class AsyncTable:
 
             - pandas.DataFrame
 
-            - pyarrow.Table or pyarrow.RecordBatch
+            - pyarrow.Table, pyarrow.RecordBatch, or pyarrow.RecordBatchReader
         mode: str
             The mode to use when writing the data. Valid values are
             "append" and "overwrite". Overwrite adopts explicitly declared blob
@@ -8522,49 +8881,9 @@ class AsyncTable:
 
         """
         schema = await self.schema()
-        data = _serialize_json_values(data, schema)
-        blob_table = _blob_input_to_arrow(data, schema)
-        if blob_table is not None:
-            data = blob_table
-        if on_bad_vectors is None:
-            on_bad_vectors = "error"
-        if fill_value is None:
-            fill_value = 0.0
-
-        # _sanitize_data is an old code path, but we will use it until the
-        # new code path is ready.
-        if mode == "overwrite":
-            # For overwrite, apply the same preprocessing as create_table
-            # so vector columns are inferred as FixedSizeList.
-            data, _ = await asyncio.to_thread(
-                sanitize_create_table,
-                data,
-                None,
-                on_bad_vectors=on_bad_vectors,
-                fill_value=fill_value,
-            )
-            if blob_v2_column_paths(schema):
-                # Plain bytes cannot be inferred as blob v2. Keep matching blob
-                # fields while allowing other columns to use the inferred schema.
-                target_schema = _preserve_blob_v2_fields(data.schema, schema)
-                data = _cast_to_target_schema(data, target_schema)
-        elif on_bad_vectors != "error" or (
-            schema.metadata is not None and b"embedding_functions" in schema.metadata
-        ):
-            data = await asyncio.to_thread(
-                _sanitize_data,
-                data,
-                schema,
-                metadata=schema.metadata,
-                on_bad_vectors=on_bad_vectors,
-                fill_value=fill_value,
-                allow_subschema=True,
-            )
-        _register_optional_converters()
-        # Converting an iterator peeks at its first item.  A synchronous query in
-        # that iterator schedules work on LOOP, so peeking on LOOP's own thread
-        # would deadlock waiting for itself.
-        data = await asyncio.to_thread(to_scannable, data)
+        data = await _prepare_add_data(
+            data, schema, mode or "append", on_bad_vectors, fill_value
+        )
         progress, owns = _normalize_progress(progress)
         try:
             return await self._inner.add(
@@ -8585,6 +8904,17 @@ class AsyncTable:
         finally:
             if owns:
                 progress.close()
+
+    async def begin_write(self, mode: AddMode = "append") -> AsyncStagedWrite:
+        """Start a staged append or overwrite.
+
+        See [Table.begin_write][lancedb.table.Table.begin_write].
+        """
+        return AsyncStagedWrite(await self._inner.begin_write(mode))
+
+    async def open_write(self, write_id: str) -> AsyncStagedWrite:
+        """Reopen a staged write on its original writable table and branch."""
+        return AsyncStagedWrite(await self._inner.open_write(write_id))
 
     def merge_insert(self, on: Union[str, Iterable[str]]) -> LanceMergeInsertBuilder:
         """
@@ -8713,7 +9043,7 @@ class AsyncTable:
     @overload
     async def search(
         self,
-        query: Union[VEC, str, "PIL.Image.Image", Tuple, FullTextQuery],
+        query: Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple, FullTextQuery],
         vector_column_name: Optional[str] = None,
         query_type: Literal["vector"] = ...,
         ordering_field_name: Optional[str] = None,
@@ -8725,7 +9055,7 @@ class AsyncTable:
     async def search(
         self,
         query: Optional[
-            Union[VEC, str, "PIL.Image.Image", Tuple, FullTextQuery]
+            Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple, FullTextQuery]
         ] = None,
         vector_column_name: Optional[str] = None,
         query_type: QueryType = "auto",
@@ -8747,6 +9077,8 @@ class AsyncTable:
 
             - *default None*.
             Acceptable types are: list, np.ndarray, PIL.Image.Image
+            Use a path object with `query_type="vector"` when the embedding
+            function supports image files.
 
             - If None then a plain [AsyncQuery][lancedb.query.AsyncQuery] is
             returned, equivalent to calling [query][lancedb.table.AsyncTable.query].
@@ -8799,7 +9131,9 @@ class AsyncTable:
         async def get_embedding_func(
             vector_column_name: Optional[str],
             query_type: QueryType,
-            query: Optional[Union[VEC, str, "PIL.Image.Image", Tuple, FullTextQuery]],
+            query: Optional[
+                Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple, FullTextQuery]
+            ],
         ) -> Tuple[str, EmbeddingFunctionConfig]:
             if isinstance(query, FullTextQuery):
                 query_type = "fts"
@@ -9048,6 +9382,9 @@ class AsyncTable:
         if getattr(query, "_force_local_namespace", False):
             async_query._force_local_namespace = True
 
+        if query.with_row_address and isinstance(async_query, AsyncQuery):
+            async_query = async_query.with_row_address()
+
         if query.ordered is False and isinstance(
             async_query, (AsyncFTSQuery, AsyncVectorQuery)
         ):
@@ -9066,7 +9403,7 @@ class AsyncTable:
                 self._namespace_client, self._pushdown_operations
             )
             and not self._route_pushdown_to_rust
-            and not _requires_local_namespace_execution(query)
+            and not _requires_local_namespace_execution(query, self)
         ):
             from lancedb.namespace import _execute_server_side_query
 
@@ -9095,7 +9432,7 @@ class AsyncTable:
                 self._namespace_client, self._pushdown_operations
             )
             and not self._route_pushdown_to_rust
-            and not _requires_local_namespace_execution(query)
+            and not _requires_local_namespace_execution(query, self)
         ):
             return (await self._execute_query(query, timeout=timeout)).read_all()
 
@@ -10432,6 +10769,24 @@ class AsyncTable:
         )
         return _wrap_blob_files(handles)
 
+    async def take_blob_files(
+        self,
+        column: str,
+        offsets: Sequence[int],
+        *,
+        buffer_size: Optional[int] = None,
+    ) -> "list[Optional[BlobFile]]":
+        """Open seekable Blob files by position in the visible snapshot.
+
+        See [Table.take_blob_files][lancedb.table.Table.take_blob_files]. Use
+        ``await file.aread()`` to read bytes asynchronously from a returned file.
+        """
+        buffer_size = _validate_blob_buffer_size(buffer_size)
+        handles = await self._inner.take_blob_files(
+            column, offsets, buffer_size=buffer_size
+        )
+        return _wrap_blob_files(handles)
+
     async def open_blob_file(
         self,
         descriptor: Union[dict, pa.StructScalar, None],
@@ -10601,6 +10956,15 @@ class AsyncTable:
             ``target_rows_per_fragment`` from the expected row size to bound later
             passes. This does not cap the first pass over an existing oversized
             fragment; see [CompactionOptions][lancedb.table.CompactionOptions].
+
+        Returns
+        -------
+        OptimizeStats
+            The statistics of the optimization operation, containing:
+            - compaction: Statistics from file compaction (fragments and
+              files removed/added).
+            - prune: Statistics from pruning old versions (bytes and old
+              versions removed).
 
         Notes
         -----
@@ -11050,6 +11414,134 @@ class Branches:
         # (LanceTable / RemoteTable) and connection context; `version` is the
         # explicit pin so a remote handle can restore branch+version on reopen.
         return self._parent._wrap_branch_handle(async_table, version)
+
+
+class StagedWrite:
+    """A resumable append or overwrite.
+
+    Created by [Table.begin_write][lancedb.table.Table.begin_write].
+    Share the ID with workers that can reopen the same table and branch.
+    Call [commit][lancedb.table.StagedWrite.commit] once the workers finish.
+    Dropping any handle leaves the write available to other processes.
+    """
+
+    def __init__(self, inner: AsyncStagedWrite):
+        self._async = inner
+
+    @property
+    def id(self) -> str:
+        """The ID to pass to [Table.open_write][lancedb.table.Table.open_write]."""
+        return self._async.id
+
+    def add(
+        self,
+        data: DATA,
+        *,
+        idempotency_key: Optional[str] = None,
+        on_bad_vectors: OnBadVectorsType = "error",
+        fill_value: float = 0.0,
+    ) -> None:
+        """Stage rows without publishing a version. Empty input is a no-op.
+
+        On LanceDB Enterprise, this method rejects non-empty overwrite input
+        with top-level schema metadata before uploading any parts. Field and
+        nested field metadata are supported.
+
+        Use a nonempty key for each worker task and reuse it for the same
+        data on retry. See [AsyncStagedWrite.add][lancedb.table.AsyncStagedWrite.add]
+        for Enterprise limits.
+        """
+        LOOP.run(
+            self._async.add(
+                data,
+                idempotency_key=idempotency_key,
+                on_bad_vectors=on_bad_vectors,
+                fill_value=fill_value,
+            )
+        )
+
+    def commit(self) -> AddResult:
+        """Publish one version and return its number in an AddResult.
+
+        A write with no staged rows fails. Inspect the table if a completion
+        error reports an unknown outcome.
+        """
+        return LOOP.run(self._async.commit())
+
+    def abort(self) -> None:
+        """Discard the staged write. Repeating an abort is safe."""
+        LOOP.run(self._async.abort())
+
+
+class AsyncStagedWrite:
+    """Async staged write.
+
+    Created by [AsyncTable.begin_write][lancedb.table.AsyncTable.begin_write].
+    """
+
+    def __init__(self, inner: NativeStagedWrite):
+        self._inner = inner
+
+    @property
+    def id(self) -> str:
+        """The opaque write ID.
+
+        Pass it to [AsyncTable.open_write][lancedb.table.AsyncTable.open_write].
+        """
+        return self._inner.id()
+
+    async def add(
+        self,
+        data: DATA,
+        *,
+        idempotency_key: Optional[str] = None,
+        on_bad_vectors: OnBadVectorsType = "error",
+        fill_value: float = 0.0,
+    ) -> None:
+        """Stage rows without publishing a version.
+
+        Uses the preprocessing in [AsyncTable.add][lancedb.table.AsyncTable.add].
+        Empty input is a no-op. A nonempty idempotency key lets you retry
+        one task with the same data, order, and batching. Enterprise also
+        requires consistent request byte limits across workers. If changed
+        input produces fewer Enterprise parts, the original trailing parts
+        remain staged.
+
+        On LanceDB Enterprise, this method rejects non-empty overwrite input
+        with top-level schema metadata before uploading any parts. Field and
+        nested field metadata are supported.
+        """
+        schema = await self._inner.input_schema()
+        if isinstance(data, (list, tuple)) and not data:
+            data = pa.Table.from_batches([], schema=schema)
+        elif isinstance(data, Iterator) and not isinstance(data, pa.RecordBatchReader):
+            end = object()
+            first = await asyncio.to_thread(next, data, end)
+            data = (
+                pa.Table.from_batches([], schema=schema)
+                if first is end
+                else chain((first,), data)
+            )
+        prepared = await _prepare_add_data(
+            data, schema, self._inner.mode(), on_bad_vectors, fill_value
+        )
+        try:
+            await self._inner.add(prepared, idempotency_key)
+        except RuntimeError as e:
+            if "Cast error" in str(e) or "Vector column contains NaN" in str(e):
+                raise ValueError(e)
+            raise
+
+    async def commit(self) -> AddResult:
+        """Publish the staged data as one table version.
+
+        See [StagedWrite.commit][lancedb.table.StagedWrite.commit].
+        """
+        return await self._inner.commit()
+
+    async def abort(self) -> None:
+        """Discard the staged write. Repeating an abort is safe."""
+        await self._inner.abort()
 
 
 class TableDelta:

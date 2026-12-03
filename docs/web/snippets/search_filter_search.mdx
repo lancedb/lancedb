@@ -4,3 +4,5 @@ export const RsExampleBody = "use arrow_array::types::Float32Type;\nuse arrow_ar
 
 export const RsExampleTail = "    Ok(())\n}\n";
 
+export const RsScanBatches = "async fn scan_batches(table: &lancedb::Table) -> lancedb::Result<usize> {\n    use futures::TryStreamExt;\n    use lancedb::query::{ExecutableQuery, QueryBase, QueryExecutionOptions, Select};\n\n    let query = table\n        .query()\n        .select(Select::columns(&[\"text\", \"category\"]))\n        .with_row_id();\n    let mut options = QueryExecutionOptions::default();\n    options.max_batch_length = 1024;\n\n    let mut batches = query.execute_with_options(options).await?;\n    let mut rows_read = 0;\n    while let Some(batch) = batches.try_next().await? {\n        rows_read += batch.num_rows();\n    }\n    Ok(rows_read)\n}\n";
+

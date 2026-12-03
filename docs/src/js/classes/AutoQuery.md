@@ -451,6 +451,49 @@ Empty results retain the query's output schema.
 
 ***
 
+### toResult()
+
+```ts
+toResult(options?): Promise<QueryResult>
+```
+
+Stream one execution and read its metadata after successful exhaustion.
+Tracking is off by default. Set `trackTotalHits` to `true` for an exact count
+before offset and limit, or to a positive integer for a capped count.
+At the cap, `totalHits.relation` is `"gte"`.
+
+Embedded supports counts for unfiltered scans, scans with deterministic scalar
+filters, and row-level full-text searches for a single term or a positive OR
+of terms with supported prefilters. Requesting a count on an Enterprise table
+or an unsupported query, such as vector or hybrid search, throws
+`UnsupportedMetadataError`.
+
+Counting can continue after the last data batch. Consume the iterator to EOF
+or await `result.finish()` before calling `result.metadata()`.
+
+#### Parameters
+
+* **options?**
+
+* **options.trackTotalHits?**: `number` \| `bigint` \| `boolean`
+
+#### Returns
+
+`Promise`&lt;[`QueryResult`](QueryResult.md)&gt;
+
+#### Example
+
+```ts
+const result = await table.query().limit(1).toResult({ trackTotalHits: 100n });
+const hits = (await result.finish()).totalHits;
+```
+
+#### Inherited from
+
+`StandardQueryBase.toResult`
+
+***
+
 ### useRTE()
 
 ```ts
@@ -495,6 +538,10 @@ where(predicate): this
 
 A filter statement to be applied to this query.
 
+Full-text-only queries apply the filter before retrieving matches. Vector
+and hybrid queries also prefilter by default. Call
+[VectorQuery.postfilter](VectorQuery.md#postfilter) to filter their candidates after retrieval.
+
 The filter may be an SQL query string or an expression built with `col`,
 which preserves case-sensitive column names. For example:
 
@@ -523,6 +570,14 @@ on the filter column(s).
 
 Calling this multiple times combines the filters with a logical AND rather
 than replacing the previous filter.
+
+```ts
+const results = await table
+  .search("puppy", "fts")
+  .where("category = 'pet'")
+  .limit(1)
+  .toArray();
+```
 
 #### Inherited from
 

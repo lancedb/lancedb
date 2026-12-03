@@ -150,6 +150,14 @@ export type {
 } from "./profiling";
 
 export {
+  QueryResult,
+  QueryMetadata,
+  TotalHits,
+  MetadataPendingError,
+  MetadataCancelledError,
+} from "./query_result";
+
+export {
   AutoQuery,
   ExecutableQuery,
   Query,
@@ -189,6 +197,7 @@ export {
 
 export {
   Table,
+  StagedWrite,
   TableDelta,
   TableDeltaReader,
   TableDeltaTransaction,
@@ -282,6 +291,7 @@ export {
   NotAComputedColumnError,
   NotAMaterializedViewError,
   NotSupportedError,
+  UnsupportedMetadataError,
   ObjectStoreError,
   OtherError,
   RetryError,

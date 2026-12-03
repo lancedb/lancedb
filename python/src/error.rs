@@ -26,6 +26,12 @@ impl<T> PythonErrorExt<T> for std::result::Result<T, LanceError> {
         match &self {
             Ok(_) => Ok(self.unwrap()),
             Err(err) => match err {
+                err if err.unsupported_metadata().is_some() => Python::attach(|py| {
+                    let cls = py
+                        .import(intern!(py, "lancedb.exceptions"))?
+                        .getattr(intern!(py, "UnsupportedMetadata"))?;
+                    Err(PyErr::from_value(cls.call1((err.to_string(),))?))
+                }),
                 LanceError::InvalidInput { .. }
                 | LanceError::InvalidTableName { .. }
                 | LanceError::NotAMaterializedView { .. }

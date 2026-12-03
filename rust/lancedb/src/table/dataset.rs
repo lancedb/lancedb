@@ -255,13 +255,22 @@ impl DatasetConsistencyWrapper {
     pub fn ensure_mutable(&self) -> Result<()> {
         let state = self.state.lock()?;
         if state.pinned_version.is_some() {
-            Err(crate::Error::InvalidInput {
-                message: "table cannot be modified when a specific version is checked out"
-                    .to_string(),
-            })
+            Err(read_only_error())
         } else {
             Ok(())
         }
+    }
+
+    /// Capture a writable dataset and its branch together, after applying the
+    /// normal consistency policy. A checkout after this sample cannot retarget it.
+    pub(crate) async fn writable_dataset(&self) -> Result<Arc<Dataset>> {
+        self.ensure_mutable()?;
+        self.get().await?;
+        let state = self.state.lock()?;
+        if state.pinned_version.is_some() {
+            return Err(read_only_error());
+        }
+        Ok(state.dataset.clone())
     }
 
     /// The branch of the visible snapshot, or `None` for `main`.
@@ -491,6 +500,12 @@ async fn validate_branch_identity(
         .into());
     }
     Ok(())
+}
+
+fn read_only_error() -> Error {
+    Error::InvalidInput {
+        message: "table cannot be modified when a specific version is checked out".into(),
+    }
 }
 
 async fn refresh_latest(state: Arc<Mutex<DatasetState>>) -> Result<Arc<Dataset>> {

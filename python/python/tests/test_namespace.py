@@ -1814,6 +1814,30 @@ class TestPushdownOperations:
         assert result.column("id").to_pylist() == [3, 1]
         assert namespace_client.requests == []
 
+    def test_lance_table_row_addresses_use_embedded_scan(self, tmp_path):
+        namespace_client = _NamespaceClient()
+        db = lancedb.connect(tmp_path)
+        table = db.create_table("hist", data=[{"id": 1}])
+        table._namespace_client = namespace_client
+        table._pushdown_operations = {"QueryTable"}
+        table._route_pushdown_to_rust = False
+
+        result = table.search().with_row_address().to_arrow()
+        assert result.to_pylist() == [{"id": 1, "_rowaddr": 0}]
+        assert namespace_client.requests == []
+
+    def test_native_namespace_row_addresses_use_embedded_scan(self, tmp_path):
+        db = lancedb.connect_namespace(
+            "dir",
+            {"root": str(tmp_path)},
+            namespace_client_pushdown_operations=["QueryTable"],
+        )
+        table = db.create_table("hist", data=[{"id": 1}])
+
+        assert table._route_pushdown_to_rust
+        result = table.search().with_row_address().to_arrow()
+        assert result.to_pylist() == [{"id": 1, "_rowaddr": 0}]
+
 
 @pytest.mark.asyncio
 class TestAsyncPushdownOperations:
@@ -1917,6 +1941,18 @@ class TestAsyncPushdownOperations:
         assert pa.Table.from_batches(batches).column("id").to_pylist() == [3, 1]
         assert namespace_client.requests == []
 
+    async def test_async_table_row_addresses_use_embedded_scan(self, tmp_path):
+        namespace_client = _NamespaceClient()
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.create_table("hist", data=[{"id": 1}])
+        table._namespace_client = namespace_client
+        table._pushdown_operations = {"QueryTable"}
+        table._route_pushdown_to_rust = False
+
+        result = await table._execute_arrow(Query(with_row_address=True))
+        assert result.to_pylist() == [{"id": 1, "_rowaddr": 0}]
+        assert namespace_client.requests == []
+
     @pytest.mark.parametrize(
         "query_kwargs",
         [
@@ -2004,6 +2040,53 @@ class AttributeAccessNamespace(LanceNamespace):
         # Optional field omitted by the Rust side; must read as None.
         assert request.load_detailed_metadata is None
         return self._inner.describe_table(request)
+
+
+def test_query_result_uses_custom_namespace_route(tmp_path):
+    from lancedb.exceptions import UnsupportedMetadata
+
+    lancedb.connect(tmp_path).create_table("t", data=[{"id": 1, "text": "dog"}])
+
+    class QueryNamespace(LanceNamespace):
+        def __init__(self):
+            self.requests = []
+
+        def namespace_id(self):
+            return f"query-result:{tmp_path}"
+
+        def describe_table(self, request):
+            assert request.id == ["t"]
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+        def query_table(self, request):
+            self.requests.append(request)
+            if request.full_text_query is not None:
+                return _ipc_file(pa.table({"id": [1]}).slice(0, request.k))
+            assert request.columns.column_aliases == {"next_id": "id + 1"}
+            return _ipc_file(pa.table({"next_id": [2]}))
+
+    namespace = QueryNamespace()
+    db = LanceNamespaceDBConnection(
+        namespace, namespace_client_pushdown_operations=["QueryTable"]
+    )
+    table = db.open_table("t")
+    query = table.search().select({"next_id": "id + 1"})
+    expected = query.to_batches().read_all()
+    with query.to_result() as result:
+        assert pa.Table.from_batches(list(result)).equals(expected)
+        assert result.metadata().total_hits is None
+    assert expected.to_pylist() == [{"next_id": 2}]
+    assert len(namespace.requests) == 2
+    assert namespace.requests[0] == namespace.requests[1]
+
+    empty = table.search("dog", query_type="fts").limit(0)
+    with empty.to_result() as result:
+        assert sum(batch.num_rows for batch in result) == 0
+    assert namespace.requests[-1].k == 0
+    for builder in (query, empty):
+        with pytest.raises(UnsupportedMetadata):
+            builder.to_result(track_total_hits=True)
+    assert len(namespace.requests) == 3
 
 
 def test_python_namespace_attribute_access(tmp_path):

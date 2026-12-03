@@ -2751,13 +2751,17 @@ class StreamingDataset(IterableDataset):
         subset merging step, because each split's exact state is only known to
         whichever iterator owned that split.
 
+        Examples
+        --------
         For example, checkpointing 8 ranks and resuming on 4 (the same
-        pattern applies when growing, e.g. 4 ranks resuming on 8)::
+        pattern applies when growing, e.g. 4 ranks resuming on 8):
 
-            states = [ds.state_dict() for ds in previous_run_datasets]  # 8
-            merged = StreamingDataset.merge_state_dicts(states)
-            for ds in resumed_datasets:  # now only 4 ranks
-                ds.load_state_dict(merged)  # same dict on every rank
+        ```python
+        states = [ds.state_dict() for ds in previous_run_datasets]  # 8
+        merged = StreamingDataset.merge_state_dicts(states)
+        for ds in resumed_datasets:  # now only 4 ranks
+            ds.load_state_dict(merged)  # same dict on every rank
+        ```
 
         The rank count on either side never affects the merge itself, since
         ``merge_state_dicts`` only cares about the list of states it is

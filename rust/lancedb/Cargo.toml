@@ -1,6 +1,6 @@
 [package]
 name = "lancedb"
-version = "0.43.0-beta.0"
+version = "0.43.0-beta.1"
 edition.workspace = true
 description = "LanceDB: A serverless, low-latency vector database for AI applications"
 license.workspace = true
@@ -23,7 +23,7 @@ arrow-ord = { workspace = true }
 arrow-cast = { workspace = true }
 arrow-ipc.workspace = true
 arrow-flight = { workspace = true, optional = true }
-prost = { workspace = true, optional = true }
+prost = { workspace = true }
 chrono = { workspace = true }
 datafusion-catalog.workspace = true
 datafusion-common.workspace = true
@@ -178,7 +178,6 @@ huggingface = [
 dynamodb = ["lance/dynamodb", "aws"]
 remote = [
     "dep:arrow-flight",
-    "dep:prost",
     "dep:reqwest",
     "dep:http",
     "dep:hyper",

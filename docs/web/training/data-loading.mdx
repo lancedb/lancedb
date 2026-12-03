@@ -155,6 +155,10 @@ ds = StreamingDataset(
 ```
 </CodeGroup>
 
+If you already have a sampler that produces batches of offsets, you can
+[group several training batches into one take](/curation/selective-sampling#group-training-batches)
+against a fixed table version.
+
 ## Transforming {#transforming}
 
 Many model training workloads require performing a transformation to the data after it is loaded from object storage and before it is passed to the GPU. For example, we may need to decode images, tokenize text, or normalize vectors. A transformation function can be provided using the `transform` parameter.

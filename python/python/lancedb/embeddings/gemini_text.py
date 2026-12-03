@@ -128,8 +128,16 @@ class GeminiText(TextEmbeddingFunction):
 
         task_type = kwargs.get("task_type")
 
+        # Gemini can't embed a null or empty text, so those rows get no embedding
+        texts = list(texts)
+        valid_indices = [
+            idx
+            for idx, text in enumerate(texts)
+            if not (text is None or (isinstance(text, (str, bytes)) and not text))
+        ]
+
         # Build content objects for embed_content
-        contents = [{"parts": [{"text": text}]} for text in texts]
+        contents = [{"parts": [{"text": texts[idx]}]} for idx in valid_indices]
 
         # Build config
         config_kwargs = {"output_dimensionality": self.ndims()}
@@ -158,7 +166,15 @@ class GeminiText(TextEmbeddingFunction):
         ):
             embeddings = [self._l2_normalize(e) for e in embeddings]
 
-        return embeddings
+        if len(embeddings) != len(valid_indices):
+            raise ValueError(
+                f"Gemini returned {len(embeddings)} embeddings for "
+                f"{len(valid_indices)} texts"
+            )
+        results: List[Union[np.ndarray, None]] = [None] * len(texts)
+        for idx, embedding in zip(valid_indices, embeddings):
+            results[idx] = embedding
+        return results
 
     @staticmethod
     def _l2_normalize(vector: np.ndarray) -> np.ndarray:

@@ -14,6 +14,7 @@ import {
     PyFtsIncrementalIndex,
 } from '/snippets/search.mdx'
 import { PyFtsBooleanQueries } from '/snippets/doc_function_examples.mdx'
+import { TsFtsPrefiltering } from '/snippets/full_text_search.mdx'
 
 import { PyTextSearch, TsTextSearchBody, TsTextSearchTail } from '/snippets/search_examples.mdx';
 import { RsExampleBody as RsTextSearchBody, RsExampleTail as RsTextSearchTail } from '/snippets/search_text_search.mdx';
@@ -367,11 +368,15 @@ table.create_fts_index(
 
 ### Filtering Options {#filtering-options}
 
-Use `where(...)` to restrict text results to rows that match a predicate.
-Prefiltering applies the restriction before retrieval; postfiltering removes
-nonmatching candidates afterward and can leave fewer results.
- 
-With pre-filtering:
+Prefiltering restricts eligible rows before the search selects candidates.
+Postfiltering removes nonmatching candidates after retrieval and can return
+fewer results than requested.
+
+With TypeScript full-text-only queries, `where(...)` applies the filter before
+retrieval. The TypeScript example below uses the `db` connection from the setup
+above to create an indexed table with a `category` column.
+
+#### Prefiltering
 
 <CodeGroup>
 
@@ -379,15 +384,9 @@ With pre-filtering:
 {PyFtsPrefiltering}
 </CodeBlock>
 
-```typescript TypeScript icon="square-js"
-await tbl
-.search("puppy")
-.select(["id", "doc"])
-.limit(10)
-.where("meta='foo'")
-.prefilter(true)
-.toArray();
-```
+<CodeBlock filename="TypeScript" language="typescript" icon="square-js">
+{TsFtsPrefiltering}
+</CodeBlock>
 
 ```rust Rust icon="Rust"
 table
@@ -401,22 +400,16 @@ table
 ```
 </CodeGroup>
 
-With post-filtering:
+#### Postfiltering
+
+TypeScript supports `VectorQuery.postfilter()` for vector and hybrid searches.
+On a hybrid query, it filters candidates from both the vector and full-text
+searches before reranking. See [hybrid search](/search/hybrid-search#prefilter-vs-postfilter).
 
 <CodeGroup>
 <CodeBlock filename="Python" language="python" icon="python">
 {PyFtsPostfiltering}
 </CodeBlock>
-
-```typescript TypeScript icon="square-js"
-await tbl
-.search("apple")
-.select(["id", "doc"])
-.limit(10)
-.where("meta='foo'")
-.prefilter(false)
-.toArray();
-```
 
 ```rust Rust icon="Rust"
 table
@@ -828,6 +821,9 @@ operator a row matches when every term appears in at least one of the columns.
 The query below finds `car` in `text` and `merrily` in `text2`, returning rows 1
 and 3. The same query with `MultiMatchQuery` returns no rows, because neither
 column contains both words on its own.
+
+On LanceDB Enterprise, combined-fields queries require server version 0.3.0 or
+later, including when nested in a Boolean or boost query.
 
 Every column must use the same tokenizer configuration. The two indexes in this
 example are built with the same `FTS` settings. Boosts work as they do for

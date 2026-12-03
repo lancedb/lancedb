@@ -19,7 +19,7 @@ use crate::{
     Error, Result,
     arrow::{SendableRecordBatchStream, SimpleRecordBatchStream},
     dataloader::permutation::{
-        shuffle::{Shuffler, ShufflerConfig},
+        shuffle::{PERMUTATION_SHUFFLE_RUN_ROWS, Shuffler, ShufflerConfig},
         timing::StageTimer,
         util::{TemporaryDirectory, non_crypto_rng},
     },
@@ -541,7 +541,7 @@ impl Splitter {
             let shuffler = Shuffler::new(ShufflerConfig {
                 seed: *seed,
                 // Only row IDs are shuffled here, so a larger file size is practical.
-                max_rows_per_file: 10 * 1024 * 1024,
+                max_rows_per_file: PERMUTATION_SHUFFLE_RUN_ROWS,
                 temp_dir: self.temp_dir.clone(),
                 clump_size: *clump_size,
             });

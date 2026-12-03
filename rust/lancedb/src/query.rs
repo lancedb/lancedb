@@ -56,6 +56,13 @@ use crate::{
 };
 
 mod hybrid;
+mod metadata;
+#[doc(hidden)]
+pub mod metadata_reader;
+pub use lance::dataset::scanner::{
+    HitRelation, MetadataRequest, QueryMetadata, TotalHits, TrackTotalHits,
+};
+pub use metadata::{MetadataAccessError, MetadataHandle, QueryResult, UnsupportedMetadata};
 pub(crate) mod wal_fusion; // WAL-PK-FUSION: delete with the module.
 
 pub(crate) const DEFAULT_TOP_K: usize = 10;
@@ -703,7 +710,7 @@ pub struct QueryExecutionOptions {
     /// and so the performance penalty of reading smaller batches
     /// is typically very small.
     ///
-    /// By default, this is 1024
+    /// The default value is 1024. Zero leaves the batch size to the engine.
     pub max_batch_length: u32,
     /// Max duration to wait for the query to execute before timing out.
     ///
@@ -717,6 +724,9 @@ pub struct QueryExecutionOptions {
     /// This only affects remote distributed query plans. Local query execution
     /// ignores this option.
     pub analyze_plan_distributed_metrics: AnalyzePlanDistributedMetrics,
+    // An omitted batch length keeps the server's batch sizes for Enterprise
+    // queries. Embedded queries and takes still use the numeric default.
+    pub(crate) use_server_batch_length: bool,
 }
 
 impl Default for QueryExecutionOptions {
@@ -725,11 +735,20 @@ impl Default for QueryExecutionOptions {
             max_batch_length: 1024,
             timeout: None,
             analyze_plan_distributed_metrics: AnalyzePlanDistributedMetrics::Aggregate,
+            use_server_batch_length: false,
         }
     }
 }
 
 impl QueryExecutionOptions {
+    /// Preserve the execution path's default when the caller omits a batch length.
+    #[doc(hidden)]
+    pub fn with_optional_max_batch_length(mut self, max_batch_length: Option<u32>) -> Self {
+        self.use_server_batch_length = max_batch_length.is_none();
+        self.max_batch_length = max_batch_length.unwrap_or(Self::default().max_batch_length);
+        self
+    }
+
     fn without_output_batch_length_limit(&self) -> Self {
         let mut options = self.clone();
         options.max_batch_length = 0;
@@ -775,11 +794,15 @@ pub trait ExecutableQuery {
         options: QueryExecutionOptions,
     ) -> impl Future<Output = Result<Arc<dyn ExecutionPlan>>> + Send;
 
-    /// Execute the query with default options and return results
+    /// Execute the query with default options and return results.
     ///
-    /// See [`ExecutableQuery::execute_with_options`] for more details.
+    /// Embedded queries and takes use the default maximum batch length.
+    /// To cap batches from an Enterprise query response, pass a positive
+    /// `max_batch_length` to [`ExecutableQuery::execute_with_options`].
     fn execute(&self) -> impl Future<Output = Result<SendableRecordBatchStream>> + Send {
-        self.execute_with_options(QueryExecutionOptions::default())
+        self.execute_with_options(
+            QueryExecutionOptions::default().with_optional_max_batch_length(None),
+        )
     }
 
     /// Execute the query and return results
@@ -814,6 +837,38 @@ pub trait ExecutableQuery {
         &self,
         options: QueryExecutionOptions,
     ) -> impl Future<Output = Result<SendableRecordBatchStream>> + Send;
+
+    /// Open a streaming result and publish the requested metadata at successful EOF.
+    ///
+    /// Exact and bounded counts refer to visible matching rows before pagination.
+    /// Unsupported queries fail at execution creation. The default implementation
+    /// supports an empty request by executing the ordinary query once.
+    ///
+    /// ```
+    /// # use lancedb::query::{ExecutableQuery, MetadataRequest, TrackTotalHits};
+    /// # async fn example(table: &lancedb::Table) -> lancedb::Result<()> {
+    /// let fields = MetadataRequest::new().track_total_hits(TrackTotalHits::Exact);
+    /// let result = table.query().execute_with_metadata(Default::default(), fields).await?;
+    /// let total = result.finish().await?.total_hits.unwrap();
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn execute_with_metadata(
+        &self,
+        options: QueryExecutionOptions,
+        fields: MetadataRequest,
+    ) -> impl Future<Output = Result<QueryResult>> + Send {
+        let stream =
+            (fields.total_hits == TrackTotalHits::Off).then(|| self.execute_with_options(options));
+        async move {
+            let stream = stream
+                .ok_or_else(|| {
+                    Error::metadata_unsupported("this query does not support total_hits")
+                })?
+                .await?;
+            Ok(QueryResult::from_batches(stream))
+        }
+    }
 
     /// Explain the plan for a query
     ///
@@ -959,6 +1014,8 @@ pub struct QueryRequest {
     /// By default, this is false.
     pub with_row_id: bool,
 
+    pub(crate) with_row_address: bool,
+
     /// If set to false, the filter will be applied after the vector search.
     pub prefilter: bool,
 
@@ -1029,6 +1086,7 @@ impl Default for QueryRequest {
             select: Select::All,
             fast_search: false,
             with_row_id: false,
+            with_row_address: false,
             prefilter: true,
             reranker: None,
             norm: None,
@@ -1188,6 +1246,13 @@ impl Query {
         self
     }
 
+    /// Include the physical row address in Embedded base-table scans.
+    #[doc(hidden)]
+    pub fn with_row_address(mut self, enabled: bool) -> Self {
+        self.request.with_row_address = enabled;
+        self
+    }
+
     /// Find the nearest vectors to the given query vector.
     ///
     /// This converts the query from a plain query to a vector query.
@@ -1308,6 +1373,23 @@ impl ExecutableQuery for Query {
             Some(rerank) => rerank.output_schema(&input).await,
             None => Ok(input),
         }
+    }
+
+    async fn execute_with_metadata(
+        &self,
+        options: QueryExecutionOptions,
+        fields: MetadataRequest,
+    ) -> Result<QueryResult> {
+        if fields.total_hits == TrackTotalHits::Off {
+            return Ok(QueryResult::from_batches(
+                self.execute_with_options(options).await?,
+            ));
+        }
+        let table = self
+            .parent
+            .as_native()
+            .ok_or_else(|| Error::metadata_unsupported("this table does not support total_hits"))?;
+        crate::table::query::execute_with_metadata(table, &self.request, options, fields).await
     }
 
     async fn explain_plan(&self, verbose: bool) -> Result<String> {
@@ -3685,7 +3767,9 @@ mod tests {
             .base_table()
             .merge_insert(
                 merge,
-                Box::new(RecordBatchIterator::new(vec![Ok(source)], schema.clone())),
+                Box::new(crate::data::scannable::RecordBatchReaderScannable::new(
+                    Box::new(RecordBatchIterator::new(vec![Ok(source)], schema.clone())),
+                )),
             )
             .await
             .unwrap();
@@ -3938,6 +4022,155 @@ mod tests {
             assert!(batch.num_rows() <= max_batch_length);
         }
         assert!(saw_batch);
+    }
+
+    #[tokio::test]
+    async fn metadata_pinned_stream_and_pagination() -> Result<()> {
+        let ids = vec![Some(1), Some(2), None, Some(3), Some(2)];
+        let expected = ids.iter().filter(|id| id.is_some_and(|i| i >= 2)).count();
+        let batch = RecordBatch::try_from_iter([("id", Arc::new(Int32Array::from(ids)) as _)])?;
+        let conn = connect("memory://sdk_query_result").execute().await?;
+        let table = conn.create_table("counts", batch.clone()).execute().await?;
+        let query = table
+            .query()
+            .only_if("id >= 2")
+            .offset(1)
+            .limit(1)
+            .with_row_address(true);
+        let exact = MetadataRequest::new().track_total_hits(TrackTotalHits::Exact);
+        let mut page = query
+            .execute_with_metadata(Default::default(), exact)
+            .await?;
+        let handle = page.metadata_handle();
+        assert!(matches!(
+            handle.metadata(),
+            Err(MetadataAccessError::Pending)
+        ));
+        table.add(batch).execute().await?;
+        let first = page.try_next().await?.unwrap();
+        assert_eq!(first.num_rows(), 1);
+        let addresses = first["_rowaddr"]
+            .as_any()
+            .downcast_ref::<arrow_array::UInt64Array>()
+            .unwrap();
+        assert_eq!(addresses.value(0), 3);
+        assert!(matches!(
+            handle.metadata(),
+            Err(MetadataAccessError::Pending)
+        ));
+        assert!(page.try_next().await?.is_none());
+        let hits = handle.metadata().unwrap().total_hits.as_ref().unwrap();
+        assert_eq!(
+            (hits.value, hits.relation),
+            (expected as u64, HitRelation::Exact)
+        );
+        let subsequent = query
+            .execute_with_metadata(Default::default(), exact)
+            .await?
+            .finish()
+            .await?;
+        assert_eq!(subsequent.total_hits.unwrap().value, (expected * 2) as u64);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn metadata_cap_boundaries() -> Result<()> {
+        let batch =
+            RecordBatch::try_from_iter([("id", Arc::new(Int32Array::from(vec![1, 2, 3])) as _)])?;
+        let conn = connect("memory://sdk_cap_boundaries").execute().await?;
+        let table = conn.create_table("counts", batch).execute().await?;
+        for (cap, value, relation) in [
+            (2, 2, HitRelation::GreaterThanOrEqual),
+            (3, 3, HitRelation::GreaterThanOrEqual),
+            (4, 3, HitRelation::Exact),
+            (u64::MAX, 3, HitRelation::Exact),
+        ] {
+            let request = MetadataRequest::new().track_total_hits(TrackTotalHits::UpTo(
+                std::num::NonZeroU64::new(cap).unwrap(),
+            ));
+            let hits = table
+                .query()
+                .limit(1)
+                .execute_with_metadata(Default::default(), request)
+                .await?
+                .finish()
+                .await?
+                .total_hits
+                .unwrap();
+            assert_eq!((hits.value, hits.relation), (value, relation));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn metadata_cancellation_deadline_and_off() -> Result<()> {
+        let tmp = tempdir().unwrap();
+        let table = make_test_table(&tmp).await;
+        let fields = MetadataRequest::new().track_total_hits(TrackTotalHits::Exact);
+        let query = table.query().limit(1);
+        let mut first = query
+            .execute_with_metadata(Default::default(), fields)
+            .await?;
+        let handle = first.metadata_handle();
+        assert!(first.try_next().await?.is_some());
+        drop(first);
+        assert!(matches!(
+            handle.metadata(),
+            Err(MetadataAccessError::Cancelled)
+        ));
+
+        let mut expired = query
+            .execute_with_metadata(
+                QueryExecutionOptions {
+                    timeout: Some(Duration::ZERO),
+                    ..Default::default()
+                },
+                fields,
+            )
+            .await?;
+        assert!(matches!(
+            expired.try_next().await,
+            Err(Error::Timeout { .. })
+        ));
+        expired.close();
+        assert!(
+            matches!(expired.metadata(), Err(MetadataAccessError::Failed(err)) if matches!(err.as_ref(), Error::Timeout { .. }))
+        );
+
+        let ordinary = query
+            .execute_with_metadata(Default::default(), MetadataRequest::new())
+            .await?
+            .finish()
+            .await?;
+        assert!(ordinary.total_hits.is_none());
+        let vector = table.query().nearest_to(&[0.1; 4])?;
+        assert!(matches!(
+            vector
+                .execute_with_metadata(Default::default(), fields)
+                .await,
+            Err(err) if err.unsupported_metadata().is_some()
+        ));
+        Ok(())
+    }
+
+    #[cfg(feature = "remote")]
+    #[tokio::test]
+    async fn metadata_enterprise_rejects_before_sending() {
+        let table = crate::remote::table::RemoteTable::new_mock(
+            "counts".into(),
+            |_| -> http::Response<Vec<u8>> {
+                panic!("unexpected request for unsupported metadata")
+            },
+            None,
+        );
+        let request = MetadataRequest::new().track_total_hits(TrackTotalHits::Exact);
+        let query = Query::new(Arc::new(table));
+        assert!(matches!(
+            query
+                .execute_with_metadata(Default::default(), request)
+                .await,
+            Err(err) if err.unsupported_metadata().is_some()
+        ));
     }
 
     #[tokio::test]
