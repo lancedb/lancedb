@@ -7881,17 +7881,25 @@ def test_merge_insert_scannable_sources(tmp_path):
     table.merge_insert(
         "id"
     ).when_matched_update_all().when_not_matched_insert_all().execute(gen())
-    # 7. Pandas DataFrame (preserves num_rows and rescannable on non-blob tables)
-    import pandas as pd
-    from lancedb.scannable import to_scannable
+    expected_ids = list(range(1, 8))
 
-    df = pd.DataFrame({"id": [8], "val": [80]})
-    df_scannable = to_scannable(df)
-    assert df_scannable.num_rows == 1
-    assert df_scannable.rescannable is True
-    table.merge_insert(
-        "id"
-    ).when_matched_update_all().when_not_matched_insert_all().execute(df)
+    # 7. Pandas DataFrame (if installed; preserves num_rows and rescannable on non-blob tables)
+    try:
+        import pandas as pd
+    except ImportError:
+        pd = None
+    if pd is not None:
+        from lancedb.scannable import to_scannable
+
+        df = pd.DataFrame({"id": [8], "val": [80]})
+        df_scannable = to_scannable(df)
+        assert df_scannable.num_rows == 1
+        assert df_scannable.rescannable is True
+        table.merge_insert(
+            "id"
+        ).when_matched_update_all().when_not_matched_insert_all().execute(df)
+        expected_ids.append(8)
+
     # 8. Polars DataFrame (if installed)
     try:
         import polars as pl
@@ -7903,9 +7911,7 @@ def test_merge_insert_scannable_sources(tmp_path):
         ).when_matched_update_all().when_not_matched_insert_all().execute(
             pl.DataFrame({"id": [9], "val": [90]})
         )
-        expected_ids = list(range(1, 10))
-    else:
-        expected_ids = list(range(1, 9))
+        expected_ids.append(9)
 
     actual_ids = sorted(row["id"] for row in table.to_arrow().to_pylist())
     assert actual_ids == expected_ids
@@ -8038,7 +8044,11 @@ def test_merge_insert_generates_embeddings_and_preserves_rescannable(
 def test_merge_insert_validates_bad_vectors_on_schema_matching_scannable(
     mem_db: DBConnection,
 ):
-    import pandas as pd
+    try:
+        import pandas as pd
+    except ImportError:
+        pd = None
+
     from lancedb.scannable import to_scannable
     from lancedb.table import _normalize_merge_scannable
 
@@ -8101,10 +8111,12 @@ def test_merge_insert_validates_bad_vectors_on_schema_matching_scannable(
     assert table.to_arrow().to_pylist() == [{"id": 1, "vector": [1.0, 2.0]}]
 
     # 3. Pandas DataFrame rejects invalid vectors without partial commit
-    df_bad = pd.DataFrame({"id": [1], "vector": [[float("nan"), 4.0]]})
-    with pytest.raises((ValueError, RuntimeError), match="NaNs or null values"):
-        table.merge_insert("id").when_matched_update_all().execute(df_bad)
-    assert table.to_arrow().to_pylist() == [{"id": 1, "vector": [1.0, 2.0]}]
+    if pd is not None:
+        df_bad = pd.DataFrame({"id": [1], "vector": [[float("nan"), 4.0]]})
+        with pytest.raises((ValueError, RuntimeError), match="NaNs or null values"):
+            table.merge_insert("id").when_matched_update_all().execute(df_bad)
+
+        assert table.to_arrow().to_pylist() == [{"id": 1, "vector": [1.0, 2.0]}]
 
     # 4. on_bad_vectors="fill" preserves num_rows/rescannable and fills bad components
     fill_wrapped = _normalize_merge_scannable(
