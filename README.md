@@ -17,6 +17,12 @@
 
 **LanceDB is the data platform for multimodal AI.** Curate, transform, train on and search your data, all in one table. Built on the open [Lance format](https://lance.org), it runs from a laptop to petabytes.
 
+Store images, video, audio, text and embeddings next to their metadata, in versioned tables. Add feature columns without rewriting the data, stream shuffled batches into PyTorch, and run vector, full-text and hybrid search with SQL filters, all on the same table.
+
+The core is written in Rust, with SDKs for Python, TypeScript and Rust. [LanceDB Embedded](https://docs.lancedb.com/basics/lancedb-embedded) is open source and runs inside your application, like SQLite, with your data on local disk or in object storage. LanceDB Enterprise adds distributed indexing, search and jobs, SQL, computed columns and near-duplicate detection at production scale. See [Embedded vs Enterprise](https://docs.lancedb.com/basics/embedded-vs-enterprise).
+
+For questions, join us on [Discord](https://discord.gg/zMM32dvNtd). For bugs and feature requests, open a [GitHub issue](https://github.com/lancedb/lancedb/issues). LanceDB is open source under the [Apache 2.0](./LICENSE) license.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/src/assets/readme/pipeline-dark.svg">
   <img alt="Your data (images, video, audio, text, embeddings) flows through four stages: Curate, Transform, Train and Search. All four run on one LanceDB table, stored in the open Lance format on local disk or object storage." src="docs/src/assets/readme/pipeline-light.svg" width="100%">
@@ -61,8 +67,6 @@ hits = tbl.search(query_embedding).where("aspect_ratio > 1.5").limit(10).to_pand
 | **Train** | Stream shuffled, split batches straight into PyTorch with `StreamingDataset` and `Permutation`. | [Training →](https://docs.lancedb.com/training/data-loading) |
 | **Search** | Vector, full-text and hybrid search with SQL filters, over billions of rows. | [Search →](https://docs.lancedb.com/search/vector-search) |
 
-Store images, video, audio, text and embeddings next to their metadata, in the same table.
-
 ## Already have a Lance dataset?
 
 Every Lance dataset is already a LanceDB table:
@@ -81,25 +85,18 @@ tbl = db.open_table("frames")   # opens /data/frames.lance
 
 [Lance](https://lance.org) is the open, columnar file format. `lancedb` is the data platform built on it: use it to curate, transform, train on and search your data. `pylance` (`import lance`) is the format's own low-level library. Both read and write the same files.
 
-## Embedded and Enterprise
-
-- **LanceDB Embedded** is open source (Apache 2.0) and runs inside your application process. Your data lives on local disk or in object storage.
-- **LanceDB Enterprise** adds distributed indexing, search and jobs, SQL, computed columns and near-duplicate detection at production scale.
-
-See [Embedded vs Enterprise](https://docs.lancedb.com/basics/embedded-vs-enterprise).
-
 ## Integrations
 
 PyTorch · Pandas · Polars · DuckDB · Apache Arrow · [LeRobot](https://docs.lancedb.com/integrations/lerobotdataset) · [FiftyOne](https://docs.lancedb.com/integrations/data/voxel51) · dlt · [LangChain](https://docs.lancedb.com/integrations/ai/langchain) · [LlamaIndex](https://docs.lancedb.com/integrations/ai/llamaIndex) and more in the [integrations docs](https://docs.lancedb.com/integrations).
 
 ## SDKs
 
-| Interface | Documentation |
-|-----------|---------------|
-| Python SDK | https://lancedb.github.io/lancedb/python/python/ |
-| Typescript SDK | https://lancedb.github.io/lancedb/js/globals/ |
-| Rust SDK | https://docs.rs/lancedb/latest/lancedb/index.html |
-| REST API | https://docs.lancedb.com/api-reference/rest |
+| Language | Install | Reference |
+|---|---|---|
+| Python | `pip install lancedb` | [Python SDK](https://lancedb.github.io/lancedb/python/python/) |
+| TypeScript | `npm i @lancedb/lancedb` | [TypeScript SDK](https://lancedb.github.io/lancedb/js/globals/) |
+| Rust | `cargo add lancedb` | [docs.rs](https://docs.rs/lancedb/latest/lancedb/) |
+| REST | n/a | [REST API](https://docs.lancedb.com/api-reference/rest) |
 
 ## **Star LanceDB to get updates!**
 
