@@ -6,12 +6,14 @@ from __future__ import annotations
 import asyncio
 import inspect
 import math
+import sys
 from abc import ABC, abstractmethod
-from collections.abc import Iterable as AbcIterable
+from collections.abc import Iterable as AbcIterable, Sequence as AbcSequence
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 from datetime import timedelta
 from enum import Enum
+from itertools import islice
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -301,14 +303,220 @@ def _reject_unsupported_numpy_dtype(vec: np.ndarray) -> None:
 
 def _numpy_to_float32(vec: np.ndarray) -> np.ndarray:
     try:
-        return vec.astype(np.float32)
+        return vec.astype(np.float32, order="C", subok=False)
     except (TypeError, ValueError) as e:
         raise ValueError(
             f"Failed to convert query vector with dtype {vec.dtype} to float32: {e}"
         ) from e
 
 
-def _1d_vector_to_arrow(vec: Any) -> pa.Array:
+def _is_zero_copy_arrow_numpy_dtype(dtype: np.dtype) -> bool:
+    return dtype.kind in ("f", "i", "u") and dtype.isnative
+
+
+def _has_external_array_protocol(vec: Any) -> bool:
+    return (
+        hasattr(vec, "__array__")
+        or hasattr(vec, "__array_interface__")
+        or hasattr(vec, "__arrow_array__")
+        or hasattr(vec, "__arrow_c_array__")
+        or hasattr(vec, "__arrow_c_device_array__")
+    )
+
+
+def _is_writable_numpy(vec: np.ndarray) -> bool:
+    if vec.flags.writeable:  # spellchecker:disable-line
+        return True
+    cur: Any = vec.base
+    if cur is None:
+        return False
+    # Track ids without pinning ephemeral views; an id() reuse fails closed.
+    seen: set[int] = {id(vec)}
+    while cur is not None:
+        obj_id = id(cur)
+        if obj_id in seen:
+            return True
+        seen.add(obj_id)
+        if isinstance(cur, np.ndarray):
+            if cur.flags.writeable:  # spellchecker:disable-line
+                return True
+            cur = cur.base
+            continue
+        if isinstance(cur, memoryview):
+            try:
+                if not cur.readonly:
+                    return True
+                cur = cur.obj
+            except ValueError:
+                return True
+            continue
+        if isinstance(cur, (bytes, pa.Array, pa.ChunkedArray)):
+            return False
+        if isinstance(cur, bytearray):
+            return True
+        try:
+            with memoryview(cur) as mv:
+                if not mv.readonly:
+                    return True
+                next_obj = mv.obj
+        except (TypeError, ValueError, BufferError):
+            return True
+        if next_obj is None or next_obj is cur:
+            return False
+        cur = next_obj
+    return False
+
+
+def _snapshot_numpy_array(vec: np.ndarray) -> np.ndarray:
+    copied = np.array(vec, copy=True, order="C")
+    copied.setflags(write=False)
+    return copied
+
+
+def _snapshot_external_arrow_array(arr: pa.Array) -> pa.Array:
+    if _is_nested_arrow_type(arr.type):
+        return arr
+    if isinstance(arr, pa.ExtensionArray):
+        base = arr.storage
+        if base.null_count == 0 and (
+            pa.types.is_floating(base.type) or pa.types.is_integer(base.type)
+        ):
+            try:
+                copied = _snapshot_numpy_array(base.to_numpy(zero_copy_only=True))
+            except pa.ArrowInvalid:
+                copied = np.ascontiguousarray(base.to_numpy(zero_copy_only=False))
+                copied.setflags(write=False)
+            return pa.ExtensionArray.from_storage(arr.type, pa.array(copied))
+        return arr
+    if arr.null_count == 0 and (
+        pa.types.is_floating(arr.type) or pa.types.is_integer(arr.type)
+    ):
+        try:
+            copied = _snapshot_numpy_array(arr.to_numpy(zero_copy_only=True))
+        except pa.ArrowInvalid:
+            copied = np.ascontiguousarray(arr.to_numpy(zero_copy_only=False))
+            copied.setflags(write=False)
+        return pa.array(copied)
+    return arr
+
+
+def _snapshot_lazy_vector(
+    vec: Any,
+    *,
+    _depth: int = 0,
+    _snapshot_top_level_external: bool = False,
+) -> Any:
+    """Snapshot mutable vector inputs without eager validation."""
+    if _depth >= 2:
+        return vec
+    if isinstance(vec, np.ndarray):
+        if (
+            vec.dtype == object
+            and vec.ndim == 1
+            and vec.size > 0
+            and isinstance(vec[0], _NESTED_VECTOR_ELEMENT_TYPES)
+        ):
+            copied_obj = np.empty(len(vec), dtype=object)
+            for i, item in enumerate(vec):
+                copied_obj[i] = _snapshot_lazy_vector(item, _depth=_depth + 1)
+            copied_obj.setflags(write=False)
+            return copied_obj
+        if (
+            (vec.ndim == 1 or (_depth == 0 and vec.ndim == 2))
+            and vec.size > 0
+            and vec.dtype.fields is None
+            and vec.dtype.type is not np.void
+            and vec.dtype.kind != "c"
+            and _is_writable_numpy(vec)
+        ):
+            return _snapshot_numpy_array(vec)
+        return vec
+    if isinstance(vec, list):
+        if not vec:
+            return []
+        if isinstance(vec[0], _NESTED_VECTOR_ELEMENT_TYPES):
+            return [_snapshot_lazy_vector(item, _depth=_depth + 1) for item in vec]
+        return list(vec)
+    if isinstance(vec, tuple):
+        if vec and isinstance(vec[0], _NESTED_VECTOR_ELEMENT_TYPES):
+            return tuple(_snapshot_lazy_vector(item, _depth=_depth + 1) for item in vec)
+        return vec
+    if (_depth == 1 or _snapshot_top_level_external) and not isinstance(
+        vec,
+        (
+            int,
+            float,
+            bool,
+            complex,
+            type(None),
+            np.generic,
+            str,
+            bytes,
+            bytearray,
+            dict,
+            pa.Array,
+            pa.ChunkedArray,
+        ),
+    ):
+        pil_image_cls = getattr(sys.modules.get("PIL.Image"), "Image", None)
+        if pil_image_cls is not None and isinstance(vec, pil_image_cls):
+            return vec
+        if _has_external_array_protocol(vec):
+            try:
+                arr = pa.array(vec)
+            except Exception:
+                return vec
+            if not _is_nested_arrow_type(arr.type):
+                base = arr.storage if isinstance(arr, pa.ExtensionArray) else arr
+                if len(base) > 0 and (
+                    pa.types.is_floating(base.type)
+                    or pa.types.is_integer(base.type)
+                    or _needs_float32_cast(base.type)
+                ):
+                    return (
+                        _snapshot_external_arrow_array(arr)
+                        if base.null_count == 0
+                        else arr
+                    )
+            return vec
+        mmap_cls = getattr(sys.modules.get("mmap"), "mmap", None)
+        if isinstance(vec, AbcIterable) and (
+            mmap_cls is None or not isinstance(vec, mmap_cls)
+        ):
+            buf: Any = vec
+            try:
+                with memoryview(buf):
+                    arr_np = np.asarray(vec)
+            except (TypeError, ValueError, BufferError):
+                arr_np = None
+            if arr_np is not None:
+                if (
+                    arr_np.ndim == 1
+                    and arr_np.size > 0
+                    and arr_np.dtype.kind in ("f", "i", "u", "b")
+                ):
+                    return _snapshot_numpy_array(arr_np)
+                return vec
+        if isinstance(vec, memoryview):
+            return vec
+        if isinstance(vec, AbcSequence):
+            if _depth == 0 and (
+                not vec
+                or isinstance(vec[0], _NESTED_VECTOR_ELEMENT_TYPES)
+                or (
+                    vec[0] is None
+                    and any(
+                        isinstance(v, _NESTED_VECTOR_ELEMENT_TYPES)
+                        for v in islice(vec, 1, None)
+                    )
+                )
+            ):
+                return vec
+            return list(vec)
+    return vec
+
+
+def _1d_vector_to_arrow(vec: Any, *, _copy_writable: bool = True) -> pa.Array:
     if isinstance(vec, pa.ChunkedArray):
         arr = vec.combine_chunks()
     elif isinstance(vec, pa.Array):
@@ -319,6 +527,12 @@ def _1d_vector_to_arrow(vec: Any) -> pa.Array:
         _reject_unsupported_numpy_dtype(vec)
         if vec.dtype == object:
             vec = _numpy_to_float32(vec)
+        elif (
+            _copy_writable
+            and _is_zero_copy_arrow_numpy_dtype(vec.dtype)
+            and _is_writable_numpy(vec)
+        ):
+            vec = _snapshot_numpy_array(vec)
         try:
             arr = pa.array(vec)
         except (pa.ArrowInvalid, pa.ArrowTypeError, pa.ArrowNotImplementedError):
@@ -333,6 +547,8 @@ def _1d_vector_to_arrow(vec: Any) -> pa.Array:
                 raise ValueError(str(e)) from e
     else:
         arr = pa.array(vec)
+        if _copy_writable and _has_external_array_protocol(vec):
+            arr = _snapshot_external_arrow_array(arr)
 
     if _is_nested_arrow_type(arr.type):
         raise ValueError("Query vector must be a 1D or 2D array")
@@ -433,13 +649,16 @@ def _query_vector_to_arrow(
                 raise ValueError("Query vector must not be empty")
             _reject_unsupported_numpy_dtype(query_vector)
             if query_vector.dtype == object:
-                query_vector = _numpy_to_float32(query_vector)
-            contiguous = (
-                query_vector
-                if query_vector.flags.c_contiguous
-                else np.ascontiguousarray(query_vector)
-            )
-            flat = _1d_vector_to_arrow(contiguous.ravel())
+                contiguous = _numpy_to_float32(query_vector)
+            elif not query_vector.flags.c_contiguous:
+                contiguous = np.ascontiguousarray(query_vector)
+            elif _is_zero_copy_arrow_numpy_dtype(
+                query_vector.dtype
+            ) and _is_writable_numpy(query_vector):
+                contiguous = _snapshot_numpy_array(query_vector)
+            else:
+                contiguous = np.asarray(query_vector)
+            flat = _1d_vector_to_arrow(contiguous.ravel(), _copy_writable=False)
             return pa.FixedSizeListArray.from_arrays(flat, query_vector.shape[1])
         raise ValueError("Query vector must be a 1D or 2D array")
     if isinstance(query_vector, (list, tuple)):
@@ -461,7 +680,7 @@ def _query_vector_to_arrow(
                 and (not reject_empty or len(item) > 0)
                 for item in query_vector
             ):
-                return query_vector
+                return list(query_vector)
             return _convert_nested_sequence(query_vector, reject_empty=reject_empty)
         return _1d_vector_to_arrow(query_vector)
     return _1d_vector_to_arrow(query_vector)
@@ -1055,7 +1274,7 @@ def _validate_query_vector_field(
         return val
     if isinstance(val, list) and val and isinstance(val[0], pa.Array):
         if all(isinstance(item, pa.Array) for item in val):
-            return val
+            return list(val)
     return handler(val)
 
 
@@ -1661,7 +1880,8 @@ class Query(pydantic.BaseModel):
     #
     # Note: public `to_query_object()` returns Python floats on the sync path
     # and `pa.Array` / `List[pa.Array]` on the async path; internal sync
-    # execution passes zero-copy `pa.Array` / `List[pa.Array]` directly.
+    # execution passes `pa.Array` / `List[pa.Array]` directly (zero-copy for
+    # Arrow and read-only NumPy inputs; snapshotted once for writable NumPy).
     vector: Annotated[
         Optional[Union[pa.Array, List[float], List[List[float]], List[pa.Array]]],
         pydantic.WrapValidator(_validate_query_vector_field),
@@ -3083,6 +3303,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
     ):
         if not _normalized:
             _validate_query_vector(query)
+            query = _snapshot_lazy_vector(query, _snapshot_top_level_external=True)
         super().__init__(table)
         self._query = query
         self._query_normalized = _normalized
@@ -4733,7 +4954,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         LanceHybridQueryBuilder
             The LanceHybridQueryBuilder object.
         """
-        self._vector = vector
+        self._vector = _snapshot_lazy_vector(vector)
         return self
 
     def text(self, text: str | FullTextQuery) -> LanceHybridQueryBuilder:

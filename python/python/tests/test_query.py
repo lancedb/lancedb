@@ -4642,12 +4642,26 @@ async def test_vector_dispatch_zero_copy_public_api_and_scanner(
 
     vec1 = np.array([1.0, 0.0], dtype=np.float32)
     vec2 = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
+    vec1_ro = np.array([1.0, 0.0], dtype=np.float32)
+    vec1_ro.setflags(write=False)
+    vec2_ro = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
+    vec2_ro.setflags(write=False)
     pa_vec = pa.array([1.0, 0.0], type=pa.float32())
+    pa_np = pa_vec.to_numpy()
+
     arr1 = tbl.search(vec1)._execution_query_object().vector
     arr2 = tbl.search(vec2)._execution_query_object().vector
-    assert arr1.buffers()[1].address == vec1.ctypes.data
+    assert arr1.buffers()[1].address != vec1.ctypes.data
     assert isinstance(arr2, pa.FixedSizeListArray)
-    assert arr2.values.buffers()[1].address == vec2.ctypes.data
+    assert arr2.values.buffers()[1].address != vec2.ctypes.data
+
+    arr1_ro = tbl.search(vec1_ro)._execution_query_object().vector
+    arr2_ro = tbl.search(vec2_ro)._execution_query_object().vector
+    arr_pa_np = tbl.search(pa_np)._execution_query_object().vector
+    assert arr1_ro.buffers()[1].address == vec1_ro.ctypes.data
+    assert isinstance(arr2_ro, pa.FixedSizeListArray)
+    assert arr2_ro.values.buffers()[1].address == vec2_ro.ctypes.data
+    assert arr_pa_np.buffers()[1].address == pa_np.ctypes.data
     assert tbl.search(pa_vec)._execution_query_object().vector is pa_vec
 
     obj_batch = _obj_array(
@@ -5189,3 +5203,622 @@ async def test_vector_dispatch_multivector_rrf_hybrid_fts_and_embeddings(tmp_pat
             .to_arrow()
         )
         assert len(res) >= 1
+
+
+@pytest.mark.asyncio
+async def test_query_snapshots_writable_inputs_and_preserves_readonly_zero_copy(
+    mem_db, mem_db_async, tmp_path
+):
+    import array
+    import collections
+    import contextlib
+    import gc
+    import sys
+
+    import pandas as pd
+    from PIL import Image
+
+    from lancedb.query import _numpy_to_float32
+    from lancedb.rerankers import LinearCombinationReranker
+
+    rows = [
+        {"id": 1, "text": "alpha", "vector": [1.0, 0.0]},
+        {"id": 2, "text": "alpha", "vector": [0.0, 1.0]},
+    ]
+    tbl = mem_db.create_table("snap_s", rows)
+    tbl.create_index("text", config=FTS())
+    atbl = await mem_db_async.create_table("snap_a", rows)
+    await atbl.create_index("text", config=FTS())
+
+    pa_v1 = pa.array([1.0, 0.0], type=pa.float32())
+    pa_v2 = pa.array([0.0, 1.0], type=pa.float32())
+
+    def _query_index_hits(res: pa.Table) -> dict[int, int]:
+        hits: dict[int, int] = {}
+        for qi, row_id in zip(res["query_index"].to_pylist(), res["id"].to_pylist()):
+            hits.setdefault(qi, row_id)
+        return hits
+
+    # 1. Sync table.search(buf): 1D writable numeric dtypes
+    for dtype in (np.float32, np.float64, np.float16, np.uint8):
+        buf = np.array([1, 0], dtype=dtype)
+        q1 = tbl.search(buf)
+        buf[:] = [0, 1]
+        q2 = tbl.search(buf)
+        assert q1.limit(1).to_arrow()["id"].to_pylist() == [1]
+        assert q2.limit(1).to_arrow()["id"].to_pylist() == [2]
+        assert q1.to_query_object().vector == [1.0, 0.0]
+        assert q2.to_query_object().vector == [0.0, 1.0]
+
+    # 2D C-contiguous writable float32: (2, 2) and (1, 2)
+    buf2 = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
+    q2d_1 = tbl.search(buf2)
+    buf2[:] = [[0.0, 1.0], [1.0, 0.0]]
+    q2d_2 = tbl.search(buf2)
+    assert q2d_1.to_query_object().vector == [[1.0, 0.0], [0.0, 1.0]]
+    assert q2d_2.to_query_object().vector == [[0.0, 1.0], [1.0, 0.0]]
+    assert _query_index_hits(q2d_1.limit(1).to_arrow()) == {0: 1, 1: 2}
+    assert _query_index_hits(q2d_2.limit(1).to_arrow()) == {0: 2, 1: 1}
+
+    buf1x2 = np.array([[1.0, 0.0]], dtype=np.float32)
+    q1x2_1 = tbl.search(buf1x2)
+    buf1x2[:] = [[0.0, 1.0]]
+    q1x2_2 = tbl.search(buf1x2)
+    assert q1x2_1.to_query_object().vector == [[1.0, 0.0]]
+    assert q1x2_1.limit(1).to_arrow()["id"].to_pylist() == [1]
+    assert q1x2_2.limit(1).to_arrow()["id"].to_pylist() == [2]
+
+    # Read-only view of writable ndarray base & np.broadcast_to
+    base_buf = np.array([1.0, 0.0], dtype=np.float32)
+    ro_view = base_buf[:]
+    ro_view.setflags(write=False)
+    q_ro_view = tbl.search(ro_view)
+    q_bcast = tbl.search(np.broadcast_to(base_buf, (1, 2)))
+    base_buf[:] = [0.0, 1.0]
+    assert q_ro_view.limit(1).to_arrow()["id"].to_pylist() == [1]
+    assert q_ro_view.to_query_object().vector == [1.0, 0.0]
+    assert q_bcast.limit(1).to_arrow()["id"].to_pylist() == [1]
+    assert q_bcast.to_query_object().vector == [[1.0, 0.0]]
+
+    # Read-only view of writable bytearray & read-only memoryview over bytearray
+    v1_bytes = np.array([1.0, 0.0], dtype=np.float32).tobytes()
+    v2_bytes = np.array([0.0, 1.0], dtype=np.float32).tobytes()
+    raw_bytes1 = bytearray(v1_bytes)
+    v_bytes = np.frombuffer(raw_bytes1, dtype=np.float32)
+    v_bytes.setflags(write=False)
+    q_bytes = tbl.search(v_bytes)
+    raw_bytes1[:] = v2_bytes
+    assert q_bytes.limit(1).to_arrow()["id"].to_pylist() == [1]
+    assert q_bytes.to_query_object().vector == [1.0, 0.0]
+
+    raw_bytes2 = bytearray(v1_bytes)
+    v_mv_ro = np.frombuffer(memoryview(raw_bytes2).toreadonly(), dtype=np.float32)
+    assert not v_mv_ro.flags.writeable  # spellchecker:disable-line
+    q_mv_ro = tbl.search(v_mv_ro)
+    raw_bytes2[:] = v2_bytes
+    assert q_mv_ro.limit(1).to_arrow()["id"].to_pylist() == [1]
+    assert q_mv_ro.to_query_object().vector == [1.0, 0.0]
+
+    # Read-only view of array.array("f", ...)
+    arr_py = array.array("f", [1.0, 0.0])
+    v_arr_py = np.ndarray((2,), dtype=np.float32, buffer=arr_py)
+    v_arr_py.setflags(write=False)
+    q_arr_py = tbl.search(v_arr_py)
+    arr_py[0], arr_py[1] = 0.0, 1.0
+    assert q_arr_py.limit(1).to_arrow()["id"].to_pylist() == [1]
+    assert q_arr_py.to_query_object().vector == [1.0, 0.0]
+
+    # Read-only view over custom foreign __array_interface__ owner (fails closed)
+    foreign_backing = np.array([1.0, 0.0], dtype=np.float32)
+
+    class _ForeignArrayOwner:
+        __array_interface__ = {
+            "shape": foreign_backing.shape,
+            "typestr": foreign_backing.dtype.str,
+            "data": (foreign_backing.ctypes.data, True),
+            "version": 3,
+        }
+
+    foreign_owner = _ForeignArrayOwner()
+    v_foreign = np.asarray(foreign_owner)
+    v_foreign.setflags(write=False)
+    assert v_foreign.base is foreign_owner
+    q_foreign = tbl.search(v_foreign)
+    foreign_backing[:] = [0.0, 1.0]
+    assert q_foreign.limit(1).to_arrow()["id"].to_pylist() == [1]
+    assert q_foreign.to_query_object().vector == [1.0, 0.0]
+
+    # PEP 688 __buffer__ returning memoryview(bytearray).toreadonly() (3.12+)
+    if sys.version_info >= (3, 12):
+        raw_pep688 = bytearray(v1_bytes)
+
+        class _Pep688ReadOnlyBuf:
+            def __buffer__(self, flags):
+                return memoryview(raw_pep688).toreadonly()
+
+        v_pep688 = np.frombuffer(_Pep688ReadOnlyBuf(), dtype=np.float32)
+        assert not v_pep688.flags.writeable  # spellchecker:disable-line
+        q_pep688 = tbl.search(v_pep688)
+        raw_pep688[:] = v2_bytes
+        assert q_pep688.limit(1).to_arrow()["id"].to_pylist() == [1]
+        assert q_pep688.to_query_object().vector == [1.0, 0.0]
+
+    # Writable memmap (writable + read-only view) vs read-only memmap (zero-copy)
+    mm_path = tmp_path / "vec_mm.bin"
+    np.array([1.0, 0.0], dtype=np.float32).tofile(mm_path)
+    raw_mmaps = []
+
+    def _run_memmap_checks():
+        mm_rw = np.memmap(mm_path, dtype=np.float32, mode="r+", shape=(2,))
+        raw_mmaps.append(mm_rw._mmap)
+        q_rw = tbl.search(mm_rw)
+        mm_rw.setflags(write=False)
+        q_rw_ro = tbl.search(mm_rw)
+        mm_rw.setflags(write=True)
+        mm_rw[:] = [0.0, 1.0]
+        mm_rw.flush()
+        assert q_rw.limit(1).to_arrow()["id"].to_pylist() == [1]
+        assert q_rw.to_query_object().vector == [1.0, 0.0]
+        assert q_rw_ro.limit(1).to_arrow()["id"].to_pylist() == [1]
+        assert q_rw_ro.to_query_object().vector == [1.0, 0.0]
+
+        mm_ro = np.memmap(mm_path, dtype=np.float32, mode="r", shape=(2,))
+        raw_mmaps.append(mm_ro._mmap)
+        q_ro = tbl.search(mm_ro)
+        arr_mm_ro = q_ro._execution_query_object().vector
+        assert arr_mm_ro.buffers()[1].address == mm_ro.ctypes.data
+        assert q_ro.limit(1).to_arrow()["id"].to_pylist() == [2]
+
+    mm_failed = False
+    try:
+        _run_memmap_checks()
+    except BaseException:
+        mm_failed = True
+        raise
+    finally:
+        gc.collect()
+        for raw_mm in raw_mmaps:
+            if mm_failed:
+                with contextlib.suppress(BufferError):
+                    raw_mm.close()
+            else:
+                raw_mm.close()
+
+    # List[np.ndarray], 1D object array, np.matrix(dtype=object), F-order 2D object
+    b1 = np.array([1.0, 0.0], dtype=np.float32)
+    b2 = np.array([0.0, 1.0], dtype=np.float32)
+    q_list_np = tbl.search([b1, b2])
+    b1[:] = [0.0, 1.0]
+    b2[:] = [1.0, 0.0]
+    assert q_list_np.to_query_object().vector == [[1.0, 0.0], [0.0, 1.0]]
+    assert _query_index_hits(q_list_np.limit(1).to_arrow()) == {0: 1, 1: 2}
+
+    ob1 = np.array([1.0, 0.0], dtype=np.float32)
+    ob2 = np.array([0.0, 1.0], dtype=np.float32)
+    obj_arr = _obj_array(ob1, ob2)
+    q_obj_arr = tbl.search(obj_arr)
+    ob1[:] = [0.0, 1.0]
+    ob2[:] = [1.0, 0.0]
+    obj_arr[0] = ob2
+    assert q_obj_arr.to_query_object().vector == [[1.0, 0.0], [0.0, 1.0]]
+    assert _query_index_hits(q_obj_arr.limit(1).to_arrow()) == {0: 1, 1: 2}
+
+    mat_obj = np.matrix([[1.0, 0.0]], dtype=object)
+    q_mat_obj = tbl.search(mat_obj)
+    mat_obj[0, 0] = 0.0
+    mat_obj[0, 1] = 1.0
+    assert q_mat_obj.to_query_object().vector == [[1.0, 0.0]]
+    assert q_mat_obj.limit(1).to_arrow()["id"].to_pylist() == [1]
+
+    f_obj = np.asfortranarray(np.array([[1.0, 0.0], [0.25, 0.75]], dtype=object))
+    f_f32 = _numpy_to_float32(f_obj)
+    assert f_f32.flags.c_contiguous is True
+    assert f_f32.tolist() == [[1.0, 0.0], [0.25, 0.75]]
+    q_f_obj = tbl.search(f_obj)
+    f_obj[0, 0] = 0.0
+    f_obj[0, 1] = 1.0
+    assert q_f_obj.to_query_object().vector == [[1.0, 0.0], [0.25, 0.75]]
+
+    # Outer List[pa.Array] mutation on table.search(batch) and Query(vector=batch)
+    pa_batch = [pa_v1, pa_v2]
+    q_pa_batch = tbl.search(pa_batch)
+    pa_batch[0] = pa_v2
+    pa_batch.clear()
+    assert q_pa_batch.to_query_object().vector == [[1.0, 0.0], [0.0, 1.0]]
+    assert q_pa_batch._execution_query_object().vector[0] is pa_v1
+
+    pa_batch_q = [pa_v1, pa_v2]
+    q_model = Query(vector=pa_batch_q)
+    pa_batch_q.clear()
+    assert q_model.vector == [pa_v1, pa_v2]
+    assert q_model.vector[0] is pa_v1
+
+    # 2. Direct LanceVectorQueryBuilder(table, buf, "vector")
+    def _direct_single_cases():
+        b_np = np.array([1.0, 0.0], dtype=np.float32)
+        yield b_np, lambda: b_np.__setitem__(slice(None), [0.0, 1.0])
+
+        lst = [1.0, 0.0]
+        yield lst, lambda: lst.__setitem__(slice(None), [0.0, 1.0])
+
+        b_series = np.array([1.0, 0.0], dtype=np.float32)
+        yield (
+            pd.Series(b_series, copy=False),
+            lambda: b_series.__setitem__(slice(None), [0.0, 1.0]),
+        )
+
+        s_str = pd.Series(["1.0", "0.0"])
+        yield s_str, lambda: s_str.iloc.__setitem__(slice(None), ["0.0", "1.0"])
+
+        s_bool = pd.Series([True, False])
+        yield s_bool, lambda: s_bool.iloc.__setitem__(slice(None), [False, True])
+
+        b_fa = np.array([1.0, 0.0], dtype=np.float32)
+        yield (
+            pd.arrays.FloatingArray(b_fa, np.zeros(2, dtype=bool), copy=False),
+            lambda: b_fa.__setitem__(slice(None), [0.0, 1.0]),
+        )
+
+        a_py = array.array("f", [1.0, 0.0])
+
+        def _mut_arr():
+            a_py[0], a_py[1] = 0.0, 1.0
+
+        yield a_py, _mut_arr
+
+        b_mv = np.array([1.0, 0.0], dtype=np.float32)
+        yield memoryview(b_mv), lambda: b_mv.__setitem__(slice(None), [0.0, 1.0])
+
+        dq = collections.deque([1.0, 0.0])
+
+        def _mut_dq():
+            dq[0], dq[1] = 0.0, 1.0
+
+        yield dq, _mut_dq
+
+    for vec_in, mutate in _direct_single_cases():
+        q_dir = LanceVectorQueryBuilder(tbl, vec_in, "vector")
+        mutate()
+        assert q_dir.limit(1).to_arrow()["id"].to_pylist() == [1]
+        assert q_dir.to_query_object().vector == [1.0, 0.0]
+
+    def _mixed_batch_cases(*, include_str_bool: bool):
+        b_np = np.array([1.0, 0.0], dtype=np.float32)
+        yield (
+            [pa_v2, b_np],
+            [1.0, 0.0],
+            lambda: b_np.__setitem__(slice(None), [0.0, 1.0]),
+        )
+
+        b_tup = np.array([1.0, 0.0], dtype=np.float32)
+        yield (
+            (pa_v2, b_tup),
+            [1.0, 0.0],
+            lambda: b_tup.__setitem__(slice(None), [0.0, 1.0]),
+        )
+
+        b_series = np.array([1.0, 0.0], dtype=np.float32)
+        yield (
+            [pa_v2, pd.Series(b_series, copy=False)],
+            [1.0, 0.0],
+            lambda: b_series.__setitem__(slice(None), [0.0, 1.0]),
+        )
+
+        if include_str_bool:
+            s_str = pd.Series(["1.0", "0.0"])
+            yield (
+                [pa_v2, s_str],
+                ["1.0", "0.0"],
+                lambda: s_str.iloc.__setitem__(slice(None), ["0.0", "1.0"]),
+            )
+
+            s_bool = pd.Series([True, False])
+            yield (
+                [pa_v2, s_bool],
+                [True, False],
+                lambda: s_bool.iloc.__setitem__(slice(None), [False, True]),
+            )
+
+        b_fa = np.array([1.0, 0.0], dtype=np.float32)
+        yield (
+            [
+                pa_v2,
+                pd.arrays.FloatingArray(b_fa, np.zeros(2, dtype=bool), copy=False),
+            ],
+            [1.0, 0.0],
+            lambda: b_fa.__setitem__(slice(None), [0.0, 1.0]),
+        )
+
+        a_py = array.array("f", [1.0, 0.0])
+
+        def _mut_arr():
+            a_py[0], a_py[1] = 0.0, 1.0
+
+        yield [pa_v2, a_py], [1.0, 0.0], _mut_arr
+
+        b_mv = np.array([1.0, 0.0], dtype=np.float32)
+        yield (
+            [pa_v2, memoryview(b_mv)],
+            [1.0, 0.0],
+            lambda: b_mv.__setitem__(slice(None), [0.0, 1.0]),
+        )
+
+        dq = collections.deque([1.0, 0.0])
+
+        def _mut_dq():
+            dq[0], dq[1] = 0.0, 1.0
+
+        yield [pa_v2, dq], [1.0, 0.0], _mut_dq
+
+    for batch_in, _, mutate in _mixed_batch_cases(include_str_bool=False):
+        q_dir_b = LanceVectorQueryBuilder(tbl, batch_in, "vector")
+        mutate()
+        if isinstance(batch_in, list):
+            batch_in.clear()
+        assert q_dir_b.to_query_object().vector == [[0.0, 1.0], [1.0, 0.0]]
+        assert _query_index_hits(q_dir_b.limit(1).to_arrow()) == {0: 2, 1: 1}
+
+    # Null-bitmap preservation on masked FloatingArray & deque([None, 1.0])
+    buf_null = np.array([1.0, 0.0], dtype=np.float32)
+    mask_null = np.array([False, True], dtype=bool)
+    fa_null = pd.arrays.FloatingArray(buf_null, mask_null, copy=False)
+    q_fa_null = LanceVectorQueryBuilder(tbl, fa_null, "vector")
+    mask_null[:] = False
+    with pytest.raises(ValueError, match="non-null"):
+        q_fa_null.to_arrow()
+
+    d_null = collections.deque([None, 1.0])
+    q_d_null = LanceVectorQueryBuilder(tbl, d_null, "vector")
+    assert q_d_null._query == [None, 1.0]
+    d_null[0] = 1.0
+    with pytest.raises(ValueError, match="non-null"):
+        q_d_null.to_arrow()
+
+    # Top-level nested / leading-None AbcSequence & rejected buffer preservation
+    dn1 = np.array([1.0, 0.0], dtype=np.float32)
+    dn2 = np.array([0.0, 1.0], dtype=np.float32)
+    for bad_dq in (
+        collections.deque([dn1, dn2]),
+        collections.deque([None, dn1]),
+    ):
+        q_bad_dq = LanceVectorQueryBuilder(tbl, bad_dq, "vector")
+        assert q_bad_dq._query is bad_dq
+        with pytest.raises(ValueError):
+            q_bad_dq.to_arrow()
+
+    py_buf = pa.py_buffer(b"\x01\x02")
+    assert LanceVectorQueryBuilder(tbl, py_buf, "vector")._query is py_buf
+    q_bad_pb = LanceVectorQueryBuilder(tbl, [pa_v1, py_buf], "vector")
+    assert q_bad_pb._query[1] is py_buf
+    with pytest.raises((ValueError, TypeError, NotImplementedError, pa.ArrowException)):
+        q_bad_pb.to_arrow()
+    q_bad_pb_hyb = tbl.search(query_type="hybrid").vector([pa_v1, py_buf]).text("alpha")
+    assert q_bad_pb_hyb._vector[1] is py_buf
+    with pytest.raises((ValueError, TypeError, NotImplementedError, pa.ArrowException)):
+        q_bad_pb_hyb.to_arrow()
+
+    mv_str = memoryview(np.array(["1.0", "0.0"]))
+    q_bad_mvs = LanceVectorQueryBuilder(tbl, mv_str, "vector")
+    assert q_bad_mvs._query is mv_str
+    with pytest.raises((ValueError, TypeError, NotImplementedError, pa.ArrowException)):
+        q_bad_mvs.to_arrow()
+
+    # Lazy error timing for invalid memoryviews (2D, complex, released)
+    mv_2d = memoryview(np.array([[1.0, 0.0]], dtype=np.float32))
+    mv_complex = memoryview(np.array([1.0 + 0.0j, 0.0 + 0.0j], dtype=np.complex64))
+    mv_released = memoryview(np.array([1.0, 0.0], dtype=np.float32))
+    mv_released.release()
+    for bad_mv in (mv_2d, mv_complex, mv_released):
+        q_bad_dir = LanceVectorQueryBuilder(tbl, bad_mv, "vector")
+        assert q_bad_dir._query is bad_mv
+        with pytest.raises(
+            (ValueError, TypeError, NotImplementedError, pa.ArrowException)
+        ):
+            q_bad_dir.to_arrow()
+        q_bad_hyb = (
+            tbl.search(query_type="hybrid").vector([pa_v1, bad_mv]).text("alpha")
+        )
+        with pytest.raises(
+            (ValueError, TypeError, NotImplementedError, pa.ArrowException)
+        ):
+            q_bad_hyb.to_arrow()
+
+    # Single-copy assertion on direct LanceVectorQueryBuilder
+    buf_sc = np.array([1.0, 0.0], dtype=np.float32)
+    q_sc = LanceVectorQueryBuilder(tbl, buf_sc, "vector")
+    assert q_sc._query.flags.writeable is False  # spellchecker:disable-line
+    assert (
+        q_sc._execution_query_object().vector.buffers()[1].address
+        == q_sc._query.ctypes.data
+    )
+
+    # Pillow image preservation (RGB and single-band L / F)
+    for mode in ("RGB", "L", "F"):
+        img = Image.new(mode, (2, 2))
+        assert LanceVectorQueryBuilder(tbl, img, "vector")._query is img
+
+    # 3. Sync hybrid query builder: single-vector & invalid lazy error timing
+    lin_reranker = LinearCombinationReranker(weight=0.7)
+
+    def _hybrid_single_cases():
+        b1 = np.array([1.0, 0.0], dtype=np.float32)
+        yield b1, lambda: b1.__setitem__(slice(None), [0.0, 1.0])
+
+        lst = [1.0, 0.0]
+        yield lst, lambda: lst.__setitem__(slice(None), [0.0, 1.0])
+
+        b_in_list = np.array([1.0, 0.0], dtype=np.float32)
+        yield [b_in_list], lambda: b_in_list.__setitem__(slice(None), [0.0, 1.0])
+
+        b_in_obj = np.array([1.0, 0.0], dtype=np.float32)
+        yield (
+            _obj_array(b_in_obj),
+            lambda: b_in_obj.__setitem__(slice(None), [0.0, 1.0]),
+        )
+
+    for vec_in, mutate in _hybrid_single_cases():
+        hq1 = (
+            tbl.search(query_type="hybrid")
+            .vector(vec_in)
+            .text("alpha")
+            .rerank(lin_reranker)
+        )
+        mutate()
+        hq2 = (
+            tbl.search(query_type="hybrid")
+            .vector(vec_in)
+            .text("alpha")
+            .rerank(lin_reranker)
+        )
+        assert hq1.limit(1).to_arrow()["id"].to_pylist() == [1]
+        assert hq2.limit(1).to_arrow()["id"].to_pylist() == [2]
+
+    for bad_vec in (123, [], pd.Series([1.0, 0.0])):
+        hq_bad = tbl.search(query_type="hybrid").vector(bad_vec).text("alpha")
+        with pytest.raises(ValueError):
+            hq_bad.to_arrow()
+
+    # Sync hybrid mixed-batch cases: uncast snapshot, normalized arrow, and E2E
+    class _RecordingHybridReranker(Reranker):
+        def __init__(self):
+            super().__init__()
+            self.vector_results_list: list[pa.Table] = []
+
+        def rerank_hybrid(
+            self,
+            query: str,
+            vector_results: pa.Table,
+            fts_results: pa.Table,
+        ) -> pa.Table:
+            self.vector_results_list.append(vector_results)
+            return vector_results.append_column(
+                "_relevance_score",
+                pa.array([1.0] * len(vector_results), type=pa.float32()),
+            )
+
+    def _to_pyvals(v):
+        if isinstance(v, pa.Array):
+            return v.to_pylist()
+        if isinstance(v, np.ndarray):
+            return v.tolist()
+        return list(v)
+
+    for batch_in, expected_uncast, mutate in _mixed_batch_cases(include_str_bool=True):
+        rec = _RecordingHybridReranker()
+        hq = (
+            tbl.search(query_type="hybrid")
+            .vector(batch_in)
+            .text("alpha")
+            .limit(1)
+            .rerank(rec)
+        )
+        mutate()
+        if isinstance(batch_in, list):
+            batch_in.clear()
+        assert _to_pyvals(hq._vector[1]) == expected_uncast
+        hq._create_query_builders()
+        assert hq._vector_query._execution_query_object().vector[1].to_pylist() == [
+            1.0,
+            0.0,
+        ]
+        hq.to_arrow()
+        assert len(rec.vector_results_list) == 1
+        assert _query_index_hits(rec.vector_results_list[0])[1] == 1
+
+    # 4. Async vector_search & hybrid nearest_to_text().nearest_to()
+    def _async_1d_cases():
+        b_np = np.array([1.0, 0.0], dtype=np.float32)
+        yield b_np, lambda: b_np.__setitem__(slice(None), [0.0, 1.0])
+
+        b_series = np.array([1.0, 0.0], dtype=np.float32)
+        yield (
+            pd.Series(b_series, copy=False),
+            lambda: b_series.__setitem__(slice(None), [0.0, 1.0]),
+        )
+
+        b_fa = np.array([1.0, 0.0], dtype=np.float32)
+        yield (
+            pd.arrays.FloatingArray(b_fa, np.zeros(2, dtype=bool), copy=False),
+            lambda: b_fa.__setitem__(slice(None), [0.0, 1.0]),
+        )
+
+    for vec_in, mutate in _async_1d_cases():
+        aq1 = atbl.vector_search(vec_in)
+        ah1 = (
+            atbl.query()
+            .nearest_to_text("alpha")
+            .nearest_to(vec_in)
+            .rerank(lin_reranker)
+        )
+        mutate()
+        aq2 = atbl.vector_search(vec_in)
+        ah2 = (
+            atbl.query()
+            .nearest_to_text("alpha")
+            .nearest_to(vec_in)
+            .rerank(lin_reranker)
+        )
+        assert (await aq1.limit(1).to_arrow())["id"].to_pylist() == [1]
+        assert (await aq2.limit(1).to_arrow())["id"].to_pylist() == [2]
+        assert (await ah1.limit(1).to_arrow())["id"].to_pylist() == [1]
+        assert (await ah2.limit(1).to_arrow())["id"].to_pylist() == [2]
+
+    abuf_2d = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
+    aq2d_1 = atbl.vector_search(abuf_2d)
+    abuf_2d[:] = [[0.0, 1.0], [1.0, 0.0]]
+    aq2d_2 = atbl.vector_search(abuf_2d)
+    assert _query_index_hits(await aq2d_1.limit(1).to_arrow()) == {0: 1, 1: 2}
+    assert _query_index_hits(await aq2d_2.limit(1).to_arrow()) == {0: 2, 1: 1}
+
+    abuf_1x2 = np.array([[1.0, 0.0]], dtype=np.float32)
+    ah2d_1 = (
+        atbl.query().nearest_to_text("alpha").nearest_to(abuf_1x2).rerank(lin_reranker)
+    )
+    abuf_1x2[:] = [[0.0, 1.0]]
+    ah2d_2 = (
+        atbl.query().nearest_to_text("alpha").nearest_to(abuf_1x2).rerank(lin_reranker)
+    )
+    assert (await ah2d_1.limit(1).to_arrow())["id"].to_pylist() == [1]
+    assert (await ah2d_2.limit(1).to_arrow())["id"].to_pylist() == [2]
+
+    # 5. Zero-copy verification for immutable inputs (incl. np.matrix)
+    ro_1d = np.array([1.0, 0.0], dtype=np.float32)
+    ro_1d.setflags(write=False)
+    ro_2d = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
+    ro_2d.setflags(write=False)
+    pa_np_ro = pa_v1.to_numpy()
+    pb_np_ro = np.frombuffer(pa.py_buffer(v1_bytes), dtype=np.float32)
+
+    assert (
+        tbl.search(ro_1d)._execution_query_object().vector.buffers()[1].address
+        == ro_1d.ctypes.data
+    )
+    assert (
+        tbl.search(ro_2d)._execution_query_object().vector.values.buffers()[1].address
+        == ro_2d.ctypes.data
+    )
+    assert (
+        tbl.search(pa_np_ro)._execution_query_object().vector.buffers()[1].address
+        == pa_np_ro.ctypes.data
+    )
+    assert (
+        tbl.search(pb_np_ro)._execution_query_object().vector.buffers()[1].address
+        == pb_np_ro.ctypes.data
+    )
+
+    mat_base = np.array([[1.0, 0.0]], dtype=np.float32)
+    mat_base.setflags(write=False)
+    m_ro = np.matrix(mat_base, copy=False)
+    arr_m_ro = tbl.search(m_ro)._execution_query_object().vector
+    assert isinstance(arr_m_ro, pa.FixedSizeListArray)
+    assert arr_m_ro.values.buffers()[1].address == m_ro.ctypes.data
+    assert tbl.search(m_ro).limit(1).to_arrow()["id"].to_pylist() == [1]
+
+    m_indirect = np.matrix([[1.0, 0.0]], dtype=np.float32)
+    m_indirect.setflags(write=False)
+    q_m_ind = tbl.search(m_indirect)
+    arr_m_ind = q_m_ind._execution_query_object().vector
+    assert isinstance(arr_m_ind, pa.FixedSizeListArray)
+    assert arr_m_ind.values.buffers()[1].address != m_indirect.ctypes.data
+    m_indirect.base[:] = [[0.0, 1.0]]
+    assert q_m_ind.limit(1).to_arrow()["id"].to_pylist() == [1]
