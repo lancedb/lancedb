@@ -90,6 +90,7 @@ pub mod freshness;
 pub mod function_column_status;
 pub mod merge;
 pub mod optimize;
+mod staged_write;
 pub use optimize::CompactionResult;
 mod cleanup;
 pub use cleanup::{CleanupOptions, CleanupPlan, CleanupResult};
@@ -140,6 +141,9 @@ pub use schema_evolution::{
     UpdateFieldMetadataResult,
 };
 use serde_with::skip_serializing_none;
+#[doc(hidden)]
+pub use staged_write::StagedWriteId;
+pub use staged_write::{StagedAddBuilder, StagedWrite};
 pub use update::{UpdateBuilder, UpdateResult};
 
 /// Walk a boxed error chain to find the innermost `NamespaceError`.
@@ -702,6 +706,35 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
 
     /// Add new records to the table.
     async fn add(&self, add: AddDataBuilder) -> Result<AddResult>;
+    #[doc(hidden)]
+    async fn begin_staged_write(&self, _mode: AddDataMode) -> Result<StagedWriteId> {
+        Err(staged_write::unsupported())
+    }
+    #[doc(hidden)]
+    async fn open_staged_write(&self, _id: &StagedWriteId) -> Result<()> {
+        Err(staged_write::unsupported())
+    }
+    #[doc(hidden)]
+    async fn staged_write_schema(&self, _id: &StagedWriteId) -> Result<SchemaRef> {
+        Err(staged_write::unsupported())
+    }
+    #[doc(hidden)]
+    async fn stage_add(
+        &self,
+        _id: &StagedWriteId,
+        _add: AddDataBuilder,
+        _key: uuid::Uuid,
+    ) -> Result<()> {
+        Err(staged_write::unsupported())
+    }
+    #[doc(hidden)]
+    async fn commit_staged_write(&self, _id: &StagedWriteId) -> Result<AddResult> {
+        Err(staged_write::unsupported())
+    }
+    #[doc(hidden)]
+    async fn abort_staged_write(&self, _id: &StagedWriteId) -> Result<()> {
+        Err(staged_write::unsupported())
+    }
     /// Delete rows from the table matching the given [`Predicate`].
     async fn delete(&self, predicate: Predicate<'_>) -> Result<DeleteResult>;
     /// Update rows in the table.
@@ -745,7 +778,7 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     async fn merge_insert(
         &self,
         params: MergeInsertBuilder,
-        new_data: Box<dyn RecordBatchReader + Send>,
+        new_data: Box<dyn Scannable>,
     ) -> Result<MergeResult>;
     /// Set the unenforced primary key for the table to a single column.
     ///
@@ -920,6 +953,16 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     ) -> Result<Vec<Option<BlobFile>>> {
         Err(Error::NotSupported {
             message: "fetch_blob_files is not supported on this table type".into(),
+        })
+    }
+    /// Open lazy blob handles by row offset. See [`Table::take_blob_files`].
+    async fn take_blob_files(
+        &self,
+        _column: &str,
+        _offsets: &[u64],
+    ) -> Result<Vec<Option<BlobFile>>> {
+        Err(Error::NotSupported {
+            message: "take_blob_files is not supported on this table type".into(),
         })
     }
     /// Open a descriptor at its pinned source version. See [`Table::open_blob_file`].
@@ -1285,6 +1328,7 @@ pub struct Table {
     inner: Arc<dyn BaseTable>,
     database: Option<Arc<dyn Database>>,
     embedding_registry: Arc<dyn EmbeddingRegistry>,
+    source_collect_threshold_bytes: usize,
 }
 
 #[cfg(all(test, feature = "remote"))]
@@ -1310,6 +1354,8 @@ mod test_utils {
                 database: Some(database),
                 // Registry is unused.
                 embedding_registry: Arc::new(MemoryRegistry::new()),
+                source_collect_threshold_bytes:
+                    crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
             }
         }
 
@@ -1334,6 +1380,8 @@ mod test_utils {
                 database: Some(database),
                 // Registry is unused.
                 embedding_registry: Arc::new(MemoryRegistry::new()),
+                source_collect_threshold_bytes:
+                    crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
             }
         }
 
@@ -1356,6 +1404,8 @@ mod test_utils {
                 database: Some(database),
                 // Registry is unused.
                 embedding_registry: Arc::new(MemoryRegistry::new()),
+                source_collect_threshold_bytes:
+                    crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
             }
         }
 
@@ -1380,6 +1430,8 @@ mod test_utils {
                 database: Some(database),
                 // Registry is unused.
                 embedding_registry: Arc::new(MemoryRegistry::new()),
+                source_collect_threshold_bytes:
+                    crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
             }
         }
 
@@ -1408,6 +1460,8 @@ mod test_utils {
                 database: Some(database),
                 // Registry is unused.
                 embedding_registry: Arc::new(MemoryRegistry::new()),
+                source_collect_threshold_bytes:
+                    crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
             }
         }
     }
@@ -1425,6 +1479,8 @@ impl From<Arc<dyn BaseTable>> for Table {
             inner,
             database: None,
             embedding_registry: Arc::new(MemoryRegistry::new()),
+            source_collect_threshold_bytes:
+                crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
         }
     }
 }
@@ -1435,6 +1491,8 @@ impl Table {
             inner,
             database: Some(database),
             embedding_registry: Arc::new(MemoryRegistry::new()),
+            source_collect_threshold_bytes:
+                crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
         }
     }
 
@@ -1464,7 +1522,19 @@ impl Table {
             inner,
             database: Some(database),
             embedding_registry,
+            source_collect_threshold_bytes:
+                crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
         }
+    }
+
+    pub(crate) fn with_source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
+        self.source_collect_threshold_bytes = bytes;
+        self
+    }
+
+    /// The default non-rescannable merge source collection threshold in bytes for this table.
+    pub fn source_collect_threshold_bytes(&self) -> usize {
+        self.source_collect_threshold_bytes
     }
 
     /// Cast as [`NativeTable`], or return None it if is not a [`NativeTable`].
@@ -1509,6 +1579,7 @@ impl Table {
             inner: self.inner.query_snapshot().await?,
             database: self.database.clone(),
             embedding_registry: self.embedding_registry.clone(),
+            source_collect_threshold_bytes: self.source_collect_threshold_bytes,
         })
     }
 
@@ -1522,6 +1593,7 @@ impl Table {
                 .await?,
             database: self.database.clone(),
             embedding_registry: self.embedding_registry.clone(),
+            source_collect_threshold_bytes: self.source_collect_threshold_bytes,
         })
     }
 
@@ -1698,6 +1770,39 @@ impl Table {
         self.inner.fetch_blob_files(column.as_ref(), row_ids).await
     }
 
+    /// Open seekable Blob handles by zero-based position among the visible snapshot's rows.
+    ///
+    /// Results follow `offsets` in order, with independent cursors for duplicates.
+    /// NULL values return `None`, and valid empty values return a zero-length handle.
+    /// An out-of-range offset rejects the whole batch. An empty slice returns no handles.
+    /// Offsets can change across versions. The returned files stay bound to the
+    /// snapshot selected at opening, and that snapshot must remain available for reads.
+    ///
+    /// LanceDB Embedded supports Blob v1 and v2. LanceDB Enterprise requires
+    /// Blob v2 on a native table and a gateway that verifies query snapshots.
+    /// Realtime/MemWAL tables do not support this operation. When Enterprise
+    /// direct Blob reads are enabled, eligible ranges at or above the client's
+    /// threshold can use them. The client threshold defaults to 32 MiB.
+    ///
+    /// ```
+    /// # use lancedb::Table;
+    /// # async fn read_header(table: &Table) -> lancedb::Result<()> {
+    /// let files = table.take_blob_files("video", &[5, 1, 5]).await?;
+    /// for file in files.into_iter().flatten() {
+    ///     let _header = file.read_range(0..file.size().min(4096)).await?;
+    ///     file.close().await?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn take_blob_files(
+        &self,
+        column: impl AsRef<str>,
+        offsets: &[u64],
+    ) -> Result<Vec<Option<BlobFile>>> {
+        self.inner.take_blob_files(column.as_ref(), offsets).await
+    }
+
     /// Open a seekable file from a SQL `blob_descriptor` result.
     ///
     /// The descriptor carries its table version, branch, column and row identity.
@@ -1733,6 +1838,44 @@ impl Table {
             Box::new(data),
             Some(self.embedding_registry.clone()),
         )
+    }
+
+    /// Begin a write that publishes only when [`StagedWrite::commit`] is called.
+    ///
+    /// Workers and the committing process can open the same table and branch
+    /// and use the returned ID. The table must be writable. Enterprise requires
+    /// a server with multipart write support.
+    ///
+    /// ```
+    /// use lancedb::{Table, table::AddDataMode};
+    ///
+    /// # async fn example(table: &Table, worker_table: &Table) -> lancedb::Result<()> {
+    /// let write = table.begin_write(AddDataMode::Append).await?;
+    /// let worker = worker_table.open_write(write.id()).await?;
+    /// let batch = arrow_array::record_batch!(("id", Int32, [1, 2, 3])).unwrap();
+    /// worker.add(batch).idempotency_key("task-1").execute().await?;
+    /// let version = write.commit().await?.version;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn begin_write(&self, mode: AddDataMode) -> Result<StagedWrite> {
+        let id = self.inner.begin_staged_write(mode).await?;
+        Ok(StagedWrite::new(
+            id,
+            self.inner.clone(),
+            self.embedding_registry.clone(),
+        ))
+    }
+
+    /// Reopen a staged write on its original writable table and branch.
+    pub async fn open_write(&self, write_id: impl AsRef<str>) -> Result<StagedWrite> {
+        let id = write_id.as_ref().parse()?;
+        self.inner.open_staged_write(&id).await?;
+        Ok(StagedWrite::new(
+            id,
+            self.inner.clone(),
+            self.embedding_registry.clone(),
+        ))
     }
 
     /// Update existing records in the Table
@@ -1990,6 +2133,7 @@ impl Table {
             self.inner.clone(),
             on.iter().map(|s| s.to_string()).collect(),
         )
+        .with_default_source_collect_threshold_bytes(self.source_collect_threshold_bytes)
     }
 
     /// Create a [`Query`] Builder.
@@ -3078,6 +3222,7 @@ impl Table {
             inner,
             database: self.database.clone(),
             embedding_registry: self.embedding_registry.clone(),
+            source_collect_threshold_bytes: self.source_collect_threshold_bytes,
         })
     }
 
@@ -3177,6 +3322,25 @@ impl Table {
     /// List all the versions of the table
     pub async fn list_versions(&self) -> Result<Vec<Version>> {
         self.inner.list_versions().await
+    }
+
+    /// Run the index maintenance stage of [`Self::optimize`].
+    ///
+    /// See [`OptimizeOptions`] for selecting indices, merging segments, and retraining.
+    /// LanceDB Enterprise returns [`Error::NotSupported`] for this action.
+    ///
+    /// ```
+    /// use lancedb::{Table, table::OptimizeOptions};
+    /// # async fn update_index(table: &Table) -> lancedb::Result<()> {
+    /// let mut options = OptimizeOptions::default();
+    /// options.index_names = Some(vec!["id_idx".into()]);
+    /// table.optimize_indices(options).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn optimize_indices(&self, options: OptimizeOptions) -> Result<()> {
+        self.optimize(OptimizeAction::Index(options)).await?;
+        Ok(())
     }
 
     /// List all indices that have been created with [`Self::create_index`].
@@ -3499,6 +3663,7 @@ impl Table {
             inner,
             database: self.database.clone(),
             embedding_registry: self.embedding_registry.clone(),
+            source_collect_threshold_bytes: self.source_collect_threshold_bytes,
         })
     }
 
@@ -3521,6 +3686,7 @@ impl Table {
             inner,
             database: self.database.clone(),
             embedding_registry: self.embedding_registry.clone(),
+            source_collect_threshold_bytes: self.source_collect_threshold_bytes,
         })
     }
 
@@ -4481,6 +4647,22 @@ impl NativeTable {
     }
 }
 
+fn validate_embedded_add(table_schema: &Schema, add: &AddDataBuilder) -> Result<()> {
+    computed_columns::ensure_supported_function_metadata(table_schema)?;
+    let input_schema = add.data.schema();
+    computed_columns::ensure_not_written(
+        table_schema,
+        input_schema
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str()),
+    )?;
+    if matches!(add.mode, AddDataMode::Overwrite) {
+        computed_columns::ensure_no_foreign_declarations(input_schema.fields())?;
+    }
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl BaseTable for NativeTable {
     fn as_any(&self) -> &dyn std::any::Any {
@@ -4680,6 +4862,48 @@ impl BaseTable for NativeTable {
         }
     }
 
+    async fn begin_staged_write(&self, mode: AddDataMode) -> Result<StagedWriteId> {
+        staged_write::native::NativeStagedWrite::begin(self, mode).await
+    }
+
+    async fn open_staged_write(&self, id: &StagedWriteId) -> Result<()> {
+        staged_write::native::NativeStagedWrite::open(self, id).await?;
+        Ok(())
+    }
+
+    async fn staged_write_schema(&self, id: &StagedWriteId) -> Result<SchemaRef> {
+        staged_write::native::NativeStagedWrite::open(self, id)
+            .await?
+            .schema()
+            .await
+    }
+
+    async fn stage_add(
+        &self,
+        id: &StagedWriteId,
+        add: AddDataBuilder,
+        key: uuid::Uuid,
+    ) -> Result<()> {
+        staged_write::native::NativeStagedWrite::open(self, id)
+            .await?
+            .add(self, add, key)
+            .await
+    }
+
+    async fn commit_staged_write(&self, id: &StagedWriteId) -> Result<AddResult> {
+        staged_write::native::NativeStagedWrite::open(self, id)
+            .await?
+            .commit(self)
+            .await
+    }
+
+    async fn abort_staged_write(&self, id: &StagedWriteId) -> Result<()> {
+        staged_write::native::NativeStagedWrite::open(self, id)
+            .await?
+            .abort()
+            .await
+    }
+
     async fn add(&self, mut add: AddDataBuilder) -> Result<AddResult> {
         let table_def = self.table_definition().await?;
 
@@ -4689,14 +4913,7 @@ impl BaseTable for NativeTable {
         crate::materialized_view::ensure_not_a_view(&self.name, &ds.schema().metadata, "add to")?;
 
         let table_schema = Schema::from(&ds.schema().clone());
-        computed_columns::ensure_supported_function_metadata(&table_schema)?;
-        computed_columns::ensure_not_written(
-            &table_schema,
-            add.data.schema().fields().iter().map(|f| f.name().as_str()),
-        )?;
-        if matches!(add.mode, AddDataMode::Overwrite) {
-            computed_columns::ensure_no_foreign_declarations(add.data.schema().fields())?;
-        }
+        validate_embedded_add(&table_schema, &add)?;
 
         let num_partitions = if let Some(parallelism) = add.write_parallelism {
             parallelism
@@ -4768,8 +4985,12 @@ impl BaseTable for NativeTable {
             let exec = insert_exec.clone();
             let ctx = task_ctx.clone();
             let tracker = tracker_for_tasks.clone();
+            // Register the partition before it is scheduled: a partition that is
+            // queued but never polled still counts as an unfinished writer, so
+            // completion cannot fire while it is pending.
+            let guard = tracker.as_ref().map(|t| t.track_task());
             handles.push(tokio::spawn(async move {
-                let _guard = tracker.as_ref().map(|t| t.track_task());
+                let _guard = guard;
                 let mut stream = exec
                     .execute(partition, ctx)
                     .map_err(|e| -> Error { e.into() })?;
@@ -4863,10 +5084,10 @@ impl BaseTable for NativeTable {
     async fn merge_insert(
         &self,
         params: MergeInsertBuilder,
-        new_data: Box<dyn RecordBatchReader + Send>,
+        new_data: Box<dyn Scannable>,
     ) -> Result<MergeResult> {
         self.dataset.ensure_mutable()?;
-        let source_schema = arrow_array::RecordBatchReader::schema(&new_data);
+        let source_schema = new_data.schema();
         self.ensure_not_a_view("merge insert into").await?;
         computed_columns::ensure_not_written(
             &Schema::from(self.dataset.get().await?.schema()),
@@ -4923,6 +5144,18 @@ impl BaseTable for NativeTable {
     ) -> Result<Vec<Option<BlobFile>>> {
         let dataset = self.dataset.get().await?;
         crate::blob::take_blob_files_aligned(&dataset, column, row_ids).await
+    }
+
+    async fn take_blob_files(
+        &self,
+        column: &str,
+        offsets: &[u64],
+    ) -> Result<Vec<Option<BlobFile>>> {
+        if offsets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let dataset = self.dataset.get().await?;
+        crate::blob::take_blob_files_by_offsets(&dataset, column, offsets).await
     }
 
     async fn open_blob_file(&self, descriptor: &BlobDescriptor) -> Result<BlobFile> {
@@ -6693,6 +6926,69 @@ mod tests {
         for batch in batches {
             assert!(batch.column_by_name("i_alias").is_some());
         }
+    }
+
+    #[tokio::test]
+    async fn test_list_indices_after_another_client_adds_indexed_column() {
+        let tc = new_test_connection().await.unwrap();
+        let client = tc.reconnect(Duration::ZERO).await.unwrap();
+        let table = client
+            .create_table(
+                "test",
+                arrow_array::record_batch!(("w", Int32, [1])).unwrap(),
+            )
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["w"], Index::Auto)
+            .name("w__btree".into())
+            .execute()
+            .await
+            .unwrap();
+        let indices = table.list_indices().await.unwrap();
+        assert_eq!(indices.len(), 1);
+        assert_eq!(indices[0].columns, ["w"]);
+
+        let version = table.version().await.unwrap();
+        let other_client = tc.reconnect(Duration::ZERO).await.unwrap();
+        let historical = other_client.open_table("test").execute().await.unwrap();
+        historical.checkout(version).await.unwrap();
+        historical.schema().await.unwrap();
+
+        let writer = other_client.open_table("test").execute().await.unwrap();
+        writer
+            .add_columns()
+            .transform(NewColumnTransform::SqlExpressions(vec![(
+                "i".into(),
+                "CAST(NULL AS BIGINT)".into(),
+            )]))
+            .execute()
+            .await
+            .unwrap();
+        writer
+            .create_index(&["i"], Index::Auto)
+            .name("i__btree".into())
+            .execute()
+            .await
+            .unwrap();
+
+        let fresh_client = tc.reconnect(Duration::ZERO).await.unwrap();
+        let fresh = fresh_client.open_table("test").execute().await.unwrap();
+        let fresh_indices = fresh.list_indices().await.unwrap();
+        assert_eq!(fresh_indices.len(), 2);
+        assert!(fresh_indices.iter().any(|index| index.columns == ["i"]));
+        assert!(table.index_stats("i__btree").await.unwrap().is_some());
+
+        let historical_indices = historical.list_indices().await.unwrap();
+        assert_eq!(historical_indices.len(), 1);
+        assert_eq!(historical_indices[0].columns, ["w"]);
+        assert_eq!(historical.version().await.unwrap(), version);
+
+        let indices = table.list_indices().await.unwrap();
+        assert_eq!(indices.len(), 2);
+        assert!(indices.iter().any(|index| index.columns == ["i"]));
+        assert!(indices.iter().any(|index| index.columns == ["w"]));
     }
 
     fn some_sample_data() -> Box<dyn arrow_array::RecordBatchReader + Send> {

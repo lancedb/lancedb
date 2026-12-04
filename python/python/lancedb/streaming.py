@@ -601,9 +601,10 @@ class StreamingDataset(IterableDataset):
         (4).  In 2-phase mode (``block_size`` set) this also sizes each split's
         background block-prefetch depth.
     columns:
-        Optional list of column names to read.  When set, only those columns
-        are fetched from storage; all others are omitted.  ``None`` (the
-        default) reads every column.
+        Column names to read, or a dictionary mapping output names to SQL
+        expressions over the table, such as ``{"total": "price * quantity"}``.
+        The reader evaluates these expressions before passing the resulting
+        columns to ``transform``. The default reads every column.
     shuffle_clump_size:
         When set, rows are shuffled in contiguous groups of this size rather
         than individually.  Larger clumps improve I/O locality (important on
@@ -802,7 +803,7 @@ class StreamingDataset(IterableDataset):
         world_size: int = 1,
         read_batch_size: int = DEFAULT_READ_BATCH_SIZE,
         io_queue_depth: int = DEFAULT_PREFETCH_BATCHES,
-        columns: Optional[list[str]] = None,
+        columns: Optional[list[str] | dict[str, str]] = None,
         shuffle_clump_size: Optional[int] = None,
         block_size: Optional[int] = None,
         window_blocks: Optional[int] = None,
@@ -868,6 +869,8 @@ class StreamingDataset(IterableDataset):
                 )
         if transform_parallelism is not None and transform_parallelism <= 0:
             raise ValueError("transform_parallelism must be greater than 0")
+        if isinstance(columns, dict) and not columns:
+            raise ValueError("Must select at least one column")
         if pack_sequences is not None:
             if pack_sequences <= 0:
                 raise ValueError("pack_sequences must be greater than 0")
@@ -900,7 +903,11 @@ class StreamingDataset(IterableDataset):
                     "pack_sequences requires columns to name exactly one "
                     "list-typed column of token ids"
                 )
-            field = table.schema.field(columns[0])
+            field = (
+                table.search().select(columns).limit(1).output_schema().field(0)
+                if isinstance(columns, dict)
+                else table.schema.field(columns[0])
+            )
             if not (
                 pa.types.is_list(field.type)
                 or pa.types.is_large_list(field.type)
@@ -908,12 +915,12 @@ class StreamingDataset(IterableDataset):
             ):
                 raise ValueError(
                     f"pack_sequences requires a list-typed token column; "
-                    f"{columns[0]} has type {field.type}"
+                    f"{field.name} has type {field.type}"
                 )
             if not pa.types.is_integer(field.type.value_type):
                 raise ValueError(
                     "pack_sequences requires a token column with integer values; "
-                    f"{columns[0]} has value type {field.type.value_type}"
+                    f"{field.name} has value type {field.type.value_type}"
                 )
         elif blocks_per_epoch is not None:
             raise ValueError("blocks_per_epoch requires pack_sequences")
@@ -943,7 +950,7 @@ class StreamingDataset(IterableDataset):
         self._world_size = world_size
         self._read_batch_size = read_batch_size
         self._io_queue_depth = io_queue_depth
-        self._columns = columns
+        self._columns = columns.copy() if isinstance(columns, dict) else columns
         self._shuffle_clump_size = shuffle_clump_size
         self._block_size = block_size
         self._filter = filter
@@ -1089,12 +1096,9 @@ class StreamingDataset(IterableDataset):
             )
 
             pinned_for_setup = self._open_pinned_table()
-            # Remote block reads go through take_offsets, which doesn't
-            # guarantee its output order, so they additionally select
-            # "_rowoffset" and sort locally by it (see _read_block); when the
-            # caller didn't narrow columns, that means explicitly listing
-            # every column, hence caching the full list once here.
-            self._all_columns: Optional[list[str]] = (
+            # An ordered take needs explicit output names to hide its internal
+            # ordering column. Resolve the default projection once per dataset.
+            self._all_columns = (
                 pinned_for_setup.schema.names if columns is None else None
             )
             self._live_offsets: Optional[np.ndarray] = None
@@ -1335,7 +1339,10 @@ class StreamingDataset(IterableDataset):
         return live_offsets
 
     def _read_block(
-        self, pinned_table, block: _BlockSlice, columns: Optional[list[str]]
+        self,
+        pinned_table,
+        block: _BlockSlice,
+        columns: Optional[list[str] | dict[str, str]],
     ) -> pa.Table:
         """Read one 2-phase block slice's live rows, in natural (ascending) order."""
         lance_ds = self._pinned_lance_dataset(pinned_table)
@@ -1360,17 +1367,11 @@ class StreamingDataset(IterableDataset):
                 # offset order already, so no sort-and-rebuild pass is needed.
                 return lance_ds.take(offsets.tolist(), columns=columns)
 
-        # take_offsets makes no ordering guarantee for an arbitrary index
-        # list, so "_rowoffset" is always also selected and used to restore
-        # the request's ascending order locally.
-        select_cols = (columns if columns is not None else self._all_columns) + [
-            "_rowoffset"
-        ]
-        table = (
-            pinned_table.take_offsets(offsets.tolist()).select(select_cols).to_arrow()
+        return (
+            pinned_table.take_offsets(offsets.tolist(), preserve_order=True)
+            .select(self._all_columns if columns is None else columns)
+            .to_arrow()
         )
-        order = pc.sort_indices(table.column("_rowoffset"))
-        return table.take(order).drop_columns(["_rowoffset"])
 
     def _shuffled_block_order(self) -> list[int]:
         """The epoch's block permutation, derived only from scalar config."""
@@ -1418,7 +1419,7 @@ class StreamingDataset(IterableDataset):
         self,
         split_idx: int,
         pinned_table,
-        columns: Optional[list[str]],
+        columns: Optional[list[str] | dict[str, str]],
         skip: int = 0,
     ) -> "_TwoPhaseSplitReader":
         """Build the 2-phase reader for one split's assigned blocks.
@@ -1440,7 +1441,7 @@ class StreamingDataset(IterableDataset):
             max_shuffle_distance=self._max_shuffle_distance,
             seed=sigma_seed,
             read_block_fn=lambda block: self._read_block(pinned_table, block, columns),
-            columns=columns,
+            columns=list(columns) if columns is not None else None,
             skip=skip,
             prefetch_depth=self._io_queue_depth,
         )
@@ -1455,7 +1456,6 @@ class StreamingDataset(IterableDataset):
             )
 
         pack_len = self._pack_sequences
-        token_column = self._columns[0]
         sample_cap_per_split = max(1, 100_000 // self._num_splits)
         sampled_tokens = 0
         total_sampled = 0
@@ -1497,7 +1497,7 @@ class StreamingDataset(IterableDataset):
                     -(-_sample_size(split_rows) // self._block_size),
                 )
                 for block in rng.sample(split_blocks, num_sample_blocks):
-                    table = self._read_block(pinned_table, block, [token_column])
+                    table = self._read_block(pinned_table, block, self._columns)
                     sampled_tokens += _sampled_token_count(table.column(0))
                     total_sampled += table.num_rows
                 total_rows += split_rows
@@ -1506,7 +1506,7 @@ class StreamingDataset(IterableDataset):
                 permutation = Permutation.from_tables(
                     self._table, self._perm_table, split=split
                 )
-                permutation = permutation.select_columns([token_column])
+                permutation = permutation.select_columns(self._columns)
                 permutation = permutation.with_transform(Transforms.arrow2arrow)
                 split_rows = permutation.num_rows
                 if split_rows == 0:

@@ -144,6 +144,35 @@ containing the new version number of the table after altering the columns.
 
 ***
 
+### beginWrite()
+
+```ts
+beginWrite(_mode): Promise<StagedWrite>
+```
+
+Start a staged append or overwrite on this writable table and branch.
+Share the write ID with workers and commit once after their adds finish.
+Enterprise requires a server with multipart write support.
+
+#### Parameters
+
+* **\_mode**: `"append"` \| `"overwrite"` = `"append"`
+
+#### Returns
+
+`Promise`&lt;[`StagedWrite`](StagedWrite.md)&gt;
+
+#### Example
+
+```ts
+const write = await table.beginWrite("append");
+const worker = await workerTable.openWrite(write.id);
+await worker.add([{ id: 42 }], { idempotencyKey: "task-1" });
+const { version } = await write.commit();
+```
+
+***
+
 ### blobColumns()
 
 ```ts
@@ -1299,6 +1328,24 @@ after use.
 
 ***
 
+### openWrite()
+
+```ts
+openWrite(_writeId): Promise<StagedWrite>
+```
+
+Reopen a staged write on its original writable table and branch.
+
+#### Parameters
+
+* **\_writeId**: `string`
+
+#### Returns
+
+`Promise`&lt;[`StagedWrite`](StagedWrite.md)&gt;
+
+***
+
 ### optimize()
 
 ```ts
@@ -1337,6 +1384,32 @@ retrying with the settings removed.
 #### Returns
 
 `Promise`&lt;[`OptimizeStats`](../interfaces/OptimizeStats.md)&gt;
+
+***
+
+### optimizeIndices()
+
+```ts
+optimizeIndices(_options?): Promise<void>
+```
+
+Run index maintenance on a LanceDB Embedded table.
+
+The returned promise rejects if the backend does not support explicit index maintenance.
+
+#### Parameters
+
+* **\_options?**: [`OptimizeIndicesOptions`](../interfaces/OptimizeIndicesOptions.md)
+
+#### Returns
+
+`Promise`&lt;`void`&gt;
+
+#### Example
+
+```ts
+await table.optimizeIndices({ indexNames: ["id_idx"] });
+```
 
 ***
 

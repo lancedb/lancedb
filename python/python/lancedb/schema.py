@@ -218,6 +218,21 @@ def row_addressable_blob_v2_paths(schema: pa.Schema) -> list[str]:
     ]
 
 
+def type_contains_map(arrow_type: pa.DataType) -> bool:
+    """Whether `arrow_type` is a map or has a map in a struct field or list item."""
+    if pa.types.is_map(arrow_type):
+        return True
+    if pa.types.is_struct(arrow_type):
+        return any(type_contains_map(field.type) for field in arrow_type)
+    if (
+        pa.types.is_list(arrow_type)
+        or pa.types.is_large_list(arrow_type)
+        or pa.types.is_fixed_size_list(arrow_type)
+    ):
+        return type_contains_map(arrow_type.value_type)
+    return False
+
+
 def schema_has_blob_field(schema: pa.Schema) -> bool:
     return bool(blob_column_paths(schema))
 

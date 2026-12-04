@@ -21,6 +21,7 @@ import {
   TableDelta,
   TableDeltaReader,
   TagContents,
+  UnsupportedMetadataError,
   VectorQuery,
   blob,
   connect,
@@ -1812,10 +1813,24 @@ describe("When creating an index", () => {
     });
   });
 
+  it("should be able to create IVF_SQ", async () => {
+    await tbl.createIndex("vec", {
+      config: Index.ivfSq({
+        numPartitions: 10,
+      }),
+    });
+
+    const indices = await tbl.listIndices();
+    expect(indices).toHaveLength(1);
+    expect(indices[0].indexType).toBe("IvfSq");
+    expect(indices[0].columns).toEqual(["vec"]);
+  });
+
   it.each([
     ["IvfPq", Index.ivfPq({ targetPartitionSize: 100 })],
     ["IvfFlat", Index.ivfFlat({ targetPartitionSize: 100 })],
     ["IvfRq", Index.ivfRq({ targetPartitionSize: 100 })],
+    ["IvfSq", Index.ivfSq({ targetPartitionSize: 100 })],
     ["IvfHnswPq", Index.hnswPq({ targetPartitionSize: 100 })],
     ["IvfHnswSq", Index.hnswSq({ targetPartitionSize: 100 })],
   ])("should create %s with targetPartitionSize", async (indexType, config) => {
@@ -2536,6 +2551,61 @@ describe("automatic search schema consistency", () => {
   afterEach(() => {
     getRegistry().reset();
     tmpDir.removeCallback();
+  });
+
+  it("rejects explicit counts before preparing embeddings and counts automatic FTS", async () => {
+    const db = await connect(tmpDir.name, { readConsistencyInterval: 0 });
+    const table = await db.createTable("docs", [{ text: "dog" }], {
+      schema: embeddingSchema(),
+    });
+    const parse = jest.spyOn(getRegistry(), "parseFunctions");
+    const embed = jest.spyOn(
+      SchemaRefreshEmbedding.prototype,
+      "computeQueryEmbeddings",
+    );
+    try {
+      const auto = table.search("dog").limit(1);
+      const vector = table.search("dog", "vector").limit(1);
+      for (const query of [auto, vector]) {
+        for (const trackTotalHits of [true, 1n]) {
+          await expect(query.toResult({ trackTotalHits })).rejects.toThrow(
+            UnsupportedMetadataError,
+          );
+        }
+      }
+      expect(parse).not.toHaveBeenCalled();
+      expect(embed).not.toHaveBeenCalled();
+      for (const query of [auto, vector]) {
+        const off = await query.toResult({ trackTotalHits: false });
+        expect((await off.next()).value?.numRows).toBe(1);
+        expect(await off.finish()).toEqual({});
+        expect((await query.toArray())[0].text).toBe("dog");
+      }
+      expect(embed).toHaveBeenCalledTimes(2);
+
+      const replacement = await db.createTable(
+        "docs",
+        [{ text: "dog fish" }, { text: "dog dog" }],
+        { mode: "overwrite" },
+      );
+      await replacement.createIndex("text", { config: Index.fts() });
+      const exact = await auto.toResult({ trackTotalHits: true });
+      expect((await exact.next()).value?.numRows).toBe(1);
+      expect((await exact.finish()).totalHits).toEqual({
+        value: 2n,
+        relation: "eq",
+      });
+      const capped = await auto.toResult({ trackTotalHits: 1n });
+      expect((await capped.finish()).totalHits).toEqual({
+        value: 1n,
+        relation: "gte",
+      });
+      expect(embed).toHaveBeenCalledTimes(2);
+    } finally {
+      parse.mockRestore();
+      embed.mockRestore();
+      db.close();
+    }
   });
 
   it("uses the schema refreshed from another connection", async () => {
@@ -7064,6 +7134,55 @@ describe("computed columns", () => {
   });
 });
 
+describe("optimizeIndices", () => {
+  it("updates the selected index and keeps historical versions readable", async () => {
+    const db = await connect("memory://");
+    const table = await db.createTable("indexed", [{ id: 1, category: 10 }]);
+    await table.createIndex("id", { config: Index.btree() });
+    await table.createIndex("category", { config: Index.btree() });
+    const priorVersion = await table.version();
+    await table.add([{ id: 2, category: 20 }]);
+    expect((await table.indexStats("id_idx"))?.numUnindexedRows).toBe(1);
+    const untouchedStats = await table.indexStats("category_idx");
+    expect(untouchedStats?.numUnindexedRows).toBe(1);
+
+    await table.optimizeIndices({
+      indexNames: ["id_idx"],
+      numIndicesToMerge: 0,
+      maxRowsPerTask: 5,
+    });
+
+    expect(await table.indexStats("id_idx")).toMatchObject({
+      numIndexedRows: 2,
+      numUnindexedRows: 0,
+    });
+    expect(await table.indexStats("category_idx")).toEqual(untouchedStats);
+    expect((await table.stats()).fragmentStats.numFragments).toBe(2);
+    await table.checkout(priorVersion);
+    expect(await table.query().toArray()).toMatchObject([
+      { id: 1, category: 10 },
+    ]);
+  });
+
+  it.each([
+    ["numIndicesToMerge", -1],
+    ["numIndicesToMerge", 1.5],
+    ["numIndicesToMerge", 2 ** 32],
+    ["maxRowsPerTask", 0],
+    ["maxRowsPerTask", 1.5],
+    ["maxRowsPerTask", Number.NaN],
+    ["maxRowsPerSegment", Number.POSITIVE_INFINITY],
+    ["maxRowsPerSegment", Number.MAX_SAFE_INTEGER + 1],
+    ["maxRowsToConsolidate", -1],
+  ])("rejects %s = %s before converting the limit", async (option, value) => {
+    const db = await connect("memory://");
+    const table = await db.createTable("invalid_options", [{ id: 1 }]);
+    await expect(table.optimizeIndices({ [option]: value })).rejects.toThrow(
+      new RegExp(`${option} must be a (positive )?safe integer`),
+    );
+  });
+});
+
 describe("durable compaction validation", () => {
   test("rejects local tables and unknown options", async () => {
     const db = await connect(`memory://compaction-job-${Date.now()}`);
@@ -7096,6 +7215,7 @@ describe("Enterprise table overrides", () => {
         | "upgradeColumn"
         | "quarantineFailed"
         | "functionProvenance"
+        | "optimizeIndices"
       > {}
     class LegacyTable extends Table {
       async functionErrors() {
@@ -7104,6 +7224,9 @@ describe("Enterprise table overrides", () => {
     }
 
     const table = new LegacyTable();
+    await expect(table.optimizeIndices()).rejects.toThrow(
+      "optimizeIndices is not supported on this table type",
+    );
     await expect(table.functionErrorRows()).rejects.toThrow(
       "Function row-failure workflow",
     );

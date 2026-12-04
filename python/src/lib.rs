@@ -37,6 +37,7 @@ pub mod oauth;
 pub mod otel;
 pub mod permutation;
 pub mod query;
+mod query_result;
 pub mod runtime;
 pub mod session;
 pub mod sql;
@@ -103,6 +104,7 @@ pub fn _lancedb(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(catalog::connect_catalog, m)?)?;
     m.add_class::<Session>()?;
     m.add_class::<Table>()?;
+    m.add_class::<table::StagedWrite>()?;
     m.add_class::<table::TableDelta>()?;
     m.add_class::<crate::oauth::PyOAuthSession>()?;
     m.add_class::<crate::oauth::PySessionStatus>()?;
@@ -118,6 +120,7 @@ pub fn _lancedb(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_uses_sql_subquery_filter, m)?)?;
     m.add_function(wrap_pyfunction!(query::_share_hybrid_subquery_filter, m)?)?;
     m.add_class::<Query>()?;
+    m.add_class::<query_result::NativeQueryResult>()?;
     m.add_class::<FTSQuery>()?;
     m.add_class::<HybridQuery>()?;
     m.add_class::<VectorQuery>()?;

@@ -2892,6 +2892,71 @@ def test_create_index_legacy_emits_deprecation_warning(
         table.create_index(metric="l2", num_partitions=8, vector_column_name="vector")
 
 
+@pytest.mark.parametrize(
+    "kwargs,expected_config",
+    [
+        (
+            {"index_type": "IVF_HNSW_SQ", "m": 8, "ef_construction": 50},
+            HnswSq(distance_type="l2", m=8, ef_construction=50),
+        ),
+        ({"num_bits": 4}, IvfPq(distance_type="l2", num_bits=4)),
+        ({"max_iterations": 10}, IvfPq(distance_type="l2", max_iterations=10)),
+        ({"sample_rate": 64}, IvfPq(distance_type="l2", sample_rate=64)),
+        (
+            {"target_partition_size": 8192},
+            IvfPq(distance_type="l2", target_partition_size=8192),
+        ),
+        ({"num_partitions": 8}, IvfPq(distance_type="l2", num_partitions=8)),
+    ],
+)
+@patch("lancedb.table.AsyncTable.create_index")
+def test_create_index_column_first_with_legacy_params(
+    mock_create_index, mem_db: DBConnection, kwargs, expected_config
+):
+    # create_index("<column>", index_type=..., ...) must build the requested
+    # index on that column, not the default index with the parameters dropped.
+    table = mem_db.create_table(
+        "test",
+        data=[{"vector": [3.1, 4.1], "emb": [1.0, 2.0]}],
+    )
+
+    with pytest.warns(DeprecationWarning, match="create_index"):
+        table.create_index("emb", **kwargs)
+    mock_create_index.assert_called_with(
+        "emb",
+        replace=True,
+        config=expected_config,
+        wait_timeout=None,
+        name=None,
+        train=True,
+        exist_ok=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"num_partitions": 8},
+        {"index_type": "IVF_HNSW_SQ"},
+        {"m": 8},
+        {"vector_column_name": "emb"},
+        {"target_partition_size": 8192},
+    ],
+)
+@patch("lancedb.table.AsyncTable.create_index")
+def test_create_index_config_rejects_legacy_params(
+    mock_create_index, mem_db: DBConnection, kwargs
+):
+    table = mem_db.create_table(
+        "test",
+        data=[{"vector": [3.1, 4.1], "emb": [1.0, 2.0]}],
+    )
+
+    with pytest.raises(ValueError, match=next(iter(kwargs))):
+        table.create_index("vector", config=IvfPq(), **kwargs)
+    mock_create_index.assert_not_called()
+
+
 @patch("lancedb.table.AsyncTable.create_index")
 def test_create_index_new_api(mock_create_index, mem_db: DBConnection):
     table = mem_db.create_table(
@@ -5033,6 +5098,100 @@ def _json_arrow_table(schema, rows):
 
 
 @pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+def test_overwrite_json_column_uses_arrow_input_schema(tmp_db: DBConnection):
+    schema = pa.schema([pa.field("id", pa.string()), pa.field("j", pa.json_())])
+    table = tmp_db.create_table("t", _json_arrow_table(schema, [("a", '{"k": 1}')]))
+
+    plain = pa.table({"id": ["b", "c"], "j": ["plain text", '{"k": 2}']})
+    table.add(plain, mode="overwrite")
+    table = tmp_db.open_table("t")
+    assert table.schema.field("j").equals(plain.schema.field("j"), check_metadata=True)
+    assert table.search().to_arrow().sort_by("id").to_pylist() == plain.to_pylist()
+
+    table.add(_json_arrow_table(schema, [("d", '{"k": 3}')]), mode="overwrite")
+    table = tmp_db.open_table("t")
+    json_field = table.schema.field("j")
+    assert json_field.type == pa.large_binary()
+    assert (json_field.metadata or {}).get(b"ARROW:extension:name") == b"lance.json"
+    assert table.search().where("json_extract(j, '$.k') = '3'").to_list() == [
+        {"id": "d", "j": '{"k":3}'}
+    ]
+
+
+@pytest.mark.parametrize("operation", ["merge_insert", "sanitized_append"])
+def test_json_write_rejects_unmarked_binary(tmp_db: DBConnection, operation):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("j", pa.string(), metadata={"ARROW:extension:name": "arrow.json"}),
+        ]
+    )
+    table = tmp_db.create_table(
+        "t", pa.Table.from_pylist([{"id": 1, "j": '{"k": 1}'}], schema=schema)
+    )
+    source = pa.table(
+        {
+            "id": [1, 2],
+            "j": pa.array([b'{"k": 9}', b'{"k": 2}'], type=pa.large_binary()),
+        }
+    )
+
+    with pytest.raises(
+        ValueError, match="Column 'j' requires JSON text or an explicit JSON type"
+    ):
+        if operation == "merge_insert":
+            (
+                table.merge_insert("id")
+                .when_matched_update_all()
+                .when_not_matched_insert_all()
+                .execute(source)
+            )
+        else:
+            table.add(source, on_bad_vectors="fill")
+
+    assert tmp_db.open_table("t").search().to_list() == [{"id": 1, "j": '{"k":1}'}]
+
+
+@pytest.mark.parametrize("operation", ["sanitized_append", "merge_insert"])
+def test_json_write_with_legacy_string_view(tmp_db: DBConnection, operation):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("j", pa.string(), metadata={"ARROW:extension:name": "arrow.json"}),
+        ]
+    )
+    table = tmp_db.create_table("t", schema=schema)
+    if operation == "merge_insert":
+        table.add([{"id": 1, "j": '{"k": 0}'}])
+
+    source = pa.table(
+        {
+            "id": [1, 2, 3],
+            "j": pa.array(['{"k": 9}', '{   "k": 2   }', None], type=pa.string_view()),
+        }
+    ).to_reader(max_chunksize=1)
+
+    if operation == "merge_insert":
+        (
+            table.merge_insert("id")
+            .when_matched_update_all()
+            .when_not_matched_insert_all()
+            .execute(source)
+        )
+    else:
+        table.add(source, on_bad_vectors="fill")
+
+    reopened = tmp_db.open_table("t")
+    assert reopened.search().to_arrow().sort_by("id").to_pylist() == [
+        {"id": 1, "j": '{"k":9}'},
+        {"id": 2, "j": '{"k":2}'},
+        {"id": 3, "j": None},
+    ]
+    matches = reopened.search().where("json_extract(j, '$.k') IN ('9', '2')").to_list()
+    assert sorted(row["id"] for row in matches) == [1, 2]
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
 @pytest.mark.asyncio
 async def test_merge_insert_encodes_json(mem_db_async: AsyncConnection):
     schema = pa.schema([pa.field("id", pa.string()), pa.field("j", pa.json_())])
@@ -6593,7 +6752,10 @@ def test_sync_optimize(mem_db: DBConnection):
 
     table.add([{"vector": [2.0, 2.0], "item": "baz", "price": 30.0}])
     assert table.count_rows() == 3
-    table.optimize()
+    opt_stats = table.optimize()
+    assert opt_stats is not None
+    assert opt_stats.compaction is not None
+    assert opt_stats.prune is not None
     stats = table.index_stats("price_idx")
     assert stats["num_indexed_rows"] == 3
 
@@ -6614,7 +6776,10 @@ async def test_sync_optimize_in_async(mem_db: DBConnection):
 
     table.add([{"vector": [2.0, 2.0], "item": "baz", "price": 30.0}])
     assert table.count_rows() == 3
-    table.optimize()
+    opt_stats = table.optimize()
+    assert opt_stats is not None
+    assert opt_stats.compaction is not None
+    assert opt_stats.prune is not None
 
 
 @pytest.mark.asyncio
@@ -6826,6 +6991,27 @@ def test_optimize_warns_on_zero_cleanup_sync(mem_db: DBConnection):
         table.optimize(cleanup_older_than=timedelta(0))
     assert [w.filename for w in seen] == [__file__, __file__]
     assert all("concurrent" in str(w.message) for w in seen)
+
+
+def test_optimize_selected_indices(tmp_db: DBConnection):
+    table = tmp_db.create_table("test", data=[{"id": 1, "category": 10}])
+    table.create_index("id", config=BTree())
+    table.create_index("category", config=BTree())
+    prior_version = table.version
+    table.add([{"id": 2, "category": 20}])
+    assert table.index_stats("id_idx").num_unindexed_rows == 1
+    untouched_stats = table.index_stats("category_idx")
+    assert untouched_stats.num_unindexed_rows == 1
+
+    table.optimize_indices(index_names=["id_idx"], max_rows_per_task=5)
+
+    assert table.index_stats("id_idx").num_indexed_rows == 2
+    assert table.index_stats("id_idx").num_unindexed_rows == 0
+    assert table.index_stats("category_idx") == untouched_stats
+    assert table.stats()["fragment_stats"]["num_fragments"] == 2
+    prior = tmp_db.open_table("test")
+    prior.checkout(prior_version)
+    assert prior.to_arrow().to_pylist() == [{"id": 1, "category": 10}]
 
 
 def test_optimize_retains_tagged_versions(tmp_db: DBConnection):

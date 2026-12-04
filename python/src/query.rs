@@ -98,17 +98,13 @@ where
     Python::attach(|py| reader.into_pyarrow(py).map(|obj| obj.unbind()))
 }
 
-fn query_execution_options(
+pub(crate) fn query_execution_options(
     max_batch_length: Option<u32>,
     timeout: Option<Duration>,
 ) -> QueryExecutionOptions {
-    let mut options = QueryExecutionOptions::default();
-    if let Some(max_batch_length) = max_batch_length {
-        options.max_batch_length = max_batch_length;
-    }
-    if let Some(timeout) = timeout {
-        options.timeout = Some(timeout);
-    }
+    let mut options =
+        QueryExecutionOptions::default().with_optional_max_batch_length(max_batch_length);
+    options.timeout = timeout;
     options
 }
 
@@ -654,6 +650,10 @@ impl Query {
         self.inner = self.inner.clone().with_row_id();
     }
 
+    pub fn _with_row_address(&mut self, enabled: bool) {
+        self.inner = self.inner.clone().with_row_address(enabled);
+    }
+
     pub fn postfilter(&mut self) {
         self.inner = self.inner.clone().postfilter();
     }
@@ -735,7 +735,7 @@ impl Query {
         }
 
         Ok(FTSQuery {
-            inner: self.inner.clone(),
+            inner: self.inner.clone().with_row_address(false),
             fts_query: query,
         })
     }
@@ -758,6 +758,16 @@ impl Query {
             let schema = inner.output_schema().await.infer_error()?;
             Python::attach(|py| schema.to_pyarrow(py).map(|obj| obj.unbind()))
         })
+    }
+
+    #[pyo3(signature = (track, cap=None))]
+    pub fn execute_with_metadata<'py>(
+        &self,
+        py: Python<'py>,
+        track: bool,
+        cap: Option<std::num::NonZeroU64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        crate::query_result::execute_with_metadata(py, self.inner.clone(), track, cap)
     }
 
     #[pyo3(signature = (max_batch_length=None, timeout=None))]
@@ -890,6 +900,16 @@ impl TakeQuery {
             let schema = inner.output_schema().await.infer_error()?;
             Python::attach(|py| schema.to_pyarrow(py).map(|obj| obj.unbind()))
         })
+    }
+
+    #[pyo3(signature = (track, cap=None))]
+    pub fn execute_with_metadata<'py>(
+        &self,
+        py: Python<'py>,
+        track: bool,
+        cap: Option<std::num::NonZeroU64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        crate::query_result::execute_with_metadata(py, self.inner.clone(), track, cap)
     }
 
     #[pyo3(signature = (max_batch_length=None, timeout=None))]
@@ -1044,6 +1064,23 @@ impl FTSQuery {
         })
     }
 
+    #[pyo3(signature = (track, cap=None))]
+    pub fn execute_with_metadata<'py>(
+        &self,
+        py: Python<'py>,
+        track: bool,
+        cap: Option<std::num::NonZeroU64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        crate::query_result::execute_with_metadata(
+            py,
+            self.inner
+                .clone()
+                .full_text_search(self.fts_query_for_execution()),
+            track,
+            cap,
+        )
+    }
+
     #[pyo3(signature = (max_batch_length=None, timeout=None))]
     pub fn execute(
         self_: PyRef<'_, Self>,
@@ -1056,13 +1093,7 @@ impl FTSQuery {
             .full_text_search(self_.fts_query_for_execution());
 
         future_into_py(self_.py(), async move {
-            let mut opts = QueryExecutionOptions::default();
-            if let Some(max_batch_length) = max_batch_length {
-                opts.max_batch_length = max_batch_length;
-            }
-            if let Some(timeout) = timeout {
-                opts.timeout = Some(timeout);
-            }
+            let opts = query_execution_options(max_batch_length, timeout);
             let inner_stream = inner.execute_with_options(opts).await.infer_error()?;
             Ok(RecordBatchStream::new(inner_stream))
         })
@@ -1339,6 +1370,16 @@ impl VectorQuery {
         })
     }
 
+    #[pyo3(signature = (track, cap=None))]
+    pub fn execute_with_metadata<'py>(
+        &self,
+        py: Python<'py>,
+        track: bool,
+        cap: Option<std::num::NonZeroU64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        crate::query_result::execute_with_metadata(py, self.inner.clone(), track, cap)
+    }
+
     #[pyo3(signature = (max_batch_length=None, timeout=None))]
     pub fn execute(
         self_: PyRef<'_, Self>,
@@ -1347,13 +1388,7 @@ impl VectorQuery {
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
         future_into_py(self_.py(), async move {
-            let mut opts = QueryExecutionOptions::default();
-            if let Some(max_batch_length) = max_batch_length {
-                opts.max_batch_length = max_batch_length;
-            }
-            if let Some(timeout) = timeout {
-                opts.timeout = Some(timeout);
-            }
+            let opts = query_execution_options(max_batch_length, timeout);
             let inner_stream = inner.execute_with_options(opts).await.infer_error()?;
             Ok(RecordBatchStream::new(inner_stream))
         })

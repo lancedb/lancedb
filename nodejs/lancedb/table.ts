@@ -77,6 +77,7 @@ import {
   BranchContents as NativeBranchContents,
   Branches as NativeBranches,
   DeltaRef as NativeDeltaRef,
+  StagedWrite as NativeStagedWrite,
   TableDelta as NativeTableDelta,
   OptimizeStats,
   RTEStats,
@@ -178,6 +179,7 @@ import {
   TakeQuery,
   VectorQuery,
   createAutoQuery,
+  createEmbeddingQuery,
   instanceOfFullTextQuery,
 } from "./query";
 import { sanitizeSchema, sanitizeType } from "./sanitize";
@@ -348,6 +350,24 @@ export interface OptimizeOptions {
    * dataset could be put into a corrupted state.
    */
   deleteUnverified: boolean;
+}
+
+/** Settings for index maintenance on LanceDB Embedded. */
+export interface OptimizeIndicesOptions {
+  /** Number of recent segments to merge, from 0 to 4294967295. Zero requests a new delta segment. Omit to let Lance select how to merge segments. */
+  numIndicesToMerge?: number;
+  /** Allow IVF partition rebalancing with an explicit merge count. Defaults to false. */
+  enablePartitionRebalancing?: boolean;
+  /** Names of the indices to update. Omit to update all indices. */
+  indexNames?: string[];
+  /** Retrain vector indices on the current data. Defaults to false. */
+  retrain?: boolean;
+  /** Positive safe-integer row limit for packing fragments into build tasks. Unbounded by default. */
+  maxRowsPerTask?: number;
+  /** Positive safe-integer row limit for packing output segments. Unbounded by default. */
+  maxRowsPerSegment?: number;
+  /** Positive safe-integer physical row budget for merging at least two complete vector index segments, starting with the newest. Unset by default. */
+  maxRowsToConsolidate?: number;
 }
 
 export interface Version {
@@ -558,6 +578,30 @@ export abstract class Table {
     data: Data,
     options?: Partial<AddDataOptions>,
   ): Promise<AddResult>;
+
+  /**
+   * Start a staged append or overwrite on this writable table and branch.
+   * Share the write ID with workers and commit once after their adds finish.
+   * Enterprise requires a server with multipart write support.
+   * @example
+   * ```ts
+   * const write = await table.beginWrite("append");
+   * const worker = await workerTable.openWrite(write.id);
+   * await worker.add([{ id: 42 }], { idempotencyKey: "task-1" });
+   * const { version } = await write.commit();
+   * ```
+   */
+  async beginWrite(
+    _mode: AddDataOptions["mode"] = "append",
+  ): Promise<StagedWrite> {
+    throw new Error("Staged writes are unavailable for this table type");
+  }
+
+  /** Reopen a staged write on its original writable table and branch. */
+  async openWrite(_writeId: string): Promise<StagedWrite> {
+    throw new Error("Staged writes are unavailable for this table type");
+  }
+
   /**
    * Update existing records in the Table
    * @param opts.values The values to update. The keys are the column names and the values
@@ -1717,6 +1761,19 @@ export abstract class Table {
    * {@link Table.waitForIndex} to wait until an index is ready.
    */
   abstract listIndices(): Promise<IndexConfig[]>;
+
+  /**
+   * Run index maintenance on a LanceDB Embedded table.
+   *
+   * The returned promise rejects if the backend does not support explicit index maintenance.
+   *
+   * @example
+   * await table.optimizeIndices({ indexNames: ["id_idx"] });
+   */
+  async optimizeIndices(_options?: OptimizeIndicesOptions): Promise<void> {
+    throw new Error("optimizeIndices is not supported on this table type");
+  }
+
   /**
    * Tokenize a full-text search query using the tokenizer configured on an FTS index.
    *
@@ -1840,12 +1897,7 @@ export class LocalTable extends Table {
       throw new Error("retries must be an integer between 0 and 255");
     }
     const mode = options?.mode ?? "append";
-    const schema =
-      mode === "overwrite" && isArrowTable(data)
-        ? sanitizeSchema(data.schema)
-        : await this.schema();
-
-    const buffer = await fromDataToBuffer(data, undefined, schema);
+    const buffer = await addDataToBuffer(data, mode, () => this.schema());
     // Wrap the user callback so a thrown error doesn't surface as an
     // unhandled exception (the callback fires from a napi threadsafe
     // function — exceptions there crash the process).
@@ -1872,6 +1924,16 @@ export class LocalTable extends Table {
       options?.allowExternalBlobOutsideBases,
       options?.retries,
     );
+  }
+
+  async beginWrite(
+    mode: AddDataOptions["mode"] = "append",
+  ): Promise<StagedWrite> {
+    return new StagedWrite(await this.inner.beginWrite(mode));
+  }
+
+  async openWrite(writeId: string): Promise<StagedWrite> {
+    return new StagedWrite(await this.inner.openWrite(writeId));
   }
 
   async update(
@@ -2144,22 +2206,17 @@ export class LocalTable extends Table {
       });
     }
 
-    const queryPromise = this.getEmbeddingFunctions().then(
-      async (functions) => {
-        // TODO: Support multiple embedding functions
-        const embeddingFunc: EmbeddingFunctionConfig | undefined = functions
-          .values()
-          .next().value;
-        if (!embeddingFunc) {
-          return Promise.reject(
-            new Error("No embedding functions are defined in the table"),
-          );
-        }
-        return await embeddingFunc.function.computeQueryEmbeddings(query);
-      },
-    );
-
-    return this.query().nearestTo(queryPromise);
+    return createEmbeddingQuery(this.inner, async () => {
+      const functions = await this.getEmbeddingFunctions();
+      // TODO: Support multiple embedding functions
+      const embeddingFunc: EmbeddingFunctionConfig | undefined = functions
+        .values()
+        .next().value;
+      if (!embeddingFunc) {
+        throw new Error("No embedding functions are defined in the table");
+      }
+      return await embeddingFunc.function.computeQueryEmbeddings(query);
+    });
   }
 
   vectorSearch(vector: IntoVector | MultiVector): VectorQuery {
@@ -2531,6 +2588,18 @@ export class LocalTable extends Table {
     );
   }
 
+  async optimizeIndices(options?: OptimizeIndicesOptions): Promise<void> {
+    await this.inner.optimizeIndices(
+      options?.numIndicesToMerge,
+      options?.enablePartitionRebalancing,
+      options?.indexNames,
+      options?.retrain,
+      options?.maxRowsPerTask,
+      options?.maxRowsPerSegment,
+      options?.maxRowsToConsolidate,
+    );
+  }
+
   async listIndices(): Promise<IndexConfig[]> {
     return await this.inner.listIndices();
   }
@@ -2737,6 +2806,74 @@ export interface CreateBranchOptions {
    * Cannot be combined with `fromRef` or `fromVersion`.
    */
   fromTag: string;
+}
+
+async function addDataToBuffer(
+  data: Data,
+  mode: AddDataOptions["mode"],
+  inputSchema: () => Promise<Schema>,
+): Promise<Buffer> {
+  const schema =
+    mode === "overwrite" && isArrowTable(data)
+      ? sanitizeSchema(data.schema)
+      : await inputSchema();
+  return fromDataToBuffer(data, undefined, schema);
+}
+
+/**
+ * A resumable append or overwrite created by {@link Table.beginWrite}.
+ * Share the ID with workers that can reopen the same table and branch.
+ * Dropping a handle leaves the write available to other processes.
+ */
+export class StagedWrite {
+  readonly #inner: NativeStagedWrite;
+
+  /** @hidden */
+  constructor(inner: NativeStagedWrite) {
+    this.#inner = bindErrorTranslator(inner);
+  }
+
+  /** The opaque identifier to pass to {@link Table.openWrite}. */
+  get id(): string {
+    return this.#inner.id;
+  }
+
+  /**
+   * Stage rows without publishing a version. Empty input is a no-op.
+   * Use a nonempty idempotency key for each task and reuse it for the same
+   * data, order, and batching on retry. Enterprise uses byte-based chunking
+   * with the configured byte limit. If changed input produces fewer parts,
+   * the original trailing parts remain staged.
+   *
+   * On LanceDB Enterprise, this method rejects non-empty overwrite input
+   * with top-level schema metadata before uploading any parts. Field and
+   * nested field metadata are supported.
+   */
+  async add(data: Data, options?: { idempotencyKey?: string }): Promise<void> {
+    const buffer = await addDataToBuffer(data, this.#inner.mode, async () => {
+      return tableFromIPC(await this.#inner.inputSchema()).schema;
+    });
+    await this.#inner.add(buffer, options?.idempotencyKey);
+  }
+
+  /**
+   * Publish one version and return its number in an AddResult.
+   * A write with no staged rows fails. Inspect the table if a completion
+   * error reports an unknown outcome. On Embedded, a retry of a confirmed
+   * commit returns the published version and resumes cleanup.
+   */
+  async commit(): Promise<AddResult> {
+    return this.#inner.commit();
+  }
+
+  /**
+   * Discard the staged write. Repeating an abort is safe. Current Enterprise
+   * servers leave the unreferenced data files of aborted overwrites for storage
+   * cleanup.
+   */
+  async abort(): Promise<void> {
+    await this.#inner.abort();
+  }
 }
 
 /**
