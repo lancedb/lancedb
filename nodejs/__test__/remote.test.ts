@@ -6,6 +6,7 @@ import { RequestListener } from "http";
 import { tableFromArrays } from "apache-arrow";
 import packageJson = require("../package.json");
 import {
+  type AutoQuery,
   ClientAuthMethod,
   ClientConfig,
   Connection,
@@ -16,9 +17,11 @@ import {
   MetadataPendingError,
   OAuthConfig,
   OAuthFlowType,
+  type Query,
   RetryError,
   TlsConfig,
   UnsupportedMetadataError,
+  type VectorQuery,
   blob,
   connect,
 } from "../lancedb";
@@ -109,6 +112,163 @@ async function withMockDatabase(
 }
 
 describe("remote connection", () => {
+  it.each<{
+    mode: string;
+    configure?: (query: AutoQuery | Query | VectorQuery) => void;
+    fastSearch?: boolean;
+  }>([
+    { mode: "unset" },
+    { mode: "no argument", configure: (q) => q.fastSearch(), fastSearch: true },
+    {
+      mode: "explicit true",
+      configure: (q) => q.fastSearch(true),
+      fastSearch: true,
+    },
+    {
+      mode: "explicit false",
+      configure: (q) => q.fastSearch(false),
+      fastSearch: false,
+    },
+    {
+      mode: "true then false",
+      configure: (q) => q.fastSearch().fastSearch(false),
+      fastSearch: false,
+    },
+  ])(
+    "sends exact Enterprise query bodies with fastSearch $mode",
+    async ({ configure, fastSearch }) => {
+      const bodies: Record<string, unknown>[] = [];
+      const row = { id: [1], _rowid: new BigUint64Array([1n]) };
+      const scanResponse = tableToIPC(
+        tableFromArrays({ id: row.id }),
+        "stream",
+      );
+      const vectorResponse = tableToIPC(
+        tableFromArrays({ ...row, _distance: new Float32Array([0.125]) }),
+        "stream",
+      );
+      const ftsResponse = tableToIPC(
+        tableFromArrays({ ...row, _score: new Float32Array([0.5]) }),
+        "stream",
+      );
+
+      await withMockDatabase(
+        (req, res) => {
+          if (req.url === "/v1/table/test/describe/") {
+            res.writeHead(200).end('{"version":1,"schema":{"fields":[]}}');
+          } else if (
+            req.method === "POST" &&
+            req.url === "/v1/table/test/query/"
+          ) {
+            let body = "";
+            req.setEncoding("utf8");
+            req.on("data", (chunk: string) => {
+              body += chunk;
+            });
+            req.on("end", () => {
+              const query = JSON.parse(body) as Record<string, unknown>;
+              bodies.push(query);
+              let response = scanResponse;
+              if ("full_text_query" in query) {
+                response = ftsResponse;
+              } else if (
+                Array.isArray(query.vector) &&
+                query.vector.length > 0
+              ) {
+                response = vectorResponse;
+              }
+              res
+                .writeHead(200, {
+                  "Content-Type": "application/vnd.apache.arrow.stream",
+                })
+                .end(response);
+            });
+          } else {
+            res.writeHead(404).end();
+          }
+        },
+        async (db) => {
+          const table = await db.openTable("test");
+          const common = { version: null, prefilter: true, k: 3 };
+          const scan = { ...common, vector: [] };
+          const vector = {
+            ...common,
+            vector: [1, 2],
+            // biome-ignore lint/style/useNamingConvention: server wire format
+            lower_bound: null,
+            // biome-ignore lint/style/useNamingConvention: server wire format
+            upper_bound: null,
+            ef: null,
+            // biome-ignore lint/style/useNamingConvention: server wire format
+            refine_factor: null,
+          };
+          const fts = {
+            ...scan,
+            // biome-ignore lint/style/useNamingConvention: server wire format
+            full_text_query: { query: "puppy", columns: ["text"] },
+          };
+          const searchOverride: Record<string, boolean> = {};
+          if (fastSearch !== undefined) {
+            searchOverride.fast_search = fastSearch;
+          }
+
+          const verifyQuery = async (
+            query: AutoQuery | Query | VectorQuery,
+            ...expected: Record<string, unknown>[]
+          ) => {
+            await query.limit(3).toArray();
+            const actual = bodies
+              .splice(0)
+              .sort(
+                (a, b) =>
+                  Number("full_text_query" in b) -
+                  Number("full_text_query" in a),
+              );
+            expect(actual).toStrictEqual(
+              expected.map((body) => ({ ...body, ...searchOverride })),
+            );
+          };
+
+          const scanQuery = table.query();
+          configure?.(scanQuery);
+          await verifyQuery(scanQuery, scan);
+
+          const vectorQuery = table.vectorSearch([1, 2]).bypassVectorIndex();
+          configure?.(vectorQuery);
+          await verifyQuery(vectorQuery, {
+            ...vector,
+            // biome-ignore lint/style/useNamingConvention: server wire format
+            bypass_vector_index: true,
+          });
+
+          const ftsQuery = table.query().nearestToText("puppy", ["text"]);
+          configure?.(ftsQuery);
+          await verifyQuery(ftsQuery, fts);
+
+          const autoQuery = table.search("puppy", "auto", ["text"]);
+          configure?.(autoQuery);
+          await verifyQuery(autoQuery, { ...fts, version: 1 });
+
+          const hybridFromVector = table
+            .vectorSearch([1, 2])
+            .fullTextSearch("puppy", { columns: ["text"] });
+          configure?.(hybridFromVector);
+          // biome-ignore lint/style/useNamingConvention: server wire format
+          const rowId = { with_row_id: true };
+          const hybridFts = { ...fts, ...rowId };
+          const hybridVector = { ...vector, ...rowId };
+          await verifyQuery(hybridFromVector, hybridFts, hybridVector);
+
+          await verifyQuery(
+            ftsQuery.nearestTo(Promise.resolve([1, 2])),
+            hybridFts,
+            hybridVector,
+          );
+        },
+      );
+    },
+  );
+
   it("sends Arrow update values as exact SQL strings", async () => {
     const updates: unknown[] = [];
     await withMockDatabase(
