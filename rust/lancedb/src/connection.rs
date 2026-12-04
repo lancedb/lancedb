@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
@@ -23,8 +24,8 @@ use crate::connection::create_table::CreateTableBuilder;
 use crate::data::scannable::Scannable;
 use crate::database::listing::ListingDatabase;
 use crate::database::{
-    CloneTableRequest, Database, DatabaseOptions, ExecuteQueryRequest, JobInfo, OpenTableRequest,
-    PauseJobStatus, ReadConsistency, ResumeJobStatus, TableNamesRequest,
+    CloneTableRequest, Database, DatabaseOptions, ExecuteQueryRequest, JobInfo, JobListFilter,
+    OpenTableRequest, PauseJobStatus, ReadConsistency, ResumeJobStatus, TableNamesRequest,
 };
 use crate::embeddings::{EmbeddingRegistry, MemoryRegistry};
 use crate::error::{Error, Result};
@@ -51,7 +52,13 @@ pub use lance_file::version::LanceFileVersion;
 use lance_io::object_store::StorageOptions;
 use lance_io::object_store::{StorageOptionsAccessor, StorageOptionsProvider};
 
+mod create_secret;
 mod create_table;
+mod create_view;
+
+pub use create_view::CreateViewBuilder;
+
+pub use create_secret::CreateSecretBuilder;
 
 pub(crate) fn merge_storage_options(
     store_params: &mut ObjectStoreParams,
@@ -82,6 +89,75 @@ fn set_storage_options_provider(
         None => StorageOptionsAccessor::with_provider(provider),
     };
     store_params.storage_options_accessor = Some(Arc::new(accessor));
+}
+
+/// Preserve caller-supplied options across provider refreshes.
+///
+/// Namespace providers return a fresh credential map and replace the accessor
+/// cache, so a plain initial-options accessor would drop caller-only settings
+/// after the first refresh. This wrapper merges the caller options into every
+/// provider result, with provider values winning overlapping keys.
+#[derive(Debug)]
+pub(crate) struct LayeredStorageOptionsProvider {
+    caller_options: HashMap<String, String>,
+    inner: Arc<dyn StorageOptionsProvider>,
+}
+
+impl LayeredStorageOptionsProvider {
+    pub(crate) fn new(
+        caller_options: HashMap<String, String>,
+        inner: Arc<dyn StorageOptionsProvider>,
+    ) -> Self {
+        Self {
+            caller_options,
+            inner,
+        }
+    }
+
+    fn layer(
+        &self,
+        mut options: Option<HashMap<String, String>>,
+    ) -> Option<HashMap<String, String>> {
+        let mut merged = self.caller_options.clone();
+        match options.take() {
+            Some(options) => {
+                merged.extend(options);
+                Some(merged)
+            }
+            None if merged.is_empty() => None,
+            None => Some(merged),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl StorageOptionsProvider for LayeredStorageOptionsProvider {
+    async fn fetch_storage_options(&self) -> lance_core::Result<Option<HashMap<String, String>>> {
+        Ok(self.layer(self.inner.fetch_storage_options().await?))
+    }
+
+    async fn force_fetch_storage_options(
+        &self,
+    ) -> lance_core::Result<Option<HashMap<String, String>>> {
+        Ok(self.layer(self.inner.force_fetch_storage_options().await?))
+    }
+
+    fn provider_id(&self) -> String {
+        use std::hash::{Hash, Hasher};
+
+        let mut entries: Vec<_> = self.caller_options.iter().collect();
+        entries.sort_by_key(|(key, _)| *key);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for (key, value) in entries {
+            key.hash(&mut hasher);
+            value.hash(&mut hasher);
+        }
+        format!(
+            "layered(caller_options={:x},{})",
+            hasher.finish(),
+            self.inner.provider_id()
+        )
+    }
 }
 
 /// A builder for configuring a [`Connection::table_names`] operation
@@ -134,6 +210,7 @@ pub struct OpenTableBuilder {
     parent: Arc<dyn Database>,
     request: OpenTableRequest,
     embedding_registry: Arc<dyn EmbeddingRegistry>,
+    source_collect_threshold_bytes: usize,
     branch: Option<String>,
     version: Option<u64>,
 }
@@ -156,9 +233,16 @@ impl OpenTableBuilder {
                 managed_versioning: None,
             },
             embedding_registry,
+            source_collect_threshold_bytes:
+                crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
             branch: None,
             version: None,
         }
+    }
+
+    pub(crate) fn with_source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
+        self.source_collect_threshold_bytes = bytes;
+        self
     }
 
     /// Set the size of the index cache, specified as a number of entries
@@ -310,7 +394,8 @@ impl OpenTableBuilder {
     /// Open the table
     pub async fn execute(self) -> Result<Table> {
         let table = self.parent.open_table(self.request).await?;
-        let table = Table::new_with_embedding_registry(table, self.parent, self.embedding_registry);
+        let table = Table::new_with_embedding_registry(table, self.parent, self.embedding_registry)
+            .with_source_collect_threshold_bytes(self.source_collect_threshold_bytes);
         // "main" is the default branch, so treat it as no branch.
         let branch = self.branch.filter(|b| b.as_str() != MAIN_BRANCH);
         match branch {
@@ -336,6 +421,7 @@ impl OpenTableBuilder {
 pub struct CloneTableBuilder {
     parent: Arc<dyn Database>,
     request: CloneTableRequest,
+    source_collect_threshold_bytes: usize,
 }
 
 /// Builder for asynchronously executing a SQL statement on a LanceDB Enterprise database.
@@ -350,6 +436,33 @@ impl ExecuteQueryAsyncBuilder {
             parent,
             request: ExecuteQueryRequest::new(query),
         }
+    }
+
+    /// Limit this execution from submission through result consumption.
+    ///
+    /// Expiry stops result reads and attempts to cancel Flight execution, even
+    /// if no reader was opened. It does not cancel durable server-side jobs.
+    /// Without this option, the connection's existing timeout settings apply.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.request.options.timeout = Some(timeout);
+        self
+    }
+
+    /// Override the connection's timeout for each server read on this query.
+    pub fn read_timeout(mut self, timeout: Duration) -> Self {
+        self.request.options.read_timeout = Some(timeout);
+        self
+    }
+
+    /// Cancel deferred Flight execution when its unread handle or reader is dropped.
+    ///
+    /// This is best effort and requires the submitting Tokio runtime to remain
+    /// alive. Defaults to false, allowing deferred queries to be detached.
+    /// Directly streamed queries already stop on drop. Durable jobs require
+    /// explicit job cancellation regardless of this setting.
+    pub fn cancel_on_drop(mut self, cancel: bool) -> Self {
+        self.request.options.cancel_on_drop = cancel;
+        self
     }
 
     /// Set the namespace used for unqualified table names.
@@ -375,7 +488,10 @@ impl ExecuteQueryAsyncBuilder {
     ///
     /// Every placeholder needs a value and every parameter must be used by a
     /// placeholder. Parameters are supported in queries (`SELECT`, and
-    /// `EXPLAIN` of one), not in DDL or DML, nor in table-function arguments.
+    /// `EXPLAIN` of one) and, on compatible Enterprise servers, filter values in
+    /// `PREWARM` and `EXPLAIN PREWARM`. Prewarm bindings must be scalars.
+    /// Support for other statements depends on the server; table-function
+    /// arguments do not accept parameters.
     /// Do not follow a named placeholder directly with `$`: `$a$` starts a
     /// dollar-quoted string.
     ///
@@ -424,7 +540,29 @@ impl CloneTableBuilder {
         Self {
             parent,
             request: CloneTableRequest::new(target_table_name, source_uri),
+            source_collect_threshold_bytes:
+                crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
         }
+    }
+
+    pub(crate) fn with_source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
+        self.source_collect_threshold_bytes = bytes;
+        self
+    }
+
+    /// Preserve an existing target without reading or cloning the source.
+    /// Defaults to false, which reports a duplicate-name error.
+    ///
+    /// ```no_run
+    /// # async fn example(db: &lancedb::Connection) -> lancedb::Result<()> {
+    /// let table = db.clone_table("snapshot", "s3://bucket/source.lance")
+    ///     .exist_ok(true).execute().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn exist_ok(mut self, exist_ok: bool) -> Self {
+        self.request.exist_ok = exist_ok;
+        self
     }
 
     /// Set the source version to clone from
@@ -463,8 +601,9 @@ impl CloneTableBuilder {
     /// Execute the clone operation
     pub async fn execute(self) -> Result<Table> {
         let parent = self.parent.clone();
+        let threshold = self.source_collect_threshold_bytes;
         let table = parent.clone_table(self.request).await?;
-        Ok(Table::new(table, parent))
+        Ok(Table::new(table, parent).with_source_collect_threshold_bytes(threshold))
     }
 }
 
@@ -473,6 +612,7 @@ impl CloneTableBuilder {
 pub struct Connection {
     internal: Arc<dyn Database>,
     embedding_registry: Arc<dyn EmbeddingRegistry>,
+    source_collect_threshold_bytes: usize,
 }
 
 impl std::fmt::Display for Connection {
@@ -489,7 +629,14 @@ impl Connection {
         Self {
             internal,
             embedding_registry,
+            source_collect_threshold_bytes:
+                crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
         }
+    }
+
+    /// Get the default non-rescannable merge source collection threshold in bytes.
+    pub fn source_collect_threshold_bytes(&self) -> usize {
+        self.source_collect_threshold_bytes
     }
 
     /// Get the URI of the connection
@@ -587,6 +734,7 @@ impl Connection {
             name.into(),
             initial_data,
         )
+        .with_source_collect_threshold_bytes(self.source_collect_threshold_bytes)
     }
 
     /// Create an empty table with a given schema
@@ -620,6 +768,7 @@ impl Connection {
             name.into(),
             self.embedding_registry.clone(),
         )
+        .with_source_collect_threshold_bytes(self.source_collect_threshold_bytes)
     }
 
     /// Clone a table in the database
@@ -627,7 +776,8 @@ impl Connection {
     /// Creates a new table by cloning from an existing source table.
     /// By default, this performs a shallow clone where the new table shares
     /// the underlying data files with the source table.
-    /// The target table name must be unused. An existing table is left unchanged.
+    /// The target table name must be unused by default. Use
+    /// [`CloneTableBuilder::exist_ok`] to open an existing target unchanged.
     ///
     /// # Parameters
     /// - `target_table_name`: The name of the new table to create
@@ -645,6 +795,7 @@ impl Connection {
             target_table_name.into(),
             source_uri.into(),
         )
+        .with_source_collect_threshold_bytes(self.source_collect_threshold_bytes)
     }
 
     /// Build and register a Python callable as an immutable Function version
@@ -668,9 +819,10 @@ impl Connection {
 
     /// Look up one exact immutable Function version in the remote catalog.
     ///
-    /// Both the logical name and server-assigned version id are required;
-    /// mutable aliases and latest-version lookup are intentionally absent.
-    /// LanceDB Embedded databases return [`Error::NotSupported`].
+    /// Both the logical name and server-assigned version id are required.
+    /// Use [`Self::get_function_latest`] when the caller wants the latest
+    /// currently visible revision. LanceDB Embedded databases return
+    /// [`Error::NotSupported`].
     pub async fn get_function(
         &self,
         name: impl AsRef<str>,
@@ -679,6 +831,22 @@ impl Connection {
     ) -> Result<crate::function::FunctionVersion> {
         self.internal
             .get_function(name.as_ref(), version.as_ref(), namespace_path)
+            .await
+    }
+
+    /// Look up the latest currently visible immutable Function version.
+    ///
+    /// The server resolves and returns one exact version document. This is a
+    /// resolution point, not a mutable alias: later registrations do not
+    /// change the returned object. LanceDB Embedded databases return
+    /// [`Error::NotSupported`].
+    pub async fn get_function_latest(
+        &self,
+        name: impl AsRef<str>,
+        namespace_path: &[String],
+    ) -> Result<crate::function::FunctionVersion> {
+        self.internal
+            .get_function_latest(name.as_ref(), namespace_path)
             .await
     }
 
@@ -836,20 +1004,30 @@ impl Connection {
 
     /// Create a named Secret in this database.
     ///
-    /// Fails if the name is taken, so a create can never silently become a
-    /// rotation. There is no API that reads a stored credential back; the only
+    /// Fails if the name is taken unless [`CreateSecretBuilder::exist_ok`] is true,
+    /// in which case the existing value is left unchanged. There is no API that
+    /// reads a stored credential back; the only
     /// consumer is a Function that binds the Secret by name. LanceDB Embedded databases
     /// return [`Error::NotSupported`].
-    pub async fn create_secret(
+    ///
+    /// ```
+    /// # async fn example(connection: &lancedb::Connection) -> lancedb::Result<()> {
+    /// connection.create_secret("api-key", "credential", &[]).exist_ok(true).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn create_secret(
         &self,
         name: impl AsRef<str>,
         value: impl AsRef<str>,
         namespace_path: &[String],
-    ) -> Result<()> {
-        validate_secret_reference(name.as_ref(), namespace_path)?;
-        self.internal
-            .create_secret(name.as_ref(), value.as_ref(), namespace_path)
-            .await
+    ) -> CreateSecretBuilder {
+        CreateSecretBuilder::new(
+            self.internal.clone(),
+            name.as_ref().to_owned(),
+            value.as_ref().to_owned(),
+            namespace_path.to_vec(),
+        )
     }
 
     /// Replace the credential behind an existing Secret.
@@ -946,9 +1124,10 @@ impl Connection {
     /// refused now rather than at the first read. A view holds no rows, and
     /// its readers see its sources as they are at read time.
     ///
-    /// There is no replace: a name already taken is an error, and changing a
-    /// view is a drop followed by a create, each authorized against what it
-    /// actually touches. LanceDB Embedded databases return [`Error::NotSupported`].
+    /// A name already taken is an error unless [`CreateViewBuilder::exist_ok`] is
+    /// true, which returns the stored definition and schema without changing them.
+    /// Changing a view is a drop followed by a create, each authorized against what
+    /// it actually touches. LanceDB Embedded databases return [`Error::NotSupported`].
     ///
     /// # Example
     ///
@@ -981,16 +1160,18 @@ impl Connection {
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn create_view(
+    pub fn create_view(
         &self,
         name: impl AsRef<str>,
         query: impl AsRef<str>,
         namespace_path: &[String],
-    ) -> Result<ViewDescription> {
-        validate_view_reference(name.as_ref(), namespace_path)?;
-        self.internal
-            .create_view(name.as_ref(), query.as_ref(), namespace_path)
-            .await
+    ) -> CreateViewBuilder {
+        CreateViewBuilder::new(
+            self.internal.clone(),
+            name.as_ref().to_owned(),
+            query.as_ref().to_owned(),
+            namespace_path.to_vec(),
+        )
     }
 
     /// What this database records about one view: its defining query and the
@@ -1273,6 +1454,24 @@ impl Connection {
         self.database().list_gpu_classes().await
     }
 
+    /// Read the responding server's build and Function runtime information.
+    ///
+    /// This request does not submit a query, Function, or job. It requires
+    /// System Usage permission. Embedded databases and older servers without
+    /// `GET /v1/server/info` return [`Error::NotSupported`]. During a rolling
+    /// upgrade, separate requests can report different query-node builds.
+    ///
+    /// ```no_run
+    /// # async fn example(db: &lancedb::Connection) -> lancedb::Result<()> {
+    /// let info = db.server_info().await?;
+    /// println!("{:?}", info.query_node);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn server_info(&self) -> Result<crate::server_info::ServerInfo> {
+        self.database().server_info().await
+    }
+
     /// List server-side jobs across the database's tables.
     ///
     /// Results are fetched lazily, one page at a time. See [`Listing`]
@@ -1293,6 +1492,37 @@ impl Connection {
         Listing::new(options, move |options| {
             let database = database.clone();
             async move { database.list_jobs(options).await }
+        })
+    }
+
+    /// List jobs using server-side filters, without scanning all history in the client.
+    ///
+    /// Filters are preserved on every page, including when resuming with a saved
+    /// token. Requests and errors occur during iteration, as with [`Self::list_jobs`].
+    ///
+    /// ```
+    /// # async fn example(connection: &lancedb::Connection) -> lancedb::Result<()> {
+    /// use futures::TryStreamExt;
+    /// use lancedb::{database::JobListFilter, listing::ListingOptions};
+    /// let mut filter = JobListFilter::default();
+    /// filter.table = Some("events".into());
+    /// let mut jobs = connection.list_jobs_filtered(filter, ListingOptions::default().page_limit(5));
+    /// if let Some(job) = jobs.try_next().await? {
+    ///     println!("{}", job.job_id);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn list_jobs_filtered(
+        &self,
+        filter: JobListFilter,
+        options: ListingOptions,
+    ) -> Listing<JobInfo> {
+        let database = self.database().clone();
+        Listing::new(options, move |options| {
+            let database = database.clone();
+            let filter = filter.clone();
+            async move { database.list_jobs_filtered(filter, options).await }
         })
     }
 
@@ -1549,6 +1779,7 @@ pub struct ConnectRequest {
 pub struct ConnectBuilder {
     request: ConnectRequest,
     embedding_registry: Option<Arc<dyn EmbeddingRegistry>>,
+    source_collect_threshold_bytes: usize,
     #[cfg(feature = "remote")]
     oauth_config: Option<crate::remote::OAuthConfig>,
 }
@@ -1572,6 +1803,8 @@ impl ConnectBuilder {
                 session: None,
             },
             embedding_registry: None,
+            source_collect_threshold_bytes:
+                crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
             #[cfg(feature = "remote")]
             oauth_config: None,
         }
@@ -1581,6 +1814,10 @@ impl ConnectBuilder {
     ///
     /// This option is only used for `db://` URIs
     /// and will be ignored for other URIs.
+    ///
+    /// If omitted, `db://` connections read `LANCEDB_API_KEY`. An explicit key
+    /// takes precedence. An empty variable is present and sends no `x-api-key`
+    /// header. The variable is not read when [`Self::oauth_config`] is set.
     ///
     /// # Arguments
     ///
@@ -1812,6 +2049,16 @@ impl ConnectBuilder {
         self
     }
 
+    /// Set the default non-rescannable merge source collection threshold in bytes.
+    ///
+    /// Defaults to 64 MiB. Tables opened or created from this connection inherit
+    /// this threshold for `merge_insert`, and [`MergeInsertBuilder::source_collect_threshold_bytes`]
+    /// can override it per operation.
+    pub fn source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
+        self.source_collect_threshold_bytes = bytes;
+        self
+    }
+
     #[cfg(feature = "remote")]
     fn apply_env_defaults(
         env_var_to_remote_storage_option: &[(&str, &str)],
@@ -1855,6 +2102,8 @@ impl ConnectBuilder {
         let region = options.region.ok_or_else(|| Error::InvalidInput {
             message: "A region is required when connecting to LanceDB Cloud".to_string(),
         })?;
+        // Match the Python client: an omitted key falls back to LANCEDB_API_KEY.
+        // Leave OAuth alone so an ambient key cannot collide with oauth_config.
         let api_key = match (&self.oauth_config, &options.api_key) {
             (Some(_), None) => String::new(),
             (Some(_), Some(_)) => {
@@ -1865,13 +2114,16 @@ impl ConnectBuilder {
                 });
             }
             (None, Some(key)) => key.clone(),
-            (None, None) => {
-                return Err(Error::InvalidInput {
-                    message:
-                        "An api_key or oauth_config is required when connecting to LanceDB Enterprise or LanceDB Cloud"
-                            .to_string(),
-                });
-            }
+            (None, None) => match std::env::var("LANCEDB_API_KEY") {
+                Ok(key) => key,
+                Err(_) => {
+                    return Err(Error::InvalidInput {
+                        message:
+                            "An api_key or oauth_config is required when connecting to LanceDB Enterprise or LanceDB Cloud"
+                                .to_string(),
+                    });
+                }
+            },
         };
 
         if self.oauth_config.is_some() && self.request.client_config.header_provider.is_some() {
@@ -1909,6 +2161,7 @@ impl ConnectBuilder {
             embedding_registry: self
                 .embedding_registry
                 .unwrap_or_else(|| Arc::new(MemoryRegistry::new())),
+            source_collect_threshold_bytes: self.source_collect_threshold_bytes,
         })
     }
 
@@ -1933,6 +2186,7 @@ impl ConnectBuilder {
                 embedding_registry: self
                     .embedding_registry
                     .unwrap_or_else(|| Arc::new(MemoryRegistry::new())),
+                source_collect_threshold_bytes: self.source_collect_threshold_bytes,
             })
         } else {
             let internal = Arc::new(ListingDatabase::connect_with_options(&self.request).await?);
@@ -1941,6 +2195,7 @@ impl ConnectBuilder {
                 embedding_registry: self
                     .embedding_registry
                     .unwrap_or_else(|| Arc::new(MemoryRegistry::new())),
+                source_collect_threshold_bytes: self.source_collect_threshold_bytes,
             })
         }
     }
@@ -1965,6 +2220,9 @@ use std::collections::HashSet;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NamespaceClientPushdownOperation {
     /// Execute queries on the namespace server via `query_table()` instead of locally.
+    ///
+    /// Queries with a nonempty `order_by` execute locally and require client access
+    /// to the table storage.
     QueryTable,
     /// Execute table creation on the namespace server via `create_table()`
     /// instead of using `declare_table` + local write.
@@ -1979,6 +2237,7 @@ pub struct ConnectNamespaceBuilder {
     read_consistency_interval: Option<std::time::Duration>,
     embedding_registry: Option<Arc<dyn EmbeddingRegistry>>,
     session: Option<Arc<lance::session::Session>>,
+    source_collect_threshold_bytes: usize,
     pushdown_operations: HashSet<NamespaceClientPushdownOperation>,
 }
 
@@ -1992,6 +2251,8 @@ impl ConnectNamespaceBuilder {
             read_consistency_interval: None,
             embedding_registry: None,
             session: None,
+            source_collect_threshold_bytes:
+                crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
             pushdown_operations: HashSet::new(),
         }
     }
@@ -2070,6 +2331,12 @@ impl ConnectNamespaceBuilder {
         self
     }
 
+    /// Set the default non-rescannable merge source collection threshold in bytes.
+    pub fn source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
+        self.source_collect_threshold_bytes = bytes;
+        self
+    }
+
     /// Add operations to push down to the namespace server.
     ///
     /// When operations are added, they will be executed on the namespace server
@@ -2079,6 +2346,10 @@ impl ConnectNamespaceBuilder {
     /// Available operations:
     /// - [`NamespaceClientPushdownOperation::QueryTable`]: Execute queries via `namespace.query_table()`
     /// - [`NamespaceClientPushdownOperation::CreateTable`]: Execute table creation via `namespace.create_table()`
+    ///
+    /// Some query options cannot be represented in the namespace request. A query
+    /// with a nonempty `order_by` executes locally and requires client access to
+    /// the table storage.
     ///
     /// By default, no operations are pushed down (all executed locally).
     pub fn pushdown_operation(mut self, operation: NamespaceClientPushdownOperation) -> Self {
@@ -2121,6 +2392,7 @@ impl ConnectNamespaceBuilder {
             embedding_registry: self
                 .embedding_registry
                 .unwrap_or_else(|| Arc::new(MemoryRegistry::new())),
+            source_collect_threshold_bytes: self.source_collect_threshold_bytes,
         })
     }
 }
@@ -2153,6 +2425,8 @@ mod test_utils {
             Self {
                 internal,
                 embedding_registry: Arc::new(MemoryRegistry::new()),
+                source_collect_threshold_bytes:
+                    crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
             }
         }
 
@@ -2169,6 +2443,8 @@ mod test_utils {
             Self {
                 internal,
                 embedding_registry: Arc::new(MemoryRegistry::new()),
+                source_collect_threshold_bytes:
+                    crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
             }
         }
     }
@@ -2209,6 +2485,191 @@ mod tests {
             Err(Error::NotSupported { .. })
         ));
     }
+
+    /// Marker for a re-exec of this test binary. The value is the libtest name.
+    #[cfg(feature = "remote")]
+    const LANCEDB_API_KEY_TEST_CHILD: &str = "LANCEDB_API_KEY_TEST_CHILD";
+
+    #[cfg(feature = "remote")]
+    fn lancedb_api_key_libtest_name(function: &str) -> String {
+        let module_path = module_path!();
+        let prefix = concat!(env!("CARGO_PKG_NAME"), "::");
+        let relative = module_path.strip_prefix(prefix).unwrap_or(module_path);
+        format!("{relative}::{function}")
+    }
+
+    /// Applies `LANCEDB_API_KEY` on a child process, then runs one test case.
+    ///
+    /// `std::env::set_var` and `remove_var` are unsound once other threads in
+    /// this process exist. A `serial_test` lock does not cover those threads,
+    /// and restoring the variable from `Drop` has the same race. The child is
+    /// this test binary filtered to the one case, with the variable set or
+    /// removed before spawn.
+    #[cfg(feature = "remote")]
+    fn run_lancedb_api_key_child(test_name: &str, api_key: Option<&str>) {
+        let executable = std::env::current_exe().expect("current test executable");
+        let mut command = std::process::Command::new(executable);
+        command
+            .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+            .env(LANCEDB_API_KEY_TEST_CHILD, test_name)
+            .env("CARGO_TERM_COLOR", "never");
+        match api_key {
+            Some(api_key) => {
+                command.env("LANCEDB_API_KEY", api_key);
+            }
+            None => {
+                command.env_remove("LANCEDB_API_KEY");
+            }
+        }
+        let output = command
+            .output()
+            .unwrap_or_else(|error| panic!("failed to spawn {test_name}: {error}"));
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let completed = format!("LANCEDB_API_KEY_CASE_OK {test_name}");
+        assert!(
+            output.status.success()
+                && combined.contains("test result: ok. 1 passed;")
+                && combined.contains(&completed),
+            "child {test_name} failed ({})\n{combined}",
+            output.status,
+        );
+    }
+
+    #[cfg(feature = "remote")]
+    fn lancedb_api_key_case_entered(function: &str, api_key: Option<&str>) -> bool {
+        let test_name = lancedb_api_key_libtest_name(function);
+        if std::env::var(LANCEDB_API_KEY_TEST_CHILD).ok().as_deref() == Some(test_name.as_str()) {
+            true
+        } else {
+            run_lancedb_api_key_child(&test_name, api_key);
+            false
+        }
+    }
+
+    #[cfg(feature = "remote")]
+    fn lancedb_api_key_case_ok(function: &str) {
+        use std::io::Write;
+
+        let test_name = lancedb_api_key_libtest_name(function);
+        let mut stderr = std::io::stderr().lock();
+        writeln!(stderr, "LANCEDB_API_KEY_CASE_OK {test_name}")
+            .expect("write LANCEDB_API_KEY case marker");
+        stderr.flush().expect("flush LANCEDB_API_KEY case marker");
+    }
+
+    #[cfg(feature = "remote")]
+    macro_rules! lancedb_api_key_test {
+        ($name:ident, $api_key:expr, $body:block) => {
+            #[tokio::test]
+            async fn $name() {
+                const CASE: &str = stringify!($name);
+                if !lancedb_api_key_case_entered(CASE, $api_key) {
+                    return;
+                }
+                $body
+                lancedb_api_key_case_ok(CASE);
+            }
+        };
+    }
+
+    #[cfg(feature = "remote")]
+    async fn remote_api_key_header(api_key: Option<&str>) -> Result<Option<String>> {
+        let mut builder = connect("db://my-db")
+            .region("us-east-1")
+            .host_override("https://example.com");
+        if let Some(api_key) = api_key {
+            builder = builder.api_key(api_key);
+        }
+        let connection = builder.execute().await?;
+        let (_namespace, properties) = connection.namespace_client_config().await?;
+        Ok(properties.get("header.x-api-key").cloned())
+    }
+
+    #[cfg(feature = "remote")]
+    lancedb_api_key_test!(
+        test_connect_remote_lancedb_api_key_from_env,
+        Some("env-api-key"),
+        {
+            let header = remote_api_key_header(None)
+                .await
+                .expect("LANCEDB_API_KEY should satisfy a remote connection");
+            assert_eq!(header.as_deref(), Some("env-api-key"));
+        }
+    );
+
+    #[cfg(feature = "remote")]
+    lancedb_api_key_test!(
+        test_connect_remote_lancedb_api_key_explicit_wins,
+        Some("env-api-key"),
+        {
+            let header = remote_api_key_header(Some("explicit-api-key"))
+                .await
+                .expect("explicit api_key should still connect");
+            assert_eq!(header.as_deref(), Some("explicit-api-key"));
+        }
+    );
+
+    #[cfg(feature = "remote")]
+    lancedb_api_key_test!(
+        test_connect_remote_empty_lancedb_api_key_sends_no_header,
+        Some(""),
+        {
+            // Python uses `api_key is None`, so an empty LANCEDB_API_KEY is present.
+            let header = remote_api_key_header(None)
+                .await
+                .expect("an empty LANCEDB_API_KEY should still connect");
+            assert_eq!(header, None);
+        }
+    );
+
+    #[cfg(feature = "remote")]
+    lancedb_api_key_test!(
+        test_connect_remote_lancedb_api_key_required_when_unset,
+        None,
+        {
+            let result = connect("db://my-db").region("us-east-1").execute().await;
+            match result {
+                Err(Error::InvalidInput { message })
+                    if message
+                        == "An api_key or oauth_config is required when connecting to LanceDB Enterprise or LanceDB Cloud" =>
+                    {}
+                Err(err) => panic!("expected missing api key error, got {err:?}"),
+                Ok(_) => panic!("expected missing api key error, got a connection"),
+            }
+        }
+    );
+
+    #[cfg(feature = "remote")]
+    lancedb_api_key_test!(
+        test_connect_remote_lancedb_api_key_ignored_for_oauth,
+        Some("env-api-key"),
+        {
+            let oauth_config = crate::remote::OAuthConfig {
+                issuer_url: "https://issuer.example.com".to_string(),
+                client_id: "client-id".to_string(),
+                client_secret: Some("secret".to_string()),
+                scopes: vec!["scope".to_string()],
+                flow: crate::remote::OAuthFlow::ClientCredentials,
+                client_auth_method: None,
+                refresh_buffer_secs: None,
+                resource: None,
+                audience: None,
+                token_cache: None,
+            };
+
+            connect("db://my-db")
+                .region("us-east-1")
+                .host_override("https://example.com")
+                .oauth_config(oauth_config)
+                .execute()
+                .await
+                .expect("oauth_config should connect without consuming LANCEDB_API_KEY");
+        }
+    );
 
     #[cfg(feature = "remote")]
     #[test]
@@ -2733,6 +3194,14 @@ mod tests {
             "unexpected clone error: {err:?}"
         );
 
+        let preserved = db
+            .clone_table(target, "missing-source.lance")
+            .exist_ok(true)
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(preserved.name(), target);
+
         // Reopen both tables to verify that the failed clone left their data and versions intact.
         for (name, expected_data) in [("source", source_data), ("target", target_data)] {
             let table = db.open_table(name).execute().await.unwrap();
@@ -2750,8 +3219,9 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
     #[tokio::test]
-    async fn test_clone_table() {
+    async fn test_clone_table(#[values(false, true)] exist_ok: bool) {
         let tmp_dir = tempdir().unwrap();
         let uri = tmp_dir.path().to_str().unwrap();
         let db = connect(uri).execute().await.unwrap();
@@ -2776,6 +3246,7 @@ mod tests {
         // Clone the table
         let cloned_table = db
             .clone_table("cloned_table", source_uri)
+            .exist_ok(exist_ok)
             .execute()
             .await
             .unwrap();

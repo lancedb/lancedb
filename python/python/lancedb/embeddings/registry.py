@@ -6,6 +6,7 @@ from typing import Dict, Mapping, Optional, Set, Tuple, Type, Union
 
 from pydantic import TypeAdapter
 
+from ..util import _format_field_path
 from .base import (
     EmbeddingFunction,
     EmbeddingFunctionConfig,
@@ -56,6 +57,22 @@ def _embedding_column_pairs(
             add_pair(source_column, vector_column)
 
     return pairs
+
+
+def _embedding_for_column(
+    configs: Mapping[str, EmbeddingFunctionConfig], column: Optional[str]
+) -> Optional[EmbeddingFunctionConfig]:
+    if column is None:
+        return None
+    config = configs.get(column)
+    if config is not None or not column.startswith("`"):
+        return config
+
+    # Inferred paths can quote a literal field name stored in the metadata.
+    for name, config in configs.items():
+        if _format_field_path([name]) == column:
+            return config
+    return None
 
 
 class EmbeddingFunctionRegistry:

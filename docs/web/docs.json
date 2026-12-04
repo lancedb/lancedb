@@ -28,6 +28,10 @@
   "favicon": "/static/favicon.ico",
   "redirects": [
     {
+      "source": "/ingestion/migrate-from-embedded",
+      "destination": "/ingestion/attach-database"
+    },
+    {
       "source": "/enterprise/expected-performance",
       "destination": "/search/vector-search#expected-performance"
     },
@@ -81,7 +85,7 @@
     },
     {
       "source": "/basics/offerings",
-      "destination": "/#architecture"
+      "destination": "/basics/embedded-vs-enterprise"
     },
     {
       "source": "/enterprise/deployment",
@@ -387,6 +391,7 @@
               "quickstart",
               "basics/sdk",
               "basics/sql",
+              "tools/cli",
               "basics/agentic-skills",
               "deployment/support"
             ]
@@ -414,7 +419,7 @@
               "ingestion/delete",
               "ingestion/realtime-write",
               "ingestion/define-storage-integration",
-              "ingestion/migrate-from-embedded",
+              "ingestion/attach-database",
               "ingestion/import",
               "enterprise/distributed-write",
               "enterprise/distributed-real-time-write"
@@ -445,6 +450,7 @@
               "curation/create-function",
               "curation/chunking",
               "curation/statistical-sampling",
+              "curation/semantic-sampling",
               "curation/selective-sampling",
               "curation/aggregate",
               "curation/join",
@@ -496,6 +502,7 @@
               "management/materialized-view",
               "management/secret",
               "management/function",
+              "management/function-failures",
               "management/storage-integration"
             ]
           },
@@ -542,6 +549,8 @@
             "group": "SQL Reference",
             "pages": [
               "sql/index",
+              "sql/describe",
+              "sql/pagination",
               "sql/data-types",
               {
                 "group": "DDL",
@@ -616,6 +625,7 @@
             "group": "Embedding Providers",
             "pages": [
               "integrations/embedding/huggingface",
+              "integrations/embedding/assetfeed",
               "integrations/embedding/aws",
               "integrations/embedding/cohere",
               "integrations/embedding/colpali",
@@ -637,6 +647,7 @@
             "group": "Rerankers",
             "pages": [
               "integrations/reranking/answerdotai",
+              "integrations/reranking/assetfeed",
               "integrations/reranking/cohere",
               "integrations/reranking/colbert",
               "integrations/reranking/jina",
@@ -654,7 +665,8 @@
               "integrations/data/pandas_and_pyarrow",
               "integrations/data/polars_arrow",
               "integrations/data/dlt",
-              "integrations/data/voxel51"
+              "integrations/data/voxel51",
+              "integrations/data/firecrawl"
             ]
           },
           {
@@ -668,6 +680,7 @@
               "integrations/ai/llamaIndex",
               "integrations/ai/genkit",
               "integrations/ai/kiln",
+              "integrations/ai/mastra",
               "integrations/ai/prompttools",
               "integrations/ai/synthetic-data-kit",
               "integrations/ai/vscode"

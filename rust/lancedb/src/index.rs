@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+use arrow_schema::Field;
 use chrono::{DateTime, Utc};
+use lance::index::IndexBuildProgress;
 use lance::index::scalar::IndexDetails;
 use scalar::FtsIndexBuilder;
 use serde::Deserialize;
@@ -11,12 +13,14 @@ use std::time::Duration;
 use vector::IvfFlatIndexBuilder;
 
 use crate::index::vector::IvfRqIndexBuilder;
+use crate::utils::{supported_vector_data_type, supports_btree_field};
 use crate::{DistanceType, Error, Result, job::Job, table::BaseTable};
 
 use self::{
     scalar::{
         BTreeIndexBuilder, BitmapIndexBuilder, BloomFilterIndexBuilder, FmIndexBuilder,
-        LabelListIndexBuilder, NGramIndexBuilder, RTreeIndexBuilder, ZoneMapIndexBuilder,
+        LabelListIndexBuilder, NGramIndexBuilder, PluginIndexBuilder, RTreeIndexBuilder,
+        ZoneMapIndexBuilder,
     },
     vector::{
         IvfHnswFlatIndexBuilder, IvfHnswPqIndexBuilder, IvfHnswSqIndexBuilder, IvfPqIndexBuilder,
@@ -25,8 +29,35 @@ use self::{
 };
 
 pub mod scalar;
+pub(crate) mod tokenizer_model;
 pub mod vector;
 pub mod waiter;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AutoIndex {
+    IvfPq,
+    BTree,
+}
+
+impl AutoIndex {
+    pub(crate) fn resolve(field: &Field) -> Option<Self> {
+        if supported_vector_data_type(field.data_type()) {
+            Some(Self::IvfPq)
+        } else if supports_btree_field(field) {
+            Some(Self::BTree)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn unsupported_message(field: &Field) -> String {
+        format!(
+            "there are no indices supported for the field `{}` with the data type {}",
+            field.name(),
+            field.data_type()
+        )
+    }
+}
 
 /// Supported index types.
 #[derive(Debug, Clone)]
@@ -34,7 +65,7 @@ pub enum Index {
     Auto,
     /// A `BTree` index is an sorted index on scalar columns.
     /// This index is good for scalar columns with mostly distinct values and does best when
-    /// the query is highly selective. It can apply to numeric, temporal, and string columns.
+    /// the query is highly selective. It can apply to numeric, temporal, string, and binary columns.
     ///
     /// BTree index is useful to answer queries with
     /// equality (`=`), inequality (`>`, `>=`, `<`, `<=`),and range queries.
@@ -73,6 +104,24 @@ pub enum Index {
     /// An R-tree index accelerates spatial intersection filters on GeoArrow geometries.
     /// Native creation requires the `geo` feature.
     RTree(RTreeIndexBuilder),
+
+    /// Configure a scalar index of a type recognized by a registered database plugin.
+    ///
+    /// Select the type by name and provide optional JSON parameters with
+    /// [`PluginIndexBuilder`]. Prefer a dedicated variant when one is available.
+    ///
+    /// ```
+    /// use lancedb::index::{Index, scalar::PluginIndexBuilder};
+    ///
+    /// # async fn create_zonemap(table: &lancedb::Table) -> lancedb::Result<()> {
+    /// table
+    ///     .create_index(&["timestamp"], Index::Plugin(PluginIndexBuilder::new("zonemap")?))
+    ///     .execute()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    Plugin(PluginIndexBuilder),
 
     /// Full text search index using BM25.
     ///
@@ -220,9 +269,11 @@ pub struct IndexBuilder {
     pub(crate) index: Index,
     pub(crate) columns: Vec<String>,
     pub(crate) replace: bool,
+    pub(crate) exist_ok: bool,
     pub(crate) wait_timeout: Option<Duration>,
     pub(crate) train: bool,
     pub(crate) name: Option<String>,
+    pub(crate) progress: Option<Arc<dyn IndexBuildProgress>>,
 }
 
 impl IndexBuilder {
@@ -232,9 +283,11 @@ impl IndexBuilder {
             index,
             columns,
             replace: true,
+            exist_ok: false,
             train: true,
             wait_timeout: None,
             name: None,
+            progress: None,
         }
     }
 
@@ -324,12 +377,73 @@ impl IndexBuilder {
         self
     }
 
+    /// Preserve an existing index with the requested name. Defaults to false.
+    /// This takes precedence over `replace`; a skipped creation does not rebuild.
+    ///
+    /// ```no_run
+    /// # async fn example(table: &lancedb::Table) -> lancedb::Result<()> {
+    /// table.create_index(&["id"], lancedb::index::Index::Auto)
+    ///     .exist_ok(true).execute().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn exist_ok(mut self, exist_ok: bool) -> Self {
+        self.exist_ok = exist_ok;
+        self
+    }
+
     /// Duration of time to wait for asynchronous indexing to complete. If not set,
     /// `create_index()` will not wait.
     ///
     /// This is not supported for `NativeTable` since indexing is synchronous.
     pub fn wait_timeout(mut self, d: Duration) -> Self {
         self.wait_timeout = Some(d);
+        self
+    }
+
+    /// Progress callback for index building and distributed index finalization.
+    ///
+    /// LanceDB Embedded only. Supplying this callback to a LanceDB Enterprise table returns
+    /// [`Error::NotSupported`](crate::Error::NotSupported) when executed. For Enterprise job
+    /// progress, use [`Self::execute_async`] and [`Job::wait_with_progress`] instead.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use async_trait::async_trait;
+    /// use lance::index::IndexBuildProgress;
+    /// use lancedb::{Table, index::Index};
+    ///
+    /// #[derive(Debug)]
+    /// struct LogProgress;
+    ///
+    /// #[async_trait]
+    /// impl IndexBuildProgress for LogProgress {
+    ///     async fn stage_start(&self, stage: &str, total: Option<u64>, unit: &str) -> lance::Result<()> {
+    ///         eprintln!("{stage}: started (total: {total:?} {unit})");
+    ///         Ok(())
+    ///     }
+    ///
+    ///     async fn stage_progress(&self, stage: &str, completed: u64) -> lance::Result<()> {
+    ///         eprintln!("{stage}: {completed} completed");
+    ///         Ok(())
+    ///     }
+    ///
+    ///     async fn stage_complete(&self, stage: &str) -> lance::Result<()> {
+    ///         eprintln!("{stage}: complete");
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// # async fn example(table: &Table) -> lancedb::Result<()> {
+    /// table.create_index(&["vector"], Index::Auto)
+    ///     .progress(Arc::new(LogProgress))
+    ///     .execute_async().await?
+    ///     .wait().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn progress(mut self, progress: Arc<dyn IndexBuildProgress>) -> Self {
+        self.progress = Some(progress);
         self
     }
 
@@ -562,7 +676,9 @@ pub struct IndexStatistics {
 
 #[cfg(test)]
 mod tests {
-    use super::IndexType;
+    use super::{AutoIndex, Field, IndexType};
+    use arrow_schema::DataType;
+    use std::sync::Arc;
 
     #[test]
     fn builtin_scalar_index_type_names() {
@@ -587,6 +703,42 @@ mod tests {
                     index_type
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_resolve_auto_index() {
+        let vector =
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 16);
+        for (data_type, expected) in [
+            (DataType::Int32, Some(AutoIndex::BTree)),
+            (DataType::Utf8, Some(AutoIndex::BTree)),
+            (DataType::LargeUtf8, Some(AutoIndex::BTree)),
+            (DataType::Utf8View, Some(AutoIndex::BTree)),
+            (DataType::Binary, Some(AutoIndex::BTree)),
+            (DataType::LargeBinary, Some(AutoIndex::BTree)),
+            (DataType::Null, None),
+            (vector.clone(), Some(AutoIndex::IvfPq)),
+            (
+                DataType::List(Arc::new(Field::new("item", vector, true))),
+                Some(AutoIndex::IvfPq),
+            ),
+            (
+                DataType::List(Arc::new(Field::new("item", DataType::Int32, true))),
+                None,
+            ),
+            (
+                DataType::Struct(vec![Field::new("child", DataType::Int32, true)].into()),
+                None,
+            ),
+        ] {
+            let field = Field::new("value", data_type, true);
+            assert_eq!(
+                AutoIndex::resolve(&field),
+                expected,
+                "{}",
+                field.data_type()
+            );
         }
     }
 }

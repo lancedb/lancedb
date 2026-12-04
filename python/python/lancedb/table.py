@@ -11,8 +11,10 @@ import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from functools import cached_property
+from itertools import chain
+from os import PathLike
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -32,22 +34,32 @@ from typing import (
 )
 from urllib.parse import urlparse
 
-from lancedb.scannable import _hf_batches, _register_optional_converters, to_scannable
+from lancedb.scannable import (
+    Scannable,
+    _hf_batches,
+    _register_optional_converters,
+    to_scannable,
+)
 
 from . import __version__
-from ._lancedb import _parse_field_path
+from ._lancedb import FunctionColumnStatus, _parse_field_path, _uses_sql_subquery_filter
 from ._blob import (
     BlobFile,
     _normalize_blob_descriptor,
     _normalize_blob_row_ids,
+    _validate_blob_buffer_size,
     _wrap_blob_files,
     strip_auto_row_ids,
     validate_blob_mode,
 )
 from .types import BlobMode
-from lancedb.arrow import peek_reader
+from lancedb.arrow import AsyncRecordBatchReader
+from lancedb.sql import QueryParameters, to_parameter_batch
 from lancedb.background_loop import LOOP, embedding_executor
+from lancedb.prewarm import PrewarmDataPlan, PrewarmDataResult
 from lancedb.job import AsyncJob, Job, _typed_job
+from lancedb.compaction import CompactionResult
+from lancedb.cleanup import CleanupPlan, CleanupResult, _validate_min_age_seconds
 from .dependencies import (
     _check_for_hugging_face,
     _check_for_lance,
@@ -64,7 +76,7 @@ import numpy as np
 
 from .common import DATA, VEC, VECTOR_COLUMN_NAME
 from .embeddings import EmbeddingFunctionConfig, EmbeddingFunctionRegistry
-from .embeddings.registry import _embedding_column_pairs
+from .embeddings.registry import _embedding_column_pairs, _embedding_for_column
 from .index import (
     BTree,
     IvfFlat,
@@ -75,6 +87,10 @@ from .index import (
     LabelList,
     Fm,
     NGram,
+    ZoneMap,
+    RTree,
+    ScalarPlugin,
+    BloomFilter,
     HnswPq,
     HnswSq,
     HnswFlat,
@@ -82,13 +98,17 @@ from .index import (
 )
 from .expr import Expr
 from .functions import (
+    FunctionErrors,
+    AsyncFunctionErrors,
+    FunctionProvenance,
     FunctionRetryPolicy,
     FunctionApplication,
     RefreshColumnResult as RefreshColumnJobResult,
 )
 from .merge import LanceMergeInsertBuilder
-from .pydantic import LanceModel, model_to_dict
+from .pydantic import LanceModel, _model_value_to_arrow_compatible, model_to_dict
 from .query import (
+    FullTextOperator,
     AnalyzePlanDistributedMetrics,
     AsyncFTSQuery,
     AsyncHybridQuery,
@@ -120,7 +140,9 @@ from .schema import (
     is_blob_v2_field,
     row_addressable_blob_v2_paths,
     schema_has_blob_field,
+    type_contains_map,
 )
+from .resources import _resource_options
 
 
 def _should_push_down_query_table(
@@ -129,13 +151,44 @@ def _should_push_down_query_table(
     return namespace_client is not None and "QueryTable" in pushdown_operations
 
 
-def _requires_local_namespace_execution(query: Query) -> bool:
+def _requires_local_namespace_execution(
+    query: Query, table: Optional[AsyncTable] = None
+) -> bool:
     # The namespace QueryTable request does not support these query options.
+    _fts_wand = (
+        query.full_text_query.wand_factor if query.full_text_query is not None else None
+    )
+    _fts_forces_local = _fts_wand is not None and _fts_wand != 1.0
     return (
-        query.take_offsets is not None
+        (isinstance(query.filter, str) and _uses_sql_subquery_filter(query.filter))
+        or query.take_offsets is not None
         or query.take_row_ids is not None
+        or (
+            query.with_row_address
+            and query.vector is None
+            and query.full_text_query is None
+            and table is not None
+            and table._inner._is_native()
+        )
         or query.search_effort is not None
         or query.approx_mode is not None
+        # The namespace QueryTable request has no order_by field. Pushing a
+        # nonempty ordering down would drop it and return the wrong top-K rows.
+        or bool(query.order_by)
+        # An ordered scan is a local manifest-order guarantee. The request has
+        # no scan-order field, so run it locally where storage is available.
+        or query.scan_in_order is True
+        or (
+            query.full_text_query is not None
+            and query.fast_search is True
+            and query.vector is None
+        )
+        # Namespace QueryTable cannot represent non-default wand_factor values.
+        # wand_factor=1.0 is equivalent to None and remains eligible for pushdown.
+        or _fts_forces_local
+        # A hybrid vector subquery carries this sentinel when its FTS sibling
+        # requires local execution, ensuring both legs use the same snapshot.
+        or query._force_local_namespace
     )
 
 
@@ -164,6 +217,36 @@ def _validate_index_accelerator(accelerator: Any) -> None:
         torch.cuda.init()
     except (RuntimeError, AssertionError) as err:
         raise RuntimeError(_CUDA_UNAVAILABLE_MESSAGE) from err
+
+
+def _create_accelerated_index(dataset, *, exist_ok=False, name=None, **options):
+    if exist_ok:
+        parts = _parse_field_path(options["column"])
+        default_name = ".".join(parts)
+        if any("." in part for part in parts):
+            default_name = ".".join(
+                "`" + part.replace("`", "``") + "`"
+                if any(
+                    not character.isalnum() and character != "_" for character in part
+                )
+                else part
+                for part in parts
+            )
+        name = name or f"{default_name}_idx"
+        dataset.checkout_latest()
+        if any(index["name"] == name for index in dataset.list_indices()):
+            return
+        options["replace"] = False
+        options["name"] = name
+    _validate_index_accelerator(options.get("accelerator"))
+    try:
+        dataset.create_index(**options)
+    except Exception:
+        if exist_ok:
+            dataset.checkout_latest()
+            if any(index["name"] == name for index in dataset.list_indices()):
+                return
+        raise
 
 
 def _polars_predicate_pushdown_barrier(frame: Any) -> Any:
@@ -254,15 +337,15 @@ def _maybe_add_fts_error_note(
 
 
 if TYPE_CHECKING:
-    from .db import LanceDBConnection
+    from .db import DBConnection, LanceDBConnection
     from ._lancedb import (
         Table as LanceDBTable,
+        StagedWrite as NativeStagedWrite,
         OptimizeStats,
         CleanupStats,
         CompactionStats,
         Tag,
         AddColumnsResult,
-        FunctionErrors,
         RefreshColumnResult,
         AddResult,
         AlterColumnsResult,
@@ -300,6 +383,10 @@ IndexConfigType = Union[
     LabelList,
     Fm,
     NGram,
+    ZoneMap,
+    RTree,
+    ScalarPlugin,
+    BloomFilter,
     FTS,
 ]
 
@@ -398,6 +485,37 @@ class CompactionOptions(TypedDict, total=False):
 
 # Known distance metrics for legacy API detection
 KNOWN_METRICS = {"l2", "cosine", "dot", "hamming"}
+
+# Defaults of the legacy create_index() parameters. Setting any of them to
+# another value selects the legacy API.
+_LEGACY_CREATE_INDEX_DEFAULTS = {
+    "num_partitions": None,
+    "num_sub_vectors": None,
+    "vector_column_name": VECTOR_COLUMN_NAME,
+    "accelerator": None,
+    "index_cache_size": None,
+    "num_bits": 8,
+    "index_type": "IVF_PQ",
+    "max_iterations": 50,
+    "sample_rate": 256,
+    "m": 20,
+    "ef_construction": 300,
+    "target_partition_size": None,
+}
+
+
+def _legacy_create_index_params(**params: Any) -> List[str]:
+    """Return the names of the legacy create_index() parameters that are set."""
+    names = []
+    for name, value in params.items():
+        if name == "index_type":
+            # "VECTOR" is accepted as an alias of the default by Enterprise.
+            is_default = str(value).upper() in ("IVF_PQ", "VECTOR")
+        else:
+            is_default = value == _LEGACY_CREATE_INDEX_DEFAULTS[name]
+        if not is_default:
+            names.append(name)
+    return names
 
 
 def _blob_value_to_storage(value: Any) -> Optional[dict]:
@@ -504,6 +622,129 @@ def _blob_input_to_arrow(data: Any, schema: Optional[pa.Schema]) -> Optional[pa.
     return table
 
 
+def _split_map_values(data: Any, schema: Optional[pa.Schema]) -> Tuple[Any, dict]:
+    """Take the values of map fields out of Python rows or a pandas DataFrame.
+
+    Arrow infers a dict as a struct, which cannot be cast to a map, and fails on
+    dicts with non-string keys. The values are converted with the target type
+    instead, by `_set_map_columns`.
+    """
+    if schema is None:
+        return data, {}
+    if isinstance(data, list):
+        names = [
+            field.name
+            for field in schema
+            if type_contains_map(field.type)
+            and any(isinstance(row, dict) and field.name in row for row in data)
+        ]
+        if not names:
+            return data, {}
+        values = {name: [row.get(name) for row in data] for name in names}
+        return [{**row, **{name: None for name in names}} for row in data], values
+    names = [
+        field.name
+        for field in schema
+        if type_contains_map(field.type) and field.name in data.columns
+    ]
+    if not names:
+        return data, {}
+    values = {
+        name: [
+            None
+            if value is pd.NA or isinstance(value, float) and np.isnan(value)
+            else value
+            for value in data[name]
+        ]
+        for name in names
+    }
+    return data.assign(**{name: None for name in names}), values
+
+
+def _map_input_type(target_type: pa.DataType, values: list) -> pa.DataType:
+    """The type of `values` with the map and struct layout of `target_type`.
+
+    Other types are inferred from the values, so that `_cast_to_target_schema`
+    checks and encodes them as for any other input. Map keys take the target key
+    type after a checked cast, because PyArrow 16 cannot cast map keys.
+    """
+    if not type_contains_map(target_type):
+        return pa.array(values).type
+    present = [value for value in values if value is not None]
+    if pa.types.is_map(target_type):
+        pairs = [
+            pair
+            for value in present
+            for pair in (value.items() if isinstance(value, dict) else value)
+        ]
+        pa.array([key for key, _ in pairs]).cast(target_type.key_type)
+        return pa.map_(
+            target_type.key_type,
+            _map_input_type(target_type.item_type, [item for _, item in pairs]),
+        )
+    if pa.types.is_struct(target_type):
+        types = {field.name: field.type for field in target_type}
+        names = list(types)
+        names += sorted({key for value in present for key in value} - set(names))
+        return pa.struct(
+            [
+                (
+                    name,
+                    _map_input_type(
+                        types.get(name, pa.null()),
+                        [value.get(name) for value in present],
+                    ),
+                )
+                for name in names
+            ]
+        )
+    return pa.list_(
+        _map_input_type(
+            target_type.value_type, [item for value in present for item in value]
+        )
+    )
+
+
+def _set_map_columns(table: pa.Table, values: dict, schema: pa.Schema) -> pa.Table:
+    for name, column_values in values.items():
+        target_type = schema.field(name).type
+        # The same conversion as for model rows, which rejects keys and values that
+        # Arrow cannot store losslessly, such as timezone-aware times.
+        column_values = [_model_value_to_arrow_compatible(v) for v in column_values]
+        input_type = _map_input_type(target_type, column_values)
+        table = table.set_column(
+            table.schema.get_field_index(name),
+            pa.field(name, input_type),
+            pa.array(column_values, type=input_type),
+        )
+    return table
+
+
+def _rows_to_arrow(data: Any, schema: Optional[pa.Schema]) -> Optional[pa.Table]:
+    """Convert Python rows or a pandas DataFrame whose blob or map fields need the
+    target schema.
+
+    Returns None when no column needs it, so the caller can infer every type.
+    """
+    is_rows = isinstance(data, list) and data and isinstance(data[0], dict)
+    is_frame = _check_for_pandas(data) and isinstance(data, pd.DataFrame)
+    if not (is_rows or is_frame):
+        return _blob_input_to_arrow(data, schema)
+    data, map_values = _split_map_values(data, schema)
+    table = _blob_input_to_arrow(data, schema)
+    if not map_values:
+        return table
+    if table is None:
+        table = (
+            pa.Table.from_pylist(data)
+            if is_rows
+            else pa.Table.from_pandas(
+                data, preserve_index=False
+            ).replace_schema_metadata(None)
+        )
+    return _set_map_columns(table, map_values, schema)
+
+
 def _into_pyarrow_reader(
     data, schema: Optional[pa.Schema] = None
 ) -> pa.RecordBatchReader:
@@ -546,12 +787,12 @@ def _into_pyarrow_reader(
             return pa.Table.from_batches(data).to_reader()
         else:
             data = _serialize_json_values(data, schema)
-            table = _blob_input_to_arrow(data, schema)
+            table = _rows_to_arrow(data, schema)
             return (
                 table if table is not None else pa.Table.from_pylist(data)
             ).to_reader()
     elif _check_for_pandas(data) and isinstance(data, pd.DataFrame):
-        table = _blob_input_to_arrow(data, schema)
+        table = _rows_to_arrow(data, schema)
         if table is None:
             table = pa.Table.from_pandas(data, preserve_index=False)
         # Do not serialize Pandas metadata
@@ -613,15 +854,68 @@ def _iterator_to_reader(
             if table.schema != schema:
                 try:
                     table = table.cast(schema)
-                except pa.lib.ArrowInvalid:
+                except (ValueError, pa.ArrowNotImplementedError, pa.ArrowTypeError):
                     raise ValueError(
                         f"Input iterator yielded a batch with schema that "
                         f"does not match the schema of other batches.\n"
-                        f"Expected:\n{schema}\nGot:\n{batch.schema}"
+                        f"Expected:\n{schema}\nGot:\n{table.schema}"
                     )
             yield from table.to_batches()
 
     return pa.RecordBatchReader.from_batches(schema, gen())
+
+
+async def _prepare_add_data(
+    data: DATA,
+    schema: pa.Schema,
+    mode: AddMode,
+    on_bad_vectors: Optional[OnBadVectorsType],
+    fill_value: Optional[float],
+) -> Scannable:
+    data = _serialize_json_values(data, schema)
+    typed_table = _rows_to_arrow(data, schema)
+    if typed_table is not None:
+        data = typed_table
+    if on_bad_vectors is None:
+        on_bad_vectors = "error"
+    if fill_value is None:
+        fill_value = 0.0
+
+    # _sanitize_data is an old code path, but we will use it until the
+    # new code path is ready.
+    if mode == "overwrite":
+        # For overwrite, apply the same preprocessing as create_table
+        # so vector columns are inferred as FixedSizeList.
+        data, _ = await asyncio.to_thread(
+            sanitize_create_table,
+            data,
+            None,
+            on_bad_vectors=on_bad_vectors,
+            fill_value=fill_value,
+            overwrite_schema=schema,
+        )
+        if blob_v2_column_paths(schema):
+            # Plain bytes cannot be inferred as blob v2. Keep matching blob
+            # fields while allowing other columns to use the inferred schema.
+            target_schema = _preserve_blob_v2_fields(data.schema, schema)
+            data = _cast_to_target_schema(data, target_schema)
+    elif on_bad_vectors != "error" or (
+        schema.metadata is not None and b"embedding_functions" in schema.metadata
+    ):
+        data = await asyncio.to_thread(
+            _sanitize_data,
+            data,
+            schema,
+            metadata=schema.metadata,
+            on_bad_vectors=on_bad_vectors,
+            fill_value=fill_value,
+            allow_subschema=True,
+        )
+    _register_optional_converters()
+    # Converting an iterator peeks at its first item.  A synchronous query in
+    # that iterator schedules work on LOOP, so peeking on LOOP's own thread
+    # would deadlock waiting for itself.
+    return await asyncio.to_thread(to_scannable, data)
 
 
 def _sanitize_data(
@@ -632,6 +926,7 @@ def _sanitize_data(
     fill_value: float = 0.0,
     *,
     allow_subschema: bool = False,
+    overwrite_schema: Optional[pa.Schema] = None,
 ) -> pa.RecordBatchReader:
     """
     Handle input data, applying all standard transformations.
@@ -653,6 +948,10 @@ def _sanitize_data(
         If True, the input table is allowed to omit columns from the target schema.
         The target schema will be filtered to only include columns that are present
         in the input table before casting.
+    overwrite_schema : Optional[pa.Schema], default None
+        For an overwrite, use existing fixed-size vector fields as a fallback
+        for parent nullability. Infer the replacement types and dimensions from
+        the incoming data.
     metadata : Optional[dict], default None
         The embedding metadata to add to the schema.
     on_bad_vectors : Literal["error", "drop", "fill", "null"], default "error"
@@ -678,6 +977,7 @@ def _sanitize_data(
         fill_value=fill_value,
         target_schema=target_schema,
         metadata=metadata,
+        overwrite_schema=overwrite_schema,
     )
 
     if target_schema is None:
@@ -719,9 +1019,20 @@ def _cast_to_target_schema(
         )
         reordered_schema = pa.schema(fields, metadata=target_schema.metadata)
 
+    json_string_views = [
+        (index, field)
+        for index, (source, field) in enumerate(zip(reader.schema, reordered_schema))
+        if pa.types.is_string_view(source.type)
+        and pa.types.is_string(field.type)
+        and _field_extension_name(field) == "arrow.json"
+    ]
+
     def gen():
         for batch in reader:
             batch = _coerce_blob_write_columns(batch, reordered_schema)
+            for index, field in json_string_views:
+                column = _cast_json_string_view(batch.column(index))
+                batch = batch.set_column(index, field, column)
             # Table but not RecordBatch has cast.
             cast_batches = (
                 pa.Table.from_batches([batch]).cast(reordered_schema).to_batches()
@@ -732,6 +1043,47 @@ def _cast_to_target_schema(
                 )
 
     return pa.RecordBatchReader.from_batches(reordered_schema, gen())
+
+
+_PRIMARY_KEY_METADATA_KEYS = (
+    b"lance-schema:unenforced-primary-key",
+    b"lance-schema:unenforced-primary-key:position",
+)
+
+
+def _drop_nullable_primary_key(reader: pa.RecordBatchReader) -> pa.RecordBatchReader:
+    """Remove the table's primary key markers from source fields that allow nulls.
+
+    Casting to the table schema copies the table's field metadata but keeps the
+    source's nullability, and Lance rejects a schema with a nullable primary key.
+    merge_insert reads the key from the table, and the write still rejects null
+    keys.
+    """
+    schema = pa.schema(
+        [_drop_primary_key(field, False) for field in reader.schema],
+        metadata=reader.schema.metadata,
+    )
+    if schema.equals(reader.schema, check_metadata=True):
+        return reader
+    return pa.RecordBatchReader.from_batches(
+        schema,
+        (pa.RecordBatch.from_arrays(batch.columns, schema=schema) for batch in reader),
+    )
+
+
+def _drop_primary_key(field: pa.Field, nullable_ancestor: bool) -> pa.Field:
+    nullable = nullable_ancestor or field.nullable
+    if pa.types.is_struct(field.type):
+        field = field.with_type(
+            pa.struct([_drop_primary_key(child, nullable) for child in field.type])
+        )
+    metadata = field.metadata or {}
+    if nullable and any(key in metadata for key in _PRIMARY_KEY_METADATA_KEYS):
+        kept = {
+            k: v for k, v in metadata.items() if k not in _PRIMARY_KEY_METADATA_KEYS
+        }
+        field = field.with_metadata(kept) if kept else field.remove_metadata()
+    return field
 
 
 def _preserve_blob_v2_fields(
@@ -1104,6 +1456,14 @@ def _arrow_json_storage_type(input_type: pa.DataType) -> Optional[pa.DataType]:
     return None
 
 
+def _cast_json_string_view(column: pa.Array) -> pa.Array:
+    try:
+        return column.cast(pa.string())
+    except pa.ArrowNotImplementedError:
+        # PyArrow 16 exposes StringView without a StringView-to-Utf8 cast.
+        return pa.array(column.to_pylist(), type=pa.string())
+
+
 def _align_field(field: pa.Field, target_field: pa.Field) -> pa.Field:
     if is_blob_v2_field(target_field):
         source_type = field.type
@@ -1111,7 +1471,14 @@ def _align_field(field: pa.Field, target_field: pa.Field) -> pa.Field:
             if not any(child.name in ("data", "uri") for child in source_type):
                 raise ValueError(
                     f"blob struct input for column '{field.name}' must contain "
-                    "a 'data' or 'uri' child"
+                    "a 'data' or 'uri' child. A blob query returns an SDK "
+                    "descriptor in this shape, and a descriptor is not payload "
+                    "bytes. Use blob_mode='bytes' to materialize payloads, or "
+                    "inspect descriptors with blob_mode='descriptions'. To copy "
+                    "payloads, select row IDs with with_row_id(True), then call "
+                    "table.fetch_blobs(column, row_ids) or "
+                    "table.fetch_blob_files(column, row_ids). Keep the source "
+                    "unchanged between selection and fetching."
                 )
         elif not _can_coerce_to_blob(source_type) and not isinstance(
             source_type, pa.ExtensionType
@@ -1138,7 +1505,8 @@ def _align_field(field: pa.Field, target_field: pa.Field) -> pa.Field:
     # casting the input to that storage type here merely relabels the raw JSON bytes as
     # JSONB. Lance must see arrow.json so it can perform the JSONB encoding.
     if _field_extension_name(target_field) == "lance.json":
-        if _field_extension_name(field) == "arrow.json":
+        input_extension = _field_extension_name(field)
+        if input_extension == "arrow.json":
             return field
         # Plain JSON text, which is what pyarrow infers for a column of `str`, only
         # needs the arrow.json label.
@@ -1153,12 +1521,17 @@ def _align_field(field: pa.Field, target_field: pa.Field) -> pa.Field:
             metadata = dict(target_field.metadata or {})
             metadata[b"ARROW:extension:name"] = b"arrow.json"
             return pa.field(field.name, json_storage, field.nullable, metadata)
+        if input_extension != "lance.json" and not pa.types.is_null(field.type):
+            raise ValueError(
+                f"Column '{field.name}' requires JSON text or an explicit JSON type, "
+                f"got {field.type}"
+            )
     if pa.types.is_struct(target_field.type):
         if pa.types.is_struct(field.type):
             new_type = pa.struct(
                 _align_field_types(
-                    field.type.fields,
-                    target_field.type.fields,
+                    list(field.type),
+                    list(target_field.type),
                 )
             )
         else:
@@ -1257,6 +1630,8 @@ def sanitize_create_table(
     metadata=None,
     on_bad_vectors: OnBadVectorsType = "error",
     fill_value: float = 0.0,
+    *,
+    overwrite_schema: Optional[pa.Schema] = None,
 ):
     if inspect.isclass(schema) and issubclass(schema, LanceModel):
         # convert LanceModel to pyarrow schema
@@ -1273,6 +1648,7 @@ def sanitize_create_table(
             metadata=metadata,
             on_bad_vectors=on_bad_vectors,
             fill_value=fill_value,
+            overwrite_schema=overwrite_schema,
         )
         schema = data.schema
     else:
@@ -1355,7 +1731,7 @@ def _append_vector_columns(
                 dtype = pa.list_(pa.float32(), conf.function.ndims())
                 field = pa.field(vector_column, type=dtype, nullable=True)
             fields.append(field)
-    schema = pa.schema(fields, metadata=reader.schema.metadata)
+    output_schema = pa.schema(fields, metadata=reader.schema.metadata)
 
     def gen():
         for batch in reader:
@@ -1366,30 +1742,46 @@ def _append_vector_columns(
                     col_data = func.compute_source_embeddings_with_retry(
                         batch[conf.source_column]
                     )
-                    # Replace vectors with wrong length (including empty lists
-                    # returned for inputs like empty strings) with None so that
-                    # _handle_bad_vectors can process them according to the
-                    # on_bad_vectors policy instead of crashing when PyArrow
-                    # tries to cast them into a fixed-size list array.
-                    expected_ndims = conf.function.ndims()
+                    field = output_schema.field(vector_column)
+                    sanitize_type = (
+                        schema.field(vector_column).type
+                        if schema is not None and vector_column in schema.names
+                        else field.type
+                    )
+                    # A fixed-size input array must be built at its own width.
+                    # Sanitization can then apply the target column's width.
+                    if pa.types.is_fixed_size_list(field.type):
+                        expected_ndims = field.type.list_size
+                    elif pa.types.is_fixed_size_list(sanitize_type):
+                        expected_ndims = sanitize_type.list_size
+                    else:
+                        expected_ndims = func.ndims()
+                    # Only floating-point vectors go through bad-vector
+                    # sanitization. Use a marker that lets it distinguish
+                    # generation failures from valid null parents. For types
+                    # it skips, such as binary vectors, keep a null parent so
+                    # the failure is never stored as a searchable vector.
+                    invalid_vector = (
+                        [None] * expected_ndims
+                        if _is_floating_list_type(sanitize_type)
+                        else None
+                    )
                     col_data = [
-                        v if v is not None and len(v) == expected_ndims else None
+                        v
+                        if v is not None and len(v) == expected_ndims
+                        else invalid_vector
                         for v in col_data
                     ]
+                    array = pa.array(col_data, type=field.type)
                     if no_vector_column:
-                        batch = batch.append_column(
-                            schema.field(vector_column),
-                            pa.array(col_data, type=schema.field(vector_column).type),
-                        )
+                        batch = batch.append_column(field, array)
                     else:
                         batch = batch.set_column(
-                            batch.column_names.index(vector_column),
-                            schema.field(vector_column),
-                            pa.array(col_data, type=schema.field(vector_column).type),
+                            batch.column_names.index(vector_column), field, array
                         )
             yield batch
 
-    return pa.RecordBatchReader.from_batches(schema, gen())
+    return pa.RecordBatchReader.from_batches(output_schema, gen())
 
 
 def _table_path(base: str, table_name: str) -> str:
@@ -1434,7 +1826,7 @@ class Table(ABC):
     Examples
     --------
 
-    Create using [DBConnection.create_table][lancedb.DBConnection.create_table]
+    Create using [DBConnection.create_table][lancedb.db.DBConnection.create_table]
     (more examples in that method's documentation).
 
     >>> import lancedb
@@ -1535,8 +1927,69 @@ class Table(ABC):
         raise NotImplementedError("branches is not supported for this table type")
 
     def current_branch(self) -> Optional[str]:
-        """The branch this table handle is scoped to, or ``None`` for ``main``."""
+        """The branch of the visible snapshot, or ``None`` for ``main``.
+
+        During Embedded tag time travel, this can differ from the original
+        branch that ``checkout_latest()`` returns to.
+        """
         raise NotImplementedError("current_branch is not supported for this table type")
+
+    def delta(
+        self,
+        from_version: int | str,
+        to_version: Optional[int | str] = None,
+    ) -> "TableDelta":
+        """Compare two persisted versions of this table on its current branch.
+
+        ``from_version`` is exclusive and ``to_version`` is inclusive. Both
+        accept a version number (starting at 1) or a tag on the current branch.
+        Omitting ``to_version`` uses the version this handle currently sees,
+        including a time-travel checkout. Endpoints are resolved once when this
+        method is called, so moving a tag or advancing the table later does not
+        change the delta, and this table's checkout state is left untouched.
+
+        The returned [TableDelta][lancedb.table.TableDelta] streams inserted,
+        updated, upserted, and deleted rows. Those row-level readers require
+        stable row ids at both endpoints; create the table with
+        ``storage_options={"new_table_enable_stable_row_ids": "true"}`` to
+        enable them. ``list_transactions()`` works without stable row ids.
+        Equal valid versions produce empty readers with the same schemas.
+
+        Reversed ranges, version 0, missing versions or tags, and tags from a
+        different branch are rejected. A row-level range that contains a
+        ``Restore``, or whose transaction history is incomplete, is rejected
+        because the restored snapshot can retain older row-version metadata that
+        the delta readers would omit; recompute the checkpoint with a full
+        rescan and reinitialize it at the end version. Remote tables raise
+        ``NotImplementedError``.
+
+        Parameters
+        ----------
+        from_version: int | str
+            The version or tag to compare from (exclusive).
+        to_version: int | str, optional
+            The version or tag to compare to (inclusive). Defaults to the
+            currently visible version.
+
+        Examples
+        --------
+        >>> import lancedb
+        >>> db = lancedb.connect("memory://")
+        >>> table = db.create_table(
+        ...     "delta_example",
+        ...     [{"id": 1}, {"id": 2}],
+        ...     storage_options={"new_table_enable_stable_row_ids": "true"},
+        ... )
+        >>> table.tags.create("baseline", table.version)
+        >>> _ = table.add([{"id": 3}])
+        >>> delta = table.delta("baseline")
+        >>> inserted = delta.inserted_rows().read_all()
+        >>> inserted["id"].to_pylist()
+        [3]
+        >>> [transaction["operation"] for transaction in delta.list_transactions()]
+        ['Append']
+        """
+        raise NotImplementedError("delta is not supported for this table type")
 
     def __len__(self) -> int:
         """The number of rows in this Table"""
@@ -1587,8 +2040,8 @@ class Table(ABC):
         blob_mode: str, default "lazy"
             ``"lazy"`` returns blob v2 descriptors that carry the row id
             ``fetch_blobs`` reads. ``"descriptions"`` returns them without it.
-            ``"bytes"`` returns payload bytes and raises for legacy blob columns
-            and blobs inside lists.
+            ``"bytes"`` returns payload bytes for supported row-addressable blob
+            columns and raises for blobs inside lists.
 
         Returns
         -------
@@ -1637,26 +2090,26 @@ class Table(ABC):
         self,
         first_arg: str,
         config: Optional[IndexConfigType],
-        num_partitions: Optional[int],
-        num_sub_vectors: Optional[int],
-        vector_column_name: str,
-        accelerator: Optional[str],
-        index_cache_size: Optional[int],
+        legacy_params: List[str],
     ) -> bool:
-        """Detect if this is a legacy create_index call."""
-        # If config is provided, it's definitely the new API
+        """Detect if this is a legacy create_index call.
+
+        ``legacy_params`` are the names of the legacy parameters that were set,
+        as returned by ``_legacy_create_index_params``.
+        """
+        # If config is provided, it's the new API. It would silently ignore
+        # any legacy parameter, so reject them.
         if config is not None:
+            if legacy_params:
+                raise ValueError(
+                    "create_index() does not accept "
+                    f"{', '.join(legacy_params)} together with config. "
+                    "Set them on the index config instead."
+                )
             return False
 
         # If old-style parameters were explicitly set, it's legacy
-        if any(
-            x is not None
-            for x in (num_partitions, num_sub_vectors, accelerator, index_cache_size)
-        ):
-            return True
-
-        # If vector_column_name differs from default, it's legacy
-        if vector_column_name != VECTOR_COLUMN_NAME:
+        if legacy_params:
             return True
 
         # If first arg is a known metric, assume legacy
@@ -1665,6 +2118,21 @@ class Table(ABC):
 
         # Otherwise assume new API
         return False
+
+    @staticmethod
+    def _legacy_create_index_column(
+        first_arg: str, vector_column_name: str
+    ) -> Tuple[str, str]:
+        """Return the (column, metric) of a legacy create_index call."""
+        if (
+            first_arg.lower() not in KNOWN_METRICS
+            and vector_column_name == VECTOR_COLUMN_NAME
+        ):
+            # create_index("my_vector", index_type="IVF_HNSW_SQ"): the first
+            # argument is the column, as in the new API.
+            return first_arg, "l2"
+        # create_index("l2", vector_column_name="my_vector")
+        return vector_column_name, first_arg
 
     def _build_vector_config_from_legacy_params(
         self,
@@ -1831,6 +2299,7 @@ class Table(ABC):
         replace: bool = ...,
         wait_timeout: Optional[timedelta] = ...,
         name: Optional[str] = ...,
+        exist_ok: bool = ...,
         train: bool = ...,
     ) -> None: ...
 
@@ -1856,6 +2325,7 @@ class Table(ABC):
         *,
         wait_timeout: Optional[timedelta] = ...,
         name: Optional[str] = ...,
+        exist_ok: bool = ...,
         train: bool = ...,
         target_partition_size: Optional[int] = ...,
     ) -> None: ...
@@ -1887,6 +2357,7 @@ class Table(ABC):
         config: Optional[IndexConfigType] = None,
         wait_timeout: Optional[timedelta] = None,
         name: Optional[str] = None,
+        exist_ok: bool = False,
         train: bool = True,
         target_partition_size: Optional[int] = None,
     ):
@@ -1907,9 +2378,13 @@ class Table(ABC):
         config : IndexConfigType, optional
             The index configuration object. If provided, uses the new unified API.
             Can be one of: IvfFlat, IvfPq, IvfSq, IvfRq, HnswPq, HnswSq,
-            BTree, Bitmap, LabelList, Fm, NGram, FTS.
+            BTree, Bitmap, LabelList, Fm, NGram, ZoneMap, RTree, ScalarPlugin,
+            BloomFilter, FTS.
         replace : bool, default True
             Whether to replace an existing index on this column.
+        exist_ok : bool, default False
+            Preserve the existing index with the requested or derived name.
+            Takes precedence over replace and keeps its definition and build.
         wait_timeout : timedelta, optional
             LanceDB Enterprise only: how long to wait for the index build to finish.
             If not set, the call returns once the build is scheduled.
@@ -1957,6 +2432,106 @@ class Table(ABC):
         """
         raise NotImplementedError("create_index is not supported for this table type")
 
+    def prewarm_data(
+        self,
+        columns: Optional[List[str]] = None,
+        *,
+        filter: Optional[str] = None,
+        concurrency: Optional[int] = None,
+        parameters: Optional[QueryParameters] = None,
+    ) -> None:
+        """Submit remote data prewarm and return after acceptance.
+
+        Omitted or empty ``columns`` warm all fields. ``filter`` is a single
+        SQL predicate for conservative metadata pruning; ``concurrency`` is
+        a positive per-executor integer, or omitted for the server default.
+        The table handle supplies the namespace and branch. Requires a
+        compatible SQL PREWARM server and Flight SQL connectivity.
+
+        The operation continues in the background. Use
+        [prewarm_data_async][lancedb.table.Table.prewarm_data_async] to retain
+        the job handle and wait for completion.
+
+        Examples
+        --------
+        >>> table.prewarm_data(  # doctest: +SKIP
+        ...     ["payload"], filter="quality > 0.7", concurrency=4)
+        """
+        self.prewarm_data_async(
+            columns, filter=filter, concurrency=concurrency, parameters=parameters
+        )
+
+    def explain_prewarm_data(
+        self,
+        columns: Optional[List[str]] = None,
+        *,
+        filter: Optional[str] = None,
+        concurrency: Optional[int] = None,
+        parameters: Optional[QueryParameters] = None,
+    ) -> PrewarmDataPlan:
+        """Preview data prewarm without creating a warming job.
+
+        Accepts the same columns, filter, parameters, and concurrency as
+        ``prewarm_data_async`` and uses the table handle's namespace and branch.
+        Requires LanceDB Enterprise with structured SQL previews, table Select,
+        and database/namespace Usage. Historical-version and Embedded handles
+        are unsupported.
+
+        Returns the source version, readable plan, and conservative pruning summary.
+        Unknown metrics remain None; selected ranges are not exact matching rows.
+        The preview reads metadata. A later submission plans its own snapshot.
+
+        Examples
+        --------
+        >>> plan = table.explain_prewarm_data(  # doctest: +SKIP
+        ...     ["video"], filter="quality > $minimum", parameters={"minimum": 0.7})
+        >>> print(plan.pruning.selected_fragments)  # doctest: +SKIP
+        """
+        raise NotImplementedError(
+            "data prewarm previews are only supported on remote tables"
+        )
+
+    def prewarm_data_async(
+        self,
+        columns: Optional[List[str]] = None,
+        *,
+        filter: Optional[str] = None,
+        concurrency: Optional[int] = None,
+        parameters: Optional[QueryParameters] = None,
+    ) -> Job[PrewarmDataResult]:
+        """Submit a remote data-cache prewarm and return its durable job.
+
+        Requires a compatible SQL PREWARM server and Flight SQL connectivity.
+        The table handle supplies the branch and namespace. ``columns`` uses
+        Lance field paths; an omitted/empty list warms all columns. ``filter``
+        is one SQL predicate for conservative metadata pruning, not a row scan.
+        ``parameters`` binds ``$1``/``$name`` values using a sequence, mapping,
+        or one-row Arrow batch/table. Values are sent separately from SQL.
+        ``concurrency`` is a positive per-executor integer. Historical-version
+        handles are unsupported; call ``checkout_latest()`` first.
+
+        Submission requires table Select and database/namespace Usage under
+        Standard authorization. Status/wait use the generic HTTP job API;
+        events and cancellation have their own privileges. Unsupported servers
+        are not retried through REST or with settings removed.
+
+        Returns once accepted. ``job.wait()`` waits for warming to finish and
+        returns [PrewarmDataResult][lancedb.prewarm.PrewarmDataResult].
+        Save ``job.id()`` to resume with ``db.open_job(id)``. A wait timeout does
+        not cancel the operation. After ``job.checkout_latest()``,
+        ``job.spec()["table_version"]`` identifies the pinned source version.
+
+        Examples
+        --------
+        >>> job = table.prewarm_data_async(  # doctest: +SKIP
+        ...     ["video"], filter="quality > $min", parameters={"min": 0.7},
+        ...     concurrency=4)
+        >>> job.wait()  # doctest: +SKIP
+        """
+        raise NotImplementedError(
+            "data prewarm jobs are only supported on remote tables"
+        )
+
     def create_index_async(
         self,
         column: str,
@@ -1965,6 +2540,7 @@ class Table(ABC):
         replace: Optional[bool] = None,
         wait_timeout: Optional[timedelta] = None,
         name: Optional[str] = None,
+        exist_ok: bool = False,
         train: bool = True,
     ) -> Job:
         """Create an index, returning a handle to the indexing job.
@@ -1995,8 +2571,16 @@ class Table(ABC):
     def update_table_overrides(self, **overrides: Any) -> dict[str, Any]:
         """Merge Enterprise table overrides into the current table overrides.
 
-        Only fields supplied in ``overrides`` are changed; unrelated existing
-        overrides are preserved by the remote service update flow.
+        Fetches the current overrides, recursively merges nested objects locally,
+        then sends the complete replacement using REST PUT. Other values replace
+        existing values; unrelated fields from the read snapshot are preserved.
+        This read-modify-write is not atomic: concurrent edits can be overwritten,
+        even to unrelated fields. Coordinate writers when concurrent edits must
+        be preserved. An empty update only reads and returns the current overrides.
+
+        Unlike this SDK method, CLI ``set`` and REST PUT replace the overrides
+        object without merging. Use ``reset_table_overrides()`` to clear all
+        overrides. Supported only on remote Enterprise tables.
         """
         raise NotImplementedError
 
@@ -2021,6 +2605,11 @@ class Table(ABC):
 
         Use [list_indices][lancedb.table.Table.list_indices] to find the names of
         the indices.
+
+        Remote tables reject empty names, ``.`` and ``..`` to prevent URL path
+        normalization. Existing indices named ``.`` or ``..`` require server-side
+        cleanup on managed tables, or a native connection with direct access to
+        the dataset. Other existing and generated names remain addressable.
         """
         raise NotImplementedError("drop_index is not supported for this table type")
 
@@ -2057,6 +2646,7 @@ class Table(ABC):
         index_type: ScalarIndexType = "BTREE",
         wait_timeout: Optional[timedelta] = None,
         name: Optional[str] = None,
+        exist_ok: bool = False,
     ):
         """Create a scalar index on a column.
 
@@ -2141,6 +2731,7 @@ class Table(ABC):
         document_granularity: DocumentGranularity = DocumentGranularity.ROW,
         wait_timeout: Optional[timedelta] = None,
         name: Optional[str] = None,
+        exist_ok: bool = False,
     ):
         """Create a full-text search index on the table.
 
@@ -2234,10 +2825,10 @@ class Table(ABC):
 
         Notes
         -----
-        Model-backed tokenizers such as ``jieba/default`` and ``lindera/ipadic``
-        require tokenizer models in Lance's language model home. Set
-        ``LANCE_LANGUAGE_MODEL_HOME`` to override the default platform data
-        directory under ``lance/language_models``.
+        Embedded indexes download and cache supported Jieba and Lindera
+        dictionaries on first use. Set ``LANCE_LANGUAGE_MODEL_HOME`` to use
+        preinstalled dictionaries offline. Enterprise builds the index with
+        the server's dictionary. See [FTS][lancedb.index.FTS].
         """
         raise NotImplementedError(
             "create_fts_index is not supported for this table type"
@@ -2253,6 +2844,7 @@ class Table(ABC):
         progress: Optional[Union[bool, Callable, Any]] = None,
         write_parallelism: Optional[int] = None,
         allow_external_blob_outside_bases: bool = False,
+        retries: Optional[int] = None,
     ) -> AddResult:
         """Add more data to the [Table][lancedb.table.Table].
 
@@ -2269,7 +2861,7 @@ class Table(ABC):
 
             - pandas.DataFrame
 
-            - pyarrow.Table or pyarrow.RecordBatch
+            - pyarrow.Table, pyarrow.RecordBatch, or pyarrow.RecordBatchReader
         mode: str
             The mode to use when writing the data. Valid values are
             "append" and "overwrite". Overwrite adopts explicitly declared blob
@@ -2313,6 +2905,10 @@ class Table(ABC):
             Store blob URIs that sit outside registered blob bases. The row
             keeps a reference, so the object has to stay readable. Local
             tables only.
+        retries: int, optional
+            Override the remote retry budget for this call (0 to 255). Zero
+            disables retries, including multipart parts. Ambiguous commits are
+            never replayed. Ignored by LanceDB Embedded.
 
         Returns
         -------
@@ -2320,6 +2916,20 @@ class Table(ABC):
             An object containing the new version number of the table after adding data.
         """
         raise NotImplementedError("add is not supported for this table type")
+
+    def begin_write(self, mode: AddMode = "append") -> StagedWrite:
+        """Start a staged append or overwrite on this writable table and branch.
+
+        Share the handle's [id][lancedb.table.StagedWrite.id] with worker
+        processes. They can reopen the same table and branch and stage their
+        inputs. After all worker calls finish, commit once to publish a version.
+        Enterprise requires a server with multipart write support.
+        """
+        raise NotImplementedError("staged writes are not supported for this table type")
+
+    def open_write(self, write_id: str) -> StagedWrite:
+        """Reopen a staged write on its original writable table and branch."""
+        raise NotImplementedError("staged writes are not supported for this table type")
 
     def merge_insert(self, on: Union[str, Iterable[str]]) -> LanceMergeInsertBuilder:
         """
@@ -2389,13 +2999,15 @@ class Table(ABC):
     def search(
         self,
         query: Optional[
-            Union[VEC, str, "PIL.Image.Image", Tuple, FullTextQuery]
+            Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple, FullTextQuery]
         ] = None,
         vector_column_name: Optional[str] = None,
         query_type: QueryType = "auto",
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
         fast_search: Optional[bool] = None,
+        *,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> LanceQueryBuilder:
         """Create a search query to find the nearest neighbors
         of the given query vector. We currently support [vector search](https://lancedb.com/docs/search/vector-search/)
@@ -2431,6 +3043,8 @@ class Table(ABC):
 
             - *default None*.
             Acceptable types are: list, np.ndarray, PIL.Image.Image
+            Use a path object with `query_type="vector"` when the embedding
+            function supports image files.
 
             - If None then the select/where/limit clauses are applied to filter
             the table
@@ -2442,8 +3056,8 @@ class Table(ABC):
             - If not specified then the vector column is inferred from
             the table schema
 
-            - If the table has multiple vector columns then the *vector_column_name*
-            needs to be specified. Otherwise, an error is raised.
+            - If the table has multiple vector columns and the query needs a
+            vector column, specify *vector_column_name* to resolve ambiguity.
         query_type: str
             *default "auto"*.
             Acceptable types are: "vector", "fts", "hybrid", or "auto"
@@ -2456,8 +3070,14 @@ class Table(ABC):
                 - If `query` is a PIL.Image.Image then either do vector search,
                 or raise an error if no corresponding embedding function is found.
 
-            - If `query` is a string, then the query type is "vector" if the
-            table has embedding functions else the query type is "fts"
+            - If `query` is a string, "auto" uses full-text search when no
+              vector column has an embedding function. Otherwise, it uses the
+              embedding function for the inferred or specified vector column,
+              when available.
+
+        operator: "AND" or "OR", optional
+            Combine terms in a string full-text query; the default is OR.
+            Use ``query_type="fts"`` when the table also has embeddings.
 
         Returns
         -------
@@ -2476,7 +3096,11 @@ class Table(ABC):
 
     @abstractmethod
     def take_offsets(
-        self, offsets: list[int], *, with_row_id: bool = False
+        self,
+        offsets: list[int],
+        *,
+        with_row_id: bool = False,
+        preserve_order: bool = False,
     ) -> LanceTakeQueryBuilder:
         """
         Take a list of offsets from the table.
@@ -2488,9 +3112,13 @@ class Table(ABC):
         Offsets are mostly useful for sampling as the set of all valid offsets is easily
         known in advance to be [0, len(table)).
 
-        No guarantees are made regarding the order in which results are returned.
-        Repeated offsets produce repeated rows, which makes this method suitable for
-        sampling with replacement.
+        By default, no guarantees are made regarding the order in which results
+        are returned. Repeated offsets produce repeated rows, which makes this
+        method suitable for sampling with replacement. Set ``preserve_order=True``
+        to return found rows in input order, including repeated offsets. Missing
+        non-negative offsets are omitted. Negative offsets are rejected and are
+        not Python-style relative indices. ``preserve_order`` cannot be combined
+        with an explicit ``order_by``.
 
         Parameters
         ----------
@@ -2498,6 +3126,10 @@ class Table(ABC):
             The offsets to take.
         with_row_id: bool, default False
             If True, include the "_rowid" column in the results.
+        preserve_order: bool, default False
+            If True, return found rows in input order. Rust take queries apply
+            limit/offset after restoration; Python take builders and Query
+            conversion do not expose pagination.
 
         Returns
         -------
@@ -2618,12 +3250,32 @@ class Table(ABC):
         One missing or deleted row ID rejects the entire batch; no partial
         results are returned.
 
+        A query result table that carries snapshot metadata keeps the snapshot
+        that produced it on LanceDB Enterprise. A query result without that
+        metadata, including a legacy query response, and a plain list are read
+        from the table's current snapshot; keep the source unchanged between
+        selection and fetching. Partial snapshot metadata is rejected. Row
+        positions are not row IDs: to read by position, call
+        ``table.take_offsets(offsets, with_row_id=True)`` first and pass the
+        resulting ``_rowid`` values.
+
+        On Enterprise clusters that enable direct Blob reads, eligible Blob V2
+        values of at least 32 MiB may use short-lived object-store URLs.
+        Smaller values go through LanceDB. Direct reads also require
+        network access to the object store, including endpoint routing, DNS,
+        TLS trust, and egress rules.
         Blobs inside lists cannot be fetched by row id yet.
 
         LanceDB Enterprise limits each request to 1024 row IDs and 64 MiB of blob
         bytes. The client splits requests automatically and reads an individual
         larger blob through the Range route. This method still materializes all
         bytes in memory; for large values use :meth:`fetch_blob_files`.
+
+        The returned Arrow ``large_binary`` array contains payload bytes, not
+        SQL/query descriptor dictionaries. Use ``.to_pylist()`` to obtain
+        Python ``bytes`` or ``None`` values for copying into a blob column.
+        Select row IDs with ``search().with_row_id(True)`` first. Selection and
+        fetching are separate requests: keep the source unchanged between them.
         """
 
     @abstractmethod
@@ -2646,9 +3298,18 @@ class Table(ABC):
         One missing or deleted row ID rejects the entire batch; no partial
         results are returned.
 
+        On Enterprise clusters that enable direct Blob reads, eligible Blob V2
+        ranges of at least 32 MiB may use short-lived object-store URLs.
+        Smaller ranges go through LanceDB. Direct reads also require
+        network access to the object store, including endpoint routing, DNS,
+        TLS trust, and egress rules.
         Row IDs can be obtained from a query with ``with_row_id(True)``.
-        LanceDB Enterprise reads the requested ranges through version-pinned blob
-        handles using HTTP byte-range requests.
+        LanceDB Enterprise uses the batched endpoint when the server advertises
+        support, partitioning at 1024 ranges and 64 MiB, including individual
+        larger ranges. Older servers use descriptor queries and BlobFile range
+        reads. Both protocols read one exact branch and version without changing
+        the table's checkout. Errors from an advertised endpoint propagate without
+        switching protocols. The final output occupies memory.
         """
 
     @abstractmethod
@@ -2656,6 +3317,8 @@ class Table(ABC):
         self,
         column: str,
         row_ids: Union[list[int], pa.Array, pa.ChunkedArray, pa.Table],
+        *,
+        buffer_size: Optional[int] = None,
     ) -> "list[Optional[BlobFile]]":
         """Open lazy, seekable :class:`~lancedb._blob.BlobFile` handles.
 
@@ -2665,16 +3328,75 @@ class Table(ABC):
         ``pyarrow.Table`` carrying row identity via ``_rowid`` or a
         ``_lance_row_id`` field on the blob descriptor. Null blob values return
         ``None``. LanceDB Enterprise requires server version 0.5.0 or newer.
+        ``buffer_size`` controls sequential read-ahead in bytes (default 512 KiB).
+        Set it to 0 for sparse reads. Explicit range reads bypass this buffer.
 
+        On Enterprise clusters that enable direct Blob reads, eligible Blob V2
+        reads of at least 32 MiB may use short-lived object-store URLs.
+        Smaller reads go through LanceDB. Direct reads also require
+        network access to the object store, including endpoint routing, DNS,
+        TLS trust, and egress rules.
         ``_rowid`` values stay valid after compaction when the table has stable
         row ids.
         One missing or deleted row ID rejects the entire batch; no partial
         handles are returned.
+
+        A query result table that carries snapshot metadata keeps the snapshot
+        that produced it on LanceDB Enterprise, so every returned handle reads
+        that snapshot. Metadata-free query results, including legacy server
+        responses, and plain lists are read from the table's current snapshot.
+        Partial snapshot metadata is rejected. A snapshot-bound handle fails
+        explicitly when the serving node cannot echo the query snapshot
+        identity; the 0.5.0 floor covers the basic remote Blob API but not that
+        echo. Row positions are not row IDs: call
+        ``table.take_offsets(offsets, with_row_id=True)`` first and pass the
+        resulting ``_rowid`` values.
         """
+
+    def take_blob_files(
+        self,
+        column: str,
+        offsets: Sequence[int],
+        *,
+        buffer_size: Optional[int] = None,
+    ) -> "list[Optional[BlobFile]]":
+        """Open seekable Blob files by zero-based position in the visible snapshot.
+
+        Files follow input order, and repeated offsets have independent cursors.
+        A NULL value returns ``None``. A valid empty value returns a file with
+        ``size() == 0``. A negative or out-of-range offset rejects the whole
+        batch. An empty sequence returns ``[]``.
+
+        Offsets refer to this snapshot's live rows. Their meaning can change
+        after deletions or compaction. Returned handles stay bound to the
+        selected snapshot, which must remain available until reads finish.
+
+        ``buffer_size`` controls sequential read-ahead in bytes (default 512 KiB).
+        Set it to 0 to disable read-ahead. Explicit range reads bypass the buffer.
+
+        Embedded supports Blob v1 and v2. Enterprise supports Blob V2 columns
+        on native tables and requires a gateway that verifies query snapshots.
+        Realtime/MemWAL tables are unsupported. When Enterprise direct Blob reads
+        are enabled, eligible ranges at or above the client's threshold may use
+        them. The client threshold defaults to 32 MiB.
+
+        ```python
+        for video in table.take_blob_files("video", [5, 1, 5], buffer_size=0):
+            if video is not None:
+                with video:
+                    header = video.read(4096)
+        ```
+        """
+        raise NotImplementedError(
+            "take_blob_files is not supported for this table type"
+        )
 
     @abstractmethod
     def open_blob_file(
-        self, descriptor: Union[dict, pa.StructScalar, None]
+        self,
+        descriptor: Union[dict, pa.StructScalar, None],
+        *,
+        buffer_size: Optional[int] = None,
     ) -> Optional[BlobFile]:
         """Open a seekable file from a SQL ``blob_descriptor`` result.
 
@@ -2683,6 +3405,7 @@ class Table(ABC):
         not change this table's checkout. Null descriptors return ``None``.
         Payload bytes load only when the returned handle is read. An external
         blob with an unspecified size may require a metadata request on opening.
+        ``buffer_size`` controls sequential read-ahead (default 512 KiB; 0 disables).
 
         ```python
         rows = db.execute_query(
@@ -2693,7 +3416,9 @@ class Table(ABC):
         ```
         """
 
-    def open_blob_files(self, descriptors: Iterable) -> Iterator[Optional[BlobFile]]:
+    def open_blob_files(
+        self, descriptors: Iterable, *, buffer_size: Optional[int] = None
+    ) -> Iterator[Optional[BlobFile]]:
         """Iterate over lazy files from descriptor dictionaries or Arrow scalars.
 
         Accepts an Arrow array/chunked array or any iterable. Opens each handle
@@ -2708,7 +3433,10 @@ class Table(ABC):
         ```
         """
         for descriptor in descriptors:
-            yield self.open_blob_file(descriptor)
+            if buffer_size is None:
+                yield self.open_blob_file(descriptor)
+            else:
+                yield self.open_blob_file(descriptor, buffer_size=buffer_size)
 
     @abstractmethod
     def _execute_query(
@@ -2718,6 +3446,25 @@ class Table(ABC):
         batch_size: Optional[int] = None,
         timeout: Optional[timedelta] = None,
     ) -> pa.RecordBatchReader: ...
+
+    def _execute_pull_query(
+        self,
+        query: Query,
+        *,
+        batch_size: Optional[int] = None,
+        timeout: Optional[timedelta] = None,
+    ) -> pa.RecordBatchReader:
+        """Execute a pull-driven batch query, falling back to the normal path."""
+        return self._execute_query(query, batch_size=batch_size, timeout=timeout)
+
+    def _execute_arrow(
+        self,
+        query: Query,
+        *,
+        timeout: Optional[timedelta] = None,
+    ) -> pa.Table:
+        """Execute a query and collect the whole result eagerly."""
+        return self._execute_query(query, timeout=timeout).read_all()
 
     @abstractmethod
     def _explain_plan(self, query: Query, verbose: Optional[bool] = False) -> str: ...
@@ -2740,6 +3487,7 @@ class Table(ABC):
         new_data: DATA,
         on_bad_vectors: OnBadVectorsType,
         fill_value: float,
+        retries: Optional[int] = None,
     ) -> MergeResult: ...
 
     @abstractmethod
@@ -2932,6 +3680,65 @@ class Table(ABC):
         compaction for you automatically.
         """
 
+    def explain_cleanup(self, *, min_age_seconds: Optional[int] = None) -> CleanupPlan:
+        """Preview version deletion without submitting a job or deleting files.
+
+        Uses the same retention, branch and Ownership boundary as cleanup_async.
+        Estimates exclude auxiliary sweeps and reserve no snapshot for execution.
+        """
+        raise NotImplementedError("cleanup previews require LanceDB Enterprise")
+
+    def cleanup_async(
+        self, *, min_age_seconds: Optional[int] = None
+    ) -> Job[CleanupResult]:
+        """Submit durable remote version cleanup through SQL VACUUM.
+
+        Omitted retention inherits selected table/branch then deployment policy.
+        Requires Ownership and parent Usage. Local/historical handles are unsupported.
+        Disable/drain automatic cleanup and prevent other cleanup, tag/branch
+        publication and restore until completion, including direct storage clients.
+        The server does not enforce coordination. Cancellation cannot undo deletion
+        or prove storage I/O stopped. Preview is available without deletion.
+
+        Save ``job.id()`` to reopen with ``db.open_job(id)``. Waiting returns
+        [CleanupResult][lancedb.cleanup.CleanupResult]; timeout leaves work running.
+        Unknown totals after retry/recovery remain None. Auxiliary sweeps are
+        best effort and excluded from the version-deletion counts.
+
+        >>> job = table.cleanup_async(min_age_seconds=604800)  # doctest: +SKIP
+        >>> result = job.wait()  # doctest: +SKIP
+        """
+        raise NotImplementedError(
+            "durable cleanup jobs are only supported on remote tables"
+        )
+
+    def compact_async(
+        self, *, compaction_options: Optional[CompactionOptions] = None
+    ) -> Job[CompactionResult]:
+        """Submit remote compaction and return a durable job after acceptance.
+
+        Uses SQL OPTIMIZE with the table handle's branch and namespace. Supports
+        the four per-job settings in
+        [CompactionOptions][lancedb.table.CompactionOptions].
+        Requires a compatible remote server, table Ownership and parent Usage.
+        Local and historical-version handles are unsupported. Existing
+        ``optimize()`` retains its return-on-submission behavior remotely.
+
+        ``job.wait()`` waits for the actual rewrite and returns
+        [CompactionResult][lancedb.compaction.CompactionResult]. Partial/bounded
+        runs report uncommitted rows and ``more_work``; unknown file statistics
+        are None. Servers without a result payload raise an error rather than
+        returning fabricated zero statistics. Wait timeouts do not cancel work.
+        Save ``job.id()`` and reopen with ``db.open_job(id)``. Monitoring and
+        cancellation use generic HTTP job APIs and their existing permissions.
+
+        >>> job = table.compact_async(  # doctest: +SKIP
+        ...     compaction_options={"target_rows_per_fragment": 1000})
+        >>> result = job.wait()  # doctest: +SKIP
+        >>> print(result.rows_succeeded)  # doctest: +SKIP
+        """
+        raise NotImplementedError("compaction jobs are only supported on remote tables")
+
     @abstractmethod
     def optimize(
         self,
@@ -2940,7 +3747,7 @@ class Table(ABC):
         delete_unverified: bool = False,
         retrain: bool = False,
         compaction_options: Optional[CompactionOptions] = None,
-    ):
+    ) -> OptimizeStats:
         """
         Optimize the on-disk data and indices for better performance.
 
@@ -3000,6 +3807,15 @@ class Table(ABC):
             passes. This does not cap the first pass over an existing oversized
             fragment; see [CompactionOptions][lancedb.table.CompactionOptions].
 
+        Returns
+        -------
+        OptimizeStats
+            The statistics of the optimization operation, containing:
+            - compaction: Statistics from file compaction (fragments and
+              files removed/added).
+            - prune: Statistics from pruning old versions (bytes and old
+              versions removed).
+
         Notes
         -----
         The frequency an application should call optimize is based on the frequency of
@@ -3009,11 +3825,65 @@ class Table(ABC):
         modification operations.
         """
 
+    def optimize_indices(
+        self,
+        *,
+        num_indices_to_merge: Optional[int] = None,
+        enable_partition_rebalancing: bool = False,
+        index_names: Optional[List[str]] = None,
+        retrain: bool = False,
+        max_rows_per_task: Optional[int] = None,
+        max_rows_per_segment: Optional[int] = None,
+        max_rows_to_consolidate: Optional[int] = None,
+    ) -> None:
+        """Run index maintenance on a LanceDB Embedded table.
+
+        Parameters
+        ----------
+        num_indices_to_merge: int, optional
+            Number of recent index segments to merge with new data. Zero requests
+            a new delta segment. By default, Lance selects how to merge segments.
+        enable_partition_rebalancing: bool, default False
+            Allow IVF partition rebalancing with an explicit merge count.
+            With no merge count, automatic rebalancing remains enabled.
+        index_names: list of str, optional
+            Names of the indices to update. By default, update all indices.
+        retrain: bool, default False
+            Rebuild vector indices using the current data and retrain their models.
+        max_rows_per_task: int, optional
+            Positive row limit for packing fragments into build tasks. The default
+            leaves build tasks unbounded.
+        max_rows_per_segment: int, optional
+            Positive row limit for packing output segments. The default leaves
+            output segments unbounded.
+        max_rows_to_consolidate: int, optional
+            Positive physical row budget for merging at least two complete vector
+            index segments, starting with the newest. Unset by default.
+            This mode leaves unindexed rows alone and cannot be combined with
+            a merge count, rebalancing, retraining, or a per-segment row limit.
+
+        Raises
+        ------
+        NotImplementedError
+            If the backend does not support explicit index maintenance.
+
+        Examples
+        --------
+        >>> table.optimize_indices(index_names=["id_idx"])  # doctest: +SKIP
+        """
+        raise NotImplementedError(
+            "optimize_indices is not supported on this table type"
+        )
+
     @abstractmethod
     def list_indices(self) -> Iterable[IndexConfig]:
         """
         List all indices that have been created with
         [Table.create_index][lancedb.table.Table.create_index]
+
+        On older Enterprise servers, this method omits indices named ``.``,
+        ``..`` or the empty string because their statistics cannot be requested
+        safely.
 
         On LanceDB Enterprise tables, an index whose build hasn't finished may
         be missing (vector indices) or listed with 0 indexed rows (scalar and
@@ -3035,13 +3905,10 @@ class Table(ABC):
 
         Specify exactly one of ``column`` or ``index_name``.
 
-        Model-backed tokenizers such as ``jieba/*`` and ``lindera/*`` are
-        rebuilt in the client process from index metadata. In LanceDB Enterprise,
-        this means the same tokenizer model files must also exist locally
-        (under ``LANCE_LANGUAGE_MODEL_HOME``) and must match the files the
-        server uses. A mismatch cannot be detected: the returned tokens may
-        differ from what the server's index produces. If the model files are
-        missing, an error naming the tokenizer is raised.
+        Tokenization runs on the client. Supported Jieba and Lindera dictionaries
+        are downloaded on first use and reused offline. For an Enterprise index,
+        the client dictionary must match the server's dictionary. To use a
+        preinstalled dictionary, set ``LANCE_LANGUAGE_MODEL_HOME``.
         """
 
     @abstractmethod
@@ -3077,6 +3944,11 @@ class Table(ABC):
         computed: Dict[str, str] | None = None,
         auto_refresh_enabled: bool | None = None,
         auto_refresh_interval_seconds: int | None = None,
+        total_cpu_millis: Optional[int] = None,
+        total_memory_bytes: Optional[int] = None,
+        total_gpu_count: Optional[int] = None,
+        gpu_class: Optional[str] = None,
+        gpu_count: Optional[int] = None,
     ):
         """
         Add new columns with defined values.
@@ -3093,10 +3965,11 @@ class Table(ABC):
             new columns with the specified data types. The new columns will
             be initialized with null values.
 
-            A mapping with one ``FunctionApplication`` value keeps its scalar
-            or named-struct result in the named table column. A bare
-            named-struct application expands its ordered result fields as one
-            atomic binding; aliases come from ``rename(columns=...)``.
+            A mapping of column names to ``FunctionApplication`` values declares
+            all bindings in one schema commit. Each column holds its scalar
+            or entire named-struct result. A bare named-struct application expands
+            its ordered result fields as one atomic binding. Set field aliases
+            with ``rename(columns=...)``.
             Function columns are supported only in LanceDB
             Enterprise.
 
@@ -3145,7 +4018,12 @@ class Table(ABC):
             When omitted, the server determines when to refresh. Applies to every
             computed output in this call.
             Scheduling options require computed or Function columns.
-
+        total_cpu_millis: int, optional
+            Default total CPU budget for manual and automatic Function refreshes.
+        total_memory_bytes: int, optional
+            Default total memory budget for these refreshes, in bytes.
+        total_gpu_count: int, optional
+            Default total GPU budget across the Function workers.
         Returns
         -------
         AddColumnsResult
@@ -3170,6 +4048,13 @@ class Table(ABC):
         >>> table.to_arrow()["score"].to_pylist()
         [0.25, 0.75]
         """
+        _resource_options(
+            total_cpu_millis,
+            total_memory_bytes,
+            total_gpu_count,
+            gpu_class=gpu_class,
+            gpu_count=gpu_count,
+        )
 
     @abstractmethod
     def refresh_column(
@@ -3178,8 +4063,15 @@ class Table(ABC):
         *,
         where: Optional[str] = None,
         batch_size: Optional[int] = None,
+        max_concurrency: Optional[int] = None,
+        publication_interval_rows: Optional[int] = None,
+        total_cpu_millis: Optional[int] = None,
+        total_memory_bytes: Optional[int] = None,
+        supervisor_resources: Optional[Dict[str, int]] = None,
+        planning_workers: Optional[Dict[str, Any]] = None,
         gpu_class: Optional[str] = None,
         gpu_count: Optional[int] = None,
+        total_gpu_count: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
         error_policy: Optional[Literal["fail", "skip"]] = None,
         max_failed_fraction: Optional[float] = None,
@@ -3187,7 +4079,14 @@ class Table(ABC):
         row_timeout_seconds: Optional[float] = None,
         init_timeout_seconds: Optional[float] = None,
         num_workers: Optional[int] = None,
+        max_job_attempts: Optional[int] = None,
         max_executor_processes_per_worker: Optional[int] = None,
+        retry_errors: bool = False,
+        retry_job_id: Optional[str] = None,
+        retry_error_type: Optional[str] = None,
+        include_quarantined: bool = False,
+        function_version: Optional[str] = None,
+        recompute: Optional[Literal["failed", "all", "none"]] = None,
     ) -> "RefreshColumnResult":
         """
         Fill the rows of a computed column that hold no value yet.
@@ -3216,15 +4115,42 @@ class Table(ABC):
             Maximum rows per Function call on the remote server. Must be
             greater than zero. None uses the server default. Has no effect on
             local expression-backed columns.
+        max_concurrency: int, optional
+            Override the registered Function's maximum concurrent user-code
+            calls for this logical execution. Must be between 1 and
+            4294967295. None uses the registration default. This is not an
+            account-wide quota. LanceDB Enterprise only; local refreshes
+            reject this option.
+        publication_interval_rows: int, optional
+            Opt-in publication threshold for completed Function outputs. Must
+            be greater than zero. None keeps whole-fragment publication. The
+            actual publication boundary can be larger than this threshold
+            because it also depends on completed work and Function batching.
+            LanceDB Enterprise only; local refreshes reject this option.
+        total_cpu_millis: int, optional
+            Override the total CPU budget in millicores for this refresh.
+        total_memory_bytes: int, optional
+            Override the total memory budget in bytes for this refresh.
+        supervisor_resources: dict[str, int], optional
+            CPU, memory, and ephemeral-storage limits for the Function refresh
+            supervisor pod. Keys are ``cpu_millis``, ``memory_bytes`` and
+            ``ephemeral_storage_bytes``; all are required and positive.
+            LanceDB Enterprise only; local refreshes reject it.
+        planning_workers: dict[str, object], optional
+            Resources and sizing for the Function refresh planning fleet.
+            ``resources`` has the same keys as ``supervisor_resources``; the
+            other keys are ``max_workers``, ``rows_per_worker`` and
+            ``fragments_per_worker``. LanceDB Enterprise only; local refreshes
+            reject it.
         gpu_class: str, optional
             GPU class for Function workers. Must be a lowercase name of 1-63
             letters, digits, or hyphens, without a leading or trailing hyphen.
             None keeps the Function's registered class or the deployment
             default. LanceDB Enterprise only.
-        gpu_count: int, optional
-            Positive aggregate GPU budget for Function workers. None leaves
-            the server's configured budget unchanged. LanceDB Enterprise
-            only.
+        total_gpu_count: int, optional
+            Nonnegative total GPU budget for Function workers without changing
+            the other resource limits. Unspecified resources inherit column defaults,
+            then Function defaults, then deployment defaults. LanceDB Enterprise only.
         retry_policy: FunctionRetryPolicy, optional
             Override retries of failed user-code calls. Only use when repeating
             partial work is safe. Set max_attempts=1 to disable retries.
@@ -3232,6 +4158,9 @@ class Table(ABC):
         error_policy: {"fail", "skip"}, optional
             Action after failure or retry exhaustion. Skip records the error
             and attempt count, subject to the server's failure limits.
+            Workflow version 1 servers default to skip with a 5% failure ceiling
+            and publish successful output before reporting a threshold failure.
+            Older deployments retain their existing defaults.
         max_failed_fraction: float, optional
             Under a skip policy, fail the job once more than this share of
             rows (0 to 1) has failed. LanceDB Enterprise only.
@@ -3244,10 +4173,31 @@ class Table(ABC):
             Deadline for Function initialization. LanceDB Enterprise only.
         num_workers: int, optional
             Worker count for an expression column; registered Function
-            columns reject it. LanceDB Enterprise only.
+            columns reject it and set the corresponding ``total_*`` options. LanceDB
+            Enterprise only.
+        max_job_attempts: int, optional
+            Total automatic Function refresh attempts, including the initial job.
+            Set to 1 to disable automatic job recovery.
         max_executor_processes_per_worker: int, optional
             Cap on executor processes per Function worker. LanceDB
             Enterprise only.
+        retry_errors: bool, default False
+            Select current failed rows on the server. Cannot be combined with
+            ``where``. Requires Enterprise workflow version 1 or later.
+        retry_job_id: str, optional
+            Restrict a failed-row retry to errors recorded by this job.
+        retry_error_type: str, optional
+            Restrict a failed-row retry to this exception class.
+        include_quarantined: bool, default False
+            Explicitly release and include quarantined rows in a failed-row retry.
+        function_version: str, optional
+            Atomically rebind this column's Function to the specified immutable
+            version. Requires Enterprise workflow version 1 or later.
+        recompute: {"failed", "all", "none"}, optional
+            Which rows to recompute during an upgrade. Requires
+            ``function_version``; the default is ``all``. ``failed`` selects
+            current failures, and ``none`` preserves existing values. Quarantined
+            rows stay excluded unless explicitly included in a failed-row retry.
 
         Returns
         -------
@@ -3263,8 +4213,15 @@ class Table(ABC):
         *,
         where: Optional[str] = None,
         batch_size: Optional[int] = None,
+        max_concurrency: Optional[int] = None,
+        publication_interval_rows: Optional[int] = None,
+        total_cpu_millis: Optional[int] = None,
+        total_memory_bytes: Optional[int] = None,
+        supervisor_resources: Optional[Dict[str, int]] = None,
+        planning_workers: Optional[Dict[str, Any]] = None,
         gpu_class: Optional[str] = None,
         gpu_count: Optional[int] = None,
+        total_gpu_count: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
         error_policy: Optional[Literal["fail", "skip"]] = None,
         max_failed_fraction: Optional[float] = None,
@@ -3272,7 +4229,14 @@ class Table(ABC):
         row_timeout_seconds: Optional[float] = None,
         init_timeout_seconds: Optional[float] = None,
         num_workers: Optional[int] = None,
+        max_job_attempts: Optional[int] = None,
         max_executor_processes_per_worker: Optional[int] = None,
+        retry_errors: bool = False,
+        retry_job_id: Optional[str] = None,
+        retry_error_type: Optional[str] = None,
+        include_quarantined: bool = False,
+        function_version: Optional[str] = None,
+        recompute: Optional[Literal["failed", "all", "none"]] = None,
     ) -> Job[RefreshColumnJobResult]:
         """
         Like :meth:`refresh_column`, but returns a handle to the refresh job
@@ -3300,15 +4264,42 @@ class Table(ABC):
             greater than zero. None uses the server default. Lower this for
             slow Functions to stay within the executor's per-call deadline.
             Has no effect on local expression-backed columns.
+        max_concurrency: int, optional
+            Override the registered Function's maximum concurrent user-code
+            calls for this logical execution. Must be between 1 and
+            4294967295. None uses the registration default. This is not an
+            account-wide quota. LanceDB Enterprise only; local refreshes
+            reject this option.
+        publication_interval_rows: int, optional
+            Opt-in publication threshold for completed Function outputs. Must
+            be greater than zero. None keeps whole-fragment publication. The
+            actual publication boundary can be larger than this threshold
+            because it also depends on completed work and Function batching.
+            LanceDB Enterprise only; local refreshes reject this option.
+        total_cpu_millis: int, optional
+            Override the total CPU budget in millicores for this refresh.
+        total_memory_bytes: int, optional
+            Override the total memory budget in bytes for this refresh.
+        supervisor_resources: dict[str, int], optional
+            CPU, memory, and ephemeral-storage limits for the Function refresh
+            supervisor pod. Keys are ``cpu_millis``, ``memory_bytes`` and
+            ``ephemeral_storage_bytes``; all are required and positive.
+            LanceDB Enterprise only; local refreshes reject it.
+        planning_workers: dict[str, object], optional
+            Resources and sizing for the Function refresh planning fleet.
+            ``resources`` has the same keys as ``supervisor_resources``; the
+            other keys are ``max_workers``, ``rows_per_worker`` and
+            ``fragments_per_worker``. LanceDB Enterprise only; local refreshes
+            reject it.
         gpu_class: str, optional
             GPU class for Function workers. Must be a lowercase name of 1-63
             letters, digits, or hyphens, without a leading or trailing hyphen.
             None keeps the Function's registered class or the deployment
             default. LanceDB Enterprise only.
-        gpu_count: int, optional
-            Positive aggregate GPU budget for Function workers. None leaves
-            the server's configured budget unchanged. LanceDB Enterprise
-            only.
+        total_gpu_count: int, optional
+            Nonnegative total GPU budget for Function workers without changing
+            the other resource limits. Unspecified resources inherit column defaults,
+            then Function defaults, then deployment defaults. LanceDB Enterprise only.
         retry_policy: FunctionRetryPolicy, optional
             Override retries of failed user-code calls. Only use when repeating
             partial work is safe. Set max_attempts=1 to disable retries.
@@ -3316,6 +4307,9 @@ class Table(ABC):
         error_policy: {"fail", "skip"}, optional
             Action after failure or retry exhaustion. Skip records the error
             and attempt count, subject to the server's failure limits.
+            Workflow version 1 servers default to skip with a 5% failure ceiling
+            and publish successful output before reporting a threshold failure.
+            Older deployments retain their existing defaults.
         max_failed_fraction: float, optional
             Under a skip policy, fail the job once more than this share of
             rows (0 to 1) has failed. LanceDB Enterprise only.
@@ -3328,10 +4322,31 @@ class Table(ABC):
             Deadline for Function initialization. LanceDB Enterprise only.
         num_workers: int, optional
             Worker count for an expression column; registered Function
-            columns reject it. LanceDB Enterprise only.
+            columns reject it and set the corresponding ``total_*`` options. LanceDB
+            Enterprise only.
+        max_job_attempts: int, optional
+            Total automatic Function refresh attempts, including the initial job.
+            Set to 1 to disable automatic job recovery.
         max_executor_processes_per_worker: int, optional
             Cap on executor processes per Function worker. LanceDB
             Enterprise only.
+        retry_errors: bool, default False
+            Select current failed rows on the server. Cannot be combined with
+            ``where``. Requires Enterprise workflow version 1 or later.
+        retry_job_id: str, optional
+            Restrict a failed-row retry to errors recorded by this job.
+        retry_error_type: str, optional
+            Restrict a failed-row retry to this exception class.
+        include_quarantined: bool, default False
+            Explicitly release and include quarantined rows in a failed-row retry.
+        function_version: str, optional
+            Atomically rebind this column's Function to the specified immutable
+            version. Requires Enterprise workflow version 1 or later.
+        recompute: {"failed", "all", "none"}, optional
+            Which rows to recompute during an upgrade. Requires
+            ``function_version``; the default is ``all``. ``failed`` selects
+            current failures, and ``none`` preserves existing values. Quarantined
+            rows stay excluded unless explicitly included in a failed-row retry.
 
         Returns
         -------
@@ -3354,22 +4369,115 @@ class Table(ABC):
         'finished'
         """
 
+    def resume_refresh(self, job_id: str) -> Job[RefreshColumnJobResult]:
+        """Resume a failed Function refresh on this table's current branch.
+
+        Returns the successor job. Call its ``wait()`` method for the refresh
+        result. Requires LanceDB Enterprise.
+        """
+        raise NotImplementedError(
+            "resuming a Function refresh requires LanceDB Enterprise"
+        )
+
+    def retry_failed(
+        self,
+        column: str,
+        *,
+        error_type: Optional[str] = None,
+        job_id: Optional[str] = None,
+        include_quarantined: bool = False,
+        function_version: Optional[str] = None,
+        **options: Any,
+    ) -> Job[RefreshColumnJobResult]:
+        """Start a job for exactly the current failed rows.
+
+        Stable row identities survive compaction. Set ``function_version`` to
+        upgrade and retry failures atomically. ``include_quarantined=True``
+        explicitly releases quarantined rows before retrying them.
+
+        >>> job = table.retry_failed("sharpness")  # doctest: +SKIP
+        >>> result = job.wait()  # doctest: +SKIP
+        """
+        return self.refresh_column_async(
+            column,
+            retry_errors=True,
+            retry_error_type=error_type,
+            retry_job_id=job_id,
+            include_quarantined=include_quarantined,
+            function_version=function_version,
+            recompute="failed" if function_version is not None else None,
+            **options,
+        )
+
+    def upgrade_column(
+        self,
+        column: str,
+        *,
+        version: str,
+        recompute: Literal["failed", "all", "none"] = "all",
+        **options: Any,
+    ) -> Job[RefreshColumnJobResult]:
+        """Upgrade a Function binding while keeping its columns available.
+
+        ``failed`` recomputes current failures, ``all`` recomputes all live rows,
+        and ``none`` preserves existing values. New and changed rows use the new
+        version; ``function_provenance`` identifies each value's producing version.
+        """
+        return self.refresh_column_async(
+            column, function_version=version, recompute=recompute, **options
+        )
+
+    def quarantine_failed(
+        self,
+        column: str,
+        *,
+        error_type: Optional[str] = None,
+        job_id: Optional[str] = None,
+        after_attempts: Optional[int] = None,
+        quarantined: bool = True,
+    ) -> int:
+        """Quarantine current failures, or release them with ``quarantined=False``.
+
+        Normal and automatic refreshes skip quarantined rows. ``after_attempts``
+        restricts the selection to rows with at least that many failed calls.
+        Returns the number of selected rows. LanceDB Enterprise only.
+        """
+        raise NotImplementedError("Function quarantine requires LanceDB Enterprise")
+
+    def function_provenance(
+        self,
+        column: str,
+        *,
+        limit: Optional[int] = None,
+        version: Optional[int] = None,
+    ) -> FunctionProvenance:
+        """Read each returned row's producing Function version and job.
+
+        ``version`` selects a table snapshot. Check ``truncated`` before treating
+        the returned records as a complete snapshot. LanceDB Enterprise only.
+        """
+        raise NotImplementedError("Function provenance requires LanceDB Enterprise")
+
     @abstractmethod
     def function_errors(
         self,
         job_id: Optional[str] = None,
         column: Optional[str] = None,
         limit: Optional[int] = None,
+        history: bool = False,
+        page_token: Optional[str] = None,
     ) -> "FunctionErrors":
         """
         The per-row errors Function refreshes recorded on this table.
 
-        A refresh running under a skip policy records each row it skipped
-        with the input that failed and the error. This lists those records,
-        newest job first, plus a summary for any fragment whose per-row
-        detail was capped. LanceDB Enterprise only; reading errors
-        needs read access to the table, since a message carries the value
-        that failed.
+        A refresh running under a skip policy records each row it skipped.
+        On servers advertising workflow version 1 or later, the default lists
+        current unresolved failures, deduplicated by row and Function column,
+        with attempt counts and first/last failure times. ``history=True``
+        returns retained observations, including repaired failures. Older servers
+        keep their legacy listing behavior and reject explicit history requests.
+        LanceDB Enterprise only; reading errors needs table read access because
+        messages can include the input that failed.
 
         Parameters
         ----------
@@ -3379,6 +4487,14 @@ class Table(ABC):
             Only errors on this column.
         limit: int, optional
             At most this many records (server default 10000, cap 100000).
+        history: bool, default False
+            Include retained historical errors instead of current failures.
+            Requires Enterprise workflow version 1 or later. Historical records
+            cannot be used with the current-input ``rows()`` helper.
+        page_token: str, optional
+            Empty starts retained history, including repaired rows, for an exact
+            job_id. Continue with the response's
+            page_token until it is None, keeping all filters unchanged.
 
         Returns
         -------
@@ -3439,6 +4555,36 @@ class Table(ABC):
         ...     print(record.job_id, record.row_offset, record.error_message)
         >>> if errors.truncated:  # doctest: +SKIP
         ...     print("listing stopped at the limit")
+        """
+
+    @abstractmethod
+    def column_statuses(
+        self, column: Optional[str] = None
+    ) -> list[FunctionColumnStatus]:
+        """Return exact status for Function-backed output columns.
+
+        All statuses describe one server table version. ``column=None`` returns
+        every Function output. This operation is available on LanceDB
+        Enterprise tables. A table handle pinned to an exact version requests
+        that version; a latest handle retains the normal read-freshness
+        behavior.
+        """
+
+    @abstractmethod
+    def column_status(self, column: str) -> FunctionColumnStatus:
+        """Return exact status for one Function-backed output column."""
+
+    @abstractmethod
+    def wait_fresh(
+        self, column: str, timeout: Optional[timedelta] = None
+    ) -> FunctionColumnStatus:
+        """Poll until the column has no stale or never-computed rows.
+
+        Rows already failed remain visible in the returned status and do not
+        keep this method waiting. The method never submits or cancels work.
+        Transport errors and unrecoverable status-evidence errors propagate.
+        A typed finalization-pending response is retried; arbitrary failure
+        responses are not.
         """
 
     @abstractmethod
@@ -3555,7 +4701,7 @@ class Table(ABC):
         """
 
     @abstractmethod
-    def checkout(self, version: Union[int, str]):
+    def checkout(self, version: Union[int, str, datetime]):
         """
         Checks out a specific version of the Table
 
@@ -3563,19 +4709,59 @@ class Table(ABC):
         version. As a consequence, calling this method will disable any read consistency
         interval that was previously set.
 
+        In LanceDB Embedded, a tag can select a read-only snapshot on another
+        branch. `checkout_latest()` returns to this handle's original branch.
+        Restoring a snapshot from another branch raises `ValueError` before writing.
+        Use [branches.checkout()][lancedb.table.Branches.checkout] to open a
+        handle on that branch before restoring its tag.
+
         This is a read-only operation that turns the table into a sort of "view"
         or "detached head".  Other table instances will not be affected.  To make the
-        change permanent you can use the `[Self::restore]` method.
+        change permanent you can use [restore][lancedb.table.Table.restore].
 
         Any operation that modifies the table will fail while the table is in a checked
         out state. To return the table to a normal state use
-        `[Self::checkout_latest]`.
+        [checkout_latest][lancedb.table.Table.checkout_latest].
+
+        For Enterprise tables, a tag must belong to this handle's current branch.
+        To read a tag on another branch, first obtain that branch's handle with
+        `table.branches.checkout("branch_name")`, then call `checkout(tag)` on
+        that handle. A tag on another branch raises an error without changing
+        the current selection.
 
         Parameters
         ----------
-        version: int | str,
-            The version to check out. A version number (`int`) or a tag
-            (`str`) can be provided.
+        version: int | str | datetime
+            A version number, tag, or timestamp. For a timestamp, checkout uses
+            the commit times reported by the backend in this branch's version
+            history. It selects the highest retained version whose reported
+            time is at or before the cutoff. A naive datetime uses the
+            system's local time zone.
+
+            Some Enterprise servers report commit times in whole milliseconds.
+            A commit later in the same millisecond as the cutoff can qualify.
+            To reproduce a report exactly, record each input table's branch
+            and version number after checkout. Reopen each table with
+            `db.open_table(name, branch=branch, version=version)` on later runs.
+
+        Raises
+        ------
+        ValueError
+            If no retained version exists at or before the timestamp.
+
+        Examples
+        --------
+        Capture a cutoff before opening the tables needed for a report.
+
+        ```python
+        from datetime import datetime, timezone
+
+        cutoff = datetime.now(timezone.utc)
+        orders = db.open_table("orders")
+        items = db.open_table("items")
+        orders.checkout(cutoff)
+        items.checkout(cutoff)
+        ```
         """
 
     @abstractmethod
@@ -3594,6 +4780,10 @@ class Table(ABC):
 
         This creates a new version where the data is equivalent to the
         specified previous version. Data is not copied (as of python-v0.2.1).
+
+        In LanceDB Embedded, a snapshot on another branch cannot be restored
+        through this handle. Open that branch with `branches.checkout()` first;
+        an ambiguous cross-branch restore raises `ValueError` before writing.
 
         Parameters
         ----------
@@ -3710,7 +4900,10 @@ class LanceTable(Table):
             namespace_path = []
         self._conn = connection
         self._namespace_path = namespace_path
+        self._storage_options = storage_options
+        self._index_cache_size = index_cache_size
         self._location = location  # Store location for use in _dataset_path
+        self._managed_versioning = managed_versioning
         self._namespace_client = namespace_client
         self._pushdown_operations = pushdown_operations or set()
         # When the connection built the namespace client natively (e.g. an
@@ -3737,6 +4930,194 @@ class LanceTable(Table):
             )
         # Take queries read the pushdown set from the inner table.
         self._table._pushdown_operations = self._pushdown_operations
+        # These coordinates live on the Python wrapper: the native table only
+        # reports its current branch and version, not whether it is pinned.
+        self._branch = self._table.current_branch()
+        self._checkout_version: Optional[int] = None
+
+    def _pickle_connection_state(self) -> str:
+        """Serialize the connection, rejecting state a worker cannot recreate."""
+        connection = self._conn
+        namespace_client = getattr(connection, "_namespace_client", None)
+        namespace_impl = getattr(connection, "_namespace_client_impl", None)
+        if namespace_client is not None and namespace_impl is None:
+            raise TypeError(
+                f"Cannot pickle LanceTable {self.name!r} backed by a namespace "
+                "connection whose custom namespace_client cannot be "
+                "reconstructed. Connect through connect_namespace(impl, "
+                "properties) or provide a picklable worker-side namespace "
+                "connection instead."
+            )
+
+        pickle_state = getattr(connection, "_pickle_state", None)
+        if pickle_state is not None:
+            return pickle_state()
+
+        session = getattr(connection, "session", None)
+        if session is not None:
+            raise TypeError(
+                "Cannot pickle a LanceTable whose connection was created with a "
+                "Session; Session objects are not serializable. Create the "
+                "Session in each worker process instead."
+            )
+        return connection.serialize()
+
+    def _table_namespace_client(self) -> Optional[Any]:
+        """The namespace client set on this table rather than its connection."""
+        namespace_client = self._namespace_client
+        if namespace_client is getattr(self._conn, "_namespace_client", None):
+            # The connection rebuilds its own namespace client.
+            return None
+        if namespace_client is getattr(self._conn, "_cached_namespace_client", None):
+            # Local manifest-mode connections cache their namespace client here.
+            return None
+        return namespace_client
+
+    def _namespace_client_for_pickle(self) -> Optional[Any]:
+        """Keep a table-level namespace client only when pickle can carry it."""
+        namespace_client = self._table_namespace_client()
+        if namespace_client is None:
+            return None
+
+        import pickle
+
+        try:
+            pickle.dumps(namespace_client)
+        except Exception as error:
+            raise TypeError(
+                f"Cannot pickle LanceTable {self.name!r}: its custom "
+                f"namespace_client ({type(namespace_client).__name__}) is not "
+                "serializable. Reopen the table in the worker through a "
+                "picklable namespace connection instead."
+            ) from error
+        return namespace_client
+
+    @classmethod
+    def _open_from_pickle_state(
+        cls, connection: "DBConnection", state: dict[str, Any]
+    ) -> "LanceTable":
+        """Reopen a table from the state returned by ``__getstate__``."""
+        async_connection = getattr(connection, "_conn", None)
+        if async_connection is None:
+            async_connection = connection._inner
+
+        # Only a table-level explicit client travels in the state. A connection
+        # namespace client must reopen through its own provider path so caller
+        # storage options keep their layering; passing the reconstructed client
+        # here would turn it into an explicit table provider.
+        namespace_client = state.get("namespace_client")
+
+        async_table = LOOP.run(
+            async_connection.open_table(
+                state["name"],
+                namespace_path=state["namespace_path"],
+                storage_options=state["storage_options"],
+                index_cache_size=state["index_cache_size"],
+                location=state["location"],
+                namespace_client=namespace_client,
+                managed_versioning=state["managed_versioning"],
+            )
+        )
+        table = cls(
+            connection,
+            state["name"],
+            namespace_path=state["namespace_path"],
+            storage_options=state["storage_options"],
+            index_cache_size=state["index_cache_size"],
+            location=state["location"],
+            namespace_client=namespace_client,
+            managed_versioning=state["managed_versioning"],
+            pushdown_operations=state["pushdown_operations"],
+            route_pushdown_to_rust=state["route_pushdown_to_rust"],
+            _async=async_table,
+        )
+
+        version = state["checkout_version"]
+        # Older pickle states recorded only the visible snapshot branch.
+        tracking_branch = state.get("tracking_branch", state["branch"])
+        if tracking_branch is not None:
+            table = table.branches.checkout(tracking_branch)
+        if version is not None:
+            LOOP.run(table._table._checkout_snapshot(state["branch"], version))
+            table._branch = state["branch"]
+            table._checkout_version = version
+        # Apply after checkout so a foreign snapshot remains readable even if
+        # the original branch was replaced while the handle was serialized.
+        identifier = state.get("tracking_branch_identifier")
+        if identifier is not None:
+            LOOP.run(table._table._set_tracking_branch_identifier(identifier))
+        return table
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Return a process-independent state for pickle-based workers."""
+        if self._conn.uri.startswith("memory://"):
+            # In-memory databases cannot be reopened by name in another process.
+            # Keep the established behavior of exporting the visible table.
+            return {"kind": "memory", "name": self.name, "data": self.to_arrow()}
+
+        return {
+            "kind": "lance",
+            "connection_state": self._pickle_connection_state(),
+            "namespace_client": self._namespace_client_for_pickle(),
+            **self._reopen_state(),
+        }
+
+    def _reopen_state(self) -> dict[str, Any]:
+        """Arguments for ``_open_from_pickle_state``, minus the connection."""
+        # Preserve the snapshot branch separately from the branch that
+        # checkout_latest() reattaches to after cross-branch time travel.
+        self._branch = self.current_branch()
+        return {
+            "name": self.name,
+            "namespace_path": list(self._namespace_path),
+            # Only caller-supplied overrides are safe to replay. Namespace-provided
+            # initial options may contain rotating credentials and must be fetched
+            # again by the reopened connection's storage-options provider.
+            "storage_options": self._storage_options,
+            "index_cache_size": self._index_cache_size,
+            "location": self._location,
+            "managed_versioning": self._managed_versioning,
+            "pushdown_operations": set(self._pushdown_operations),
+            "route_pushdown_to_rust": self._route_pushdown_to_rust,
+            "branch": self._branch,
+            "tracking_branch": self._table._inner._tracking_branch(),
+            "tracking_branch_identifier": LOOP.run(
+                self._table._tracking_branch_identifier()
+            ),
+            "checkout_version": self._checkout_version,
+        }
+
+    def _private_copy(self) -> "LanceTable":
+        """A new handle on the same table, branch and checkout, over this
+        handle's own connection.
+
+        ``checkout()`` on the copy leaves this handle untouched. Unlike a
+        pickle round trip, the connection need not be serializable (for
+        example, one created with a ``Session``), and an in-memory table keeps
+        its version history.
+        """
+        return type(self)._open_from_pickle_state(
+            self._conn,
+            {
+                **self._reopen_state(),
+                "namespace_client": self._table_namespace_client(),
+            },
+        )
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Rebuild a table from ``__getstate__`` in the current process."""
+        if state.get("kind") == "memory":
+            from . import connect
+
+            rebuilt = connect("memory://").create_table(state["name"], state["data"])
+            self.__dict__.update(rebuilt.__dict__)
+            return
+
+        from . import deserialize_conn
+
+        connection = deserialize_conn(state["connection_state"], for_worker=True)
+        reopened = type(self)._open_from_pickle_state(connection, state)
+        self.__dict__.update(reopened.__dict__)
 
     @property
     def name(self) -> str:
@@ -3748,10 +5129,40 @@ class LanceTable(Table):
         return self._namespace_path
 
     @classmethod
-    async def from_inner(cls, tbl: LanceDBTable):
+    async def from_inner(
+        cls,
+        tbl: LanceDBTable,
+        *,
+        connection: Optional["DBConnection"] = None,
+        name: Optional[str] = None,
+        namespace_path: Optional[List[str]] = None,
+        location: Optional[str] = None,
+    ):
+        async_tbl = AsyncTable(tbl)
+        if connection is not None:
+            # A table created through a Python connection keeps that
+            # connection's explicit options. Reconstructing a bare connection
+            # from the native handle loses namespace, storage, manifest and
+            # Session state needed by pickle.
+            return cls(
+                connection,
+                name or async_tbl.name,
+                namespace_path=namespace_path,
+                storage_options=getattr(connection, "storage_options", None),
+                location=location,
+                namespace_client=getattr(connection, "_namespace_client", None),
+                managed_versioning=getattr(connection, "_managed_versioning", None),
+                pushdown_operations=getattr(
+                    connection, "_namespace_client_pushdown_operations", None
+                ),
+                route_pushdown_to_rust=getattr(
+                    connection, "_route_pushdown_to_rust", False
+                ),
+                _async=async_tbl,
+            )
+
         from .db import AsyncConnection, LanceDBConnection
 
-        async_tbl = AsyncTable(tbl)
         inner_conn = tbl.database()
         read_consistency_interval = await AsyncConnection(
             inner_conn
@@ -3849,6 +5260,9 @@ class LanceTable(Table):
             ds = ds.checkout_version((branch, self.version))
         return ds
 
+    def __datafusion_table_provider__(self, session: object) -> object:
+        return self._inner.__datafusion_table_provider__(session)
+
     @property
     def schema(self) -> pa.Schema:
         """Return the schema of the table.
@@ -3857,11 +5271,26 @@ class LanceTable(Table):
         -------
         pa.Schema
             A PyArrow schema object."""
-        return LOOP.run(self._table.schema())
+        schema_sync = getattr(self._table, "_schema_sync", None)
+        if schema_sync is None:
+            return LOOP.run(self._table.schema())
+        return schema_sync()
 
     def list_versions(self) -> List[Dict[str, Any]]:
         """List all versions of the table"""
         return LOOP.run(self._table.list_versions())
+
+    def delta(
+        self,
+        from_version: int | str,
+        to_version: Optional[int | str] = None,
+    ) -> "TableDelta":
+        """Compare two versions or tags.
+
+        See [Table.delta][lancedb.table.Table.delta].
+        """
+        async_delta = LOOP.run(self._table.delta(from_version, to_version))
+        return TableDelta(async_delta._inner)
 
     @property
     def version(self) -> int:
@@ -3869,9 +5298,15 @@ class LanceTable(Table):
         return LOOP.run(self._table.version())
 
     def take_offsets(
-        self, offsets: list[int], *, with_row_id: bool = False
+        self,
+        offsets: list[int],
+        *,
+        with_row_id: bool = False,
+        preserve_order: bool = False,
     ) -> LanceTakeQueryBuilder:
-        builder = LanceTakeQueryBuilder(self._table.take_offsets(offsets))
+        builder = LanceTakeQueryBuilder(
+            self._table.take_offsets(offsets, preserve_order=preserve_order)
+        )
         if with_row_id:
             builder.with_row_id()
         return builder
@@ -3905,13 +5340,31 @@ class LanceTable(Table):
         self,
         column: str,
         row_ids: Union[list[int], pa.Array, pa.ChunkedArray, pa.Table],
+        *,
+        buffer_size: Optional[int] = None,
     ) -> "list[Optional[BlobFile]]":
-        return LOOP.run(self._table.fetch_blob_files(column, row_ids))
+        return LOOP.run(
+            self._table.fetch_blob_files(column, row_ids, buffer_size=buffer_size)
+        )
+
+    def take_blob_files(
+        self,
+        column: str,
+        offsets: Sequence[int],
+        *,
+        buffer_size: Optional[int] = None,
+    ) -> "list[Optional[BlobFile]]":
+        return LOOP.run(
+            self._table.take_blob_files(column, offsets, buffer_size=buffer_size)
+        )
 
     def open_blob_file(
-        self, descriptor: Union[dict, pa.StructScalar, None]
+        self,
+        descriptor: Union[dict, pa.StructScalar, None],
+        *,
+        buffer_size: Optional[int] = None,
     ) -> Optional[BlobFile]:
-        return LOOP.run(self._table.open_blob_file(descriptor))
+        return LOOP.run(self._table.open_blob_file(descriptor, buffer_size=buffer_size))
 
     @property
     def tags(self) -> Tags:
@@ -3962,26 +5415,45 @@ class LanceTable(Table):
         return Branches(self)
 
     def current_branch(self) -> Optional[str]:
-        """The branch this table handle is scoped to, or ``None`` for ``main``."""
+        """The branch of the visible snapshot, or ``None`` for ``main``.
+
+        During Embedded tag time travel, this can differ from the original
+        branch that ``checkout_latest()`` returns to.
+        """
         return self._table.current_branch()
+
+    def _pin_current_snapshot(self) -> "LanceTable":
+        """Return an independent handle pinned to this table's current snapshot."""
+
+        async def do_pin():
+            pinned = await self._table._checkout_current()
+            return pinned, await pinned.version()
+
+        pinned, version = LOOP.run(do_pin())
+        return self._wrap_branch_handle(pinned, version)
 
     def _wrap_branch_handle(
         self, async_table: "AsyncTable", version: Optional[int] = None
     ) -> "LanceTable":
-        # version is unused locally: the pin already lives on async_table and a
-        # local handle is not reopened via a serialized connection.
-        return LanceTable(
+        table = LanceTable(
             self._conn,
             async_table.name,
             namespace_path=self._namespace_path,
+            storage_options=self._storage_options,
+            index_cache_size=self._index_cache_size,
             namespace_client=self._namespace_client,
+            managed_versioning=self._managed_versioning,
             pushdown_operations=self._pushdown_operations,
             route_pushdown_to_rust=self._route_pushdown_to_rust,
             location=self._location,
             _async=async_table,
         )
+        # The native handle knows its branch but not whether this wrapper is a
+        # pinned branch version, so carry that coordinate explicitly.
+        table._checkout_version = version
+        return table
 
-    def checkout(self, version: Union[int, str]):
+    def checkout(self, version: Union[int, str, datetime]):
         """Checkout a version of the table. This is an in-place operation.
 
         This allows viewing previous versions of the table. If you wish to
@@ -3991,11 +5463,18 @@ class LanceTable(Table):
         Calling this method will set the table into time-travel mode. If you
         wish to return to standard mode, call `checkout_latest`.
 
+        A tag can select a read-only snapshot on another branch.
+        `checkout_latest()` returns to this handle's original branch. Restoring
+        a snapshot from another branch raises `ValueError` before writing. Use
+        [branches.checkout()][lancedb.table.Branches.checkout] to open a handle
+        on that branch before restoring its tag.
+
         Parameters
         ----------
-        version: int | str,
-            The version to check out. A version number (`int`) or a tag
-            (`str`) can be provided.
+        version: int | str | datetime
+            A version number, tag, or timestamp. See
+            [Table.checkout][lancedb.table.Table.checkout] for timestamp semantics
+            and Enterprise timestamp precision.
 
         Examples
         --------
@@ -4018,6 +5497,8 @@ class LanceTable(Table):
         0  [1.1, 0.9]  vector
         """
         LOOP.run(self._table.checkout(version))
+        self._checkout_version = self.version
+        self._branch = self.current_branch()
 
     def checkout_latest(self):
         """Checkout the latest version of the table. This is an in-place operation.
@@ -4026,12 +5507,27 @@ class LanceTable(Table):
         version of the table.
         """
         LOOP.run(self._table.checkout_latest())
+        self._checkout_version = None
+        self._branch = self.current_branch()
+
+    def _ensure_mutable(self):
+        # Writes routed through pylance bypass the native pinned-version check,
+        # so reject them here with the same error the Rust write paths raise.
+        if self._checkout_version is not None:
+            raise ValueError(
+                "Invalid input, table cannot be modified when a specific version "
+                "is checked out"
+            )
 
     def restore(self, version: Optional[Union[int, str]] = None):
         """Restore a version of the table. This is an in-place operation.
 
         This creates a new version where the data is equivalent to the
         specified previous version. Data is not copied (as of python-v0.2.1).
+
+        In LanceDB Embedded, a snapshot on another branch cannot be restored
+        through this handle. Open that branch with `branches.checkout()` first;
+        an ambiguous cross-branch restore raises `ValueError` before writing.
 
         Parameters
         ----------
@@ -4072,8 +5568,10 @@ class LanceTable(Table):
         4
         """
         if version is not None:
-            LOOP.run(self._table.checkout(version))
+            self.checkout(version)
         LOOP.run(self._table.restore())
+        self._checkout_version = None
+        self._branch = self.current_branch()
 
     def count_rows(self, filter: Optional[str] = None) -> int:
         return LOOP.run(self._table.count_rows(filter))
@@ -4118,7 +5616,7 @@ class LanceTable(Table):
         ):
             return self.to_arrow().to_pandas(**kwargs)
 
-        if blob_mode == "bytes" and blob_v2_column_paths(self.schema):
+        if blob_mode == "bytes" and schema_has_blob_field(self.schema):
             return self.search().to_pandas(blob_mode=blob_mode, **kwargs)
 
         return self.to_lance().to_pandas(blob_mode=blob_mode, **kwargs)
@@ -4131,8 +5629,8 @@ class LanceTable(Table):
         blob_mode: str, default "lazy"
             ``"lazy"`` returns blob v2 descriptors that carry the row id
             ``fetch_blobs`` reads. ``"descriptions"`` returns them without it.
-            ``"bytes"`` returns payload bytes and raises for legacy blob columns
-            and blobs inside lists.
+            ``"bytes"`` returns payload bytes for supported row-addressable blob
+            columns and raises for blobs inside lists.
 
         Returns
         -------
@@ -4195,6 +5693,7 @@ class LanceTable(Table):
         replace: bool = ...,
         wait_timeout: Optional[timedelta] = ...,
         name: Optional[str] = ...,
+        exist_ok: bool = ...,
         train: bool = ...,
     ) -> None: ...
 
@@ -4220,6 +5719,7 @@ class LanceTable(Table):
         *,
         wait_timeout: Optional[timedelta] = ...,
         name: Optional[str] = ...,
+        exist_ok: bool = ...,
         train: bool = ...,
         target_partition_size: Optional[int] = ...,
     ) -> None: ...
@@ -4251,6 +5751,7 @@ class LanceTable(Table):
         config: Optional[IndexConfigType] = None,
         wait_timeout: Optional[timedelta] = None,
         name: Optional[str] = None,
+        exist_ok: bool = False,
         train: bool = True,
         target_partition_size: Optional[int] = None,
     ):
@@ -4271,9 +5772,13 @@ class LanceTable(Table):
         config : IndexConfigType, optional
             The index configuration object. If provided, uses the new unified API.
             Can be one of: IvfFlat, IvfPq, IvfSq, IvfRq, HnswPq, HnswSq,
-            BTree, Bitmap, LabelList, Fm, NGram, FTS.
+            BTree, Bitmap, LabelList, Fm, NGram, ZoneMap, RTree, ScalarPlugin,
+            BloomFilter, FTS.
         replace : bool, default True
             Whether to replace an existing index on this column.
+        exist_ok : bool, default False
+            Preserve the existing index with the requested or derived name.
+            Takes precedence over replace and keeps its definition and build.
         wait_timeout : timedelta, optional
             Timeout to wait for async indexing to complete.
         name : str, optional
@@ -4298,15 +5803,21 @@ class LanceTable(Table):
         ... )
         """
         # Detect whether this is a legacy API call
-        is_legacy = self._is_legacy_create_index_call(
-            metric,
-            config,
-            num_partitions,
-            num_sub_vectors,
-            vector_column_name,
-            accelerator,
-            index_cache_size,
+        legacy_params = _legacy_create_index_params(
+            num_partitions=num_partitions,
+            num_sub_vectors=num_sub_vectors,
+            vector_column_name=vector_column_name,
+            accelerator=accelerator,
+            index_cache_size=index_cache_size,
+            num_bits=num_bits,
+            index_type=index_type,
+            max_iterations=max_iterations,
+            sample_rate=sample_rate,
+            m=m,
+            ef_construction=ef_construction,
+            target_partition_size=target_partition_size,
         )
+        is_legacy = self._is_legacy_create_index_call(metric, config, legacy_params)
 
         if is_legacy:
             warnings.warn(
@@ -4321,8 +5832,10 @@ class LanceTable(Table):
                 stacklevel=2,
             )
 
-            # Legacy API: first arg is the distance metric
-            column = vector_column_name
+            # Legacy API: first arg is usually the distance metric
+            column, metric = self._legacy_create_index_column(
+                metric, vector_column_name
+            )
 
             # Build config from legacy parameters
             config = self._build_vector_config_from_legacy_params(
@@ -4341,9 +5854,12 @@ class LanceTable(Table):
 
             # Handle accelerator through pylance
             if accelerator is not None:
+                self._ensure_mutable()
                 dataset = self.to_lance()
-                _validate_index_accelerator(accelerator)
-                dataset.create_index(
+                _create_accelerated_index(
+                    dataset,
+                    exist_ok=exist_ok,
+                    name=name,
                     column=column,
                     index_type=index_type,
                     metric=metric,
@@ -4368,8 +5884,8 @@ class LanceTable(Table):
                 acc = getattr(config, "accelerator", None)
                 if acc is not None:
                     # Dispatch to pylance for GPU acceleration
+                    self._ensure_mutable()
                     dataset = self.to_lance()
-                    _validate_index_accelerator(acc)
                     index_type_map = {
                         "IvfFlat": "IVF_FLAT",
                         "IvfSq": "IVF_SQ",
@@ -4386,7 +5902,10 @@ class LanceTable(Table):
                     if num_bits is not None:
                         quantization_kwargs["num_bits"] = num_bits
 
-                    dataset.create_index(
+                    _create_accelerated_index(
+                        dataset,
+                        exist_ok=exist_ok,
+                        name=name,
                         column=column,
                         index_type=lance_index_type,
                         metric=getattr(config, "distance_type", "l2"),
@@ -4408,6 +5927,7 @@ class LanceTable(Table):
             self._table.create_index(
                 column,
                 replace=replace,
+                exist_ok=exist_ok,
                 config=config,
                 wait_timeout=wait_timeout,
                 name=name,
@@ -4423,6 +5943,7 @@ class LanceTable(Table):
         replace: Optional[bool] = None,
         wait_timeout: Optional[timedelta] = None,
         name: Optional[str] = None,
+        exist_ok: bool = False,
         train: bool = True,
     ) -> Job:
         """Create an index, returning a handle to the indexing job.
@@ -4441,6 +5962,7 @@ class LanceTable(Table):
                 self._table.create_index_async(
                     column,
                     replace=replace,
+                    exist_ok=exist_ok,
                     config=config,
                     wait_timeout=wait_timeout,
                     name=name,
@@ -4482,7 +6004,14 @@ class LanceTable(Table):
         """
         return LOOP.run(self._table.prewarm_index(name))
 
-    def prewarm_data(self, columns: Optional[List[str]] = None) -> None:
+    def prewarm_data(
+        self,
+        columns: Optional[List[str]] = None,
+        *,
+        filter: Optional[str] = None,
+        concurrency: Optional[int] = None,
+        parameters: Optional[QueryParameters] = None,
+    ) -> None:
         """
         Prewarm data for the table.
 
@@ -4491,7 +6020,8 @@ class LanceTable(Table):
         Currently only supported in LanceDB Enterprise.
 
         This call initiates prewarming and returns once the request is accepted.
-        It is idempotent and safe to call from multiple clients concurrently.
+        Uses SQL PREWARM and requires Flight SQL connectivity. To track the
+        durable warming job, use ``prewarm_data_async()``.
 
         This operation has a large upfront cost but can speed up future queries
         that need to fetch the given columns.  Large columns such as embeddings
@@ -4502,8 +6032,62 @@ class LanceTable(Table):
         ----------
         columns: list of str, optional
             The columns to prewarm. If None, all columns are prewarmed.
+        filter: str, optional
+            A single SQL predicate for conservative metadata pruning.
+        parameters: sequence, mapping, or one-row Arrow batch/table, optional
+            Scalar values for ``$1``/``$name`` placeholders in ``filter``.
+            Values are sent separately from SQL; requires server support.
+        concurrency: int, optional
+            Positive per-executor warming concurrency; omitted uses the server default.
+
+        Examples
+        --------
+        >>> table.prewarm_data(  # doctest: +SKIP
+        ...     ["payload"], filter="quality > 0.7", concurrency=4)
         """
-        return LOOP.run(self._table.prewarm_data(columns))
+        return LOOP.run(
+            self._table.prewarm_data(
+                columns, filter=filter, concurrency=concurrency, parameters=parameters
+            )
+        )
+
+    def explain_prewarm_data(
+        self,
+        columns: Optional[List[str]] = None,
+        *,
+        filter: Optional[str] = None,
+        concurrency: Optional[int] = None,
+        parameters: Optional[QueryParameters] = None,
+    ) -> PrewarmDataPlan:
+        """Preview prewarm without submitting a warming job.
+
+        See [Table.explain_prewarm_data][lancedb.table.Table.explain_prewarm_data]
+        for options, permissions, snapshot semantics, and limitations.
+        """
+        return LOOP.run(
+            self._table.explain_prewarm_data(
+                columns, filter=filter, concurrency=concurrency, parameters=parameters
+            )
+        )
+
+    def prewarm_data_async(
+        self,
+        columns: Optional[List[str]] = None,
+        *,
+        filter: Optional[str] = None,
+        concurrency: Optional[int] = None,
+        parameters: Optional[QueryParameters] = None,
+    ) -> Job[PrewarmDataResult]:
+        return Job(
+            LOOP.run(
+                self._table.prewarm_data_async(
+                    columns,
+                    filter=filter,
+                    concurrency=concurrency,
+                    parameters=parameters,
+                )
+            )
+        )
 
     def wait_for_index(
         self, index_names: Iterable[str], timeout: timedelta = timedelta(seconds=300)
@@ -4561,6 +6145,7 @@ class LanceTable(Table):
         index_type: ScalarIndexType = "BTREE",
         wait_timeout: Optional[timedelta] = None,
         name: Optional[str] = None,
+        exist_ok: bool = False,
     ):
         """Create a scalar index on a column.
 
@@ -4587,6 +6172,7 @@ class LanceTable(Table):
             self._table.create_index(
                 column,
                 replace=replace,
+                exist_ok=exist_ok,
                 config=config,
                 wait_timeout=wait_timeout,
                 name=name,
@@ -4624,6 +6210,7 @@ class LanceTable(Table):
         document_granularity: DocumentGranularity = DocumentGranularity.ROW,
         wait_timeout: Optional[timedelta] = None,
         name: Optional[str] = None,
+        exist_ok: bool = False,
     ):
         """Create a full-text search index on a column.
 
@@ -4685,6 +6272,7 @@ class LanceTable(Table):
                 self._table.create_index(
                     field_names,
                     replace=replace,
+                    exist_ok=exist_ok,
                     config=config,
                     name=name,
                     wait_timeout=wait_timeout,
@@ -4707,6 +6295,7 @@ class LanceTable(Table):
         progress: Optional[Union[bool, Callable, Any]] = None,
         write_parallelism: Optional[int] = None,
         allow_external_blob_outside_bases: bool = False,
+        retries: Optional[int] = None,
     ) -> AddResult:
         """Add data to the table.
         If vector columns are missing and the table
@@ -4738,6 +6327,10 @@ class LanceTable(Table):
         allow_external_blob_outside_bases: bool, default False
             Allow blob URIs outside registered bases. See :meth:`Table.add`.
             LanceDB Embedded only.
+        retries: int, optional
+            Override the remote retry budget for this call (0 to 255). Zero
+            disables retries, including multipart parts. Ambiguous commits are
+            never replayed. Ignored by LanceDB Embedded.
 
         Returns
         -------
@@ -4755,11 +6348,18 @@ class LanceTable(Table):
                     progress=progress,
                     write_parallelism=write_parallelism,
                     allow_external_blob_outside_bases=allow_external_blob_outside_bases,
+                    retries=retries,
                 )
             )
         finally:
             if owns:
                 progress.close()
+
+    def begin_write(self, mode: AddMode = "append") -> StagedWrite:
+        return StagedWrite(LOOP.run(self._table.begin_write(mode)))
+
+    def open_write(self, write_id: str) -> StagedWrite:
+        return StagedWrite(LOOP.run(self._table.open_write(write_id)))
 
     def merge(
         self,
@@ -4813,6 +6413,7 @@ class LanceTable(Table):
         1  2  b  e
         2  3  c  f
         """
+        self._ensure_mutable()
         if isinstance(other_table, LanceTable):
             other_table = other_table.to_lance()
         else:
@@ -4843,12 +6444,16 @@ class LanceTable(Table):
     @overload
     def search(  # type: ignore
         self,
-        query: Optional[Union[VEC, str, "PIL.Image.Image", Tuple]] = None,
+        query: Optional[
+            Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple]
+        ] = None,
         vector_column_name: Optional[str] = None,
         query_type: Literal["vector"] = "vector",
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
         fast_search: Optional[bool] = None,
+        *,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> LanceVectorQueryBuilder: ...
 
     @overload
@@ -4860,6 +6465,8 @@ class LanceTable(Table):
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
         fast_search: Optional[bool] = None,
+        *,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> LanceFtsQueryBuilder: ...
 
     @overload
@@ -4873,6 +6480,8 @@ class LanceTable(Table):
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
         fast_search: Optional[bool] = None,
+        *,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> LanceHybridQueryBuilder: ...
 
     @overload
@@ -4884,18 +6493,22 @@ class LanceTable(Table):
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
         fast_search: Optional[bool] = None,
+        *,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> LanceEmptyQueryBuilder: ...
 
     def search(
         self,
         query: Optional[
-            Union[VEC, str, "PIL.Image.Image", Tuple, FullTextQuery]
+            Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple, FullTextQuery]
         ] = None,
         vector_column_name: Optional[str] = None,
         query_type: QueryType = "auto",
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
         fast_search: Optional[bool] = None,
+        *,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> LanceQueryBuilder:
         """Create a search query to find the nearest neighbors
         of the given query vector. We currently support [vector search](https://lancedb.com/docs/search/vector-search/)
@@ -4928,6 +6541,8 @@ class LanceTable(Table):
 
             - *default None*.
             Acceptable types are: list, np.ndarray, PIL.Image.Image
+            Use a path object with `query_type="vector"` when the embedding
+            function supports image files.
 
             - If None then the
             select/[where][lancedb.query.LanceQueryBuilder.where]/limit clauses
@@ -4941,20 +6556,25 @@ class LanceTable(Table):
             - If not specified then the vector column is inferred from
             the table schema
 
-            - If the table has multiple vector columns then the *vector_column_name*
-            needs to be specified. Otherwise, an error is raised.
+            - If the table has multiple vector columns and the query needs a
+            vector column, specify *vector_column_name* to resolve ambiguity.
         query_type: str, default "auto"
             "vector", "fts", or "auto"
             If "auto" then the query type is inferred from the query;
             If `query` is a list/np.ndarray then the query type is "vector";
             If `query` is a PIL.Image.Image then either do vector search
             or raise an error if no corresponding embedding function is found.
-            If the `query` is a string, then the query type is "vector" if the
-            table has embedding functions, else the query type is "fts"
+            If `query` is a string, it uses full-text search when no vector
+            column has an embedding function. Otherwise, it uses the embedding
+            function for the inferred or specified vector column, when available.
         fts_columns: str or list of str, default None
             The column(s) to search in for full-text search.
             If None then the search is performed on all indexed columns.
             For now, only one column can be searched at a time.
+
+        operator: "AND" or "OR", optional
+            Combine terms in a string full-text query; the default is OR.
+            Use ``query_type="fts"`` when the table also has embeddings.
 
         Returns
         -------
@@ -4966,8 +6586,16 @@ class LanceTable(Table):
         """
         if isinstance(query, FullTextQuery):
             query_type = "fts"
+        if (
+            vector_column_name is None
+            and query_type != "fts"
+            and not (query is None and query_type != "hybrid")
+        ):
+            schema = self.schema
+        else:
+            schema = None
         vector_column_name = infer_vector_column_name(
-            schema=self.schema,
+            schema=schema,
             query_type=query_type,
             query=query,
             vector_column_name=vector_column_name,
@@ -4981,6 +6609,7 @@ class LanceTable(Table):
             ordering_field_name=ordering_field_name,
             fts_columns=fts_columns or [],
             fast_search=fast_search,
+            operator=operator,
         )
 
     @classmethod
@@ -5004,6 +6633,8 @@ class LanceTable(Table):
         namespace_client: Optional[Any] = None,
         pushdown_operations: Optional[set] = None,
         route_pushdown_to_rust: bool = False,
+        initial_bases: Optional[List[Any]] = None,
+        allow_external_blob_outside_bases: bool = False,
     ):
         """
         Create a new table.
@@ -5057,13 +6688,29 @@ class LanceTable(Table):
         enable_v2_manifest_paths: optional, bool, default False
             Deprecated.  Set `storage_options` when connecting to the database and set
             `new_table_enable_v2_manifest_paths` in the options.
+        initial_bases: list, optional
+            Storage bases to register in the table's manifest in the same
+            commit that creates it. Each entry can be a
+            [BasePath][lancedb.schema.BasePath], a dict with `path`, `name`,
+            `is_dataset_root`, and `id` keys, or a `lance.DatasetBasePath`.
+            Blob URIs under a registered base are stored relative to it. When
+            supplying IDs for multiple bases, use distinct explicit non-zero
+            IDs; [BasePath][lancedb.schema.BasePath] describes the pinned-Lance
+            limitation.
+        allow_external_blob_outside_bases: bool, default False
+            Store blob URIs that do not fall under a registered base. The row
+            keeps a reference, so the objects have to stay readable. The
+            opt-in applies only to the initial data; a later `add()` must
+            enable it again.
         """
         if namespace_path is None:
             namespace_path = []
         self = cls.__new__(cls)
         self._conn = db
         self._namespace_path = namespace_path
+        self._index_cache_size = None
         self._location = location
+        self._managed_versioning = None
         self._namespace_client = namespace_client
         self._pushdown_operations = pushdown_operations or set()
         self._route_pushdown_to_rust = route_pushdown_to_rust
@@ -5091,6 +6738,7 @@ class LanceTable(Table):
                 enable_v2_manifest_paths
             ).lower()
 
+        self._storage_options = storage_options
         self._table = LOOP.run(
             self._conn._conn.create_table(
                 name,
@@ -5105,8 +6753,12 @@ class LanceTable(Table):
                 storage_options=storage_options,
                 location=location,
                 namespace_client=namespace_client,
+                initial_bases=initial_bases,
+                allow_external_blob_outside_bases=allow_external_blob_outside_bases,
             )
         )
+        self._branch = self._table.current_branch()
+        self._checkout_version = None
         return self
 
     def delete(self, where: Union[str, Expr]) -> DeleteResult:
@@ -5174,6 +6826,19 @@ class LanceTable(Table):
         """
         return LOOP.run(self._table.update(values, where=where, updates_sql=values_sql))
 
+    def _uses_python_query_pushdown(self, query: Query) -> bool:
+        # Branch queries run locally: the server-side query protocol can't
+        # carry a branch yet.
+        # TODO: push down server-side once it can (with remote table support).
+        return (
+            _should_push_down_query_table(
+                self._namespace_client, self._pushdown_operations
+            )
+            and not self._route_pushdown_to_rust
+            and self.current_branch() is None
+            and not _requires_local_namespace_execution(query, self._table)
+        )
+
     def _execute_query(
         self,
         query: Query,
@@ -5181,17 +6846,7 @@ class LanceTable(Table):
         batch_size: Optional[int] = None,
         timeout: Optional[timedelta] = None,
     ) -> pa.RecordBatchReader:
-        # Branch queries run locally: the server-side query protocol can't
-        # carry a branch yet.
-        # TODO: push down server-side once it can (with remote table support).
-        if (
-            _should_push_down_query_table(
-                self._namespace_client, self._pushdown_operations
-            )
-            and not self._route_pushdown_to_rust
-            and self.current_branch() is None
-            and not _requires_local_namespace_execution(query)
-        ):
+        if self._uses_python_query_pushdown(query):
             from lancedb.namespace import _execute_server_side_query
 
             table_id = self._namespace_path + [self.name]
@@ -5209,6 +6864,48 @@ class LanceTable(Table):
                 return
 
         return pa.RecordBatchReader.from_batches(async_iter.schema, iter_sync())
+
+    def _execute_pull_query(
+        self,
+        query: Query,
+        *,
+        batch_size: Optional[int] = None,
+        timeout: Optional[timedelta] = None,
+    ) -> pa.RecordBatchReader:
+        """Execute a plain local scan with one Rust fetch per batch.
+
+        The caller has already checked that this is an embedded, non-namespace
+        plain lazy scan. A query shape that does not map to ``AsyncQuery``
+        keeps the existing reader path instead of guessing at its semantics.
+        """
+        async_query = self._table._sync_query_to_async(query)
+        async_query._blob_row_id_prepared = query._blob_row_id_prepared
+        if isinstance(async_query, AsyncQuery):
+            return async_query._execute_batches_sync(
+                max_batch_length=batch_size, timeout=timeout
+            )
+        return self._execute_query(query, batch_size=batch_size, timeout=timeout)
+
+    def _execute_arrow(
+        self,
+        query: Query,
+        *,
+        timeout: Optional[timedelta] = None,
+    ) -> pa.Table:
+        # Keep the Python namespace pushdown path, including its branch rule.
+        if self._uses_python_query_pushdown(query):
+            return self._execute_query(query, timeout=timeout).read_all()
+
+        async_query = self._table._sync_query_to_async(query)
+        async_query._blob_row_id_prepared = query._blob_row_id_prepared
+        if (
+            self._table._inner._is_native()
+            and self._namespace_client is None
+            and not self._route_pushdown_to_rust
+            and isinstance(async_query, (AsyncQuery, AsyncVectorQuery, AsyncFTSQuery))
+        ):
+            return async_query._execute_eager_sync(timeout=timeout)
+        return LOOP.run(async_query._execute_eager(timeout=timeout))
 
     def _explain_plan(self, query: Query, verbose: Optional[bool] = False) -> str:
         return LOOP.run(self._table._explain_plan(query, verbose))
@@ -5232,9 +6929,10 @@ class LanceTable(Table):
         new_data: DATA,
         on_bad_vectors: OnBadVectorsType,
         fill_value: float,
+        retries: Optional[int] = None,
     ) -> MergeResult:
         return LOOP.run(
-            self._table._do_merge(merge, new_data, on_bad_vectors, fill_value)
+            self._table._do_merge(merge, new_data, on_bad_vectors, fill_value, retries)
         )
 
     @property
@@ -5272,6 +6970,7 @@ class LanceTable(Table):
             The stats of the cleanup operation, including how many bytes were
             freed.
         """
+        self._ensure_mutable()
         return self.to_lance().cleanup_old_versions(
             older_than, delete_unverified=delete_unverified
         )
@@ -5292,9 +6991,25 @@ class LanceTable(Table):
          (see Lance documentation for more details) For most cases, the default
         should be fine.
         """
+        self._ensure_mutable()
         stats = self.to_lance().optimize.compact_files(*args, **kwargs)
         self.checkout_latest()
         return stats
+
+    def compact_async(
+        self, *, compaction_options: Optional[CompactionOptions] = None
+    ) -> Job[CompactionResult]:
+        return Job(
+            LOOP.run(self._table.compact_async(compaction_options=compaction_options))
+        )
+
+    def explain_cleanup(self, *, min_age_seconds: Optional[int] = None) -> CleanupPlan:
+        return LOOP.run(self._table.explain_cleanup(min_age_seconds=min_age_seconds))
+
+    def cleanup_async(
+        self, *, min_age_seconds: Optional[int] = None
+    ) -> Job[CleanupResult]:
+        return Job(LOOP.run(self._table.cleanup_async(min_age_seconds=min_age_seconds)))
 
     def optimize(
         self,
@@ -5303,7 +7018,7 @@ class LanceTable(Table):
         delete_unverified: bool = False,
         retrain: bool = False,
         compaction_options: Optional[CompactionOptions] = None,
-    ):
+    ) -> OptimizeStats:
         """
         Optimize the on-disk data and indices for better performance.
 
@@ -5348,6 +7063,15 @@ class LanceTable(Table):
             passes. This does not cap the first pass over an existing oversized
             fragment; see [CompactionOptions][lancedb.table.CompactionOptions].
 
+        Returns
+        -------
+        OptimizeStats
+            The statistics of the optimization operation, containing:
+            - compaction: Statistics from file compaction (fragments and
+              files removed/added).
+            - prune: Statistics from pruning old versions (bytes and old
+              versions removed).
+
         Notes
         -----
         The frequency an application should call optimize is based on the frequency of
@@ -5356,11 +7080,34 @@ class LanceTable(Table):
         you have added or modified 100,000 or more records or run more than 20 data
         modification operations.
         """
-        LOOP.run(
+        return LOOP.run(
             self._table._do_optimize(
                 _optimize_cleanup_since_ms(cleanup_older_than, retrain),
                 delete_unverified,
                 compaction_options,
+            )
+        )
+
+    def optimize_indices(
+        self,
+        *,
+        num_indices_to_merge: Optional[int] = None,
+        enable_partition_rebalancing: bool = False,
+        index_names: Optional[List[str]] = None,
+        retrain: bool = False,
+        max_rows_per_task: Optional[int] = None,
+        max_rows_per_segment: Optional[int] = None,
+        max_rows_to_consolidate: Optional[int] = None,
+    ) -> None:
+        LOOP.run(
+            self._table.optimize_indices(
+                num_indices_to_merge=num_indices_to_merge,
+                enable_partition_rebalancing=enable_partition_rebalancing,
+                index_names=index_names,
+                retrain=retrain,
+                max_rows_per_task=max_rows_per_task,
+                max_rows_per_segment=max_rows_per_segment,
+                max_rows_to_consolidate=max_rows_to_consolidate,
             )
         )
 
@@ -5382,13 +7129,10 @@ class LanceTable(Table):
 
         Specify exactly one of ``column`` or ``index_name``.
 
-        Model-backed tokenizers such as ``jieba/*`` and ``lindera/*`` are
-        rebuilt in the client process from index metadata. In LanceDB Enterprise,
-        this means the same tokenizer model files must also exist locally
-        (under ``LANCE_LANGUAGE_MODEL_HOME``) and must match the files the
-        server uses. A mismatch cannot be detected: the returned tokens may
-        differ from what the server's index produces. If the model files are
-        missing, an error naming the tokenizer is raised.
+        Tokenization runs on the client. Supported Jieba and Lindera dictionaries
+        are downloaded on first use and reused offline. For an Enterprise index,
+        the client dictionary must match the server's dictionary. To use a
+        preinstalled dictionary, set ``LANCE_LANGUAGE_MODEL_HOME``.
         """
         return LOOP.run(
             self._table.tokenize(query, column=column, index_name=index_name)
@@ -5426,13 +7170,30 @@ class LanceTable(Table):
         computed: Dict[str, str] | None = None,
         auto_refresh_enabled: bool | None = None,
         auto_refresh_interval_seconds: int | None = None,
+        total_cpu_millis: Optional[int] = None,
+        total_memory_bytes: Optional[int] = None,
+        total_gpu_count: Optional[int] = None,
+        gpu_class: Optional[str] = None,
+        gpu_count: Optional[int] = None,
     ) -> AddColumnsResult:
+        _resource_options(
+            total_cpu_millis,
+            total_memory_bytes,
+            total_gpu_count,
+            gpu_class=gpu_class,
+            gpu_count=gpu_count,
+        )
         return LOOP.run(
             self._table.add_columns(
                 transforms,
                 computed=computed,
                 auto_refresh_enabled=auto_refresh_enabled,
                 auto_refresh_interval_seconds=auto_refresh_interval_seconds,
+                total_cpu_millis=total_cpu_millis,
+                total_memory_bytes=total_memory_bytes,
+                total_gpu_count=total_gpu_count,
+                gpu_class=gpu_class,
+                gpu_count=gpu_count,
             )
         )
 
@@ -5442,8 +7203,15 @@ class LanceTable(Table):
         *,
         where: Optional[str] = None,
         batch_size: Optional[int] = None,
+        max_concurrency: Optional[int] = None,
+        publication_interval_rows: Optional[int] = None,
+        total_cpu_millis: Optional[int] = None,
+        total_memory_bytes: Optional[int] = None,
+        supervisor_resources: Optional[Dict[str, int]] = None,
+        planning_workers: Optional[Dict[str, Any]] = None,
         gpu_class: Optional[str] = None,
         gpu_count: Optional[int] = None,
+        total_gpu_count: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
         error_policy: Optional[Literal["fail", "skip"]] = None,
         max_failed_fraction: Optional[float] = None,
@@ -5451,7 +7219,14 @@ class LanceTable(Table):
         row_timeout_seconds: Optional[float] = None,
         init_timeout_seconds: Optional[float] = None,
         num_workers: Optional[int] = None,
+        max_job_attempts: Optional[int] = None,
         max_executor_processes_per_worker: Optional[int] = None,
+        retry_errors: bool = False,
+        retry_job_id: Optional[str] = None,
+        retry_error_type: Optional[str] = None,
+        include_quarantined: bool = False,
+        function_version: Optional[str] = None,
+        recompute: Optional[Literal["failed", "all", "none"]] = None,
     ) -> "RefreshColumnResult":
         """Fill a computed column's unfilled rows and recompute those whose
         inputs changed. See
@@ -5461,8 +7236,14 @@ class LanceTable(Table):
                 column,
                 where=where,
                 batch_size=batch_size,
+                max_concurrency=max_concurrency,
+                publication_interval_rows=publication_interval_rows,
+                total_cpu_millis=total_cpu_millis,
+                total_memory_bytes=total_memory_bytes,
+                supervisor_resources=supervisor_resources,
+                planning_workers=planning_workers,
                 gpu_class=gpu_class,
-                gpu_count=gpu_count,
+                total_gpu_count=total_gpu_count,
                 retry_policy=retry_policy,
                 error_policy=error_policy,
                 max_failed_fraction=max_failed_fraction,
@@ -5470,7 +7251,15 @@ class LanceTable(Table):
                 row_timeout_seconds=row_timeout_seconds,
                 init_timeout_seconds=init_timeout_seconds,
                 num_workers=num_workers,
+                max_job_attempts=max_job_attempts,
                 max_executor_processes_per_worker=max_executor_processes_per_worker,
+                retry_errors=retry_errors,
+                retry_job_id=retry_job_id,
+                retry_error_type=retry_error_type,
+                include_quarantined=include_quarantined,
+                function_version=function_version,
+                recompute=recompute,
+                gpu_count=gpu_count,
             )
         )
 
@@ -5480,8 +7269,15 @@ class LanceTable(Table):
         *,
         where: Optional[str] = None,
         batch_size: Optional[int] = None,
+        max_concurrency: Optional[int] = None,
+        publication_interval_rows: Optional[int] = None,
+        total_cpu_millis: Optional[int] = None,
+        total_memory_bytes: Optional[int] = None,
+        supervisor_resources: Optional[Dict[str, int]] = None,
+        planning_workers: Optional[Dict[str, Any]] = None,
         gpu_class: Optional[str] = None,
         gpu_count: Optional[int] = None,
+        total_gpu_count: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
         error_policy: Optional[Literal["fail", "skip"]] = None,
         max_failed_fraction: Optional[float] = None,
@@ -5489,7 +7285,14 @@ class LanceTable(Table):
         row_timeout_seconds: Optional[float] = None,
         init_timeout_seconds: Optional[float] = None,
         num_workers: Optional[int] = None,
+        max_job_attempts: Optional[int] = None,
         max_executor_processes_per_worker: Optional[int] = None,
+        retry_errors: bool = False,
+        retry_job_id: Optional[str] = None,
+        retry_error_type: Optional[str] = None,
+        include_quarantined: bool = False,
+        function_version: Optional[str] = None,
+        recompute: Optional[Literal["failed", "all", "none"]] = None,
     ) -> Job[RefreshColumnJobResult]:
         """Fill a computed column's unfilled rows and recompute those whose
         inputs changed, returning a handle to the refresh job. See
@@ -5501,8 +7304,14 @@ class LanceTable(Table):
                     column,
                     where=where,
                     batch_size=batch_size,
+                    max_concurrency=max_concurrency,
+                    publication_interval_rows=publication_interval_rows,
+                    total_cpu_millis=total_cpu_millis,
+                    total_memory_bytes=total_memory_bytes,
+                    supervisor_resources=supervisor_resources,
+                    planning_workers=planning_workers,
                     gpu_class=gpu_class,
-                    gpu_count=gpu_count,
+                    total_gpu_count=total_gpu_count,
                     retry_policy=retry_policy,
                     error_policy=error_policy,
                     max_failed_fraction=max_failed_fraction,
@@ -5510,7 +7319,15 @@ class LanceTable(Table):
                     row_timeout_seconds=row_timeout_seconds,
                     init_timeout_seconds=init_timeout_seconds,
                     num_workers=num_workers,
+                    max_job_attempts=max_job_attempts,
                     max_executor_processes_per_worker=max_executor_processes_per_worker,
+                    retry_errors=retry_errors,
+                    retry_job_id=retry_job_id,
+                    retry_error_type=retry_error_type,
+                    include_quarantined=include_quarantined,
+                    function_version=function_version,
+                    recompute=recompute,
+                    gpu_count=gpu_count,
                 )
             )
         )
@@ -5520,12 +7337,63 @@ class LanceTable(Table):
         job_id: Optional[str] = None,
         column: Optional[str] = None,
         limit: Optional[int] = None,
+        history: bool = False,
+        page_token: Optional[str] = None,
     ) -> "FunctionErrors":
         """The per-row errors Function refreshes recorded on this table. See
         [`Table.function_errors`][lancedb.table.Table.function_errors]."""
         return LOOP.run(
-            self._table.function_errors(job_id=job_id, column=column, limit=limit)
+            self._table.function_errors(
+                job_id=job_id,
+                column=column,
+                limit=limit,
+                history=history,
+                page_token=page_token,
+            )
+        ).as_sync(self)
+
+    def quarantine_failed(
+        self,
+        column: str,
+        *,
+        error_type: Optional[str] = None,
+        job_id: Optional[str] = None,
+        after_attempts: Optional[int] = None,
+        quarantined: bool = True,
+    ) -> int:
+        return LOOP.run(
+            self._table.quarantine_failed(
+                column,
+                error_type=error_type,
+                job_id=job_id,
+                after_attempts=after_attempts,
+                quarantined=quarantined,
+            )
         )
+
+    def function_provenance(
+        self,
+        column: str,
+        *,
+        limit: Optional[int] = None,
+        version: Optional[int] = None,
+    ) -> FunctionProvenance:
+        return LOOP.run(
+            self._table.function_provenance(column, limit=limit, version=version)
+        )
+
+    def column_statuses(
+        self, column: Optional[str] = None
+    ) -> list[FunctionColumnStatus]:
+        return LOOP.run(self._table.column_statuses(column=column))
+
+    def column_status(self, column: str) -> FunctionColumnStatus:
+        return LOOP.run(self._table.column_status(column))
+
+    def wait_fresh(
+        self, column: str, timeout: Optional[timedelta] = None
+    ) -> FunctionColumnStatus:
+        return LOOP.run(self._table.wait_fresh(column, timeout))
 
     def alter_columns(
         self, *alterations: Iterable[Dict[str, str]]
@@ -5572,8 +7440,16 @@ class LanceTable(Table):
     def update_table_overrides(self, **overrides: Any) -> dict[str, Any]:
         """Merge Enterprise table overrides into the current table overrides.
 
-        Only fields supplied in ``overrides`` are changed; unrelated overrides
-        from the current read snapshot are preserved.
+        Fetches the current overrides, recursively merges nested objects locally,
+        then sends the complete replacement using REST PUT. Other values replace
+        existing values; unrelated fields from the read snapshot are preserved.
+        This read-modify-write is not atomic: concurrent edits can be overwritten,
+        even to unrelated fields. Coordinate writers when concurrent edits must
+        be preserved. An empty update only reads and returns the current overrides.
+
+        Unlike this SDK method, CLI ``set`` and REST PUT replace the overrides
+        object without merging. Use ``reset_table_overrides()`` to clear all
+        overrides. Supported only on remote Enterprise tables.
 
         Examples
         --------
@@ -5676,8 +7552,12 @@ def _handle_bad_vectors(
     fill_value: float = 0.0,
     target_schema: Optional[pa.Schema] = None,
     metadata: Optional[dict] = None,
+    *,
+    overwrite_schema: Optional[pa.Schema] = None,
 ) -> pa.RecordBatchReader:
-    vector_columns = _find_vector_columns(reader.schema, target_schema, metadata)
+    vector_columns = _find_vector_columns(
+        reader.schema, target_schema, metadata, overwrite_schema=overwrite_schema
+    )
     if not vector_columns:
         return reader
 
@@ -5688,7 +7568,7 @@ def _handle_bad_vectors(
             pending_dims = []
             for vector_column in vector_columns:
                 dim = vector_column["expected_dim"]
-                if target_schema is not None and dim is None:
+                if dim is None:
                     dim = _infer_vector_dim(batch[vector_column["name"]])
                     pending_dims.append(vector_column)
                 batch = _handle_bad_vector_column(
@@ -5698,6 +7578,7 @@ def _handle_bad_vectors(
                     fill_value=fill_value,
                     expected_dim=dim,
                     expected_value_type=vector_column["expected_value_type"],
+                    preserve_parent_nulls=vector_column["preserve_parent_nulls"],
                 )
             for vector_column in pending_dims:
                 if vector_column["expected_dim"] is None:
@@ -5724,49 +7605,68 @@ def _find_vector_columns(
     reader_schema: pa.Schema,
     target_schema: Optional[pa.Schema],
     metadata: Optional[dict],
+    *,
+    overwrite_schema: Optional[pa.Schema] = None,
 ) -> List[dict]:
+    active_metadata = _merge_metadata(
+        target_schema.metadata if target_schema is not None else None, metadata
+    )
+    embedding_function_columns = set(
+        EmbeddingFunctionRegistry.get_instance().parse_functions(active_metadata).keys()
+    )
     if target_schema is None:
+        existing_fields = (
+            {field.name: field for field in overwrite_schema}
+            if overwrite_schema is not None
+            else {}
+        )
         vector_columns = []
         for field in reader_schema:
-            named_vector_col = (
-                _is_list_like(field.type)
-                and pa.types.is_floating(field.type.value_type)
-                and field.name == VECTOR_COLUMN_NAME
-            )
-            likely_vector_col = (
-                pa.types.is_fixed_size_list(field.type)
-                and pa.types.is_floating(field.type.value_type)
-                and (field.type.list_size >= 10)
-            )
-            if named_vector_col or likely_vector_col:
+            if not _is_floating_list_type(field.type):
+                continue
+
+            fixed_size = pa.types.is_fixed_size_list(field.type)
+            if (
+                field.name in embedding_function_columns
+                or _name_suggests_vector_column(field.name)
+                or (fixed_size and field.type.list_size >= 10)
+            ):
+                # Typed input declares its own nullability. For inferred list
+                # input on overwrite, carry forward the old null policy only.
+                declared_field = (
+                    field if fixed_size else existing_fields.get(field.name)
+                )
                 vector_columns.append(
                     {
                         "name": field.name,
-                        "expected_dim": None,
+                        "expected_dim": field.type.list_size if fixed_size else None,
                         "expected_value_type": None,
+                        "preserve_parent_nulls": (
+                            declared_field is not None
+                            and declared_field.nullable
+                            and pa.types.is_fixed_size_list(declared_field.type)
+                            and pa.types.is_floating(declared_field.type.value_type)
+                        ),
                     }
                 )
         return vector_columns
 
     reader_column_names = set(reader_schema.names)
-    active_metadata = _merge_metadata(target_schema.metadata, metadata)
-    embedding_function_columns = set(
-        EmbeddingFunctionRegistry.get_instance().parse_functions(active_metadata).keys()
-    )
     vector_columns = []
     for field in target_schema:
         if field.name not in reader_column_names:
             continue
-        if not _is_list_like(field.type) or not pa.types.is_floating(
-            field.type.value_type
-        ):
+        if not _is_floating_list_type(field.type):
             continue
 
         reader_field = reader_schema.field(field.name)
         named_vector_col = (
             field.name in embedding_function_columns
             or field.name == VECTOR_COLUMN_NAME
-            or (field.name == "embedding" and pa.types.is_fixed_size_list(field.type))
+            or (
+                pa.types.is_fixed_size_list(field.type)
+                and _name_suggests_vector_column(field.name)
+            )
         )
         typed_fixed_vector_col = (
             pa.types.is_fixed_size_list(reader_field.type)
@@ -5784,6 +7684,9 @@ def _find_vector_columns(
                         else None
                     ),
                     "expected_value_type": field.type.value_type,
+                    "preserve_parent_nulls": (
+                        field.nullable and pa.types.is_fixed_size_list(field.type)
+                    ),
                 }
             )
 
@@ -5834,6 +7737,7 @@ def _handle_bad_vector_column(
     fill_value: float = 0.0,
     expected_dim: Optional[int] = None,
     expected_value_type: Optional[pa.DataType] = None,
+    preserve_parent_nulls: bool = False,
 ) -> pa.RecordBatch:
     """
     Ensure that the vector column exists and has type fixed_size_list(float)
@@ -5886,13 +7790,12 @@ def _handle_bad_vector_column(
             return data
 
     is_null = pc.is_null(vec_arr)
-    # pc.list_value_length returns null for null list entries, so
-    # pc.not_equal(null, dim) also returns null. Use or_kleene so that
-    # True OR null = True (Kleene three-valued logic), ensuring null vectors
-    # are counted as wrong-dim.
-    has_wrong_dim = pc.or_kleene(
-        is_null,
+    # Null parent lists are valid in a declared nullable fixed-size column.
+    # Null child elements and incorrect dimensions still follow the bad-vector
+    # policy. For other vector columns retain the existing parent-null behavior.
+    has_wrong_dim = pc.fill_null(
         pc.not_equal(pc.list_value_length(vec_arr), dim),
+        not preserve_parent_nulls,
     )
 
     has_bad_vectors = pc.any(has_nan).as_py() or pc.any(has_wrong_dim).as_py()
@@ -5929,6 +7832,10 @@ def _handle_bad_vector_column(
                     "`fill_value` must not be None if `on_bad_vectors` is 'fill'"
                 )
             vec_arr = _fill_bad_vector_values(vec_arr, dim, fill_value)
+            if preserve_parent_nulls:
+                vec_arr = pc.if_else(
+                    is_null, pa.scalar(None, type=vec_arr.type), vec_arr
+                )
         else:
             raise ValueError(f"Invalid value for on_bad_vectors: {on_bad_vectors}")
 
@@ -5996,6 +7903,10 @@ def _is_list_like(data_type: pa.DataType) -> bool:
     )
 
 
+def _is_floating_list_type(data_type: pa.DataType) -> bool:
+    return _is_list_like(data_type) and pa.types.is_floating(data_type.value_type)
+
+
 def _merge_metadata(*metadata_dicts: Optional[dict]) -> dict:
     merged = {}
     for metadata in metadata_dicts:
@@ -6029,7 +7940,14 @@ def _infer_target_schema(
 
         if _name_suggests_vector_column(field.name) and is_list_type:
             if peeked is None:
-                peeked, reader = peek_reader(reader)
+                # Sanitization can remove every row in an earlier batch. Peek
+                # at the first surviving batch rather than inferring from no rows.
+                peeked = next((batch for batch in reader if batch.num_rows), None)
+                if peeked is None:
+                    return schema, pa.RecordBatchReader.from_batches(schema, [])
+                reader = pa.RecordBatchReader.from_batches(
+                    schema, chain([peeked], reader)
+                )
             # Use the most common length of the list as the dimensions
             dim = _modal_list_size(peeked.column(i))
 
@@ -6131,13 +8049,13 @@ class AsyncTable:
     An AsyncTable is a collection of Records in a LanceDB Database.
 
     An AsyncTable can be obtained from the
-    [AsyncConnection.create_table][lancedb.AsyncConnection.create_table] and
-    [AsyncConnection.open_table][lancedb.AsyncConnection.open_table] methods.
+    [AsyncConnection.create_table][lancedb.db.AsyncConnection.create_table] and
+    [AsyncConnection.open_table][lancedb.db.AsyncConnection.open_table] methods.
 
     An AsyncTable object is expected to be long lived and reused for multiple
     operations. AsyncTable objects will cache a certain amount of index data in memory.
     This cache will be freed when the Table is garbage collected.  To eagerly free the
-    cache you can call the [close][lancedb.AsyncTable.close] method.  Once the
+    cache you can call the [close][lancedb.table.AsyncTable.close] method.  Once the
     AsyncTable is closed, it cannot be used for any further operations.
 
     An AsyncTable can also be used as a context manager, and will automatically close
@@ -6147,7 +8065,7 @@ class AsyncTable:
     Examples
     --------
 
-    Create using [AsyncConnection.create_table][lancedb.AsyncConnection.create_table]
+    Create using [AsyncConnection.create_table][lancedb.db.AsyncConnection.create_table]
     (more examples in that method's documentation).
 
     >>> import lancedb
@@ -6206,8 +8124,8 @@ class AsyncTable:
 
         You should not create AsyncTable objects directly.
 
-        Use [AsyncConnection.create_table][lancedb.AsyncConnection.create_table] and
-        [AsyncConnection.open_table][lancedb.AsyncConnection.open_table] to obtain
+        Use [AsyncConnection.create_table][lancedb.db.AsyncConnection.create_table] and
+        [AsyncConnection.open_table][lancedb.db.AsyncConnection.open_table] to obtain
         Table objects."""
         self._inner = table
         self._namespace_path = namespace_path or []
@@ -6351,8 +8269,16 @@ class AsyncTable:
     async def update_table_overrides(self, **overrides: Any) -> dict[str, Any]:
         """Merge Enterprise table overrides into the current table overrides.
 
-        Only fields supplied in ``overrides`` are changed; unrelated overrides
-        from the current read snapshot are preserved.
+        Fetches the current overrides, recursively merges nested objects locally,
+        then sends the complete replacement using REST PUT. Other values replace
+        existing values; unrelated fields from the read snapshot are preserved.
+        This read-modify-write is not atomic: concurrent edits can be overwritten,
+        even to unrelated fields. Coordinate writers when concurrent edits must
+        be preserved. An empty update only reads and returns the current overrides.
+
+        Unlike this SDK method, CLI ``set`` and REST PUT replace the overrides
+        object without merging. Use ``reset_table_overrides()`` to clear all
+        overrides. Supported only on remote Enterprise tables.
 
         Examples
         --------
@@ -6462,6 +8388,9 @@ class AsyncTable:
         """
         return _restore_blob_extensions(await self._inner.schema())
 
+    def _schema_sync(self) -> pa.Schema:
+        return _restore_blob_extensions(self._inner.schema_sync())
+
     async def embedding_functions(self) -> Dict[str, EmbeddingFunctionConfig]:
         """
         Get the embedding functions for the table
@@ -6507,6 +8436,9 @@ class AsyncTable:
         [to_pandas][lancedb.query.AsyncQuery.to_pandas] and more.
         """
         return AsyncQuery(self._inner.query(), self)
+
+    def __datafusion_table_provider__(self, session: object) -> object:
+        return self._inner.__datafusion_table_provider__(session)
 
     async def to_lance(self, **kwargs) -> lance.LanceDataset:
         """Return the Lance dataset backing a LanceDB Embedded table.
@@ -6590,7 +8522,7 @@ class AsyncTable:
 
         if blob_mode == "lazy" and get_uri_scheme(await self.uri()) == "memory":
             return (await self.to_arrow()).to_pandas(**kwargs)
-        if blob_mode == "bytes" and blob_v2_column_paths(schema):
+        if blob_mode == "bytes" and schema_has_blob_field(schema):
             return await self.query().to_pandas(blob_mode=blob_mode, **kwargs)
         return (await self.to_lance()).to_pandas(blob_mode=blob_mode, **kwargs)
 
@@ -6602,8 +8534,8 @@ class AsyncTable:
         blob_mode: str, default "lazy"
             ``"lazy"`` returns blob v2 descriptors that carry the row id
             ``fetch_blobs`` reads. ``"descriptions"`` returns them without it.
-            ``"bytes"`` returns payload bytes and raises for legacy blob columns
-            and blobs inside lists.
+            ``"bytes"`` returns payload bytes for supported row-addressable blob
+            columns and raises for blobs inside lists.
 
         Returns
         -------
@@ -6644,11 +8576,16 @@ class AsyncTable:
                 LabelList,
                 Fm,
                 NGram,
+                ZoneMap,
+                RTree,
+                ScalarPlugin,
+                BloomFilter,
                 FTS,
             ]
         ] = None,
         wait_timeout: Optional[timedelta] = None,
         name: Optional[str] = None,
+        exist_ok: bool = False,
         train: bool = True,
     ):
         """Create an index to speed up queries
@@ -6679,6 +8616,9 @@ class AsyncTable:
             If not set, the call returns once the build is scheduled.
         name: str, optional
             The name of the index. If not provided, a default name will be generated.
+        exist_ok: bool, default False
+            Preserve an existing index with the requested or derived name. This
+            takes precedence over replace and keeps its definition and build.
         train: bool, default True
             Whether to train the index with existing data. Vector indices always train
             with existing data.
@@ -6720,19 +8660,24 @@ class AsyncTable:
                     LabelList,
                     Fm,
                     NGram,
+                    ZoneMap,
+                    RTree,
+                    ScalarPlugin,
+                    BloomFilter,
                     FTS,
                 ),
             ):
                 raise TypeError(
                     "config must be an instance of IvfSq, IvfPq, IvfRq, HnswPq, HnswSq,"
-                    " BTree, Bitmap, LabelList, Fm, NGram, or FTS, but got "
-                    + str(type(config))
+                    " BTree, Bitmap, LabelList, Fm, NGram, ZoneMap, RTree,"
+                    " ScalarPlugin, BloomFilter, or FTS, but got " + str(type(config))
                 )
         try:
             await self._inner.create_index(
                 column,
                 index=config,
                 replace=replace,
+                exist_ok=exist_ok,
                 wait_timeout=wait_timeout,
                 name=name,
                 train=train,
@@ -6764,11 +8709,16 @@ class AsyncTable:
                 LabelList,
                 Fm,
                 NGram,
+                ZoneMap,
+                RTree,
+                ScalarPlugin,
+                BloomFilter,
                 FTS,
             ]
         ] = None,
         wait_timeout: Optional[timedelta] = None,
         name: Optional[str] = None,
+        exist_ok: bool = False,
         train: bool = True,
     ) -> AsyncJob:
         """Create an index, returning a handle to the indexing job.
@@ -6787,6 +8737,7 @@ class AsyncTable:
             column,
             index=config,
             replace=replace,
+            exist_ok=exist_ok,
             wait_timeout=wait_timeout,
             name=name,
             train=train,
@@ -6810,6 +8761,11 @@ class AsyncTable:
 
         Use [list_indices][lancedb.table.AsyncTable.list_indices] to find the names
         of the indices.
+
+        Remote tables reject empty names, ``.`` and ``..`` to prevent URL path
+        normalization. Existing indices named ``.`` or ``..`` require server-side
+        cleanup on managed tables, or a native connection with direct access to
+        the dataset. Other existing and generated names remain addressable.
         """
         await self._inner.drop_index(name)
 
@@ -6835,7 +8791,14 @@ class AsyncTable:
         """
         await self._inner.prewarm_index(name)
 
-    async def prewarm_data(self, columns: Optional[List[str]] = None) -> None:
+    async def prewarm_data(
+        self,
+        columns: Optional[List[str]] = None,
+        *,
+        filter: Optional[str] = None,
+        concurrency: Optional[int] = None,
+        parameters: Optional[QueryParameters] = None,
+    ) -> None:
         """
         Prewarm data for the table.
 
@@ -6844,7 +8807,8 @@ class AsyncTable:
         Currently only supported in LanceDB Enterprise.
 
         This call initiates prewarming and returns once the request is accepted.
-        It is idempotent and safe to call from multiple clients concurrently.
+        Uses SQL PREWARM and requires Flight SQL connectivity. To track the
+        durable warming job, use ``prewarm_data_async()``.
 
         This operation has a large upfront cost but can speed up future queries
         that need to fetch the given columns.  Large columns such as embeddings
@@ -6855,8 +8819,74 @@ class AsyncTable:
         ----------
         columns: list of str, optional
             The columns to prewarm. If None, all columns are prewarmed.
+        filter: str, optional
+            A single SQL predicate for conservative metadata pruning.
+        parameters: sequence, mapping, or one-row Arrow batch/table, optional
+            Scalar values for ``$1``/``$name`` placeholders in ``filter``.
+            Values are sent separately from SQL; requires server support.
+        concurrency: int, optional
+            Positive per-executor warming concurrency; omitted uses the server default.
+
+        Examples
+        --------
+        >>> await table.prewarm_data(  # doctest: +SKIP
+        ...     ["payload"], filter="quality > 0.7", concurrency=4)
         """
-        await self._inner.prewarm_data(columns)
+        await self.prewarm_data_async(
+            columns, filter=filter, concurrency=concurrency, parameters=parameters
+        )
+
+    async def explain_prewarm_data(
+        self,
+        columns: Optional[List[str]] = None,
+        *,
+        filter: Optional[str] = None,
+        concurrency: Optional[int] = None,
+        parameters: Optional[QueryParameters] = None,
+    ) -> PrewarmDataPlan:
+        """Preview prewarm without submitting a warming job.
+
+        See [Table.explain_prewarm_data][lancedb.table.Table.explain_prewarm_data]
+        for options, permissions, snapshot semantics, and limitations.
+        """
+        return PrewarmDataPlan.from_json(
+            await self._inner.explain_prewarm_data(
+                columns,
+                filter=filter,
+                concurrency=concurrency,
+                parameters=to_parameter_batch(parameters),
+            )
+        )
+
+    async def prewarm_data_async(
+        self,
+        columns: Optional[List[str]] = None,
+        *,
+        filter: Optional[str] = None,
+        concurrency: Optional[int] = None,
+        parameters: Optional[QueryParameters] = None,
+    ) -> AsyncJob[PrewarmDataResult]:
+        """Submit data prewarm and return a durable handle after acceptance.
+
+        See [Table.prewarm_data_async][lancedb.table.Table.prewarm_data_async]
+        for options, permissions, and compatibility. Awaiting this method does
+        not wait for warming; use ``await job.wait()`` for completion.
+
+        Examples
+        --------
+        >>> job = await table.prewarm_data_async(  # doctest: +SKIP
+        ...     ["video"], filter="quality > 0.7", concurrency=4)
+        >>> await job.wait()  # doctest: +SKIP
+        """
+        return _typed_job(
+            await self._inner.prewarm_data_async(
+                columns,
+                filter=filter,
+                concurrency=concurrency,
+                parameters=to_parameter_batch(parameters),
+            ),
+            PrewarmDataResult.from_json,
+        )
 
     async def wait_for_index(
         self, index_names: Iterable[str], timeout: timedelta = timedelta(seconds=300)
@@ -6936,6 +8966,7 @@ class AsyncTable:
         progress: Optional[Union[bool, Callable, Any]] = None,
         write_parallelism: Optional[int] = None,
         allow_external_blob_outside_bases: bool = False,
+        retries: Optional[int] = None,
     ) -> AddResult:
         """Add more data to the [AsyncTable][lancedb.table.AsyncTable].
 
@@ -6952,7 +8983,7 @@ class AsyncTable:
 
             - pandas.DataFrame
 
-            - pyarrow.Table or pyarrow.RecordBatch
+            - pyarrow.Table, pyarrow.RecordBatch, or pyarrow.RecordBatchReader
         mode: str
             The mode to use when writing the data. Valid values are
             "append" and "overwrite". Overwrite adopts explicitly declared blob
@@ -6974,52 +9005,16 @@ class AsyncTable:
         allow_external_blob_outside_bases: bool, default False
             Allow blob URIs outside registered bases. See :meth:`Table.add`.
             LanceDB Embedded only.
+        retries: int, optional
+            Override the remote retry budget for this call (0 to 255). Zero
+            disables retries, including multipart parts. Ambiguous commits are
+            never replayed. Ignored by LanceDB Embedded.
 
         """
         schema = await self.schema()
-        data = _serialize_json_values(data, schema)
-        blob_table = _blob_input_to_arrow(data, schema)
-        if blob_table is not None:
-            data = blob_table
-        if on_bad_vectors is None:
-            on_bad_vectors = "error"
-        if fill_value is None:
-            fill_value = 0.0
-
-        # _sanitize_data is an old code path, but we will use it until the
-        # new code path is ready.
-        if mode == "overwrite":
-            # For overwrite, apply the same preprocessing as create_table
-            # so vector columns are inferred as FixedSizeList.
-            data, _ = await asyncio.to_thread(
-                sanitize_create_table,
-                data,
-                None,
-                on_bad_vectors=on_bad_vectors,
-                fill_value=fill_value,
-            )
-            if blob_v2_column_paths(schema):
-                # Plain bytes cannot be inferred as blob v2. Keep matching blob
-                # fields while allowing other columns to use the inferred schema.
-                target_schema = _preserve_blob_v2_fields(data.schema, schema)
-                data = _cast_to_target_schema(data, target_schema)
-        elif on_bad_vectors != "error" or (
-            schema.metadata is not None and b"embedding_functions" in schema.metadata
-        ):
-            data = await asyncio.to_thread(
-                _sanitize_data,
-                data,
-                schema,
-                metadata=schema.metadata,
-                on_bad_vectors=on_bad_vectors,
-                fill_value=fill_value,
-                allow_subschema=True,
-            )
-        _register_optional_converters()
-        # Converting an iterator peeks at its first item.  A synchronous query in
-        # that iterator schedules work on LOOP, so peeking on LOOP's own thread
-        # would deadlock waiting for itself.
-        data = await asyncio.to_thread(to_scannable, data)
+        data = await _prepare_add_data(
+            data, schema, mode or "append", on_bad_vectors, fill_value
+        )
         progress, owns = _normalize_progress(progress)
         try:
             return await self._inner.add(
@@ -7028,6 +9023,7 @@ class AsyncTable:
                 progress=progress,
                 write_parallelism=write_parallelism,
                 allow_external_blob_outside_bases=allow_external_blob_outside_bases,
+                retries=retries,
             )
         except RuntimeError as e:
             if "Cast error" in str(e):
@@ -7039,6 +9035,17 @@ class AsyncTable:
         finally:
             if owns:
                 progress.close()
+
+    async def begin_write(self, mode: AddMode = "append") -> AsyncStagedWrite:
+        """Start a staged append or overwrite.
+
+        See [Table.begin_write][lancedb.table.Table.begin_write].
+        """
+        return AsyncStagedWrite(await self._inner.begin_write(mode))
+
+    async def open_write(self, write_id: str) -> AsyncStagedWrite:
+        """Reopen a staged write on its original writable table and branch."""
+        return AsyncStagedWrite(await self._inner.open_write(write_id))
 
     def merge_insert(self, on: Union[str, Iterable[str]]) -> LanceMergeInsertBuilder:
         """
@@ -7112,6 +9119,8 @@ class AsyncTable:
         query_type: QueryType = "auto",
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
+        *,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> AsyncQuery: ...
 
     @overload
@@ -7122,6 +9131,8 @@ class AsyncTable:
         query_type: Literal["auto"] = ...,
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
+        *,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> Union[AsyncHybridQuery, AsyncFTSQuery, AsyncVectorQuery]: ...
 
     @overload
@@ -7132,6 +9143,8 @@ class AsyncTable:
         query_type: Literal["hybrid"] = ...,
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
+        *,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> AsyncHybridQuery: ...
 
     @overload
@@ -7142,6 +9155,8 @@ class AsyncTable:
         query_type: Literal["auto"] = ...,
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
+        *,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> AsyncVectorQuery: ...
 
     @overload
@@ -7152,27 +9167,33 @@ class AsyncTable:
         query_type: Literal["fts"] = ...,
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
+        *,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> AsyncFTSQuery: ...
 
     @overload
     async def search(
         self,
-        query: Union[VEC, str, "PIL.Image.Image", Tuple, FullTextQuery],
+        query: Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple, FullTextQuery],
         vector_column_name: Optional[str] = None,
         query_type: Literal["vector"] = ...,
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
+        *,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> AsyncVectorQuery: ...
 
     async def search(
         self,
         query: Optional[
-            Union[VEC, str, "PIL.Image.Image", Tuple, FullTextQuery]
+            Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple, FullTextQuery]
         ] = None,
         vector_column_name: Optional[str] = None,
         query_type: QueryType = "auto",
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
+        *,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> Union[AsyncQuery, AsyncHybridQuery, AsyncFTSQuery, AsyncVectorQuery]:
         """Create a search query to find the nearest neighbors
         of the given query vector. We currently support [vector search](https://lancedb.com/docs/search/vector-search/)
@@ -7187,6 +9208,8 @@ class AsyncTable:
 
             - *default None*.
             Acceptable types are: list, np.ndarray, PIL.Image.Image
+            Use a path object with `query_type="vector"` when the embedding
+            function supports image files.
 
             - If None then a plain [AsyncQuery][lancedb.query.AsyncQuery] is
             returned, equivalent to calling [query][lancedb.table.AsyncTable.query].
@@ -7199,8 +9222,8 @@ class AsyncTable:
             - If not specified then the vector column is inferred from
             the table schema
 
-            - If the table has multiple vector columns then the *vector_column_name*
-            needs to be specified. Otherwise, an error is raised.
+            - If the table has multiple vector columns and the query needs a
+            vector column, specify *vector_column_name* to resolve ambiguity.
         query_type: str
             *default "auto"*.
             Acceptable types are: "vector", "fts", "hybrid", or "auto"
@@ -7213,8 +9236,15 @@ class AsyncTable:
                 - If `query` is a PIL.Image.Image then either do vector search,
                 or raise an error if no corresponding embedding function is found.
 
-            - If `query` is a string, then the query type is "vector" if the
-              table has embedding functions else the query type is "fts"
+            - If `query` is a string, "auto" uses full-text search when no
+              vector column has an embedding function. Otherwise, it uses the
+              embedding function for the inferred or specified vector column,
+              when available. If an FTS index exists on the embedding source
+              column, it uses hybrid search.
+
+        operator: "AND" or "OR", optional
+            Combine terms in a string full-text query; the default is OR.
+            Use ``query_type="fts"`` when the table also has embeddings.
 
         Returns
         -------
@@ -7222,6 +9252,10 @@ class AsyncTable:
             A query builder object representing the query.
         """
 
+        if operator is not None:
+            operator = FullTextOperator(operator)
+            if not isinstance(query, str) or query_type not in ("auto", "fts"):
+                raise ValueError("operator requires a string full-text query")
         if query is None:
             return self.query()
 
@@ -7231,22 +9265,25 @@ class AsyncTable:
         async def get_embedding_func(
             vector_column_name: Optional[str],
             query_type: QueryType,
-            query: Optional[Union[VEC, str, "PIL.Image.Image", Tuple, FullTextQuery]],
-        ) -> Tuple[str, EmbeddingFunctionConfig]:
-            if isinstance(query, FullTextQuery):
-                query_type = "fts"
+            query: Optional[
+                Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple, FullTextQuery]
+            ],
+        ) -> Tuple[Optional[str], Optional[EmbeddingFunctionConfig]]:
             schema = await self.schema()
             vector_column_name = infer_vector_column_name(
                 schema=schema,
-                query_type=query_type,
+                query_type="fts" if isinstance(query, FullTextQuery) else query_type,
                 query=query,
                 vector_column_name=vector_column_name,
             )
+            if vector_column_name is None and query_type == "auto":
+                return None, None
+
             funcs = EmbeddingFunctionRegistry.get_instance().parse_functions(
                 schema.metadata
             )
-            func = funcs.get(vector_column_name)
-            if func is None:
+            func = _embedding_for_column(funcs, vector_column_name)
+            if func is None and query_type != "auto":
                 error = ValueError(
                     f"Column '{vector_column_name}' has no registered "
                     "embedding function."
@@ -7290,36 +9327,22 @@ class AsyncTable:
             elif isinstance(query, FullTextQuery):
                 query_type = "fts"
             elif isinstance(query, str):
-                try:
-                    (
-                        indices,
-                        (vector_column_name, embedding_conf),
-                    ) = await asyncio.gather(
-                        self.list_indices(),
-                        get_embedding_func(vector_column_name, "auto", query),
-                    )
-                except ValueError as e:
-                    if "Column" in str(
-                        e
-                    ) and "has no registered embedding function" in str(e):
-                        # If the column has no registered embedding function,
-                        # then it's an FTS query.
-                        query_type = "fts"
-                    else:
-                        raise e
+                vector_column_name, embedding_conf = await get_embedding_func(
+                    vector_column_name, query_type, query
+                )
+                if embedding_conf is None:
+                    query_type = "fts"
                 else:
-                    if embedding_conf is not None:
-                        vector_query = await make_embedding(embedding_conf, query)
-                        if any(
-                            i.columns[0] == embedding_conf.source_column
-                            and i.index_type == "FTS"
-                            for i in indices
-                        ):
-                            query_type = "hybrid"
-                        else:
-                            query_type = "vector"
+                    indices = await self.list_indices()
+                    vector_query = await make_embedding(embedding_conf, query)
+                    if any(
+                        i.columns[0] == embedding_conf.source_column
+                        and i.index_type == "FTS"
+                        for i in indices
+                    ):
+                        query_type = "hybrid"
                     else:
-                        query_type = "fts"
+                        query_type = "vector"
             else:
                 # it's an image or something else embeddable.
                 query_type = "vector"
@@ -7340,13 +9363,17 @@ class AsyncTable:
                 )
                 vector_query = await make_embedding(embedding_conf, query)
 
+        if operator is not None and query_type != "fts":
+            raise ValueError("operator requires a string full-text query")
         if query_type == "vector":
             builder = self.query().nearest_to(vector_query)
             if vector_column_name:
                 builder = builder.column(vector_column_name)
             return builder
         elif query_type == "fts":
-            return self.query().nearest_to_text(query, columns=fts_columns)
+            return self.query().nearest_to_text(
+                query, columns=fts_columns, operator=operator
+            )
         elif query_type == "hybrid":
             builder = self.query().nearest_to(vector_query)
             if vector_column_name:
@@ -7380,10 +9407,18 @@ class AsyncTable:
         if query.take_offsets is not None or query.take_row_ids is not None:
             if query.take_offsets is not None and query.take_row_ids is not None:
                 raise ValueError("Only one of take_offsets and take_row_ids may be set")
+            if query.preserve_order is True and query.take_offsets is None:
+                raise ValueError("preserve_order only supports take_offsets")
+            if query.preserve_order is True and query.order_by:
+                raise ValueError(
+                    "preserve_order cannot be combined with an explicit order_by"
+                )
             take_query = (
                 self.take_row_ids(query.take_row_ids)
                 if query.take_row_ids is not None
-                else self.take_offsets(query.take_offsets)
+                else self.take_offsets(
+                    query.take_offsets, preserve_order=query.preserve_order is True
+                )
             )
             if query.columns is not None:
                 columns = query.columns
@@ -7407,7 +9442,10 @@ class AsyncTable:
         if query.offset is not None:
             async_query = async_query.offset(query.offset)
         if query.columns:
-            async_query = async_query.select(query.columns)
+            columns = query.columns
+            if isinstance(columns, list) and columns and isinstance(columns[0], tuple):
+                columns = dict(columns)
+            async_query = async_query.select(columns)
         if query.filter is not None:
             async_query = async_query.where(query.filter)
         if query.fast_search:
@@ -7418,6 +9456,8 @@ class AsyncTable:
             async_query = async_query.with_row_id()
         if query.order_by:
             async_query = async_query.order_by(query.order_by)
+        if query.scan_in_order is not None:
+            async_query = async_query.scan_in_order(query.scan_in_order)
 
         if query.vector:
             async_query = async_query.nearest_to(query.vector).distance_range(
@@ -7453,9 +9493,23 @@ class AsyncTable:
 
         if query.full_text_query:
             async_query = async_query.nearest_to_text(
-                query.full_text_query.query, query.full_text_query.columns
+                query.full_text_query.query,
+                query.full_text_query.columns,
+                operator=query.full_text_query.operator,
             )
+            if getattr(query.full_text_query, "wand_factor", None) is not None:
+                async_query = async_query.wand_factor(query.full_text_query.wand_factor)
 
+        if getattr(query, "_force_local_namespace", False):
+            async_query._force_local_namespace = True
+
+        if query.with_row_address and isinstance(async_query, AsyncQuery):
+            async_query = async_query.with_row_address()
+
+        if query.ordered is False and isinstance(
+            async_query, (AsyncFTSQuery, AsyncVectorQuery)
+        ):
+            async_query.ordered_results(False)
         return async_query
 
     async def _execute_query(
@@ -7470,7 +9524,7 @@ class AsyncTable:
                 self._namespace_client, self._pushdown_operations
             )
             and not self._route_pushdown_to_rust
-            and not _requires_local_namespace_execution(query)
+            and not _requires_local_namespace_execution(query, self)
         ):
             from lancedb.namespace import _execute_server_side_query
 
@@ -7482,10 +9536,30 @@ class AsyncTable:
         # used for that code path right now.
 
         async_query = self._sync_query_to_async(query)
+        async_query._blob_row_id_prepared = query._blob_row_id_prepared
 
         return await async_query.to_batches(
             max_batch_length=batch_size, timeout=timeout
         )
+
+    async def _execute_arrow(
+        self,
+        query: Query,
+        *,
+        timeout: Optional[timedelta] = None,
+    ) -> pa.Table:
+        if (
+            _should_push_down_query_table(
+                self._namespace_client, self._pushdown_operations
+            )
+            and not self._route_pushdown_to_rust
+            and not _requires_local_namespace_execution(query, self)
+        ):
+            return (await self._execute_query(query, timeout=timeout)).read_all()
+
+        async_query = self._sync_query_to_async(query)
+        async_query._blob_row_id_prepared = query._blob_row_id_prepared
+        return await async_query._execute_eager(timeout=timeout)
 
     async def _explain_plan(self, query: Query, verbose: Optional[bool]) -> str:
         # This method is used by the sync table
@@ -7512,6 +9586,7 @@ class AsyncTable:
         new_data: DATA,
         on_bad_vectors: OnBadVectorsType,
         fill_value: float,
+        retries: Optional[int] = None,
     ) -> MergeResult:
         schema = await self.schema()
         if on_bad_vectors is None:
@@ -7528,6 +9603,7 @@ class AsyncTable:
         )
         if isinstance(data, pa.Table):
             data = pa.RecordBatchReader.from_batches(data.schema, data.to_batches())
+        data = _drop_nullable_primary_key(data)
         return await self._inner.execute_merge_insert(
             data,
             dict(
@@ -7543,6 +9619,7 @@ class AsyncTable:
                 use_rte=merge._use_rte,
                 validate_single_shard=merge._validate_single_shard,
             ),
+            retries=retries,
         )
 
     async def delete(self, where: Union[str, Expr]) -> DeleteResult:
@@ -7702,6 +9779,11 @@ class AsyncTable:
         computed: dict[str, str] | None = None,
         auto_refresh_enabled: bool | None = None,
         auto_refresh_interval_seconds: int | None = None,
+        total_cpu_millis: Optional[int] = None,
+        total_memory_bytes: Optional[int] = None,
+        total_gpu_count: Optional[int] = None,
+        gpu_class: Optional[str] = None,
+        gpu_count: Optional[int] = None,
     ) -> AddColumnsResult:
         """
         Add new columns with defined values.
@@ -7717,10 +9799,11 @@ class AsyncTable:
             Alternatively, you can pass a pyarrow field or schema to add
             new columns with NULLs.
 
-            A mapping with one ``FunctionApplication`` value keeps its scalar
-            or named-struct result in the named table column. A bare
-            named-struct application expands its ordered result fields as one
-            atomic binding; aliases come from ``rename(columns=...)``.
+            A mapping of column names to ``FunctionApplication`` values declares
+            all bindings in one schema commit. Each column holds its scalar
+            or entire named-struct result. A bare named-struct application expands
+            its ordered result fields as one atomic binding. Set field aliases
+            with ``rename(columns=...)``.
             Function columns are supported only in LanceDB
             Enterprise.
 
@@ -7768,7 +9851,12 @@ class AsyncTable:
             not force recomputation. Applies to every declared computed output.
             These options cannot be used with one-time transforms or ordinary
             all-null columns.
-
+        total_cpu_millis: int, optional
+            Default total CPU budget for manual and automatic Function refreshes.
+        total_memory_bytes: int, optional
+            Default total memory budget for these refreshes, in bytes.
+        total_gpu_count: int, optional
+            Default total GPU budget across the Function workers.
         Examples
         --------
         >>> await table.add_columns(  # doctest: +SKIP
@@ -7783,6 +9871,13 @@ class AsyncTable:
             version: the new version number of the table after adding columns.
 
         """
+        _resource_options(
+            total_cpu_millis,
+            total_memory_bytes,
+            total_gpu_count,
+            gpu_class=gpu_class,
+            gpu_count=gpu_count,
+        )
         if auto_refresh_enabled is not None and type(auto_refresh_enabled) is not bool:
             raise ValueError("auto_refresh_enabled must be a boolean")
         if auto_refresh_interval_seconds is not None and (
@@ -7796,34 +9891,43 @@ class AsyncTable:
         options_supplied = (
             auto_refresh_enabled is not None
             or auto_refresh_interval_seconds is not None
+            or total_cpu_millis is not None
+            or total_memory_bytes is not None
+            or total_gpu_count is not None
+            or gpu_class is not None
+            or gpu_count is not None
         )
-        function_application = None
-        function_output_name = None
+        bindings: list[tuple[FunctionApplication, str | None]] = []
         if isinstance(transforms, FunctionApplication):
-            function_application = transforms
+            bindings.append((transforms, None))
         elif isinstance(transforms, Mapping) and any(
             isinstance(value, FunctionApplication) for value in transforms.values()
         ):
-            if len(transforms) != 1 or not all(
-                isinstance(value, FunctionApplication) for value in transforms.values()
-            ):
-                raise ValueError(
-                    "one add_columns call declares exactly one Function binding"
-                )
-            function_output_name, function_application = next(iter(transforms.items()))
+            for name, application in transforms.items():
+                if not isinstance(application, FunctionApplication):
+                    raise ValueError(
+                        "add_columns cannot mix Function applications and SQL "
+                        "expressions"
+                    )
+                bindings.append((application, name))
 
-        if function_application is not None:
+        if bindings:
             if computed:
                 raise ValueError(
                     "add_columns cannot mix a Function application with SQL "
                     "computed columns"
                 )
-            function_application._ensure_declarable()
+            for application, _ in bindings:
+                application._ensure_declarable()
             return await self._inner.add_function_columns(
-                function_application.to_canonical_json(),
-                function_output_name,
+                [(app.to_canonical_json(), name) for app, name in bindings],
                 auto_refresh_enabled,
                 auto_refresh_interval_seconds,
+                total_cpu_millis,
+                total_memory_bytes,
+                total_gpu_count,
+                gpu_class,
+                gpu_count,
             )
 
         if isinstance(transforms, pa.Field):
@@ -7844,6 +9948,11 @@ class AsyncTable:
                 list(computed.items()),
                 auto_refresh_enabled,
                 auto_refresh_interval_seconds,
+                total_cpu_millis,
+                total_memory_bytes,
+                total_gpu_count,
+                gpu_class,
+                gpu_count,
             )
         if options_supplied:
             raise ValueError(
@@ -7865,8 +9974,15 @@ class AsyncTable:
         *,
         where: Optional[str] = None,
         batch_size: Optional[int] = None,
+        max_concurrency: Optional[int] = None,
+        publication_interval_rows: Optional[int] = None,
+        total_cpu_millis: Optional[int] = None,
+        total_memory_bytes: Optional[int] = None,
+        supervisor_resources: Optional[Dict[str, int]] = None,
+        planning_workers: Optional[Dict[str, Any]] = None,
         gpu_class: Optional[str] = None,
         gpu_count: Optional[int] = None,
+        total_gpu_count: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
         error_policy: Optional[Literal["fail", "skip"]] = None,
         max_failed_fraction: Optional[float] = None,
@@ -7874,7 +9990,14 @@ class AsyncTable:
         row_timeout_seconds: Optional[float] = None,
         init_timeout_seconds: Optional[float] = None,
         num_workers: Optional[int] = None,
+        max_job_attempts: Optional[int] = None,
         max_executor_processes_per_worker: Optional[int] = None,
+        retry_errors: bool = False,
+        retry_job_id: Optional[str] = None,
+        retry_error_type: Optional[str] = None,
+        include_quarantined: bool = False,
+        function_version: Optional[str] = None,
+        recompute: Optional[Literal["failed", "all", "none"]] = None,
     ) -> RefreshColumnResult:
         """
         Fill the rows of a computed column that hold no value yet.
@@ -7903,15 +10026,42 @@ class AsyncTable:
             Maximum rows per Function call on the remote server. Must be
             greater than zero. None uses the server default. Has no effect on
             local expression-backed columns.
+        max_concurrency: int, optional
+            Override the registered Function's maximum concurrent user-code
+            calls for this logical execution. Must be between 1 and
+            4294967295. None uses the registration default. This is not an
+            account-wide quota. LanceDB Enterprise only; local refreshes
+            reject this option.
+        publication_interval_rows: int, optional
+            Opt-in publication threshold for completed Function outputs. Must
+            be greater than zero. None keeps whole-fragment publication. The
+            actual publication boundary can be larger than this threshold
+            because it also depends on completed work and Function batching.
+            LanceDB Enterprise only; local refreshes reject this option.
+        total_cpu_millis: int, optional
+            Override the total CPU budget in millicores for this refresh.
+        total_memory_bytes: int, optional
+            Override the total memory budget in bytes for this refresh.
+        supervisor_resources: dict[str, int], optional
+            CPU, memory, and ephemeral-storage limits for the Function refresh
+            supervisor pod. Keys are ``cpu_millis``, ``memory_bytes`` and
+            ``ephemeral_storage_bytes``; all are required and positive.
+            LanceDB Enterprise only; local refreshes reject it.
+        planning_workers: dict[str, object], optional
+            Resources and sizing for the Function refresh planning fleet.
+            ``resources`` has the same keys as ``supervisor_resources``; the
+            other keys are ``max_workers``, ``rows_per_worker`` and
+            ``fragments_per_worker``. LanceDB Enterprise only; local refreshes
+            reject it.
         gpu_class: str, optional
             GPU class for Function workers. Must be a lowercase name of 1-63
             letters, digits, or hyphens, without a leading or trailing hyphen.
             None keeps the Function's registered class or the deployment
             default. LanceDB Enterprise only.
-        gpu_count: int, optional
-            Positive aggregate GPU budget for Function workers. None leaves
-            the server's configured budget unchanged. LanceDB Enterprise
-            only.
+        total_gpu_count: int, optional
+            Nonnegative total GPU budget for Function workers without changing
+            the other resource limits. Unspecified resources inherit column defaults,
+            then Function defaults, then deployment defaults. LanceDB Enterprise only.
         retry_policy: FunctionRetryPolicy, optional
             Override retries of failed user-code calls. Only use when repeating
             partial work is safe. Set max_attempts=1 to disable retries.
@@ -7919,6 +10069,9 @@ class AsyncTable:
         error_policy: {"fail", "skip"}, optional
             Action after failure or retry exhaustion. Skip records the error
             and attempt count, subject to the server's failure limits.
+            Workflow version 1 servers default to skip with a 5% failure ceiling
+            and publish successful output before reporting a threshold failure.
+            Older deployments retain their existing defaults.
         max_failed_fraction: float, optional
             Under a skip policy, fail the job once more than this share of
             rows (0 to 1) has failed. LanceDB Enterprise only.
@@ -7931,22 +10084,56 @@ class AsyncTable:
             Deadline for Function initialization. LanceDB Enterprise only.
         num_workers: int, optional
             Worker count for an expression column; registered Function
-            columns reject it. LanceDB Enterprise only.
+            columns reject it and set the corresponding ``total_*`` options. LanceDB
+            Enterprise only.
+        max_job_attempts: int, optional
+            Total automatic Function refresh attempts, including the initial job.
+            Set to 1 to disable automatic job recovery.
         max_executor_processes_per_worker: int, optional
             Cap on executor processes per Function worker. LanceDB
             Enterprise only.
+        retry_errors: bool, default False
+            Select current failed rows on the server. Cannot be combined with
+            ``where``. Requires Enterprise workflow version 1 or later.
+        retry_job_id: str, optional
+            Restrict a failed-row retry to errors recorded by this job.
+        retry_error_type: str, optional
+            Restrict a failed-row retry to this exception class.
+        include_quarantined: bool, default False
+            Explicitly release and include quarantined rows in a failed-row retry.
+        function_version: str, optional
+            Atomically rebind this column's Function to the specified immutable
+            version. Requires Enterprise workflow version 1 or later.
+        recompute: {"failed", "all", "none"}, optional
+            Which rows to recompute during an upgrade. Requires
+            ``function_version``; the default is ``all``. ``failed`` selects
+            current failures, and ``none`` preserves existing values. Quarantined
+            rows stay excluded unless explicitly included in a failed-row retry.
 
         Returns
         -------
         RefreshColumnResult
             The number of rows filled and the new version of the table.
         """
+        _resource_options(
+            total_cpu_millis,
+            total_memory_bytes,
+            total_gpu_count,
+            gpu_class=gpu_class,
+            gpu_count=gpu_count,
+        )
         return await self._inner.refresh_column(
             column,
             where=where,
             batch_size=batch_size,
+            max_concurrency=max_concurrency,
+            publication_interval_rows=publication_interval_rows,
+            total_cpu_millis=total_cpu_millis,
+            total_memory_bytes=total_memory_bytes,
+            supervisor_resources=supervisor_resources,
+            planning_workers=planning_workers,
             gpu_class=gpu_class,
-            gpu_count=gpu_count,
+            total_gpu_count=total_gpu_count,
             retry_policy=None
             if retry_policy is None
             else FunctionRetryPolicy.model_validate(retry_policy).model_dump_json(),
@@ -7956,7 +10143,87 @@ class AsyncTable:
             row_timeout_seconds=row_timeout_seconds,
             init_timeout_seconds=init_timeout_seconds,
             num_workers=num_workers,
+            max_job_attempts=max_job_attempts,
             max_executor_processes_per_worker=max_executor_processes_per_worker,
+            retry_errors=retry_errors,
+            retry_job_id=retry_job_id,
+            retry_error_type=retry_error_type,
+            include_quarantined=include_quarantined,
+            function_version=function_version,
+            recompute=recompute,
+            gpu_count=gpu_count,
+        )
+
+    async def resume_refresh(self, job_id: str) -> AsyncJob[RefreshColumnJobResult]:
+        """Resume a failed Enterprise Function refresh on this table and branch."""
+        return _typed_job(
+            await self._inner.resume_refresh(job_id),
+            RefreshColumnJobResult.from_json,
+        )
+
+    async def retry_failed(
+        self,
+        column: str,
+        *,
+        error_type: Optional[str] = None,
+        job_id: Optional[str] = None,
+        include_quarantined: bool = False,
+        function_version: Optional[str] = None,
+        **options: Any,
+    ) -> AsyncJob[RefreshColumnJobResult]:
+        """Start an exact failed-row retry; see ``Table.retry_failed``."""
+        return await self.refresh_column_async(
+            column,
+            retry_errors=True,
+            retry_error_type=error_type,
+            retry_job_id=job_id,
+            include_quarantined=include_quarantined,
+            function_version=function_version,
+            recompute="failed" if function_version is not None else None,
+            **options,
+        )
+
+    async def upgrade_column(
+        self,
+        column: str,
+        *,
+        version: str,
+        recompute: Literal["failed", "all", "none"] = "all",
+        **options: Any,
+    ) -> AsyncJob[RefreshColumnJobResult]:
+        """Upgrade the Function and choose which rows to recompute."""
+        return await self.refresh_column_async(
+            column, function_version=version, recompute=recompute, **options
+        )
+
+    async def quarantine_failed(
+        self,
+        column: str,
+        *,
+        error_type: Optional[str] = None,
+        job_id: Optional[str] = None,
+        after_attempts: Optional[int] = None,
+        quarantined: bool = True,
+    ) -> int:
+        """Quarantine current failures or release them for later refreshes."""
+        return await self._inner.quarantine_function_errors(
+            column,
+            quarantined=quarantined,
+            error_type=error_type,
+            job_id=job_id,
+            after_attempts=after_attempts,
+        )
+
+    async def function_provenance(
+        self,
+        column: str,
+        *,
+        limit: Optional[int] = None,
+        version: Optional[int] = None,
+    ) -> FunctionProvenance:
+        """Read per-row producing versions at a table snapshot."""
+        return FunctionProvenance.from_json(
+            await self._inner.function_provenance(column, limit=limit, version=version)
         )
 
     async def function_errors(
@@ -7964,16 +10231,20 @@ class AsyncTable:
         job_id: Optional[str] = None,
         column: Optional[str] = None,
         limit: Optional[int] = None,
-    ) -> "FunctionErrors":
+        history: bool = False,
+        page_token: Optional[str] = None,
+    ) -> "AsyncFunctionErrors":
         """
         The per-row errors Function refreshes recorded on this table.
 
-        A refresh running under a skip policy records each row it skipped
-        with the input that failed and the error. This lists those records,
-        newest job first, plus a summary for any fragment whose per-row
-        detail was capped. LanceDB Enterprise only; reading errors
-        needs read access to the table, since a message carries the value
-        that failed.
+        A refresh running under a skip policy records each row it skipped.
+        On servers advertising workflow version 1 or later, the default lists
+        current unresolved failures, deduplicated by row and Function column,
+        with attempt counts and first/last failure times. ``history=True``
+        returns retained observations, including repaired failures. Older servers
+        keep their legacy listing behavior and reject explicit history requests.
+        LanceDB Enterprise only; reading errors needs table read access because
+        messages can include the input that failed.
 
         Parameters
         ----------
@@ -7983,10 +10254,18 @@ class AsyncTable:
             Only errors on this column.
         limit: int, optional
             At most this many records (server default 10000, cap 100000).
+        history: bool, default False
+            Include retained historical errors instead of current failures.
+            Requires Enterprise workflow version 1 or later. Historical records
+            cannot be used with the current-input ``rows()`` helper.
+        page_token: str, optional
+            Empty starts retained history, including repaired rows, for an exact
+            job_id. Continue with the response's
+            page_token until it is None, keeping all filters unchanged.
 
         Returns
         -------
-        FunctionErrors
+        AsyncFunctionErrors
             ``records``, ``fragments`` and ``truncated``, the last saying
             whether the listing stopped at its limit.
 
@@ -8044,9 +10323,40 @@ class AsyncTable:
         >>> if errors.truncated:  # doctest: +SKIP
         ...     print("listing stopped at the limit")
         """
-        return await self._inner.function_errors(
-            job_id=job_id, column=column, limit=limit
+        raw = await self._inner.function_errors(
+            job_id=job_id,
+            column=column,
+            limit=limit,
+            history=history,
+            page_token=page_token,
         )
+        return AsyncFunctionErrors(raw, self, history=history or page_token is not None)
+
+    async def column_statuses(
+        self, column: Optional[str] = None
+    ) -> list[FunctionColumnStatus]:
+        """Return exact status for Function-backed output columns.
+
+        All results describe one server table version. ``column=None`` returns
+        every Function output. A handle pinned to an exact version requests
+        that version.
+        """
+        return await self._inner.column_statuses(column=column)
+
+    async def column_status(self, column: str) -> FunctionColumnStatus:
+        """Return exact status for one Function-backed output column."""
+        return await self._inner.column_status(column)
+
+    async def wait_fresh(
+        self, column: str, timeout: Optional[timedelta] = None
+    ) -> FunctionColumnStatus:
+        """Poll until no stale or never-computed rows remain.
+
+        Failed rows do not block completion. Server and transport errors are
+        not retried. Only the typed finalization-pending response is retried
+        with bounded backoff; arbitrary 500 responses surface immediately.
+        """
+        return await self._inner.wait_column_fresh(column, timeout)
 
     async def refresh_column_async(
         self,
@@ -8054,8 +10364,15 @@ class AsyncTable:
         *,
         where: Optional[str] = None,
         batch_size: Optional[int] = None,
+        max_concurrency: Optional[int] = None,
+        publication_interval_rows: Optional[int] = None,
+        total_cpu_millis: Optional[int] = None,
+        total_memory_bytes: Optional[int] = None,
+        supervisor_resources: Optional[Dict[str, int]] = None,
+        planning_workers: Optional[Dict[str, Any]] = None,
         gpu_class: Optional[str] = None,
         gpu_count: Optional[int] = None,
+        total_gpu_count: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
         error_policy: Optional[Literal["fail", "skip"]] = None,
         max_failed_fraction: Optional[float] = None,
@@ -8063,7 +10380,14 @@ class AsyncTable:
         row_timeout_seconds: Optional[float] = None,
         init_timeout_seconds: Optional[float] = None,
         num_workers: Optional[int] = None,
+        max_job_attempts: Optional[int] = None,
         max_executor_processes_per_worker: Optional[int] = None,
+        retry_errors: bool = False,
+        retry_job_id: Optional[str] = None,
+        retry_error_type: Optional[str] = None,
+        include_quarantined: bool = False,
+        function_version: Optional[str] = None,
+        recompute: Optional[Literal["failed", "all", "none"]] = None,
     ) -> AsyncJob[RefreshColumnJobResult]:
         """
         Like :meth:`refresh_column`, but returns a handle to the refresh job
@@ -8091,15 +10415,42 @@ class AsyncTable:
             greater than zero. None uses the server default. Lower this for
             slow Functions to stay within the executor's per-call deadline.
             Has no effect on local expression-backed columns.
+        max_concurrency: int, optional
+            Override the registered Function's maximum concurrent user-code
+            calls for this logical execution. Must be between 1 and
+            4294967295. None uses the registration default. This is not an
+            account-wide quota. LanceDB Enterprise only; local refreshes
+            reject this option.
+        publication_interval_rows: int, optional
+            Opt-in publication threshold for completed Function outputs. Must
+            be greater than zero. None keeps whole-fragment publication. The
+            actual publication boundary can be larger than this threshold
+            because it also depends on completed work and Function batching.
+            LanceDB Enterprise only; local refreshes reject this option.
+        total_cpu_millis: int, optional
+            Override the total CPU budget in millicores for this refresh.
+        total_memory_bytes: int, optional
+            Override the total memory budget in bytes for this refresh.
+        supervisor_resources: dict[str, int], optional
+            CPU, memory, and ephemeral-storage limits for the Function refresh
+            supervisor pod. Keys are ``cpu_millis``, ``memory_bytes`` and
+            ``ephemeral_storage_bytes``; all are required and positive.
+            LanceDB Enterprise only; local refreshes reject it.
+        planning_workers: dict[str, object], optional
+            Resources and sizing for the Function refresh planning fleet.
+            ``resources`` has the same keys as ``supervisor_resources``; the
+            other keys are ``max_workers``, ``rows_per_worker`` and
+            ``fragments_per_worker``. LanceDB Enterprise only; local refreshes
+            reject it.
         gpu_class: str, optional
             GPU class for Function workers. Must be a lowercase name of 1-63
             letters, digits, or hyphens, without a leading or trailing hyphen.
             None keeps the Function's registered class or the deployment
             default. LanceDB Enterprise only.
-        gpu_count: int, optional
-            Positive aggregate GPU budget for Function workers. None leaves
-            the server's configured budget unchanged. LanceDB Enterprise
-            only.
+        total_gpu_count: int, optional
+            Nonnegative total GPU budget for Function workers without changing
+            the other resource limits. Unspecified resources inherit column defaults,
+            then Function defaults, then deployment defaults. LanceDB Enterprise only.
         retry_policy: FunctionRetryPolicy, optional
             Override retries of failed user-code calls. Only use when repeating
             partial work is safe. Set max_attempts=1 to disable retries.
@@ -8107,6 +10458,9 @@ class AsyncTable:
         error_policy: {"fail", "skip"}, optional
             Action after failure or retry exhaustion. Skip records the error
             and attempt count, subject to the server's failure limits.
+            Workflow version 1 servers default to skip with a 5% failure ceiling
+            and publish successful output before reporting a threshold failure.
+            Older deployments retain their existing defaults.
         max_failed_fraction: float, optional
             Under a skip policy, fail the job once more than this share of
             rows (0 to 1) has failed. LanceDB Enterprise only.
@@ -8119,10 +10473,31 @@ class AsyncTable:
             Deadline for Function initialization. LanceDB Enterprise only.
         num_workers: int, optional
             Worker count for an expression column; registered Function
-            columns reject it. LanceDB Enterprise only.
+            columns reject it and set the corresponding ``total_*`` options. LanceDB
+            Enterprise only.
+        max_job_attempts: int, optional
+            Total automatic Function refresh attempts, including the initial job.
+            Set to 1 to disable automatic job recovery.
         max_executor_processes_per_worker: int, optional
             Cap on executor processes per Function worker. LanceDB
             Enterprise only.
+        retry_errors: bool, default False
+            Select current failed rows on the server. Cannot be combined with
+            ``where``. Requires Enterprise workflow version 1 or later.
+        retry_job_id: str, optional
+            Restrict a failed-row retry to errors recorded by this job.
+        retry_error_type: str, optional
+            Restrict a failed-row retry to this exception class.
+        include_quarantined: bool, default False
+            Explicitly release and include quarantined rows in a failed-row retry.
+        function_version: str, optional
+            Atomically rebind this column's Function to the specified immutable
+            version. Requires Enterprise workflow version 1 or later.
+        recompute: {"failed", "all", "none"}, optional
+            Which rows to recompute during an upgrade. Requires
+            ``function_version``; the default is ``all``. ``failed`` selects
+            current failures, and ``none`` preserves existing values. Quarantined
+            rows stay excluded unless explicitly included in a failed-row retry.
 
         Returns
         -------
@@ -8145,13 +10520,26 @@ class AsyncTable:
         >>> asyncio.run(refresh_in_background())  # doctest: +SKIP
         'finished'
         """
+        _resource_options(
+            total_cpu_millis,
+            total_memory_bytes,
+            total_gpu_count,
+            gpu_class=gpu_class,
+            gpu_count=gpu_count,
+        )
         return _typed_job(
             await self._inner.refresh_column_async(
                 column,
                 where=where,
                 batch_size=batch_size,
+                max_concurrency=max_concurrency,
+                publication_interval_rows=publication_interval_rows,
+                total_cpu_millis=total_cpu_millis,
+                total_memory_bytes=total_memory_bytes,
+                supervisor_resources=supervisor_resources,
+                planning_workers=planning_workers,
                 gpu_class=gpu_class,
-                gpu_count=gpu_count,
+                total_gpu_count=total_gpu_count,
                 retry_policy=None
                 if retry_policy is None
                 else FunctionRetryPolicy.model_validate(retry_policy).model_dump_json(),
@@ -8161,7 +10549,15 @@ class AsyncTable:
                 row_timeout_seconds=row_timeout_seconds,
                 init_timeout_seconds=init_timeout_seconds,
                 num_workers=num_workers,
+                max_job_attempts=max_job_attempts,
                 max_executor_processes_per_worker=max_executor_processes_per_worker,
+                retry_errors=retry_errors,
+                retry_job_id=retry_job_id,
+                retry_error_type=retry_error_type,
+                include_quarantined=include_quarantined,
+                function_version=function_version,
+                recompute=recompute,
+                gpu_count=gpu_count,
             ),
             RefreshColumnJobResult.from_json,
         )
@@ -8236,6 +10632,22 @@ class AsyncTable:
         """
         return await self._inner.version()
 
+    async def _checkout_current(self) -> "AsyncTable":
+        """Return an independent handle pinned to the currently selected snapshot."""
+        return AsyncTable(await self._inner._checkout_current())
+
+    async def _checkout_snapshot(self, branch: Optional[str], version: int) -> None:
+        """Reopen a snapshot while retaining the handle's original branch."""
+        await self._inner._checkout_snapshot(branch, version)
+
+    async def _tracking_branch_identifier(self) -> Optional[str]:
+        """Serialize the original branch identity for reopening."""
+        return await self._inner._tracking_branch_identifier()
+
+    async def _set_tracking_branch_identifier(self, identifier: str) -> None:
+        """Restore branch identity after reopening a serialized snapshot."""
+        await self._inner._set_tracking_branch_identifier(identifier)
+
     async def list_versions(self):
         """
         List all versions of the table
@@ -8251,7 +10663,21 @@ class AsyncTable:
 
         return versions
 
-    async def checkout(self, version: int | str):
+    async def delta(
+        self,
+        from_version: int | str,
+        to_version: Optional[int | str] = None,
+    ) -> "AsyncTableDelta":
+        """Compare two versions or tags.
+
+        See [Table.delta][lancedb.table.Table.delta] for endpoint, stable-row-id,
+        and branch-tag semantics. The returned
+        [AsyncTableDelta][lancedb.table.AsyncTableDelta] streams
+        ``AsyncRecordBatchReader`` values.
+        """
+        return AsyncTableDelta(await self._inner.delta(from_version, to_version))
+
+    async def checkout(self, version: int | str | datetime):
         """
         Checks out a specific version of the Table
 
@@ -8259,22 +10685,38 @@ class AsyncTable:
         version. As a consequence, calling this method will disable any read consistency
         interval that was previously set.
 
+        In LanceDB Embedded, a tag can select a read-only snapshot on another
+        branch. `checkout_latest()` returns to this handle's original branch.
+        Restoring a snapshot from another branch raises `ValueError` before writing.
+        Use [branches.checkout()][lancedb.table.AsyncBranches.checkout] to open a
+        handle on that branch before restoring its tag.
+
         This is a read-only operation that turns the table into a sort of "view"
         or "detached head".  Other table instances will not be affected.  To make the
-        change permanent you can use the `[Self::restore]` method.
+        change permanent you can use [restore][lancedb.table.AsyncTable.restore].
 
         Any operation that modifies the table will fail while the table is in a checked
         out state. To return the table to a normal state use
-        `[Self::checkout_latest]`.
+        [checkout_latest][lancedb.table.AsyncTable.checkout_latest].
+
+        For Enterprise tables, a tag must belong to this handle's current branch.
+        To read a tag on another branch, first obtain that branch's handle with
+        `await table.branches.checkout("branch_name")`, then call
+        `await branch_table.checkout(tag)` on that handle. A tag on another
+        branch raises an error without changing the current selection.
 
         Parameters
         ----------
-        version: int | str,
-            The version to check out. A version number (`int`) or a tag
-            (`str`) can be provided.
+        version: int | str | datetime
+            A version number, tag, or timestamp. See
+            [Table.checkout][lancedb.table.Table.checkout] for timestamp semantics
+            and Enterprise timestamp precision.
         """
         try:
-            await self._inner.checkout(version)
+            if isinstance(version, datetime):
+                await self._inner.checkout_as_of(version.astimezone(timezone.utc))
+            else:
+                await self._inner.checkout(version)
         except RuntimeError as e:
             if "not found" in str(e):
                 raise ValueError(
@@ -8297,6 +10739,10 @@ class AsyncTable:
         """
         Restore the table to the currently checked out version
 
+        In LanceDB Embedded, a snapshot on another branch cannot be restored
+        through this handle. Open that branch with `branches.checkout()` first;
+        an ambiguous cross-branch restore raises `ValueError` before writing.
+
         This operation will fail if checkout has not been called previously
 
         This operation will overwrite the latest version of the table with a
@@ -8309,7 +10755,11 @@ class AsyncTable:
         await self._inner.restore(version)
 
     def take_offsets(
-        self, offsets: list[int], *, with_row_id: bool = False
+        self,
+        offsets: list[int],
+        *,
+        with_row_id: bool = False,
+        preserve_order: bool = False,
     ) -> AsyncTakeQuery:
         """
         Take a list of offsets from the table.
@@ -8321,8 +10771,12 @@ class AsyncTable:
         Offsets are mostly useful for sampling as the set of all valid offsets is easily
         known in advance to be [0, len(table)).
 
-        No guarantees are made regarding the order in which results are returned.
-        Repeated offsets produce repeated rows.
+        By default, no guarantees are made regarding the order in which results
+        are returned. Repeated offsets produce repeated rows. Set
+        ``preserve_order=True`` to return found rows in input order, including
+        repeated offsets. Missing non-negative offsets are omitted. Negative
+        offsets are rejected and are not Python-style relative indices.
+        ``preserve_order`` cannot be combined with an explicit ``order_by``.
 
         Parameters
         ----------
@@ -8330,6 +10784,10 @@ class AsyncTable:
             The offsets to take.
         with_row_id: bool, default False
             If True, include the "_rowid" column in the results.
+        preserve_order: bool, default False
+            If True, return found rows in input order. Rust take queries apply
+            limit/offset after restoration; Python take builders and Query
+            conversion do not expose pagination.
 
         Returns
         -------
@@ -8338,6 +10796,8 @@ class AsyncTable:
             offsets.
         """
         query = AsyncTakeQuery(self._inner.take_offsets(offsets), self)
+        if preserve_order:
+            query._inner.preserve_order()
         if with_row_id:
             query.with_row_id()
         return query
@@ -8389,8 +10849,12 @@ class AsyncTable:
         column: str,
         row_ids: Union[list[int], pa.Array, pa.ChunkedArray, pa.Table],
     ) -> pa.LargeBinaryArray:
+        selection = _normalize_blob_row_ids(row_ids, column)
         return await self._inner.fetch_blobs(
-            column, _normalize_blob_row_ids(row_ids, column)
+            column,
+            selection.row_ids,
+            version=selection.version,
+            snapshot_identity=selection.snapshot_identity,
         )
 
     async def fetch_blob_ranges(
@@ -8398,32 +10862,72 @@ class AsyncTable:
         column: str,
         requests: Sequence[Sequence[int]],
     ) -> pa.LargeBinaryArray:
+        """Materialize row-specific byte ranges.
+
+        See [Table.fetch_blob_ranges][lancedb.table.Table.fetch_blob_ranges].
+        """
         return await self._inner.fetch_blob_ranges(column, list(requests))
 
     async def fetch_blob_files(
         self,
         column: str,
         row_ids: Union[list[int], pa.Array, pa.ChunkedArray, pa.Table],
+        *,
+        buffer_size: Optional[int] = None,
     ) -> "list[Optional[BlobFile]]":
+        """Open handles with configurable read-ahead.
+
+        See [Table.fetch_blob_files][lancedb.table.Table.fetch_blob_files].
+        """
+        buffer_size = _validate_blob_buffer_size(buffer_size)
+        selection = _normalize_blob_row_ids(row_ids, column)
         handles = await self._inner.fetch_blob_files(
-            column, _normalize_blob_row_ids(row_ids, column)
+            column,
+            selection.row_ids,
+            buffer_size=buffer_size,
+            version=selection.version,
+            snapshot_identity=selection.snapshot_identity,
+        )
+        return _wrap_blob_files(handles)
+
+    async def take_blob_files(
+        self,
+        column: str,
+        offsets: Sequence[int],
+        *,
+        buffer_size: Optional[int] = None,
+    ) -> "list[Optional[BlobFile]]":
+        """Open seekable Blob files by position in the visible snapshot.
+
+        See [Table.take_blob_files][lancedb.table.Table.take_blob_files]. Use
+        ``await file.aread()`` to read bytes asynchronously from a returned file.
+        """
+        buffer_size = _validate_blob_buffer_size(buffer_size)
+        handles = await self._inner.take_blob_files(
+            column, offsets, buffer_size=buffer_size
         )
         return _wrap_blob_files(handles)
 
     async def open_blob_file(
-        self, descriptor: Union[dict, pa.StructScalar, None]
+        self,
+        descriptor: Union[dict, pa.StructScalar, None],
+        *,
+        buffer_size: Optional[int] = None,
     ) -> Optional[BlobFile]:
         """Open a snapshot-bound descriptor as a seekable file.
 
         See [Table.open_blob_file][lancedb.table.Table.open_blob_file].
         """
+        buffer_size = _validate_blob_buffer_size(buffer_size)
         descriptor = _normalize_blob_descriptor(descriptor)
         if descriptor is None:
             return None
-        return BlobFile(await self._inner.open_blob_file(json.dumps(descriptor)))
+        return BlobFile(
+            await self._inner.open_blob_file(json.dumps(descriptor), buffer_size)
+        )
 
     async def open_blob_files(
-        self, descriptors: Iterable
+        self, descriptors: Iterable, *, buffer_size: Optional[int] = None
     ) -> AsyncIterator[Optional[BlobFile]]:
         """Asynchronously iterate over files in descriptor order, preserving nulls.
 
@@ -8438,7 +10942,7 @@ class AsyncTable:
         ```
         """
         for descriptor in descriptors:
-            yield await self.open_blob_file(descriptor)
+            yield await self.open_blob_file(descriptor, buffer_size=buffer_size)
 
     @property
     def tags(self) -> AsyncTags:
@@ -8468,8 +10972,44 @@ class AsyncTable:
         return AsyncBranches(self._inner)
 
     def current_branch(self) -> Optional[str]:
-        """The branch this table handle is scoped to, or ``None`` for ``main``."""
+        """The branch of the visible snapshot, or ``None`` for ``main``.
+
+        During Embedded tag time travel, this can differ from the original
+        branch that ``checkout_latest()`` returns to.
+        """
         return self._inner.current_branch()
+
+    async def explain_cleanup(
+        self, *, min_age_seconds: Optional[int] = None
+    ) -> CleanupPlan:
+        """Read-only preview; see Table.explain_cleanup."""
+        _validate_min_age_seconds(min_age_seconds)
+        return CleanupPlan.from_json(await self._inner.explain_cleanup(min_age_seconds))
+
+    async def cleanup_async(
+        self, *, min_age_seconds: Optional[int] = None
+    ) -> AsyncJob[CleanupResult]:
+        """Submit cleanup. See
+
+        [Table.cleanup_async][lancedb.table.Table.cleanup_async].
+        """
+        _validate_min_age_seconds(min_age_seconds)
+        return _typed_job(
+            await self._inner.cleanup_async(min_age_seconds), CleanupResult.from_json
+        )
+
+    async def compact_async(
+        self, *, compaction_options: Optional[CompactionOptions] = None
+    ) -> AsyncJob[CompactionResult]:
+        """Submit remote compaction; await the returned job for actual results.
+
+        See [Table.compact_async][lancedb.table.Table.compact_async] for options,
+        permissions, completion semantics and compatibility requirements.
+        """
+        return _typed_job(
+            await self._inner.compact_async(compaction_options),
+            CompactionResult.from_json,
+        )
 
     async def optimize(
         self,
@@ -8538,6 +11078,15 @@ class AsyncTable:
             passes. This does not cap the first pass over an existing oversized
             fragment; see [CompactionOptions][lancedb.table.CompactionOptions].
 
+        Returns
+        -------
+        OptimizeStats
+            The statistics of the optimization operation, containing:
+            - compaction: Statistics from file compaction (fragments and
+              files removed/added).
+            - prune: Statistics from pruning old versions (bytes and old
+              versions removed).
+
         Notes
         -----
         The frequency an application should call optimize is based on the frequency of
@@ -8564,9 +11113,43 @@ class AsyncTable:
             compaction_options=compaction_options,
         )
 
+    async def optimize_indices(
+        self,
+        *,
+        num_indices_to_merge: Optional[int] = None,
+        enable_partition_rebalancing: bool = False,
+        index_names: Optional[List[str]] = None,
+        retrain: bool = False,
+        max_rows_per_task: Optional[int] = None,
+        max_rows_per_segment: Optional[int] = None,
+        max_rows_to_consolidate: Optional[int] = None,
+    ) -> None:
+        """Run index maintenance on a LanceDB Embedded table.
+
+        See [Table.optimize_indices][lancedb.table.Table.optimize_indices] for
+        options and defaults.
+
+        Examples
+        --------
+        >>> await table.optimize_indices(index_names=["id_idx"])  # doctest: +SKIP
+        """
+        await self._inner.optimize_indices(
+            num_indices_to_merge=num_indices_to_merge,
+            enable_partition_rebalancing=enable_partition_rebalancing,
+            index_names=index_names,
+            retrain=retrain,
+            max_rows_per_task=max_rows_per_task,
+            max_rows_per_segment=max_rows_per_segment,
+            max_rows_to_consolidate=max_rows_to_consolidate,
+        )
+
     async def list_indices(self) -> Iterable[IndexConfig]:
         """
         List all indices that have been created with Self::create_index
+
+        On older Enterprise servers, this method omits indices named ``.``,
+        ``..`` or the empty string because their statistics cannot be requested
+        safely.
 
         On LanceDB Enterprise tables, an index whose build hasn't finished may
         be missing (vector indices) or listed with 0 indexed rows (scalar and
@@ -8588,13 +11171,10 @@ class AsyncTable:
 
         Specify exactly one of ``column`` or ``index_name``.
 
-        Model-backed tokenizers such as ``jieba/*`` and ``lindera/*`` are
-        rebuilt in the client process from index metadata. In LanceDB Enterprise,
-        this means the same tokenizer model files must also exist locally
-        (under ``LANCE_LANGUAGE_MODEL_HOME``) and must match the files the
-        server uses. A mismatch cannot be detected: the returned tokens may
-        differ from what the server's index produces. If the model files are
-        missing, an error naming the tokenizer is raised.
+        Tokenization runs on the client. Supported Jieba and Lindera dictionaries
+        are downloaded on first use and reused offline. For an Enterprise index,
+        the client dictionary must match the server's dictionary. To use a
+        preinstalled dictionary, set ``LANCE_LANGUAGE_MODEL_HOME``.
         """
         return await self._inner.tokenize(query, column=column, index_name=index_name)
 
@@ -8707,6 +11287,9 @@ class IndexStatistics:
         "BITMAP",
         "LABEL_LIST",
         "NGRAM",
+        "ZONEMAP",
+        "RTREE",
+        "BLOOM_FILTER",
     ]
     distance_type: Optional[Literal["l2", "cosine", "dot"]] = None
     num_indices: Optional[int] = None
@@ -8803,6 +11386,26 @@ class FragmentSummaryStats:
     p99: int
 
 
+def _validate_branch_source(
+    from_ref: Optional[str],
+    from_version: Optional[int],
+    from_tag: Optional[str],
+) -> None:
+    if from_tag is None:
+        return
+    conflicts = [
+        name
+        for name, value in (("from_ref", from_ref), ("from_version", from_version))
+        if value is not None
+    ]
+    if conflicts:
+        raise ValueError(
+            "from_tag cannot be combined with "
+            + " or ".join(conflicts)
+            + "; pass only one source"
+        )
+
+
 class Tags:
     """
     Table tag manager.
@@ -8833,7 +11436,7 @@ class Tags:
         """
         return LOOP.run(self._table.tags.get_version(tag))
 
-    def create(self, tag: str, version: int) -> None:
+    def create(self, tag: str, version: Optional[int] = None) -> None:
         """
         Create a tag for a given table version.
 
@@ -8842,8 +11445,9 @@ class Tags:
         tag: str,
             The name of the tag to create. This name must be unique among all tag
             names for the table.
-        version: int,
-            The table version to tag.
+        version: int, optional
+            The table version to tag. Defaults to the version visible to this
+            handle, including a checked-out version.
         """
         LOOP.run(self._table.tags.create(tag, version))
 
@@ -8890,6 +11494,8 @@ class Branches:
         name: str,
         from_ref: Optional[str] = None,
         from_version: Optional[int] = None,
+        *,
+        from_tag: Optional[str] = None,
     ) -> "Table":
         """Create a branch and return a handle scoped to it.
 
@@ -8901,9 +11507,13 @@ class Branches:
             Source branch to fork from. Defaults to ``main``.
         from_version: int, optional
             A specific version on ``from_ref`` to fork from. Defaults to latest.
+        from_tag: str, optional
+            Source tag to fork from. Cannot be combined with ``from_ref`` or
+            ``from_version``.
         """
+        _validate_branch_source(from_ref, from_version, from_tag)
         async_table = LOOP.run(
-            self._table.branches.create(name, from_ref, from_version)
+            self._table.branches.create(name, from_ref, from_version, from_tag=from_tag)
         )
         return self._wrap(async_table)
 
@@ -8955,6 +11565,256 @@ class Branches:
         return self._parent._wrap_branch_handle(async_table, version)
 
 
+class StagedWrite:
+    """A resumable append or overwrite.
+
+    Created by [Table.begin_write][lancedb.table.Table.begin_write].
+    Share the ID with workers that can reopen the same table and branch.
+    Call [commit][lancedb.table.StagedWrite.commit] once the workers finish.
+    Dropping any handle leaves the write available to other processes.
+    """
+
+    def __init__(self, inner: AsyncStagedWrite):
+        self._async = inner
+
+    @property
+    def id(self) -> str:
+        """The ID to pass to [Table.open_write][lancedb.table.Table.open_write]."""
+        return self._async.id
+
+    def add(
+        self,
+        data: DATA,
+        *,
+        idempotency_key: Optional[str] = None,
+        on_bad_vectors: OnBadVectorsType = "error",
+        fill_value: float = 0.0,
+    ) -> None:
+        """Stage rows without publishing a version. Empty input is a no-op.
+
+        On LanceDB Enterprise, this method rejects non-empty overwrite input
+        with top-level schema metadata before uploading any parts. Field and
+        nested field metadata are supported.
+
+        Use a nonempty key for each worker task and reuse it for the same
+        data on retry. See [AsyncStagedWrite.add][lancedb.table.AsyncStagedWrite.add]
+        for Enterprise limits.
+        """
+        LOOP.run(
+            self._async.add(
+                data,
+                idempotency_key=idempotency_key,
+                on_bad_vectors=on_bad_vectors,
+                fill_value=fill_value,
+            )
+        )
+
+    def commit(self) -> AddResult:
+        """Publish one version and return its number in an AddResult.
+
+        A write with no staged rows fails. Inspect the table if a completion
+        error reports an unknown outcome.
+        """
+        return LOOP.run(self._async.commit())
+
+    def abort(self) -> None:
+        """Discard the staged write. Repeating an abort is safe."""
+        LOOP.run(self._async.abort())
+
+
+class AsyncStagedWrite:
+    """Async staged write.
+
+    Created by [AsyncTable.begin_write][lancedb.table.AsyncTable.begin_write].
+    """
+
+    def __init__(self, inner: NativeStagedWrite):
+        self._inner = inner
+
+    @property
+    def id(self) -> str:
+        """The opaque write ID.
+
+        Pass it to [AsyncTable.open_write][lancedb.table.AsyncTable.open_write].
+        """
+        return self._inner.id()
+
+    async def add(
+        self,
+        data: DATA,
+        *,
+        idempotency_key: Optional[str] = None,
+        on_bad_vectors: OnBadVectorsType = "error",
+        fill_value: float = 0.0,
+    ) -> None:
+        """Stage rows without publishing a version.
+
+        Uses the preprocessing in [AsyncTable.add][lancedb.table.AsyncTable.add].
+        Empty input is a no-op. A nonempty idempotency key lets you retry
+        one task with the same data, order, and batching. Enterprise also
+        requires consistent request byte limits across workers. If changed
+        input produces fewer Enterprise parts, the original trailing parts
+        remain staged.
+
+        On LanceDB Enterprise, this method rejects non-empty overwrite input
+        with top-level schema metadata before uploading any parts. Field and
+        nested field metadata are supported.
+        """
+        schema = await self._inner.input_schema()
+        if isinstance(data, (list, tuple)) and not data:
+            data = pa.Table.from_batches([], schema=schema)
+        elif isinstance(data, Iterator) and not isinstance(data, pa.RecordBatchReader):
+            end = object()
+            first = await asyncio.to_thread(next, data, end)
+            data = (
+                pa.Table.from_batches([], schema=schema)
+                if first is end
+                else chain((first,), data)
+            )
+        prepared = await _prepare_add_data(
+            data, schema, self._inner.mode(), on_bad_vectors, fill_value
+        )
+        try:
+            await self._inner.add(prepared, idempotency_key)
+        except RuntimeError as e:
+            if "Cast error" in str(e) or "Vector column contains NaN" in str(e):
+                raise ValueError(e)
+            raise
+
+    async def commit(self) -> AddResult:
+        """Publish the staged data as one table version.
+
+        See [StagedWrite.commit][lancedb.table.StagedWrite.commit].
+        """
+        return await self._inner.commit()
+
+    async def abort(self) -> None:
+        """Discard the staged write. Repeating an abort is safe."""
+        await self._inner.abort()
+
+
+class TableDelta:
+    """Streaming row changes between two table versions.
+
+    Created by [Table.delta][lancedb.table.Table.delta]. The endpoints are
+    fixed when the delta is created.
+
+    Row-level readers require stable row ids at both endpoints. Create the
+    table with ``storage_options={"new_table_enable_stable_row_ids": "true"}``
+    to enable them. [list_transactions][lancedb.table.TableDelta.list_transactions]
+    works without stable row ids.
+
+    A nonempty range that contains a ``Restore``, or whose transaction history
+    is incomplete, rejects the row-level readers. Recompute the checkpoint with
+    a full rescan and reinitialize it at the end version; transaction history
+    remains available.
+    """
+
+    def __init__(self, inner: Any):
+        self._inner = inner
+        self._async = AsyncTableDelta(inner)
+
+    @property
+    def begin_version(self) -> int:
+        """The version this delta starts from (exclusive)."""
+        return self._inner.begin_version()
+
+    @property
+    def end_version(self) -> int:
+        """The version this delta ends at (inclusive)."""
+        return self._inner.end_version()
+
+    def inserted_rows(self) -> pa.RecordBatchReader:
+        """Stream rows inserted in ``(begin_version, end_version]``.
+
+        Each batch carries the table columns plus ``_rowid``,
+        ``_row_created_at_version``, and ``_row_last_updated_at_version``.
+        """
+        return _record_batch_reader(LOOP.run(self._async.inserted_rows()))
+
+    def updated_rows(self) -> pa.RecordBatchReader:
+        """Stream rows updated in ``(begin_version, end_version]``.
+
+        Newly inserted rows are excluded; use
+        [upserted_rows][lancedb.table.TableDelta.upserted_rows] for both.
+        """
+        return _record_batch_reader(LOOP.run(self._async.updated_rows()))
+
+    def upserted_rows(self) -> pa.RecordBatchReader:
+        """Stream inserted and updated rows in ``(begin_version, end_version]``."""
+        return _record_batch_reader(LOOP.run(self._async.upserted_rows()))
+
+    def deleted_row_ids(self) -> pa.RecordBatchReader:
+        """Stream the ``_rowid`` values of rows deleted in the range.
+
+        Each batch carries one ``_rowid`` column of type ``uint64``. Deleted
+        rows are not reconstructed from earlier versions.
+        """
+        return _record_batch_reader(LOOP.run(self._async.deleted_row_ids()))
+
+    def list_transactions(self) -> List[Dict[str, Any]]:
+        """List transactions committed in ``(begin_version, end_version]``.
+
+        Each item has ``read_version``, ``uuid``, ``operation``, ``tag``, and
+        ``transaction_properties``. Unlike row readers, this works without
+        stable row ids.
+        """
+        return LOOP.run(self._async.list_transactions())
+
+
+class AsyncTableDelta:
+    """Async streaming row changes between two table versions.
+
+    Created by [AsyncTable.delta][lancedb.table.AsyncTable.delta]. See
+    [TableDelta][lancedb.table.TableDelta] for the endpoint and stable-row-id
+    contract.
+    """
+
+    def __init__(self, inner: Any):
+        self._inner = inner
+
+    @property
+    def begin_version(self) -> int:
+        """The version this delta starts from (exclusive)."""
+        return self._inner.begin_version()
+
+    @property
+    def end_version(self) -> int:
+        """The version this delta ends at (inclusive)."""
+        return self._inner.end_version()
+
+    async def inserted_rows(self) -> AsyncRecordBatchReader:
+        """Stream rows inserted in ``(begin_version, end_version]``."""
+        return AsyncRecordBatchReader(await self._inner.inserted_rows())
+
+    async def updated_rows(self) -> AsyncRecordBatchReader:
+        """Stream rows updated in ``(begin_version, end_version]``."""
+        return AsyncRecordBatchReader(await self._inner.updated_rows())
+
+    async def upserted_rows(self) -> AsyncRecordBatchReader:
+        """Stream inserted and updated rows in ``(begin_version, end_version]``."""
+        return AsyncRecordBatchReader(await self._inner.upserted_rows())
+
+    async def deleted_row_ids(self) -> AsyncRecordBatchReader:
+        """Stream the ``_rowid`` values of rows deleted in the range."""
+        return AsyncRecordBatchReader(await self._inner.deleted_row_ids())
+
+    async def list_transactions(self) -> List[Dict[str, Any]]:
+        """List transactions committed in ``(begin_version, end_version]``."""
+        return await self._inner.list_transactions()
+
+
+def _record_batch_reader(stream) -> pa.RecordBatchReader:
+    def iter_sync():
+        try:
+            while True:
+                yield LOOP.run(stream.__anext__())
+        except StopAsyncIteration:
+            return
+
+    return pa.RecordBatchReader.from_batches(stream.schema, iter_sync())
+
+
 class AsyncTags:
     """
     Async table tag manager.
@@ -8985,7 +11845,7 @@ class AsyncTags:
         """
         return await self._table.tags.get_version(tag)
 
-    async def create(self, tag: str, version: int) -> None:
+    async def create(self, tag: str, version: Optional[int] = None) -> None:
         """
         Create a tag for a given table version.
 
@@ -8994,8 +11854,9 @@ class AsyncTags:
         tag: str,
             The name of the tag to create. This name must be unique among all tag
             names for the table.
-        version: int,
-            The table version to tag.
+        version: int, optional
+            The table version to tag. Defaults to the version visible to this
+            handle, including a checked-out version.
         """
         await self._table.tags.create(tag, version)
 
@@ -9039,6 +11900,8 @@ class AsyncBranches:
         name: str,
         from_ref: Optional[str] = None,
         from_version: Optional[int] = None,
+        *,
+        from_tag: Optional[str] = None,
     ) -> "AsyncTable":
         """Create a branch and return a handle scoped to it.
 
@@ -9050,12 +11913,19 @@ class AsyncBranches:
             Source branch to fork from. Defaults to ``main``.
         from_version: int, optional
             A specific version on ``from_ref`` to fork from. Defaults to latest.
+        from_tag: str, optional
+            Source tag to fork from. Cannot be combined with ``from_ref`` or
+            ``from_version``.
         """
+        _validate_branch_source(from_ref, from_version, from_tag)
         # "main" and None are two spellings of the root branch in lance; normalize
-        # so from_ref="main" behaves identically to the default.
+        # so from_ref="main" behaves identically to the default. This must happen
+        # after validating from_tag conflicts so an explicit from_ref is not lost.
         if from_ref == "main":
             from_ref = None
-        inner = await self._table.branches.create(name, from_ref, from_version)
+        inner = await self._table.branches.create(
+            name, from_ref, from_version, from_tag=from_tag
+        )
         return AsyncTable(inner)
 
     async def checkout(self, name: str, version: Optional[int] = None) -> "AsyncTable":

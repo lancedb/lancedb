@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 from dataclasses import dataclass
-from typing import List, Literal, Optional
+import json
+from typing import Any, Dict, List, Literal, Optional, Union
 
 from ._lancedb import (
     IndexConfig,
@@ -47,8 +48,8 @@ class BTree:
     sizeof(Scalar) * 4096 bytes to find the correct row ids.
 
     This index is good for scalar columns with mostly distinct values and does best
-    when the query is highly selective. It works with numeric, temporal, and string
-    columns.
+    when the query is highly selective. It works with numeric, temporal, string,
+    and binary columns.
 
     The btree index does not currently have any parameters though parameters such as
     the block size may be added in the future.
@@ -128,6 +129,169 @@ class NGram:
     """
 
     pass
+
+
+@dataclass
+class ZoneMap:
+    """Describe a ZoneMap index configuration.
+
+    A `ZoneMap` index stores compact min and max summaries for contiguous
+    ranges (zones) of rows. During a scan it skips any zone whose summary
+    cannot satisfy the predicate, so it accelerates range and equality
+    filters such as `col > 10`, `col BETWEEN a AND b`, and `col = x`,
+    without changing the results.
+
+    It suits large numeric or temporal columns whose values are correlated
+    with row order (for example `timestamp`, `price`, `id`).
+    """
+
+    pass
+
+
+@dataclass
+class RTree:
+    """Describe an RTree index configuration.
+
+    `RTree` is a scalar index on a GeoArrow geometry column, that is, a column
+    whose Arrow field metadata sets ``ARROW:extension:name`` to a GeoArrow type
+    such as ``geoarrow.point``, ``geoarrow.polygon`` or ``geoarrow.wkb``. It
+    stores the bounding box of each geometry and accelerates spatial filters
+    passed to ``where()``.
+
+    The index accelerates ``ST_Intersects``, ``ST_Contains``, ``ST_Within``,
+    ``ST_Touches``, ``ST_Crosses``, ``ST_Overlaps``, ``ST_Covers`` and
+    ``ST_CoveredBy`` between the indexed column and a constant geometry, in
+    either argument order, for example
+    ``ST_Within(geom, ST_GeomFromText('POLYGON ((...))'))``, as well as
+    ``geom IS NULL``. These filters can be combined with other conditions
+    using ``AND``.
+
+    See the R-tree section of <https://docs.lancedb.com/indexing/scalar-index>
+    for storing geometry, the other spatial functions, and spatial filters on
+    vector search.
+
+    Remote tables send the ``RTREE`` index type to the server, which must
+    support it.
+
+    Examples
+    --------
+    >>> config = RTree(page_size=1024)
+
+    Attributes
+    ----------
+    page_size : int, optional
+        The maximum number of entries in each R-tree page. Must be at least 2.
+        ``None`` uses Lance's default of 4096.
+    """
+
+    page_size: Optional[int] = None
+
+
+@dataclass
+class ScalarPlugin:
+    """Configure a scalar index of a type recognized by a registered database plugin.
+
+    Use this for index types without a dedicated configuration class.
+    Prefer a dedicated class, such as [BTree][lancedb.index.BTree], when one
+    is available.
+
+    An unknown plugin name or invalid parameters cause index creation to fail.
+
+    Examples
+    --------
+    >>> from lancedb.index import ScalarPlugin
+    >>> ScalarPlugin("bloomfilter", params={"number_of_items": 4096})
+    ScalarPlugin(index_type='bloomfilter', params={'number_of_items': 4096})
+
+    Pass it as ``config`` to ``create_index``:
+
+    >>> table.create_index(  # doctest: +SKIP
+    ...     "id",
+    ...     config=ScalarPlugin("bloomfilter", '{"probability": 0.01}'),
+    ... )
+
+    Attributes
+    ----------
+    index_type: str
+        The index type, case-insensitive. Surrounding whitespace is ignored.
+        Must not be empty.
+    params: dict or str, optional
+        The index parameters, as a dict or as a string holding a JSON object.
+        They are passed as given. Each plugin defines its parameters and
+        defaults; refer to the plugin's documentation for guidance.
+
+    Raises
+    ------
+    ValueError
+        If ``index_type`` is empty, or ``params`` is a string that is not a
+        JSON object.
+    TypeError
+        If ``index_type`` is not a string, or ``params`` is not a dict, a
+        string or None.
+    """
+
+    index_type: str
+    params: Optional[Union[Dict[str, Any], str]] = None
+
+    def __post_init__(self):
+        if not isinstance(self.index_type, str):
+            raise TypeError(
+                "ScalarPlugin index_type must be a str, got "
+                + type(self.index_type).__name__
+            )
+        if not self.index_type.strip():
+            raise ValueError("ScalarPlugin index_type must not be empty")
+        if isinstance(self.params, str):
+            try:
+                parsed = json.loads(self.params)
+            except json.JSONDecodeError as e:
+                raise ValueError(f"ScalarPlugin params are not valid JSON: {e}") from e
+            if not isinstance(parsed, dict):
+                raise ValueError(
+                    "ScalarPlugin params must be a JSON object, got "
+                    + type(parsed).__name__
+                )
+        elif self.params is not None and not isinstance(self.params, dict):
+            raise TypeError(
+                "ScalarPlugin params must be a dict, a JSON string or None, got "
+                + type(self.params).__name__
+            )
+
+    @property
+    def _params_json(self) -> Optional[str]:
+        # Read by the native layer, which checks again that this is an object.
+        if self.params is None or isinstance(self.params, str):
+            return self.params
+        return json.dumps(self.params)
+
+
+@dataclass
+class BloomFilter:
+    """Describe a BloomFilter index configuration.
+
+    A `BloomFilter` index is a scalar index that stores a compact probabilistic
+    set-membership filter for each block of rows. It accelerates equality and
+    `IN (...)` filters on high-cardinality columns by skipping blocks that
+    provably cannot contain a queried value. A Bloom filter can report a false
+    positive but never a false negative, so candidate blocks are still scanned
+    and the results are identical with or without the index.
+
+    Unlike `Bitmap`, which does best on low-cardinality columns, `BloomFilter`
+    targets high-cardinality columns such as `id`, `uuid`, or `hash`.
+
+    Parameters
+    ----------
+    number_of_items: Optional[int], default None
+        The expected number of rows covered by each Bloom filter. Must be
+        greater than zero. When unset, Lance's default is used.
+    probability: Optional[float], default None
+        The desired false-positive probability for each Bloom filter. Must be
+        finite and strictly between 0 and 1; lower values use more space. When
+        unset, Lance's default is used.
+    """
+
+    number_of_items: Optional[int] = None
+    probability: Optional[float] = None
 
 
 @dataclass
@@ -272,10 +436,12 @@ class FTS:
 
     Notes
     -----
-    Model-backed tokenizers such as ``jieba/default`` and ``lindera/ipadic``
-    require tokenizer models in Lance's language model home. Set
-    ``LANCE_LANGUAGE_MODEL_HOME`` to override the default platform data
-    directory under ``lance/language_models``.
+    LanceDB Embedded downloads the default dictionary for ``jieba/default``,
+    ``lindera/ipadic``, ``lindera/ko-dic``, or ``lindera/unidic`` on first use
+    and reuses it offline. Downloads are cached in the platform cache directory
+    under ``lancedb/language-models``. To manage the files yourself, set
+    ``LANCE_LANGUAGE_MODEL_HOME`` to a populated model directory. This disables
+    downloads. Enterprise indexes use the dictionary installed on the server.
     """
 
     with_position: bool = False
@@ -984,4 +1150,7 @@ __all__ = [
     "LabelList",
     "Fm",
     "NGram",
+    "RTree",
+    "ScalarPlugin",
+    "BloomFilter",
 ]

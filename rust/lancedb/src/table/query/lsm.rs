@@ -183,12 +183,20 @@ fn reject_unsupported(query: &VectorQueryRequest) -> Result<()> {
     if query.base.order_by.is_some() {
         return unsupported("order_by");
     }
+    if query.base.scan_in_order == Some(true) {
+        return unsupported(
+            "scan_in_order(true) (the LSM scanner does not preserve base manifest order)",
+        );
+    }
     // Vector-only knobs the LSM scanner cannot honor. Both change results rather
     // than just recall, so error instead of silently ignoring them: distance_range
     // would return rows outside the bound, and use_index(false) asks for a
     // brute-force search the index-only base arm can't do. (ef / approx_mode are
     // recall/speed knobs and are left to no-op.)
     if !query.query_vector.is_empty() {
+        if query.query_parallelism.is_some() {
+            return unsupported("query_parallelism on vector search");
+        }
         if query.search_effort.is_some() {
             return unsupported("search_effort on vector search");
         }
@@ -416,11 +424,11 @@ fn base_scanner(
                 let df_schema = schema.clone().to_dfschema().map_err(|error| {
                     enrich_filter_error(error, &schema, "Failed to create DFSchema")
                 })?;
-                let expr = SessionContext::new()
-                    .parse_sql_expr(sql, &df_schema)
-                    .map_err(|error| {
-                        enrich_filter_error(error, &schema, "Failed to parse filter expression")
-                    })?;
+                let ctx = SessionContext::new();
+                lance_datafusion::udf::register_functions(&ctx);
+                let expr = ctx.parse_sql_expr(sql, &df_schema).map_err(|error| {
+                    enrich_filter_error(error, &schema, "Failed to parse filter expression")
+                })?;
                 scanner.filter_expr(expr)
             }
             QueryFilter::Datafusion(expr) => scanner.filter_expr(expr.clone()),
@@ -847,6 +855,19 @@ mod tests {
         assert!(
             matches!(reject_unsupported(&query), Err(Error::NotSupported { message })
             if message.contains("search_effort") && message.contains("un-compacted RTE"))
+        );
+    }
+
+    #[test]
+    fn query_parallelism_is_not_silently_ignored() {
+        let query = VectorQueryRequest {
+            query_vector: vec![Arc::new(arrow_array::Float32Array::from(vec![1.0, 0.0]))],
+            query_parallelism: Some(4),
+            ..Default::default()
+        };
+        assert!(
+            matches!(reject_unsupported(&query), Err(Error::NotSupported { message })
+            if message.contains("query_parallelism"))
         );
     }
 

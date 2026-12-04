@@ -65,3 +65,50 @@ def test_contextualizer_with_threshold(raw_df: pd.DataFrame):
         "The quick brown fox jumped over",
         "fox jumped over the lazy dog",
     ]
+
+
+def test_contextualizer_empty_dataframe_groupby():
+    raw_df = pd.DataFrame(
+        {
+            "token": pd.Series(dtype="object"),
+            "document_id": pd.Series(dtype="int64"),
+        }
+    )
+    ungrouped = contextualize(raw_df).window(6).stride(3).text_col("token").to_pandas()
+    grouped = (
+        contextualize(raw_df)
+        .window(6)
+        .stride(3)
+        .text_col("token")
+        .groupby("document_id")
+        .to_pandas()
+    )
+
+    pd.testing.assert_frame_equal(grouped, ungrouped)
+
+
+def test_contextualizer_all_nan_group_keys():
+    raw_df = pd.DataFrame(
+        {
+            "token": ["The", "quick", "brown"],
+            "document_id": [None, None, None],
+        }
+    )
+    result = (
+        contextualize(raw_df)
+        .window(2)
+        .stride(1)
+        .text_col("token")
+        .groupby("document_id")
+        .to_pandas()
+    )
+
+    # pandas drops null group keys, so no rows are left to window
+    empty = (
+        contextualize(raw_df.iloc[0:0])
+        .window(2)
+        .stride(1)
+        .text_col("token")
+        .to_pandas()
+    )
+    pd.testing.assert_frame_equal(result, empty)

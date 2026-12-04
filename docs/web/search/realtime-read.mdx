@@ -1,15 +1,15 @@
 ---
 title: "RTE reads"
 sidebarTitle: "RTE Read"
-description: "Query a table with the real time engine enabled and get writes back within milliseconds of being written, merged transparently with the base table."
+description: "Query a table with the Realtime Engine enabled and get writes back within milliseconds of being written, merged transparently with the base table."
 icon: "magnifying-glass"
-keywords: ["rte", "real time engine", "real time search", "real time query", "fresh reads", "memwal", "upsert"]
+keywords: ["rte", "realtime engine", "real time search", "real time query", "fresh reads", "memwal", "upsert"]
 availability:
   embedded: available
   enterprise: available
 ---
 
-A table with the [real time engine](/tables/realtime-engine) enabled queries
+A table with the [Realtime Engine](/tables/realtime-engine) enabled queries
 the same way as any other table — nothing about `search`, filtering, or SQL
 changes. This page covers what you get back; for enabling RTE and writing to
 a table, see [RTE writes](/ingestion/realtime-write). For how Enterprise
@@ -49,6 +49,40 @@ for a full scan of the memtable only when it can't honor the query through
 a graph -- a prefilter, a primary-key override, a distance lower bound, or
 before the memtable has any index yet on a cold start.
 
+## Count visible rows in Enterprise {#count-visible-rows}
+
+On an RTE-enabled Enterprise table, `count_rows()` returns HTTP 400.
+The following queries count the visible rows after merging the base table and
+the fresh tier by primary key, including the effects of fresh deletes.
+
+### With Flight SQL
+
+If your client can reach the deployment's Flight SQL endpoint, use
+[`execute_query()`](/basics/sql#sql-from-python) with `COUNT(*)`. In this
+example, `db` connects to the same database as `frames` and sets
+`sql_host_override` to that endpoint.
+
+```python
+reader = db.execute_query("SELECT COUNT(*) AS visible_rows FROM frames")
+visible_rows = reader.read_all()["visible_rows"][0].as_py()
+```
+
+### With REST
+
+If your client connects over REST only, scan one column without a limit
+and sum the Arrow batch sizes.
+
+```python
+batches = frames.search().select(["frame_id"]).use_rte(True).to_batches()
+visible_rows = sum(batch.num_rows for batch in batches)
+```
+
+This scans the table and transfers the selected column for every visible row.
+Use the primary key or another small column to limit the data transferred.
+
+The REST `count_rows` endpoint accepts `use_rte=false` for a base-table count.
+That count excludes RTE changes that have yet to be compacted into the base table.
+
 ## Embedded: one process, one dataset {#embedded}
 
 LanceDB Embedded runs this same LSM scanner directly against the local Lance
@@ -72,13 +106,14 @@ returning a result that omits un-compacted rows.
 <Note>
 Support for all table operations on RTE tables is coming soon. Time travel,{/* Draft until branching reaches early access: restore " branching," */}
 `count_rows`, row IDs (`with_row_id`), and `TABLESAMPLE` are not yet
-available.
+available. In Enterprise, you can [count visible rows](#count-visible-rows)
+using Flight SQL or a REST scan.
 </Note>
 
 ## Next steps {#next-steps}
 
 - [RTE writes](/ingestion/realtime-write) — enable RTE and write to a table
 - [Distributed RTE Read](/enterprise/distributed-real-time-read) — combining results across machines in Enterprise
-- [How the real time engine works](/tables/realtime-engine#memwal-format)
+- [How the Realtime Engine works](/tables/realtime-engine#memwal-format)
 - [Hybrid search](/search/hybrid-search)
 - [Vector search](/search/vector-search)

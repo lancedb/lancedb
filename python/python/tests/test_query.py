@@ -8,11 +8,13 @@ from pathlib import Path
 import random
 
 import lancedb
+from lancedb.arrow import AsyncRecordBatchReader
 from lancedb.db import AsyncConnection
 from lancedb.embeddings.base import TextEmbeddingFunction
 from lancedb.embeddings.registry import get_registry, register
 from lancedb.expr import col
 from lancedb.index import FTS, IvfPq
+from lancedb.rerankers import RRFReranker, Reranker
 import lancedb.pydantic
 import numpy as np
 import pandas.testing as tm
@@ -28,6 +30,8 @@ from lancedb.query import (
     AsyncQueryBase,
     AsyncVectorQuery,
     ColumnOrdering,
+    LanceEmptyQueryBuilder,
+    LanceFtsQueryBuilder,
     LanceVectorQueryBuilder,
     MatchQuery,
     PhraseQuery,
@@ -67,6 +71,36 @@ def _blob_query_data():
             ]
         ),
     )
+
+
+def _fragment_query_data():
+    return pa.table(
+        {
+            "id": pa.array([1, 2, 3, 4], pa.int64()),
+            "text": pa.array(["one", "two", "three", "four"], pa.utf8()),
+            "vector": pa.array(
+                [[1.0, 0.0], [2.0, 0.0], [3.0, 0.0], [4.0, 0.0]],
+                type=pa.list_(pa.float32(), list_size=2),
+            ),
+        }
+    )
+
+
+def _fragment_query_table(db, name):
+    data = _fragment_query_data()
+    table = db.create_table(name, data.slice(0, 2))
+    table.add(data.slice(2, 2))
+    return table
+
+
+def _apply_fragment_restriction(query, restriction, fragment):
+    if restriction == "ids":
+        return query.fragment_ids([fragment.fragment_id])
+    if restriction == "empty":
+        return query.fragment_ids([])
+    if restriction == "fragments":
+        return query.with_fragments([fragment])
+    raise AssertionError(f"unknown restriction: {restriction}")
 
 
 def _create_blob_v2_query_table(db, name):
@@ -348,7 +382,7 @@ def test_plain_scan_query_to_pandas_blob_bytes_projection(tmp_db, blob_schema):
 
 
 @pytest.mark.parametrize("blob_mode", ["bytes", "descriptions"])
-def test_plain_scan_query_to_pandas_blob_mode_does_not_collect_arrow(
+def test_plain_scan_query_to_pandas_blob_mode_uses_native_path(
     tmp_db, monkeypatch, blob_mode
 ):
     pytest.importorskip("lance")
@@ -362,7 +396,8 @@ def test_plain_scan_query_to_pandas_blob_mode_does_not_collect_arrow(
     def fail_to_arrow(*args, **kwargs):
         raise AssertionError("to_arrow should not be called before native pandas")
 
-    monkeypatch.setattr(query, "to_arrow", fail_to_arrow)
+    if blob_mode == "descriptions":
+        monkeypatch.setattr(query, "to_arrow", fail_to_arrow)
 
     df = query.to_pandas(blob_mode=blob_mode)
 
@@ -434,6 +469,207 @@ def test_plain_scan_query_to_pandas_scanner_state(tmp_db):
     )
     assert df_by_fragment["id"].tolist() == [1, 2]
 
+    empty = (
+        table.search()
+        .select(["id", "blob"])
+        .fragment_ids([])
+        .to_pandas(blob_mode="descriptions")
+    )
+    assert empty.empty
+    with pytest.raises(ValueError, match="fragment_ids not found in dataset: 999"):
+        (
+            table.search()
+            .select(["id", "blob"])
+            .fragment_ids([999])
+            .to_pandas(blob_mode="descriptions")
+        )
+
+
+@pytest.mark.parametrize(
+    "terminal",
+    [
+        "to_arrow",
+        "to_batches",
+        "to_pandas",
+        "to_polars",
+        "to_list",
+        "explain_plan",
+        "analyze_plan",
+    ],
+)
+def test_fragment_constraints_fail_loud_on_unsupported_paths(tmp_db, terminal):
+    pytest.importorskip("lance")
+    table = _fragment_query_table(tmp_db, f"fragment_guard_{terminal}")
+    fragment_id = table.to_lance().get_fragments()[0].fragment_id
+    query = table.search().fragment_ids([fragment_id])
+
+    with pytest.raises(NotImplementedError, match="fragment selection"):
+        getattr(query, terminal)()
+
+
+def test_with_fragments_fails_loud_on_plain_and_vector_queries(tmp_db):
+    pytest.importorskip("lance")
+    table = _fragment_query_table(tmp_db, "fragment_guard_with_fragments")
+    fragment = table.to_lance().get_fragments()[0]
+
+    for query in (
+        table.search().with_fragments([fragment]),
+        table.search([0.0, 0.0]).with_fragments([fragment]),
+    ):
+        with pytest.raises(NotImplementedError, match="fragment selection"):
+            query.to_arrow()
+
+
+@pytest.mark.parametrize("restriction", ["ids", "empty", "fragments"])
+def test_fts_count_rows_rejects_fragment_constraints(tmp_db, restriction):
+    pytest.importorskip("lance")
+    table = _fragment_query_table(tmp_db, f"fts_count_rows_{restriction}")
+    table.create_index("text", config=FTS(with_position=False))
+    fragment = table.to_lance().get_fragments()[1]
+    query = _apply_fragment_restriction(
+        table.search("one", query_type="fts"), restriction, fragment
+    )
+
+    with pytest.raises(NotImplementedError, match="fragment selection"):
+        query.count_rows()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "terminal",
+    [
+        "to_arrow",
+        "to_batches",
+        "to_pandas",
+        "to_polars",
+        "to_list",
+        "explain_plan",
+        "analyze_plan",
+    ],
+)
+async def test_async_fragment_constraints_fail_loud_on_unsupported_paths(
+    tmp_db_async, terminal
+):
+    pytest.importorskip("lance")
+    data = _fragment_query_data()
+    table = await tmp_db_async.create_table(
+        f"async_fragment_guard_{terminal}", data.slice(0, 2)
+    )
+    await table.add(data.slice(2, 2))
+    fragments = (await table.to_lance()).get_fragments()
+    query = table.query().fragment_ids([fragments[0].fragment_id])
+
+    with pytest.raises(NotImplementedError, match="fragment selection"):
+        await getattr(query, terminal)()
+
+
+@pytest.mark.asyncio
+async def test_async_with_fragments_fails_loud_on_plain_and_vector_queries(
+    tmp_db_async,
+):
+    pytest.importorskip("lance")
+    data = _fragment_query_data()
+    table = await tmp_db_async.create_table(
+        "async_fragment_guard_with_fragments", data.slice(0, 2)
+    )
+    await table.add(data.slice(2, 2))
+    fragments = (await table.to_lance()).get_fragments()
+
+    for query in (
+        table.query().with_fragments([fragments[0]]),
+        table.query().nearest_to([0.0, 0.0]).with_fragments([fragments[0]]),
+    ):
+        with pytest.raises(NotImplementedError, match="fragment selection"):
+            await query.to_arrow()
+
+
+@pytest.mark.asyncio
+async def test_async_plain_scan_fragment_constraints_preserved(tmp_db_async):
+    pytest.importorskip("lance")
+    data = _blob_query_data()
+    table = await tmp_db_async.create_table(
+        "async_fragment_supported",
+        data.slice(0, 2),
+        storage_options=LEGACY_BLOB_STORAGE_OPTIONS,
+    )
+    await table.add(data.slice(2, 2))
+    fragments = (await table.to_lance()).get_fragments()
+
+    df = await (
+        table.query()
+        .select(["id", "blob"])
+        .fragment_ids([fragments[1].fragment_id])
+        .to_pandas(blob_mode="descriptions")
+    )
+
+    assert df["id"].tolist() == [3, 4]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restriction", ["ids", "empty", "fragments"])
+async def test_async_fts_count_rows_rejects_fragment_constraints(
+    tmp_db_async, restriction
+):
+    pytest.importorskip("lance")
+    data = _fragment_query_data()
+    table = await tmp_db_async.create_table(
+        f"async_fts_count_rows_{restriction}", data.slice(0, 2)
+    )
+    await table.add(data.slice(2, 2))
+    await table.create_index("text", config=FTS(with_position=False))
+    fragment = (await table.to_lance()).get_fragments()[1]
+    query = _apply_fragment_restriction(
+        table.query().nearest_to_text("one"), restriction, fragment
+    )
+
+    with pytest.raises(NotImplementedError, match="fragment selection"):
+        await query.count_rows()
+
+    transitioned = _apply_fragment_restriction(
+        table.query(), restriction, fragment
+    ).nearest_to_text("one")
+    with pytest.raises(NotImplementedError, match="fragment selection"):
+        await transitioned.count_rows()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restriction", ["ids", "empty", "fragments"])
+@pytest.mark.parametrize(
+    "transition",
+    ["query_to_vector", "query_to_fts", "fts_to_hybrid", "vector_to_hybrid"],
+)
+async def test_async_fragment_constraints_survive_query_transitions(
+    tmp_db_async, transition, restriction
+):
+    pytest.importorskip("lance")
+    data = _fragment_query_data()
+    table = await tmp_db_async.create_table(
+        f"async_transition_{transition}_{restriction}", data.slice(0, 2)
+    )
+    await table.add(data.slice(2, 2))
+    await table.create_index("text", config=FTS(with_position=False))
+    fragment = (await table.to_lance()).get_fragments()[1]
+
+    if transition == "query_to_vector":
+        query = _apply_fragment_restriction(
+            table.query(), restriction, fragment
+        ).nearest_to([0.0, 0.0])
+    elif transition == "query_to_fts":
+        query = _apply_fragment_restriction(
+            table.query(), restriction, fragment
+        ).nearest_to_text("one")
+    elif transition == "fts_to_hybrid":
+        query = _apply_fragment_restriction(
+            table.query().nearest_to_text("one"), restriction, fragment
+        ).nearest_to([0.0, 0.0])
+    else:
+        query = _apply_fragment_restriction(
+            table.query().nearest_to([0.0, 0.0]), restriction, fragment
+        ).nearest_to_text("one")
+
+    with pytest.raises(NotImplementedError, match="fragment selection"):
+        await query.to_arrow()
+
 
 @pytest.mark.asyncio
 async def test_async_plain_scan_query_to_pandas_blob_projection(tmp_db_async):
@@ -488,7 +724,7 @@ async def test_async_plain_scan_query_to_pandas_blob_bytes_projection(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("blob_mode", ["bytes", "descriptions"])
-async def test_async_plain_scan_query_to_pandas_blob_mode_does_not_collect_arrow(
+async def test_async_plain_scan_query_to_pandas_blob_mode_uses_native_path(
     tmp_db_async, monkeypatch, blob_mode
 ):
     pytest.importorskip("lance")
@@ -502,7 +738,8 @@ async def test_async_plain_scan_query_to_pandas_blob_mode_does_not_collect_arrow
     async def fail_to_arrow(*args, **kwargs):
         raise AssertionError("to_arrow should not be called before native pandas")
 
-    monkeypatch.setattr(query, "to_arrow", fail_to_arrow)
+    if blob_mode == "descriptions":
+        monkeypatch.setattr(query, "to_arrow", fail_to_arrow)
 
     df = await query.to_pandas(blob_mode=blob_mode)
 
@@ -541,12 +778,14 @@ def test_vector_query_to_pandas_legacy_blob_descriptions_and_bytes(tmp_db):
     df = query.to_pandas(blob_mode="descriptions")
     assert df["blob"].tolist() == [{"position": 0, "size": 3}]
 
-    with pytest.raises(ValueError, match="legacy blob columns"):
+    with pytest.raises(ValueError, match=r"\['blob'\].*local plain scans"):
         query.to_pandas(blob_mode="bytes")
-    with pytest.raises(ValueError, match="legacy blob columns"):
+    with pytest.raises(ValueError, match=r"\['blob'\].*local plain scans"):
         query.to_arrow(blob_mode="bytes")
-    with pytest.raises(ValueError, match="legacy blob columns"):
-        table.to_arrow(blob_mode="bytes")
+    table_arrow = table.to_arrow(blob_mode="bytes")
+    assert table_arrow.schema.field("blob").type == pa.large_binary()
+    assert "_rowid" not in table_arrow.column_names
+    assert table_arrow["blob"].to_pylist() == [b"one", b"two", b"three", b"four"]
     assert table.to_pandas(blob_mode="bytes")["blob"].tolist() == [
         b"one",
         b"two",
@@ -740,6 +979,10 @@ async def test_async_take_query_to_pandas_blob_v2_bytes(tmp_db_async):
 
     df = await table.take_offsets([1, 2]).to_pandas(blob_mode="bytes")
     assert set(df["blob"]) == {b"two", b"three"}
+    ordered = await table.take_offsets([2, 1], preserve_order=True).to_pandas(
+        blob_mode="bytes"
+    )
+    assert ordered["blob"].tolist() == [b"three", b"two"]
 
 
 def test_order_by_plain_query(mem_db):
@@ -805,6 +1048,391 @@ async def test_order_by_async_query(mem_db_async: AsyncConnection):
         {"group": 1, "score": 1.0, "name": "b"},
         {"group": 2, "score": 0.5, "name": "c"},
     ]
+
+
+def test_order_by_accepts_strings_tuples_and_dicts(mem_db):
+    table = mem_db.create_table(
+        "test_order_by_forms",
+        pa.table(
+            {
+                "group": [1, 1, 1, 2],
+                "score": [None, 1.0, 1.0, 0.5],
+                "name": ["z", "b", "a", "c"],
+            }
+        ),
+    )
+
+    rows = (
+        table.search()
+        .order_by(
+            [
+                "group",
+                ("score", "desc"),
+                {"column_name": "name", "ascending": True},
+            ]
+        )
+        .select(["name"])
+        .to_list()
+    )
+    assert rows == [{"name": "a"}, {"name": "b"}, {"name": "z"}, {"name": "c"}]
+
+    # A bare tuple is one direction pair; a list holds separate orderings.
+    assert table.search().order_by("name").select(["name"]).to_list() == [
+        {"name": "a"},
+        {"name": "b"},
+        {"name": "c"},
+        {"name": "z"},
+    ]
+    assert table.search().order_by(("name", "desc")).select(["name"]).to_list() == [
+        {"name": "z"},
+        {"name": "c"},
+        {"name": "b"},
+        {"name": "a"},
+    ]
+    assert table.search().order_by(["group", "name"]).select(["name"]).to_list() == [
+        {"name": "a"},
+        {"name": "b"},
+        {"name": "z"},
+        {"name": "c"},
+    ]
+
+
+def test_order_by_clears_with_none_and_empty_list(mem_db):
+    table = mem_db.create_table("test_order_by_clear", [{"name": "a"}])
+
+    query = table.search().order_by("name")
+    assert query.to_query_object().order_by is not None
+    assert query.order_by(None).to_query_object().order_by is None
+    assert query.order_by([]).to_query_object().order_by is None
+
+
+def test_plain_scan_with_row_address_sync(tmp_db):
+    table = tmp_db.create_table(
+        "row_addresses",
+        pa.table({"id": [1, 2, 3], "value": ["a", "b", "c"]}),
+        storage_options={"new_table_enable_stable_row_ids": "true"},
+    )
+    table.add(pa.table({"id": [4], "value": ["d"]}))
+    assert table.stats()["fragment_stats"]["num_fragments"] == 2
+
+    query = table.search()
+    assert query.to_arrow().column_names == ["id", "value"]
+    reader = query.with_row_address().to_batches()
+    assert "_rowaddr" in reader.schema.names
+    rows = reader.read_all().sort_by("id")
+    assert rows["_rowaddr"].type == pa.uint64()
+    assert rows["_rowaddr"].to_pylist() == [0, 1, 2, 1 << 32]
+    assert "_rowid" not in rows.column_names
+
+    projected = (
+        query.where("id >= 3").select(["id"]).with_row_id(True).to_arrow()
+    ).sort_by("id")
+    assert set(projected.column_names) == {"id", "_rowid", "_rowaddr"}
+    assert projected["_rowaddr"].to_pylist() == [2, 1 << 32]
+    assert projected["_rowid"][1].as_py() != projected["_rowaddr"][1].as_py()
+    assert query.with_row_address(False).to_arrow().column_names == ["id", "_rowid"]
+
+
+@pytest.mark.asyncio
+async def test_plain_scan_with_row_address_async(tmp_db_async):
+    table = await tmp_db_async.create_table(
+        "row_addresses",
+        pa.table({"id": [1, 2, 3], "value": ["a", "b", "c"]}),
+        storage_options={"new_table_enable_stable_row_ids": "true"},
+    )
+    await table.add(pa.table({"id": [4], "value": ["d"]}))
+    assert (await table.stats())["fragment_stats"]["num_fragments"] == 2
+
+    query = table.query()
+    assert (await query.to_arrow()).column_names == ["id", "value"]
+    rows = (await query.with_row_address().to_arrow()).sort_by("id")
+    assert "_rowaddr" in rows.column_names
+    assert rows["_rowaddr"].type == pa.uint64()
+    assert rows["_rowaddr"].to_pylist() == [0, 1, 2, 1 << 32]
+    assert "_rowid" not in rows.column_names
+
+    query = query.where("id >= 3").select({"key": "id"}).with_row_id()
+    projected = (await query.to_arrow()).sort_by("key")
+    assert set(projected.column_names) == {"key", "_rowid", "_rowaddr"}
+    assert projected["_rowaddr"].to_pylist() == [2, 1 << 32]
+    assert projected["_rowid"][1].as_py() != projected["_rowaddr"][1].as_py()
+    assert (await query.with_row_address(False).to_arrow()).column_names == [
+        "key",
+        "_rowid",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fts", [False, True], ids=["vector", "fts"])
+async def test_async_search_conversion_does_not_add_row_address(tmp_db_async, fts):
+    table = await tmp_db_async.create_table(
+        "row_address_search", _fragment_query_data()
+    )
+    if fts:
+        await table.create_index("text", config=FTS())
+
+    def as_search(query):
+        if fts:
+            return query.nearest_to_text("one")
+        return query.nearest_to([1.0, 0.0])
+
+    scan = table.query().with_row_address()
+    before = as_search(scan)
+    after = as_search(table.query()).with_row_address()
+
+    for query in (before, after):
+        assert "_rowaddr" not in (await query.output_schema()).names
+        result = await query.to_arrow()
+        assert result.num_rows > 0
+        assert "_rowaddr" not in result.column_names
+
+    assert "_rowaddr" in (await scan.to_arrow()).column_names
+
+
+def test_scan_in_order_plain_query(tmp_db):
+    table = tmp_db.create_table("scan_in_order", pa.table({"id": [0, 1]}))
+    table.add(pa.table({"id": [2, 3]}))
+    table.add(pa.table({"id": [4, 5]}))
+
+    fragments = table.to_lance().get_fragments()
+    assert len(fragments) == 3, "the test needs real multi-fragment data"
+
+    version = table.version
+    table.checkout(version)
+
+    default = table.search().select(["id"]).to_arrow()["id"].to_pylist()
+    assert default == [0, 1, 2, 3, 4, 5]
+    assert table.search().to_query_object().scan_in_order is None
+
+    ordered = table.search().scan_in_order().select(["id"]).to_arrow()
+    assert ordered["id"].to_pylist() == [0, 1, 2, 3, 4, 5]
+    repeated = table.search().scan_in_order(True).select(["id"]).to_arrow()
+    assert repeated.equals(ordered)
+
+    unordered = (
+        table.search().scan_in_order(False).select(["id"]).to_arrow()["id"].to_pylist()
+    )
+    assert sorted(unordered) == [0, 1, 2, 3, 4, 5]
+
+    sorted_desc = (
+        table.search()
+        .scan_in_order(False)
+        .order_by(("id", "desc"))
+        .select(["id"])
+        .to_arrow()["id"]
+        .to_pylist()
+    )
+    assert sorted_desc == [5, 4, 3, 2, 1, 0]
+
+    with pytest.raises(ValueError, match="nonempty order_by"):
+        table.search().scan_in_order().order_by("id").to_arrow()
+
+
+@pytest.mark.asyncio
+async def test_scan_in_order_async_query(tmp_db_async: AsyncConnection):
+    table = await tmp_db_async.create_table(
+        "scan_in_order_async", pa.table({"id": [0, 1]})
+    )
+    await table.add(pa.table({"id": [2, 3]}))
+    await table.add(pa.table({"id": [4, 5]}))
+
+    assert len((await table.to_lance()).get_fragments()) == 3
+    version = await table.version()
+    await table.checkout(version)
+
+    ordered = await table.query().scan_in_order().select(["id"]).to_arrow()
+    assert ordered["id"].to_pylist() == [0, 1, 2, 3, 4, 5]
+    assert table.query().to_query_object().scan_in_order is None
+
+    unordered = (await table.query().scan_in_order(False).select(["id"]).to_arrow())[
+        "id"
+    ].to_pylist()
+    assert sorted(unordered) == [0, 1, 2, 3, 4, 5]
+
+    with pytest.raises(ValueError, match="nonempty order_by"):
+        await table.query().scan_in_order().order_by("id").to_arrow()
+    with pytest.raises(ValueError, match="ranked results"):
+        await table.query().scan_in_order().nearest_to([0.0, 0.0]).to_arrow()
+
+
+@pytest.mark.parametrize("ordered", [False, True])
+def test_scan_in_order_pandas_scanner_path(tmp_db, monkeypatch, ordered):
+    pytest.importorskip("lance")
+    data = _blob_query_data()
+    table = tmp_db.create_table(
+        f"scan_in_order_scanner_{ordered}",
+        data.slice(0, 2),
+        storage_options=LEGACY_BLOB_STORAGE_OPTIONS,
+    )
+    table.add(data.slice(2, 2))
+
+    query = table.search().select(["id", "blob"]).scan_in_order(ordered)
+
+    def fail_to_arrow(*args, **kwargs):
+        raise AssertionError("scanner-backed pandas must not collect through to_arrow")
+
+    monkeypatch.setattr(query, "to_arrow", fail_to_arrow)
+
+    dataset = table.to_lance()
+    dataset_cls = type(dataset)
+    real_scanner = dataset_cls.scanner
+    captured = {}
+
+    def capture_scanner(self, **kwargs):
+        captured.update(kwargs)
+        return real_scanner(self, **kwargs)
+
+    monkeypatch.setattr(dataset_cls, "scanner", capture_scanner)
+
+    df = query.to_pandas(blob_mode="descriptions", flatten=True)
+
+    assert captured["scan_in_order"] is ordered
+    assert captured.get("use_scalar_index") is (False if ordered else None)
+    assert sorted(df["id"].tolist()) == [1, 2, 3, 4]
+
+
+@pytest.mark.parametrize("storage_version", ["legacy", "stable"])
+def test_scan_in_order_indexed_filter_preserves_manifest_order(
+    tmp_path, storage_version
+):
+    lance = pytest.importorskip("lance")
+    data = pa.table({"id": list(range(20)), "value": list(range(20))})
+    dataset = lance.write_dataset(
+        data,
+        tmp_path / "t.lance",
+        data_storage_version=storage_version,
+        max_rows_per_file=10,
+    )
+    dataset.create_scalar_index("value", "BTREE")
+    version_before_update = dataset.version
+    dataset.update({"value": "100"}, where="id = 0")
+
+    table = lancedb.connect(str(tmp_path)).open_table("t")
+    for version in (version_before_update, dataset.version):
+        table.checkout(version)
+        base = table.search().scan_in_order(True).select(["id"]).limit(100)
+        expected = base.to_arrow()["id"].to_pylist()
+        actual = base.where("value < 1000").to_arrow()["id"].to_pylist()
+        assert actual == expected
+
+
+def test_scan_in_order_rejects_with_fragments_and_keeps_fragment_ids(tmp_db):
+    pytest.importorskip("lance")
+    data = _blob_query_data()
+    table = tmp_db.create_table(
+        "scan_in_order_fragments",
+        data.slice(0, 2),
+        storage_options=LEGACY_BLOB_STORAGE_OPTIONS,
+    )
+    table.add(data.slice(2, 2))
+    table.checkout(table.version)
+
+    fragments = table.to_lance().get_fragments()
+    reversed_fragments = fragments[::-1]
+    with pytest.raises(ValueError, match="use fragment_ids"):
+        (
+            table.search()
+            .scan_in_order()
+            .select(["id", "blob"])
+            .with_fragments(reversed_fragments)
+            .to_pandas(blob_mode="descriptions", flatten=True)
+        )
+
+    # fragment_ids is already resolved from the manifest and stays ordered.
+    df_by_id = (
+        table.search()
+        .scan_in_order()
+        .select(["id", "blob"])
+        .fragment_ids([fragment.fragment_id for fragment in reversed_fragments])
+        .to_pandas(blob_mode="descriptions", flatten=True)
+    )
+    assert df_by_id["id"].tolist() == [1, 2, 3, 4]
+
+
+@pytest.mark.asyncio
+async def test_async_scan_in_order_rejects_with_fragments_and_keeps_fragment_ids(
+    tmp_db_async,
+):
+    pytest.importorskip("lance")
+    data = _blob_query_data()
+    table = await tmp_db_async.create_table(
+        "scan_in_order_fragments_async",
+        data.slice(0, 2),
+        storage_options=LEGACY_BLOB_STORAGE_OPTIONS,
+    )
+    await table.add(data.slice(2, 2))
+    await table.checkout(await table.version())
+
+    fragments = (await table.to_lance()).get_fragments()
+    reversed_fragments = fragments[::-1]
+    with pytest.raises(ValueError, match="use fragment_ids"):
+        await (
+            table.query()
+            .scan_in_order()
+            .with_fragments(fragments[::-1])
+            .select(["id", "blob"])
+            .to_pandas(blob_mode="descriptions", flatten=True)
+        )
+
+    df_by_id = await (
+        table.query()
+        .scan_in_order()
+        .fragment_ids([fragment.fragment_id for fragment in reversed_fragments])
+        .select(["id", "blob"])
+        .to_pandas(blob_mode="descriptions", flatten=True)
+    )
+    assert df_by_id["id"].tolist() == [1, 2, 3, 4]
+
+
+def test_order_by_rejects_invalid_input_early(mem_db):
+    table = mem_db.create_table("test_order_by_invalid", [{"name": "a"}])
+
+    with pytest.raises(ValueError, match="unsupported key\\(s\\)"):
+        table.search().order_by([{"column": "name", "ascending": True}])
+    with pytest.raises(ValueError, match="missing 'column_name'"):
+        table.search().order_by({"ascending": True})
+    with pytest.raises(ValueError, match="invalid direction"):
+        table.search().order_by([("name", "sideways")])
+    with pytest.raises(TypeError, match="must be a column name"):
+        table.search().order_by([42])
+
+
+@pytest.mark.asyncio
+async def test_order_by_async_accepts_dicts_and_clears(mem_db_async: AsyncConnection):
+    table = await mem_db_async.create_table(
+        "test_order_by_async_forms",
+        pa.table({"name": ["z", "b", "a", "c"]}),
+    )
+
+    rows = await (
+        table.query().order_by([{"column_name": "name", "ascending": False}]).to_arrow()
+    )
+    assert rows["name"].to_pylist() == ["z", "c", "b", "a"]
+
+    query = table.query().order_by("name")
+    assert query.to_query_object().order_by is not None
+    assert query.order_by(None).to_query_object().order_by is None
+    assert query.order_by([]).to_query_object().order_by is None
+
+    with pytest.raises(ValueError, match="unsupported key\\(s\\)"):
+        table.query().order_by([{"column": "name"}])
+
+
+def test_column_ordering_is_exported_at_top_level():
+    assert lancedb.ColumnOrdering is ColumnOrdering
+
+
+def test_order_by_hybrid_sync_is_explicitly_unsupported(table):
+    query = table.search(query_type="hybrid").vector([1.0, 2.0]).text("a")
+
+    with pytest.raises(NotImplementedError, match="order_by is not supported"):
+        query.order_by(["id"])
+
+    # Clearing is still allowed, and invalid input still fails on its own terms.
+    query.order_by(None)
+    query.order_by([])
+    with pytest.raises(ValueError, match="unsupported key\\(s\\)"):
+        query.order_by([{"column": "id"}])
 
 
 def test_query_builder(table):
@@ -1135,6 +1763,16 @@ async def test_multivector_async(multivec_table_async: AsyncTable):
         await multivec_table_async.query().nearest_to([[1, 2], [1, 2, 3]]).to_arrow()
 
 
+def test_plain_scan_limit_zero_preserves_projection_without_returning_rows(mem_db):
+    table = mem_db.create_table("plain_limit", [{"id": 1, "text": "one"}])
+    query = table.search().select(["id"])
+    empty = pa.table({"id": pa.array([], pa.int64())})
+
+    assert query.limit(0).to_arrow().equals(empty)
+    assert query.to_batches().read_all().equals(empty)
+    assert query.limit(None).to_list() == [{"id": 1}]
+
+
 def test_vector_query_with_no_limit(table):
     with pytest.raises(ValueError):
         LanceVectorQueryBuilder(table, [0, 0], "vector").limit(0).select(
@@ -1397,18 +2035,16 @@ def test_query_builder_with_different_vector_column():
     ds = mock.Mock()
     table.to_lance.return_value = ds
     builder.to_arrow()
-    table._execute_query.assert_called_once_with(
-        Query(
-            vector=query,
-            filter="b < 10",
-            limit=2,
-            distance_type="cosine",
-            columns=["b"],
-            vector_column="foo_vector",
-        ),
-        batch_size=None,
-        timeout=None,
+    expected = Query(
+        vector=query,
+        filter="b < 10",
+        limit=2,
+        distance_type="cosine",
+        columns=["b"],
+        vector_column="foo_vector",
     )
+    expected._blob_row_id_prepared = True
+    table._execute_arrow.assert_called_once_with(expected, timeout=None)
 
 
 def cosine_distance(vec1, vec2):
@@ -2002,6 +2638,66 @@ def test_query_serialization_sync(table: lancedb.table.Table):
     check_set_props(q, full_text_query=FullTextSearchQuery(columns=[], query="foo"))
 
 
+@pytest.mark.parametrize("fts", [False, True])
+def test_ordered_results_sync(tmp_db, fts):
+    table = tmp_db.create_table(
+        "search_order",
+        pa.table(
+            {
+                "id": [0, 1, 2, 3],
+                "vector": pa.array(
+                    [[3], [1], [2], [0]], type=pa.list_(pa.float32(), 1)
+                ),
+                "text": ["cat dog bird", "dog", "robin", "dog dog"],
+            }
+        ),
+    )
+    if fts:
+        table.create_index("text", config=FTS())
+        search = table.search("dog", query_type="fts")
+    else:
+        search = table.search([0.0])
+    search = search.limit(2)
+    ranked = search.to_arrow().sort_by("id")
+    assert ranked["id"].to_pylist() == [1, 3]
+    search.ordered_results(False)
+    assert search.to_query_object().ordered is False
+    assert search.to_arrow().sort_by("id").equals(ranked)
+    assert search.ordered_results(True).to_query_object().ordered is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fts", [False, True])
+async def test_ordered_results_async(table_async, fts):
+    if fts:
+        await table_async.create_index("text", config=FTS())
+        search = table_async.query().nearest_to_text("dog")
+    else:
+        search = table_async.vector_search([0.0, 0.0])
+    search = search.limit(2)
+    ranked = (await search.to_arrow()).sort_by("id")
+    assert ranked.num_rows > 0
+    search.ordered_results(False)
+    assert search.to_query_object().ordered is False
+    assert (await search.to_arrow()).sort_by("id").equals(ranked)
+    if fts:
+        search.rerank(RRFReranker())
+    else:
+        search.rerank(RRFReranker(), query_string="dog")
+    assert search.to_query_object().ordered is None
+    assert search.ordered_results(False).to_query_object().ordered is None
+
+    if fts:
+        text_query = table_async.query().nearest_to_text("dog").ordered_results(False)
+        hybrid = text_query.nearest_to([0.0, 0.0])
+    else:
+        vector_query = table_async.vector_search([0.0, 0.0]).ordered_results(False)
+        hybrid = vector_query.nearest_to_text("dog")
+    fts_leg, vector_leg, _, _ = await hybrid._create_child_queries()
+    assert fts_leg.to_query_object().ordered is None
+    assert vector_leg.to_query_object().ordered is None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("query_type", ["plain", "fts", "vector"])
 @pytest.mark.parametrize("fast_search", [False, True])
@@ -2316,6 +3012,70 @@ def test_query_schema(tmp_path):
     )
 
 
+def test_sync_query_prepares_schema_once_per_execution(tmp_path, monkeypatch):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "test",
+        pa.table(
+            {
+                "id": [1, 2, 3],
+                "text": ["quick brown fox", "lazy dog", "curious cat"],
+                "vector": pa.array(
+                    [[1, 2], [3, 4], [5, 6]],
+                    pa.list_(pa.float32(), list_size=2),
+                ),
+            }
+        ),
+    )
+    table.create_index("text", config=FTS())
+
+    calls = 0
+    original = AsyncTable._schema_sync
+
+    def counted(self):
+        nonlocal calls
+        calls += 1
+        return original(self)
+
+    monkeypatch.setattr(AsyncTable, "_schema_sync", counted)
+
+    scan = table.search().where("id = 1").select(["id"])
+    assert calls == 0
+    scan.to_arrow()
+    assert calls <= 1
+
+    calls = 0
+    fts = table.search("fox", query_type="fts")
+    assert calls == 0
+    assert [row["id"] for row in fts.select(["id"]).to_list()] == [1]
+
+    calls = 0
+    table.search([1, 2], vector_column_name="vector").limit(1).to_arrow()
+    assert calls <= 1
+
+    calls = 0
+    table.search([1, 2]).limit(1).to_arrow()
+    # At most one lookup infers the vector column, one prepares execution.
+    assert calls <= 2
+
+    calls = 0
+    table.search().where("id = 1").select(["id"]).to_batches().read_all()
+    assert calls <= 1
+
+    builder = table.search().where("id = 1")
+    before = builder.to_arrow()
+    assert "extra" not in before.column_names
+    assert "image" not in before.column_names
+
+    table.add_columns(pa.schema([pa.field("extra", pa.int64()), lancedb.blob("image")]))
+    calls = 0
+    after = builder.to_arrow()
+    assert calls <= 1
+    assert after["extra"].to_pylist() == [None]
+    assert "_lance_row_id" in str(after.schema)
+    assert "_rowid" not in after.column_names
+
+
 @pytest.mark.asyncio
 async def test_query_schema_async(tmp_path):
     db = await lancedb.connect_async(tmp_path)
@@ -2418,6 +3178,86 @@ def test_take_queries(tmp_path):
 
     # Take by row id
     assert table.take_row_ids([5, 2, 17]).to_pandas()["idx"].to_list() == [5, 2, 17]
+
+
+def test_take_offsets_preserve_order_sync(tmp_path):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("test", pa.table({"idx": range(4)}))
+    table.add(pa.table({"idx": range(4, 8)}))
+    table.delete("idx IN (1, 6)")
+    requested = [5, 0, 5, 2, 99, 4, 0]
+    expected = [7, 0, 7, 3, 5, 0]
+
+    actual = (
+        table.take_offsets(requested, preserve_order=True).select(["idx"]).to_arrow()
+    )
+    assert actual.column_names == ["idx"]
+    assert actual["idx"].to_pylist() == expected
+
+    batches = list(
+        table.take_offsets(requested, preserve_order=True)
+        .select(["idx"])
+        .to_batches(max_batch_length=1)
+    )
+    assert all(batch.num_rows <= 1 for batch in batches)
+    assert [row for batch in batches for row in batch["idx"].to_pylist()] == expected
+
+    # The default path keeps its unspecified-order behavior.
+    default = table.take_offsets(requested).select(["idx"]).to_arrow()
+    assert sorted(default["idx"].to_pylist()) == sorted(expected)
+
+    assert table.take_offsets(requested).to_query_object().preserve_order is None
+    query = (
+        table.take_offsets(requested, preserve_order=True)
+        .select(["idx"])
+        .to_query_object()
+    )
+    assert query.preserve_order is True
+    assert table._execute_query(query).read_all()["idx"].to_pylist() == expected
+
+    empty = table.take_offsets([], preserve_order=True).select(["idx"]).to_arrow()
+    assert empty.num_rows == 0
+    assert empty.column_names == ["idx"]
+
+    query.order_by = [ColumnOrdering(column_name="idx")]
+    with pytest.raises(
+        ValueError, match="preserve_order cannot be combined with an explicit order_by"
+    ):
+        table._execute_query(query)
+
+
+@pytest.mark.asyncio
+async def test_take_offsets_preserve_order_async(tmp_path):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("test", pa.table({"idx": range(4)}))
+    await table.add(pa.table({"idx": range(4, 8)}))
+    await table.delete("idx IN (1, 6)")
+    requested = [5, 0, 5, 2, 99, 4, 0]
+    expected = [7, 0, 7, 3, 5, 0]
+
+    actual = (
+        await table.take_offsets(requested, preserve_order=True)
+        .select(["idx"])
+        .to_arrow()
+    )
+    assert actual.column_names == ["idx"]
+    assert actual["idx"].to_pylist() == expected
+
+    reader = (
+        await table.take_offsets(requested, preserve_order=True)
+        .select(["idx"])
+        .to_batches(max_batch_length=1)
+    )
+    batches = [batch async for batch in reader]
+    assert all(batch.num_rows <= 1 for batch in batches)
+    assert [row for batch in batches for row in batch["idx"].to_pylist()] == expected
+
+    query = (
+        table.take_offsets(requested, preserve_order=True)
+        .select(["idx"])
+        .to_query_object()
+    )
+    assert query.preserve_order is True
 
 
 @pytest.mark.parametrize("selection", [None, [], ["idx"], {"_rowid": "100 - idx"}])
@@ -2524,6 +3364,13 @@ def test_getitems(tmp_path):
 
     offsets = random.sample(range(200), 10)
     assert table.__getitems__(offsets) == pa.table({"idx": offsets})
+
+
+def test_getitems_rejects_missing_offsets(tmp_path):
+    table = lancedb.connect(tmp_path).create_table("test", pa.table({"idx": range(3)}))
+
+    with pytest.raises(pa.ArrowIndexError, match="out of bounds"):
+        table.__getitems__([0, 99])
 
 
 @pytest.mark.asyncio
@@ -2787,3 +3634,924 @@ async def test_search_effort_invalid_async(table_async, hybrid, effort):
         query = query.nearest_to_text("dog")
     with pytest.raises(ValueError, match="search_effort must be finite and in"):
         query.search_effort(effort)
+
+
+def test_query_result_metadata(tmp_db):
+    from lancedb.exceptions import MetadataCancelled, MetadataPending
+    from lancedb.query_result import QueryMetadata, TotalHits
+
+    table = _fragment_query_table(tmp_db, "result_metadata")
+    query = table.search().where("id >= 2").limit(1)
+    with query.to_result(track_total_hits=True) as result:
+        batch = next(result.batches)
+        assert isinstance(batch, pa.RecordBatch)
+        assert batch.num_rows == 1
+        with pytest.raises(MetadataPending):
+            result.metadata()
+        assert result.finish() == QueryMetadata(TotalHits(3, "eq"))
+    assert result.metadata() == QueryMetadata(TotalHits(3, "eq"))
+
+    with query.to_result(track_total_hits=2) as result:
+        assert result.finish() == QueryMetadata(TotalHits(2, "gte"))
+
+    with query.to_result(track_total_hits=True) as result:
+        next(result.batches)
+    with pytest.raises(MetadataCancelled):
+        result.metadata()
+
+    with query.to_result() as result:
+        assert result.finish() == QueryMetadata(None)
+    assert isinstance(query.to_arrow(), pa.Table)
+    assert isinstance(query.to_list(), list)
+
+
+@pytest.mark.parametrize("cap", [0, -1, 2**64, 1.5, "1"])
+def test_query_result_invalid_cap(tmp_db, cap):
+    table = tmp_db.create_table("result_cap", [{"id": 1}])
+    with pytest.raises((TypeError, ValueError), match="track_total_hits"):
+        table.search().to_result(track_total_hits=cap)
+
+
+@pytest.mark.asyncio
+async def test_async_query_result_metadata(tmp_db_async):
+    from lancedb.exceptions import MetadataPending, UnsupportedMetadata
+    from lancedb.query_result import TotalHits
+
+    table = await tmp_db_async.create_table("result_fts", _fragment_query_data())
+    await table.create_index("text", config=FTS(with_position=False))
+    query = table.query().nearest_to_text("one two", columns="text").limit(1)
+    async with await query.to_result(track_total_hits=True) as result:
+        batches = [batch async for batch in result.batches]
+        assert sum(batch.num_rows for batch in batches) == 1
+        assert result.metadata().total_hits == TotalHits(2, "eq")
+    async with await table.query().limit(0).to_result(track_total_hits=True) as empty:
+        with pytest.raises(MetadataPending):
+            empty.metadata()
+        assert sum([batch.num_rows async for batch in empty]) == 0
+        assert empty.metadata().total_hits == TotalHits(4, "eq")
+    with pytest.raises(UnsupportedMetadata):
+        await table.query().nearest_to([0.0, 0.0]).to_result(track_total_hits=True)
+
+
+def test_query_result_sync_fts_empty_page(tmp_db):
+    from lancedb.query_result import TotalHits
+
+    table = _fragment_query_table(tmp_db, "result_fts_empty")
+    table.create_index("text", config=FTS(with_position=False))
+    query = table.search("one two", query_type="fts").limit(0)
+    assert query.to_arrow().num_rows == 2
+    with query.to_result(track_total_hits=True) as result:
+        assert sum(batch.num_rows for batch in result.batches) == 0
+        assert result.metadata().total_hits == TotalHits(2, "eq")
+
+
+def test_query_result_sync_reranked_fts_empty_page(tmp_db):
+    from lancedb.exceptions import UnsupportedMetadata
+
+    table = _fragment_query_table(tmp_db, "result_fts_empty_reranked")
+    table.create_index("text", config=FTS(with_position=False))
+    ranker = RRFReranker()
+    query = table.search("one two", query_type="fts").select(["id"]).rerank(ranker)
+    query.limit(0)
+    with mock.patch.object(ranker, "rerank_fts", wraps=ranker.rerank_fts) as rerank:
+        with query.to_result() as empty:
+            assert sum(batch.num_rows for batch in empty) == 0
+            assert empty.metadata().total_hits is None
+        rerank.assert_called_once()
+        candidates = rerank.call_args.args[1]
+        assert candidates.num_rows == 0
+        assert {"id", "_score"} <= set(candidates.column_names)
+        with pytest.raises(UnsupportedMetadata):
+            query.to_result(track_total_hits=True)
+        rerank.assert_called_once()
+
+    # The legacy FTS terminal on the same builder still treats zero as unset.
+    legacy = query.to_arrow()
+    assert sorted(legacy["id"].to_pylist()) == [1, 2]
+    assert "_relevance_score" in legacy.column_names
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_api", [False, True], ids=["sync", "async"])
+async def test_query_result_plain_scan_row_address(tmp_path, async_api):
+    from lancedb.exceptions import UnsupportedMetadata
+    from lancedb.query_result import TotalHits
+
+    data = _fragment_query_data()
+    options = {"new_table_enable_stable_row_ids": "true"}
+    if async_api:
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.create_table("rows", data.slice(0, 2), storage_options=options)
+        await table.add(data.slice(2))
+        query = table.query()
+    else:
+        db = lancedb.connect(tmp_path)
+        table = db.create_table("rows", data.slice(0, 2), storage_options=options)
+        table.add(data.slice(2))
+        query = table.search()
+    query = (
+        query.where("id >= 2")
+        .select(["id"])
+        .scan_in_order()
+        .with_row_address()
+        .offset(1)
+        .limit(1)
+    )
+    for tracking, hits in [
+        (False, None),
+        (True, TotalHits(3, "eq")),
+        (2, TotalHits(2, "gte")),
+    ]:
+        if async_api:
+            async with await query.to_result(track_total_hits=tracking) as result:
+                batches = [batch async for batch in result]
+        else:
+            with query.to_result(track_total_hits=tracking) as result:
+                batches = list(result)
+        rows = pa.Table.from_batches(batches)
+        assert rows.to_pylist() == [{"id": 3, "_rowaddr": 1 << 32}]
+        assert rows["_rowaddr"].type == pa.uint64()
+        assert result.metadata().total_hits == hits
+
+    if async_api:
+        ranked = table.query().nearest_to([0.0, 0.0]).with_row_address()
+        with pytest.raises(UnsupportedMetadata):
+            await ranked.to_result()
+    else:
+        ranked = table.search([0.0, 0.0]).with_row_address()
+        with pytest.raises(UnsupportedMetadata):
+            ranked.to_result()
+    restricted = query.fragment_ids([0])
+    with pytest.raises(UnsupportedMetadata):
+        if async_api:
+            await restricted.to_result()
+        else:
+            restricted.to_result()
+
+
+def test_query_result_off_preserves_pull_reader(tmp_db, monkeypatch):
+    from lancedb.exceptions import MetadataCancelled
+
+    table = _fragment_query_table(tmp_db, "result_pull")
+    query = table.search()
+    monkeypatch.setattr(table, "_namespace_client", object())
+    monkeypatch.setattr(table, "_pushdown_operations", {"QueryTable"})
+    monkeypatch.setattr(table, "_route_pushdown_to_rust", False)
+    polled = []
+    schema = pa.schema([("id", pa.int64())])
+
+    def batches():
+        for i in range(3):
+            polled.append(i)
+            yield pa.record_batch([[i]], schema=schema)
+
+    monkeypatch.setattr(
+        query,
+        "to_batches",
+        lambda: pa.RecordBatchReader.from_batches(schema, batches()),
+    )
+    with query.to_result() as result:
+        assert not polled
+        assert next(result.batches).column(0).to_pylist() == [0]
+    assert polled == [0]
+    with pytest.raises(MetadataCancelled):
+        result.metadata()
+
+
+@pytest.mark.parametrize("async_api", [False, True], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_query_result_cap_boundaries(tmp_path, async_api):
+    from lancedb.query_result import TotalHits
+
+    data = pa.table({"id": [1, 2, 3]})
+    if async_api:
+        db = await lancedb.connect_async(tmp_path)
+        query = (await db.create_table("rows", data)).query().limit(1)
+    else:
+        db = lancedb.connect(tmp_path)
+        query = db.create_table("rows", data).search().limit(1)
+    for cap, expected in (
+        (2, TotalHits(2, "gte")),
+        (3, TotalHits(3, "gte")),
+        (4, TotalHits(3, "eq")),
+        (2**64 - 1, TotalHits(3, "eq")),
+    ):
+        if async_api:
+            async with await query.to_result(track_total_hits=cap) as result:
+                metadata = await result.finish()
+        else:
+            with query.to_result(track_total_hits=cap) as result:
+                metadata = result.finish()
+        assert metadata.total_hits == expected
+    with pytest.raises(ValueError, match="track_total_hits"):
+        if async_api:
+            await query.to_result(track_total_hits=2**64)
+        else:
+            query.to_result(track_total_hits=2**64)
+
+
+def test_query_result_count_error_after_last_page_batch(tmp_path):
+    from lancedb.exceptions import MetadataPending
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("fallible_count", [{"id": 0}, {"id": 1}])
+    table.add([{"id": 2}, {"id": 3}])
+    query = table.search().where("id >= 0").limit(1)
+    with query.to_result(track_total_hits=True) as result:
+        assert next(result).num_rows == 1
+        with pytest.raises(MetadataPending):
+            result.metadata()
+        # The result page is complete. Simulate loss of the test table's
+        # storage before the EOF poll opens the independent count traversal.
+        dataset = tmp_path / "fallible_count.lance"
+        offline = tmp_path / "offline"
+        dataset.rename(offline)
+        try:
+            with pytest.raises(RuntimeError) as failure:
+                next(result)
+            with pytest.raises(type(failure.value)) as metadata:
+                result.metadata()
+            assert metadata.value is failure.value
+        finally:
+            offline.rename(dataset)
+
+
+@pytest.mark.asyncio
+async def test_to_pandas_non_blob_custom_to_arrow_override_still_called(
+    tmp_path, monkeypatch
+):
+    data = pa.table(
+        {
+            "id": pa.array([1, 2], type=pa.int64()),
+            "text": pa.array(["alpha one", "alpha two"], type=pa.utf8()),
+            "vector": pa.array(
+                [[1.0, 0.0], [0.0, 1.0]], type=pa.list_(pa.float32(), 2)
+            ),
+        }
+    )
+
+    sync_db = lancedb.connect(tmp_path / "sync_override")
+    sync_table = sync_db.create_table("items", data)
+    sync_table.create_index("text", config=FTS(with_position=True))
+
+    # Sync instance-monkeypatched to_arrow
+    sync_query = sync_table.search().select(["id"])
+    orig_sync_to_arrow = sync_query.to_arrow
+    sync_instance_calls = 0
+
+    def wrapped_sync_to_arrow(*args, **kwargs):
+        nonlocal sync_instance_calls
+        sync_instance_calls += 1
+        return orig_sync_to_arrow(*args, **kwargs)
+
+    monkeypatch.setattr(sync_query, "to_arrow", wrapped_sync_to_arrow)
+    assert sorted(sync_query.to_pandas()["id"].tolist()) == [1, 2]
+    assert sync_instance_calls == 1
+    assert sorted(sync_query.to_pandas(blob_mode="descriptions")["id"].tolist()) == [
+        1,
+        2,
+    ]
+    assert sync_instance_calls == 2
+
+    # Sync subclass overriding to_arrow(self, *, timeout=None) without blob_mode
+    sync_subclass_calls = 0
+
+    class CustomSyncQuery(LanceEmptyQueryBuilder):
+        def to_arrow(self, *, timeout=None):
+            nonlocal sync_subclass_calls
+            sync_subclass_calls += 1
+            return super().to_arrow(timeout=timeout)
+
+    custom_sync = CustomSyncQuery(sync_table).select(["id"])
+    assert sorted(custom_sync.to_pandas()["id"].tolist()) == [1, 2]
+    assert sync_subclass_calls == 1
+    assert sorted(custom_sync.to_pandas(blob_mode="descriptions")["id"].tolist()) == [
+        1,
+        2,
+    ]
+    assert sync_subclass_calls == 2
+
+    # Async setup
+    async_db = await lancedb.connect_async(tmp_path / "async_override")
+    async_table = await async_db.create_table("items", data)
+    await async_table.create_index("text", config=FTS(with_position=True))
+
+    # Async instance-monkeypatched to_arrow
+    async_query = async_table.query().select(["id"])
+    orig_async_to_arrow = async_query.to_arrow
+    async_instance_calls = 0
+
+    async def wrapped_async_to_arrow(*args, **kwargs):
+        nonlocal async_instance_calls
+        async_instance_calls += 1
+        return await orig_async_to_arrow(*args, **kwargs)
+
+    monkeypatch.setattr(async_query, "to_arrow", wrapped_async_to_arrow)
+    assert sorted((await async_query.to_pandas())["id"].tolist()) == [1, 2]
+    assert async_instance_calls == 1
+    assert sorted(
+        (await async_query.to_pandas(blob_mode="descriptions"))["id"].tolist()
+    ) == [1, 2]
+    assert async_instance_calls == 2
+
+    # Async class-monkeypatched AsyncQuery.to_arrow
+    class_calls = 0
+    orig_cls_to_arrow = AsyncQuery.to_arrow
+
+    async def wrapped_cls_to_arrow(self, *args, **kwargs):
+        nonlocal class_calls
+        class_calls += 1
+        return await orig_cls_to_arrow(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(AsyncQuery, "to_arrow", wrapped_cls_to_arrow)
+        assert sorted(
+            (await async_table.query().select(["id"]).to_pandas())["id"].tolist()
+        ) == [1, 2]
+        assert class_calls == 1
+        assert sorted(
+            (
+                await async_table.query()
+                .select(["id"])
+                .to_pandas(blob_mode="descriptions")
+            )["id"].tolist()
+        ) == [1, 2]
+        assert class_calls == 2
+
+    # Async subclass overriding async def to_arrow(self, timeout=None) without blob_mode
+    async_subclass_calls = 0
+
+    class CustomAsyncQuery(AsyncQuery):
+        async def to_arrow(self, timeout=None):
+            nonlocal async_subclass_calls
+            async_subclass_calls += 1
+            return await super().to_arrow(timeout=timeout)
+
+    custom_async = CustomAsyncQuery(async_table._inner.query(), async_table).select(
+        ["id"]
+    )
+    assert sorted((await custom_async.to_pandas())["id"].tolist()) == [1, 2]
+    assert async_subclass_calls == 1
+    assert sorted(
+        (await custom_async.to_pandas(blob_mode="descriptions"))["id"].tolist()
+    ) == [1, 2]
+    assert async_subclass_calls == 2
+
+    # Hybrid child-leg monkeypatch parity (sync and async)
+    with monkeypatch.context() as mp:
+        sync_legs = []
+        orig_sync_fts = LanceFtsQueryBuilder.to_arrow
+        orig_sync_vec = LanceVectorQueryBuilder.to_arrow
+
+        def counted_sync_fts(self, *args, **kwargs):
+            sync_legs.append("fts")
+            return orig_sync_fts(self, *args, **kwargs)
+
+        def counted_sync_vec(self, *args, **kwargs):
+            sync_legs.append("vec")
+            return orig_sync_vec(self, *args, **kwargs)
+
+        mp.setattr(LanceFtsQueryBuilder, "to_arrow", counted_sync_fts)
+        mp.setattr(LanceVectorQueryBuilder, "to_arrow", counted_sync_vec)
+
+        sync_hybrid = (
+            sync_table.search(query_type="hybrid")
+            .vector([1.0, 0.0])
+            .text("alpha")
+            .limit(2)
+        )
+        assert len(sync_hybrid.to_pandas()) == 2
+        assert sorted(sync_legs) == ["fts", "vec"]
+        sync_legs.clear()
+        assert sync_hybrid.to_arrow().num_rows == 2
+        assert sorted(sync_legs) == ["fts", "vec"]
+
+    with monkeypatch.context() as mp:
+        async_legs = []
+        orig_async_fts = AsyncFTSQuery.to_arrow
+        orig_async_vec = AsyncVectorQuery.to_arrow
+
+        async def counted_async_fts(self, *args, **kwargs):
+            async_legs.append("fts")
+            return await orig_async_fts(self, *args, **kwargs)
+
+        async def counted_async_vec(self, *args, **kwargs):
+            async_legs.append("vec")
+            return await orig_async_vec(self, *args, **kwargs)
+
+        mp.setattr(AsyncFTSQuery, "to_arrow", counted_async_fts)
+        mp.setattr(AsyncVectorQuery, "to_arrow", counted_async_vec)
+
+        async_hybrid = (
+            async_table.vector_search([1.0, 0.0]).nearest_to_text("alpha").limit(2)
+        )
+        assert len(await async_hybrid.to_pandas()) == 2
+        assert sorted(async_legs) == ["fts", "vec"]
+        async_legs.clear()
+        assert (await async_hybrid.to_arrow()).num_rows == 2
+        assert sorted(async_legs) == ["fts", "vec"]
+
+    # Unbound AsyncQueryBase (table=None) conservatively falls back to output_schema()
+    unbound = AsyncQuery(async_table._inner.query(), table=None)
+    orig_unbound_output_schema = unbound.output_schema
+    unbound_output_schema_calls = 0
+
+    async def counted_unbound_output_schema():
+        nonlocal unbound_output_schema_calls
+        unbound_output_schema_calls += 1
+        return await orig_unbound_output_schema()
+
+    monkeypatch.setattr(unbound, "output_schema", counted_unbound_output_schema)
+    unbound_df = await unbound.to_pandas()
+    assert sorted(unbound_df["id"].tolist()) == [1, 2]
+    assert unbound_output_schema_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_to_pandas_non_blob_subquery_skips_output_schema(tmp_path, monkeypatch):
+    items_data = pa.table(
+        {
+            "id": pa.array([1, 2, 3], type=pa.int64()),
+            "text": pa.array(["alpha one", "alpha two", "alpha three"], type=pa.utf8()),
+            "vector": pa.array(
+                [[1.0, 0.0], [0.5, 0.5], [0.0, 1.0]], type=pa.list_(pa.float32(), 2)
+            ),
+        }
+    )
+    other_data = pa.table({"id": pa.array([2, 3], type=pa.int64())})
+    filter_sql = "id IN (SELECT id FROM other)"
+
+    def fail_output_schema(*_args, **_kwargs):
+        raise AssertionError("output_schema must not be called on non-blob to_pandas")
+
+    async def fail_async_output_schema(*_args, **_kwargs):
+        raise AssertionError(
+            "async output_schema must not be called on non-blob to_pandas"
+        )
+
+    # Sync
+    sync_db = lancedb.connect(tmp_path / "sync_subquery")
+    sync_table = sync_db.create_table("items", items_data)
+    sync_table.create_index("text", config=FTS(with_position=True))
+    sync_db.create_table("other", other_data)
+
+    monkeypatch.setattr(sync_table, "_output_schema", fail_output_schema)
+
+    sync_queries = [
+        sync_table.search().where(filter_sql).select(["id"]),
+        sync_table.search([1.0, 0.0]).where(filter_sql).select(["id"]).limit(2),
+        sync_table.search("alpha", query_type="fts")
+        .where(filter_sql)
+        .select(["id"])
+        .limit(2),
+        sync_table.search(query_type="hybrid")
+        .vector([1.0, 0.0])
+        .text("alpha")
+        .where(filter_sql)
+        .select(["id"])
+        .limit(2),
+    ]
+    for query in sync_queries:
+        expected = sorted(query.to_arrow()["id"].to_pylist())
+        actual = sorted(query.to_pandas()["id"].tolist())
+        assert expected == [2, 3]
+        assert actual == expected
+
+    # Async
+    async_db = await lancedb.connect_async(tmp_path / "async_subquery")
+    async_table = await async_db.create_table("items", items_data)
+    await async_table.create_index("text", config=FTS(with_position=True))
+    await async_db.create_table("other", other_data)
+
+    monkeypatch.setattr(AsyncQueryBase, "output_schema", fail_async_output_schema)
+
+    async_queries = [
+        async_table.query().where(filter_sql).select(["id"]),
+        async_table.vector_search([1.0, 0.0]).where(filter_sql).select(["id"]).limit(2),
+        (await async_table.search("alpha", query_type="fts"))
+        .where(filter_sql)
+        .select(["id"])
+        .limit(2),
+        async_table.vector_search([1.0, 0.0])
+        .nearest_to_text("alpha")
+        .where(filter_sql)
+        .select(["id"])
+        .limit(2),
+    ]
+    for query in async_queries:
+        expected = sorted((await query.to_arrow())["id"].to_pylist())
+        actual = sorted((await query.to_pandas())["id"].tolist())
+        assert expected == [2, 3]
+        assert actual == expected
+
+
+@pytest.mark.asyncio
+async def test_blob_to_pandas_does_not_add_extra_schema_fetches(
+    tmp_db, tmp_db_async, monkeypatch
+):
+    pytest.importorskip("lance")
+
+    v1_sync = tmp_db.create_table(
+        "blob_v1_sync",
+        _blob_query_data(),
+        storage_options=LEGACY_BLOB_STORAGE_OPTIONS,
+    )
+    v1_async = await tmp_db_async.create_table(
+        "blob_v1_async",
+        _blob_query_data(),
+        storage_options=LEGACY_BLOB_STORAGE_OPTIONS,
+    )
+
+    v2_schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("vector", pa.list_(pa.float32(), list_size=2)),
+            lancedb.blob("image"),
+        ]
+    )
+    v2_rows = [
+        {"id": 1, "vector": [1.0, 0.0], "image": b"one"},
+        {"id": 2, "vector": [0.0, 1.0], "image": b"two"},
+    ]
+    v2_sync = tmp_db.create_table("blob_v2_sync", schema=v2_schema)
+    v2_sync.add(v2_rows)
+    v2_async = await tmp_db_async.create_table("blob_v2_async", schema=v2_schema)
+    await v2_async.add(v2_rows)
+
+    mem_sync_db = lancedb.connect("memory:///")
+    v2_mem_sync = mem_sync_db.create_table("blob_v2_mem_sync", schema=v2_schema)
+    v2_mem_sync.add(v2_rows)
+    mem_async_db = await lancedb.connect_async("memory:///")
+    v2_mem_async = await mem_async_db.create_table(
+        "blob_v2_mem_async", schema=v2_schema
+    )
+    await v2_mem_async.add(v2_rows)
+
+    schema_calls = 0
+    validated_blob_sources_calls = 0
+    blob_output_schema_calls = 0
+
+    orig_schema_sync = AsyncTable._schema_sync
+    orig_schema_async = AsyncTable.schema
+    orig_validated_blob_sources = AsyncQueryBase._validated_blob_sources
+    orig_blob_output_schema = AsyncQueryBase._blob_output_schema
+
+    def counted_schema_sync(self):
+        nonlocal schema_calls
+        schema_calls += 1
+        return orig_schema_sync(self)
+
+    async def counted_schema_async(self):
+        nonlocal schema_calls
+        schema_calls += 1
+        return await orig_schema_async(self)
+
+    async def counted_validated_blob_sources(self, *args, **kwargs):
+        nonlocal validated_blob_sources_calls
+        validated_blob_sources_calls += 1
+        return await orig_validated_blob_sources(self, *args, **kwargs)
+
+    async def counted_blob_output_schema(self):
+        nonlocal blob_output_schema_calls
+        blob_output_schema_calls += 1
+        return await orig_blob_output_schema(self)
+
+    monkeypatch.setattr(AsyncTable, "_schema_sync", counted_schema_sync)
+    monkeypatch.setattr(AsyncTable, "schema", counted_schema_async)
+    monkeypatch.setattr(
+        AsyncQueryBase, "_validated_blob_sources", counted_validated_blob_sources
+    )
+    monkeypatch.setattr(
+        AsyncQueryBase, "_blob_output_schema", counted_blob_output_schema
+    )
+
+    # 1. Plain-scan blob v1 and v2 to_pandas (sync & async, all modes): 1 schema fetch
+    for blob_mode in ("lazy", "descriptions", "bytes"):
+        schema_calls = 0
+        df = (
+            v1_sync.search()
+            .where("id = 1")
+            .select(["id", "blob"])
+            .to_pandas(blob_mode=blob_mode)
+        )
+        assert df["id"].tolist() == [1]
+        assert schema_calls == 1
+
+        schema_calls = 0
+        df = (
+            await v1_async.query()
+            .where("id = 1")
+            .select(["id", "blob"])
+            .to_pandas(blob_mode=blob_mode)
+        )
+        assert df["id"].tolist() == [1]
+        assert schema_calls == 1
+
+        schema_calls = 0
+        df = (
+            v2_sync.search()
+            .where("id = 1")
+            .select(["id", "image"])
+            .to_pandas(blob_mode=blob_mode)
+        )
+        assert df["id"].tolist() == [1]
+        assert schema_calls == 1
+
+        schema_calls = 0
+        df = (
+            await v2_async.query()
+            .where("id = 1")
+            .select(["id", "image"])
+            .to_pandas(blob_mode=blob_mode)
+        )
+        assert df["id"].tolist() == [1]
+        assert schema_calls == 1
+
+    # 2. Non-plain-scan / memory:// / flatten=True default blob_mode="lazy"
+    #    blob v2 to_pandas: 1 schema fetch (sync & async), and async calls
+    #    _validated_blob_sources 1 time.
+    sync_v2_fallbacks = [
+        lambda: v2_sync.search([1.0, 0.0], vector_column_name="vector")
+        .select(["id", "image"])
+        .limit(1)
+        .to_pandas(),
+        lambda: v2_sync.take_offsets([0]).select(["id", "image"]).to_pandas(),
+        lambda: v2_sync.search()
+        .where("id = 1")
+        .select(["id", "image"])
+        .to_pandas(flatten=True),
+        lambda: v2_mem_sync.search()
+        .where("id = 1")
+        .select(["id", "image"])
+        .to_pandas(),
+    ]
+    for run in sync_v2_fallbacks:
+        schema_calls = 0
+        df = run()
+        assert len(df) == 1
+        assert schema_calls == 1
+
+    async_v2_fallbacks = [
+        lambda: v2_async.vector_search([1.0, 0.0])
+        .select(["id", "image"])
+        .limit(1)
+        .to_pandas(),
+        lambda: v2_async.take_offsets([0]).select(["id", "image"]).to_pandas(),
+        lambda: v2_async.query()
+        .where("id = 1")
+        .select(["id", "image"])
+        .to_pandas(flatten=True),
+        lambda: v2_mem_async.query()
+        .where("id = 1")
+        .select(["id", "image"])
+        .to_pandas(),
+    ]
+    for run in async_v2_fallbacks:
+        schema_calls = 0
+        validated_blob_sources_calls = 0
+        df = await run()
+        assert len(df) == 1
+        assert schema_calls == 1
+        assert validated_blob_sources_calls == 1
+
+    # 3. Async non-plain-scan blob to_arrow / to_pandas (blob_mode="bytes")
+    #    calls _blob_output_schema == 1 time (not twice).
+    schema_calls = 0
+    blob_output_schema_calls = 0
+    tbl = (
+        await v2_async.vector_search([1.0, 0.0])
+        .select(["id", "image"])
+        .limit(1)
+        .to_arrow(blob_mode="bytes")
+    )
+    assert tbl["image"].to_pylist() == [b"one"]
+    assert schema_calls == 1
+    assert blob_output_schema_calls == 1
+
+    schema_calls = 0
+    blob_output_schema_calls = 0
+    df = (
+        await v2_async.vector_search([1.0, 0.0])
+        .select(["id", "image"])
+        .limit(1)
+        .to_pandas(blob_mode="bytes")
+    )
+    assert df["image"].tolist() == [b"one"]
+    assert schema_calls == 1
+    assert blob_output_schema_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_async_to_batches_override_preserved_on_non_blob_table(
+    tmp_path, monkeypatch
+):
+    db = await lancedb.connect_async(tmp_path / "to_batches_override")
+    table = await db.create_table("items", data=[{"id": 1}, {"id": 2}])
+
+    def _filter_id_one(reader: AsyncRecordBatchReader) -> AsyncRecordBatchReader:
+        async def filtered_batches():
+            async for batch in reader:
+                filtered = batch.filter(pc.equal(batch["id"], 1))
+                if filtered.num_rows > 0:
+                    yield filtered
+
+        return AsyncRecordBatchReader._from_batches(reader.schema, filtered_batches())
+
+    class FilteringAsyncQuery(AsyncQuery):
+        async def to_batches(
+            self,
+            *,
+            max_batch_length=None,
+            timeout=None,
+            blob_mode="lazy",
+        ):
+            reader = await super().to_batches(
+                max_batch_length=max_batch_length,
+                timeout=timeout,
+                blob_mode=blob_mode,
+            )
+            return _filter_id_one(reader)
+
+    query = FilteringAsyncQuery(table._inner.query(), table)
+    assert (await query.to_arrow(blob_mode="descriptions"))["id"].to_pylist() == [1]
+    assert (await query.to_arrow(blob_mode="bytes"))["id"].to_pylist() == [1]
+    assert (await query.to_pandas())["id"].tolist() == [1]
+    assert (await query.to_pandas(blob_mode="descriptions"))["id"].tolist() == [1]
+    assert (await query.to_pandas(blob_mode="bytes"))["id"].tolist() == [1]
+    assert sorted((await query.to_arrow())["id"].to_pylist()) == [1, 2]
+
+    instance_query = table.query()
+    orig_instance_to_batches = instance_query.to_batches
+
+    async def instance_to_batches(
+        *, max_batch_length=None, timeout=None, blob_mode="lazy"
+    ):
+        reader = await orig_instance_to_batches(
+            max_batch_length=max_batch_length,
+            timeout=timeout,
+            blob_mode=blob_mode,
+        )
+        return _filter_id_one(reader)
+
+    monkeypatch.setattr(instance_query, "to_batches", instance_to_batches)
+    assert (await instance_query.to_arrow(blob_mode="descriptions"))[
+        "id"
+    ].to_pylist() == [1]
+    assert (await instance_query.to_pandas())["id"].tolist() == [1]
+
+    orig_class_to_batches = AsyncQuery.to_batches
+
+    async def class_to_batches(
+        self, *, max_batch_length=None, timeout=None, blob_mode="lazy"
+    ):
+        reader = await orig_class_to_batches(
+            self,
+            max_batch_length=max_batch_length,
+            timeout=timeout,
+            blob_mode=blob_mode,
+        )
+        return _filter_id_one(reader)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(AsyncQuery, "to_batches", class_to_batches)
+        assert (await table.query().to_arrow(blob_mode="descriptions"))[
+            "id"
+        ].to_pylist() == [1]
+        assert (await table.query().to_pandas())["id"].tolist() == [1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "blob_metadata",
+    [
+        {"lance-encoding:blob": "true"},
+        {"ARROW:extension:name": "lance.blob.v2"},
+    ],
+)
+async def test_reranker_synthesized_blob_column_validated_in_to_pandas(
+    tmp_path, blob_metadata
+):
+    blob_struct_type = pa.struct([("position", pa.uint64())])
+    blob_field = pa.field("external_image", blob_struct_type, metadata=blob_metadata)
+
+    class BlobSynthesizingReranker(Reranker):
+        def rerank_fts(self, query: str, fts_results: pa.Table) -> pa.Table:
+            n = len(fts_results)
+            return fts_results.append_column(
+                "_relevance_score", pa.array([1.0] * n, type=pa.float32())
+            ).append_column(
+                blob_field,
+                pa.array([{"position": 1}] * n, type=blob_struct_type),
+            )
+
+        def rerank_hybrid(
+            self,
+            query: str,
+            vector_results: pa.Table,
+            fts_results: pa.Table,
+        ) -> pa.Table:
+            return fts_results
+
+    reranker = BlobSynthesizingReranker()
+    rows = [{"id": 1, "text": "alpha"}, {"id": 2, "text": "beta"}]
+
+    sync_db = lancedb.connect(tmp_path / "sync_rerank_blob")
+    sync_table = sync_db.create_table("docs", data=rows)
+    sync_table.create_index("text", config=FTS(with_position=True))
+
+    async_db = await lancedb.connect_async(tmp_path / "async_rerank_blob")
+    async_table = await async_db.create_table("docs", data=rows)
+    await async_table.create_index("text", config=FTS(with_position=True))
+
+    async_fts_query = (await async_table.search("alpha", query_type="fts")).rerank(
+        reranker
+    )
+    with pytest.raises(
+        ValueError, match="could not match result columns.*external_image"
+    ):
+        await async_fts_query.to_pandas(blob_mode="bytes")
+    with pytest.raises(
+        ValueError, match="could not match result columns.*external_image"
+    ):
+        await async_fts_query.to_arrow(blob_mode="bytes")
+    with pytest.raises(RuntimeError, match="no fetchable blob v2 source"):
+        await async_fts_query.to_pandas()
+    async_desc_df = await async_fts_query.to_pandas(blob_mode="descriptions")
+    assert async_desc_df["external_image"].tolist() == [{"position": 1}]
+
+    sync_fts_query = sync_table.search("alpha", query_type="fts").rerank(reranker)
+    with pytest.raises(
+        ValueError, match="could not match result columns.*external_image"
+    ):
+        sync_fts_query.to_pandas(blob_mode="bytes")
+    with pytest.raises(
+        ValueError, match="could not match result columns.*external_image"
+    ):
+        sync_fts_query.to_list(blob_mode="bytes")
+    with pytest.raises(
+        ValueError, match="could not match result columns.*external_image"
+    ):
+        sync_fts_query.to_arrow(blob_mode="bytes")
+    with pytest.raises(RuntimeError, match="no fetchable blob v2 source"):
+        sync_fts_query.to_pandas()
+    sync_desc_df = sync_fts_query.to_pandas(blob_mode="descriptions")
+    assert sync_desc_df["external_image"].tolist() == [{"position": 1}]
+
+    assert list(sync_table.search().select(["id", "_rowid"]).to_pandas().columns) == [
+        "id",
+        "_rowid",
+    ]
+    assert list(
+        sync_table.search()
+        .select(["id", "_rowid"])
+        .to_pandas(blob_mode="bytes")
+        .columns
+    ) == ["id", "_rowid"]
+    assert list(
+        (await async_table.query().select(["id", "_rowid"]).to_pandas()).columns
+    ) == ["id", "_rowid"]
+    assert list(
+        (
+            await async_table.query()
+            .select(["id", "_rowid"])
+            .to_pandas(blob_mode="bytes")
+        ).columns
+    ) == ["id", "_rowid"]
+
+    synthesized_tbl = pa.Table.from_arrays(
+        [
+            pa.array([1], type=pa.int64()),
+            pa.array([{"position": 1}], type=blob_struct_type),
+        ],
+        schema=pa.schema([pa.field("id", pa.int64()), blob_field]),
+    )
+
+    class LegacyAsyncToArrowQuery(AsyncQuery):
+        async def to_arrow(self, timeout=None):
+            return synthesized_tbl
+
+    custom_async = LegacyAsyncToArrowQuery(async_table._inner.query(), async_table)
+    with pytest.raises(ValueError, match="external_image"):
+        await custom_async.to_pandas(blob_mode="bytes")
+
+    class LegacySyncToArrowQuery(LanceEmptyQueryBuilder):
+        def to_arrow(self, *, timeout=None):
+            return synthesized_tbl
+
+    custom_sync = LegacySyncToArrowQuery(sync_table)
+    with pytest.raises(ValueError, match="external_image"):
+        custom_sync.to_pandas(blob_mode="bytes")
+    with pytest.raises(ValueError, match="external_image"):
+        custom_sync.to_list(blob_mode="bytes")
+
+    recorded_modes: list[str] = []
+
+    class KeywordOnlyBlobModeAsyncQuery(AsyncQuery):
+        async def to_arrow(self, timeout=None, *, blob_mode="lazy"):
+            recorded_modes.append(blob_mode)
+            return await super().to_arrow(timeout=timeout, blob_mode=blob_mode)
+
+    kw_async = KeywordOnlyBlobModeAsyncQuery(async_table._inner.query(), async_table)
+    await kw_async.to_pandas()
+    await kw_async.to_pandas(blob_mode="bytes")
+    assert recorded_modes == ["descriptions", "bytes"]

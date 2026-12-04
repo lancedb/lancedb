@@ -9,6 +9,8 @@ availability:
   enterprise: available
 ---
 
+import { PyGroupedTrainingTakes } from '/snippets/curation_sampling.mdx';
+
 Selective sampling fetches specific, already-known rows -- by row ID, row
 address or offset -- rather than drawing a random fraction of the table.
 Use it to re-fetch rows a previous query identified, resume from a saved
@@ -35,6 +37,9 @@ rows = tbl.take_row_ids([1001, 1002, 1005]).to_arrow()
 
 # By offset -- the full range is always [0, len(tbl))
 rows = tbl.take_offsets([0, 1, 2]).to_arrow()
+
+# By offset in input order; missing offsets are omitted
+rows = tbl.take_offsets([2, 0, 2], preserve_order=True).to_arrow()
 ```
 
 ```typescript TypeScript icon="square-js"
@@ -53,11 +58,24 @@ let rows_by_id = tbl.take_row_ids(vec![1001, 1002, 1005]).execute().await?;
 
 // By offset -- the full range is always [0, tbl.count_rows().await?)
 let rows_by_offset = tbl.take_offsets(vec![0, 1, 2]).execute().await?;
+
+// By offset in input order; missing offsets are omitted
+let rows_by_offset_in_order = tbl
+    .take_offsets(vec![2, 0, 2])
+    .preserve_order()
+    .execute()
+    .await?;
 ```
 </CodeGroup>
 
 Both methods return a query builder; call `.to_arrow()`, `.to_list()` or
 similar to execute it.
+
+To include physical row addresses in a LanceDB Embedded Python scan, call
+`tbl.search().with_row_address().to_arrow()`. The async builder supports the
+same option with `await tbl.query().with_row_address().to_arrow()`. The
+`_rowaddr` column is omitted by default. On RTE tables, add `.use_rte(False)`
+to read only the base table and return its physical row addresses.
 
 <Note>
 The guarantees for row IDs below apply to SDK releases containing
@@ -74,19 +92,26 @@ sampling with replacement. In Rust, an explicit nonempty
 `QueryBase::order_by` list overrides the requested order; limits and offsets
 apply after restoring repeated rows.
 
-`take_offsets` also preserves repeated offsets, but does not guarantee
-input order. It tracks `_rowoffset` internally to restore repeated rows
-and drops that column from the output unless you explicitly `select` it.
-Add `_rowoffset` to your selection when you need to align a `take_offsets`
-result with the input offsets.
+`take_offsets` preserves repeated offsets. By default, it does not guarantee
+input order and returns found rows as they arrive. Python sync and async
+builders accept `preserve_order=True`, and Rust accepts `.preserve_order()`,
+to return found rows in input order, including repeated offsets. Missing
+non-negative offsets are omitted; negative offsets are rejected and are not
+Python-style relative indices. The default unordered path remains the
+existing incremental behavior.
+
+The method tracks `_rowoffset` internally to restore repeated rows and drops
+that column from the output unless you explicitly `select` it. Add
+`_rowoffset` to your selection when you need to align a `take_offsets` result
+with the input offsets.
 
 <Note>
-Ordered takes by row ID collect all matching batches, combine them into one
-batch and reorder the rows before returning output batches. Even
-`to_batches(max_batch_length=1)` only limits the returned batch size; it
-does not bound working memory. For large requests or rows with large
-column values, split the input IDs into smaller requests and use
-`.select(...)` to fetch only the columns you need.
+Ordered takes by row ID, and ordered offset takes with `preserve_order=True`,
+collect all matching batches, combine them into one batch and reorder the rows
+before returning output batches. Even `to_batches(max_batch_length=1)` only
+limits the returned batch size; it does not bound working memory. For large
+requests or rows with large column values, split the input IDs or offsets into
+smaller requests and use `.select(...)` to fetch only the columns you need.
 </Note>
 
 Offsets are mostly useful for sampling: the valid range is always
@@ -95,6 +120,30 @@ reading the table first. Row IDs require you to already have them, from an
 earlier query's `_rowid` column -- but unlike offsets, a row ID keeps
 addressing the same logical row even after compaction, as long as the
 table has stable row IDs enabled.
+
+### Group training batches {#group-training-batches}
+
+If your Python training sampler produces batches of offsets, combine several
+batches into one `take_offsets` call to reduce LanceDB Enterprise requests.
+Use a dedicated table handle and the version your sampler used to generate the
+offsets. Keep that version checked out for the entire read.
+
+With 256 offsets per training batch, the example reads up to four batches per
+call. It rejects groups larger than 1,024 offsets. Larger groups use fewer
+requests and increase the memory the SDK needs to buffer and reorder results.
+Select only the columns your model needs and size each group for the width of
+those columns.
+
+<CodeBlock filename="Python" language="python" icon="python">
+{PyGroupedTrainingTakes}
+</CodeBlock>
+
+Call `take_training_batches(table, version, offset_batches, ['image', 'label'])`
+with your sampler's batches and the columns you need. The function yields one
+Arrow table per original training batch, with repeats at their original
+positions. A missing offset shortens the result and raises `ValueError` before
+the function yields any batch from that group. Apply the same length check
+when grouping inputs to `take_row_ids`, which omits missing or deleted IDs.
 
 ## From SQL {#sql}
 
