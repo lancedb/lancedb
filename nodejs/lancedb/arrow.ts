@@ -28,6 +28,7 @@ import {
   RecordBatchStreamWriter,
   Schema,
   Struct,
+  TimeUnit,
   Timestamp,
   Type,
   Utf8,
@@ -376,6 +377,7 @@ export class MakeArrowTableOptions {
  *  - bigint => Int64
  *  - String => Utf8
  *  - Buffer => Binary
+ *  - Date => Timestamp (millisecond)
  *  - Record<String, any> => Struct
  *  - Array<any> => List
  * @example
@@ -845,6 +847,115 @@ function makeListVector(lists: unknown[][]): Vector<unknown> {
   return listBuilder.finish().toVector();
 }
 
+/** True for Timestamp(ms) and for a list, at any depth, of Timestamp(ms). */
+function holdsMillisecondTimestamps(type: DataType): boolean {
+  if (DataType.isTimestamp(type)) {
+    return type.unit === TimeUnit.MILLISECOND;
+  }
+  return isList(type) && holdsMillisecondTimestamps(type.children[0].type);
+}
+
+/**
+ * Build a Timestamp(ms) vector by writing the 64-bit values directly.
+ *
+ * Arrow 15 rounds the high 32 bits of a negative timestamp toward zero, so a
+ * date before 1970 comes back 2^32 ms (about 49.7 days) late.  The bytes
+ * written here are the same in every supported Arrow version.
+ *
+ * Returns undefined when a value is not a Date, an integer or a bigint, so
+ * the caller can leave those inputs to Arrow as before.
+ */
+function makeSignedTimestampVector(
+  values: unknown[],
+  type: DataType,
+): Vector | undefined {
+  const millis = new BigInt64Array(values.length);
+  const validity: boolean[] = [];
+  for (const [i, value] of values.entries()) {
+    if (value === null || value === undefined) {
+      validity.push(false);
+      continue;
+    }
+    if (value instanceof Date) {
+      const time = value.getTime();
+      if (Number.isNaN(time)) {
+        // Arrow 15 would store 1970-01-01; newer versions throw a BigInt
+        // conversion error that does not name the cause.
+        throw new Error("Cannot store an Invalid Date in a timestamp column");
+      }
+      millis[i] = BigInt(time);
+    } else if (typeof value === "bigint") {
+      millis[i] = value;
+    } else if (typeof value === "number" && Number.isInteger(value)) {
+      millis[i] = BigInt(value);
+    } else {
+      return undefined;
+    }
+    validity.push(true);
+  }
+  const nullCount = validity.filter((valid) => !valid).length;
+  return arrowMakeVector(
+    makeData({
+      type: type as Timestamp,
+      length: values.length,
+      nullCount,
+      nullBitmap: nullCount > 0 ? arrowUtil.packBools(validity) : undefined,
+      // Arrow 15 and 16 type this buffer as Int32Array; same bytes.
+      data: millis as unknown as Timestamp["TArray"],
+    }),
+  );
+}
+
+/**
+ * Build a list of Timestamp(ms) so its items go through
+ * `makeSignedTimestampVector`; Arrow's own list builder would skip it.
+ *
+ * Returns undefined when a list is neither an array nor a typed array, so
+ * the caller can leave those inputs to Arrow as before.
+ */
+function makeTimestampListVector(
+  values: unknown[],
+  type: List,
+): Vector | undefined {
+  const childField = type.children[0];
+  const flattened: unknown[] = [];
+  const validity: boolean[] = [];
+  const offsets: number[] = [0];
+  for (const value of values) {
+    if (value === null || value === undefined) {
+      validity.push(false);
+    } else if (Array.isArray(value)) {
+      validity.push(true);
+      for (const item of value) flattened.push(item);
+    } else if (ArrayBuffer.isView(value) && !(value instanceof DataView)) {
+      validity.push(true);
+      for (const item of value as unknown as Iterable<unknown>) {
+        flattened.push(item);
+      }
+    } else {
+      return undefined;
+    }
+    offsets.push(flattened.length);
+  }
+  const child = makeVector(
+    flattened,
+    childField.type,
+    undefined,
+    childField.nullable,
+  );
+  const nullCount = validity.filter((valid) => !valid).length;
+  return arrowMakeVector(
+    makeData({
+      type,
+      length: values.length,
+      nullCount,
+      nullBitmap: nullCount > 0 ? arrowUtil.packBools(validity) : undefined,
+      valueOffsets: Int32Array.from(offsets),
+      child: child.data[0],
+    }),
+  );
+}
+
 /** Helper function to convert an Array of JS values to an Arrow Vector */
 function makeVector(
   values: unknown[],
@@ -871,6 +982,15 @@ function makeVector(
           nullBitmap,
         });
         return arrowMakeVector(data);
+      }
+    }
+
+    if (holdsMillisecondTimestamps(type)) {
+      const vector = isList(type)
+        ? makeTimestampListVector(values, type)
+        : makeSignedTimestampVector(values, type);
+      if (vector !== undefined) {
+        return vector;
       }
     }
 
@@ -948,7 +1068,9 @@ async function applyEmbeddingsFromMetadata(
   schema: Schema,
 ): Promise<ArrowTable> {
   const registry = getRegistry();
-  const functions = await registry.parseFunctions(schema.metadata);
+  const functions = parseEmbeddingMetadata(
+    schema.metadata.get("embedding_functions")!,
+  );
 
   const columns = Object.fromEntries(
     table.schema.fields.map((field) => [
@@ -957,41 +1079,35 @@ async function applyEmbeddingsFromMetadata(
     ]),
   );
 
-  for (const functionEntry of functions.values()) {
-    const sourceColumn = columns[functionEntry.sourceColumn];
-    const destColumn = functionEntry.vectorColumn;
-    if (sourceColumn === undefined) {
+  for (const { name, model, sourceColumn, vectorColumn } of functions) {
+    const existingColumn = columns[vectorColumn];
+    if (
+      table.numRows === 0 ||
+      (existingColumn && existingColumn.nullCount !== existingColumn.length)
+    ) {
+      continue;
+    }
+
+    const source = columns[sourceColumn];
+    if (source === undefined) {
       throw new Error(
-        `Cannot apply embedding function because the source column '${functionEntry.sourceColumn}' was not present in the data`,
+        `Cannot apply embedding function because the source column '${sourceColumn}' was not present in the data`,
       );
     }
-
-    // Check if destination column exists and handle accordingly
-    if (columns[destColumn] !== undefined) {
-      const existingColumn = columns[destColumn];
-      // If the column exists but is all null, we can fill it with embeddings
-      if (existingColumn.nullCount !== existingColumn.length) {
-        // Column has non-null values, skip embedding application
-        continue;
-      }
+    const provider = registry.get(name);
+    if (!provider) {
+      throw new Error(`Function "${name}" not found in registry`);
     }
-
-    if (table.batches.length > 1) {
-      throw new Error(
-        "Internal error: `makeArrowTable` unexpectedly created a table with more than one batch",
-      );
-    }
-    const values = sourceColumn.toArray();
-
-    const vectors =
-      await functionEntry.function.computeSourceEmbeddings(values);
+    const embedding = await provider.create(model);
+    const values = source.toArray();
+    const vectors = await embedding.computeSourceEmbeddings(values);
     if (vectors.length !== values.length) {
       throw new Error(
         "Embedding function did not return an embedding for each input element",
       );
     }
     let destType: DataType;
-    const dtype = schema.fields.find((f) => f.name === destColumn)!.type;
+    const dtype = schema.fields.find((f) => f.name === vectorColumn)!.type;
     if (isFixedSizeList(dtype)) {
       destType = sanitizeType(dtype);
     } else {
@@ -1000,8 +1116,7 @@ async function applyEmbeddingsFromMetadata(
           dtype,
       );
     }
-    const vector = makeVector(vectors, destType);
-    columns[destColumn] = vector;
+    columns[vectorColumn] = makeVector(vectors, destType);
   }
 
   // Add any missing columns from the schema as null vectors
@@ -1386,7 +1501,9 @@ export async function fromBufferToRecordBatch(
 export async function fromRecordBatchToBuffer(
   batch: RecordBatch,
 ): Promise<Buffer> {
-  const writer = new RecordBatchFileWriter().writeAll([batch]);
+  // Arrow writers require data types from their own library instance.
+  const table = sanitizeTable({ schema: batch.schema, batches: [batch] });
+  const writer = new RecordBatchFileWriter().writeAll(table);
   return Buffer.from(await writer.toUint8Array());
 }
 
@@ -1632,6 +1749,22 @@ interface JsonField {
   metadata: Map<string, string>;
 }
 
+// Lance spells time units as "s", "ms", "us" and "ns", not as arrow's
+// numeric `TimeUnit` enum values.
+function timeUnitToJson(unit: TimeUnit): string {
+  switch (unit) {
+    case TimeUnit.SECOND:
+      return "s";
+    case TimeUnit.MILLISECOND:
+      return "ms";
+    case TimeUnit.MICROSECOND:
+      return "us";
+    case TimeUnit.NANOSECOND:
+      return "ns";
+  }
+  throw new Error(`Unsupported time unit: ${unit}`);
+}
+
 // Matches format of https://github.com/lancedb/lance/blob/main/rust/lance/src/arrow/json.rs
 export function dataTypeToJson(dataType: DataType): JsonDataType {
   switch (dataType.typeId) {
@@ -1715,7 +1848,7 @@ export function dataTypeToJson(dataType: DataType): JsonDataType {
       const timestamp = dataType as Timestamp;
       const timezone = timestamp.timezone || "-";
       return {
-        type: `timestamp:${timestamp.unit}:${timezone}`,
+        type: `timestamp:${timeUnitToJson(timestamp.unit)}:${timezone}`,
       };
     }
     case Type.Decimal: {
@@ -1726,7 +1859,7 @@ export function dataTypeToJson(dataType: DataType): JsonDataType {
     }
     case Type.Duration: {
       const duration = dataType as Duration;
-      return { type: `duration:${duration.unit}` };
+      return { type: `duration:${timeUnitToJson(duration.unit)}` };
     }
     case Type.FixedSizeBinary: {
       const byteWidth = (dataType as FixedSizeBinary).byteWidth;

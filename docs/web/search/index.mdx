@@ -8,7 +8,8 @@ availability:
   enterprise: available
 ---
 
-import { PyVectorSearch, TsVectorSearchBody, TsVectorSearchTail } from '/snippets/search_examples.mdx';
+import { PyScanBatches, PyVectorSearch, TsVectorSearchBody, TsVectorSearchTail } from '/snippets/search_examples.mdx';
+import { RsScanBatches } from '/snippets/search_filter_search.mdx';
 import { RsExampleBody as RsVectorSearchBody, RsExampleTail as RsVectorSearchTail } from '/snippets/search_vector_search.mdx';
 
 LanceDB supports vector, full-text and hybrid search. Use vector search to find
@@ -50,7 +51,7 @@ and removes it when finished.
 
 - **Python:** Install with `pip install lancedb`, save as `search.py`, then run `python search.py`.
 - **TypeScript:** Install with `npm install @lancedb/lancedb`, save as `search.mts`, then run `node search.mts` with Node.js 22.18 or later.
-- **Rust:** Download and extract the [complete Rust examples](/static/code/search-rust.zip), then run `cargo run --locked --bin vector_search` from the extracted directory.
+- **Rust:** Download and extract the [complete Rust examples](https://raw.githubusercontent.com/lancedb/lancedb/2af85bea8999c8cd23ec01ff62ba110c54652c10/docs/web/static/code/search-rust.zip), then run `cargo run --locked --bin vector_search` from the extracted directory.
 
 <CodeGroup>
 <CodeBlock filename="Python" language="python" icon="python">
@@ -98,19 +99,47 @@ never returned.
 
 ## Read large result sets in batches {#avoid-materializing-the-whole-table}
 
-Materializing all rows at once can exhaust application memory. For exports and
-training reads, use bounded queries or the batch-reading interfaces described
-in [Data loading](/training/data-loading). The SDK buffers Enterprise
-query responses before exposing batches. Set a query limit rather than relying
-on batch iteration alone to bound memory.
+For an export or a full table scan, build a query without a search term or
+vector and read the results one batch at a time. LanceDB Enterprise runs one
+query, so the scan needs no key column, index or pagination. The examples
+read the `text` and `category` columns from an open table.
 
-Direct Lance dataset access through Python's `table.to_lance()` is a LanceDB
-Embedded interface. Use the SDK query builders for reads that need to work with
-both LanceDB Embedded and LanceDB Enterprise.
+<CodeGroup>
+<CodeBlock filename="Python" language="python" icon="python">
+{PyScanBatches}
+</CodeBlock>
+<CodeBlock filename="Rust" language="rust" icon="rust">
+{RsScanBatches}
+</CodeBlock>
+</CodeGroup>
+
+The row ID option includes `_rowid` in each batch. To restrict the scan, add a
+predicate with `where()` in Python or `only_if()` in Rust. Omit `limit()` to read
+every matching row. Use `limit(n)` to cap the total number of rows.
+
+Python's `batch_size` and Rust's `max_batch_length` cap the rows per batch
+delivered to the application. The SDK decodes each server batch at its original
+size before slicing it. In TypeScript, `for await (const batch of table.query())`
+uses the default batch sizing. TypeScript's `maxBatchLength` option is available
+on `toArrow()` and `toArray()`, which collect the full result.
+
+Use a current SDK with LanceDB Enterprise 1.16.0 or later for this workflow. SDK
+0.42.0 introduced streaming Arrow IPC query responses. Python and Rust SDKs
+through 0.42.1 may return Enterprise batches larger than the requested cap.
+Older deployments can return buffered Arrow IPC files or reject scans without
+`limit()` if they enforce a query row cap.
+
+To pin a retained version, call `table.checkout(version)` in Python or
+`table.checkout(version).await?` in Rust before building the query. If the
+stream is interrupted, the batches already read are a partial result. Python
+raises `ResponseInterruptedError` and Rust returns `Error::ResponseInterrupted`.
+
+For training, see [Data loading](/training/data-loading). Python's
+`table.to_lance()` gives direct Lance dataset access in LanceDB Embedded.
 
 ## Investigate a slow query {#diagnostics}
 
-Use [query plans](/search/explain) to see the scans, filters and indexes selected
+Use [query plans](/basics/sql#query-plans) to see the scans, filters and indexes selected
 for a query. `explain_plan()` inspects the plan; `analyze_plan()` executes the
 query and reports measurements. Compare one change at a time, such as adding
 an index, returning fewer columns, or adjusting search parameters.

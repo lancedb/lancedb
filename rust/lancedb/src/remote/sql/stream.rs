@@ -20,9 +20,10 @@ use uuid::Uuid;
 
 use super::{
     ABANDONED_QUERY_RETENTION, DEFAULT_READ_TIMEOUT, ResultEndpointStream, ResultStartGuard,
-    SqlClientInner, TERMINAL_QUERY_RETENTION, resolve_timeout, sql_error, with_overall_timeout,
+    SqlClientInner, TERMINAL_QUERY_RETENTION, resolve_timeout, sql_error, sql_flight_error,
+    sql_result_stream, sql_status_error, with_overall_timeout,
 };
-use crate::arrow::{SendableRecordBatchStream, SimpleRecordBatchStream};
+use crate::arrow::SendableRecordBatchStream;
 use crate::error::{Error, Result};
 use crate::sql::{QueryDescription, QueryHandle, QueryStatus};
 
@@ -54,6 +55,8 @@ pub(super) struct StreamingQuery {
     cancelled: Notify,
     terminal_at: OnceLock<Instant>,
     last_accessed: StdMutex<Instant>,
+    job_id: StdMutex<Option<String>>,
+    deadline_task: StdMutex<Option<tokio::task::AbortHandle>>,
 }
 
 struct PreparedStream {
@@ -99,6 +102,9 @@ impl Drop for Borrowed<'_> {
 
 pub(super) const PROTOCOL_HEADER: &str = "lancedb-sql-protocol";
 pub(super) const PROTOCOL_VERSION: &str = "adaptive-v1";
+const MATERIALIZED_VIEW_JOB_HANDLE_HEADER: &str = "x-lancedb-mv-job-handle";
+const MATERIALIZED_VIEW_JOB_HANDLE_VALUE: &str = "early";
+const MATERIALIZED_VIEW_JOB_HANDLE_ACK: &[u8] = b"early-v1";
 const RESPONSE_TYPE_URL: &str = "type.googleapis.com/lancedb.sql.QueryResponse";
 
 #[derive(Clone, PartialEq, Message)]
@@ -118,13 +124,20 @@ pub(super) enum Submission {
     Deferred(PollInfo),
 }
 
+pub(super) struct OpenedSubmission {
+    pub(super) submission: Submission,
+    pub(super) materialized_view_job_handle_supported: bool,
+    pub(super) job_id: Option<String>,
+}
+
 impl StreamingQuery {
     pub(super) async fn open(
         client: Arc<SqlClientInner>,
         query: &str,
         parameters: Option<RecordBatch>,
         default_namespace_path: &[String],
-    ) -> Result<Submission> {
+        materialized_view_job_handle: bool,
+    ) -> Result<OpenedSubmission> {
         if let Some(parameters) = &parameters
             && parameters.num_rows() != 1
         {
@@ -154,6 +167,12 @@ impl StreamingQuery {
             .metadata()
             .clone();
         metadata.insert(PROTOCOL_HEADER, PROTOCOL_VERSION.parse().unwrap());
+        if materialized_view_job_handle {
+            metadata.insert(
+                MATERIALIZED_VIEW_JOB_HANDLE_HEADER,
+                MATERIALIZED_VIEW_JOB_HANDLE_VALUE.parse().unwrap(),
+            );
+        }
         let mut flight = connection.client.clone();
         let response = if let Some(parameters) = parameters {
             let messages = FlightDataEncoderBuilder::new()
@@ -162,18 +181,21 @@ impl StreamingQuery {
                 .build(futures::stream::iter([Ok(parameters)]))
                 .try_collect::<Vec<_>>()
                 .await
-                .map_err(|error| sql_error(&request_id, error))?;
+                .map_err(|error| sql_flight_error(&request_id, &error))?;
             let mut request = tonic::Request::new(futures::stream::iter(messages));
             *request.metadata_mut() = metadata;
+            client.set_execution_timeout(&mut request);
             tokio::time::timeout(read_timeout, flight.do_exchange(request)).await
         } else {
             let mut request =
                 tonic::Request::new(Ticket::new(CommandTicket { command }.encode_to_vec()));
             *request.metadata_mut() = metadata;
+            client.set_execution_timeout(&mut request);
             tokio::time::timeout(read_timeout, flight.do_get(request)).await
         }
         .map_err(|_| sql_error(&request_id, "SQL query submission timed out"))?
-        .map_err(|error| sql_error(&request_id, error))?;
+        .map_err(|error| sql_status_error(&request_id, &error))?;
+        let response_job_id = super::sql_job_id_from_metadata(response.metadata());
         let negotiated = response
             .metadata()
             .get(PROTOCOL_HEADER)
@@ -183,7 +205,7 @@ impl StreamingQuery {
             let first = tokio::time::timeout(read_timeout, response_stream.message())
                 .await
                 .map_err(|_| sql_error(&request_id, "SQL query handoff timed out"))?
-                .map_err(|error| sql_error(&request_id, error))?
+                .map_err(|error| sql_status_error(&request_id, &error))?
                 .ok_or_else(|| {
                     sql_error(&request_id, "SQL response omitted its execution decision")
                 })?;
@@ -210,24 +232,38 @@ impl StreamingQuery {
                         "SQL handoff omitted result and continuation information",
                     ));
                 }
-                return Ok(Submission::Deferred(info));
+                let materialized_view_job_handle_supported =
+                    info.info.as_ref().is_some_and(|info| {
+                        info.app_metadata.as_ref() == MATERIALIZED_VIEW_JOB_HANDLE_ACK
+                    });
+                return Ok(OpenedSubmission {
+                    submission: Submission::Deferred(info),
+                    materialized_view_job_handle_supported,
+                    job_id: response_job_id,
+                });
             }
         }
         let stream = FlightRecordBatchStream::new_from_flight_data(
             response_stream
                 .map_err(|status| arrow_flight::error::FlightError::Tonic(Box::new(status))),
         );
-        Ok(Submission::Stream(ResultEndpointStream {
-            stream,
-            request_id,
-            read_timeout,
-        }))
+        Ok(OpenedSubmission {
+            submission: Submission::Stream(ResultEndpointStream {
+                stream,
+                request_id,
+                read_timeout,
+                job_id: None,
+            }),
+            materialized_view_job_handle_supported: false,
+            job_id: response_job_id,
+        })
     }
 
     pub(super) fn new(
         id: Uuid,
         client: Arc<SqlClientInner>,
         response: ResultEndpointStream,
+        job_id: Option<String>,
     ) -> Self {
         Self {
             id,
@@ -237,7 +273,29 @@ impl StreamingQuery {
             cancelled: Notify::new(),
             terminal_at: OnceLock::new(),
             last_accessed: StdMutex::new(Instant::now()),
+            job_id: StdMutex::new(job_id.filter(|job_id| !job_id.is_empty())),
+            deadline_task: StdMutex::new(None),
         }
+    }
+
+    pub(super) fn start_deadline(self: &Arc<Self>) {
+        let Some(deadline) = self.client.deadline else {
+            return;
+        };
+        let query = Arc::downgrade(self);
+        let task = tokio::spawn(async move {
+            tokio::time::sleep_until(deadline).await;
+            if let Some(query) = query.upgrade() {
+                query.settle(Lifecycle::Failed("SQL query result timed out".to_string()));
+                query.response.lock().unwrap().take();
+            }
+        });
+        *self.deadline_task.lock().unwrap() = Some(task.abort_handle());
+    }
+
+    #[cfg(test)]
+    pub(super) fn deadline_stopped(&self) -> bool {
+        self.deadline_task.lock().unwrap().is_none()
     }
 
     pub(super) fn touch(&self) {
@@ -265,6 +323,7 @@ impl StreamingQuery {
         };
         Ok(QueryDescription {
             id: self.id,
+            job_id: self.job_id(),
             status,
             progress: (status == QueryStatus::Finished).then_some(1.0),
             expires_at: None,
@@ -293,14 +352,49 @@ impl StreamingQuery {
         *lifecycle = state;
         drop(lifecycle);
         let _ = self.terminal_at.set(Instant::now());
+        if let Some(task) = self.deadline_task.lock().unwrap().take() {
+            task.abort();
+        }
+        self.cancelled.notify_waiters();
         true
     }
 
     fn is_cancelled(&self) -> bool {
-        *self.lifecycle.lock().unwrap() == Lifecycle::Cancelled
+        matches!(
+            *self.lifecycle.lock().unwrap(),
+            Lifecycle::Cancelled | Lifecycle::Failed(_)
+        )
+    }
+
+    fn job_id(&self) -> Option<String> {
+        self.job_id.lock().unwrap().clone()
+    }
+
+    fn observe_job_id(&self, job_id: Option<&str>) -> Result<()> {
+        let Some(job_id) = job_id.filter(|job_id| !job_id.is_empty()) else {
+            return Ok(());
+        };
+        let mut current = self.job_id.lock().unwrap();
+        match current.as_deref() {
+            None => *current = Some(job_id.to_string()),
+            Some(existing) if existing == job_id => {}
+            Some(existing) => {
+                return Err(Error::Runtime {
+                    message: format!(
+                        "SQL query changed durable job identity from {existing} to {job_id}"
+                    ),
+                });
+            }
+        }
+        Ok(())
     }
 
     fn cancelled_error(&self) -> Error {
+        if let Lifecycle::Failed(message) = &*self.lifecycle.lock().unwrap() {
+            return Error::Runtime {
+                message: message.clone(),
+            };
+        }
         Error::JobCancelled {
             job_id: Some(self.id.to_string()),
         }
@@ -319,13 +413,7 @@ impl StreamingQuery {
     /// Take the rows and wait for the first batch, which carries the schema.
     async fn prepare(&self) -> Result<PreparedStream> {
         let Some(rows) = self.response.lock().unwrap().take() else {
-            // Taken by an earlier attempt that failed, or dropped by a cancel.
-            return Err(match &*self.lifecycle.lock().unwrap() {
-                Lifecycle::Failed(message) => Error::Runtime {
-                    message: message.clone(),
-                },
-                _ => self.cancelled_error(),
-            });
+            return Err(self.cancelled_error());
         };
         let mut rows = Borrowed {
             query: self,
@@ -347,6 +435,7 @@ impl StreamingQuery {
             .ok_or_else(|| Error::Runtime {
                 message: "SQL result stream did not include a schema".to_string(),
             })?;
+        self.observe_job_id(super::sql_job_id_from_schema(&schema).as_deref())?;
         if first.is_none() {
             self.settle(Lifecycle::Finished);
         }
@@ -450,12 +539,16 @@ impl QueryHandle for StreamingQueryHandle {
         self.query.id
     }
 
+    fn job_id(&self) -> Option<String> {
+        self.query.job_id()
+    }
+
     async fn describe(&self) -> Result<QueryDescription> {
         self.query.describe()
     }
 
     async fn reader(&self) -> Result<SendableRecordBatchStream> {
-        let timeout = self.query.client.overall_timeout()?;
+        let timeout = self.query.client.execution_timeout()?;
         if self
             .result_started
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -496,11 +589,12 @@ impl QueryHandle for StreamingQueryHandle {
                 let _ = error_sender.send(Err(error)).await;
             }
         });
-        let stream = futures::stream::unfold(receiver, |mut receiver| async move {
-            receiver.recv().await.map(|item| (item, receiver))
-        });
         result_start.commit();
-        Ok(Box::pin(SimpleRecordBatchStream::new(stream, schema)))
+        let stream = sql_result_stream(receiver, schema, self.query.client.deadline, ());
+        Ok(match self.job_id() {
+            Some(job_id) => super::attach_sql_job_id(stream, &job_id),
+            None => stream,
+        })
     }
 
     async fn cancel(&self) -> Result<()> {

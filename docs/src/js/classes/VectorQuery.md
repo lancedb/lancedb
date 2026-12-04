@@ -561,6 +561,30 @@ This query builder.
 
 ***
 
+### orderedResults()
+
+```ts
+orderedResults(ordered): this
+```
+
+Require vector or full-text hits in rank order (the default).
+Set false when you only need the selected rows and scores. The engine
+may then return the hits in any order. Explicit sort keys take precedence.
+
+#### Parameters
+
+* **ordered**: `boolean`
+
+#### Returns
+
+`this`
+
+#### Inherited from
+
+`StandardQueryBase.orderedResults`
+
+***
+
 ### outputSchema()
 
 ```ts
@@ -590,31 +614,21 @@ An Arrow Schema describing the output columns.
 postfilter(): VectorQuery
 ```
 
-If this is called then filtering will happen after the vector search instead of
-before.
+Apply the filter after retrieving search candidates. For a hybrid query,
+this filters both the vector and full-text candidates before reranking.
 
-By default filtering will be performed before the vector search.  This is how
-filtering is typically understood to work.  This prefilter step does add some
-additional latency.  Creating a scalar index on the filter column(s) can
-often improve this latency.  However, sometimes a filter is too complex or scalar
-indices cannot be applied to the column.  In these cases postfiltering can be
-used instead of prefiltering to improve latency.
+Vector and hybrid queries prefilter by default. A scalar index on the
+filter columns can reduce prefiltering latency. Postfiltering can help when
+the predicate is too complex for a scalar index or the column cannot be indexed.
 
-Post filtering applies the filter to the results of the vector search.  This means
-we only run the filter on a much smaller set of data.  However, it can cause the
-query to return fewer than `limit` results (or even no results) if none of the nearest
-results match the filter.
-
-Post filtering happens during the "refine stage" (described in more detail in
+Postfiltering can return fewer than `limit` results, including zero, when
+the top candidates fail the filter. For vector search, this filtering
+happens during the refine stage, so increasing [VectorQuery.refineFactor](VectorQuery.md#refinefactor)
+can help recover matches.
 
 #### Returns
 
 [`VectorQuery`](VectorQuery.md)
-
-#### See
-
-[VectorQuery#refineFactor](VectorQuery.md#refinefactor)).  This means that setting a higher refine
-factor can often help restore some of the results lost by post filtering.
 
 ***
 
@@ -668,6 +682,8 @@ distance between the query vector and the actual uncompressed vector.
 rerank(reranker): VectorQuery
 ```
 
+Apply a reranker to this vector or hybrid query.
+
 #### Parameters
 
 * **reranker**: [`Reranker`](../namespaces/rerankers/interfaces/Reranker.md)
@@ -685,6 +701,11 @@ searchEffort(searchEffort): VectorQuery
 ```
 
 Set the initial IVF search effort to a finite value in [0, 1].
+
+Efforts 0.1 and 0.25 target empirical mean partition-routing recall of
+80% and 90% for L2, cosine and dot through k=100000. The probe budget
+adapts to the metric and k. Hamming and larger k remain uncalibrated;
+100000 is not an API limit. Remote queries also require server support.
 
 The default, null, uses Auto (internally 0.5). Zero starts at the caller
 minimum; one searches all partitions within the caller maximum. Later
@@ -729,16 +750,24 @@ You can also use this method to create new "dynamic" columns based on your exist
 For example, you may not care about "a" or "b" but instead simply want "a + b".  This is often
 seen in the SELECT clause of an SQL query (e.g. `SELECT a+b FROM my_table`).
 
-To create dynamic columns you can pass in a Map<string, string>.  A column will be returned
-for each entry in the map.  The key provides the name of the column.  The value is
-an SQL string used to specify how the column is calculated.
+To create dynamic columns you can pass in a Map<string, string | Expr>.  A column will be
+returned for each entry in the map.  The key provides the name of the column.  The value is
+an SQL string or an `Expr` that specifies how the column is calculated.  An `Expr` built
+with `col` keeps the exact, case-sensitive column name.
 
 For example, an SQL query might state `SELECT a + b AS combined, c`.  The equivalent
-input to this method would be:
+input to this method would be `new Map([["combined", "a + b"], ["c", "c"]])`.
+
+Columns will always be returned in the order given, even if that order is different than
+the order used when adding the data.
+
+Note that you can pass in a `Record<string, string | Expr>` (e.g. an object literal). This
+method uses `Object.entries` which should preserve the insertion order of the object.
+However, object insertion order is easy to get wrong and `Map` is more foolproof.
 
 #### Parameters
 
-* **columns**: `string` \| `string`[] \| `Map`&lt;`string`, `string`&gt; \| `Record`&lt;`string`, `string`&gt;
+* **columns**: `string` \| `string`[] \| `Map`&lt;`string`, `string` \| [`Expr`](Expr.md)&gt; \| `Record`&lt;`string`, `string` \| [`Expr`](Expr.md)&gt;
 
 #### Returns
 
@@ -747,14 +776,8 @@ input to this method would be:
 #### Example
 
 ```ts
-new Map([["combined", "a + b"], ["c", "c"]])
-
-Columns will always be returned in the order given, even if that order is different than
-the order used when adding the data.
-
-Note that you can pass in a `Record<string, string>` (e.g. an object literal). This method
-uses `Object.entries` which should preserve the insertion order of the object.  However,
-object insertion order is easy to get wrong and `Map` is more foolproof.
+table.query().select(new Map([["combined", "a + b"], ["c", "c"]]));
+table.query().select({ id: "id", doubled: col("unitPrice").mul(2) });
 ```
 
 #### Inherited from
@@ -813,6 +836,49 @@ Empty results retain the query's output schema.
 
 ***
 
+### toResult()
+
+```ts
+toResult(options?): Promise<QueryResult>
+```
+
+Stream one execution and read its metadata after successful exhaustion.
+Tracking is off by default. Set `trackTotalHits` to `true` for an exact count
+before offset and limit, or to a positive integer for a capped count.
+At the cap, `totalHits.relation` is `"gte"`.
+
+Embedded supports counts for unfiltered scans, scans with deterministic scalar
+filters, and row-level full-text searches for a single term or a positive OR
+of terms with supported prefilters. Requesting a count on an Enterprise table
+or an unsupported query, such as vector or hybrid search, throws
+`UnsupportedMetadataError`.
+
+Counting can continue after the last data batch. Consume the iterator to EOF
+or await `result.finish()` before calling `result.metadata()`.
+
+#### Parameters
+
+* **options?**
+
+* **options.trackTotalHits?**: `number` \| `bigint` \| `boolean`
+
+#### Returns
+
+`Promise`&lt;[`QueryResult`](QueryResult.md)&gt;
+
+#### Example
+
+```ts
+const result = await table.query().limit(1).toResult({ trackTotalHits: 100n });
+const hits = (await result.finish()).totalHits;
+```
+
+#### Inherited from
+
+`StandardQueryBase.toResult`
+
+***
+
 ### useRTE()
 
 ```ts
@@ -857,6 +923,10 @@ where(predicate): this
 
 A filter statement to be applied to this query.
 
+Full-text-only queries apply the filter before retrieving matches. Vector
+and hybrid queries also prefilter by default. Call
+[VectorQuery.postfilter](VectorQuery.md#postfilter) to filter their candidates after retrieval.
+
 The filter may be an SQL query string or an expression built with `col`,
 which preserves case-sensitive column names. For example:
 
@@ -885,6 +955,14 @@ on the filter column(s).
 
 Calling this multiple times combines the filters with a logical AND rather
 than replacing the previous filter.
+
+```ts
+const results = await table
+  .search("puppy", "fts")
+  .where("category = 'pet'")
+  .limit(1)
+  .toArray();
+```
 
 #### Inherited from
 

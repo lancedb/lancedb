@@ -6,7 +6,28 @@
 
 # Interface: Reranker
 
+Reranks vector or hybrid search results.
+
 ## Methods
+
+### outputSchema()?
+
+```ts
+optional outputSchema(input): Schema<any> | Promise<Schema<any>>
+```
+
+Declare the output fields for vector reranking. The default keeps the
+input fields and appends a non-nullable Float32 `_relevance_score` field.
+
+#### Parameters
+
+* **input**: `Schema`&lt;`any`&gt;
+
+#### Returns
+
+`Schema`&lt;`any`&gt; \| `Promise`&lt;`Schema`&lt;`any`&gt;&gt;
+
+***
 
 ### rerankHybrid()
 
@@ -24,6 +45,26 @@ rerankHybrid(
 * **vecResults**: `RecordBatch`&lt;`any`&gt;
 
 * **ftsResults**: `RecordBatch`&lt;`any`&gt;
+
+#### Returns
+
+`Promise`&lt;`RecordBatch`&lt;`any`&gt;&gt;
+
+***
+
+### rerankVector()?
+
+```ts
+optional rerankVector(query, results): Promise<RecordBatch<any>>
+```
+
+Rerank one vector result list. The query string is empty for vector queries.
+
+#### Parameters
+
+* **query**: `string`
+
+* **results**: `RecordBatch`&lt;`any`&gt;
 
 #### Returns
 

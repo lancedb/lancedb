@@ -55,7 +55,7 @@ ds = StreamingDataset(
 
 ## Shuffling Rows {#shuffling-rows}
 
-In model training, model quality can be hurt by unintentionally learning patterns in the ordering of the source data. Shuffling the dataset before training alleviates this problem. However, fetching rows with scattered sparse reads across object storage can be dramatically slower than fetching contiguous batches. `StreamingDataset` shuffles at one of two granularities, selected by the `shuffle_clump_size` parameter.
+In model training, model quality can be hurt by unintentionally learning patterns in the ordering of the source data. Shuffling the dataset before training alleviates this problem. However, fetching rows with scattered sparse reads across object storage can be dramatically slower than fetching contiguous batches. `StreamingDataset` shuffles rows individually by default; `shuffle_clump_size` and `block_size` each trade some randomness for more contiguous reads.
 
 <Note>
 `StreamingDataset` shuffle seeds combine `shuffle_seed` with `epoch`; each epoch produces a different permutation while runs
@@ -110,6 +110,34 @@ for sample in eval_ds:
 ```
 </CodeGroup>
 
+### Block Shuffle {#block-shuffle}
+
+Setting `block_size` enables a two-phase shuffled read. First, contiguous blocks of `block_size` rows are shuffled and read with range scans. Then each split shuffles rows across a rolling window of `window_blocks` blocks (default `8`). Unlike a clump, a block does not stay together: a row can move up to `max_shuffle_distance` positions (default `window_blocks * block_size`) from its place in the block order. Every split serves the same number of rows, so a split can start or end partway through a block, and fewer than `num_splits` rows are left out per epoch.
+
+`block_size=512` is a good starting point. Use [DataLoader workers](#dataloader-workers), because throughput comes from reading many splits in parallel; `num_splits` must be divisible by `world_size * num_workers`. Keep in mind:
+
+- The table needs at least `num_splits * block_size` live rows (after `filter`), so that each split gets at least one full block. The example below needs at least 32,768.
+- `block_size` cannot be combined with `shuffle_clump_size` or `split_strategy`; passing both raises `ValueError`.
+- On LanceDB Embedded, reading on-disk tables requires the optional `pylance` package (`pip install "lancedb[pylance]"`).
+
+<CodeGroup>
+```py Python icon=Python
+# Block shuffle: shuffle contiguous blocks, then rows within a bounded window.
+for epoch in range(num_epochs):
+    ds = StreamingDataset(
+        table,
+        shuffle_seed=42,
+        epoch=epoch,
+        num_splits=64,
+        block_size=512,      # rows per contiguous block read
+        window_blocks=8,     # blocks per split whose rows are mixed together
+    )
+    loader = StreamingDataLoader(ds, batch_size=32, num_workers=16)
+    for batch in loader:
+        train_step(batch)
+```
+</CodeGroup>
+
 ## Fetching {#fetching}
 
 Traditional datasets have often been designed to yield a single sample at a time upon iteration. However, in modern use cases,  accessing data on object storage one row at a time introduces too much per-call overhead. Thus, `StreamingDataset` fetches data in read batches, whose size is controlled by the `read_batch_size` parameter (defaults = `64`).
@@ -127,7 +155,13 @@ ds = StreamingDataset(
 ```
 </CodeGroup>
 
+If you already have a sampler that produces batches of offsets, you can
+[group several training batches into one take](/curation/selective-sampling#group-training-batches)
+against a fixed table version.
+
 ## Transforming {#transforming}
+
+To compute columns while reading, pass a dictionary of output names and SQL expressions to `columns`. For a sales table with `price` and `quantity` columns, `StreamingDataset(sales, columns={"total": "price * quantity"})` yields rows with a single `total` field. If you also pass a Python `transform`, its input batch contains the projected columns.
 
 Many model training workloads require performing a transformation to the data after it is loaded from object storage and before it is passed to the GPU. For example, we may need to decode images, tokenize text, or normalize vectors. A transformation function can be provided using the `transform` parameter.
 
@@ -218,16 +252,26 @@ dataloader = torch.utils.data.DataLoader(
 ```
 </CodeGroup>
 
-By default, `StreamingDataset` serializes enough table state to reopen the
-table in each worker. Remote LanceDB Enterprise tables (`db://...`) work the
-same way: workers reopen the table from the pickled connection state.
-Replace the URI, API key, region and endpoint below with your deployment
-details. In application code, load credentials from environment variables
-or a secrets manager:
+By default, `StreamingDataset` and `Permutation` pickle the native table's
+reopen state, including its connection, table identity, open options and
+explicit storage overrides. A standard-mode handle reopens at the latest
+version; `checkout(version)` and branch-scoped handles keep their pinned
+version and branch. `memory://` tables are exported as an Arrow snapshot, so
+workers see the data as of pickling; an in-memory connection by itself is not
+picklable.
+
+Connections opened with a `Session` cannot be pickled. For a Session-backed
+table, pass a picklable `connection_factory` to
+`Permutation.with_connection_factory` or `StreamingDataset(connection_factory=...)`
+so each worker creates its own connection and Session.
+
+Remote LanceDB Enterprise tables (`db://...`) work the same way: workers
+reopen the table from the pickled connection state. Replace the URI, API key,
+region and endpoint below with your deployment details. In application code,
+load credentials from environment variables or a secrets manager:
 
 <CodeGroup>
 ```py Python icon=Python
-import lancedb
 import torch
 from lancedb.util import tbl_to_tensor
 
@@ -262,14 +306,15 @@ inside each worker instead. Set it in the shell before starting the Python
 program, then replace the database URI, region and endpoint in the factory
 with your deployment details:
 
-```shell
+<CodeGroup>
+```bash Bash icon="terminal"
 export LANCEDB_API_KEY="your-api-key"
 ```
+</CodeGroup>
 
 <CodeGroup>
 ```py Python icon=Python
 import os
-import lancedb
 import torch
 from lancedb.permutation import Permutation
 
@@ -296,60 +341,22 @@ dataloader = torch.utils.data.DataLoader(
 ```
 </CodeGroup>
 
-## Observability {#observability}
-
-Optimizing data loader performance can be tricky, as runtime bottlenecks are often difficult to locate across various stages of the I/O and CPU pipelines. To help distinguish bottlenecks, `StreamingDataset` exposes several pipeline counters: `raw_queue_depth` shows the number of loaded rows waiting to be transformed,
-and `prefetch_queue_depth` is the number of transformed rows ready to be consumed. `unscanned_rows` and
-`consumed_rows` show how far the current iterator has progressed.
-
-If the `prefetch_queue_depth` is consistently zero but the `raw_queue_depth` is not, then you likely have a CPU
-transformation bottleneck. You should investigate GIL bottlenecks or look for ways to optimize your transformation.
-This can often be done by batching the compute work. If both `prefetch_queue_depth` and `raw_queue_depth` are
-consistently zero while the consumer is waiting, I/O is the likely bottleneck. A larger read batch size or clumped
-shuffling could help.
-
-<CodeGroup>
-```py Python icon=Python
-import threading, time
-
-ds = StreamingDataset(table, shuffle_seed=42)
-
-def log_pipeline_health():
-    while True:
-        print(
-            f"unscanned={ds.unscanned_rows} "
-            f"raw={ds.raw_queue_depth} "
-            f"cooked={ds.prefetch_queue_depth} "
-            f"consumed={ds.consumed_rows}"
-        )
-        time.sleep(1.0)
-
-monitor = threading.Thread(target=log_pipeline_health, daemon=True)
-monitor.start()
-
-for sample in ds:
-    train_step(sample)
-
-print(
-    f"bytes loaded: {ds.bytes_loaded} "
-    f"fetch time: {ds.fetch_time:.2f}s "
-    f"transform time: {ds.transform_time:.2f}s"
-)
-```
-</CodeGroup>
-
-`bytes_loaded` measures raw Arrow buffer bytes before transformation. `bytes_loaded`, `fetch_time`, and `transform_time`
-are cumulative across iterations of the same dataset instance; because work runs concurrently, the summed stage times
-can exceed wall-clock time. The queue depths report rows currently waiting in the pipeline, and the progress counters
-reflect the latest iterator snapshot.
-
 ## Next steps {#next}
 
 <CardGroup cols={2}>
   <Card title="Permutation" icon="shuffle" href="/training/permutation">
     The lower-level row ordering StreamingDataset is built on.
   </Card>
+  <Card title="Observability" icon="gauge" href="/training/observability">
+    Pipeline counters for diagnosing loader bottlenecks.
+  </Card>
   <Card title="Distributed Training" icon="server" href="/training/distributed-training">
-    Multi-GPU sharding, elastic determinism, and checkpointing.
+    Multi-GPU sharding and elastic determinism.
+  </Card>
+  <Card title="Checkpointing" icon="floppy-disk" href="/training/checkpointing">
+    Save progress so a failed run can pick back up.
+  </Card>
+  <Card title="Training Cache" icon="gauge-high" href="/training/training-cache">
+    How an Enterprise connection speeds up repeated epochs.
   </Card>
 </CardGroup>
