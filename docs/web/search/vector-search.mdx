@@ -522,11 +522,12 @@ associate each row with the corresponding input vector.
 
 ### Include or skip unindexed rows {#search-with-asynchronous-indexing}
 
-To optimize for speed over completeness, enable the `fast_search` flag in your query to skip searching unindexed data.
+LanceDB Embedded includes both indexed vectors and unindexed rows visible to
+the query by default. LanceDB Enterprise uses its server default when
+`fast_search` is unset.
 
-By default, search includes both indexed vectors and unindexed rows visible to
-the query. LanceDB scans the unindexed rows directly. `fast_search` skips that
-scan, which can reduce query time but omit recent records.
+Enable `fast_search` to skip scanning unindexed rows. This can reduce query
+time but omit recent records.
 
 <CodeGroup>
 <CodeBlock filename="Python" language="python" icon="python">
@@ -543,6 +544,10 @@ scan, which can reduce query time but omit recent records.
 </CodeGroup>
 
 Use this option only when results from indexed data are sufficient.
+
+To include unindexed rows explicitly, use `.fast_search(False)` in Python,
+`.fastSearch(false)` in TypeScript, or `.with_fast_search(false)` in Rust.
+This overrides an Enterprise server default that skips unindexed data.
 
 ### Expected performance at scale {#expected-performance}
 
