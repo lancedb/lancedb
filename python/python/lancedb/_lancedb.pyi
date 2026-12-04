@@ -780,6 +780,13 @@ class Table:
     async def add_columns_from_reader(
         self, data: pa.RecordBatchReader
     ) -> AddColumnsResult: ...
+    async def add_columns_with_udf(
+        self,
+        output_schema: pa.Schema,
+        udf: Callable[[pa.RecordBatch], pa.RecordBatch],
+        read_columns: list[str],
+        schema_metadata: dict[str, str],
+    ) -> AddColumnsResult: ...
     async def add_computed_columns(
         self,
         columns: list[tuple[str, str]],
@@ -920,12 +927,6 @@ class Table:
     ) -> Job: ...
     async def materialized_view_definition(self) -> str: ...
     async def add_columns_with_schema(self, schema: pa.Schema) -> AddColumnsResult: ...
-    async def add_columns_with_embedding_function(
-        self, config: Any
-    ) -> AddColumnsResult: ...
-    async def update_schema_metadata(
-        self, schema_metadata: List[Tuple[str, str]]
-    ) -> None: ...
     async def alter_columns(
         self, columns: list[dict[str, Any]]
     ) -> AlterColumnsResult: ...

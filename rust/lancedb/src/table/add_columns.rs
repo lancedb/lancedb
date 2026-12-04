@@ -3,13 +3,14 @@
 
 //! Builder for adding columns to a table.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use lance::dataset::NewColumnTransform;
 
-use super::BaseTable;
 use super::computed_columns::ComputedColumnOptions;
 use super::schema_evolution::AddColumnsResult;
+use super::{BaseTable, NativeTableExt};
 use crate::function::FunctionApplication;
 use crate::{Error, Result};
 
@@ -20,6 +21,7 @@ pub struct AddColumnsBuilder {
     computed: Vec<(String, String)>,
     functions: Vec<(FunctionApplication, Option<String>)>,
     read_columns: Option<Vec<String>>,
+    schema_metadata: HashMap<String, String>,
     options: Option<ComputedColumnOptions>,
 }
 
@@ -31,6 +33,7 @@ impl std::fmt::Debug for AddColumnsBuilder {
             .field("computed", &self.computed)
             .field("function_count", &self.functions.len())
             .field("read_columns", &self.read_columns)
+            .field("schema_metadata", &self.schema_metadata)
             .finish()
     }
 }
@@ -43,6 +46,7 @@ impl AddColumnsBuilder {
             computed: Vec::new(),
             functions: Vec::new(),
             read_columns: None,
+            schema_metadata: HashMap::new(),
             options: None,
         }
     }
@@ -181,6 +185,22 @@ impl AddColumnsBuilder {
         self
     }
 
+    /// Set schema metadata entries in the same commit that adds the columns,
+    /// replacing any existing value for each key. Readers never see the new
+    /// columns without this metadata, and a failure leaves the table as it
+    /// was. Applies only to a [`transform`](Self::transform) on a LanceDB
+    /// Embedded table.
+    pub fn schema_metadata(
+        mut self,
+        entries: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
+    ) -> Self {
+        self.schema_metadata = entries
+            .into_iter()
+            .map(|(key, value)| (key.into(), value.into()))
+            .collect();
+        self
+    }
+
     /// Configure automatic refresh for every output declared in this call.
     /// Settings are stored with the declaration. They require computed or
     /// Function columns. LanceDB Embedded persists enabled and interval settings
@@ -216,8 +236,14 @@ impl AddColumnsBuilder {
             computed,
             functions,
             read_columns,
+            schema_metadata,
             options,
         } = self;
+        if !schema_metadata.is_empty() && transform.is_none() {
+            return Err(Error::InvalidInput {
+                message: "schema_metadata applies only to a transform".into(),
+            });
+        }
         if let Some(options) = &options {
             options.validate()?;
             if computed.is_empty() && functions.is_empty() {
@@ -255,7 +281,17 @@ impl AddColumnsBuilder {
                             .into(),
                     });
                 }
-                parent.add_columns(transform, read_columns).await
+                if schema_metadata.is_empty() {
+                    return parent.add_columns(transform, read_columns).await;
+                }
+                let native = parent.as_native().ok_or_else(|| Error::NotSupported {
+                    message: "adding columns with schema metadata is not supported in \
+                              LanceDB Enterprise"
+                        .into(),
+                })?;
+                native
+                    .add_columns_with_schema_metadata(transform, read_columns, schema_metadata)
+                    .await
             }
             (None, false, []) => {
                 if read_columns.is_some() {
@@ -541,5 +577,62 @@ mod tests {
 
         let schema = table.schema().await.unwrap();
         assert!(schema.field_with_name("sum").is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_schema_metadata_commits_with_a_batch_udf() {
+        let table = table_with_two_columns("udf_schema_metadata").await;
+        let second_fragment = record_batch!(("x", Int32, [4]), ("y", Int32, [40])).unwrap();
+        table.add(second_fragment).execute().await.unwrap();
+        table
+            .as_native()
+            .unwrap()
+            .replace_schema_metadata([
+                ("embedding_functions".to_string(), "old".to_string()),
+                ("custom".to_string(), "kept".to_string()),
+            ])
+            .await
+            .unwrap();
+        let version = table.version().await.unwrap();
+
+        let output_schema = Arc::new(Schema::new(vec![Field::new(
+            "doubled",
+            DataType::Int32,
+            true,
+        )]));
+        let mapper_schema = output_schema.clone();
+        let udf = BatchUDF {
+            mapper: Box::new(move |batch: &RecordBatch| {
+                let x = batch["x"].as_any().downcast_ref::<Int32Array>().unwrap();
+                let doubled: Int32Array = x.iter().map(|v| v.map(|v| v * 2)).collect();
+                Ok(RecordBatch::try_new(
+                    mapper_schema.clone(),
+                    vec![Arc::new(doubled)],
+                )?)
+            }),
+            output_schema,
+            result_checkpoint: None,
+        };
+        let result = table
+            .add_columns()
+            .transform(NewColumnTransform::BatchUDF(udf))
+            .read_columns(["x"])
+            .schema_metadata([("embedding_functions", "new")])
+            .execute()
+            .await
+            .unwrap();
+
+        assert_eq!(result.version, version + 1);
+        let schema = table.schema().await.unwrap();
+        assert!(schema.field_with_name("doubled").is_ok());
+        assert_eq!(schema.metadata["embedding_functions"], "new");
+        assert_eq!(schema.metadata["custom"], "kept");
+        assert_eq!(
+            table
+                .count_rows(Some("doubled = x * 2".into()))
+                .await
+                .unwrap(),
+            4
+        );
     }
 }
