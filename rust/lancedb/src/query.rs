@@ -56,6 +56,13 @@ use crate::{
 };
 
 mod hybrid;
+mod metadata;
+#[doc(hidden)]
+pub mod metadata_reader;
+pub use lance::dataset::scanner::{
+    HitRelation, MetadataRequest, QueryMetadata, TotalHits, TrackTotalHits,
+};
+pub use metadata::{MetadataAccessError, MetadataHandle, QueryResult, UnsupportedMetadata};
 pub(crate) mod wal_fusion; // WAL-PK-FUSION: delete with the module.
 
 pub(crate) const DEFAULT_TOP_K: usize = 10;
@@ -628,8 +635,7 @@ impl<T: HasQuery> QueryBase for T {
     }
 
     fn only_if(mut self, filter: impl AsRef<str>) -> Self {
-        self.mut_query()
-            .add_filter(QueryFilter::Sql(filter.as_ref().to_string()));
+        self.mut_query().add_sql_filter(filter.as_ref());
         self
     }
 
@@ -831,6 +837,38 @@ pub trait ExecutableQuery {
         options: QueryExecutionOptions,
     ) -> impl Future<Output = Result<SendableRecordBatchStream>> + Send;
 
+    /// Open a streaming result and publish the requested metadata at successful EOF.
+    ///
+    /// Exact and bounded counts refer to visible matching rows before pagination.
+    /// Unsupported queries fail at execution creation. The default implementation
+    /// supports an empty request by executing the ordinary query once.
+    ///
+    /// ```
+    /// # use lancedb::query::{ExecutableQuery, MetadataRequest, TrackTotalHits};
+    /// # async fn example(table: &lancedb::Table) -> lancedb::Result<()> {
+    /// let fields = MetadataRequest::new().track_total_hits(TrackTotalHits::Exact);
+    /// let result = table.query().execute_with_metadata(Default::default(), fields).await?;
+    /// let total = result.finish().await?.total_hits.unwrap();
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn execute_with_metadata(
+        &self,
+        options: QueryExecutionOptions,
+        fields: MetadataRequest,
+    ) -> impl Future<Output = Result<QueryResult>> + Send {
+        let stream =
+            (fields.total_hits == TrackTotalHits::Off).then(|| self.execute_with_options(options));
+        async move {
+            let stream = stream
+                .ok_or_else(|| {
+                    Error::metadata_unsupported("this query does not support total_hits")
+                })?
+                .await?;
+            Ok(QueryResult::from_batches(stream))
+        }
+    }
+
     /// Explain the plan for a query
     ///
     /// This will create a string representation of the plan that will be used to
@@ -945,6 +983,14 @@ pub struct QueryRequest {
     /// Apply filter to the returned rows.
     pub filter: Option<QueryFilter>,
 
+    /// Tracks the SQL string most recently canonicalized by [`Self::add_sql_filter`],
+    /// [`Self::add_filter`], or [`crate::table::AnyQuery::canonicalize_in_place`].
+    /// Because `filter` is public, dispatch checks exact string equality against
+    /// this value so direct construction or in-place mutation of `filter` can never
+    /// bypass canonicalization, while cloning `QueryRequest` only bumps an `Arc`
+    /// refcount.
+    pub(crate) canonicalized_sql: Option<Arc<str>>,
+
     /// An error recorded while combining repeated filters that could not be
     /// composed (see [`QueryRequest::add_filter`]). It is surfaced when the
     /// query is executed via [`QueryRequest::check_filter`]. We defer the error
@@ -1040,6 +1086,7 @@ impl Default for QueryRequest {
             take_row_ids: None,
             preserve_order: false,
             filter: None,
+            canonicalized_sql: None,
             filter_error: None,
             database: None,
             prepared_subquery: None,
@@ -1065,25 +1112,57 @@ impl QueryRequest {
         self.take_offsets.is_some() || self.take_row_ids.is_some()
     }
 
+    pub(crate) fn add_sql_filter(&mut self, filter: &str) {
+        self.prepared_subquery = None;
+        let canonical = match crate::expr::canonicalize_sql_predicate(filter) {
+            Ok(filter) => filter,
+            Err(err) => {
+                self.canonicalized_sql = None;
+                self.filter_error = Some(err.to_string());
+                return;
+            }
+        };
+        self.combine_canonical_filter(QueryFilter::Sql(canonical));
+    }
+
     /// Add a filter, combining it with any existing filter using a logical AND.
     ///
     /// If the new filter cannot be combined with the existing one (because they
     /// use different representations) the error is recorded and surfaced later
     /// by [`Self::check_filter`].
     pub(crate) fn add_filter(&mut self, new: QueryFilter) {
-        self.prepared_subquery = None;
-        let new = match new {
-            QueryFilter::Sql(filter) => match crate::expr::canonicalize_sql_predicate(&filter) {
-                Ok(filter) => QueryFilter::Sql(filter),
-                Err(err) => {
-                    self.filter_error = Some(err.to_string());
-                    return;
-                }
-            },
-            other => other,
+        match new {
+            QueryFilter::Sql(filter) => self.add_sql_filter(&filter),
+            other => {
+                self.prepared_subquery = None;
+                self.combine_canonical_filter(other);
+            }
+        }
+    }
+
+    fn combine_canonical_filter(&mut self, new: QueryFilter) {
+        let existing_is_canonical_sql = matches!(
+            &self.filter,
+            Some(QueryFilter::Sql(sql))
+                if self.canonicalized_sql.as_deref() == Some(sql.as_str())
+        );
+        self.canonicalized_sql = None;
+
+        let existing = self.filter.take();
+        // In PredicateDialect (GenericDialect), `--` is the only single-line
+        // comment delimiter that could swallow the surrounding `)` in
+        // `({lhs}) AND ({rhs})` and alter tokenization of a subsequent clause.
+        // When neither side contains `--` and both sides are already canonical
+        // SQL, the parenthesized conjunction is guaranteed canonical as-is.
+        let can_mark_canonical = match (&existing, &new) {
+            (None, QueryFilter::Sql(_)) => true,
+            (Some(QueryFilter::Sql(lhs)), QueryFilter::Sql(rhs)) => {
+                existing_is_canonical_sql && !lhs.contains("--") && !rhs.contains("--")
+            }
+            _ => false,
         };
 
-        self.filter = Some(match self.filter.take() {
+        self.filter = Some(match existing {
             None => new,
             Some(existing) => match and_filters(existing, new) {
                 Ok(combined) => combined,
@@ -1096,6 +1175,10 @@ impl QueryRequest {
                 }
             },
         });
+
+        if can_mark_canonical && let Some(QueryFilter::Sql(sql)) = &self.filter {
+            self.canonicalized_sql = Some(Arc::from(sql.as_str()));
+        }
     }
 
     /// Return an error if combining filters failed (see [`Self::add_filter`]).
@@ -1336,6 +1419,23 @@ impl ExecutableQuery for Query {
         }
     }
 
+    async fn execute_with_metadata(
+        &self,
+        options: QueryExecutionOptions,
+        fields: MetadataRequest,
+    ) -> Result<QueryResult> {
+        if fields.total_hits == TrackTotalHits::Off {
+            return Ok(QueryResult::from_batches(
+                self.execute_with_options(options).await?,
+            ));
+        }
+        let table = self
+            .parent
+            .as_native()
+            .ok_or_else(|| Error::metadata_unsupported("this table does not support total_hits"))?;
+        crate::table::query::execute_with_metadata(table, &self.request, options, fields).await
+    }
+
     async fn explain_plan(&self, verbose: bool) -> Result<String> {
         let query = AnyQuery::Query(self.request.clone());
         self.parent.explain_plan(&query, verbose).await
@@ -1488,6 +1588,43 @@ impl VectorQueryRequest {
         Self {
             base: query,
             ..Default::default()
+        }
+    }
+
+    pub(crate) fn with_single_query_vector(&self, query_vector: Arc<dyn Array>) -> Self {
+        let Self {
+            base,
+            column,
+            query_vector: _,
+            nprobes,
+            minimum_nprobes,
+            maximum_nprobes,
+            search_effort,
+            query_parallelism,
+            lower_bound,
+            upper_bound,
+            ef,
+            refine_factor,
+            distance_type,
+            approx_mode,
+            use_index,
+        } = self;
+        Self {
+            base: base.clone(),
+            column: column.clone(),
+            query_vector: vec![query_vector],
+            nprobes: *nprobes,
+            minimum_nprobes: *minimum_nprobes,
+            maximum_nprobes: *maximum_nprobes,
+            search_effort: *search_effort,
+            query_parallelism: *query_parallelism,
+            lower_bound: *lower_bound,
+            upper_bound: *upper_bound,
+            ef: *ef,
+            refine_factor: *refine_factor,
+            distance_type: *distance_type,
+            approx_mode: *approx_mode,
+            use_index: *use_index,
         }
     }
 }
@@ -3711,7 +3848,9 @@ mod tests {
             .base_table()
             .merge_insert(
                 merge,
-                Box::new(RecordBatchIterator::new(vec![Ok(source)], schema.clone())),
+                Box::new(crate::data::scannable::RecordBatchReaderScannable::new(
+                    Box::new(RecordBatchIterator::new(vec![Ok(source)], schema.clone())),
+                )),
             )
             .await
             .unwrap();
@@ -3964,6 +4103,155 @@ mod tests {
             assert!(batch.num_rows() <= max_batch_length);
         }
         assert!(saw_batch);
+    }
+
+    #[tokio::test]
+    async fn metadata_pinned_stream_and_pagination() -> Result<()> {
+        let ids = vec![Some(1), Some(2), None, Some(3), Some(2)];
+        let expected = ids.iter().filter(|id| id.is_some_and(|i| i >= 2)).count();
+        let batch = RecordBatch::try_from_iter([("id", Arc::new(Int32Array::from(ids)) as _)])?;
+        let conn = connect("memory://sdk_query_result").execute().await?;
+        let table = conn.create_table("counts", batch.clone()).execute().await?;
+        let query = table
+            .query()
+            .only_if("id >= 2")
+            .offset(1)
+            .limit(1)
+            .with_row_address(true);
+        let exact = MetadataRequest::new().track_total_hits(TrackTotalHits::Exact);
+        let mut page = query
+            .execute_with_metadata(Default::default(), exact)
+            .await?;
+        let handle = page.metadata_handle();
+        assert!(matches!(
+            handle.metadata(),
+            Err(MetadataAccessError::Pending)
+        ));
+        table.add(batch).execute().await?;
+        let first = page.try_next().await?.unwrap();
+        assert_eq!(first.num_rows(), 1);
+        let addresses = first["_rowaddr"]
+            .as_any()
+            .downcast_ref::<arrow_array::UInt64Array>()
+            .unwrap();
+        assert_eq!(addresses.value(0), 3);
+        assert!(matches!(
+            handle.metadata(),
+            Err(MetadataAccessError::Pending)
+        ));
+        assert!(page.try_next().await?.is_none());
+        let hits = handle.metadata().unwrap().total_hits.as_ref().unwrap();
+        assert_eq!(
+            (hits.value, hits.relation),
+            (expected as u64, HitRelation::Exact)
+        );
+        let subsequent = query
+            .execute_with_metadata(Default::default(), exact)
+            .await?
+            .finish()
+            .await?;
+        assert_eq!(subsequent.total_hits.unwrap().value, (expected * 2) as u64);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn metadata_cap_boundaries() -> Result<()> {
+        let batch =
+            RecordBatch::try_from_iter([("id", Arc::new(Int32Array::from(vec![1, 2, 3])) as _)])?;
+        let conn = connect("memory://sdk_cap_boundaries").execute().await?;
+        let table = conn.create_table("counts", batch).execute().await?;
+        for (cap, value, relation) in [
+            (2, 2, HitRelation::GreaterThanOrEqual),
+            (3, 3, HitRelation::GreaterThanOrEqual),
+            (4, 3, HitRelation::Exact),
+            (u64::MAX, 3, HitRelation::Exact),
+        ] {
+            let request = MetadataRequest::new().track_total_hits(TrackTotalHits::UpTo(
+                std::num::NonZeroU64::new(cap).unwrap(),
+            ));
+            let hits = table
+                .query()
+                .limit(1)
+                .execute_with_metadata(Default::default(), request)
+                .await?
+                .finish()
+                .await?
+                .total_hits
+                .unwrap();
+            assert_eq!((hits.value, hits.relation), (value, relation));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn metadata_cancellation_deadline_and_off() -> Result<()> {
+        let tmp = tempdir().unwrap();
+        let table = make_test_table(&tmp).await;
+        let fields = MetadataRequest::new().track_total_hits(TrackTotalHits::Exact);
+        let query = table.query().limit(1);
+        let mut first = query
+            .execute_with_metadata(Default::default(), fields)
+            .await?;
+        let handle = first.metadata_handle();
+        assert!(first.try_next().await?.is_some());
+        drop(first);
+        assert!(matches!(
+            handle.metadata(),
+            Err(MetadataAccessError::Cancelled)
+        ));
+
+        let mut expired = query
+            .execute_with_metadata(
+                QueryExecutionOptions {
+                    timeout: Some(Duration::ZERO),
+                    ..Default::default()
+                },
+                fields,
+            )
+            .await?;
+        assert!(matches!(
+            expired.try_next().await,
+            Err(Error::Timeout { .. })
+        ));
+        expired.close();
+        assert!(
+            matches!(expired.metadata(), Err(MetadataAccessError::Failed(err)) if matches!(err.as_ref(), Error::Timeout { .. }))
+        );
+
+        let ordinary = query
+            .execute_with_metadata(Default::default(), MetadataRequest::new())
+            .await?
+            .finish()
+            .await?;
+        assert!(ordinary.total_hits.is_none());
+        let vector = table.query().nearest_to(&[0.1; 4])?;
+        assert!(matches!(
+            vector
+                .execute_with_metadata(Default::default(), fields)
+                .await,
+            Err(err) if err.unsupported_metadata().is_some()
+        ));
+        Ok(())
+    }
+
+    #[cfg(feature = "remote")]
+    #[tokio::test]
+    async fn metadata_enterprise_rejects_before_sending() {
+        let table = crate::remote::table::RemoteTable::new_mock(
+            "counts".into(),
+            |_| -> http::Response<Vec<u8>> {
+                panic!("unexpected request for unsupported metadata")
+            },
+            None,
+        );
+        let request = MetadataRequest::new().track_total_hits(TrackTotalHits::Exact);
+        let query = Query::new(Arc::new(table));
+        assert!(matches!(
+            query
+                .execute_with_metadata(Default::default(), request)
+                .await,
+            Err(err) if err.unsupported_metadata().is_some()
+        ));
     }
 
     #[tokio::test]

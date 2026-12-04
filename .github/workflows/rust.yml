@@ -206,6 +206,8 @@ jobs:
       CXX: clang++-18
       # Preserve the repository CPU flags and use setup-mold's system linker.
       RUSTFLAGS: "-C target-cpu=haswell -C target-feature=+avx2,+fma,+f16c -C linker-features=-lld"
+      # Limit concurrent compiler and linker work, as in build-no-lock.
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v6
         with:

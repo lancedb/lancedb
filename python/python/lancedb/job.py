@@ -963,6 +963,28 @@ def _repr_payload(value: Any) -> str:
     return rendered
 
 
+def _repr_result(result: Any) -> str:
+    if not isinstance(result, dict) or type(result.get("rows_assigned")) is not int:
+        return _repr_payload(result)
+
+    # Give the refresh count its own slot so it cannot displace diagnostics.
+    parts = [f"'rows_assigned': {_PAYLOAD_REPR.repr(result['rows_assigned'])}"]
+    length = len(parts[0]) + len("{}")
+    level = _PAYLOAD_REPR.maxlevel - 1
+    keys = sorted(result.keys() - {"rows_assigned"})
+    for key in keys[: _PAYLOAD_REPR.maxdict]:
+        name = _PAYLOAD_REPR.repr1(key, level)
+        value = _PAYLOAD_REPR.repr1(result[key], level).replace("\n", "\\n")
+        entry = f"{name}: {value}"
+        length += len(", ") + len(entry)
+        if length + len(", ...") > _REPR_MAX_FIELD_LENGTH:
+            break
+        parts.append(entry)
+    if len(parts) < len(result):
+        parts.append("...")
+    return "{" + ", ".join(parts) + "}"
+
+
 def _job_repr(kind: str, job: Any) -> str:
     """Show cached job identity and bounded previews without backend calls.
 
@@ -982,10 +1004,12 @@ def _job_repr(kind: str, job: Any) -> str:
         value = getattr(job, name)()
         if value is not None:
             fields.append(f"{name}={_repr_payload(value)}")
-    for name in ("spec", "result"):
-        value = getattr(job, name)()
-        if value is not None:
-            fields.append(f"{name}={_repr_payload(value)}")
+    spec = job.spec()
+    if spec is not None:
+        fields.append(f"spec={_repr_payload(spec)}")
+    result = job.result()
+    if result is not None:
+        fields.append(f"result={_repr_result(result)}")
     if job.failure() is not None:
         fields.append(f"failure={_repr_payload(job.failure())}")
     body = "".join(f"\n{_REPR_INDENT}{field}," for field in fields)

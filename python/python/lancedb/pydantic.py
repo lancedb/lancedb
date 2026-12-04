@@ -246,10 +246,22 @@ def _py_type_to_arrow_type(py_type: Type[Any], field: FieldInfo) -> pa.DataType:
         return pa.bool_()
     elif py_type is bytes:
         return pa.binary()
-    elif py_type is date:
+    elif py_type in (date, pydantic.PastDate, pydantic.FutureDate):
         return pa.date32()
-    elif py_type is datetime:
+    elif py_type in (datetime, pydantic.PastDatetime, pydantic.FutureDatetime):
+        # PastDatetime/FutureDatetime only constrain the value and accept naive and
+        # aware values alike, so they are stored like a plain datetime.
         tz = get_extras(field, "tz")
+        return pa.timestamp("us", tz=tz)
+    elif py_type is pydantic.NaiveDatetime:
+        if get_extras(field, "tz") is not None:
+            raise ValueError(
+                "NaiveDatetime fields cannot specify a non-None 'tz' in "
+                "json_schema_extra. Remove the 'tz' setting or use AwareDatetime."
+            )
+        return pa.timestamp("us")
+    elif py_type is pydantic.AwareDatetime:
+        tz = get_extras(field, "tz") or "UTC"
         return pa.timestamp("us", tz=tz)
     elif py_type is time:
         return pa.time64("us")
@@ -288,6 +300,28 @@ def _py_type_to_arrow_type(py_type: Type[Any], field: FieldInfo) -> pa.DataType:
             )
         child = args[0]
         return _pydantic_list_child_to_arrow(child, field)
+    elif py_type is dict or get_origin(py_type) is dict:
+        args = get_args(py_type)
+        if len(args) != 2:
+            raise TypeError(
+                "Converting Pydantic type to Arrow Type: unsupported type "
+                f"{py_type}. Specify the key and value types, e.g. dict[str, int] "
+                "instead of a bare dict."
+            )
+        key_type, value_type = args
+        if _unwrap_optional_annotation(key_type) is not None:
+            raise TypeError(
+                "Converting Pydantic type to Arrow Type: unsupported type "
+                f"{py_type}. Map keys cannot be null."
+            )
+        # Map values are always nullable in Arrow, so Optional values unwrap.
+        unwrapped = _unwrap_optional_annotation(value_type)
+        return pa.map_(
+            _pydantic_type_to_arrow_type(key_type, field),
+            _pydantic_type_to_arrow_type(
+                value_type if unwrapped is None else unwrapped, field
+            ),
+        )
     raise TypeError(
         f"Converting Pydantic type to Arrow Type: unsupported type {py_type}."
     )
@@ -481,6 +515,9 @@ def pydantic_to_schema(model: Type[pydantic.BaseModel]) -> pa.Schema:
         with different types, such as ``Tuple[int, str]``, use a nested
         ``LanceModel`` (an Arrow struct) instead. Enum values must also all
         have the same type.
+    ValueError
+        If a ``NaiveDatetime`` field specifies a non-``None`` ``tz`` in
+        ``json_schema_extra``.
 
     Examples
     --------
@@ -626,7 +663,11 @@ def _model_value_to_arrow_compatible(value: Any) -> Any:
             )
         return value
     if isinstance(value, dict):
-        return {k: _model_value_to_arrow_compatible(v) for k, v in value.items()}
+        # Keys of dict fields, which are stored as maps, need the same conversion.
+        return {
+            _model_value_to_arrow_compatible(k): _model_value_to_arrow_compatible(v)
+            for k, v in value.items()
+        }
     if isinstance(value, (list, tuple)) and value:
         # Skip lists of plain scalars, such as vectors, without walking them.
         if isinstance(value[0], (int, float, str, bytes)):

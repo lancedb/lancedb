@@ -2042,6 +2042,53 @@ class AttributeAccessNamespace(LanceNamespace):
         return self._inner.describe_table(request)
 
 
+def test_query_result_uses_custom_namespace_route(tmp_path):
+    from lancedb.exceptions import UnsupportedMetadata
+
+    lancedb.connect(tmp_path).create_table("t", data=[{"id": 1, "text": "dog"}])
+
+    class QueryNamespace(LanceNamespace):
+        def __init__(self):
+            self.requests = []
+
+        def namespace_id(self):
+            return f"query-result:{tmp_path}"
+
+        def describe_table(self, request):
+            assert request.id == ["t"]
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+        def query_table(self, request):
+            self.requests.append(request)
+            if request.full_text_query is not None:
+                return _ipc_file(pa.table({"id": [1]}).slice(0, request.k))
+            assert request.columns.column_aliases == {"next_id": "id + 1"}
+            return _ipc_file(pa.table({"next_id": [2]}))
+
+    namespace = QueryNamespace()
+    db = LanceNamespaceDBConnection(
+        namespace, namespace_client_pushdown_operations=["QueryTable"]
+    )
+    table = db.open_table("t")
+    query = table.search().select({"next_id": "id + 1"})
+    expected = query.to_batches().read_all()
+    with query.to_result() as result:
+        assert pa.Table.from_batches(list(result)).equals(expected)
+        assert result.metadata().total_hits is None
+    assert expected.to_pylist() == [{"next_id": 2}]
+    assert len(namespace.requests) == 2
+    assert namespace.requests[0] == namespace.requests[1]
+
+    empty = table.search("dog", query_type="fts").limit(0)
+    with empty.to_result() as result:
+        assert sum(batch.num_rows for batch in result) == 0
+    assert namespace.requests[-1].k == 0
+    for builder in (query, empty):
+        with pytest.raises(UnsupportedMetadata):
+            builder.to_result(track_total_hits=True)
+    assert len(namespace.requests) == 3
+
+
 def test_python_namespace_attribute_access(tmp_path):
     pytest.importorskip("lance.namespace")
     root = str(tmp_path)
@@ -2219,3 +2266,65 @@ def test_subquery_filter_rejects_wrapped_nullable_membership(tmp_path):
     ]:
         with pytest.raises(NotImplementedError, match="positive IN"):
             table.search([0.0, 0.0]).where(predicate).to_arrow()
+
+
+def test_namespace_pushdown_vector_shape_and_dtype_parity(tmp_path):
+    import numpy as np
+
+    schema = pa.schema([("id", pa.int64()), ("vector", pa.list_(pa.float32(), 2))])
+    lancedb.connect(tmp_path).create_table(
+        "t", [{"id": 1, "vector": [1.0, 2.0]}], schema=schema
+    )
+
+    class VectorQueryNamespace(LanceNamespace):
+        def __init__(self):
+            self.requests = []
+
+        def namespace_id(self):
+            return f"vector-pushdown:{tmp_path}"
+
+        def describe_table(self, request):
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+        def query_table(self, request):
+            self.requests.append(request)
+            return _ipc_file(pa.table({"id": [1]}))
+
+    ns = VectorQueryNamespace()
+    table = LanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    ).open_table("t")
+
+    # (1, D) and (N, D) 2D arrays / FixedSizeListArray map to multi_vector.
+    for vec, expected_multi in (
+        (np.array([[1.0, 2.0]], dtype=np.float32), [[1.0, 2.0]]),
+        (
+            np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32),
+            [[1.0, 2.0], [3.0, 4.0]],
+        ),
+        (
+            pa.array([[1.0, 2.0]], type=pa.list_(pa.float32(), 2)),
+            [[1.0, 2.0]],
+        ),
+        (
+            pa.array([[1.0, 2.0], [3.0, 4.0]], type=pa.list_(pa.float32(), 2)),
+            [[1.0, 2.0], [3.0, 4.0]],
+        ),
+    ):
+        req_direct = _query_to_namespace_request(
+            ["t"], table.search(vec)._execution_query_object()
+        )
+        assert req_direct.vector.multi_vector == expected_multi
+        assert table.search(vec).limit(1).to_arrow()["id"].to_pylist() == [1]
+        assert ns.requests[-1].vector.multi_vector == expected_multi
+
+    # String-number, boolean, and uint8 vectors coerce for QueryTableRequestVector.
+    for vec, expected_single in (
+        (["1.0", "2.0"], [1.0, 2.0]),
+        (pa.array(["1.0", "2.0"]), [1.0, 2.0]),
+        (np.array([True, False], dtype=np.bool_), [1.0, 0.0]),
+        (pa.array([True, False]), [1.0, 0.0]),
+        (np.array([1, 2], dtype=np.uint8), [1.0, 2.0]),
+    ):
+        assert table.search(vec).limit(1).to_arrow()["id"].to_pylist() == [1]
+        assert ns.requests[-1].vector.single_vector == expected_single

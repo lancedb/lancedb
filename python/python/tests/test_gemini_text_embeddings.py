@@ -5,6 +5,7 @@ import sys
 from types import ModuleType, SimpleNamespace
 
 import numpy as np
+import pyarrow as pa
 import pytest
 
 import lancedb
@@ -91,3 +92,25 @@ def test_search_and_append_after_reopen(fake_genai, tmp_path, normalize):
         if normalize:
             expected = expected / np.linalg.norm(expected)
         assert row["vector"][:2] == pytest.approx(expected.tolist())
+
+
+def test_source_embeddings_skip_null_and_empty_texts(fake_genai, monkeypatch):
+    sent = []
+    embed_content = GeminiText.client.fget(None).models.embed_content
+
+    def record(model, contents, config):
+        sent.append([content["parts"][-1]["text"] for content in contents])
+        return embed_content(model=model, contents=contents, config=config)
+
+    model = get_registry().get("gemini-text").create()
+    monkeypatch.setattr(model.client.models, "embed_content", record)
+
+    out = model.compute_source_embeddings(pa.array(["a", None, "", "b"]))
+    assert [e is None for e in out] == [False, True, True, False]
+    assert out[0][:2].tolist() == RAW["a"]
+    assert out[3][:2].tolist() == RAW["b"]
+    assert sent == [["a", "b"]]
+
+    sent.clear()
+    assert model.compute_source_embeddings([None, ""]) == [None, None]
+    assert sent == []

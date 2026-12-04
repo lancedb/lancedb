@@ -11,6 +11,8 @@ mod prewarm;
 mod profile_tests;
 mod receipt;
 #[cfg(test)]
+mod staged_write_tests;
+#[cfg(test)]
 mod write_tests;
 
 use self::insert::{RemoteWriteExec, WriteOp};
@@ -21,6 +23,8 @@ use super::db::ServerVersion;
 use super::sql::SqlClient;
 use super::{ARROW_FILE_CONTENT_TYPE, ARROW_STREAM_CONTENT_TYPE, extract_job_id};
 use crate::blob::BlobFile;
+#[cfg(test)]
+use crate::data::scannable::RecordBatchReaderScannable;
 use crate::data::scannable::{PeekedScannable, Scannable, estimate_write_partitions};
 use crate::error::{HttpErrorSource, RemoteErrorMetadata};
 use crate::expr::expr_to_sql_string;
@@ -64,11 +68,13 @@ use crate::{
     index::{AutoIndex, Index, IndexBuilder, IndexConfig},
     query::{AnalyzePlanDistributedMetrics, QueryExecutionOptions},
     table::{
-        AddDataBuilder, BaseTable, OptimizeAction, OptimizeStats, TableDefinition, UpdateBuilder,
-        merge::MergeInsertBuilder,
+        AddDataBuilder, AddDataMode, BaseTable, OptimizeAction, OptimizeStats, StagedWriteId,
+        TableDefinition, UpdateBuilder, merge::MergeInsertBuilder,
     },
 };
-use arrow_array::{LargeBinaryArray, RecordBatch, RecordBatchReader};
+#[cfg(test)]
+use arrow_array::RecordBatchReader;
+use arrow_array::{LargeBinaryArray, RecordBatch};
 use arrow_ipc::reader::FileReader;
 use arrow_schema::{DataType, SchemaRef};
 use async_trait::async_trait;
@@ -78,7 +84,7 @@ use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion_physical_plan::{ExecutionPlan, RecordBatchStream, SendableRecordBatchStream};
 use futures::{StreamExt, TryStreamExt};
 use http::header::{ACCEPT, CONTENT_TYPE};
-use http::{HeaderName, StatusCode};
+use http::{HeaderMap, HeaderName, StatusCode};
 use lance::arrow::json::{JsonDataType, JsonSchema};
 use lance::dataset::refs::TagContents;
 use lance::dataset::scanner::DatasetRecordBatchStream;
@@ -141,6 +147,20 @@ fn check_query_snapshot_response(
 }
 
 const QUERY_VERSION_HEADER: HeaderName = HeaderName::from_static("x-lancedb-query-version");
+
+fn query_response_snapshot(headers: &HeaderMap) -> (Option<u64>, Option<&str>) {
+    let version = headers
+        .get(&QUERY_VERSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|version| *version > 0);
+    let identity = headers
+        .get(QUERY_SNAPSHOT_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| valid_query_snapshot_identity(value));
+    (version, identity)
+}
+
 /// Asks for stream framing, which is decoded as it arrives. Servers that do not
 /// stream query results ignore this and answer with file framing.
 const QUERY_ACCEPT: &str =
@@ -1500,19 +1520,8 @@ impl<S: HttpSend> RemoteTable<S> {
 
         // Legacy version headers are freshness watermarks, not proof that the
         // query and a later Blob read use the same immutable dataset.
-        let query_version = response
-            .headers()
-            .get(&QUERY_VERSION_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-            .filter(|version| *version > 0);
-
-        let query_identity = response
-            .headers()
-            .get(QUERY_SNAPSHOT_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .filter(|value| valid_query_snapshot_identity(value))
-            .map(str::to_owned);
+        let (query_version, query_identity) = query_response_snapshot(response.headers());
+        let query_identity = query_identity.map(str::to_owned);
 
         let stream = match framing {
             ArrowIpcFraming::Stream => {
@@ -1813,6 +1822,29 @@ impl<S: HttpSend> RemoteTable<S> {
         Ok(bodies)
     }
 
+    async fn check_staged_write_available(&self) -> Result<()> {
+        self.check_mutable().await?;
+        if !self.server_version.support_multipart_write() {
+            return Err(Error::NotSupported {
+                message: "staged writes require multipart write support on LanceDB Enterprise"
+                    .into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn staged_write_scope(&self) -> uuid::Uuid {
+        let address = serde_json::json!([
+            self.client.host(),
+            self.db_name,
+            self.client.database_prefix,
+            self.namespace,
+            self.name,
+            self.branch,
+        ]);
+        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, address.to_string().as_bytes())
+    }
+
     async fn create_multipart_write(&self, retries: Option<u8>) -> Result<String> {
         let request = self.apply_branch_query(self.client.post(&format!(
             "/v1/table/{}/multipart_write/create",
@@ -2082,7 +2114,7 @@ impl<S: HttpSend> RemoteTable<S> {
         let mut base_body = serde_json::json!({ "version": version });
         self.apply_branch_body(&mut base_body);
 
-        match &query {
+        match query.as_ref() {
             AnyQuery::Query(query) => {
                 let mut body = base_body.clone();
                 self.apply_query_params(&mut body, query)?;
@@ -2489,6 +2521,36 @@ impl std::error::Error for UnknownWriteOutcome {
     }
 }
 
+fn multipart_outcome_error(upload_id: &str, err: Error) -> Error {
+    let (request_id, status_code) = match &err {
+        Error::Http {
+            request_id,
+            status_code,
+            ..
+        }
+        | Error::Retry {
+            request_id,
+            status_code,
+            ..
+        } => (request_id.clone(), *status_code),
+        _ => return err,
+    };
+    if status_code.is_some_and(|status| !status.is_server_error()) {
+        return err;
+    }
+    log::warn!(
+        "Multipart write {upload_id} completion failed; commit outcome may be unknown: {err}. Check the table before retrying."
+    );
+    Error::Http {
+        request_id,
+        status_code,
+        source: Box::new(UnknownWriteOutcome {
+            upload_id: upload_id.to_owned(),
+            source: err,
+        }),
+    }
+}
+
 impl<S: HttpSend + 'static> RemoteTable<S> {
     fn is_retryable_write_error(&self, err: &Error) -> bool {
         // Transaction conflicts and explicit rate limits reject the write.
@@ -2630,17 +2692,10 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
         let result = match self.complete_multipart_write(&upload_id).await {
             Ok(result) => result,
             Err(err) => {
-                let (request_id, status_code) = match &err {
-                    Error::Http {
-                        request_id,
-                        status_code,
-                        ..
+                let status_code = match &err {
+                    Error::Http { status_code, .. } | Error::Retry { status_code, .. } => {
+                        *status_code
                     }
-                    | Error::Retry {
-                        request_id,
-                        status_code,
-                        ..
-                    } => (request_id.clone(), *status_code),
                     _ => return Err(err),
                 };
                 // These responses positively reject the commit. Cleanup remains
@@ -2660,22 +2715,7 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
                     }
                     return Err(err);
                 }
-                if status_code.is_some_and(|status| !status.is_server_error()) {
-                    return Err(err);
-                }
-                log::warn!(
-                    "Multipart write {} completion failed; commit outcome may be unknown: {}. Check the table before retrying.",
-                    upload_id,
-                    err
-                );
-                return Err(Error::Http {
-                    request_id,
-                    status_code,
-                    source: Box::new(UnknownWriteOutcome {
-                        upload_id,
-                        source: err,
-                    }),
-                });
+                return Err(multipart_outcome_error(&upload_id, err));
             }
         };
         if output.overwrite {
@@ -2726,8 +2766,12 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
             let exec = insert.clone();
             let ctx = task_ctx.clone();
             let tracker = tracker.clone();
+            // Register the partition before it is scheduled: a partition that is
+            // queued but never polled still counts as an unfinished writer, so
+            // completion cannot fire while it is pending.
+            let guard = tracker.as_ref().map(|t| t.track_task());
             join_set.spawn(async move {
-                let _guard = tracker.as_ref().map(|t| t.track_task());
+                let _guard = guard;
                 let mut stream = exec
                     .execute(partition, ctx)
                     .map_err(|e| -> Error { e.into() })?;
@@ -3694,6 +3738,78 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             status_code: None,
         })
     }
+    async fn begin_staged_write(&self, mode: AddDataMode) -> Result<StagedWriteId> {
+        self.check_staged_write_available().await?;
+        let upload = self.create_multipart_write(None).await?;
+        let upload = uuid::Uuid::parse_str(&upload).map_err(|error| Error::Runtime {
+            message: format!("invalid upload ID returned by LanceDB Enterprise: {error}"),
+        })?;
+        Ok(StagedWriteId {
+            upload,
+            mode,
+            enterprise_scope: Some(self.staged_write_scope()),
+        })
+    }
+
+    async fn open_staged_write(&self, id: &StagedWriteId) -> Result<()> {
+        self.check_staged_write_available().await?;
+        id.validate_scope(Some(self.staged_write_scope()))
+    }
+
+    async fn staged_write_schema(&self, id: &StagedWriteId) -> Result<SchemaRef> {
+        self.open_staged_write(id).await?;
+        self.schema().await
+    }
+
+    async fn stage_add(
+        &self,
+        id: &StagedWriteId,
+        add: AddDataBuilder,
+        key: uuid::Uuid,
+    ) -> Result<()> {
+        self.open_staged_write(id).await?;
+        if add.data.num_rows() == Some(0) {
+            return Ok(());
+        }
+        let table_schema = self.schema().await?;
+        crate::table::computed_columns::ensure_supported_function_metadata(&table_schema)?;
+        let table_def = TableDefinition::try_from_rich_schema(table_schema.clone())?;
+        let output = add.into_plan(&table_schema, &table_def)?;
+        let result = self.send_staged_parts(id.upload, output, key).await;
+        if let Err(error) = &result {
+            self.handle_error_invalidation(error);
+        }
+        result
+    }
+
+    async fn commit_staged_write(&self, id: &StagedWriteId) -> Result<AddResult> {
+        self.open_staged_write(id).await?;
+        let upload_id = id.upload.to_string();
+        let freshness = self.snapshot_freshness_headers();
+        // Completion is sent once. In particular, a timeout or 5xx can occur
+        // after the manifest was published. Only the caller can reconcile it.
+        let result = self
+            .complete_multipart_write(&upload_id)
+            .await
+            .map_err(|error| multipart_outcome_error(&upload_id, error));
+        if matches!(id.mode, AddDataMode::Overwrite)
+            && (result.is_ok()
+                || matches!(&result, Err(Error::Http { source, .. })
+                    if source.downcast_ref::<UnknownWriteOutcome>().is_some()))
+        {
+            self.invalidate_schema_cache();
+        }
+        let result = result?;
+        self.track_write_version(freshness, result.version);
+        Ok(result)
+    }
+
+    async fn abort_staged_write(&self, id: &StagedWriteId) -> Result<()> {
+        self.open_staged_write(id).await?;
+        self.abort_multipart_write(&id.upload.to_string(), None)
+            .await
+    }
+
     async fn add(&self, mut add: AddDataBuilder) -> Result<AddResult> {
         self.check_mutable().await?;
         ensure_remote_add_supports_write_params(add.write_options.lance_write_params.as_ref())?;
@@ -3868,6 +3984,14 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         row_ids: &[u64],
     ) -> Result<Vec<Option<BlobFile>>> {
         self.fetch_blob_files_impl(column, row_ids).await
+    }
+
+    async fn take_blob_files(
+        &self,
+        column: &str,
+        offsets: &[u64],
+    ) -> Result<Vec<Option<BlobFile>>> {
+        self.take_blob_files_impl(column, offsets).await
     }
 
     async fn open_blob_file(&self, descriptor: &crate::blob::BlobDescriptor) -> Result<BlobFile> {
@@ -4092,7 +4216,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
     async fn merge_insert(
         &self,
         mut params: MergeInsertBuilder,
-        new_data: Box<dyn RecordBatchReader + Send>,
+        mut new_data: Box<dyn Scannable>,
     ) -> Result<MergeResult> {
         params.canonicalize_filters()?;
         self.check_mutable().await?;
@@ -4115,8 +4239,8 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         // loop can re-execute the plan (and re-stream the body) on each retry.
         // This mirrors the old `send_streaming(with_retry=true)` path, which
         // likewise buffered the reader to support retries.
-        let schema = RecordBatchReader::schema(new_data.as_ref());
-        let mut batches = new_data.collect::<std::result::Result<Vec<_>, _>>()?;
+        let schema = new_data.schema();
+        let mut batches = new_data.scan_as_stream().try_collect::<Vec<_>>().await?;
         // An empty reader still carries a schema. Keep it in an empty batch so
         // the buffered source remains scannable and can be replayed on retries.
         if batches.is_empty() {
@@ -6671,7 +6795,11 @@ mod tests {
 
         let mut merge = table.merge_insert(&["some_col"]);
         merge.when_matched_update_all(Some(r#"target."A" > 0"#.into()));
-        let result = table.base_table().merge_insert(merge, data).await.unwrap();
+        let result = table
+            .base_table()
+            .merge_insert(merge, Box::new(RecordBatchReaderScannable::new(data)))
+            .await
+            .unwrap();
 
         assert_eq!(result.version, if old_server { 0 } else { 43 });
         if !old_server {
@@ -6897,7 +7025,11 @@ mod tests {
         let mut merge = table.merge_insert(&["shard_key", "id"]);
         merge.when_matched_update_all(None);
         merge.when_not_matched_insert_all();
-        let result = table.base_table().merge_insert(merge, data).await.unwrap();
+        let result = table
+            .base_table()
+            .merge_insert(merge, Box::new(RecordBatchReaderScannable::new(data)))
+            .await
+            .unwrap();
 
         assert_eq!(result.num_inserted_rows, 3);
     }
@@ -6921,7 +7053,7 @@ mod tests {
         let merge = table.merge_insert(&["id", "id"]);
         let err = table
             .base_table()
-            .merge_insert(merge, data)
+            .merge_insert(merge, Box::new(RecordBatchReaderScannable::new(data)))
             .await
             .unwrap_err();
         assert!(

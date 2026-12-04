@@ -20,6 +20,7 @@ pub struct CreateTableBuilder {
     parent: Arc<dyn Database>,
     embeddings: Vec<(EmbeddingDefinition, Arc<dyn EmbeddingFunction>)>,
     embedding_registry: Arc<dyn EmbeddingRegistry>,
+    source_collect_threshold_bytes: usize,
     request: CreateTableRequest,
 }
 
@@ -34,8 +35,15 @@ impl CreateTableBuilder {
             parent,
             embeddings: Vec::new(),
             embedding_registry,
+            source_collect_threshold_bytes:
+                crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
             request: CreateTableRequest::new(name, data),
         }
+    }
+
+    pub(crate) fn with_source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
+        self.source_collect_threshold_bytes = bytes;
+        self
     }
 
     /// Set the mode for creating the table
@@ -228,7 +236,8 @@ impl CreateTableBuilder {
             parent.create_table(self.request).await?,
             parent,
             embedding_registry,
-        ))
+        )
+        .with_source_collect_threshold_bytes(self.source_collect_threshold_bytes))
     }
 }
 

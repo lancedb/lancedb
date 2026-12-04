@@ -110,6 +110,7 @@ def json_rte_table(tmp_path):
     [
         pytest.param(pa.string(), id="utf8"),
         pytest.param(pa.large_string(), id="large-utf8"),
+        pytest.param(pa.string_view(), id="utf8-view"),
         pytest.param(
             pa.json_() if hasattr(pa, "json_") else None,
             marks=pytest.mark.skipif(

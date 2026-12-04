@@ -803,6 +803,9 @@ class FunctionVersion(_RemoteValue):
     version also requires matching the source and all other registration inputs,
     including signature, Secret bindings, models, and execution controls.
 
+    ``input_storage`` describes the Storage Integration and effective input
+    scope pinned at registration. Unbound versions have no input storage.
+
     ``gpu_class`` records the default GPU pool for this Function version.
     Column/MV creation and refresh can override it independently of the
     per-worker ``gpu_count`` in the requested runtime.
@@ -834,6 +837,7 @@ class FunctionVersion(_RemoteValue):
     runtime_digest: Optional[str] = None
     signature: FunctionSignature
     secret_bindings: tuple[SecretBinding, ...] = ()
+    input_storage: Optional[Mapping[str, Any]] = None
     created_at_millis: int
     metadata: Mapping[str, str]
     disabled: bool
@@ -1042,6 +1046,9 @@ class FunctionRegistrationRequest(_RemoteValue):
     row_timeout_seconds: Optional[float] = None
     retry_policy: Optional[FunctionRetryPolicy] = None
     secret_bindings: tuple[SecretBinding, ...] = ()
+    storage_integration: Optional[str] = None
+    storage_integration_scope: Optional[str] = None
+    storage_integration_kms_key_arn: Optional[str] = None
     models: tuple[HuggingFaceModel, ...] = ()
     refresh_lock: bool = False
 
@@ -1082,6 +1089,13 @@ class FunctionRegistrationRequest(_RemoteValue):
         """Encode the authored request for Function registration."""
         self._require_authored_runtime(self.runtime)
         return super().to_canonical_json()
+
+    def _with_input_storage(
+        self, options: Mapping[str, str]
+    ) -> FunctionRegistrationRequest:
+        if not options:
+            return self
+        return self._copy(update=options)
 
     def with_refresh_lock(self, refresh_lock: bool) -> FunctionRegistrationRequest:
         """Return this request with the registration-time refresh action set."""

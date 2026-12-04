@@ -39,6 +39,7 @@ const ANSWER: i32 = 42;
 fn init_crypto_provider() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
+        #[allow(deprecated, reason = "Use the same TLS provider as the CLI")]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }

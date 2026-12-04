@@ -15,6 +15,7 @@
 //!   1. scalar     — portable reference, also used for tails
 //!   2. avx2       — VPMADDWD on u16-widened halves, 32 elements/iter
 //!   3. avx512vnni — VPDPBUSD with XOR-0x80 bias trick, 64 elements/iter
+//!   4. dotprod    — NEON UDOT over four accumulators, 64 elements/iter
 //!
 //! ## The VNNI bias trick
 //!
@@ -41,7 +42,11 @@ lance_core::dispatch! {
         {
             &[x86::DOT_U8_AVX512_VNNI, x86::DOT_U8_AVX2, DOT_U8_SCALAR]
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        {
+            &[arm::DOT_U8_DOTPROD, DOT_U8_SCALAR]
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             &[DOT_U8_SCALAR]
         }
@@ -166,6 +171,49 @@ mod x86 {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+mod arm {
+    use std::arch::aarch64::*;
+
+    use super::{DotU8Kernel, dot_u8_scalar};
+
+    lance_core::target_kernel! {
+        #[target_features("dotprod")]
+        #[candidate(pub(super) DOT_U8_DOTPROD: DotU8Kernel)]
+        /// NEON UDOT path. 64 elements/iter, then 16 elements/iter.
+        ///
+        /// UDOT is u8 × u8, so unlike VPDPBUSD no bias correction is needed.
+        /// Four independent accumulators keep consecutive UDOT instructions from waiting
+        /// on each other. Lanes wrap mod 2^32, matching the scalar kernel.
+        pub(super) fn dot_u8_dotprod(a: &[u8], b: &[u8]) -> u32 {
+            // See `dot_u8_avx2`.
+            let len = a.len().min(b.len());
+            let (left, left_rest) = a[..len].as_chunks::<64>();
+            let (right, right_rest) = b[..len].as_chunks::<64>();
+            let mut sums = [vdupq_n_u32(0); 4];
+            for (left, right) in left.iter().zip(right) {
+                // SAFETY: Each chunk contains 64 bytes and NEON loads can be unaligned.
+                let (x, y) = unsafe { (vld1q_u8_x4(left.as_ptr()), vld1q_u8_x4(right.as_ptr())) };
+                sums[0] = vdotq_u32(sums[0], x.0, y.0);
+                sums[1] = vdotq_u32(sums[1], x.1, y.1);
+                sums[2] = vdotq_u32(sums[2], x.2, y.2);
+                sums[3] = vdotq_u32(sums[3], x.3, y.3);
+            }
+
+            let (left, left_tail) = left_rest.as_chunks::<16>();
+            let (right, right_tail) = right_rest.as_chunks::<16>();
+            for (left, right) in left.iter().zip(right) {
+                // SAFETY: Each chunk contains 16 bytes and NEON loads can be unaligned.
+                let (x, y) = unsafe { (vld1q_u8(left.as_ptr()), vld1q_u8(right.as_ptr())) };
+                sums[0] = vdotq_u32(sums[0], x, y);
+            }
+
+            let sum = vaddq_u32(vaddq_u32(sums[0], sums[1]), vaddq_u32(sums[2], sums[3]));
+            vaddvq_u32(sum).wrapping_add(dot_u8_scalar(left_tail, right_tail))
+        }
+    }
+}
+
 /// Dispatched u8 dot product, selecting the best available SIMD backend.
 ///
 /// The result is the low 32 bits of the exact dot product. Use
@@ -243,6 +291,30 @@ mod tests {
             for (label, a, b) in pattern.pairs(len) {
                 assert_kernels_match_reference(&a, &b, label);
             }
+        }
+    }
+
+    /// Every length up to 1100 hits each mix of 64-wide, 16-wide and scalar
+    /// tail steps, for every kernel stride.
+    #[test]
+    fn test_dot_u8_kernels_match_reference_for_every_length() {
+        let max = vec![u8::MAX; 1100];
+        for len in 0..=1100 {
+            let a = random(len, 2 * len as u32);
+            let b = random(len, 2 * len as u32 + 1);
+            assert_kernels_match_reference(&a, &b, "random");
+            assert_eq!(dot_u8_u64(&a, &b), dot_u8_scalar(&a, &b) as u64);
+            assert_kernels_match_reference(&max[..len], &max[..len], "max-max");
+        }
+    }
+
+    /// Guards against the tests above silently skipping the NEON kernel.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn selects_dotprod_kernel_when_supported() {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            assert!(arm::DOT_U8_DOTPROD.kernel().is_some());
+            assert_eq!(DOT_U8.selected().name(), arm::DOT_U8_DOTPROD.name());
         }
     }
 

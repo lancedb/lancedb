@@ -307,6 +307,11 @@ export class NotSupportedError extends LanceError {
   static override readonly code = "NotSupported";
 }
 
+/** The requested final metadata is unavailable for this query. */
+export class UnsupportedMetadataError extends LanceError {
+  static override readonly code = "UnsupportedMetadata";
+}
+
 /** A local operation exceeded its time limit. */
 export class TimeoutError extends LanceError {
   static override readonly code = "Timeout";
@@ -400,6 +405,7 @@ const ERROR_CLASSES = new Map<string, LanceErrorConstructor>([
   ["ColumnAlreadyExists", ColumnAlreadyExistsError],
   ["NotAComputedColumn", NotAComputedColumnError],
   ["NotSupported", NotSupportedError],
+  ["UnsupportedMetadata", UnsupportedMetadataError],
   ["Timeout", TimeoutError],
   ["Runtime", LanceRuntimeError],
   ["CreateDir", CreateDirError],
