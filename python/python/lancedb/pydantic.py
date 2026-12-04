@@ -246,9 +246,11 @@ def _py_type_to_arrow_type(py_type: Type[Any], field: FieldInfo) -> pa.DataType:
         return pa.bool_()
     elif py_type is bytes:
         return pa.binary()
-    elif py_type is date:
+    elif py_type in (date, pydantic.PastDate, pydantic.FutureDate):
         return pa.date32()
-    elif py_type is datetime:
+    elif py_type in (datetime, pydantic.PastDatetime, pydantic.FutureDatetime):
+        # PastDatetime/FutureDatetime only constrain the value and accept naive and
+        # aware values alike, so they are stored like a plain datetime.
         tz = get_extras(field, "tz")
         return pa.timestamp("us", tz=tz)
     elif py_type is pydantic.NaiveDatetime:
