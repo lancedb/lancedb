@@ -1740,7 +1740,9 @@ def test_aware_and_naive_datetime_types():
         opt_aware: Optional[pydantic.AwareDatetime] = None
         naive: pydantic.NaiveDatetime
         naive_list: List[pydantic.NaiveDatetime]
-        opt_naive: Optional[pydantic.NaiveDatetime] = None
+        opt_naive: Optional[pydantic.NaiveDatetime] = Field(
+            default=None, json_schema_extra={"tz": None}
+        )
 
     schema = pydantic_to_schema(TestModel)
 
@@ -1755,9 +1757,35 @@ def test_aware_and_naive_datetime_types():
     assert schema.field("opt_naive").nullable
 
 
-def test_aware_and_naive_datetime_round_trip(mem_db):
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        pydantic.NaiveDatetime,
+        Optional[pydantic.NaiveDatetime],
+        List[pydantic.NaiveDatetime],
+    ],
+    ids=["field", "optional", "list"],
+)
+def test_naive_datetime_rejects_timezone_extra(annotation):
+    model = pydantic.create_model(
+        "TestModel",
+        timestamp=(annotation, Field(json_schema_extra={"tz": "Asia/Shanghai"})),
+    )
+
+    with pytest.raises(ValueError, match="NaiveDatetime.*'tz'.*json_schema_extra"):
+        pydantic_to_schema(model)
+
+
+@pytest.mark.parametrize(
+    ("storage_timezone", "expected_offset"),
+    [(None, timedelta(0)), ("Asia/Shanghai", timedelta(hours=8))],
+    ids=["utc-default", "timezone-override"],
+)
+def test_aware_and_naive_datetime_round_trip(mem_db, storage_timezone, expected_offset):
     class TestModel(LanceModel):
-        aware: pydantic.AwareDatetime
+        aware: pydantic.AwareDatetime = Field(
+            json_schema_extra={"tz": storage_timezone}
+        )
         naive: pydantic.NaiveDatetime
         vector: Vector(2)
 
@@ -1778,8 +1806,9 @@ def test_aware_and_naive_datetime_round_trip(mem_db):
     tbl = mem_db.create_table("test", schema=TestModel)
     tbl.add(rows)
 
-    # Aware values come back in UTC, so compare them as instants.
-    assert tbl.search().to_pydantic(TestModel) == rows
+    result = tbl.search().to_pydantic(TestModel)
+    assert result == rows  # Aware datetime equality compares instants.
+    assert all(row.aware.utcoffset() == expected_offset for row in result)
 
 
 @pytest.mark.parametrize("container", ["field", "list", "nested", "enum"])
