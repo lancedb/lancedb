@@ -603,7 +603,12 @@ export abstract class Table {
   }
 
   /**
-   * Update existing records in the Table
+   * Update existing records in the table.
+   *
+   * Direct column values also accept signed 64-bit `bigint` and
+   * `Float32Array` with finite elements. For example, pass the result of
+   * `toArray()` on an Arrow Float32 vector.
+   *
    * @param opts.values The values to update. The keys are the column names and the values
    * are the values to set.
    * @returns {Promise<UpdateResult>} A promise that resolves to an object containing
@@ -615,7 +620,9 @@ export abstract class Table {
    */
   abstract update(
     opts: {
-      values: Map<string, IntoSql> | Record<string, IntoSql>;
+      values:
+        | Map<string, IntoSql | bigint | Float32Array>
+        | Record<string, IntoSql | bigint | Float32Array>;
     } & Partial<UpdateOptions>,
   ): Promise<UpdateResult>;
   /**
@@ -1940,7 +1947,9 @@ export class LocalTable extends Table {
     optsOrUpdates:
       | (Map<string, string> | Record<string, string>)
       | ({
-          values: Map<string, IntoSql> | Record<string, IntoSql>;
+          values:
+            | Map<string, IntoSql | bigint | Float32Array>
+            | Record<string, IntoSql | bigint | Float32Array>;
         } & Partial<UpdateOptions>)
       | ({
           valuesSql: Map<string, string> | Record<string, string>;

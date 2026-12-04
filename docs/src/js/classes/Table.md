@@ -1999,7 +1999,11 @@ preinstalled dictionary, set `LANCE_LANGUAGE_MODEL_HOME`.
 abstract update(opts): Promise<UpdateResult>
 ```
 
-Update existing records in the Table
+Update existing records in the table.
+
+Direct column values also accept signed 64-bit `bigint` and
+`Float32Array` with finite elements. For example, pass the result of
+`toArray()` on an Arrow Float32 vector.
 
 ##### Parameters
 
