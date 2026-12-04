@@ -1253,7 +1253,9 @@ mod tests {
         let index_name = indices[0].name.clone();
 
         let error = table
-            .optimize_indices(OptimizeOptions::default().with_num_threads(0))
+            .optimize(OptimizeAction::Index(
+                OptimizeOptions::default().with_num_threads(0),
+            ))
             .await
             .unwrap_err();
         assert!(error.to_string().contains("num_threads"));
@@ -1263,7 +1265,9 @@ mod tests {
         assert_eq!(stats_after_error.num_unindexed_rows, 100);
 
         table
-            .optimize_indices(OptimizeOptions::default().with_num_threads(1))
+            .optimize(OptimizeAction::Index(
+                OptimizeOptions::default().with_num_threads(1),
+            ))
             .await
             .unwrap();
 

@@ -3845,6 +3845,7 @@ class Table(ABC):
             a new delta segment. By default, Lance selects how to merge segments.
         enable_partition_rebalancing: bool, default False
             Allow IVF partition rebalancing with an explicit merge count.
+            With no merge count, automatic rebalancing remains enabled.
         index_names: list of str, optional
             Names of the indices to update. By default, update all indices.
         retrain: bool, default False
@@ -3858,6 +3859,8 @@ class Table(ABC):
         max_rows_to_consolidate: int, optional
             Positive physical row budget for merging at least two complete vector
             index segments, starting with the newest. Unset by default.
+            This mode leaves unindexed rows alone and cannot be combined with
+            a merge count, rebalancing, retraining, or a per-segment row limit.
 
         Raises
         ------

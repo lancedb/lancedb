@@ -1336,6 +1336,7 @@ impl Table {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[napi(catch_unwind)]
     pub async fn optimize_indices(
         &self,

@@ -1749,6 +1749,18 @@ export abstract class Table {
    * retrying with the settings removed.
    */
   abstract optimize(options?: Partial<OptimizeOptions>): Promise<OptimizeStats>;
+  /**
+   * List all indices that have been created with {@link Table.createIndex}
+   *
+   * On older Enterprise servers, this method omits indices named `.`, `..` or
+   * the empty string because their statistics cannot be requested safely.
+   *
+   * On LanceDB Enterprise tables, an index whose build hasn't finished may be
+   * missing (vector indices) or listed with 0 indexed rows (scalar and FTS
+   * indices), and `numUnindexedRows` may be undefined. Use
+   * {@link Table.waitForIndex} to wait until an index is ready.
+   */
+  abstract listIndices(): Promise<IndexConfig[]>;
 
   /**
    * Run index maintenance on a LanceDB Embedded table.
@@ -1762,18 +1774,6 @@ export abstract class Table {
     throw new Error("optimizeIndices is not supported on this table type");
   }
 
-  /**
-   * List all indices that have been created with {@link Table.createIndex}
-   *
-   * On older Enterprise servers, this method omits indices named `.`, `..` or
-   * the empty string because their statistics cannot be requested safely.
-   *
-   * On LanceDB Enterprise tables, an index whose build hasn't finished may be
-   * missing (vector indices) or listed with 0 indexed rows (scalar and FTS
-   * indices), and `numUnindexedRows` may be undefined. Use
-   * {@link Table.waitForIndex} to wait until an index is ready.
-   */
-  abstract listIndices(): Promise<IndexConfig[]>;
   /**
    * Tokenize a full-text search query using the tokenizer configured on an FTS index.
    *

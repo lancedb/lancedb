@@ -28,7 +28,6 @@ use arrow::{
 use lancedb::blob::{BlobDescriptor, BlobFile, BlobRangeRequest};
 use lancedb::connection::LanceFileVersion;
 use lancedb::index::scalar::FtsIndexBuilder;
-use lancedb::table::OptimizeOptions as IndexOptimizeOptions;
 use lancedb::table::{
     AddDataMode, ColumnAlteration, CompactionMode, CompactionOptions, DeltaRef, Duration,
     FieldMetadataUpdate, FtsToken as LanceDbFtsToken, FunctionRefreshPlanningConfig,
@@ -2540,6 +2539,7 @@ impl Table {
     }
 
     /// Incrementally reindex the table's indices.
+    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         *,
         num_indices_to_merge=None,
@@ -2561,7 +2561,7 @@ impl Table {
         max_rows_to_consolidate: Option<u64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self_.inner_ref()?.clone();
-        let mut options = IndexOptimizeOptions::default();
+        let mut options = lancedb::table::OptimizeOptions::default();
         options.num_indices_to_merge = num_indices_to_merge;
         options.enable_partition_rebalancing = enable_partition_rebalancing;
         options.index_names = index_names;
