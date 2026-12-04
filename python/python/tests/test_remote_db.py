@@ -4598,7 +4598,9 @@ def test_query_object_sync_matches_local(mem_db, query, search_kwargs, expected_
 
 
 @pytest.mark.parametrize("fast_search", [None, False, True])
-@pytest.mark.parametrize("query,query_type", [([1, 2, 3], "vector"), ("hello", "fts")])
+@pytest.mark.parametrize(
+    "query,query_type", [(None, "auto"), ([1, 2, 3], "vector"), ("hello", "fts")]
+)
 def test_query_object_sync_preserves_fast_search(fast_search, query, query_type):
     vector_columns = {"vector": 3} if query_type == "vector" else {}
     with query_test_table(None, vector_columns=vector_columns) as table:
@@ -5608,6 +5610,27 @@ async def test_async_hybrid_zero_limit_sends_no_query(offset):
         with pytest.raises(ValueError, match="k must be positive"):
             await query.to_arrow()
     assert query_ks == []
+
+
+@pytest.mark.parametrize("fast_search", [None, False, True])
+def test_query_sync_filtered_scan_fast_search_wire(fast_search):
+    bodies = []
+
+    def handler(body):
+        bodies.append(body)
+        return pa.table({"id": [0]})
+
+    with query_test_table(handler) as table:
+        query = table.search(fast_search=fast_search).where("id = 0")
+        assert query.to_list() == [{"id": 0}]
+
+    assert len(bodies) == 1
+    body = bodies[0]
+    assert body["filter"] == "id = 0"
+    if fast_search is None:
+        assert "fast_search" not in body
+    else:
+        assert body["fast_search"] is fast_search
 
 
 @pytest.mark.parametrize("use_kwarg", [True, False])

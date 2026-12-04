@@ -1910,7 +1910,8 @@ class Query(pydantic.BaseModel):
         Skip a flat search of unindexed data. This will improve
         search performance but search results will not include unindexed data.
 
-        The default is False
+        If unset, Embedded searches all data and Enterprise uses its server
+        default. Set False to include unindexed data explicitly.
     """
 
     # Internal: the sync query layer already prepared blob row ids.
@@ -2155,7 +2156,7 @@ class LanceQueryBuilder(ABC):
             )
 
         if query is None:
-            return LanceEmptyQueryBuilder(table)
+            return LanceEmptyQueryBuilder(table, fast_search=fast_search)
 
         # remember the string query for reranking purpose
         str_query = query if isinstance(query, str) else None
@@ -4166,6 +4167,10 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
 
 
 class LanceEmptyQueryBuilder(LanceQueryBuilder):
+    def __init__(self, table: "Table", fast_search: Optional[bool] = None):
+        super().__init__(table)
+        self._fast_search = fast_search
+
     def limit(self, limit: Union[int, None]) -> Self:
         """Set the maximum rows for a plain scan. Zero returns no rows.
 
@@ -4285,6 +4290,7 @@ class LanceEmptyQueryBuilder(LanceQueryBuilder):
             offset=self._offset,
             order_by=self._order_by,
             scan_in_order=self._scan_in_order,
+            fast_search=self._fast_search,
         )
 
     def output_schema(self) -> pa.Schema:
