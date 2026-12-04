@@ -4911,18 +4911,21 @@ class AsyncQueryBase(object):
         blob_sources: dict[str, str],
         schema: Optional[pa.Schema] = None,
     ) -> AsyncRecordBatchReader:
-        prev_blob_row_id_prepared = self._blob_row_id_prepared
         if blob_mode == "descriptions":
-            self._blob_row_id_prepared = True
-        try:
+            reader = await self._execute_batches(
+                max_batch_length=max_batch_length,
+                timeout=timeout,
+                blob_sources={},
+                schema=schema,
+                prepare_blob_row_id=False,
+            )
+        else:
             reader = await self._execute_batches(
                 max_batch_length=max_batch_length,
                 timeout=timeout,
                 blob_sources=blob_sources if blob_mode == "bytes" else {},
                 schema=schema,
             )
-        finally:
-            self._blob_row_id_prepared = prev_blob_row_id_prepared
         if blob_mode == "lazy":
             return reader
 
@@ -4980,6 +4983,7 @@ class AsyncQueryBase(object):
         timeout: Optional[timedelta] = None,
         blob_sources: Optional[dict[str, str]] = None,
         schema: Optional[pa.Schema] = None,
+        prepare_blob_row_id: bool = True,
     ) -> AsyncRecordBatchReader:
         self._ensure_fragment_constraints_supported("to_batches()")
         if (
@@ -4999,7 +5003,7 @@ class AsyncQueryBase(object):
                 timeout=timeout,
                 schema=schema,
             )
-        if not self._blob_row_id_prepared:
+        if prepare_blob_row_id and not self._blob_row_id_prepared:
             await self._maybe_add_blob_row_id(schema=schema)
         return AsyncRecordBatchReader(
             await self._inner.execute(
@@ -6145,6 +6149,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
         timeout: Optional[timedelta] = None,
         blob_sources: Optional[dict[str, str]] = None,
         schema: Optional[pa.Schema] = None,
+        prepare_blob_row_id: bool = True,
     ) -> AsyncRecordBatchReader:
         try:
             reader = await super()._execute_batches(
@@ -6152,6 +6157,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
                 timeout=timeout,
                 blob_sources=blob_sources,
                 schema=schema,
+                prepare_blob_row_id=prepare_blob_row_id,
             )
             results = pa.Table.from_batches(await reader.read_all(), reader.schema)
         except Exception as error:
@@ -6594,6 +6600,7 @@ class AsyncVectorQuery(
         timeout: Optional[timedelta] = None,
         blob_sources: Optional[dict[str, str]] = None,
         schema: Optional[pa.Schema] = None,
+        prepare_blob_row_id: bool = True,
     ) -> AsyncRecordBatchReader:
         await self._check_rrf_vector_query(schema=schema)
         reader = await super()._execute_batches(
@@ -6601,6 +6608,7 @@ class AsyncVectorQuery(
             timeout=timeout,
             blob_sources=blob_sources,
             schema=schema,
+            prepare_blob_row_id=prepare_blob_row_id,
         )
         if self._reranker is None:
             return reader
@@ -6856,7 +6864,9 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         timeout: Optional[timedelta] = None,
         blob_sources: Optional[dict[str, str]] = None,
         schema: Optional[pa.Schema] = None,
+        prepare_blob_row_id: bool = True,
     ) -> AsyncRecordBatchReader:
+        del prepare_blob_row_id
         # WAL-PK-FUSION: without the fallback, this body is `_run_hybrid`'s.
         return await _wal_hybrid.with_pk_fallback_async(
             lambda: self._run_hybrid(

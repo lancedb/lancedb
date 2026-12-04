@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import asyncio
 import ctypes
 import io
 import subprocess
 import sys
 import textwrap
+from contextlib import suppress
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -3891,3 +3893,261 @@ async def test_async_plain_blob_scan_avoids_to_query_request_and_reuses_builder(
     q_cls = _CustomQuery(table.query()._inner, table)
     assert q_cls._needs_lance_scanner() is True
     assert _CustomQuery.class_calls == 1
+
+
+async def _wait_for_gate(event: asyncio.Event, task: asyncio.Task) -> None:
+    waiter = asyncio.create_task(event.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {waiter, task}, return_when=asyncio.FIRST_COMPLETED
+        )
+    finally:
+        waiter.cancel()
+        with suppress(asyncio.CancelledError):
+            await waiter
+    if task in done and not event.is_set():
+        task.result()
+        raise AssertionError("task finished before reaching gate")
+
+
+class _GatedExecuteProxy(_CountingInnerProxy):
+    def __init__(
+        self,
+        inner,
+        gates: list[tuple[asyncio.Event, asyncio.Event]],
+        **kwargs,
+    ):
+        super().__init__(inner, **kwargs)
+        self._gates = gates
+        self._gate_calls = 0
+
+    async def execute(self, *args, **kwargs):
+        call_idx = self._gate_calls
+        self._gate_calls += 1
+        if call_idx < len(self._gates):
+            entered, release = self._gates[call_idx]
+            entered.set()
+            await release.wait()
+        return await super().execute(*args, **kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["scan", "vector", "fts", "take"])
+async def test_async_blob_overlapping_descriptions_and_lazy_preserve_row_id(shape):
+    db = await lancedb.connect_async("memory:///")
+    table = await _hybrid_blob_table_async(db)
+
+    if shape == "scan":
+        query = table.query().where("id < 3").select(["id", "image"])
+    elif shape == "take":
+        query = table.take_offsets([0, 1]).select(["id", "image"])
+    elif shape == "vector":
+        query = table.query().nearest_to([1.0, 0.0]).select(["id", "image"]).limit(2)
+    else:
+        query = table.query().nearest_to_text("hello").select(["id", "image"]).limit(2)
+
+    desc_entered = asyncio.Event()
+    release_desc = asyncio.Event()
+    lazy_entered = asyncio.Event()
+    release_lazy = asyncio.Event()
+    proxy = _GatedExecuteProxy(
+        query._inner,
+        gates=[(desc_entered, release_desc), (lazy_entered, release_lazy)],
+    )
+    query._inner = proxy
+
+    task1: asyncio.Task | None = None
+    task2: asyncio.Task | None = None
+    try:
+        task1 = asyncio.create_task(query.to_batches(blob_mode="descriptions"))
+        await _wait_for_gate(desc_entered, task1)
+
+        task2 = asyncio.create_task(query.to_batches(blob_mode="lazy"))
+        await _wait_for_gate(lazy_entered, task2)
+
+        release_desc.set()
+        desc_reader = await task1
+        release_lazy.set()
+        lazy_reader = await task2
+    finally:
+        release_desc.set()
+        release_lazy.set()
+        pending = [t for t in (task1, task2) if t is not None and not t.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    desc_tbl = pa.Table.from_batches(
+        await desc_reader.read_all(), schema=desc_reader.schema
+    )
+    assert "_rowid" not in desc_reader.schema.names
+    assert "_lance_row_id" not in str(desc_reader.schema)
+    assert sorted(desc_tbl["id"].to_pylist()) == [1, 2]
+
+    lazy_tbl = pa.Table.from_batches(
+        await lazy_reader.read_all(), schema=lazy_reader.schema
+    )
+    assert "_rowid" in lazy_reader.schema.names
+    assert "_lance_row_id" not in str(lazy_reader.schema)
+    lazy_ids = lazy_tbl["id"].to_pylist()
+    assert sorted(lazy_ids) == [1, 2]
+    fetched = await table.fetch_blobs("image", lazy_tbl["_rowid"].to_pylist())
+    assert dict(zip(lazy_ids, fetched.to_pylist(), strict=True)) == {
+        1: b"alpha",
+        2: b"beta",
+    }
+
+    assert query._blob_row_id_prepared is False
+
+    next_reader = await query.to_batches(blob_mode="lazy")
+    await next_reader.read_all()
+    assert "_rowid" in next_reader.schema.names
+
+    next_tbl = await query.to_arrow(blob_mode="lazy")
+    assert "_lance_row_id" in next_tbl.schema.field("image").type.names
+    assert "_rowid" not in next_tbl.column_names
+    assert proxy.to_query_request_calls == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overlap", ["to_arrow", "to_result"])
+async def test_async_blob_overlapping_descriptions_with_eager_and_result(overlap):
+    db = await lancedb.connect_async("memory:///")
+    table = await _hybrid_blob_table_async(db)
+    query = table.query().where("id < 3").select(["id", "image"])
+
+    desc_entered = asyncio.Event()
+    release_desc = asyncio.Event()
+    proxy = _GatedExecuteProxy(
+        query._inner,
+        gates=[(desc_entered, release_desc)],
+    )
+    query._inner = proxy
+
+    task1: asyncio.Task | None = None
+    try:
+        task1 = asyncio.create_task(query.to_batches(blob_mode="descriptions"))
+        await _wait_for_gate(desc_entered, task1)
+
+        if overlap == "to_arrow":
+            tbl = await query.to_arrow(blob_mode="lazy")
+            assert "_lance_row_id" in tbl.schema.field("image").type.names
+            assert "_rowid" not in tbl.column_names
+            assert sorted(tbl["id"].to_pylist()) == [1, 2]
+        else:
+            async with await query.to_result() as res:
+                result_batches = [b async for b in res.batches]
+            assert result_batches
+            assert "_rowid" in result_batches[0].schema.names
+            assert sorted(pa.Table.from_batches(result_batches)["id"].to_pylist()) == [
+                1,
+                2,
+            ]
+
+        release_desc.set()
+        desc_reader = await task1
+    finally:
+        release_desc.set()
+        if task1 is not None and not task1.done():
+            task1.cancel()
+            await asyncio.gather(task1, return_exceptions=True)
+
+    desc_tbl = pa.Table.from_batches(
+        await desc_reader.read_all(), schema=desc_reader.schema
+    )
+    assert "_rowid" not in desc_reader.schema.names
+    assert "_lance_row_id" not in str(desc_reader.schema)
+    assert sorted(desc_tbl["id"].to_pylist()) == [1, 2]
+    assert query._blob_row_id_prepared is False
+    assert proxy.to_query_request_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_async_hybrid_blob_overlapping_descriptions_and_lazy_preserve_row_id():
+    db = await lancedb.connect_async("memory:///")
+    table = await _hybrid_blob_table_async(db)
+    query = (
+        table.query()
+        .nearest_to([1.0, 0.0])
+        .nearest_to_text("hello")
+        .select(["id", "image"])
+        .limit(2)
+    )
+
+    proxy = _CountingInnerProxy(query._inner, wrap_children=True)
+    query._inner = proxy
+
+    desc_entered = asyncio.Event()
+    release_desc = asyncio.Event()
+    lazy_entered = asyncio.Event()
+    release_lazy = asyncio.Event()
+    orig_run_hybrid = query._run_hybrid
+    gate_calls = 0
+
+    async def gated_run_hybrid(*args, **kwargs):
+        nonlocal gate_calls
+        call_idx = gate_calls
+        gate_calls += 1
+        if call_idx == 0:
+            desc_entered.set()
+            await release_desc.wait()
+        elif call_idx == 1:
+            lazy_entered.set()
+            await release_lazy.wait()
+        return await orig_run_hybrid(*args, **kwargs)
+
+    query._run_hybrid = gated_run_hybrid
+
+    task1: asyncio.Task | None = None
+    task2: asyncio.Task | None = None
+    try:
+        task1 = asyncio.create_task(query.to_batches(blob_mode="descriptions"))
+        await _wait_for_gate(desc_entered, task1)
+
+        task2 = asyncio.create_task(query.to_batches(blob_mode="lazy"))
+        await _wait_for_gate(lazy_entered, task2)
+
+        release_desc.set()
+        desc_reader = await task1
+        release_lazy.set()
+        lazy_reader = await task2
+    finally:
+        release_desc.set()
+        release_lazy.set()
+        pending = [t for t in (task1, task2) if t is not None and not t.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    desc_tbl = pa.Table.from_batches(
+        await desc_reader.read_all(), schema=desc_reader.schema
+    )
+    assert "_rowid" not in desc_reader.schema.names
+    assert "_lance_row_id" not in str(desc_reader.schema)
+    assert sorted(desc_tbl["id"].to_pylist()) == [1, 2]
+
+    lazy_tbl = pa.Table.from_batches(
+        await lazy_reader.read_all(), schema=lazy_reader.schema
+    )
+    assert "_rowid" in lazy_reader.schema.names
+    assert "_lance_row_id" not in str(lazy_reader.schema)
+    lazy_ids = lazy_tbl["id"].to_pylist()
+    assert sorted(lazy_ids) == [1, 2]
+    fetched = await table.fetch_blobs("image", lazy_tbl["_rowid"].to_pylist())
+    assert dict(zip(lazy_ids, fetched.to_pylist(), strict=True)) == {
+        1: b"alpha",
+        2: b"beta",
+    }
+
+    assert query._blob_row_id_prepared is False
+
+    next_reader = await query.to_batches(blob_mode="lazy")
+    await next_reader.read_all()
+    assert "_rowid" in next_reader.schema.names
+
+    next_tbl = await query.to_arrow(blob_mode="lazy")
+    assert "_lance_row_id" in next_tbl.schema.field("image").type.names
+    assert "_rowid" not in next_tbl.column_names
+    assert proxy.to_query_request_calls == 0
