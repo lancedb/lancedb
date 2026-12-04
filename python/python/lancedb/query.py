@@ -1907,10 +1907,12 @@ class Query(pydantic.BaseModel):
 
         This will only be set on FTS or hybrid queries.
     fast_search: Optional[bool]
-        Skip a flat search of unindexed data. This will improve
-        search performance but search results will not include unindexed data.
+        ``True`` searches only indexed data. ``False`` includes unindexed rows.
 
-        The default is False
+        With the default ``None``, Embedded includes unindexed rows and
+        Enterprise uses the server's fast search setting. In Python, use
+        ``table.search(query_vector, fast_search=False)`` to include unindexed
+        rows when the Enterprise server defaults to fast search.
     """
 
     # Internal: the sync query layer already prepared blob row ids.
