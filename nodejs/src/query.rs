@@ -5,9 +5,8 @@ use std::sync::Arc;
 
 use crate::error::NapiErrorExt;
 use crate::error::convert_error;
-use crate::iterator::RecordBatchIterator;
-use crate::rerankers::RerankHybridCallbackArgs;
-use crate::rerankers::Reranker;
+use crate::iterator::{NativeQueryResult, RecordBatchIterator};
+use crate::rerankers::{RerankHybridCallbackArgs, RerankVectorCallbackArgs, Reranker};
 use crate::util::{parse_distance_type, schema_to_buffer};
 use arrow_array::{
     Array, Float16Array as ArrowFloat16Array, Float32Array as ArrowFloat32Array,
@@ -15,6 +14,7 @@ use arrow_array::{
 };
 use arrow_buffer::ScalarBuffer;
 use half::f16;
+use lancedb::ApproxMode;
 use lancedb::index::scalar::{
     BooleanQuery, BoostQuery, FtsQuery, FullTextSearchQuery, MatchQuery, MultiMatchQuery, Occur,
     Operator, PhraseQuery,
@@ -46,6 +46,25 @@ impl From<ColumnOrdering> for LanceDbColumnOrdering {
             (false, false) => Self::desc_nulls_last(value.column_name),
         }
     }
+}
+
+fn metadata_request(
+    track: bool,
+    cap: Option<BigInt>,
+) -> napi::Result<lancedb::query::MetadataRequest> {
+    use lancedb::query::{MetadataRequest, TrackTotalHits};
+    let mode = if let Some(cap) = cap {
+        let (negative, value, lossless) = cap.get_u64();
+        let cap = std::num::NonZeroU64::new(value)
+            .filter(|_| !negative && lossless)
+            .ok_or_else(|| napi::Error::from_reason("trackTotalHits must be a positive u64"))?;
+        TrackTotalHits::UpTo(cap)
+    } else if track {
+        TrackTotalHits::Exact
+    } else {
+        TrackTotalHits::Off
+    };
+    Ok(MetadataRequest::new().track_total_hits(mode))
 }
 
 fn analyze_plan_options(
@@ -174,6 +193,11 @@ impl Query {
     }
 
     #[napi]
+    pub fn ordered_results(&mut self, ordered: bool) {
+        self.inner = self.inner.clone().ordered_results(ordered);
+    }
+
+    #[napi]
     pub fn order_by(&mut self, ordering: Option<Vec<ColumnOrdering>>) -> napi::Result<()> {
         let ordering = ordering.map(|ordering| {
             ordering
@@ -192,16 +216,30 @@ impl Query {
     }
 
     #[napi(catch_unwind)]
+    pub async fn execute_with_metadata(
+        &self,
+        track: bool,
+        cap: Option<BigInt>,
+    ) -> napi::Result<NativeQueryResult> {
+        let request = metadata_request(track, cap)?;
+        let options = QueryExecutionOptions::default().with_optional_max_batch_length(None);
+        let result = self
+            .inner
+            .execute_with_metadata(options, request)
+            .await
+            .default_error()?;
+        Ok(NativeQueryResult::new(result))
+    }
+
+    #[napi(catch_unwind)]
     pub async fn execute(
         &self,
         max_batch_length: Option<u32>,
         timeout_ms: Option<u32>,
         with_row_id: Option<bool>,
     ) -> napi::Result<RecordBatchIterator> {
-        let mut execution_opts = QueryExecutionOptions::default();
-        if let Some(max_batch_length) = max_batch_length {
-            execution_opts.max_batch_length = max_batch_length;
-        }
+        let mut execution_opts =
+            QueryExecutionOptions::default().with_optional_max_batch_length(max_batch_length);
         if let Some(timeout_ms) = timeout_ms {
             execution_opts.timeout = Some(std::time::Duration::from_millis(timeout_ms as u64))
         }
@@ -213,23 +251,16 @@ impl Query {
         let inner_stream = query
             .execute_with_options(execution_opts)
             .await
-            .map_err(|e| {
-                napi::Error::from_reason(format!(
-                    "Failed to execute query stream: {}",
-                    convert_error(&e)
-                ))
-            })?;
+            .map_err(|e| convert_error(&e))?;
         Ok(RecordBatchIterator::new(inner_stream))
     }
 
     #[napi]
     pub async fn explain_plan(&self, verbose: bool) -> napi::Result<String> {
-        self.inner.explain_plan(verbose).await.map_err(|e| {
-            napi::Error::from_reason(format!(
-                "Failed to retrieve the query plan: {}",
-                convert_error(&e)
-            ))
-        })
+        self.inner
+            .explain_plan(verbose)
+            .await
+            .map_err(|e| convert_error(&e))
     }
 
     #[napi(catch_unwind)]
@@ -238,12 +269,7 @@ impl Query {
         self.inner
             .analyze_plan_with_options(options)
             .await
-            .map_err(|e| {
-                napi::Error::from_reason(format!(
-                    "Failed to execute analyze plan: {}",
-                    convert_error(&e)
-                ))
-            })
+            .map_err(|e| convert_error(&e))
     }
 }
 
@@ -353,6 +379,13 @@ impl VectorQuery {
     }
 
     #[napi]
+    pub fn approx_mode(&mut self, approx_mode: String) -> napi::Result<()> {
+        let approx_mode = ApproxMode::try_from(approx_mode.as_str()).default_error()?;
+        self.inner = self.inner.clone().approx_mode(approx_mode);
+        Ok(())
+    }
+
+    #[napi]
     pub fn bypass_vector_index(&mut self) {
         self.inner = self.inner.clone().bypass_vector_index()
     }
@@ -408,10 +441,17 @@ impl VectorQuery {
     pub fn rerank(
         &mut self,
         rerank_hybrid: Function<RerankHybridCallbackArgs, Promise<Buffer>>,
+        rerank_vector: Option<Function<RerankVectorCallbackArgs, Promise<Buffer>>>,
+        output_schema: Option<Function<Buffer, Promise<Buffer>>>,
     ) -> napi::Result<()> {
-        let reranker = Reranker::new(rerank_hybrid)?;
+        let reranker = Reranker::new(rerank_hybrid, rerank_vector, output_schema)?;
         self.inner = self.inner.clone().rerank(Arc::new(reranker));
         Ok(())
+    }
+
+    #[napi]
+    pub fn ordered_results(&mut self, ordered: bool) {
+        self.inner = self.inner.clone().ordered_results(ordered);
     }
 
     #[napi]
@@ -433,16 +473,30 @@ impl VectorQuery {
     }
 
     #[napi(catch_unwind)]
+    pub async fn execute_with_metadata(
+        &self,
+        track: bool,
+        cap: Option<BigInt>,
+    ) -> napi::Result<NativeQueryResult> {
+        let request = metadata_request(track, cap)?;
+        let options = QueryExecutionOptions::default().with_optional_max_batch_length(None);
+        let result = self
+            .inner
+            .execute_with_metadata(options, request)
+            .await
+            .default_error()?;
+        Ok(NativeQueryResult::new(result))
+    }
+
+    #[napi(catch_unwind)]
     pub async fn execute(
         &self,
         max_batch_length: Option<u32>,
         timeout_ms: Option<u32>,
         with_row_id: Option<bool>,
     ) -> napi::Result<RecordBatchIterator> {
-        let mut execution_opts = QueryExecutionOptions::default();
-        if let Some(max_batch_length) = max_batch_length {
-            execution_opts.max_batch_length = max_batch_length;
-        }
+        let mut execution_opts =
+            QueryExecutionOptions::default().with_optional_max_batch_length(max_batch_length);
         if let Some(timeout_ms) = timeout_ms {
             execution_opts.timeout = Some(std::time::Duration::from_millis(timeout_ms as u64))
         }
@@ -454,23 +508,16 @@ impl VectorQuery {
         let inner_stream = query
             .execute_with_options(execution_opts)
             .await
-            .map_err(|e| {
-                napi::Error::from_reason(format!(
-                    "Failed to execute query stream: {}",
-                    convert_error(&e)
-                ))
-            })?;
+            .map_err(|e| convert_error(&e))?;
         Ok(RecordBatchIterator::new(inner_stream))
     }
 
     #[napi]
     pub async fn explain_plan(&self, verbose: bool) -> napi::Result<String> {
-        self.inner.explain_plan(verbose).await.map_err(|e| {
-            napi::Error::from_reason(format!(
-                "Failed to retrieve the query plan: {}",
-                convert_error(&e)
-            ))
-        })
+        self.inner
+            .explain_plan(verbose)
+            .await
+            .map_err(|e| convert_error(&e))
     }
 
     #[napi(catch_unwind)]
@@ -479,12 +526,7 @@ impl VectorQuery {
         self.inner
             .analyze_plan_with_options(options)
             .await
-            .map_err(|e| {
-                napi::Error::from_reason(format!(
-                    "Failed to execute analyze plan: {}",
-                    convert_error(&e)
-                ))
-            })
+            .map_err(|e| convert_error(&e))
     }
 }
 
@@ -526,6 +568,21 @@ impl TakeQuery {
     }
 
     #[napi(catch_unwind)]
+    pub async fn execute_with_metadata(
+        &self,
+        track: bool,
+        cap: Option<BigInt>,
+    ) -> napi::Result<NativeQueryResult> {
+        let request = metadata_request(track, cap)?;
+        let result = self
+            .inner
+            .execute_with_metadata(Default::default(), request)
+            .await
+            .default_error()?;
+        Ok(NativeQueryResult::new(result))
+    }
+
+    #[napi(catch_unwind)]
     pub async fn execute(
         &self,
         max_batch_length: Option<u32>,
@@ -547,23 +604,16 @@ impl TakeQuery {
         let inner_stream = query
             .execute_with_options(execution_opts)
             .await
-            .map_err(|e| {
-                napi::Error::from_reason(format!(
-                    "Failed to execute query stream: {}",
-                    convert_error(&e)
-                ))
-            })?;
+            .map_err(|e| convert_error(&e))?;
         Ok(RecordBatchIterator::new(inner_stream))
     }
 
     #[napi]
     pub async fn explain_plan(&self, verbose: bool) -> napi::Result<String> {
-        self.inner.explain_plan(verbose).await.map_err(|e| {
-            napi::Error::from_reason(format!(
-                "Failed to retrieve the query plan: {}",
-                convert_error(&e)
-            ))
-        })
+        self.inner
+            .explain_plan(verbose)
+            .await
+            .map_err(|e| convert_error(&e))
     }
 
     #[napi(catch_unwind)]
@@ -572,12 +622,7 @@ impl TakeQuery {
         self.inner
             .analyze_plan_with_options(options)
             .await
-            .map_err(|e| {
-                napi::Error::from_reason(format!(
-                    "Failed to execute analyze plan: {}",
-                    convert_error(&e)
-                ))
-            })
+            .map_err(|e| convert_error(&e))
     }
 }
 

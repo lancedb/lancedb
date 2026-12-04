@@ -1,7 +1,7 @@
 ---
 title: "LanceDB CLI"
-sidebarTitle: "Command line"
-description: "Connect to LanceDB, run SQL, and manage connection profiles with the lancedb command-line client."
+sidebarTitle: "CLI"
+description: "Install the LanceDB CLI, connect to a deployment, run SQL, and manage connection profiles."
 icon: terminal
 keywords: ["cli", "command line", "sql", "profiles", "authentication"]
 ---
@@ -10,21 +10,129 @@ Use the `lancedb` command-line client to open an interactive SQL shell, run a
 statement, or execute a SQL file. SQL requires a running deployment with an
 [Arrow Flight SQL endpoint](/basics/sql#sql-is-remote).
 
+This public client exposes `auth`, `profile`, and `sql`. Commands such as
+`lancedb admin ...` and `lancedb job ...` require the Enterprise administrative
+CLI from your deployment administrator; the public client archive and source
+installation below do not include them. Use `lancedb sql --command` for SQL
+statements supported by your deployment.
+
 ## Install
 
-With Rust and Git installed, build the CLI from the LanceDB repository:
+On Apple Silicon macOS or Linux (x86-64 or ARM64), install the CLI with
+Homebrew, the hosted shell installer, or Python tools.
+
+### Homebrew
 
 ```sh
+brew install lancedb/tap/lancedb
+lancedb --version
+```
+
+To upgrade an existing Homebrew installation, run `brew upgrade lancedb/tap/lancedb`.
+
+### Shell installer
+
+The installer downloads the latest stable CLI for your platform, verifies the archive's
+SHA-256 checksum, and installs the executable in `$HOME/.local/bin`.
+
+```sh
+curl -fsSL https://downloads.lancedb.com/cli/install.sh | sh
+"$HOME/.local/bin/lancedb" --version
+```
+
+Add `$HOME/.local/bin` to your `PATH` to run `lancedb` by name. To install a
+specific release, pass the tag to `sh`, for example
+`curl -fsSL https://downloads.lancedb.com/cli/install.sh | LANCEDB_VERSION=v0.42.0 sh`.
+If you already use the Enterprise CLI, set `LANCEDB_INSTALL_DIR` to a separate
+absolute directory and invoke the public CLI by its full path. To upgrade, move
+the existing executable first.
+
+### Python (uvx or pipx)
+
+The [`lancedb-tools` package on PyPI](https://pypi.org/project/lancedb-tools/) provides the `lancedb` command.
+To run the CLI once with uv, use:
+
+```sh
+uvx --from lancedb-tools lancedb --version
+```
+
+To keep the CLI on your `PATH`, install it with pipx:
+
+```sh
+pipx install lancedb-tools
+lancedb --version
+```
+
+### Manual download
+
+Download a CLI archive and `SHA256SUMS` from the
+[LanceDB releases page](https://github.com/lancedb/lancedb/releases). The CLI
+shares the SDK release version.
+
+| Platform | Target | Requirements |
+| --- | --- | --- |
+| Linux x86_64 | `x86_64-unknown-linux-gnu` | glibc 2.28 or newer; Haswell-compatible CPU with AVX2, FMA, and F16C |
+| Linux ARM64 | `aarch64-unknown-linux-gnu` | glibc 2.28 or newer |
+| macOS Apple Silicon | `aarch64-apple-darwin` | macOS 14 or newer |
+
+Set the version and target to match your chosen release and platform:
+
+```sh
+CLI_VERSION=0.42.0 # Replace with the release version you want
+CLI_TARGET=aarch64-apple-darwin
+CLI_STEM="lancedb-v${CLI_VERSION}-${CLI_TARGET}"
+CLI_RELEASE_URL="https://github.com/lancedb/lancedb/releases/download/v${CLI_VERSION}"
+curl -fLO "${CLI_RELEASE_URL}/${CLI_STEM}.tar.gz"
+curl -fLO "${CLI_RELEASE_URL}/SHA256SUMS"
+awk -v archive="${CLI_STEM}.tar.gz" '$2 == archive' SHA256SUMS > "${CLI_STEM}.sha256"
+```
+
+Verify the downloaded archive before extracting it. On Linux:
+
+```sh
+sha256sum --check "${CLI_STEM}.sha256"
+```
+
+On macOS:
+
+```sh
+shasum -a 256 --check "${CLI_STEM}.sha256"
+```
+
+After the checksum passes, install the executable into a directory on your `PATH`:
+
+```sh
+tar -xzf "${CLI_STEM}.tar.gz"
+mkdir -p "$HOME/.local/bin"
+install -m 755 "${CLI_STEM}/lancedb" "$HOME/.local/bin/lancedb"
+export PATH="$HOME/.local/bin:$PATH"
+lancedb --version
+```
+
+Add `$HOME/.local/bin` to your shell's `PATH` configuration to use it in future
+sessions. Each archive also contains the license and Rust third-party notices.
+
+### Build from source
+
+With Rust and Git installed, build the CLI from the LanceDB repository. Check
+out a release tag to build that version:
+
+<CodeGroup>
+```bash Bash icon="terminal"
 git clone https://github.com/lancedb/lancedb.git
 cd lancedb
+git checkout vX.Y.Z # Replace with the desired release tag
 cargo install --locked --path rust/lancedb/cli
 ```
+</CodeGroup>
 
 Check the available options:
 
-```sh
+<CodeGroup>
+```bash Bash icon="terminal"
 lancedb --help
 ```
+</CodeGroup>
 
 ## Connect to a deployment
 
@@ -32,12 +140,14 @@ Get the Flight SQL endpoint, HTTP API endpoint, database name, and credentials
 from your deployment administrator. Create a named profile to save the
 connection settings:
 
-```sh
+<CodeGroup>
+```bash Bash icon="terminal"
 lancedb profile create production \
   --sql-server-url grpcs://sql.example.com:10025 \
   --http-server-url https://query.example.com \
   --database analytics
 ```
+</CodeGroup>
 
 The SQL endpoint executes statements. The HTTP endpoint supports shell commands
 that inspect table and index metadata. Replace both example URLs with the
@@ -45,20 +155,24 @@ endpoints for your deployment; they may use different hosts or ports.
 
 For API-key authentication, set the credential in your environment:
 
-```sh
+<CodeGroup>
+```bash Bash icon="terminal"
 export LANCEDB_API_KEY="YOUR_API_KEY"
 lancedb --profile production
 ```
+</CodeGroup>
 
 Use `grpcs://` or `https://` for a TLS-protected SQL connection. A bare
 `host:port` or a `grpc://` address selects a plaintext connection.
 
 ### Set the default profile
 
-```sh
+<CodeGroup>
+```bash Bash icon="terminal"
 lancedb profile set production
 lancedb
 ```
+</CodeGroup>
 
 <Note>
 Running `lancedb` opens the SQL shell when the default profile has a Flight SQL
@@ -69,9 +183,11 @@ guidance. Command and file execution also require a configured endpoint.
 To connect to an existing server on localhost, explicitly select the built-in
 local profile:
 
-```sh
+<CodeGroup>
+```bash Bash icon="terminal"
 lancedb --profile local
 ```
+</CodeGroup>
 
 This profile uses Flight SQL on port `10025` and HTTP on port `10024`.
 
@@ -79,23 +195,29 @@ This profile uses Flight SQL on port `10025` and HTTP on port `10024`.
 
 Execute a statement and exit:
 
-```sh
+<CodeGroup>
+```bash Bash icon="terminal"
 lancedb --profile production --command 'SELECT 1' --format json
 ```
+</CodeGroup>
 
 To execute a file, separate its statements with semicolons. For example, save
 the following as `queries.sql`:
 
-```sql
+<CodeGroup>
+```sql queries.sql icon="database"
 SELECT COUNT(*) FROM documents;
 SELECT id, text FROM documents LIMIT 10;
 ```
+</CodeGroup>
 
 Run the file with:
 
-```sh
+<CodeGroup>
+```bash Bash icon="terminal"
 lancedb --profile production --file queries.sql
 ```
+</CodeGroup>
 
 Quoted strings and comments in SQL files are preserved when statements are
 split. `--command` and `--file` are mutually exclusive.
@@ -111,9 +233,11 @@ For query results, `--format` accepts the following values:
 | `json` | A JSON array of rows |
 | `ndjson` | One JSON row per line |
 
-```sh
+<CodeGroup>
+```bash Bash icon="terminal"
 lancedb --profile production --command 'SELECT id FROM documents' --format csv
 ```
+</CodeGroup>
 
 ## Use the SQL shell
 
@@ -137,11 +261,13 @@ Large interactive results use a pager. Set `NO_PAGER=1` to disable paging.
 
 ### Inspect jobs with SQL
 
-```sh
+<CodeGroup>
+```bash Bash icon="terminal"
 lancedb --profile production --command 'SHOW JOBS'
 lancedb --profile production --command "SHOW ERRORS ON documents FOR JOB 'JOB_ID'"
 lancedb --profile production --command "CANCEL JOB 'JOB_ID'"
 ```
+</CodeGroup>
 
 See the [job SQL reference](/sql/ddl/job) for syntax and deployment requirements,
 and the [SQL reference](/sql) for other supported statements.
@@ -151,12 +277,14 @@ and the [SQL reference](/sql) for other supported statements.
 Profiles are stored in `~/.lancedb/config.toml`. The CLI reuses existing
 Enterprise profiles and cached OAuth sessions.
 
-```sh
+<CodeGroup>
+```bash Bash icon="terminal"
 lancedb profile list
 lancedb profile show production
 lancedb profile edit production --database staging
 lancedb profile delete production
 ```
+</CodeGroup>
 
 Use `lancedb profile create NAME` without connection flags for interactive
 setup. For a single SQL invocation, flags such as `--database` and
@@ -184,12 +312,14 @@ Choose one authentication method per profile. An OAuth profile cannot also
 contain `api_key` or `oidc_access_token_file`. Environment credentials override
 the profile, so clear API-key overrides before connecting with OAuth:
 
-```sh
+<CodeGroup>
+```bash Bash icon="terminal"
 unset LANCEDB_API_KEY
 lancedb auth login --profile production
 lancedb auth status --profile production
 lancedb --profile production
 ```
+</CodeGroup>
 
 `auth login` follows the profile's OAuth flow. Browser and device-code sessions
 cache refresh tokens for later commands. Use `lancedb auth logout --profile
@@ -202,16 +332,20 @@ available authentication methods.
 
 To trust a private certificate authority, pass its PEM certificate:
 
-```sh
+<CodeGroup>
+```bash Bash icon="terminal"
 lancedb --profile production --ca-cert /path/to/ca.pem
 ```
+</CodeGroup>
 
 If the server requires mutual TLS, supply both a client certificate and its
 PKCS#8 private key. Save these settings in the profile with:
 
-```sh
+<CodeGroup>
+```bash Bash icon="terminal"
 lancedb profile edit production \
   --ca-cert /path/to/ca.pem \
   --client-cert /path/to/client.pem \
   --client-key /path/to/client-key.pem
 ```
+</CodeGroup>

@@ -72,7 +72,7 @@ are wrappers around the Rust library.
 * `node`: **Deprecated** Typescript package source code
 * `java`: Java package source code
 * `docs/src`: SDK reference, built with mkdocs
-* `docs/web`: website guides for LanceDB Embedded and the APIs used by both Embedded and Distributed
+* `docs/web`: website guides for LanceDB Embedded and the APIs used by both Embedded and Enterprise
 * `docs/web-tests`: the tests the documentation's code examples are extracted from
 
 ## Documentation
@@ -84,13 +84,13 @@ it is ready for readers.
 ### Choose the right place
 
 - `docs/web/` holds website guides for LanceDB Embedded and the APIs used by both
-  Embedded and Distributed.
+  Embedded and Enterprise.
 - `docs/src/` holds the SDK reference. See [docs/README.md](docs/README.md) for
   its build and API-generation instructions.
 - `docs/web-tests/` and `rust/lancedb/tests/` hold tests used to generate the
   website's code examples.
 
-Document SDK APIs here, and explain which operations work in Embedded and Distributed.
+Document SDK APIs here, and explain which operations work in Embedded and Enterprise.
 Put Enterprise-specific deployment and operating instructions in the Enterprise
 documentation.
 
@@ -109,12 +109,13 @@ npm i -g mint@4.2.888
 
 This previews this checkout, including your uncommitted changes. It doesn't
 include the other documentation sources or render the availability labels.
-Use the [combined preview](https://github.com/lancedb/docs#development) when
-checking Enterprise replacements or links to pages from another source.
+Checking Enterprise replacements or links to pages from another source needs
+the combined site, which maintainers build. Ask for that check in your pull
+request if your change needs it.
 Staging shows saved release editions, so it won't show a new source change
 just because that change merged.
 
-Follow the [style guide](https://github.com/lancedb/docs/blob/main/STYLE.md).
+Follow the [style guide](docs/STYLE.md).
 [Vale](https://vale.sh) checks wording, names and punctuation using the
 [bundled LanceDB rules](.github/vale/README.md). Pull requests show suggestions
 on the lines they change. With Vale 3.24.0 installed, check a page locally with:
@@ -150,18 +151,15 @@ example.
 ### Say where a feature works
 
 Use `availability` in a page's frontmatter to describe the support covered by
-that page. Each product (`oss` for LanceDB Embedded, `enterprise` for LanceDB
-Enterprise) is either `available` or `unavailable`; use the summary
-and body for setup requirements, SDK differences and unsupported operations.
-For example, a page about signing in to Enterprise could declare:
+that page. Each product (`embedded` for LanceDB Embedded, `enterprise` for
+LanceDB Enterprise) is `available` or `unavailable`. Use the body for setup
+requirements, SDK differences and unsupported operations. For example, a page
+about signing in to Enterprise could declare:
 
 ```yaml
 availability:
-  oss: unavailable
+  embedded: unavailable
   enterprise: available
-  summary: >-
-    These sign-in instructions apply to LanceDB Enterprise. LanceDB
-    Embedded has no server to sign in to.
 ```
 
 Check these claims with the feature owner. Don't use `varies`, treat an API
@@ -185,15 +183,29 @@ You don't need to hold a documentation PR until launch. Use these controls:
   comment below the table or list, not between entries.
 
 Drafts remain in the source. Use them to avoid advertising an unfinished
-feature, not to keep information confidential. See
-[Writing docs before release](https://github.com/lancedb/docs#writing-docs-before-release)
-for examples and how to preview a draft.
+feature, not to keep information confidential. A draft section looks like
+this:
+
+```mdx
+{/*
+Draft for the Feature X release.
+
+## Feature X {#feature-x}
+
+Feature X does ...
+*/}
+```
+
+Give the comment lines of its own, with a blank line before and after it. To
+see how a draft renders, remove its comment or its `.mintignore` entry in a
+local change you don't commit, then run `mint dev`.
 
 Before the intended release, remove the draft controls, restore the navigation
 and links, and check the result. Those changes must be in the source commit the
 edition uses. A later change to `main` doesn't update an edition already saved.
-For a mistake in an existing edition, fix the source and request a
-[recorded correction](https://github.com/lancedb/docs#correcting-a-saved-edition).
+For a mistake in an existing edition, fix the source and say in the pull
+request which editions have the error. A maintainer corrects the saved
+editions.
 
 ## Release process
 

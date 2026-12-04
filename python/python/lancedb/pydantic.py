@@ -9,16 +9,20 @@ import inspect
 import sys
 import types
 from abc import ABC, abstractmethod
-from datetime import date, datetime
+from collections.abc import Mapping
+from datetime import date, datetime, time, timedelta
 from enum import Enum
 from typing import (
     TYPE_CHECKING,
     Any,
     List,
+    Literal,
     Type,
     Union,
     _GenericAlias,
     GenericAlias,
+    get_args,
+    get_origin,
 )
 
 import pyarrow as pa
@@ -247,6 +251,20 @@ def _py_type_to_arrow_type(py_type: Type[Any], field: FieldInfo) -> pa.DataType:
     elif py_type is datetime:
         tz = get_extras(field, "tz")
         return pa.timestamp("us", tz=tz)
+    elif py_type is time:
+        return pa.time64("us")
+    elif py_type is timedelta:
+        return pa.duration("us")
+    elif get_origin(py_type) is Literal:
+        # Store a Literal as the type of its values, e.g. Literal["a", "b"] as utf8.
+        # A None value makes the field nullable and has no type of its own.
+        value_types = {type(value) for value in _literal_values_without_none(py_type)}
+        if len(value_types) != 1:
+            raise TypeError(
+                "Converting Pydantic type to Arrow Type: unsupported type "
+                f"{py_type}. All values of a Literal must have the same type."
+            )
+        return _pydantic_type_to_arrow_type(value_types.pop(), field)
     elif getattr(py_type, "__origin__", None) in (list, tuple):
         # A bare, unparameterised ``typing.List`` / ``typing.Tuple`` matches this
         # branch (its ``__origin__`` is ``list`` / ``tuple``) but has no
@@ -270,6 +288,28 @@ def _py_type_to_arrow_type(py_type: Type[Any], field: FieldInfo) -> pa.DataType:
             )
         child = args[0]
         return _pydantic_list_child_to_arrow(child, field)
+    elif py_type is dict or get_origin(py_type) is dict:
+        args = get_args(py_type)
+        if len(args) != 2:
+            raise TypeError(
+                "Converting Pydantic type to Arrow Type: unsupported type "
+                f"{py_type}. Specify the key and value types, e.g. dict[str, int] "
+                "instead of a bare dict."
+            )
+        key_type, value_type = args
+        if _unwrap_optional_annotation(key_type) is not None:
+            raise TypeError(
+                "Converting Pydantic type to Arrow Type: unsupported type "
+                f"{py_type}. Map keys cannot be null."
+            )
+        # Map values are always nullable in Arrow, so Optional values unwrap.
+        unwrapped = _unwrap_optional_annotation(value_type)
+        return pa.map_(
+            _pydantic_type_to_arrow_type(key_type, field),
+            _pydantic_type_to_arrow_type(
+                value_type if unwrapped is None else unwrapped, field
+            ),
+        )
     raise TypeError(
         f"Converting Pydantic type to Arrow Type: unsupported type {py_type}."
     )
@@ -304,8 +344,12 @@ def _pydantic_type_to_arrow_type(tp: Any, field: FieldInfo) -> pa.DataType:
             # Map Enum to the Arrow type of its value.
             # For string-valued enums, use dictionary encoding for efficiency.
             # For integer enums, use the native type.
-            # Fall back to utf8 for mixed-type or empty enums.
             value_types = {type(m.value) for m in tp}
+            if len(value_types) > 1:
+                raise TypeError(
+                    f"Converting Pydantic Enum {tp.__name__} to Arrow Type: "
+                    "all enum values must have the same type."
+                )
             if len(value_types) == 1:
                 value_type = value_types.pop()
                 if value_type is str:
@@ -325,7 +369,29 @@ def _pydantic_list_child_to_arrow(child: Any, field: FieldInfo) -> pa.DataType:
     return pa.list_(_pydantic_type_to_arrow_type(child, field))
 
 
+def _literal_values_without_none(literal: Any) -> tuple:
+    """Return the values of a Literal, dropping None, which makes it nullable.
+
+    A plain Enum member is stored as its value and does not equal it, so a
+    nullable Literal of one could not be read back. Its None is kept, and the
+    Literal is rejected for mixing value types, as it was before None counted
+    as nullability.
+    """
+    values = get_args(literal)
+    non_none = tuple(value for value in values if value is not None)
+    if any(isinstance(v, Enum) and not isinstance(v, type(v.value)) for v in non_none):
+        return values
+    return non_none
+
+
 def _unwrap_optional_annotation(annotation: Any) -> Any | None:
+    if get_origin(annotation) is Literal:
+        # Literal["a", None] is the same type as Optional[Literal["a"]] (PEP 586).
+        values = get_args(annotation)
+        non_none = _literal_values_without_none(annotation)
+        if non_none and len(non_none) != len(values):
+            return Literal[non_none]
+        return None
     if isinstance(annotation, (_GenericAlias, GenericAlias)):
         origin = annotation.__origin__
         args = annotation.__args__
@@ -435,7 +501,8 @@ def pydantic_to_schema(model: Type[pydantic.BaseModel]) -> pa.Schema:
         an Arrow list, so all its elements must have the same type, as in
         ``Tuple[int, int]`` or ``Tuple[float, ...]``; for a fixed set of fields
         with different types, such as ``Tuple[int, str]``, use a nested
-        ``LanceModel`` (an Arrow struct) instead.
+        ``LanceModel`` (an Arrow struct) instead. Enum values must also all
+        have the same type.
 
     Examples
     --------
@@ -549,28 +616,46 @@ class LanceModel(pydantic.BaseModel):
 
 
 def get_extras(field_info: FieldInfo, key: str) -> Any:
-    """
-    Get the extra metadata from a Pydantic FieldInfo.
-    """
-    return (field_info.json_schema_extra or {}).get(key)
+    """Read LanceDB metadata from the mapping form of Pydantic's JSON Schema extras."""
+    extras = field_info.json_schema_extra
+    return extras.get(key) if isinstance(extras, Mapping) else None
 
 
 def model_to_dict(model: pydantic.BaseModel) -> dict[str, Any]:
-    """Convert a Pydantic model to a dictionary."""
-    return _enum_members_to_values(model.model_dump())
+    """Convert a Pydantic model to a dictionary.
+
+    Raises
+    ------
+    ValueError
+        If a ``datetime.time`` value has a non-null ``tzinfo``. LanceDB stores
+        times as timezone-naive wall-clock values and cannot preserve the offset.
+    """
+    return _model_value_to_arrow_compatible(model.model_dump())
 
 
-def _enum_members_to_values(value: Any) -> Any:
+def _model_value_to_arrow_compatible(value: Any) -> Any:
     # model_dump() keeps Enum members, and Arrow cannot convert a member of a
     # plain Enum (one without a str or int mixin). Write its value instead,
     # which is what the Arrow type of the field is derived from.
     if isinstance(value, Enum):
-        return value.value
+        value = value.value
+    if isinstance(value, time):
+        if value.tzinfo is not None:
+            raise ValueError(
+                "LanceDB supports timezone-naive wall-clock datetime.time values "
+                "only; time values with tzinfo cannot be written losslessly. Remove "
+                "the timezone offset or store it in a separate field."
+            )
+        return value
     if isinstance(value, dict):
-        return {k: _enum_members_to_values(v) for k, v in value.items()}
+        # Keys of dict fields, which are stored as maps, need the same conversion.
+        return {
+            _model_value_to_arrow_compatible(k): _model_value_to_arrow_compatible(v)
+            for k, v in value.items()
+        }
     if isinstance(value, (list, tuple)) and value:
         # Skip lists of plain scalars, such as vectors, without walking them.
         if isinstance(value[0], (int, float, str, bytes)):
             return value
-        return [_enum_members_to_values(v) for v in value]
+        return [_model_value_to_arrow_compatible(v) for v in value]
     return value

@@ -19,6 +19,7 @@ use std::sync::Arc;
 use arrow_array::LargeBinaryArray;
 use arrow_array::builder::LargeBinaryBuilder;
 use arrow_schema::{DataType, Field, Schema};
+use lance::dataset::mem_wal::DatasetMemWalExt;
 use lance::dataset::{BlobRangeRequest as LanceBlobRangeRequest, Dataset, WriteParams};
 use lance_arrow::FieldExt;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
@@ -204,6 +205,30 @@ impl BlobFile {
         lance::dataset::BlobFile::new_external(object_store, path, uri, position, size).into()
     }
 
+    /// Default sequential read-ahead window, in bytes.
+    pub const DEFAULT_READ_BUFFER_SIZE: usize = 512 * 1024;
+
+    /// Set sequential read-ahead bytes. `0` disables read-ahead.
+    ///
+    /// Changing the size discards unused prefetched bytes without moving the
+    /// cursor. [`Self::read_range`] and [`Self::read_ranges`] bypass read-ahead.
+    /// The default is [`Self::DEFAULT_READ_BUFFER_SIZE`].
+    ///
+    /// ```
+    /// # async fn sparse_read(file: &lancedb::blob::BlobFile) -> lance_core::Result<()> {
+    /// file.set_buffer_size(0).await?;
+    /// let header = file.read_up_to(16).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn set_buffer_size(&self, size: usize) -> lance_core::Result<()> {
+        match &self.inner {
+            BlobFileInner::Native(file) => file.set_buffer_size(size).await,
+            #[cfg(feature = "remote")]
+            BlobFileInner::Remote(file) => file.set_buffer_size(size).await,
+        }
+    }
+
     /// Close the handle.
     pub async fn close(&self) -> lance_core::Result<()> {
         match &self.inner {
@@ -288,7 +313,7 @@ impl BlobFile {
         }
     }
 
-    /// Physical byte offset in the data file. `None` on LanceDB Distributed handles. The
+    /// Physical byte offset in the data file. `None` on LanceDB Enterprise handles. The
     /// server's byte-range route does not expose storage layout.
     pub fn position(&self) -> Option<u64> {
         match &self.inner {
@@ -298,7 +323,7 @@ impl BlobFile {
         }
     }
 
-    /// Path of the data file holding the blob. `None` on LanceDB Distributed handles. The
+    /// Path of the data file holding the blob. `None` on LanceDB Enterprise handles. The
     /// server's byte-range route does not expose storage layout.
     pub fn data_path(&self) -> Option<&Path> {
         match &self.inner {
@@ -308,7 +333,7 @@ impl BlobFile {
         }
     }
 
-    /// Native storage layout. `None` on LanceDB Distributed handles. The server's
+    /// Native storage layout. `None` on LanceDB Enterprise handles. The server's
     /// byte-range route does not expose layout.
     pub fn kind(&self) -> Option<lance_core::datatypes::BlobKind> {
         match &self.inner {
@@ -318,7 +343,7 @@ impl BlobFile {
         }
     }
 
-    /// External URI for native handles. LanceDB Distributed handles do not expose storage URIs.
+    /// External URI for native handles. LanceDB Enterprise handles do not expose storage URIs.
     pub fn uri(&self) -> Option<&str> {
         match &self.inner {
             BlobFileInner::Native(file) => file.uri(),
@@ -332,7 +357,7 @@ impl BlobFile {
 ///
 /// `row_id` is obtained from a query with row ids enabled.
 /// `offset` and `length` are relative to the beginning of the logical blob.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct BlobRangeRequest {
     /// Row id of the blob value to read.
     pub row_id: u64,
@@ -632,7 +657,9 @@ fn missing_blob_row_ids_error(column: &str, requested: usize, missing: &[u64]) -
     Error::InvalidInput {
         message: format!(
             "blob read for column '{column}' requested {requested} row ids but some \
-             do not exist in the table{detail}; pass row ids collected from this table"
+             do not exist in the table{detail}; pass row ids collected from this table. \
+             If these were row positions, call take_offsets(offsets, with_row_id=True) \
+             first and pass the resulting row ids"
         ),
     }
 }
@@ -829,6 +856,33 @@ pub(crate) async fn take_blob_files_aligned(
         Err(err) => return Err(map_blob_take_error(dataset, column, row_ids, err).await),
     };
     ensure_all_row_ids_resolved(dataset, column, row_ids, handles.len()).await?;
+    Ok(handles
+        .into_iter()
+        .map(|handle| handle.map(Into::into))
+        .collect())
+}
+
+pub(crate) async fn take_blob_files_by_offsets(
+    dataset: &Arc<Dataset>,
+    column: &str,
+    offsets: &[u64],
+) -> Result<Vec<Option<BlobFile>>> {
+    ensure_blob_column(dataset.schema(), column)?;
+    if dataset.mem_wal_index_details().await?.is_some() {
+        return Err(Error::NotSupported {
+            message: "take_blob_files does not support Realtime/MemWAL tables".into(),
+        });
+    }
+    // Use the same dataset for validation and opening, including its deletions.
+    let num_rows = dataset.count_rows(None).await? as u64;
+    if let Some(offset) = offsets.iter().find(|&&offset| offset >= num_rows) {
+        return Err(Error::InvalidInput {
+            message: format!(
+                "row offset {offset} is out of range for a snapshot with {num_rows} rows"
+            ),
+        });
+    }
+    let handles = dataset.take_blobs_by_indices(offsets, column).await?;
     Ok(handles
         .into_iter()
         .map(|handle| handle.map(Into::into))

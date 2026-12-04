@@ -39,7 +39,7 @@
 //! - `experimental-functions` - Opt in to local SQL computed-column declarations
 //!   and refresh, and local materialized-view creation and refresh. Disabled by
 //!   default, including in published Python and TypeScript packages. LanceDB
-//!   Distributed operations, reading existing data, metadata protections,
+//!   Enterprise operations, reading existing data, metadata protections,
 //!   and ordinary eager `add_columns` transforms do not require this feature.
 //! - `huggingface` - Enable HuggingFace Hub integration for loading datasets from the Hub.
 //! - `fp16kernels` - Enable FP16 kernels for faster vector search on CPU.
@@ -48,6 +48,10 @@
 //!   Install any `metrics`-compatible recorder to collect them.
 //! - `metrics-otel` - Add a pull-based adapter (the `metrics_otel` module) over
 //!   the `metrics` facade for bridging metrics into OpenTelemetry or similar.
+//! - `test-fixtures` - Expose shared golden data through `test_fixtures` for
+//!   downstream compatibility tests. Disabled by default.
+//! - `serde` - Convert between Rust structs and Arrow data with `from_structs`,
+//!   `from_structs_with_schema` and `IntoStructs` in the [`arrow`] module.
 //!
 //! ### Quick Start
 //!
@@ -195,10 +199,12 @@ pub mod connection;
 pub mod data;
 pub mod database;
 pub mod dataloader;
+pub mod docs;
 pub mod embeddings;
 pub mod error;
 pub mod expr;
 pub mod function;
+pub mod graph;
 pub mod index;
 pub mod io;
 pub mod ipc;
@@ -214,8 +220,12 @@ pub mod query;
 pub mod remote;
 pub mod rerankers;
 pub mod secrets;
+pub mod server_info;
 pub mod sql;
+pub mod storage_integration;
 pub mod table;
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod test_fixtures;
 #[cfg(test)]
 pub mod test_utils;
 pub mod utils;
@@ -229,7 +239,8 @@ pub use blob::{BlobRangeRequest, blob, is_blob};
 pub use connection::{ConnectNamespaceBuilder, Connection};
 pub use error::{Error, JobFailure, Result};
 pub use function::FunctionVersion;
-pub use job::Job;
+pub use job::{Job, JobState};
+pub use lance::table::format::BasePath;
 use lance_index::vector::ApproxMode as LanceApproxMode;
 use lance_linalg::distance::DistanceType as LanceDistanceType;
 pub use materialized_view::{
@@ -241,7 +252,7 @@ pub use materialized_view::{
 /// a built-in pull-based adapter.
 #[cfg(feature = "metrics")]
 pub use metrics;
-pub use table::{FtsToken, Table};
+pub use table::{FtsToken, StagedAddBuilder, StagedWrite, Table};
 
 /// Gate local execution without hiding client types or metadata protections.
 pub(crate) fn require_experimental_functions() -> Result<()> {
@@ -331,8 +342,9 @@ impl Display for DistanceType {
 
 /// Controls the speed / accuracy tradeoff for approximate vector search.
 ///
-/// This currently only affects RQ-quantized vector indexes, such as IVF_RQ.
-/// Other index types ignore this setting.
+/// This currently affects RQ-quantized vector indexes (such as IVF_RQ) and
+/// prefiltered search on HNSW sub-indexes, where `Fast` enables the ACORN
+/// traversal. Other index types ignore this setting.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[non_exhaustive]
 #[serde(rename_all = "lowercase")]

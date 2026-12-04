@@ -182,7 +182,7 @@ Define a materialized view named `name` over the table `source`.
 
 LanceDB Embedded creation and refresh require a source build with the
 `experimental-functions` Cargo feature, disabled in published packages.
-LanceDB Distributed operations do not require this feature.
+LanceDB Enterprise operations do not require this feature.
 
 The view is populated before creation returns. Set `withNoData` to create
 only its definition and empty backing table. The view is a normal table:
@@ -196,9 +196,19 @@ it can be queried, indexed and searched, and it appears in `tableNames`.
 
 * **options?**
 
+* **options.gpuClass?**: `string`
+
+* **options.gpuCount?**: `number`
+
 * **options.limit?**: `number`
 
 * **options.select?**: [`MaterializedViewSelect`](../type-aliases/MaterializedViewSelect.md)
+
+* **options.totalCpuMillis?**: `number`
+
+* **options.totalGpuCount?**: `number`
+
+* **options.totalMemoryBytes?**: `number`
 
 * **options.where?**: `string`
 
@@ -456,7 +466,7 @@ Rejects a table that exists but is not a materialized view.
 ### dropMaterializedViewAsync()
 
 ```ts
-abstract dropMaterializedViewAsync(name, namespacePath?): Promise<Job>
+abstract dropMaterializedViewAsync(name, namespacePath?): Promise<Job<void>>
 ```
 
 Start dropping the materialized view named `name` and return its job.
@@ -473,7 +483,7 @@ Rejects a table that exists but is not a materialized view.
 
 #### Returns
 
-`Promise`&lt;[`Job`](Job.md)&gt;
+`Promise`&lt;[`Job`](Job.md)&lt;`void`&gt;&gt;
 
 ***
 
@@ -532,7 +542,7 @@ Drop an existing table.
 ### dropTableAsync()
 
 ```ts
-abstract dropTableAsync(name, namespacePath?): Promise<Job>
+abstract dropTableAsync(name, namespacePath?): Promise<Job<void>>
 ```
 
 Start dropping a table and return its cleanup job.
@@ -548,7 +558,7 @@ on the returned job to know when cleanup has finished.
 
 #### Returns
 
-`Promise`&lt;[`Job`](Job.md)&gt;
+`Promise`&lt;[`Job`](Job.md)&lt;`void`&gt;&gt;
 
 ***
 
@@ -558,10 +568,11 @@ on the returned job to know when cleanup has finished.
 abstract dropView(name, namespacePath?): Promise<void>
 ```
 
-Drop the view named `name` and wait for its definition to be deleted.
+Drop the view named `name` and wait for catalog removal.
 
 The tables it reads are untouched: a view holds no rows of its own. Use
-[dropViewAsync](Connection.md#dropviewasync) to retain the cleanup job instead of waiting on it.
+[dropViewAsync](Connection.md#dropviewasync) to retain its SQL query job. Completion confirms
+catalog removal; physical cleanup continues in the background.
 
 #### Parameters
 
@@ -578,14 +589,12 @@ The tables it reads are untouched: a view holds no rows of its own. Use
 ### dropViewAsync()
 
 ```ts
-abstract dropViewAsync(name, namespacePath?): Promise<Job>
+abstract dropViewAsync(name, namespacePath?): Promise<Job<void>>
 ```
 
-Start dropping the view named `name` and return the job deleting its
-definition, without waiting for completion.
-
-The name is free before this resolves. When nothing was bound to it, the
-returned job is already finished and has no id.
+Drop a view and return its SQL query job.
+The job has type `query` and its ID is the SQL query UUID. Waiting confirms
+catalog removal; physical cleanup continues in the background.
 
 #### Parameters
 
@@ -595,7 +604,7 @@ returned job is already finished and has no id.
 
 #### Returns
 
-`Promise`&lt;[`Job`](Job.md)&gt;
+`Promise`&lt;[`Job`](Job.md)&lt;`void`&gt;&gt;
 
 ***
 
@@ -730,7 +739,7 @@ state and error behavior; options control page size and the starting token.
 ### openJob()
 
 ```ts
-abstract openJob(jobId): Promise<Job>
+abstract openJob<T>(jobId): Promise<Job<T>>
 ```
 
 Open a server-side job by id, returning a handle with its record already
@@ -741,13 +750,17 @@ The returned [Job](Job.md) answers for its own state, specification,
 result, failure and event history, so there is no separate
 connection-level call for any of them.
 
+#### Type Parameters
+
+• **T** = `void`
+
 #### Parameters
 
 * **jobId**: `string`
 
 #### Returns
 
-`Promise`&lt;[`Job`](Job.md)&gt;
+`Promise`&lt;[`Job`](Job.md)&lt;`T`&gt;&gt;
 
 ***
 
@@ -827,9 +840,10 @@ abstract renameTable(
 
 Rename a table.
 
-Currently only supported in LanceDB Distributed. LanceDB Embedded connections and
-namespace-backed connections (via [connectNamespace](../functions/connectNamespace.md)) reject with
-a "not supported" error.
+Supported in LanceDB Enterprise and by namespace backends that implement
+renaming. Directory namespaces support renaming tables resolved through their
+manifest, including tables within or across child namespaces. LanceDB Embedded
+connections and directory-listing root tables reject with a "not supported" error.
 
 #### Parameters
 

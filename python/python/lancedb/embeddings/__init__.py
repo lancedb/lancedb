@@ -9,13 +9,15 @@ from .base import (
     TextEmbeddingFunction,
     UntrustedEmbeddingConfigError,
 )
-from .bedrock import BedRockText
+from .bedrock import BedrockImage, BedRockText
 from .cohere import CohereEmbeddingFunction
 from .gemini_text import GeminiText
 from .instructor import InstructorEmbeddingFunction
+from .oci_genai import OCIGenAIEmbeddings
 from .ollama import OllamaEmbeddings
 from .open_clip import OpenClipEmbeddings
 from .openai import OpenAIEmbeddings
+from .assetfeed import AssetFeedEmbeddings
 from .nvidia import NvidiaEmbeddings
 from .registry import EmbeddingFunctionRegistry, get_registry, register
 from .sentence_transformers import SentenceTransformerEmbeddings
@@ -41,14 +43,17 @@ __all__ = [
     "register",
     "SentenceTransformerEmbeddings",
     "OpenAIEmbeddings",
+    "AssetFeedEmbeddings",
     "NvidiaEmbeddings",
     "OpenClipEmbeddings",
     "BedRockText",
+    "BedrockImage",
     "CohereEmbeddingFunction",
     "GeminiText",
     "GteEmbeddings",
     "InstructorEmbeddingFunction",
     "JinaEmbeddings",
+    "OCIGenAIEmbeddings",
     "OllamaEmbeddings",
     "TransformersEmbeddingFunction",
     "ColbertEmbeddings",

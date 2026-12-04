@@ -2,15 +2,13 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
-import json
 import os
 import pathlib
+import sys
 from datetime import time, timedelta, timezone
 from decimal import Decimal, localcontext
 from typing import Optional
 
-import lance
-from lance.blob import BlobType as LanceBlobType
 from lancedb.conftest import MockTextEmbeddingFunction
 from lancedb.embeddings.base import EmbeddingFunctionConfig
 from lancedb.embeddings.registry import EmbeddingFunctionRegistry
@@ -26,8 +24,8 @@ from lancedb.table import (
     has_nan_values,
     sanitize_create_table,
 )
+import numpy as np
 import pyarrow as pa
-import pandas as pd
 import polars as pl
 import pytest
 import lancedb
@@ -182,7 +180,8 @@ def test_value_to_sql_string(tmp_path):
     )
     for value in values:
         table.update(where=f"search = {value_to_sql(value)}", values={"replace": value})
-        assert table.to_pandas().query("search == @value")["replace"].item() == value
+        rows = table.to_arrow().to_pylist()
+        assert next(row["replace"] for row in rows if row["search"] == value) == value
 
 
 @pytest.mark.parametrize(
@@ -274,13 +273,47 @@ def test_value_to_sql_time_and_timedelta(tmp_path):
         assert table.search().where(where).to_arrow()["id"].to_pylist() == [1]
 
 
+@pytest.mark.parametrize(
+    "value,count,unit",
+    [
+        (np.timedelta64(3_000_000, "ns"), 3_000_000, "Nanosecond"),
+        (np.timedelta64(3, "ms"), 3, "Millisecond"),
+        (np.timedelta64(-2, "s"), -2, "Second"),
+        (np.timedelta64(1, "D"), 86400, "Second"),
+        (np.timedelta64(-2, "W"), -1209600, "Second"),
+        (np.timedelta64(2, "h"), 7200, "Second"),
+        (np.timedelta64(2, "m"), 120, "Second"),
+        (np.timedelta64(3, "2ms"), 6, "Millisecond"),
+    ],
+)
+def test_value_to_sql_numpy_timedelta(value, count, unit):
+    assert value_to_sql(value) == f"arrow_cast({count}, 'Duration({unit})')"
+
+
+def test_value_to_sql_numpy_timedelta_special_values():
+    assert value_to_sql(np.timedelta64("NaT")) == "NULL"
+    with pytest.raises(ValueError, match="NumPy timedelta64 unit"):
+        value_to_sql(np.timedelta64(5))
+
+
+@pytest.mark.parametrize("count", [2**62, -(2**62)])
+def test_value_to_sql_numpy_timedelta_overflow(count):
+    with pytest.raises(ValueError, match="out of range"):
+        value_to_sql(np.timedelta64(count, "D"))
+
+
 def test_value_to_sql_keeps_nanoseconds(tmp_path):
     # Arrow scalars and pandas.Timedelta values can hold nanoseconds, which a
     # Python timedelta or time would round to microseconds.
-    assert (
-        value_to_sql(pd.Timedelta(1001, "ns"))
-        == "arrow_cast(1001, 'Duration(Nanosecond)')"
-    )
+    try:
+        import pandas as pd
+    except ImportError:
+        pd = None
+    if pd is not None:
+        assert (
+            value_to_sql(pd.Timedelta(1001, "ns"))
+            == "arrow_cast(1001, 'Duration(Nanosecond)')"
+        )
     assert value_to_sql(pa.scalar(None, pa.duration("ns"))) == "NULL"
 
     db = lancedb.connect(tmp_path)
@@ -403,6 +436,33 @@ def test_value_to_sql_nan_and_infinity(tmp_path):
     assert rows[2]["f64"] == math.inf and rows[2]["f32"] == math.inf
     assert rows[3]["f64"] == -math.inf and rows[3]["f32"] == -math.inf
     assert rows[4]["f64"] == 4.0 and rows[4]["f32"] == 4.0
+
+
+def test_value_to_sql_enum_members(tmp_path):
+    # str() of an int- or float-valued Enum member is its name, which SQL reads
+    # as a field access, and a plain Enum member raised NotImplementedError.
+    import enum
+
+    class Priority(int, enum.Enum):
+        LOW = 1
+        HIGH = 2
+
+    class Weight(float, enum.Enum):
+        HALF = 0.5
+
+    class Color(enum.Enum):
+        RED = "red"
+
+    assert value_to_sql(Priority.HIGH) == "2"
+    assert value_to_sql(Weight.HALF) == "0.5"
+    assert value_to_sql(Color.RED) == "'red'"
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "test", pa.table({"id": [1], "p": [1], "w": [1.0], "c": ["blue"]})
+    )
+    table.update(values={"p": Priority.HIGH, "w": Weight.HALF, "c": Color.RED})
+    assert table.to_arrow().to_pylist() == [{"id": 1, "p": 2, "w": 0.5, "c": "red"}]
 
 
 def test_append_vector_columns():
@@ -782,15 +842,20 @@ class TestModel(lancedb.pydantic.LanceModel):
         lambda: pa.table({"a": [1], "b": [2]}),
         lambda: pa.table({"a": [1], "b": [2]}).to_reader(),
         lambda: iter(pa.table({"a": [1], "b": [2]}).to_batches()),
-        lambda: lance.write_dataset(
+        lambda: tuple(pa.table({"a": [1], "b": [2]}).to_batches()),
+        lambda: pytest.importorskip("lance").write_dataset(
             pa.table({"a": [1], "b": [2]}),
             "memory://test",
         ),
-        lambda: lance.write_dataset(
-            pa.table({"a": [1], "b": [2]}),
-            "memory://test",
-        ).scanner(),
-        lambda: pd.DataFrame({"a": [1], "b": [2]}),
+        lambda: (
+            pytest.importorskip("lance")
+            .write_dataset(
+                pa.table({"a": [1], "b": [2]}),
+                "memory://test",
+            )
+            .scanner()
+        ),
+        lambda: pytest.importorskip("pandas").DataFrame({"a": [1], "b": [2]}),
         lambda: pl.DataFrame({"a": [1], "b": [2]}),
         lambda: pl.LazyFrame({"a": [1], "b": [2]}),
         lambda: [TestModel(a=1, b=2)],
@@ -801,6 +866,7 @@ class TestModel(lancedb.pydantic.LanceModel):
         "pa.Table",
         "pa.RecordBatchReader",
         "batch_iter",
+        "batch_tuple",
         "lance.LanceDataset",
         "lance.LanceScanner",
         "pd.DataFrame",
@@ -813,6 +879,12 @@ def test_into_pyarrow_table(data):
     expected = pa.table({"a": [1], "b": [2]})
     output = _into_pyarrow_reader(data()).read_all()
     assert output == expected
+
+
+@pytest.mark.parametrize("data", ["score", ""])
+def test_into_pyarrow_reader_rejects_text(data):
+    with pytest.raises(TypeError, match="Unknown data type"):
+        _into_pyarrow_reader(data)
 
 
 def test_infer_target_schema():
@@ -874,6 +946,23 @@ def test_infer_target_schema():
     expected = example
     output, _ = _infer_target_schema(data.to_reader())
     assert output == expected
+
+
+@pytest.mark.parametrize(
+    ("name", "data_type"),
+    [
+        ("vector", pa.list_(pa.float32())),
+        ("embedding", pa.large_list(pa.float64())),
+        ("vector", pa.list_(pa.int32())),
+    ],
+)
+def test_infer_target_schema_empty_reader(name, data_type):
+    data = pa.table({name: pa.array([], type=data_type)})
+
+    schema, reader = _infer_target_schema(data.to_reader())
+
+    assert schema == data.schema
+    assert sum(batch.num_rows for batch in reader) == 0
 
 
 def test_infer_target_schema_with_vector_embedding_names():
@@ -960,10 +1049,10 @@ def test_infer_target_schema_with_vector_embedding_names():
 @pytest.mark.parametrize(
     "data",
     [
-        [{"id": 1, "text": "hello"}],
-        pa.RecordBatch.from_pylist([{"id": 1, "text": "hello"}]),
-        pd.DataFrame({"id": [1], "text": ["hello"]}),
-        pl.DataFrame({"id": [1], "text": ["hello"]}),
+        lambda: [{"id": 1, "text": "hello"}],
+        lambda: pa.RecordBatch.from_pylist([{"id": 1, "text": "hello"}]),
+        lambda: pytest.importorskip("pandas").DataFrame({"id": [1], "text": ["hello"]}),
+        lambda: pl.DataFrame({"id": [1], "text": ["hello"]}),
     ],
     ids=["rows", "pa.RecordBatch", "pd.DataFrame", "pl.DataFrame"],
 )
@@ -995,6 +1084,7 @@ def test_sanitize_data(
     schema: Optional[pa.Schema],
     with_embedding: bool,
 ):
+    data = data()
     if with_embedding:
         registry = EmbeddingFunctionRegistry.get_instance()
         registry.register("test")(MockTextEmbeddingFunction)
@@ -1019,7 +1109,9 @@ def test_sanitize_data(
         # polars uses large_string, pandas 3.0+ uses large_string, others use string
         if isinstance(data, pl.DataFrame):
             text_type = pa.large_utf8()
-        elif isinstance(data, pd.DataFrame):
+        elif (pd := sys.modules.get("pandas")) is not None and isinstance(
+            data, pd.DataFrame
+        ):
             text_type = pandas_string_type()
         else:
             text_type = pa.string()
@@ -1354,6 +1446,8 @@ def test_fixed_size_list_blob_coercion_keeps_null_rows():
 
 
 def test_cast_to_target_schema_accepts_pylance_blob_v2():
+    lance = pytest.importorskip("lance")
+    LanceBlobType = pytest.importorskip("lance.blob").BlobType
     target_type = lancedb.BlobType()
     source = lance.blob_array([b"hello", None])
     assert type(source.type) is LanceBlobType
@@ -1373,6 +1467,8 @@ def test_cast_to_target_schema_accepts_pylance_blob_v2():
 
 
 def test_cast_to_target_schema_rejects_different_blob_v2_class():
+    lance = pytest.importorskip("lance")
+
     class OtherBlobType(pa.ExtensionType):
         def __init__(self):
             super().__init__(lancedb.BlobType().storage_type, "lance.blob.v2")
@@ -1472,130 +1568,98 @@ def test_inf_vector_column_query_dim_mismatch_with_multiple_columns():
         inf_vector_column_query(schema, dim=99)
 
 
-def _text_tables(tmp_path):
-    db = lancedb.connect(tmp_path)
-    text_only = db.create_table(
-        "text_only",
-        [{"id": 1, "text": "quick brown fox"}, {"id": 2, "text": "lazy dog"}],
-    )
-    two_vectors = db.create_table(
-        "two_vectors",
-        pa.table(
-            {
-                "id": [1, 2],
-                "text": ["quick brown fox", "lazy dog"],
-                "va": pa.array([[1.0, 2.0]] * 2, pa.list_(pa.float32(), 2)),
-                "vb": pa.array([[1.0, 2.0, 3.0]] * 2, pa.list_(pa.float32(), 3)),
-            }
-        ),
-    )
-    for table in (text_only, two_vectors):
-        table.create_fts_index("text")
-    return text_only, two_vectors
-
-
-def test_auto_string_query_runs_fts_without_a_single_vector_column(tmp_path):
-    """A string query with the default query_type="auto" is full text search
-    when no vector column has an embedding function, as the search docstring
-    says. It used to fail inferring a vector column first."""
-    for table in _text_tables(tmp_path):
-        assert [r["id"] for r in table.search("fox").to_list()] == [1]
-
-
 @pytest.mark.asyncio
-async def test_auto_string_query_runs_fts_without_a_single_vector_column_async(
-    tmp_path,
+@pytest.mark.parametrize("async_api", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("vector_count", [0, 1, 2])
+async def test_auto_string_query_runs_fts_without_embeddings(
+    tmp_path, monkeypatch, async_api, vector_count
 ):
-    _text_tables(tmp_path)
-    db = await lancedb.connect_async(tmp_path)
-    for name in ("text_only", "two_vectors"):
-        table = await db.open_table(name)
-        rows = await (await table.search("fox")).to_list()
-        assert [r["id"] for r in rows] == [1]
-
-
-def _embedding_metadata(*vector_columns):
-    functions = [
-        {"name": "test", "model": {}, "source_column": "text", "vector_column": c}
-        for c in vector_columns
-    ]
-    return {b"embedding_functions": json.dumps(functions).encode()}
-
-
-def test_auto_string_query_keeps_the_column_with_an_embedding_function():
-    fields = [
-        pa.field("text", pa.string()),
-        pa.field("va", pa.list_(pa.float32(), 2)),
-        pa.field("vb", pa.list_(pa.float32(), 3)),
-    ]
-    one = pa.schema(fields, metadata=_embedding_metadata("vb"))
-    assert infer_vector_column_name(one, "auto", "fox", None) == "vb"
-
-    both = pa.schema(fields, metadata=_embedding_metadata("va", "vb"))
-    with pytest.raises(ValueError, match="more than one vector column"):
-        infer_vector_column_name(both, "auto", "fox", None)
-
-    none = pa.schema(fields)
-    assert infer_vector_column_name(none, "auto", "fox", None) is None
-
-    # A name in the metadata that is not a vector column of the schema (here a
-    # dropped column) does not count as an embedded column.
-    stale = pa.schema(fields, metadata=_embedding_metadata("gone"))
-    assert infer_vector_column_name(stale, "auto", "fox", None) is None
-
-
-def test_auto_string_query_single_vector_column_without_embedding(tmp_path):
-    """One vector column but no embedding function: the column is inferred as
-    before, and the query still runs as full text search."""
-    db = lancedb.connect(tmp_path)
-    table = db.create_table(
-        "one_vector",
-        pa.table(
-            {
-                "id": [1, 2],
-                "text": ["quick brown fox", "lazy dog"],
-                "vector": pa.array([[1.0, 2.0]] * 2, pa.list_(pa.float32(), 2)),
-            }
-        ),
-    )
+    columns = {"id": [1, 2], "text": ["quick brown fox", "lazy dog"]}
+    for dim in range(2, 2 + vector_count):
+        columns[f"vec_{dim}"] = pa.array([[1.0] * dim] * 2, pa.list_(pa.float32(), dim))
+    table = lancedb.connect(tmp_path).create_table("documents", pa.table(columns))
     table.create_fts_index("text")
-    assert [r["id"] for r in table.search("fox").to_list()] == [1]
+
+    if async_api:
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.open_table("documents")
+
+        async def unexpected_list_indices(self):
+            pytest.fail("Automatic FTS without embeddings should not list indices")
+
+        monkeypatch.setattr(type(table), "list_indices", unexpected_list_indices)
+        rows = await (await table.search("fox")).to_list()
+    else:
+        rows = table.search("fox").to_list()
+    assert [row["id"] for row in rows] == [1]
 
 
-@pytest.mark.asyncio
-async def test_auto_string_query_uses_the_embedded_column_async(tmp_path):
-    """With two vector columns, an async auto string query embeds the query
-    for the one column that has an embedding function. v2 has a different
-    dimension and there is no FTS index, so any other choice would fail."""
-    registry = EmbeddingFunctionRegistry.get_instance()
-    registry.register("test")(MockTextEmbeddingFunction)
-    func = MockTextEmbeddingFunction.create()
-    conf = EmbeddingFunctionConfig(
-        source_column="text", vector_column="v1", function=func
+@pytest.mark.parametrize("column", ["gone", "text"])
+def test_auto_string_query_ignores_stale_embedding_metadata(column):
+    config = EmbeddingFunctionConfig(
+        source_column="text",
+        vector_column=column,
+        function=MockTextEmbeddingFunction.create(),
     )
-    texts = ["puppy dog", "kitten cat"]
     schema = pa.schema(
         [
-            pa.field("id", pa.int64()),
             pa.field("text", pa.string()),
-            pa.field("v1", pa.list_(pa.float32(), 10)),
-            pa.field("v2", pa.list_(pa.float32(), 3)),
+            pa.field("va", pa.list_(pa.float32(), 2)),
+            pa.field("vb", pa.list_(pa.float32(), 3)),
         ],
-        metadata=registry.get_table_metadata([conf]),
+        metadata=EmbeddingFunctionRegistry.get_instance().get_table_metadata([config]),
     )
-    data = pa.table(
-        {
-            "id": [1, 2],
-            "text": texts,
-            "v1": pa.array(
-                [list(map(float, v)) for v in func.generate_embeddings(texts)],
-                pa.list_(pa.float32(), 10),
-            ),
-            "v2": pa.array([[1.0, 2.0, 3.0]] * 2, pa.list_(pa.float32(), 3)),
-        },
-        schema=schema,
+    assert infer_vector_column_name(schema, "auto", "fox", None) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_api", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "vector_columns, embedded_columns",
+    [
+        pytest.param(["vec-1"], ["vec-1"], id="single-vector"),
+        pytest.param(["vec-1", "vec-2"], ["vec-1"], id="one-configured"),
+        pytest.param(["vec-1", "vec-2"], ["vec-1", "vec-2"], id="both-configured"),
+    ],
+)
+async def test_auto_string_query_with_literal_vector_columns(
+    tmp_path, async_api, vector_columns, embedded_columns
+):
+    func = MockTextEmbeddingFunction.create()
+    configs = [
+        EmbeddingFunctionConfig(source_column="text", vector_column=name, function=func)
+        for name in embedded_columns
+    ]
+    columns = {"id": [1, 2], "text": ["puppy dogs", "kitten cat"]}
+    vectors = pa.array(
+        func.generate_embeddings(columns["text"]), pa.list_(pa.float32(), func.ndims())
     )
-    lancedb.connect(tmp_path).create_table("two", data)
-    table = await (await lancedb.connect_async(tmp_path)).open_table("two")
-    rows = await (await table.search("puppy dog")).limit(1).to_list()
+    for name in vector_columns:
+        columns[name] = vectors
+    table = lancedb.connect(tmp_path).create_table(
+        "documents", pa.table(columns), embedding_functions=configs
+    )
+
+    query = "puppy dogs"
+    ambiguous = len(vector_columns) > 1
+    if async_api:
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.open_table("documents")
+        if ambiguous:
+            with pytest.raises(ValueError, match="more than one vector column"):
+                await table.search(query)
+        builder = await table.search(
+            query, vector_column_name="vec-1" if ambiguous else None
+        )
+        rows = await builder.limit(1).to_list()
+    else:
+        if ambiguous:
+            with pytest.raises(ValueError, match="more than one vector column"):
+                table.search(query)
+        rows = (
+            table.search(query, vector_column_name="vec-1" if ambiguous else None)
+            .limit(1)
+            .to_list()
+        )
     assert rows[0]["id"] == 1
+    assert rows[0]["_distance"] == pytest.approx(0.0)

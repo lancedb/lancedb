@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import lancedb
 import numpy as np
@@ -38,6 +38,32 @@ async def test_update_array_values_async(tmp_path, value, expected):
     )
     await table.update({"array": value})
     assert (await table.to_arrow())["array"].to_pylist() == [expected]
+
+
+@pytest.mark.parametrize(
+    "value,unit,expected",
+    [
+        (np.timedelta64(3_000_000, "ns"), "ms", 3),
+        (np.timedelta64(1001, "ns"), "ns", 1001),
+        (np.timedelta64(-3, "2ms"), "us", -6000),
+        (np.timedelta64(2, "D"), "s", 172800),
+        (np.timedelta64("NaT", "ms"), "ms", None),
+    ],
+)
+def test_update_numpy_timedelta(mem_db, value, unit, expected):
+    data = pa.table({"elapsed": pa.array([0], type=pa.duration(unit))})
+    table = mem_db.create_table("measurements", data)
+    table.update(values={"elapsed": value})
+    assert table.to_arrow()["elapsed"].cast(pa.int64()).to_pylist() == [expected]
+
+
+@pytest.mark.parametrize("unit", ["Y", "M", "ps"])
+def test_update_rejects_unsupported_numpy_timedelta_unit(mem_db, unit):
+    data = pa.table({"elapsed": pa.array([0], type=pa.duration("ns"))})
+    table = mem_db.create_table("measurements", data)
+    with pytest.raises(ValueError, match="NumPy timedelta64 unit"):
+        table.update(values={"elapsed": np.timedelta64(1, unit)})
+    assert table.to_arrow()["elapsed"].cast(pa.int64()).to_pylist() == [0]
 
 
 TIME_VALUES = [
@@ -180,6 +206,59 @@ async def test_update_numpy_date_column_async(tmp_path, unit):
     assert (await table.to_arrow())["day"].to_pylist() == [
         value.astype("datetime64[D]").item()
     ]
+
+
+NAT_COLUMNS = [
+    pa.array([datetime(2025, 1, 1)], type=pa.timestamp("ns")),
+    pa.array([timedelta(seconds=1)], type=pa.duration("ns")),
+    pa.array(["2025-01-01"]),
+]
+
+
+@pytest.mark.parametrize("column", NAT_COLUMNS, ids=lambda column: str(column.type))
+def test_update_pandas_nat(tmp_path, column):
+    pd = pytest.importorskip("pandas")
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("times", pa.table({"time": column}))
+    table.update(values={"time": pd.NaT})
+    assert table.to_arrow()["time"].to_pylist() == [None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("column", NAT_COLUMNS, ids=lambda column: str(column.type))
+async def test_update_pandas_nat_async(tmp_path, column):
+    pd = pytest.importorskip("pandas")
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("times", pa.table({"time": column}))
+    await table.update({"time": pd.NaT})
+    assert (await table.to_arrow())["time"].to_pylist() == [None]
+
+
+NA_COLUMNS = [
+    pa.array([1], type=pa.int64()),
+    pa.array([1.5], type=pa.float64()),
+    pa.array([True], type=pa.bool_()),
+    pa.array(["a"], type=pa.string()),
+]
+
+
+@pytest.mark.parametrize("column", NA_COLUMNS, ids=lambda column: str(column.type))
+def test_update_pandas_na(tmp_path, column):
+    pd = pytest.importorskip("pandas")
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("values", pa.table({"value": column}))
+    table.update(values={"value": pd.NA})
+    assert table.to_arrow()["value"].to_pylist() == [None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("column", NA_COLUMNS, ids=lambda column: str(column.type))
+async def test_update_pandas_na_async(tmp_path, column):
+    pd = pytest.importorskip("pandas")
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("values", pa.table({"value": column}))
+    await table.update({"value": pd.NA})
+    assert (await table.to_arrow())["value"].to_pylist() == [None]
 
 
 @pytest.mark.parametrize("timezone", [None, "UTC", "America/New_York", "Asia/Tokyo"])
