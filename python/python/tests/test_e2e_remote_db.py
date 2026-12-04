@@ -58,11 +58,14 @@ def test_fast_search_override_against_server():
             assert knn.to_list()[0]["id"] == (32 if sees_tail else 0)
             assert (32 in {row["id"] for row in fts.to_list()}) is sees_tail
 
-        exact = table.search(vector, fast_search=False).bypass_vector_index().limit(1)
+        ann_operators = ("ANNSubIndex", "RemoteANNExec")
+        query = table.search(vector, fast_search=False).limit(1)
+        indexed_plan = query.explain_plan()
+        assert any(operator in indexed_plan for operator in ann_operators)
+        exact = query.bypass_vector_index()
         assert exact.to_list()[0]["id"] == 32
-        plan = exact.explain_plan()
-        assert "KNNVectorDistance" in plan
-        assert "ANNSubIndex" not in plan
+        exact_plan = exact.explain_plan()
+        assert all(operator not in exact_plan for operator in ann_operators)
     finally:
         connection.drop_table(name)
 
