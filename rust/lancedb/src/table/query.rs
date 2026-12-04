@@ -8,6 +8,7 @@ use std::{
 
 mod lsm;
 mod subquery_filter;
+mod tokenizer_models;
 
 pub(crate) use subquery_filter::PreparedSubquery;
 
@@ -299,6 +300,9 @@ pub async fn create_plan(
         Some(prepared) => prepared.dataset.clone(),
         None => table.dataset.get().await?,
     };
+    if let Some(fts) = &query.base.full_text_search {
+        tokenizer_models::prepare(&ds_ref, &fts.query).await?;
+    }
 
     // RTE read routing driven by `use_rte`:
     //   * unset  — route through the LSM scanner iff the table carries a write spec

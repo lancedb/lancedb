@@ -1446,6 +1446,7 @@ impl From<LanceDbFtsToken> for FtsToken {
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn tokenize(
+    py: Python<'_>,
     query: String,
     base_tokenizer: String,
     language: String,
@@ -1495,7 +1496,9 @@ pub fn tokenize(
         params = params.remove_stop_words(remove_stop_words);
     }
     let params = code_options.apply(params);
-    let tokens = lancedb_tokenize(&query, &params).infer_error()?;
+    let tokens = py
+        .detach(|| lancedb_tokenize(&query, &params))
+        .infer_error()?;
     Ok(tokens.into_iter().map(FtsToken::from).collect())
 }
 

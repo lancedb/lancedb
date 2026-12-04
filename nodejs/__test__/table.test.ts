@@ -52,7 +52,10 @@ import {
   register,
 } from "../lancedb/embedding";
 import { type FtsOptions, Index } from "../lancedb/indices";
-import { experimentalFunctionsEnabled } from "../lancedb/native";
+import {
+  experimentalFunctionsEnabled,
+  tokenize as nativeTokenize,
+} from "../lancedb/native";
 import {
   BooleanQuery,
   Occur,
@@ -6251,6 +6254,12 @@ test("tokenize supports custom stop words", async () => {
     customStopWords: ["lance"],
   });
   expect(tokens.map((token) => token.text)).toEqual(["the", "data"]);
+});
+
+test("the native tokenizer returns its result asynchronously", async () => {
+  await expect(nativeTokenize("Hello")).resolves.toEqual([
+    { text: "hello", position: 0 },
+  ]);
 });
 
 describe("when calling explainPlan", () => {

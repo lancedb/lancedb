@@ -110,6 +110,9 @@ tokenizers = { version = "0.19.1", optional = true }
 semver = { workspace = true }
 roaring = { version = "0.11.4", features = ["serde"] }
 sha2.workspace = true
+dirs = "6"
+ureq = { version = "2.12", default-features = false, features = ["tls", "proxy-from-env"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
 anyhow.workspace = true

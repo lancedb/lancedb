@@ -1901,13 +1901,10 @@ Tokenize a full-text search query using the tokenizer configured on an FTS index
 
 Specify exactly one of `column` or `indexName`.
 
-Model-backed tokenizers such as `jieba/*` and `lindera/*` are rebuilt in
-the client process from index metadata. In LanceDB Enterprise, this means the
-same tokenizer model files must also exist locally (under
-`LANCE_LANGUAGE_MODEL_HOME`) and must match the files the server uses. A
-mismatch cannot be detected: the returned tokens may differ from what the
-server's index produces. If the model files are missing, an error naming
-the tokenizer is raised.
+Tokenization runs on the client. Supported Jieba and Lindera dictionaries
+are downloaded on first use and reused offline. For an Enterprise index,
+the client dictionary must match the server's dictionary. To use a
+preinstalled dictionary, set `LANCE_LANGUAGE_MODEL_HOME`.
 
 #### Parameters
 
