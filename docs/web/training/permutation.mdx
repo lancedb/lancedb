@@ -249,3 +249,5 @@ for batch in dataloader:
 </CodeGroup>
 
 Each batch is a dict of the selected columns, the default `Permutation` format described above.
+
+To compute a column during the read, map its output name to a SQL expression over the base table. For example, `permutation.select_columns({"id": "id", "length": "character_length(prompt)"})` returns each prompt's ID and character count. You can pass those columns to `map()` for further processing in Python.

@@ -161,6 +161,8 @@ against a fixed table version.
 
 ## Transforming {#transforming}
 
+To compute columns while reading, pass a dictionary of output names and SQL expressions to `columns`. For a sales table with `price` and `quantity` columns, `StreamingDataset(sales, columns={"total": "price * quantity"})` yields rows with a single `total` field. If you also pass a Python `transform`, its input batch contains the projected columns.
+
 Many model training workloads require performing a transformation to the data after it is loaded from object storage and before it is passed to the GPU. For example, we may need to decode images, tokenize text, or normalize vectors. A transformation function can be provided using the `transform` parameter.
 
 A transformation function must receive a PyArrow `RecordBatch` and return an iterable. For example, the default transform function returns a list of Python dictionaries. Furthermore, the input expected by PyTorch must match the collation function used in the PyTorch data loader. PyTorch's default collation function accepts a Python dictionary and several other types, and is thus compatible with the default `StreamingDataset` transform function. If your custom transform function returns something different (for example, Arrow record batches), you may need to provide a compatible PyTorch collation function.

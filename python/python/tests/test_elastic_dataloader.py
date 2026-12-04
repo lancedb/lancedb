@@ -3244,6 +3244,29 @@ def test_pack_sequences_pads_lagging_splits(tmp_path):
     assert sharded == input_ids
 
 
+@pytest.mark.parametrize("block_size", [None, 2])
+def test_pack_sequences_uses_sql_projection_for_budget_and_reads(tmp_path, block_size):
+    table = _create_token_table(tmp_path, [[1], [2], [3]])
+    with pytest.warns(UserWarning, match="approximate token-count sample"):
+        dataset = StreamingDataset(
+            table,
+            shuffle=False,
+            columns={"ids": "array_append(tokens, CAST(8 AS BIGINT))"},
+            pack_sequences=3,
+            eos_id=9,
+            pad_id=0,
+            blocks_per_epoch="auto",
+            block_size=block_size,
+        )
+
+    assert dataset.state_dict()["blocks_per_epoch"] == 3
+    assert [block["input_ids"].tolist() for block in dataset] == [
+        [1, 8, 9],
+        [2, 8, 9],
+        [3, 8, 9],
+    ]
+
+
 def test_pack_sequences_auto_estimates_filtered_token_column(tmp_path):
     db = lancedb.connect(tmp_path)
     table = db.create_table(
@@ -3541,6 +3564,30 @@ def test_doc_example_columns_and_filter(tmp_path):
     assert all(list(s.keys()) == ["id"] for s in samples), "Only 'id' column expected"
     assert len(samples) == 60, "Only train rows expected"
     assert all(s["id"] < 60 for s in samples)
+
+
+@pytest.mark.parametrize("filter", [None, "quantity > 1"])
+@pytest.mark.parametrize("reader", ["permutation", "block_scan", "block_take"])
+def test_sql_projection_before_python_transform(tmp_path, monkeypatch, reader, filter):
+    table = lancedb.connect(tmp_path).create_table(
+        "sales", pa.table({"price": [7, 3, 5], "quantity": [2, 4, 1]})
+    )
+    if reader == "block_take":
+        monkeypatch.setattr(StreamingDataset, "_pinned_lance_dataset", lambda *_: None)
+
+    def totals(batch):
+        assert batch.schema.names == ["total"]
+        return batch.column("total").to_pylist()
+
+    ds = StreamingDataset(
+        table,
+        shuffle=False,
+        block_size=None if reader == "permutation" else 2,
+        filter=filter,
+        columns={"total": "price * quantity"},
+        transform=totals,
+    )
+    assert list(ds) == ([14, 12, 5] if filter is None else [14, 12])
 
 
 def test_doc_example_epoch_shuffle(lance_table):
