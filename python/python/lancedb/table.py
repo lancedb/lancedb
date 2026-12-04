@@ -3825,6 +3825,56 @@ class Table(ABC):
         modification operations.
         """
 
+    def optimize_indices(
+        self,
+        *,
+        num_indices_to_merge: Optional[int] = None,
+        enable_partition_rebalancing: bool = False,
+        index_names: Optional[List[str]] = None,
+        retrain: bool = False,
+        max_rows_per_task: Optional[int] = None,
+        max_rows_per_segment: Optional[int] = None,
+        max_rows_to_consolidate: Optional[int] = None,
+    ) -> None:
+        """Run index maintenance on a LanceDB Embedded table.
+
+        Parameters
+        ----------
+        num_indices_to_merge: int, optional
+            Number of recent index segments to merge with new data. Zero requests
+            a new delta segment. By default, Lance selects how to merge segments.
+        enable_partition_rebalancing: bool, default False
+            Allow IVF partition rebalancing with an explicit merge count.
+            With no merge count, automatic rebalancing remains enabled.
+        index_names: list of str, optional
+            Names of the indices to update. By default, update all indices.
+        retrain: bool, default False
+            Rebuild vector indices using the current data and retrain their models.
+        max_rows_per_task: int, optional
+            Positive row limit for packing fragments into build tasks. The default
+            leaves build tasks unbounded.
+        max_rows_per_segment: int, optional
+            Positive row limit for packing output segments. The default leaves
+            output segments unbounded.
+        max_rows_to_consolidate: int, optional
+            Positive physical row budget for merging at least two complete vector
+            index segments, starting with the newest. Unset by default.
+            This mode leaves unindexed rows alone and cannot be combined with
+            a merge count, rebalancing, retraining, or a per-segment row limit.
+
+        Raises
+        ------
+        NotImplementedError
+            If the backend does not support explicit index maintenance.
+
+        Examples
+        --------
+        >>> table.optimize_indices(index_names=["id_idx"])  # doctest: +SKIP
+        """
+        raise NotImplementedError(
+            "optimize_indices is not supported on this table type"
+        )
+
     @abstractmethod
     def list_indices(self) -> Iterable[IndexConfig]:
         """
@@ -7038,6 +7088,29 @@ class LanceTable(Table):
                 _optimize_cleanup_since_ms(cleanup_older_than, retrain),
                 delete_unverified,
                 compaction_options,
+            )
+        )
+
+    def optimize_indices(
+        self,
+        *,
+        num_indices_to_merge: Optional[int] = None,
+        enable_partition_rebalancing: bool = False,
+        index_names: Optional[List[str]] = None,
+        retrain: bool = False,
+        max_rows_per_task: Optional[int] = None,
+        max_rows_per_segment: Optional[int] = None,
+        max_rows_to_consolidate: Optional[int] = None,
+    ) -> None:
+        LOOP.run(
+            self._table.optimize_indices(
+                num_indices_to_merge=num_indices_to_merge,
+                enable_partition_rebalancing=enable_partition_rebalancing,
+                index_names=index_names,
+                retrain=retrain,
+                max_rows_per_task=max_rows_per_task,
+                max_rows_per_segment=max_rows_per_segment,
+                max_rows_to_consolidate=max_rows_to_consolidate,
             )
         )
 
@@ -11044,6 +11117,36 @@ class AsyncTable:
             cleanup_since_ms=cleanup_since_ms,
             delete_unverified=delete_unverified,
             compaction_options=compaction_options,
+        )
+
+    async def optimize_indices(
+        self,
+        *,
+        num_indices_to_merge: Optional[int] = None,
+        enable_partition_rebalancing: bool = False,
+        index_names: Optional[List[str]] = None,
+        retrain: bool = False,
+        max_rows_per_task: Optional[int] = None,
+        max_rows_per_segment: Optional[int] = None,
+        max_rows_to_consolidate: Optional[int] = None,
+    ) -> None:
+        """Run index maintenance on a LanceDB Embedded table.
+
+        See [Table.optimize_indices][lancedb.table.Table.optimize_indices] for
+        options and defaults.
+
+        Examples
+        --------
+        >>> await table.optimize_indices(index_names=["id_idx"])  # doctest: +SKIP
+        """
+        await self._inner.optimize_indices(
+            num_indices_to_merge=num_indices_to_merge,
+            enable_partition_rebalancing=enable_partition_rebalancing,
+            index_names=index_names,
+            retrain=retrain,
+            max_rows_per_task=max_rows_per_task,
+            max_rows_per_segment=max_rows_per_segment,
+            max_rows_to_consolidate=max_rows_to_consolidate,
         )
 
     async def list_indices(self) -> Iterable[IndexConfig]:
