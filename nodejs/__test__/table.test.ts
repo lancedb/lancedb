@@ -6566,6 +6566,49 @@ describe("when creating an empty table", () => {
     expect(rows[0].meta).toBe(meta);
   });
 
+  it("can add and query JSON data nested in structs and lists", async () => {
+    const jsonField = (name: string) =>
+      new Field(
+        name,
+        new Utf8(),
+        true,
+        new Map([["ARROW:extension:name", "arrow.json"]]),
+      );
+    const schema = new Schema([
+      new Field("record", new Struct([jsonField("doc")]), true),
+      new Field("docs", new List(jsonField("item")), true),
+    ]);
+    const table = await con.createEmptyTable("json_nested", schema);
+    const doc = JSON.stringify({ x: 1 });
+
+    await table.add([{ record: { doc }, docs: [doc, doc] }]);
+
+    const rows = await table.query().toArray();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].record.doc).toBe(doc);
+    expect(Array.from(rows[0].docs)).toEqual([doc, doc]);
+  });
+
+  it("can add JSON data that is already encoded as JSONB", async () => {
+    const schema = new Schema([
+      new Field(
+        "meta",
+        new Utf8(),
+        true,
+        new Map([["ARROW:extension:name", "arrow.json"]]),
+      ),
+    ]);
+    const table = await con.createEmptyTable("jsonb", schema);
+    // The JSONB encoding of {"x":1}.
+    const jsonb = Buffer.from("400000011000000120000002785001", "hex");
+
+    await table.add([{ meta: jsonb }]);
+
+    const rows = await table.query().toArray();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].meta).toBe(JSON.stringify({ x: 1 }));
+  });
+
   it("can create an empty table from schema that specifies field types by name", async () => {
     const schemaLike = {
       fields: [

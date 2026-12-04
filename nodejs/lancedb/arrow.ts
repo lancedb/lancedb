@@ -1477,30 +1477,66 @@ export async function fromDataToBuffer(
     }
   } else {
     const table = await convertToTable(data, embeddings, {
-      schema: schema && jsonTextSchema(schema),
+      schema: schema && jsonTextSchema(schema, data),
     });
     return fromTableToBuffer(table);
   }
 }
 
 /**
- * Relabel stored JSON columns (`lance.json`, JSONB bytes) as `arrow.json` text.
+ * Relabel stored JSON fields (`lance.json`, JSONB bytes) that `records` fill
+ * with strings as `arrow.json` text, at any depth of structs and lists.
  *
- * Records carry JSON as strings, and only `arrow.json` text is encoded to JSONB
- * on write; a string placed in a `lance.json` column is stored as raw bytes.
+ * Only `arrow.json` text is encoded to JSONB on write; a string placed in a
+ * `lance.json` field is stored as raw bytes. Fields given binary values keep
+ * their label, since those are already JSONB.
  */
-function jsonTextSchema(schema: Schema): Schema {
+function jsonTextSchema(
+  schema: Schema,
+  records: Record<string, unknown>[],
+): Schema {
   const fields = schema.fields.map((field) =>
-    field.metadata.get("ARROW:extension:name") === "lance.json"
-      ? new Field(
-          field.name,
-          new Utf8(),
-          field.nullable,
-          new Map([...field.metadata, ["ARROW:extension:name", "arrow.json"]]),
-        )
-      : field,
+    jsonTextField(
+      field,
+      records.map((record) => record?.[field.name]),
+    ),
   );
   return new Schema(fields, schema.metadata);
+}
+
+function jsonTextField(field: Field, values: unknown[]): Field {
+  if (field.metadata.get("ARROW:extension:name") === "lance.json") {
+    if (!values.some((value) => typeof value === "string")) {
+      return field;
+    }
+    return new Field(
+      field.name,
+      new Utf8(),
+      field.nullable,
+      new Map([...field.metadata, ["ARROW:extension:name", "arrow.json"]]),
+    );
+  }
+  if (isStruct(field.type)) {
+    const children = field.type.children.map((child) =>
+      jsonTextField(
+        child,
+        // biome-ignore lint/suspicious/noExplicitAny: record values are untyped
+        values.map((value) => (value as any)?.[child.name]),
+      ),
+    );
+    return field.clone({ type: new Struct(children) });
+  }
+  if (isList(field.type) || isFixedSizeList(field.type)) {
+    const child = jsonTextField(
+      field.type.children[0],
+      values.flatMap((value) => (Array.isArray(value) ? value : [])),
+    );
+    const type = isList(field.type)
+      ? new List(child)
+      : new FixedSizeList(field.type.listSize, child);
+    return field.clone({ type });
+  }
+  return field;
 }
 
 /**
