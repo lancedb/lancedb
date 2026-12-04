@@ -4672,3 +4672,693 @@ def test_default_checkpoint_resumes_after_compaction(lance_table):
         lance_table, num_splits=NUM_SPLITS, shuffle_seed=SHUFFLE_SEED
     )
     ds_resumed.load_state_dict(checkpoint)  # must not raise
+
+
+# ---------------------------------------------------------------------------
+# Persisted / prebuilt permutation_table reuse
+# ---------------------------------------------------------------------------
+
+
+class _UriTableFactory:
+    """Top-level picklable connection_factory for spawned worker tests."""
+
+    def __init__(self, uri: str):
+        self.uri = uri
+
+    def __call__(self, table_name: str):
+        return lancedb.connect(self.uri).open_table(table_name)
+
+
+def _drain_spawned_loader(dataset, *, batch_size: int = 2, num_workers: int = 2):
+    loader = StreamingDataLoader(
+        dataset,
+        batch_size=batch_size,
+        num_workers=num_workers,
+        multiprocessing_context="spawn",
+    )
+    iterator = iter(loader)
+    try:
+        return [row_id for batch in iterator for row_id in batch["id"].tolist()]
+    finally:
+        iterator._shutdown_workers()
+
+
+def test_persisted_plan_matches_internal_build_single_and_multi_rank(tmp_path):
+    """A persisted plan on another connection matches internal planning across ranks."""
+    from lancedb.permutation import permutation_builder
+
+    base_db = lancedb.connect(tmp_path / "base")
+    plan_db = lancedb.connect(tmp_path / "plans")
+    base = base_db.create_table("data", pa.table({"id": list(range(48))}))
+
+    persisted_direct = (
+        permutation_builder(base)
+        .split_random(fixed=4, seed=SHUFFLE_SEED)
+        .persist(plan_db, "train_plan")
+        .execute()
+    )
+    persisted_reopened = plan_db.open_table("train_plan")
+    in_memory_plan = (
+        permutation_builder(base).split_random(fixed=4, seed=SHUFFLE_SEED).execute()
+    )
+
+    expected_single = [
+        row["id"]
+        for row in StreamingDataset(base, num_splits=4, shuffle_seed=SHUFFLE_SEED)
+    ]
+
+    for plan_handle in (persisted_direct, persisted_reopened, in_memory_plan):
+        ds_explicit = StreamingDataset(
+            base, permutation_table=plan_handle, num_splits=4
+        )
+        assert [row["id"] for row in ds_explicit] == expected_single
+
+    # Omitting num_splits infers the split count from the plan.
+    ds_inferred = StreamingDataset(base, permutation_table=persisted_reopened)
+    assert ds_inferred._num_splits == 4
+    assert [row["id"] for row in ds_inferred] == expected_single
+
+    # Multi-rank datasets opening the same plan receive identical split assignments.
+    for rank in range(2):
+        expected_rank = [
+            row["id"]
+            for row in StreamingDataset(
+                base,
+                num_splits=4,
+                shuffle_seed=SHUFFLE_SEED,
+                rank=rank,
+                world_size=2,
+            )
+        ]
+        ds_rank = StreamingDataset(
+            base,
+            permutation_table=plan_db.open_table("train_plan"),
+            num_splits=4,
+            rank=rank,
+            world_size=2,
+        )
+        assert [row["id"] for row in ds_rank] == expected_rank
+
+
+def test_persisted_plan_zero_base_scan_and_remote_base_snapshot(tmp_path):
+    """Reusing a local persisted plan over a remote base performs zero scans."""
+    from lancedb import deserialize_conn
+    from lancedb.permutation import permutation_builder
+
+    server = MockPermutationServer(num_rows=16)
+    plan_db = lancedb.connect(tmp_path / "local_nvme_plans")
+
+    with mock_remote_table(server) as remote:
+        (
+            permutation_builder(remote)
+            .split_random(fixed=4, seed=SHUFFLE_SEED)
+            .persist(plan_db, "remote_plan")
+            .execute()
+        )
+        scans_after_build = len(server.scans)
+        assert scans_after_build == 1
+
+        # Publish a new version on the remote base; the persisted plan pins v1.
+        server.publish_version(2, list(range(100, 116)))
+        fresh_remote = deserialize_conn(
+            remote._serialized_connection_state()
+        ).open_table(server.name)
+        assert fresh_remote.version == 2
+
+        seen_ids = []
+        for rank in range(2):
+            ds = StreamingDataset(
+                fresh_remote,
+                permutation_table=plan_db.open_table("remote_plan"),
+                num_splits=4,
+                rank=rank,
+                world_size=2,
+            )
+            seen_ids.extend(row["id"] for row in ds)
+
+    assert len(server.scans) == scans_after_build, (
+        "reusing a persisted plan must not scan the remote base table again"
+    )
+    assert sorted(seen_ids) == list(range(16))
+    assert server.takes
+    for body in server.takes:
+        assert body.get("version") == 1
+        assert body.get("branch") is None
+    assert_server_safe_row_id_requests(server)
+
+
+@pytest.mark.parametrize(
+    "bad_kwargs",
+    [
+        {"filter": "id >= 0"},
+        {"shuffle": False},
+        {"shuffle": True},
+        {"shuffle_seed": 7},
+        {"shuffle_seed": None},
+        {"epoch": 0},
+        {"epoch": 1},
+        {"shuffle_clump_size": 4},
+        {"split_strategy": lambda b: b.split_sequential(fixed=2)},
+        {"block_size": 4},
+    ],
+)
+def test_persisted_plan_rejects_incompatible_planning_args(tmp_path, bad_kwargs):
+    from lancedb.permutation import permutation_builder
+
+    db = lancedb.connect(tmp_path)
+    base = db.create_table("base", pa.table({"id": list(range(16))}))
+    plan = (
+        permutation_builder(base)
+        .split_sequential(fixed=2)
+        .persist(db, "plan")
+        .execute()
+    )
+
+    with pytest.raises(ValueError, match="permutation_table cannot be combined with"):
+        StreamingDataset(base, permutation_table=plan, num_splits=2, **bad_kwargs)
+
+
+def test_persisted_plan_validates_type_schema_splits_and_metadata(tmp_path):
+    """Construction rejects invalid handles, schemas, split manifests, and metadata."""
+    from lancedb.permutation import permutation_builder
+
+    db = lancedb.connect(tmp_path)
+    base = db.create_table("base", pa.table({"id": list(range(24))}))
+
+    # Wrong handle types fail immediately during construction.
+    with pytest.raises(TypeError, match="LanceDB Table"):
+        StreamingDataset(base, permutation_table="persisted_plan", num_splits=2)
+    with pytest.raises(TypeError, match="LanceDB Table"):
+        StreamingDataset(base, permutation_table=123, num_splits=2)
+
+    server = MockPermutationServer(num_rows=8)
+    with mock_remote_table(server) as remote:
+        with pytest.raises(NotImplementedError, match="Remote/Enterprise"):
+            StreamingDataset(base, permutation_table=remote, num_splits=2)
+
+    # Unnamed 4-split plan (no split_names metadata) must reject num_splits=2.
+    plan4 = (
+        permutation_builder(base)
+        .split_sequential(fixed=4)
+        .persist(db, "plan4")
+        .execute()
+    )
+    assert b"split_names" not in (plan4.schema.metadata or {})
+    with pytest.raises(ValueError, match="split ids"):
+        StreamingDataset(base, permutation_table=plan4, num_splits=2)
+
+    # Inferred num_splits must still satisfy divisibility by world_size.
+    plan3 = (
+        permutation_builder(base)
+        .split_sequential(fixed=3)
+        .persist(db, "plan3")
+        .execute()
+    )
+    with pytest.raises(ValueError, match="divisible by world_size"):
+        StreamingDataset(base, permutation_table=plan3, world_size=2)
+
+    # Unequal split sizes are rejected.
+    unequal = (
+        permutation_builder(base)
+        .split_sequential(ratios=[0.75, 0.25])
+        .persist(db, "unequal")
+        .execute()
+    )
+    with pytest.raises(ValueError, match="unequal split sizes"):
+        StreamingDataset(base, permutation_table=unequal, num_splits=2)
+
+    # Missing required columns.
+    missing_row_id = db.create_table(
+        "missing_row_id", pa.table({"split_id": pa.array([0, 1], type=pa.uint64())})
+    )
+    with pytest.raises(ValueError, match="row_id"):
+        StreamingDataset(base, permutation_table=missing_row_id, num_splits=2)
+
+    missing_split_id = db.create_table(
+        "missing_split_id", pa.table({"row_id": pa.array([0, 1], type=pa.uint64())})
+    )
+    with pytest.raises(ValueError, match="split_id"):
+        StreamingDataset(base, permutation_table=missing_split_id, num_splits=2)
+
+    # Wrong column types.
+    bad_row_type = db.create_table(
+        "bad_row_type",
+        pa.table(
+            {
+                "row_id": pa.array([0, 1], type=pa.int64()),
+                "split_id": pa.array([0, 1], type=pa.uint64()),
+            }
+        ),
+    )
+    with pytest.raises(ValueError, match="uint64"):
+        StreamingDataset(base, permutation_table=bad_row_type, num_splits=2)
+
+    bad_split_type = db.create_table(
+        "bad_split_type",
+        pa.table(
+            {
+                "row_id": pa.array([0, 1], type=pa.uint64()),
+                "split_id": pa.array(["0", "1"], type=pa.utf8()),
+            }
+        ),
+    )
+    with pytest.raises(ValueError, match="integer"):
+        StreamingDataset(base, permutation_table=bad_split_type, num_splits=2)
+
+    # Null values in row_id / split_id.
+    null_row = db.create_table(
+        "null_row",
+        pa.table(
+            {
+                "row_id": pa.array([0, None], type=pa.uint64()),
+                "split_id": pa.array([0, 1], type=pa.uint64()),
+            }
+        ),
+    )
+    with pytest.raises(ValueError, match="null"):
+        StreamingDataset(base, permutation_table=null_row, num_splits=2)
+
+    null_split = db.create_table(
+        "null_split",
+        pa.table(
+            {
+                "row_id": pa.array([0, 1], type=pa.uint64()),
+                "split_id": pa.array([0, None], type=pa.uint64()),
+            }
+        ),
+    )
+    with pytest.raises(ValueError, match="null"):
+        StreamingDataset(base, permutation_table=null_split, num_splits=2)
+
+    # Empty plan table.
+    empty_plan = db.create_table(
+        "empty_plan",
+        schema=pa.schema(
+            [
+                pa.field("row_id", pa.uint64()),
+                pa.field("split_id", pa.uint64()),
+            ]
+        ),
+    )
+    with pytest.raises(ValueError, match="empty"):
+        StreamingDataset(base, permutation_table=empty_plan, num_splits=2)
+
+    # Non-contiguous split IDs and negative split IDs.
+    gap_splits = db.create_table(
+        "gap_splits",
+        pa.table(
+            {
+                "row_id": pa.array([0, 1], type=pa.uint64()),
+                "split_id": pa.array([0, 2], type=pa.uint64()),
+            }
+        ),
+    )
+    with pytest.raises(ValueError, match="split ids"):
+        StreamingDataset(base, permutation_table=gap_splits, num_splits=2)
+
+    neg_split = db.create_table(
+        "neg_split",
+        pa.table(
+            {
+                "row_id": pa.array([0, 1], type=pa.uint64()),
+                "split_id": pa.array([-1, 0], type=pa.int64()),
+            }
+        ),
+    )
+    with pytest.raises(ValueError, match="non-negative"):
+        StreamingDataset(base, permutation_table=neg_split, num_splits=2)
+
+    # Malformed or mismatched schema metadata.
+    base_plan_tbl = pa.table(
+        {
+            "row_id": pa.array([0, 1], type=pa.uint64()),
+            "split_id": pa.array([0, 1], type=pa.uint64()),
+        }
+    )
+    for idx, (meta, pattern) in enumerate(
+        [
+            ({b"split_names": b"[not-json"}, "split_names"),
+            ({b"split_names": b'{"a": 1}'}, "split_names"),
+            ({b"split_names": b'["only_one"]'}, "split_names"),
+            ({b"base_version": b"not-an-int"}, "base_version"),
+            ({b"base_version": b"-3"}, "base_version"),
+            ({b"base_branch": b""}, "base_branch"),
+        ]
+    ):
+        bad_meta = db.create_table(
+            f"bad_meta_{idx}", base_plan_tbl.replace_schema_metadata(meta)
+        )
+        with pytest.raises(ValueError, match=pattern):
+            StreamingDataset(base, permutation_table=bad_meta, num_splits=2)
+
+
+def test_persisted_plan_snapshot_pinned_against_overwrite_and_branch_checkout(tmp_path):
+    """Overwriting or switching plan branches does not shift an active dataset."""
+    from datetime import timedelta
+    from lancedb.permutation import permutation_builder
+
+    db = lancedb.connect(tmp_path, read_consistency_interval=timedelta(0))
+    base = db.create_table("base", pa.table({"id": list(range(32))}))
+
+    plan_handle = (
+        permutation_builder(base)
+        .filter("id < 16")
+        .split_sequential(fixed=2)
+        .persist(db, "splits")
+        .execute()
+    )
+    plan_handle.branches.create("exp", from_version=1)
+    branch_plan = db.open_table("splits", branch="exp")
+    branch_plan.add(
+        pa.table(
+            {
+                "row_id": pa.array([16, 17], type=pa.uint64()),
+                "split_id": pa.array([0, 1], type=pa.uint64()),
+            }
+        )
+    )
+    branch_plan = db.open_table("splits", branch="exp")
+    branch_plan.tags.create("exp_v2", branch_plan.version)
+
+    ds_inproc = StreamingDataset(base, permutation_table=plan_handle, num_splits=2)
+    ds_spawn = StreamingDataset(base, permutation_table=plan_handle, num_splits=2)
+
+    # Overwrite main with disjoint rows and move caller's handle onto the other branch.
+    (
+        permutation_builder(base)
+        .filter("id >= 16")
+        .split_sequential(fixed=2)
+        .persist(db, "splits", mode="overwrite")
+        .execute()
+    )
+    plan_handle.checkout("exp_v2")
+
+    # Both in-process and spawned workers still read the original v1 snapshot (0..15).
+    assert sorted(row["id"] for row in ds_inproc) == list(range(16))
+    spawned_ids = _drain_spawned_loader(ds_spawn, batch_size=2, num_workers=2)
+    assert sorted(spawned_ids) == list(range(16))
+
+    # A fresh dataset opened on latest sees the overwritten v2 plan (16..31).
+    fresh = StreamingDataset(
+        base, permutation_table=db.open_table("splits"), num_splits=2
+    )
+    assert sorted(row["id"] for row in fresh) == list(range(16, 32))
+
+
+def test_persisted_plan_pickle_reopens_by_reference_without_arrow_copy(tmp_path):
+    """Persisted plan pickles drop _perm_table and stay O(1) in plan row count."""
+    from lancedb.permutation import permutation_builder
+
+    db = lancedb.connect(tmp_path)
+    small_base = db.create_table("small", pa.table({"id": list(range(16))}))
+    large_base = db.create_table("large", pa.table({"id": list(range(1 << 16))}))
+
+    small_plan = (
+        permutation_builder(small_base)
+        .split_sequential(fixed=2)
+        .persist(db, "small_plan")
+        .execute()
+    )
+    large_plan = (
+        permutation_builder(large_base)
+        .split_sequential(fixed=2)
+        .persist(db, "large_plan")
+        .execute()
+    )
+
+    small_ds = StreamingDataset(small_base, permutation_table=small_plan, num_splits=2)
+    large_ds = StreamingDataset(large_base, permutation_table=large_plan, num_splits=2)
+
+    def stripped_pickle(dataset):
+        state = dataset.__getstate__()
+        assert "_perm_table" not in state
+        assert "_perm_table_state" in state
+        nested = state["_perm_table_state"]["state"]
+        assert nested["checkout_version"] == dataset._plan_version
+        assert nested["branch"] is None
+        for key in ("_worker_stats", "_untracked_worker_iteration", "_filled_count"):
+            del state[key]
+        return pickle.dumps(state)
+
+    small_size = len(stripped_pickle(small_ds))
+    large_size = len(stripped_pickle(large_ds))
+    assert abs(large_size - small_size) < 1024, (small_size, large_size)
+    assert large_size < 64 * 1024, large_size
+
+
+def test_persisted_plan_spawned_workers_with_connection_factory_and_multi_rank(
+    tmp_path,
+):
+    """Spawned workers reopen base via connection_factory and plan by reference."""
+    from lancedb.permutation import permutation_builder
+
+    base_uri = str(tmp_path / "base_db")
+    plan_uri = str(tmp_path / "plan_db")
+    base_db = lancedb.connect(base_uri)
+    plan_db = lancedb.connect(plan_uri)
+
+    base = base_db.create_table("items", pa.table({"id": list(range(32))}))
+    (
+        permutation_builder(base)
+        .split_random(fixed=4, seed=SHUFFLE_SEED)
+        .persist(plan_db, "items_plan")
+        .execute()
+    )
+    expected_per_rank = [
+        [
+            row["id"]
+            for row in StreamingDataset(
+                base,
+                num_splits=4,
+                shuffle_seed=SHUFFLE_SEED,
+                rank=rank,
+                world_size=2,
+            )
+        ]
+        for rank in range(2)
+    ]
+
+    factory = _UriTableFactory(base_uri)
+    rank_datasets = [
+        StreamingDataset(
+            base,
+            permutation_table=plan_db.open_table("items_plan"),
+            num_splits=4,
+            rank=rank,
+            world_size=2,
+            connection_factory=factory,
+        )
+        for rank in range(2)
+    ]
+
+    # Confirm __getstate__ omits raw _perm_table even with connection_factory set.
+    state0 = rank_datasets[0].__getstate__()
+    assert state0["_table"] is None
+    assert "_perm_table" not in state0
+    assert "_perm_table_state" in state0
+
+    # Overwrite the plan before workers spawn; the pinned v1 snapshot must hold.
+    (
+        permutation_builder(base)
+        .split_random(fixed=4, seed=SHUFFLE_SEED + 99)
+        .persist(plan_db, "items_plan", mode="overwrite")
+        .execute()
+    )
+
+    all_ids = []
+    for rank, ds in enumerate(rank_datasets):
+        rank_ids = _drain_spawned_loader(ds, batch_size=2, num_workers=2)
+        assert sorted(rank_ids) == sorted(expected_per_rank[rank])
+        all_ids.extend(rank_ids)
+    assert sorted(all_ids) == list(range(32))
+
+    # Legacy inline _perm_table pickle state with connection_factory still restores.
+    inline_ds = StreamingDataset(
+        base,
+        num_splits=2,
+        shuffle=False,
+        connection_factory=factory,
+    )
+    legacy_state = inline_ds.__getstate__()
+    assert legacy_state["_table"] is None
+    assert "_perm_table" in legacy_state
+    assert "_perm_table_state" not in legacy_state
+    for key in ("_worker_stats", "_untracked_worker_iteration", "_filled_count"):
+        del legacy_state[key]
+    restored_legacy = StreamingDataset.__new__(StreamingDataset)
+    restored_legacy.__setstate__(pickle.loads(pickle.dumps(legacy_state)))
+    assert restored_legacy._perm_table.count_rows() == 32
+
+    # Memory base table with persisted plan falls back to inline Arrow.
+    mem_db = lancedb.connect("memory://")
+    mem_base = mem_db.create_table("mem_items", pa.table({"id": list(range(16))}))
+    mem_plan = (
+        permutation_builder(mem_base)
+        .split_sequential(fixed=2)
+        .persist(plan_db, "mem_plan")
+        .execute()
+    )
+    mem_ds = StreamingDataset(mem_base, permutation_table=mem_plan, num_splits=2)
+    mem_state = mem_ds.__getstate__()
+    assert "_perm_table_state" not in mem_state
+    assert "_perm_table" in mem_state
+    assert sorted(_drain_spawned_loader(mem_ds, batch_size=2, num_workers=2)) == list(
+        range(16)
+    )
+
+
+def test_persisted_plan_checkpoint_resume_elastic_and_mismatch_rejection(tmp_path):
+    """Persisted-plan checkpoints support elastic resume and reject mismatches."""
+    from lancedb.permutation import permutation_builder
+
+    db = lancedb.connect(tmp_path)
+    base = db.create_table("data", pa.table({"id": list(range(24))}))
+    plan_a = (
+        permutation_builder(base)
+        .split_random(fixed=4, seed=1)
+        .persist(db, "plan_a")
+        .execute()
+    )
+    plan_b = (
+        permutation_builder(base)
+        .split_random(fixed=4, seed=2)
+        .persist(db, "plan_b")
+        .execute()
+    )
+
+    # Full reference order across 2 ranks (world_size=2, num_splits=4).
+    full_ids_by_rank = []
+    for rank in range(2):
+        ds_ref = StreamingDataset(
+            base, permutation_table=plan_a, num_splits=4, rank=rank, world_size=2
+        )
+        full_ids_by_rank.append([row["id"] for row in ds_ref])
+    assert sorted(full_ids_by_rank[0] + full_ids_by_rank[1]) == list(range(24))
+
+    # Consume 2 rows per split per rank with real spawned StreamingDataLoader workers.
+    consumed_ids = []
+    rank_states = []
+    for rank in range(2):
+        ds_rank = StreamingDataset(
+            base,
+            permutation_table=db.open_table("plan_a"),
+            num_splits=4,
+            rank=rank,
+            world_size=2,
+        )
+        loader = StreamingDataLoader(
+            ds_rank,
+            batch_size=2,
+            num_workers=2,
+            multiprocessing_context="spawn",
+        )
+        it = iter(loader)
+        try:
+            # 2 workers * 1 batch of size 2 => 2 samples consumed on each owned split.
+            b0 = next(it)["id"].tolist()
+            b1 = next(it)["id"].tolist()
+            consumed_ids.extend(b0)
+            consumed_ids.extend(b1)
+            rank_states.append(ds_rank.state_dict())
+        finally:
+            it._shutdown_workers()
+
+    assert "perm_fingerprint" in rank_states[0]
+    assert rank_states[0]["plan_base_version"] == base.version
+    assert rank_states[0]["plan_base_branch"] is None
+
+    merged = StreamingDataset.merge_state_dicts(rank_states)
+    assert merged["samples_consumed_per_split"] == [2, 2, 2, 2]
+
+    # Elastic resume on world_size=1 with 2 spawned workers yields exact remaining rows.
+    resumed = StreamingDataset(
+        base, permutation_table=db.open_table("plan_a"), num_splits=4, world_size=1
+    )
+    resumed.load_state_dict(merged)
+    remaining_ids = _drain_spawned_loader(resumed, batch_size=2, num_workers=2)
+    assert len(consumed_ids) == 8
+    assert len(remaining_ids) == 16
+    assert sorted(consumed_ids + remaining_ids) == list(range(24))
+
+    # Mismatch 1: Plan A checkpoint rejected by Plan B (and state stays untouched).
+    ds_b = StreamingDataset(base, permutation_table=plan_b, num_splits=4)
+    before_b = ds_b.state_dict()
+    with pytest.raises(ValueError, match="permutation mismatch"):
+        ds_b.load_state_dict(merged)
+    assert ds_b.state_dict() == before_b
+
+    # Mismatch 2: Worker commit from Plan A rejected by Plan B dataset.
+    with pytest.raises(ValueError, match="permutation mismatch"):
+        ds_b._commit_worker_state(merged, require_uniform=False)
+
+    # Mismatch 3: merge_state_dicts rejects mismatched plans in either order.
+    state_b = ds_b.state_dict()
+    with pytest.raises(ValueError, match="perm_fingerprint mismatch"):
+        StreamingDataset.merge_state_dicts([merged, state_b])
+    with pytest.raises(ValueError, match="perm_fingerprint mismatch"):
+        StreamingDataset.merge_state_dicts([state_b, merged])
+
+    # Mismatch 4: Different base_version metadata rejected even if row_ids match.
+    plan_a_v2_meta = plan_a.to_arrow().replace_schema_metadata(
+        {b"base_version": str(base.version + 1).encode("utf-8")}
+    )
+    plan_a_v2 = db.create_table("plan_a_v2", plan_a_v2_meta)
+    ds_v2 = StreamingDataset(base, permutation_table=plan_a_v2, num_splits=4)
+    with pytest.raises(ValueError, match="plan_base_version"):
+        ds_v2.load_state_dict(merged)
+
+    # Mismatch 5: Seeded datasets cannot load/merge external-plan checkpoints.
+    regular_ds = StreamingDataset(base, num_splits=4, shuffle_seed=0)
+    regular_state = regular_ds.state_dict()
+    with pytest.raises(ValueError, match="permutation mismatch"):
+        regular_ds.load_state_dict(merged)
+    with pytest.raises(ValueError, match="permutation mismatch"):
+        ds_b.load_state_dict(regular_state)
+    with pytest.raises(ValueError, match="mismatch across state dicts"):
+        StreamingDataset.merge_state_dicts([merged, regular_state])
+    with pytest.raises(ValueError, match="mismatch across state dicts"):
+        StreamingDataset.merge_state_dicts([regular_state, merged])
+
+
+def test_persisted_plan_with_sql_projection_and_pack_sequences(tmp_path):
+    """Persisted plans compose with SQL column projections and sequence packing."""
+    from lancedb.permutation import permutation_builder
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "docs",
+        pa.table(
+            {
+                "id": list(range(8)),
+                "tokens": [[i, i + 10] for i in range(8)],
+            }
+        ),
+    )
+    plan = (
+        permutation_builder(table)
+        .split_sequential(fixed=2)
+        .persist(db, "docs_plan")
+        .execute()
+    )
+
+    projected = StreamingDataset(
+        table,
+        permutation_table=plan,
+        num_splits=2,
+        columns={"doubled": "id * 2"},
+    )
+    assert sorted(row["doubled"] for row in projected) == [i * 2 for i in range(8)]
+
+    packed = StreamingDataset(
+        table,
+        permutation_table=plan,
+        num_splits=2,
+        columns=["tokens"],
+        pack_sequences=4,
+        eos_id=99,
+        pad_id=0,
+        blocks_per_epoch=4,
+    )
+    blocks = list(packed)
+    assert len(blocks) == 4
+    assert all(b["input_ids"].shape == (4,) for b in blocks)

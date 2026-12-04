@@ -21,6 +21,7 @@ above.
 import ctypes
 import hashlib
 import heapq
+import json
 import logging
 import os
 import random
@@ -45,10 +46,11 @@ from .permutation import (
     Transforms,
     permutation_builder,
     _drop_base_version,
+    _is_persisted_plan,
     _table_from_pickle_state,
     _table_to_pickle_state,
 )
-from .table import LanceTable
+from .table import LanceTable, Table
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +80,170 @@ _TWO_PHASE_CHECKPOINT_KEYS = (
     "max_shuffle_distance",
     "reshuffle_blocks_per_epoch",
 )
+_EXTERNAL_PLAN_CHECKPOINT_KEYS = (
+    "plan_base_version",
+    "plan_base_branch",
+)
+
+
+def _validate_external_plan(
+    plan_table: LanceTable,
+    requested_num_splits: Optional[int],
+) -> tuple[int, str, Optional[int], Optional[str]]:
+    """Validate a caller-supplied permutation table and compute its identity.
+
+    Reads only the permutation table (never the base table) in a single
+    streaming pass over ``row_id`` and ``split_id``, verifying:
+
+    - Required columns ``row_id`` (``uint64``, non-null) and ``split_id``
+      (integer, non-null) are present.
+    - Optional ``base_version``, ``base_branch``, and ``split_names`` schema
+      metadata entries are well-formed when present.
+    - The plan is non-empty, contains exactly contiguous split IDs
+      ``0..num_splits - 1``, and every split has the same row count.
+
+    Returns ``(num_splits, fingerprint, base_version, base_branch)``.
+    """
+    schema = plan_table.schema
+    if "row_id" not in schema.names:
+        raise ValueError("permutation_table must contain a 'row_id' column")
+    if "split_id" not in schema.names:
+        raise ValueError("permutation_table must contain a 'split_id' column")
+
+    row_id_type = schema.field("row_id").type
+    if not pa.types.is_uint64(row_id_type):
+        raise ValueError(
+            "permutation_table 'row_id' column must have type uint64, "
+            f"got {row_id_type}"
+        )
+    split_id_type = schema.field("split_id").type
+    if not pa.types.is_integer(split_id_type):
+        raise ValueError(
+            "permutation_table 'split_id' column must have an integer type, "
+            f"got {split_id_type}"
+        )
+
+    metadata = dict(schema.metadata or {})
+    raw_base_version = metadata.get(b"base_version")
+    base_version: Optional[int] = None
+    if raw_base_version is not None:
+        try:
+            base_version = int(raw_base_version.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ValueError(
+                "permutation_table has invalid base_version metadata: "
+                f"{raw_base_version!r}"
+            ) from exc
+        if base_version < 0:
+            raise ValueError(
+                "permutation_table has invalid base_version metadata: "
+                f"{raw_base_version!r}"
+            )
+
+    raw_base_branch = metadata.get(b"base_branch")
+    base_branch: Optional[str] = None
+    if raw_base_branch is not None:
+        try:
+            base_branch = raw_base_branch.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                "permutation_table has invalid base_branch metadata: "
+                f"{raw_base_branch!r}"
+            ) from exc
+        if not base_branch:
+            raise ValueError("permutation_table has invalid empty base_branch metadata")
+
+    raw_split_names = metadata.get(b"split_names")
+    split_names: Optional[list[str]] = None
+    if raw_split_names is not None:
+        try:
+            parsed_split_names = json.loads(raw_split_names.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(
+                "permutation_table has invalid split_names metadata: "
+                f"{raw_split_names!r}"
+            ) from exc
+        if not isinstance(parsed_split_names, list) or not all(
+            isinstance(name, str) for name in parsed_split_names
+        ):
+            raise ValueError(
+                "permutation_table split_names metadata must be a JSON list of strings"
+            )
+        split_names = parsed_split_names
+
+    counts_by_split: dict[int, int] = {}
+    total_rows = 0
+    row_id_hasher = hashlib.sha256()
+    split_id_hasher = hashlib.sha256()
+
+    for batch in (
+        plan_table.search().select(["row_id", "split_id"]).limit(None).to_batches()
+    ):
+        if batch.num_rows == 0:
+            continue
+        row_col = batch.column("row_id")
+        split_col = batch.column("split_id")
+        if row_col.null_count:
+            raise ValueError(
+                "permutation_table 'row_id' column must not contain null values"
+            )
+        if split_col.null_count:
+            raise ValueError(
+                "permutation_table 'split_id' column must not contain null values"
+            )
+
+        total_rows += batch.num_rows
+        vc = pc.value_counts(split_col)
+        for split_val, count in zip(
+            vc.field("values").to_pylist(), vc.field("counts").to_pylist()
+        ):
+            split_int = int(split_val)
+            if split_int < 0:
+                raise ValueError(
+                    "permutation_table 'split_id' column must contain non-negative "
+                    f"integers, got {split_int}"
+                )
+            counts_by_split[split_int] = counts_by_split.get(split_int, 0) + int(count)
+
+        row_id_hasher.update(
+            np.asarray(row_col.to_numpy(zero_copy_only=False), dtype="<u8").tobytes()
+        )
+        split_id_hasher.update(
+            np.asarray(split_col.to_numpy(zero_copy_only=False), dtype="<u8").tobytes()
+        )
+
+    if total_rows == 0:
+        raise ValueError("permutation_table is empty")
+
+    effective_num_splits = (
+        len(counts_by_split) if requested_num_splits is None else requested_num_splits
+    )
+    expected_splits = set(range(effective_num_splits))
+    if set(counts_by_split) != expected_splits:
+        raise ValueError(
+            f"permutation_table has split ids {sorted(counts_by_split)}, "
+            f"but num_splits={effective_num_splits} requires exactly "
+            f"{{0, ..., {effective_num_splits - 1}}}. Pass num_splits matching "
+            "the plan's split count (e.g. `fixed=num_splits`)."
+        )
+    if len(set(counts_by_split.values())) > 1:
+        raise ValueError(
+            f"permutation_table has unequal split sizes "
+            f"{dict(sorted(counts_by_split.items()))} (split id -> row count). "
+            "Every split must have the same row count; build the plan with "
+            "`fixed=num_splits` rather than `ratios`/`counts`/weighted `split_hash`."
+        )
+    if split_names is not None and len(split_names) != effective_num_splits:
+        raise ValueError(
+            f"permutation_table split_names metadata defines {len(split_names)} "
+            f"split(s), expected {effective_num_splits}"
+        )
+
+    hasher = hashlib.sha256()
+    hasher.update(f"plan:v1:{total_rows}:{base_version}:{base_branch}:".encode("utf-8"))
+    hasher.update(row_id_hasher.digest())
+    hasher.update(split_id_hasher.digest())
+    return effective_num_splits, hasher.hexdigest(), base_version, base_branch
 
 
 def _build_bounded_permutation(n: int, max_distance: int, seed: int) -> np.ndarray:
@@ -549,16 +715,45 @@ class StreamingDataset(IterableDataset):
     num_splits:
         Number of fixed splits to partition the table into.  Must be divisible
         by ``world_size``.  When used with DataLoader workers it must also be
-        divisible by ``world_size * num_workers``.  Defaults to ``world_size``.
+        divisible by ``world_size * num_workers``.  Defaults to ``world_size``,
+        or to the plan's split count when ``permutation_table`` is provided.
         If the row count (after any ``filter``) is not evenly divisible by
         ``num_splits``, the surplus rows — at most ``num_splits - 1`` per epoch
         — are silently dropped to keep all splits the same length.
+    permutation_table:
+        Optional prebuilt or persisted permutation ``LanceTable`` (for example,
+        produced by ``permutation_builder(table).split_random(fixed=num_splits,
+        seed=42).persist(plan_db, "plan_v1").execute()``).  When supplied,
+        construction skips building a new permutation and performs no
+        base-table planning scan.  The plan table and base table may live on
+        different connections (such as a local NVMe plan table paired with an
+        object-store or remote base table).  Persisted plans are pinned to
+        their current snapshot at construction and reopened by reference in
+        spawned DataLoader workers without copying the plan as Arrow data.
+        The plan must contain non-null ``row_id`` (``uint64``) and ``split_id``
+        (integer) columns with contiguous split IDs ``0..num_splits - 1`` and
+        equal row counts across all splits.  Cannot be combined with
+        ``filter``, ``shuffle``, ``shuffle_seed``, ``epoch``,
+        ``shuffle_clump_size``, ``split_strategy``, or ``block_size``; passing
+        any of those alongside ``permutation_table`` raises ``ValueError``.
+        Remote/Enterprise permutation tables are not supported.
+
+        ```python
+        plan = (
+            permutation_builder(table)
+            .split_random(fixed=4, seed=42)
+            .persist(plan_db, "train_plan")
+            .execute()
+        )
+        ds = StreamingDataset(table, permutation_table=plan, num_splits=4)
+        ```
     shuffle:
         Whether to randomly assign rows to splits.  When ``True`` (the
         default) rows are shuffled using ``shuffle_seed`` and ``epoch``.
         When ``False`` rows are divided into splits sequentially in storage
         order, which can be useful for deterministic debugging or evaluation.
-        Ignored when ``split_strategy`` is provided.
+        Ignored when ``split_strategy`` is provided; cannot be passed with
+        ``permutation_table``.
     split_strategy:
         Escape hatch for any ``PermutationBuilder`` split strategy this class
         doesn't otherwise expose a dedicated parameter for -- ``split_hash``,
@@ -793,12 +988,13 @@ class StreamingDataset(IterableDataset):
         table,
         *,
         num_splits: Optional[int] = None,
-        shuffle: bool = True,
+        permutation_table: Optional[Table] = None,
+        shuffle: bool = cast(Any, _UNSET),
         split_strategy: Optional[
             Callable[[PermutationBuilder], PermutationBuilder]
         ] = None,
-        shuffle_seed: Optional[int] = 0,
-        epoch: int = 0,
+        shuffle_seed: Optional[int] = cast(Any, _UNSET),
+        epoch: int = cast(Any, _UNSET),
         rank: int = 0,
         world_size: int = 1,
         read_batch_size: int = DEFAULT_READ_BATCH_SIZE,
@@ -832,10 +1028,86 @@ class StreamingDataset(IterableDataset):
                 "version; use io_queue_depth instead"
             )
             io_queue_depth = prefetch_batches
-        if num_splits is None:
-            num_splits = world_size
-        if shuffle_seed is None:
-            shuffle_seed = random.randrange(2**32)
+
+        pinned_external_plan: Optional[LanceTable] = None
+        plan_version: Optional[int] = None
+        plan_branch: Optional[str] = None
+        plan_fingerprint: Optional[str] = None
+        plan_base_version: Optional[int] = None
+        plan_base_branch: Optional[str] = None
+
+        if permutation_table is not None:
+            if not isinstance(permutation_table, Table):
+                raise TypeError(
+                    "permutation_table must be a LanceDB Table, "
+                    f"got {type(permutation_table).__name__}"
+                )
+            if not isinstance(permutation_table, LanceTable):
+                raise NotImplementedError(
+                    "Remote/Enterprise permutation tables are not supported; "
+                    "persist the permutation plan to an embedded LanceDB table "
+                    "(local disk or object storage) instead"
+                )
+            if split_strategy is not None:
+                raise ValueError(
+                    "permutation_table cannot be combined with split_strategy"
+                )
+            if block_size is not None:
+                raise ValueError("permutation_table cannot be combined with block_size")
+            if filter is not None:
+                raise ValueError(
+                    "permutation_table cannot be combined with filter; apply the "
+                    "filter when building the permutation table instead"
+                )
+            if shuffle_clump_size is not None:
+                raise ValueError(
+                    "permutation_table cannot be combined with shuffle_clump_size"
+                )
+            if shuffle is not _UNSET:
+                raise ValueError(
+                    "permutation_table cannot be combined with shuffle; row order "
+                    "is defined by the permutation table"
+                )
+            if shuffle_seed is not _UNSET:
+                raise ValueError(
+                    "permutation_table cannot be combined with shuffle_seed; row "
+                    "order is defined by the permutation table"
+                )
+            if epoch is not _UNSET:
+                raise ValueError(
+                    "permutation_table cannot be combined with epoch; build a "
+                    "separate permutation table per epoch instead"
+                )
+            if num_splits is not None and num_splits <= 0:
+                raise ValueError("num_splits must be greater than 0")
+
+            # Pin before validating metadata or reading rows so this dataset,
+            # its checkpoint identity, and every worker pickle share one
+            # immutable plan snapshot.
+            if _is_persisted_plan(permutation_table):
+                pinned_external_plan = permutation_table._pin_current_snapshot()
+                plan_version = pinned_external_plan.version
+                plan_branch = pinned_external_plan.current_branch()
+            else:
+                pinned_external_plan = permutation_table
+
+            (
+                num_splits,
+                plan_fingerprint,
+                plan_base_version,
+                plan_base_branch,
+            ) = _validate_external_plan(pinned_external_plan, num_splits)
+            shuffle = False
+            shuffle_seed = 0
+            epoch = 0
+        else:
+            shuffle = True if shuffle is _UNSET else shuffle
+            shuffle_seed = 0 if shuffle_seed is _UNSET else shuffle_seed
+            epoch = 0 if epoch is _UNSET else epoch
+            if num_splits is None:
+                num_splits = world_size
+            if shuffle_seed is None:
+                shuffle_seed = random.randrange(2**32)
         if num_splits % world_size != 0:
             raise ValueError(
                 f"num_splits ({num_splits}) must be divisible by "
@@ -1032,7 +1304,16 @@ class StreamingDataset(IterableDataset):
         # this instance has never iterated have no entry.
         self._resume_positions: dict[int, int] = {}
 
-        if block_size is not None:
+        if pinned_external_plan is not None:
+            self._perm_table = pinned_external_plan
+            self._uses_split_strategy = False
+            self._uses_external_plan = True
+            self._perm_fingerprint_cache: Optional[str] = plan_fingerprint
+            self._plan_version: Optional[int] = plan_version
+            self._plan_branch: Optional[str] = plan_branch
+            self._plan_base_version: Optional[int] = plan_base_version
+            self._plan_base_branch: Optional[str] = plan_base_branch
+        elif block_size is not None:
             # 2-phase shuffled read: the source dataset is never given a
             # row-level permutation.  Instead we only shuffle at the
             # granularity of contiguous row blocks; _perm_table (and its
@@ -1142,7 +1423,12 @@ class StreamingDataset(IterableDataset):
             # Block mode has no PermutationBuilder output to fingerprint.
             # These fields still drive common checkpoint code.
             self._uses_split_strategy = False
+            self._uses_external_plan = False
             self._perm_fingerprint_cache: Optional[str] = None
+            self._plan_version = None
+            self._plan_branch = None
+            self._plan_base_version = None
+            self._plan_base_branch = None
 
             # window_blocks is the primary residency knob: by default,
             # max_shuffle_distance (the displacement bound that actually
@@ -1207,7 +1493,12 @@ class StreamingDataset(IterableDataset):
             # are pinned by shuffle_seed/num_splits, while row ids can change
             # across compaction.
             self._uses_split_strategy = split_strategy is not None
+            self._uses_external_plan = False
             self._perm_fingerprint_cache: Optional[str] = None
+            self._plan_version = None
+            self._plan_branch = None
+            self._plan_base_version = None
+            self._plan_base_branch = None
 
         if self._blocks_per_epoch == "auto":
             self._blocks_per_epoch = self._estimate_blocks_per_epoch()
@@ -2254,22 +2545,45 @@ class StreamingDataset(IterableDataset):
         the worker to reopen the connection without embedding any credentials.
         Without a factory the table's own picklable reopen state is captured
         via ``_table_to_pickle_state`` (mirrors the ``Permutation`` approach).
+
+        A persisted ``permutation_table`` is serialised by reference to its
+        pinned snapshot (``_perm_table_state``) rather than copying the full
+        plan as Arrow data, unless the base table itself is an in-memory table
+        rebuilt from Arrow.
         """
         state = self.__dict__.copy()
         # _table: replace with reconnect info (credentials must not be embedded).
         state["_table_name"] = self._table.name
         if self._connection_factory is not None:
-            state["_table"] = None
+            table_state = None
         else:
-            state["_table"] = _table_to_pickle_state(self._table)
-        # _perm_table: always in-memory; serialise as Arrow data (mirrors
-        # how Permutation.__getstate__ handles its permutation_table).
-        # None in 2-phase mode, which never builds one.
-        state["_perm_table"] = (
-            (self._perm_table.name, self._perm_table.to_arrow())
-            if self._perm_table is not None
-            else None
-        )
+            table_state = _table_to_pickle_state(self._table)
+        state["_table"] = table_state
+
+        base_is_memory = table_state is not None and table_state.get("kind") == "memory"
+        # Drop the live _perm_table handle before choosing how to serialise it.
+        state.pop("_perm_table", None)
+        if (
+            self._perm_table is not None
+            and _is_persisted_plan(self._perm_table)
+            and not base_is_memory
+        ):
+            plan_state = _table_to_pickle_state(self._perm_table)
+            nested_state = plan_state["state"]
+            if self._plan_version is not None:
+                nested_state["checkout_version"] = self._plan_version
+                # None is the main branch; keep it explicit so a later checkout
+                # on another handle cannot shift what workers reopen.
+                nested_state["branch"] = self._plan_branch
+            state["_perm_table_state"] = plan_state
+        elif self._perm_table is not None:
+            state["_perm_table"] = (
+                self._perm_table.name,
+                self._perm_table.to_arrow(),
+            )
+        else:
+            # None in 2-phase mode, which never builds a permutation table.
+            state["_perm_table"] = None
         for key in (
             "_raw_batches_ref",
             "_cooked_ref",
@@ -2301,23 +2615,38 @@ class StreamingDataset(IterableDataset):
         """Reconnect to LanceDB after unpickling in a worker process."""
         from . import connect as _connect
 
+        state = dict(state)
         table_name = state.pop("_table_name")
         table_state = state.pop("_table")
-        perm_table_state = state.pop("_perm_table")
+        perm_table_state = state.pop("_perm_table_state", None)
+        perm_table_inline = state.pop("_perm_table", None)
         self.__dict__.update(state)
+        self._uses_external_plan = getattr(self, "_uses_external_plan", False)
+        self._plan_version = getattr(self, "_plan_version", None)
+        self._plan_branch = getattr(self, "_plan_branch", None)
+        self._plan_base_version = getattr(self, "_plan_base_version", None)
+        self._plan_base_branch = getattr(self, "_plan_base_branch", None)
         self._consumer_iterator_lock = threading.Lock()
         if "_block_perm" in state:
             self._block_perm = self._shuffled_block_order()
+        base_is_memory = False
         if self._connection_factory is not None:
             self._table = self._connection_factory(table_name)
         else:
+            base_is_memory = (
+                table_state is not None and table_state.get("kind") == "memory"
+            )
             self._table = _table_from_pickle_state(table_state)
-            if table_state["kind"] == "memory" and perm_table_state is not None:
-                # Rebuilt from Arrow, so the recorded pin cannot resolve on it.
-                perm_name, perm_data = perm_table_state
-                perm_table_state = (perm_name, _drop_base_version(perm_data))
         if perm_table_state is not None:
-            perm_name, perm_data = perm_table_state
+            self._perm_table = _table_from_pickle_state(perm_table_state)
+            nested_state = perm_table_state.get("state", {})
+            self._plan_version = nested_state.get("checkout_version")
+            self._plan_branch = nested_state.get("branch")
+        elif perm_table_inline is not None:
+            perm_name, perm_data = perm_table_inline
+            if base_is_memory:
+                # Rebuilt from Arrow, so the recorded pin cannot resolve on it.
+                perm_data = _drop_base_version(perm_data)
             self._perm_table = _connect("memory://").create_table(perm_name, perm_data)
         else:
             # 2-phase mode never builds a permutation table.
@@ -2430,21 +2759,86 @@ class StreamingDataset(IterableDataset):
                     "index a different 2-phase read order"
                 )
 
-    def _checkpoint_snapshot(self) -> dict:
-        # Only recorded for split_strategy: split_random/split_sequential are
-        # already fully pinned by shuffle_seed/num_splits below, and row ids are not
-        # stable across compaction by default, so fingerprinting them unconditionally
-        # would reject an otherwise-valid resume after the table got compacted.
-        perm_fingerprint = (
-            {"perm_fingerprint": self._perm_fingerprint}
-            if (self._uses_split_strategy)
-            else {}
+    def _plan_checkpoint_metadata(self) -> dict:
+        """Identity fields pinning an external or custom permutation plan."""
+        if self._uses_external_plan:
+            return {
+                "perm_fingerprint": self._perm_fingerprint,
+                "plan_base_version": self._plan_base_version,
+                "plan_base_branch": self._plan_base_branch,
+            }
+        if self._uses_split_strategy:
+            return {"perm_fingerprint": self._perm_fingerprint}
+        return {}
+
+    def _check_plan_checkpoint_identity(self, state: dict, source: str) -> None:
+        checkpoint_fingerprint = state.get("perm_fingerprint")
+        has_external_plan_keys = any(
+            key in state for key in _EXTERNAL_PLAN_CHECKPOINT_KEYS
         )
+        if self._uses_external_plan:
+            if checkpoint_fingerprint is None or not all(
+                key in state for key in _EXTERNAL_PLAN_CHECKPOINT_KEYS
+            ):
+                raise ValueError(
+                    f"permutation mismatch: {source} does not carry external "
+                    "permutation_table identity metadata, but the current "
+                    "dataset uses a permutation_table"
+                )
+            if state["plan_base_version"] != self._plan_base_version:
+                raise ValueError(
+                    f"permutation mismatch: {source} has plan_base_version "
+                    f"{state['plan_base_version']}, current dataset has "
+                    f"{self._plan_base_version}"
+                )
+            if state["plan_base_branch"] != self._plan_base_branch:
+                raise ValueError(
+                    f"permutation mismatch: {source} has plan_base_branch "
+                    f"{state['plan_base_branch']!r}, current dataset has "
+                    f"{self._plan_base_branch!r}"
+                )
+            if checkpoint_fingerprint != self._perm_fingerprint:
+                raise ValueError(
+                    f"permutation mismatch: {source} was saved against a "
+                    "different permutation_table than the current dataset"
+                )
+            return
+
+        if has_external_plan_keys:
+            raise ValueError(
+                f"permutation mismatch: {source} was saved from a "
+                "permutation_table dataset, but the current dataset was not"
+            )
+        if checkpoint_fingerprint is not None and self._perm_table is None:
+            raise ValueError(
+                f"permutation mismatch: {source} records a split_strategy "
+                "fingerprint, but this block_size dataset has no permutation table"
+            )
+        if (
+            checkpoint_fingerprint is not None
+            and checkpoint_fingerprint != self._perm_fingerprint
+        ):
+            raise ValueError(
+                f"permutation mismatch: {source} was saved against a "
+                "different permutation (e.g. a split_strategy that resamples "
+                "differently between runs, such as bootstrap_sample with no "
+                "seed, or a changed callable) than the current dataset built. "
+                "Resuming would apply saved per-split positions to the wrong "
+                "rows."
+            )
+
+    def _checkpoint_snapshot(self) -> dict:
+        # Only recorded for external plans and split_strategy: split_random /
+        # split_sequential are already pinned by shuffle_seed/num_splits below,
+        # and row ids are not stable across compaction by default, so
+        # fingerprinting them unconditionally would reject an otherwise-valid
+        # resume after the table got compacted.
+        plan_identity = self._plan_checkpoint_metadata()
         if self._pack_sequences is not None:
             return {
                 "shuffle_seed": self._shuffle_seed,
                 "num_splits": self._num_splits,
-                **perm_fingerprint,
+                **plan_identity,
                 **self._two_phase_checkpoint_config(),
                 "epoch": self._epoch,
                 "pack_sequences": self._pack_sequences,
@@ -2466,7 +2860,7 @@ class StreamingDataset(IterableDataset):
         return {
             "shuffle_seed": self._shuffle_seed,
             "num_splits": self._num_splits,
-            **perm_fingerprint,
+            **plan_identity,
             **self._two_phase_checkpoint_config(),
             "epoch": self._epoch,
             "samples_consumed_per_split": samples,
@@ -2538,6 +2932,7 @@ class StreamingDataset(IterableDataset):
                     f"{key} mismatch in worker checkpoint: "
                     f"{state.get(key)} != {expected}"
                 )
+        self._check_plan_checkpoint_identity(state, "worker checkpoint")
         self._check_two_phase_checkpoint_config(state, "worker checkpoint")
         packed = "pack_buffers" in state
         if packed != (self._pack_sequences is not None):
@@ -2599,14 +2994,16 @@ class StreamingDataset(IterableDataset):
         Raises ``ValueError`` if ``num_splits`` or ``shuffle_seed`` differ
         from the checkpoint, since a different split structure or shuffle order
         makes mid-epoch resumption meaningless. Also raises if the checkpoint
-        was built with ``split_strategy`` and records a permutation fingerprint
-        that does not match the current dataset's permutation -- this catches a
-        changed or non-deterministically-reseeded ``split_strategy`` that
-        ``num_splits``/``shuffle_seed`` alone cannot detect, since ``shuffle_seed``
-        is unused on that path. Checkpoints from ``split_random``/
-        ``split_sequential`` never carry this fingerprint (row ids are not stable
-        across compaction, so it would reject an otherwise-valid resume), and
-        continue to rely on ``shuffle_seed``/``num_splits`` alone as before.
+        was built with ``permutation_table`` or ``split_strategy`` and records
+        a permutation identity (fingerprint, ``plan_base_version``, or
+        ``plan_base_branch``) that does not match the current dataset -- this
+        catches a changed, overwritten, or non-deterministically-reseeded plan
+        that ``num_splits``/``shuffle_seed`` alone cannot detect, since
+        ``shuffle_seed`` is unused on those paths. Checkpoints from
+        ``split_random``/``split_sequential`` never carry this fingerprint
+        (row ids are not stable across compaction, so it would reject an
+        otherwise-valid resume), and continue to rely on
+        ``shuffle_seed``/``num_splits`` alone as before.
         Packed checkpoints pin ``pack_sequences``, ``eos_id``, ``pad_id``,
         ``blocks_per_epoch``, and ``epoch``. Checkpoints from a ``block_size``
         dataset pin ``shuffle``, ``block_size``, ``max_shuffle_distance`` and
@@ -2618,28 +3015,11 @@ class StreamingDataset(IterableDataset):
                 f"num_splits mismatch: checkpoint has {state['num_splits']}, "
                 f"current dataset has {self._num_splits}"
             )
+        self._check_plan_checkpoint_identity(state, "checkpoint")
         if state["shuffle_seed"] != self._shuffle_seed:
             raise ValueError(
                 f"shuffle_seed mismatch: checkpoint has {state['shuffle_seed']}, "
                 f"current dataset has {self._shuffle_seed}"
-            )
-        checkpoint_fingerprint = state.get("perm_fingerprint")
-        if checkpoint_fingerprint is not None and self._perm_table is None:
-            raise ValueError(
-                "permutation mismatch: the checkpoint records a split_strategy "
-                "fingerprint, but this block_size dataset has no permutation table"
-            )
-        if (
-            checkpoint_fingerprint is not None
-            and checkpoint_fingerprint != self._perm_fingerprint
-        ):
-            raise ValueError(
-                "permutation mismatch: this checkpoint was saved against a "
-                "different permutation (e.g. a split_strategy that resamples "
-                "differently between runs, such as bootstrap_sample with no "
-                "seed, or a changed callable) than the current dataset built. "
-                "Resuming would apply saved per-split positions to the wrong "
-                "rows."
             )
         self._check_two_phase_checkpoint_config(state, "checkpoint")
         self._consumer_checkpoint_requires_uniform = False
@@ -2765,6 +3145,12 @@ class StreamingDataset(IterableDataset):
                     raise ValueError(
                         f"{key} mismatch across state dicts: "
                         f"{state.get(key)} != {first.get(key)}"
+                    )
+            for key in ("perm_fingerprint", *_EXTERNAL_PLAN_CHECKPOINT_KEYS):
+                if (key in state) != (key in first) or state.get(key) != first.get(key):
+                    raise ValueError(
+                        f"{key} mismatch across state dicts: "
+                        f"{state.get(key)!r} != {first.get(key)!r}"
                     )
             for key in config_keys:
                 if key not in state:
