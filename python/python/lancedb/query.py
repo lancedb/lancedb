@@ -2040,8 +2040,8 @@ class Query(pydantic.BaseModel):
         query.filter = req.filter
         query.full_text_query = req.full_text_search
         query.columns = req.select
-        # Keep the unset value for this opt-in flag, as in the sync builders.
-        query.fast_search = req.fast_search or None
+        # Preserve unset and explicit False, as in the sync builders.
+        query.fast_search = req.fast_search
         query.with_row_id = req.with_row_id
         # use_rte is a genuine tri-state (None / True / False); preserve it as-is
         # so a round-tripped query keeps an explicit False.
@@ -3918,17 +3918,20 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         self._bypass_vector_index = True
         return self
 
-    def fast_search(self) -> LanceVectorQueryBuilder:
+    def fast_search(self, enable: bool = True) -> LanceVectorQueryBuilder:
         """
         Skip a flat search of unindexed data. This will improve
         search performance but search results will not include unindexed data.
+        Pass ``False`` to include unindexed data and override an Enterprise server
+        default. For example, ``query.fast_search(False)`` searches all data.
+        Leave this method uncalled to use the backend default.
 
         Returns
         -------
         LanceVectorQueryBuilder
             The LanceVectorQueryBuilder object.
         """
-        self._fast_search = True
+        self._fast_search = enable
         return self
 
 
@@ -4046,17 +4049,20 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             f"got {type(query).__name__}"
         )
 
-    def fast_search(self) -> LanceFtsQueryBuilder:
+    def fast_search(self, enable: bool = True) -> LanceFtsQueryBuilder:
         """
         Skip a flat search of unindexed data. This will improve
         search performance but search results will not include unindexed data.
+        Pass ``False`` to include unindexed data and override an Enterprise server
+        default. For example, ``query.fast_search(False)`` searches all data.
+        Leave this method uncalled to use the backend default.
 
         Returns
         -------
         LanceFtsQueryBuilder
             The LanceFtsQueryBuilder object.
         """
-        self._fast_search = True
+        self._fast_search = enable
         return self
 
     def to_query_object(self) -> Query:
@@ -5030,18 +5036,21 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         self._bypass_vector_index = True
         return self
 
-    def fast_search(self) -> LanceHybridQueryBuilder:
+    def fast_search(self, enable: bool = True) -> LanceHybridQueryBuilder:
         """
         Skip a flat search of unindexed data in both the vector and the full
         text search. This will improve search performance but search results
         will not include unindexed data.
+        Pass ``False`` to include unindexed data in both searches and override an
+        Enterprise server default. Leave this method uncalled to use the backend
+        default.
 
         Returns
         -------
         LanceHybridQueryBuilder
             The LanceHybridQueryBuilder object.
         """
-        self._fast_search = True
+        self._fast_search = enable
         return self
 
     def explain_plan(self, verbose: Optional[bool] = False) -> str:
@@ -5211,9 +5220,9 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             self._vector_query.approx_mode(self._approx_mode)
         if self._bypass_vector_index:
             self._vector_query.bypass_vector_index()
-        if self._fast_search:
-            self._vector_query.fast_search()
-            self._fts_query.fast_search()
+        if self._fast_search is not None:
+            self._vector_query.fast_search(self._fast_search)
+            self._fts_query.fast_search(self._fast_search)
         if self._lower_bound is not None or self._upper_bound is not None:
             self._vector_query.distance_range(
                 lower_bound=self._lower_bound, upper_bound=self._upper_bound
@@ -6294,18 +6303,20 @@ class AsyncStandardQuery(AsyncQueryBase):
             self._inner.order_by([o.model_dump() for o in normalized])
         return self
 
-    def fast_search(self) -> Self:
+    def fast_search(self, enable: bool = True) -> Self:
         """
         Skip searching un-indexed data.
 
         This can make queries faster, but will miss any data that has not been
-        indexed.
+        indexed. Pass ``False`` to include unindexed data and override an
+        Enterprise server default, for example ``query.fast_search(False)``.
+        Leave this method uncalled to use the backend default.
 
         !!! tip
             You can add new data into an existing index by calling
             [AsyncTable.optimize][lancedb.table.AsyncTable.optimize].
         """
-        self._inner.fast_search()
+        self._inner.fast_search(enable)
         return self
 
     def use_rte(self, enable: bool) -> Self:

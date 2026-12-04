@@ -5611,7 +5611,9 @@ async def test_async_hybrid_zero_limit_sends_no_query(offset):
 
 
 @pytest.mark.parametrize("use_kwarg", [True, False])
-def test_query_sync_hybrid_fast_search(use_kwarg):
+@pytest.mark.parametrize("fast_search", [None, False, True])
+@pytest.mark.parametrize("kind", ["vector", "fts", "hybrid"])
+def test_query_sync_fast_search_wire(use_kwarg, fast_search, kind):
     bodies = []
 
     def handler(body):
@@ -5621,14 +5623,61 @@ def test_query_sync_hybrid_fast_search(use_kwarg):
         return pa.table({"_rowid": [1], "_distance": [0.1]})
 
     with query_test_table(handler) as table:
-        if use_kwarg:
-            query = table.search(query_type="hybrid", fast_search=True)
+        value = {"vector": [1, 2, 3], "fts": "puppy", "hybrid": None}[kind]
+        kwargs = {"fast_search": fast_search} if use_kwarg else {}
+        query = table.search(value, query_type=kind, **kwargs)
+        if not use_kwarg and fast_search is not None:
+            query = query.fast_search().fast_search(fast_search)
+        if kind == "hybrid":
+            query = query.vector([1, 2, 3]).text("puppy")
         else:
-            query = table.search(query_type="hybrid").fast_search()
-        query.vector([1, 2, 3]).text("puppy").to_list()
+            assert query.to_query_object().fast_search is fast_search
+        if kind == "vector" and fast_search is False:
+            query = query.bypass_vector_index()
+        query.to_list()
 
-    assert len(bodies) == 2
-    assert all(body.get("fast_search") is True for body in bodies)
+    assert len(bodies) == (2 if kind == "hybrid" else 1)
+    for body in bodies:
+        if fast_search is None:
+            assert "fast_search" not in body
+        else:
+            assert body["fast_search"] is fast_search
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fast_search", [None, False, True])
+@pytest.mark.parametrize("kind", ["plain", "vector", "fts", "hybrid"])
+async def test_query_async_fast_search_wire(fast_search, kind):
+    bodies = []
+
+    def handler(body):
+        bodies.append(body)
+        score = "_score" if "full_text_query" in body else "_distance"
+        return pa.table({"_rowid": [1], score: [0.1]})
+
+    async with mock_lancedb_connection_async(query_test_handler(handler)) as db:
+        table = await db.open_table("test")
+        query = table.query()
+        if kind in ("vector", "hybrid"):
+            query = query.nearest_to([1, 2, 3])
+        elif kind == "fts":
+            query = query.nearest_to_text("puppy")
+        if kind == "hybrid":
+            query = query.nearest_to_text("puppy")
+        if fast_search is not None:
+            query = query.fast_search().fast_search(fast_search)
+        if kind != "hybrid":
+            serialized = query.to_query_object()
+            assert serialized.fast_search is fast_search
+            query = table._sync_query_to_async(serialized)
+        await query.to_list()
+
+    assert len(bodies) == (2 if kind == "hybrid" else 1)
+    for body in bodies:
+        if fast_search is None:
+            assert "fast_search" not in body
+        else:
+            assert body["fast_search"] is fast_search
 
 
 def test_create_client():

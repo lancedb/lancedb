@@ -449,7 +449,7 @@ impl From<AnyQuery> for PyQueryRequest {
                     .and_then(|fts| fts.wand_factor),
                 select_source_columns: PySelect::source_columns(&query_request.select),
                 select: PySelect(query_request.select),
-                fast_search: Some(query_request.fast_search),
+                fast_search: query_request.fast_search,
                 with_row_id: Some(query_request.with_row_id),
                 use_rte: query_request.use_rte,
                 column: None,
@@ -492,7 +492,7 @@ impl From<AnyQuery> for PyQueryRequest {
                     .and_then(|fts| fts.wand_factor),
                 select_source_columns: PySelect::source_columns(&vector_query.base.select),
                 select: PySelect(vector_query.base.select),
-                fast_search: Some(vector_query.base.fast_search),
+                fast_search: vector_query.base.fast_search,
                 with_row_id: Some(vector_query.base.with_row_id),
                 use_rte: vector_query.base.use_rte,
                 column: vector_query.column,
@@ -719,8 +719,9 @@ impl Query {
         self.inner = self.inner.clone().offset(offset as usize);
     }
 
-    pub fn fast_search(&mut self) {
-        self.inner = self.inner.clone().fast_search();
+    #[pyo3(signature = (enable=true))]
+    pub fn fast_search(&mut self, enable: bool) {
+        self.inner = self.inner.clone().with_fast_search(enable);
     }
 
     pub fn use_rte(&mut self, enable: bool) {
@@ -1131,8 +1132,9 @@ impl FTSQuery {
         Ok(())
     }
 
-    pub fn fast_search(&mut self) {
-        self.inner = self.inner.clone().fast_search();
+    #[pyo3(signature = (enable=true))]
+    pub fn fast_search(&mut self, enable: bool) {
+        self.inner = self.inner.clone().with_fast_search(enable);
     }
 
     pub fn use_rte(&mut self, enable: bool) {
@@ -1389,8 +1391,9 @@ impl VectorQuery {
         Ok(())
     }
 
-    pub fn fast_search(&mut self) {
-        self.inner = self.inner.clone().fast_search();
+    #[pyo3(signature = (enable=true))]
+    pub fn fast_search(&mut self, enable: bool) {
+        self.inner = self.inner.clone().with_fast_search(enable);
     }
 
     pub fn use_rte(&mut self, enable: bool) {
@@ -1632,9 +1635,10 @@ impl HybridQuery {
         Ok(())
     }
 
-    pub fn fast_search(&mut self) {
-        self.inner_vec.fast_search();
-        self.inner_fts.fast_search();
+    #[pyo3(signature = (enable=true))]
+    pub fn fast_search(&mut self, enable: bool) {
+        self.inner_vec.fast_search(enable);
+        self.inner_fts.fast_search(enable);
     }
 
     pub fn with_row_id(&mut self) {

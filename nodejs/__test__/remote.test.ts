@@ -109,6 +109,71 @@ async function withMockDatabase(
 }
 
 describe("remote connection", () => {
+  it.each(["plain", "vector", "fts", "hybrid"])(
+    "preserves explicit fastSearch values for %s queries",
+    async (kind) => {
+      const bodies: Record<string, unknown>[] = [];
+      const rows = tableFromArrays({
+        id: [1],
+        _rowid: new BigUint64Array([1n]),
+        _distance: new Float32Array([0.1]),
+        _score: new Float32Array([0.1]),
+      });
+      await withMockDatabase(
+        (req, res) => {
+          if (req.url?.endsWith("/describe/")) {
+            res.writeHead(200).end('{"version":1,"schema":{"fields":[]}}');
+          } else if (req.url?.endsWith("/query/")) {
+            let body = "";
+            req.on("data", (chunk) => {
+              body += chunk;
+            });
+            req.on("end", () => {
+              bodies.push(JSON.parse(body));
+              res
+                .writeHead(200, {
+                  "Content-Type": "application/vnd.apache.arrow.stream",
+                })
+                .end(Buffer.from(tableToIPC(rows, "stream")));
+            });
+          } else {
+            res.writeHead(404).end();
+          }
+        },
+        async (db) => {
+          const table = await db.openTable("test");
+          for (const enabled of [undefined, true, false]) {
+            let query =
+              kind === "vector" || kind === "hybrid"
+                ? table.vectorSearch([1, 2, 3])
+                : table.query();
+            if (kind === "fts" || kind === "hybrid") {
+              query = query.fullTextSearch("puppy", { columns: ["text"] });
+            }
+            if (enabled !== undefined) {
+              query.fastSearch().fastSearch(enabled);
+            }
+            if (kind === "vector" && enabled === false) {
+              (
+                query as ReturnType<typeof table.vectorSearch>
+              ).bypassVectorIndex();
+            }
+            const before = bodies.length;
+            await query.toArray();
+            expect(bodies.length).toBeGreaterThan(before);
+            for (const body of bodies.slice(before)) {
+              if (enabled === undefined) {
+                expect(body).not.toHaveProperty("fast_search");
+              } else {
+                expect(body.fast_search).toBe(enabled);
+              }
+            }
+          }
+        },
+      );
+    },
+  );
+
   it("sends Arrow update values as exact SQL strings", async () => {
     const updates: unknown[] = [];
     await withMockDatabase(

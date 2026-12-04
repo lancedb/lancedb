@@ -966,9 +966,12 @@ export class StandardQueryBase<
    * any data that is not yet indexed.
    *
    * Use {@link Table#optimize} to index all un-indexed data.
+   * Pass `false` to include unindexed data and override an Enterprise server
+   * default, for example `query.fastSearch(false)`. Leave this method uncalled
+   * to use the backend default.
    */
-  fastSearch(): this {
-    this.doCall((inner: NativeQueryType) => inner.fastSearch());
+  fastSearch(enable = true): this {
+    this.doCall((inner: NativeQueryType) => inner.fastSearch(enable));
     return this;
   }
 

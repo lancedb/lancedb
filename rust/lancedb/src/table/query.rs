@@ -218,7 +218,7 @@ fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
     matches!(
         query,
         AnyQuery::Query(query)
-            if query.fast_search && query.full_text_search.is_some()
+            if query.fast_search.unwrap_or(false) && query.full_text_search.is_some()
     ) || matches!(
         query,
         AnyQuery::VectorQuery(vector_query)
@@ -694,7 +694,7 @@ async fn configure_scanner(
         scanner.batch_size(options.max_batch_length as usize);
     }
 
-    if base.fast_search {
+    if base.fast_search.unwrap_or(false) {
         scanner.fast_search();
     }
 
@@ -1435,7 +1435,7 @@ fn convert_to_namespace_query(query: &AnyQuery) -> Result<NsQueryTableRequest> {
                 lower_bound: vq.lower_bound,
                 upper_bound: vq.upper_bound,
                 prefilter: Some(vq.base.prefilter),
-                fast_search: Some(vq.base.fast_search),
+                fast_search: vq.base.fast_search,
                 with_row_id: Some(vq.base.with_row_id),
                 bypass_vector_index: Some(!vq.use_index),
                 full_text_query,
@@ -1503,7 +1503,7 @@ fn convert_to_namespace_query(query: &AnyQuery) -> Result<NsQueryTableRequest> {
                 filter,
                 columns,
                 prefilter: Some(q.prefilter),
-                fast_search: Some(q.fast_search),
+                fast_search: q.fast_search,
                 offset: q.offset.map(|o| o as i32),
                 vector_column: None, // No vector column for plain queries
                 with_row_id: Some(q.with_row_id),
@@ -1877,6 +1877,26 @@ mod tests {
             ns_request.vector.single_vector.as_ref().unwrap(),
             &vec![1.0, 2.0, 3.0, 4.0]
         );
+    }
+
+    #[test]
+    fn test_namespace_query_fast_search() {
+        for fast_search in [None, Some(false), Some(true)] {
+            let base = QueryRequest {
+                fast_search,
+                ..Default::default()
+            };
+            let plain = AnyQuery::Query(base.clone());
+            let vector = AnyQuery::VectorQuery(VectorQueryRequest {
+                base,
+                query_vector: vec![Arc::new(Float32Array::from(vec![1.0, 2.0]))],
+                ..Default::default()
+            });
+            for query in [plain, vector] {
+                let request = convert_to_namespace_query(&query).unwrap();
+                assert_eq!(request.fast_search, fast_search);
+            }
+        }
     }
 
     #[test]

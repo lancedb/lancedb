@@ -2700,7 +2700,7 @@ async def test_ordered_results_async(table_async, fts):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("query_type", ["plain", "fts", "vector"])
-@pytest.mark.parametrize("fast_search", [False, True])
+@pytest.mark.parametrize("fast_search", [None, False, True])
 @pytest.mark.parametrize("postfilter", [False, True])
 async def test_query_serialization_async_search_options(
     table_async: AsyncTable, query_type, fast_search, postfilter
@@ -2710,19 +2710,21 @@ async def test_query_serialization_async_search_options(
         query = query.nearest_to_text(MatchQuery("dog", "text"))
     elif query_type == "vector":
         query = query.nearest_to([1.0, 2.0])
-    if fast_search:
-        query = query.fast_search()
+    if fast_search is not None:
+        query = query.fast_search().fast_search(fast_search)
     if postfilter:
         query = query.postfilter()
 
     serialized = query.to_query_object()
-    assert serialized.fast_search is (True if fast_search else None)
+    assert serialized.fast_search is fast_search
+    restored = table_async._sync_query_to_async(serialized).to_query_object()
+    assert restored.fast_search is fast_search
     default_postfilter = False if query_type == "vector" else None
     assert serialized.postfilter is (True if postfilter else default_postfilter)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fast_search", [False, True])
+@pytest.mark.parametrize("fast_search", [None, False, True])
 async def test_query_serialization_async_fast_search_execution(
     table_async, fast_search
 ):
@@ -2739,8 +2741,8 @@ async def test_query_serialization_async_fast_search_execution(
         ]
     )
     query = table_async.query().nearest_to_text(MatchQuery("unindexed", "text"))
-    if fast_search:
-        query = query.fast_search()
+    if fast_search is not None:
+        query = query.fast_search().fast_search(fast_search)
 
     expected_ids = [] if fast_search else [3]
     assert [row["id"] for row in await query.to_list()] == expected_ids

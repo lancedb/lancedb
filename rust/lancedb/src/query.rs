@@ -522,8 +522,16 @@ pub trait QueryBase {
     /// Users can use [`crate::Table::optimize`] to merge new data into the index, and make the
     /// new data available for fast search.
     ///
-    /// By default, it is false.
+    /// Equivalent to [`Self::with_fast_search`] with `true`. When unset, Embedded
+    /// queries search all data and Enterprise queries use the server default.
     fn fast_search(self) -> Self;
+
+    /// Control whether the query searches only indexed data.
+    ///
+    /// Set `false` to include unindexed data, overriding any Enterprise server
+    /// default. For example, `table.query().with_fast_search(false)` searches all
+    /// data. Set `true` for the behavior of [`Self::fast_search`].
+    fn with_fast_search(self, enable: bool) -> Self;
 
     /// If this is called then filtering will happen after the vector search instead of
     /// before.
@@ -657,8 +665,12 @@ impl<T: HasQuery> QueryBase for T {
         self
     }
 
-    fn fast_search(mut self) -> Self {
-        self.mut_query().fast_search = true;
+    fn fast_search(self) -> Self {
+        self.with_fast_search(true)
+    }
+
+    fn with_fast_search(mut self, enable: bool) -> Self {
+        self.mut_query().fast_search = Some(enable);
         self
     }
 
@@ -1013,8 +1025,9 @@ pub struct QueryRequest {
     /// If set to true, the query is executed only on the indexed data,
     /// and yields faster results.
     ///
-    /// By default, this is false.
-    pub fast_search: bool,
+    /// Unset by default: Embedded queries search all data and Enterprise queries
+    /// use the server default. `Some(false)` explicitly includes unindexed data.
+    pub fast_search: Option<bool>,
 
     /// If set to true, the query will return the `_rowid` meta column.
     ///
@@ -1092,7 +1105,7 @@ impl Default for QueryRequest {
             prepared_subquery: None,
             full_text_search: None,
             select: Select::All,
-            fast_search: false,
+            fast_search: None,
             with_row_id: false,
             with_row_address: false,
             prefilter: true,
@@ -4447,6 +4460,33 @@ mod tests {
             .await
             .unwrap();
         assert!(!plan.contains("Take"));
+    }
+
+    #[tokio::test]
+    async fn test_fast_search_disabled_includes_unindexed_data() {
+        let tmp_dir = tempdir().unwrap();
+        let table = make_test_table(&tmp_dir).await;
+        for fast_search in [None, Some(false), Some(true)] {
+            let query = table
+                .query()
+                .nearest_to(vec![0.1, 0.2, 0.3, 0.4])
+                .unwrap()
+                .limit(1);
+            let query = if let Some(enable) = fast_search {
+                query.fast_search().with_fast_search(enable)
+            } else {
+                query
+            };
+            let batches = query
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+            assert_eq!(rows, if fast_search == Some(true) { 0 } else { 1 });
+        }
     }
 
     #[tokio::test]

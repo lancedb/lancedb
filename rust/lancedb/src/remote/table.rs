@@ -1632,8 +1632,8 @@ impl<S: HttpSend> RemoteTable<S> {
             }
         }
 
-        if params.fast_search {
-            body["fast_search"] = serde_json::Value::Bool(true);
+        if let Some(fast_search) = params.fast_search {
+            body["fast_search"] = serde_json::Value::Bool(fast_search);
         }
 
         if params.with_row_id {
@@ -8549,6 +8549,59 @@ mod tests {
         let data = data.unwrap().collect::<Vec<_>>().await;
         assert_eq!(data.len(), 1);
         assert_eq!(data[0].as_ref().unwrap(), &expected_data);
+    }
+
+    #[rstest]
+    #[case::unset(None)]
+    #[case::enabled(Some(true))]
+    #[case::disabled(Some(false))]
+    #[tokio::test]
+    async fn test_fast_search_wire(
+        #[case] fast_search: Option<bool>,
+        #[values("plain", "vector", "exhaustive", "fts")] kind: &str,
+    ) {
+        let table = Table::new_with_handler("my_table", move |request| {
+            let body = request_body_json(&request);
+            match fast_search {
+                Some(value) => assert_eq!(body.get("fast_search"), Some(&json!(value))),
+                None => assert!(body.get("fast_search").is_none()),
+            }
+            let batch = RecordBatch::try_new(
+                Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)])),
+                vec![Arc::new(Int32Array::from(vec![1]))],
+            )
+            .unwrap();
+            http::Response::builder()
+                .status(200)
+                .header(CONTENT_TYPE, ARROW_FILE_CONTENT_TYPE)
+                .body(write_ipc_file(&batch))
+                .unwrap()
+        });
+        let query = table.query();
+        let query = match fast_search {
+            Some(true) => query.fast_search(),
+            Some(false) => query.fast_search().with_fast_search(false),
+            None => query,
+        };
+        let stream = match kind {
+            "vector" | "exhaustive" => {
+                let query = query.nearest_to(vec![0.1, 0.2]).unwrap();
+                let query = if kind == "exhaustive" {
+                    query.bypass_vector_index()
+                } else {
+                    query
+                };
+                query.execute().await.unwrap()
+            }
+            "fts" => query
+                .full_text_search(FullTextSearchQuery::new("hello".into()))
+                .execute()
+                .await
+                .unwrap(),
+            _ => query.execute().await.unwrap(),
+        };
+        let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(batches[0].num_rows(), 1);
     }
 
     #[tokio::test]

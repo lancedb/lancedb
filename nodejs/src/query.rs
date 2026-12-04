@@ -178,8 +178,8 @@ impl Query {
     }
 
     #[napi]
-    pub fn fast_search(&mut self) {
-        self.inner = self.inner.clone().fast_search();
+    pub fn fast_search(&mut self, enable: Option<bool>) {
+        self.inner = self.inner.clone().with_fast_search(enable.unwrap_or(true));
     }
 
     #[napi]
@@ -423,8 +423,8 @@ impl VectorQuery {
     }
 
     #[napi]
-    pub fn fast_search(&mut self) {
-        self.inner = self.inner.clone().fast_search();
+    pub fn fast_search(&mut self, enable: Option<bool>) {
+        self.inner = self.inner.clone().with_fast_search(enable.unwrap_or(true));
     }
 
     #[napi]

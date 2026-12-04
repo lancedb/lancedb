@@ -3079,6 +3079,11 @@ class Table(ABC):
               embedding function for the inferred or specified vector column,
               when available.
 
+        fast_search: bool, optional
+            Set ``True`` to search only indexed data, or ``False`` to include
+            unindexed data. ``None`` (the default) searches all data in Embedded
+            and uses the server default in Enterprise.
+
         operator: "AND" or "OR", optional
             Combine terms in a string full-text query; the default is OR.
             Use ``query_type="fts"`` when the table also has embeddings.
@@ -6576,6 +6581,11 @@ class LanceTable(Table):
             If None then the search is performed on all indexed columns.
             For now, only one column can be searched at a time.
 
+        fast_search: bool, optional
+            Set ``True`` to search only indexed data, or ``False`` to include
+            unindexed data. ``None`` (the default) searches all data in Embedded
+            and uses the server default in Enterprise.
+
         operator: "AND" or "OR", optional
             Combine terms in a string full-text query; the default is OR.
             Use ``query_type="fts"`` when the table also has embeddings.
@@ -9456,8 +9466,8 @@ class AsyncTable:
             async_query = async_query.select(columns)
         if query.filter is not None:
             async_query = async_query.where(query.filter)
-        if query.fast_search:
-            async_query = async_query.fast_search()
+        if query.fast_search is not None:
+            async_query = async_query.fast_search(query.fast_search)
         if query.use_rte is not None:
             async_query = async_query.use_rte(query.use_rte)
         if query.with_row_id:
