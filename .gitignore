@@ -27,6 +27,7 @@ python/dist
 *.so
 *.dylib
 *.dll
+*.pdb
 
 ## Javascript
 *.node
@@ -39,3 +40,6 @@ dist
 target
 
 **/sccache.log
+
+# Vale styles installed by `vale sync`
+/.vale/

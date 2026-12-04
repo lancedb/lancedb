@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import { isAnyArrayBuffer } from "node:util/types";
+
 export type IntoSql =
   | string
   | number
@@ -15,6 +17,14 @@ export function toSQL(value: IntoSql): string {
   if (typeof value === "string") {
     return `'${value.replace(/'/g, "''")}'`;
   } else if (typeof value === "number") {
+    // toString() gives "NaN" / "Infinity", which SQL reads as column names.
+    if (Number.isNaN(value)) {
+      return "CAST('NaN' AS DOUBLE)";
+    } else if (!Number.isFinite(value)) {
+      return value > 0
+        ? "CAST('Infinity' AS DOUBLE)"
+        : "CAST('-Infinity' AS DOUBLE)";
+    }
     return value.toString();
   } else if (typeof value === "boolean") {
     return value ? "TRUE" : "FALSE";
@@ -26,7 +36,7 @@ export function toSQL(value: IntoSql): string {
     return `[${value.map(toSQL).join(", ")}]`;
   } else if (Buffer.isBuffer(value)) {
     return `X'${value.toString("hex")}'`;
-  } else if (value instanceof ArrayBuffer) {
+  } else if (isAnyArrayBuffer(value)) {
     return `X'${Buffer.from(value).toString("hex")}'`;
   } else {
     throw new Error(

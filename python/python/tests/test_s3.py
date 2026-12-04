@@ -4,12 +4,14 @@
 
 import asyncio
 import copy
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 import threading
 
 import pytest
 import pyarrow as pa
 import lancedb
+from lancedb.permutation import Permutation, permutation_builder
 
 
 # These are all keys that are accepted by storage_options
@@ -84,6 +86,55 @@ def test_s3_lifecycle(s3_bucket: str):
         await db.drop_database()
 
     asyncio.run(test())
+
+
+@pytest.mark.s3_test
+def test_s3_permutation_persist_direct_result_pickle(s3_bucket: str):
+    import pickle
+
+    storage_options = copy.copy(CONFIG)
+    uri = f"s3://{s3_bucket}/test_permutation_persist"
+    db = lancedb.connect(uri, storage_options=storage_options)
+    try:
+        tbl = db.create_table("base", pa.table({"id": range(20)}))
+        plan = (
+            permutation_builder(tbl)
+            .split_sequential(fixed=2, split_names=["train", "test"])
+            .persist(db, "splits")
+            .execute()
+        )
+        assert plan._storage_options == storage_options
+
+        restored_plan = pickle.loads(pickle.dumps(plan))
+        assert restored_plan.count_rows() == 20
+
+        permutation = Permutation.from_tables(tbl, plan, split="train")
+        restored = pickle.loads(pickle.dumps(permutation))
+        assert restored.num_rows == 10
+        assert sorted(
+            row["id"] for row in restored.__getitems__(list(range(restored.num_rows)))
+        ) == list(range(10))
+    finally:
+        db.drop_all_tables()
+
+
+@pytest.mark.s3_test
+def test_concurrent_open_table(s3_bucket: str):
+    uri = f"s3://{s3_bucket}/test_concurrent_open_table"
+    db = lancedb.connect(uri, storage_options=copy.copy(CONFIG))
+    db.create_table("test", pa.table({"x": [1, 2, 3]}))
+
+    num_workers = 32
+    barrier = threading.Barrier(num_workers)
+
+    def open_and_count(_):
+        barrier.wait()
+        return db.open_table("test").count_rows()
+
+    with ThreadPoolExecutor(max_workers=num_workers) as pool:
+        row_counts = list(pool.map(open_and_count, range(num_workers)))
+
+    assert row_counts == [3] * num_workers
 
 
 @pytest.fixture()
@@ -242,8 +293,8 @@ def test_s3_dynamodb_sync(s3_bucket: str, commit_table: str, monkeypatch):
 
     # FTS indices should error since they are not supported yet.
     with pytest.raises(
-        NotImplementedError,
-        match="Full-text search is only supported on the local filesystem",
+        ValueError,
+        match="Tantivy-based FTS has been removed",
     ):
         table.create_fts_index("x", use_tantivy=True)
 

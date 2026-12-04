@@ -17,6 +17,8 @@ class VoyageAIReranker(Reranker):
     Reranks the results using the VoyageAI Rerank API.
     https://docs.voyageai.com/docs/reranker
 
+    Rows with null values in ``column`` are omitted from the reranked results.
+
     Parameters
     ----------
     model_name : str, default "rerank-english-v2.0"
@@ -32,7 +34,7 @@ class VoyageAIReranker(Reranker):
     return_score : str, default "relevance"
         options are "relevance" or "all". Only "relevance" is supported for now.
     api_key : str, default None
-        The API key to use. If None, will use the OPENAI_API_KEY environment variable.
+        The API key to use. If None, will use the VOYAGE_API_KEY environment variable.
     truncation : Optional[bool], default None
     """
 
@@ -52,6 +54,9 @@ class VoyageAIReranker(Reranker):
         self.api_key = api_key
         self.truncation = truncation
 
+    def __str__(self):
+        return f"VoyageAIReranker(model_name={self.model_name})"
+
     @cached_property
     def _client(self):
         voyageai = attempt_import_or_raise("voyageai")
@@ -61,10 +66,13 @@ class VoyageAIReranker(Reranker):
                 pass it as `api_key` argument to the VoyageAIReranker."
             )
         return voyageai.Client(
-            api_key=os.environ.get("VOYAGE_API_KEY") or self.api_key,
+            api_key=self.api_key or os.environ.get("VOYAGE_API_KEY"),
         )
 
     def _rerank(self, result_set: pa.Table, query: str):
+        if len(result_set) > 0 and result_set[self.column].null_count:
+            # Voyage result indices refer to the documents actually sent.
+            result_set = result_set.filter(result_set[self.column].is_valid())
         result_set = self._handle_empty_results(result_set)
         if len(result_set) == 0:
             return result_set

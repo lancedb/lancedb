@@ -45,6 +45,9 @@ class JinaReranker(Reranker):
         self.top_n = top_n
         self.api_key = api_key
 
+    def __str__(self):
+        return f"JinaReranker(model_name={self.model_name})"
+
     @cached_property
     def _client(self):
         import requests
@@ -62,6 +65,9 @@ class JinaReranker(Reranker):
         return self._session
 
     def _rerank(self, result_set: pa.Table, query: str):
+        if len(result_set) > 0:
+            # Jina result indices refer to the documents actually sent.
+            result_set = result_set.filter(result_set[self.column].is_valid())
         result_set = self._handle_empty_results(result_set)
         if len(result_set) == 0:
             return result_set

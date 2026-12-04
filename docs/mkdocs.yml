@@ -42,7 +42,9 @@ theme:
 
 plugins:
   - search
-  - autorefs
+  # Use mkdocstrings' autorefs integration for API cross-references. Registering
+  # Markdown headings globally can link Python types (such as list or bytes)
+  # to unrelated TypeScript members with the same name.
   - mkdocstrings:
       handlers:
         python:
@@ -51,20 +53,32 @@ plugins:
           paths: [../python/python]
           options:
             docstring_style: numpy
+            docstring_options:
+              # Attributes documented in a `Parameters` section, and pydantic
+              # dataclasses whose `__init__` griffe cannot see statically, both
+              # trip this check. It reports nothing actionable here.
+              warn_unknown_params: false
             heading_level: 3
-            show_source: true
-            show_symbol_type_in_heading: true
             show_signature_annotations: true
             show_root_heading: true
+            show_docstring_examples: true
+            show_docstring_attributes: false
+            show_docstring_other_parameters: true
+            show_symbol_type_heading: true
+            show_labels: false
+            show_if_no_docstring: true
+            show_source: false
             members_order: source
             docstring_section_style: list
             signature_crossrefs: true
             separate_signature: true
-          import:
+            filters:
+              - "!^_"
+          inventories:
             # for cross references
             - https://arrow.apache.org/docs/objects.inv
             - https://pandas.pydata.org/docs/objects.inv
-            - https://docs.pydantic.dev/latest/objects.inv
+            - https://pydantic.dev/docs/validation/latest/objects.inv
   - render_swagger:
       allow_arbitrary_locations: true
 #   - redirects:
@@ -113,7 +127,7 @@ markdown_extensions:
       emoji_index: !!python/name:material.extensions.emoji.twemoji
       emoji_generator: !!python/name:material.extensions.emoji.to_svg
   - markdown.extensions.toc:
-      toc_depth: 3
+      toc_depth: 4
       permalink: true
       permalink_title: Anchor link to this section
 

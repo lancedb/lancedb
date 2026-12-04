@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
-from collections import defaultdict
-from numpy import nan
 import pyarrow as pa
 
 from .base import Reranker
@@ -20,6 +18,7 @@ class LinearCombinationReranker(Reranker):
     fill : float, default 1.0
         The score to give to results that are only in one of the two result sets.
         This is treated as penalty, so a higher value means a lower score.
+        The same weighting and penalty apply when one result set is empty.
         TODO: We should just hardcode this--
         its pretty confusing as we invert scores to calculate final score
     return_score : str, default "relevance"
@@ -38,6 +37,9 @@ class LinearCombinationReranker(Reranker):
         self.weight = weight
         self.fill = fill
 
+    def __str__(self):
+        return f"LinearCombinationReranker(weight={self.weight}, fill={self.fill})"
+
     def rerank_hybrid(
         self,
         query: str,  # noqa: F821
@@ -51,19 +53,29 @@ class LinearCombinationReranker(Reranker):
     def merge_results(
         self, vector_results: pa.Table, fts_results: pa.Table, fill: float
     ):
-        # If one is empty then return the other and add _relevance_score
-        # column equal the existing vector or fts score
+        # Apply the same missing-score penalty whether one row or an entire
+        # result set is missing its vector distance or FTS score.
+        missing_fts_score = 1 - fill
         if len(vector_results) == 0:
+            missing_vector_score = self._invert_score(fill)
             results = fts_results.append_column(
                 "_relevance_score",
-                pa.array(fts_results["_score"], type=pa.float32()),
+                pa.array(
+                    [
+                        None
+                        if score is None
+                        else self._combine_score(missing_vector_score, score)
+                        for score in fts_results["_score"].to_pylist()
+                    ],
+                    type=pa.float32(),
+                ),
             )
             if self.score == "relevance":
                 results = self._keep_relevance_score(results)
             elif self.score == "all":
                 results = results.append_column(
                     "_distance",
-                    pa.array([nan] * len(fts_results), type=pa.float32()),
+                    pa.nulls(len(fts_results), type=pa.float32()),
                 )
             return results
 
@@ -73,7 +85,9 @@ class LinearCombinationReranker(Reranker):
                 "_relevance_score",
                 pa.array(
                     [
-                        self._invert_score(distance)
+                        self._combine_score(
+                            self._invert_score(distance), missing_fts_score
+                        )
                         for distance in vector_results["_distance"].to_pylist()
                     ],
                     type=pa.float32(),
@@ -84,44 +98,77 @@ class LinearCombinationReranker(Reranker):
             elif self.score == "all":
                 results = results.append_column(
                     "_score",
-                    pa.array([nan] * len(vector_results), type=pa.float32()),
+                    pa.nulls(len(vector_results), type=pa.float32()),
                 )
             return results
-        results = defaultdict()
-        for vector_result in vector_results.to_pylist():
-            results[vector_result["_rowid"]] = vector_result
-        for fts_result in fts_results.to_pylist():
+        # Convert only the values used for scoring to Python. The payload stays
+        # in Arrow so types such as time64[ns] keep their full precision.
+        score_columns = ("_rowid", "_distance", "_score")
+        vector_scores = vector_results.select(
+            [name for name in score_columns if name in vector_results.column_names]
+        )
+        fts_scores = fts_results.select(
+            [name for name in score_columns if name in fts_results.column_names]
+        )
+        results = {}
+        for index, vector_result in enumerate(vector_scores.to_pylist()):
+            results[vector_result["_rowid"]] = (index, vector_result)
+        for index, fts_result in enumerate(fts_scores.to_pylist(), len(vector_results)):
             row_id = fts_result["_rowid"]
             if row_id in results:
-                results[row_id]["_score"] = fts_result["_score"]
+                results[row_id][1]["_score"] = fts_result["_score"]
             else:
-                results[row_id] = fts_result
+                results[row_id] = (index, fts_result)
 
-        combined_list = []
-        for row_id, result in results.items():
+        relevance_scores = []
+        for _, result in results.values():
+            # Convert vector distance to a relevance score in [0, 1] where
+            # higher is better.  Missing vector entries are penalised with
+            # `_invert_score(fill)` = 1 - fill (= 0.0 for the default fill=1).
             vector_score = self._invert_score(result.get("_distance", fill))
-            fts_score = result.get("_score", fill)
-            result["_relevance_score"] = self._combine_score(vector_score, fts_score)
-            combined_list.append(result)
+            # FTS scores (BM25) are already in a "higher = more relevant" space.
+            # Missing FTS entries are penalised symmetrically: we use
+            # `1 - fill` so that the same `fill` value drives both missing-vector
+            # and missing-FTS penalties in the same direction.
+            fts_score = result.get("_score", missing_fts_score)
+            relevance_scores.append(self._combine_score(vector_score, fts_score))
 
-        relevance_score_schema = pa.schema(
-            [
-                pa.field("_relevance_score", pa.float32()),
-            ]
-        )
-        combined_schema = pa.unify_schemas(
-            [vector_results.schema, fts_results.schema, relevance_score_schema]
-        )
-        tbl = pa.Table.from_pylist(combined_list, schema=combined_schema).sort_by(
-            [("_relevance_score", "descending")]
-        )
+        tbl = pa.concat_tables(
+            [vector_results, fts_results], **self._concat_tables_args
+        ).take([index for index, _ in results.values()])
+        if self.score == "all" and "_score" in tbl.column_names:
+            score_index = tbl.schema.get_field_index("_score")
+            score_field = tbl.schema.field(score_index)
+            tbl = tbl.set_column(
+                score_index,
+                score_field,
+                pa.array(
+                    [result.get("_score") for _, result in results.values()],
+                    type=score_field.type,
+                ),
+            )
+        relevance = pa.array(relevance_scores, type=pa.float32())
+        relevance_index = tbl.schema.get_field_index("_relevance_score")
+        if relevance_index >= 0:
+            tbl = tbl.set_column(
+                relevance_index,
+                tbl.schema.field(relevance_index).with_type(relevance.type),
+                relevance,
+            )
+        else:
+            tbl = tbl.append_column("_relevance_score", relevance)
+        tbl = tbl.sort_by([("_relevance_score", "descending")])
         if self.score == "relevance":
             tbl = self._keep_relevance_score(tbl)
         return tbl
 
     def _combine_score(self, vector_score, fts_score):
-        # these scores represent distance
-        return 1 - (self.weight * vector_score + (1 - self.weight) * fts_score)
+        # Both vector_score (inverted distance) and fts_score are in a
+        # "higher = more relevant" space.  A straight weighted average gives
+        # higher _relevance_score to better matches, as expected.
+        # Previously this returned `1 - (...)` which inverted the final
+        # ranking so that the *least* relevant document ranked first.
+        return self.weight * vector_score + (1 - self.weight) * fts_score
 
     def _invert_score(self, dist: float):
         # Invert the score between relevance and distance

@@ -26,7 +26,7 @@ Creates an instance of BooleanQuery.
 
 #### Parameters
 
-* **queries**: [[`Occur`](../enumerations/Occur.md), [`FullTextQuery`](../interfaces/FullTextQuery.md)][]
+* **queries**: [[`Occur`](../enumerations/Occur.md), [`FullTextQuery`](../interfaces/FullTextQuery.md)]&#91;&#93;
     An array of (Occur, FullTextQuery objects) to combine.
     Occur specifies whether the query must match, or should match.
 

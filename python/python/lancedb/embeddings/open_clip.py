@@ -6,7 +6,9 @@ import concurrent.futures
 import io
 import os
 import urllib.parse as urlparse
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, List, Union
+from urllib.request import url2pathname
 
 import numpy as np
 import pyarrow as pa
@@ -48,6 +50,9 @@ class OpenClipEmbeddings(EmbeddingFunction):
             self.name, pretrained=self.pretrained
         )
         model.to(self.device)
+        # open_clip returns the model in training mode, which keeps dropout,
+        # stochastic depth and batch norm in their training behaviour.
+        model.eval()
         self._model, self._preprocess = model, preprocess
         self._tokenizer = open_clip.get_tokenizer(self.name)
         self._ndims = None
@@ -58,24 +63,23 @@ class OpenClipEmbeddings(EmbeddingFunction):
         return self._ndims
 
     def compute_query_embeddings(
-        self, query: Union[str, "PIL.Image.Image"], *args, **kwargs
+        self, query: Union[str, os.PathLike[str], "PIL.Image.Image"], *args, **kwargs
     ) -> List[np.ndarray]:
         """
         Compute the embeddings for a given user query
 
         Parameters
         ----------
-        query : Union[str, PIL.Image.Image]
-            The query to embed. A query can be either text or an image.
+        query : Union[str, os.PathLike[str], PIL.Image.Image]
+            Strings are text queries. Pass a path object or a PIL image for an
+            image query.
         """
         if isinstance(query, str):
             return [self.generate_text_embeddings(query)]
-        else:
-            PIL = attempt_import_or_raise("PIL", "pillow")
-            if isinstance(query, PIL.Image.Image):
-                return [self.generate_image_embedding(query)]
-            else:
-                raise TypeError("OpenClip supports str or PIL Image as query")
+        PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
+        if isinstance(query, (os.PathLike, PIL_Image.Image)):
+            return [self.generate_image_embedding(query)]
+        raise TypeError("OpenCLIP queries must be text, a path object, or a PIL image")
 
     def generate_text_embeddings(self, text: str) -> np.ndarray:
         torch = attempt_import_or_raise("torch")
@@ -126,41 +130,52 @@ class OpenClipEmbeddings(EmbeddingFunction):
             return [future.result() for future in tqdm(futures)]
 
     def generate_image_embedding(
-        self, image: Union[str, bytes, "PIL.Image.Image"]
+        self, image: Union[str, bytes, os.PathLike[str], "PIL.Image.Image"]
     ) -> np.ndarray:
         """
         Generate the embedding for a single image
 
         Parameters
         ----------
-        image : Union[str, bytes, PIL.Image.Image]
-            The image to embed. If the image is a str, it is treated as a uri.
-            If the image is bytes, it is treated as the raw image bytes.
+        image : Union[str, bytes, os.PathLike[str], PIL.Image.Image]
+            The image to embed. Accepts a filesystem path, a URI, encoded image
+            bytes, or a PIL image.
         """
         torch = attempt_import_or_raise("torch")
         # TODO handle retry and errors for https
-        image = self._to_pil(image)
-        image = self._preprocess(image).unsqueeze(0)
+        pil_image = self._to_pil(image)
+        # Close images opened here while leaving caller-owned PIL images open.
+        image_context = nullcontext(pil_image) if pil_image is image else pil_image
+        with image_context as opened:
+            image_tensor = self._preprocess(opened).unsqueeze(0)
         with torch.no_grad():
-            return self._encode_and_normalize_image(image)
+            return self._encode_and_normalize_image(image_tensor)
 
-    def _to_pil(self, image: Union[str, bytes]):
-        PIL = attempt_import_or_raise("PIL", "pillow")
+    def _to_pil(self, image: Union[str, bytes, os.PathLike[str], "PIL.Image.Image"]):
+        PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
         if isinstance(image, bytes):
-            return PIL.Image.open(io.BytesIO(image))
-        if isinstance(image, PIL.Image.Image):
+            return PIL_Image.open(io.BytesIO(image))
+        if isinstance(image, PIL_Image.Image):
             return image
-        elif isinstance(image, str):
+        if isinstance(image, os.PathLike):
+            return PIL_Image.open(image)
+        if isinstance(image, str):
+            # On Windows a drive prefix can look like a URI scheme.
+            if os.path.splitdrive(image)[0]:
+                return PIL_Image.open(image)
             parsed = urlparse.urlparse(image)
-            # TODO handle drive letter on windows.
+            if not parsed.scheme:
+                return PIL_Image.open(image)
             if parsed.scheme == "file":
-                return PIL.Image.open(parsed.path)
-            elif parsed.scheme == "":
-                return PIL.Image.open(image if os.name == "nt" else parsed.path)
-            elif parsed.scheme.startswith("http"):
-                return PIL.Image.open(io.BytesIO(url_retrieve(image)))
-            else:
-                raise NotImplementedError("Only local and http(s) urls are supported")
+                return PIL_Image.open(url2pathname(parsed.path))
+            if parsed.scheme.startswith("http"):
+                return PIL_Image.open(io.BytesIO(url_retrieve(image)))
+            raise NotImplementedError(
+                "Only filesystem paths and HTTP(S) URLs are supported"
+            )
+        raise TypeError(
+            "OpenCLIP images must be a path, URI, encoded bytes, or a PIL image"
+        )
 
     def _encode_and_normalize_image(self, image_tensor: "torch.Tensor"):
         """

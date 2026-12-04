@@ -16,7 +16,7 @@ This will download the appropriate native library for your platform. We currentl
 support:
 
 - Linux (x86_64 and aarch64 on glibc and musl)
-- MacOS (Intel and ARM/M1/M2)
+- macOS (Apple silicon / arm64)
 - Windows (x86_64 and aarch64)
 
 ## Usage
@@ -34,7 +34,7 @@ const results = await table.vectorSearch([0.1, 0.3]).limit(20).toArray();
 console.log(results);
 ```
 
-The [quickstart](https://lancedb.com/docs/quickstart/basic-usage/) contains more complete examples.
+The [quickstart](https://docs.lancedb.com/quickstart/) contains more complete examples.
 
 ## Development
 

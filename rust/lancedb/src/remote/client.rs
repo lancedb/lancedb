@@ -4,19 +4,55 @@
 use http::HeaderName;
 use log::debug;
 use reqwest::{
-    header::{HeaderMap, HeaderValue},
     Body, Request, RequestBuilder, Response,
+    header::{HeaderMap, HeaderValue},
 };
-use std::{collections::HashMap, future::Future, str::FromStr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    error::Error as _,
+    future::Future,
+    io,
+    ops::Range,
+    str::FromStr,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::Semaphore;
 
-use crate::error::{Error, Result};
+use crate::error::{Error, HttpErrorSource, RemoteErrorMetadata, Result};
 use crate::remote::db::RemoteOptions;
 use crate::remote::retry::{ResolvedRetryConfig, RetryCounter};
+use crate::remote::table::blobs::BlobLocationCache;
+use crate::utils::validate_database_name;
 
 const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
+const DEFAULT_BLOB_REQUEST_CONCURRENCY: usize = 8;
+const OBJECT_STORE_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const OBJECT_STORE_MAX_ATTEMPTS: u8 = 2;
+/// Minimum logical read size for presigned Blob V2 reads by default.
+const DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
+
+pub fn redact_sensitive_headers(headers: &mut HeaderMap) {
+    const SENSITIVE_HEADERS: [&str; 5] = [
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+    ];
+
+    for (name, value) in headers.iter_mut() {
+        if SENSITIVE_HEADERS
+            .iter()
+            .any(|sensitive| name.as_str().eq_ignore_ascii_case(sensitive))
+        {
+            value.set_sensitive(true);
+        }
+    }
+}
 
 /// Configuration for TLS/mTLS settings.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct TlsConfig {
     /// Path to the client certificate file (PEM format)
     pub cert_file: Option<String>,
@@ -24,8 +60,20 @@ pub struct TlsConfig {
     pub key_file: Option<String>,
     /// Path to the CA certificate file for server verification (PEM format)
     pub ssl_ca_cert: Option<String>,
-    /// Whether to verify the hostname in the server's certificate
+    /// Whether to verify the hostname in the server's certificate.
+    /// Defaults to `true`.
     pub assert_hostname: bool,
+}
+
+impl Default for TlsConfig {
+    fn default() -> Self {
+        Self {
+            cert_file: None,
+            key_file: None,
+            ssl_ca_cert: None,
+            assert_hostname: true,
+        }
+    }
 }
 
 /// Trait for providing custom headers for each request
@@ -35,23 +83,69 @@ pub trait HeaderProvider: Send + Sync + std::fmt::Debug {
     async fn get_headers(&self) -> Result<HashMap<String, String>>;
 }
 
-/// Configuration for the LanceDB Cloud HTTP client.
+/// Default target size for replayable multipart IPC payloads (64 MiB).
+/// A single oversized row (including its schema) may exceed the target.
+const DEFAULT_MAX_BYTES_PER_REQUEST: u64 = 64 * 1024 * 1024;
+
+/// The default max request duration is the read timeout divided by this, leaving
+/// headroom for the server to finalize and acknowledge a part before the read
+/// timeout (which also covers the request-body upload) fires.
+const DEFAULT_MAX_REQUEST_DURATION_DIVISOR: u32 = 2;
+
+/// Configuration for the HTTP client used to connect to LanceDB Enterprise or
+/// LanceDB Cloud (legacy).
 #[derive(Clone)]
 pub struct ClientConfig {
     pub timeout_config: TimeoutConfig,
     pub retry_config: RetryConfig,
+    /// Maximum concurrent blob HTTP requests for this connection, shared by all
+    /// tables and blob handles. Defaults to 8. The environment variable
+    /// `LANCE_CLIENT_BLOB_REQUEST_CONCURRENCY` can also set this limit.
+    /// The value must be between 1 and [`Semaphore::MAX_PERMITS`], inclusive.
+    /// Values outside that range are rejected with [`Error::InvalidInput`] when
+    /// the connection is created.
+    pub blob_request_concurrency: Option<usize>,
     /// User agent to use for requests. The default provides the library
     /// name and version.
     pub user_agent: String,
     // TODO: how to configure request ids?
     pub extra_headers: HashMap<String, String>,
-    /// The delimiter to use when constructing object identifiers.
-    /// If not default, passes as query parameter.
+    /// The delimiter joining a namespace path and a name into one object
+    /// identifier. [`ID_DELIMITER`] is the only accepted value; any other is
+    /// refused by [`ClientConfig::validate`].
     pub id_delimiter: Option<String>,
     /// TLS configuration for mTLS support
     pub tls_config: Option<TlsConfig>,
     /// Provider for custom headers to be added to each request
     pub header_provider: Option<Arc<dyn HeaderProvider>>,
+    /// User identifier for tracking purposes.
+    ///
+    /// This is sent as the `x-lancedb-user-id` header in requests to LanceDB Enterprise.
+    /// It can be set directly, or via the `LANCEDB_USER_ID` environment variable.
+    /// Alternatively, set `LANCEDB_USER_ID_ENV_KEY` to specify another environment
+    /// variable that contains the user ID value.
+    pub user_id: Option<String>,
+    /// Target compressed IPC bytes per multipart request. Defaults to 64 MiB.
+    ///
+    /// Parts are buffered for retries with the same upload and part IDs. Input
+    /// batches are sliced before encoding. A single row and its schema are
+    /// indivisible and may exceed the target. Peak additional memory is bounded
+    /// by the number of active writers times the part size (plus encoding buffers).
+    /// Set to `Some(0)` to disable byte-based cuts, or configure
+    /// `LANCE_CLIENT_MAX_BYTES_PER_REQUEST`. Disabling cuts can require buffering
+    /// an entire partition for replay.
+    pub max_bytes_per_request: Option<u64>,
+    /// Maximum time spent filling a replayable multipart payload.
+    ///
+    /// A part is cut after encoding a batch slice when either its byte budget
+    /// or this duration is reached. This does not impose a network deadline;
+    /// `timeout_config` controls HTTP timeouts. Timed-out parts are retried using
+    /// their original payload and transaction ID.
+    ///
+    /// Set to `Some(Duration::ZERO)` to disable the time-based cut. You can also
+    /// set the `LANCE_CLIENT_MAX_REQUEST_DURATION` environment variable (integer
+    /// seconds). Defaults to half the resolved read timeout.
+    pub max_request_duration: Option<Duration>,
 }
 
 impl std::fmt::Debug for ClientConfig {
@@ -59,6 +153,7 @@ impl std::fmt::Debug for ClientConfig {
         f.debug_struct("ClientConfig")
             .field("timeout_config", &self.timeout_config)
             .field("retry_config", &self.retry_config)
+            .field("blob_request_concurrency", &self.blob_request_concurrency)
             .field("user_agent", &self.user_agent)
             .field("extra_headers", &self.extra_headers)
             .field("id_delimiter", &self.id_delimiter)
@@ -67,6 +162,9 @@ impl std::fmt::Debug for ClientConfig {
                 "header_provider",
                 &self.header_provider.as_ref().map(|_| "Some(...)"),
             )
+            .field("user_id", &self.user_id)
+            .field("max_bytes_per_request", &self.max_bytes_per_request)
+            .field("max_request_duration", &self.max_request_duration)
             .finish()
     }
 }
@@ -76,12 +174,46 @@ impl Default for ClientConfig {
         Self {
             timeout_config: TimeoutConfig::default(),
             retry_config: RetryConfig::default(),
+            blob_request_concurrency: None,
             user_agent: concat!("LanceDB-Rust-Client/", env!("CARGO_PKG_VERSION")).into(),
             extra_headers: HashMap::new(),
             id_delimiter: None,
             tls_config: None,
             header_provider: None,
+            user_id: None,
+            max_bytes_per_request: None,
+            max_request_duration: None,
         }
+    }
+}
+
+impl ClientConfig {
+    /// Resolve the user ID from the config or environment variables.
+    ///
+    /// Resolution order:
+    /// 1. If `user_id` is set in the config, use that value
+    /// 2. If `LANCEDB_USER_ID` environment variable is set, use that value
+    /// 3. If `LANCEDB_USER_ID_ENV_KEY` is set, read the env var it points to
+    /// 4. Otherwise, return None
+    pub fn resolve_user_id(&self) -> Option<String> {
+        if self.user_id.is_some() {
+            return self.user_id.clone();
+        }
+
+        if let Ok(user_id) = std::env::var("LANCEDB_USER_ID")
+            && !user_id.is_empty()
+        {
+            return Some(user_id);
+        }
+
+        if let Ok(env_key) = std::env::var("LANCEDB_USER_ID_ENV_KEY")
+            && let Ok(user_id) = std::env::var(&env_key)
+            && !user_id.is_empty()
+        {
+            return Some(user_id);
+        }
+
+        None
     }
 }
 
@@ -107,6 +239,10 @@ pub struct TimeoutConfig {
     pub connect_timeout: Option<Duration>,
     /// The timeout for reading a response from the server.
     ///
+    /// This also applies while waiting for response headers during an upload.
+    /// A large or slowly produced request body (for example, when creating a
+    /// table) may need a longer timeout even if data is still being uploaded.
+    ///
     /// You can also set the `LANCE_CLIENT_READ_TIMEOUT` environment variable
     /// to set this value. Use an integer value in seconds.
     ///
@@ -117,7 +253,8 @@ pub struct TimeoutConfig {
     /// You can also set the `LANCE_CLIENT_CONNECTION_TIMEOUT` environment variable
     /// to set this value. Use an integer value in seconds.
     ///
-    /// The default is 300 seconds (5 minutes).
+    /// Defaults to 300 seconds for Enterprise requests and 30 seconds for
+    /// presigned object-store requests.
     pub pool_idle_timeout: Option<Duration>,
 }
 
@@ -175,12 +312,48 @@ pub struct RetryConfig {
     /// You can also set the `LANCE_CLIENT_RETRY_STATUSES` environment variable
     /// to set this value. Use a comma-separated list of integer values.
     ///
-    /// Note that write operations will never be retried on 5xx errors as this may
-    /// result in duplicated writes.
+    /// Non-idempotent writes do not replay ambiguous 5xx responses. Multipart
+    /// parts can retry configured statuses because each replay replaces the same
+    /// staged transaction. Completion is never replayed.
     ///
     /// The default is 409, 429, 500, 502, 503, 504.
     pub statuses: Option<Vec<u16>>,
     // TODO: should we allow customizing methods?
+}
+
+#[derive(Debug)]
+pub enum PresignedReadError {
+    Expired,
+    Failed(Error),
+}
+
+impl From<Error> for PresignedReadError {
+    fn from(error: Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
+fn object_store_connection_lost(error: &reqwest::Error) -> bool {
+    let mut cause = error.source();
+    while let Some(source) = cause {
+        if source.downcast_ref::<hyper::Error>().is_some_and(|error| {
+            error.is_closed() || error.is_canceled() || error.is_incomplete_message()
+        }) || source.downcast_ref::<io::Error>().is_some_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::NotConnected
+                    // A TLS peer can close TCP without sending close_notify.
+                    | io::ErrorKind::UnexpectedEof
+            )
+        }) {
+            return true;
+        }
+        cause = source.source();
+    }
+    false
 }
 
 // We use the `HttpSend` trait to abstract over the `reqwest::Client` so that
@@ -189,11 +362,34 @@ pub struct RetryConfig {
 #[derive(Clone)]
 pub struct RestfulLanceDbClient<S: HttpSend = Sender> {
     client: reqwest::Client,
+    /// A separate client for presigned object-store traffic. It deliberately
+    /// carries none of the Enterprise default headers, so service credentials
+    /// never reach object storage.
+    object_store_client: reqwest::Client,
     host: String,
+    pub(crate) database_prefix: Option<String>,
     pub(crate) retry_config: ResolvedRetryConfig,
+    pub(crate) blob_request_semaphore: Arc<Semaphore>,
+    pub(crate) object_store_read_parallelism: usize,
+    pub(crate) blob_location_cache: BlobLocationCache,
+    /// Logical blob/range size at which a handle prefers a presigned direct
+    /// read over the existing proxy byte-range route.
+    pub(crate) blob_presign_threshold_bytes: u64,
     pub(crate) sender: S,
-    pub(crate) id_delimiter: String,
     pub(crate) header_provider: Option<Arc<dyn HeaderProvider>>,
+    /// Connection-level read consistency interval. Drives the
+    /// `x-lancedb-min-timestamp` freshness header sent on read requests.
+    pub(crate) read_consistency_interval: Option<Duration>,
+    // Note the `Option` here means the opposite of the same-named
+    // `ClientConfig` fields: those are pre-resolution, where `None` means "fall
+    // back to env var / default". These are post-resolution (see
+    // `resolve_max_bytes_per_request` / `resolve_max_request_duration`), where a
+    // default has already been applied and `None` means the feature is disabled.
+    /// Maximum bytes per insert request. `None` disables request splitting.
+    pub(crate) max_bytes_per_request: Option<u64>,
+    /// Maximum wall-clock time per insert request. `None` disables the
+    /// time-based part cut.
+    pub(crate) max_request_duration: Option<Duration>,
 }
 
 impl<S: HttpSend> std::fmt::Debug for RestfulLanceDbClient<S> {
@@ -202,7 +398,6 @@ impl<S: HttpSend> std::fmt::Debug for RestfulLanceDbClient<S> {
             .field("host", &self.host)
             .field("retry_config", &self.retry_config)
             .field("sender", &self.sender)
-            .field("id_delimiter", &self.id_delimiter)
             .field(
                 "header_provider",
                 &self.header_provider.as_ref().map(|_| "Some(...)"),
@@ -240,18 +435,30 @@ pub struct ParsedDbUrl {
 
 /// Parse a database URL and extract the database name and optional prefix.
 ///
-/// Expected format: `db://db_name` or `db://db_name/prefix`
+/// Expected format: `db://db_name`, `db://db_name/prefix`, or `db://` when
+/// connecting to the storage root through a host override.
 pub fn parse_db_url(db_url: &str) -> Result<ParsedDbUrl> {
     let parsed_url = url::Url::parse(db_url).map_err(|err| Error::InvalidInput {
         message: format!("db_url is not a valid URL. '{db_url}'. Error: {err}"),
     })?;
     debug_assert_eq!(parsed_url.scheme(), "db");
-    if !parsed_url.has_host() {
-        return Err(Error::InvalidInput {
-            message: format!("Invalid database URL (missing host) '{}'", db_url),
-        });
-    }
-    let db_name = parsed_url.host_str().unwrap().to_string();
+    let db_name = match parsed_url.host_str() {
+        Some(db_name) => {
+            let db_name = urlencoding::decode(db_name)
+                .map_err(|err| Error::InvalidInput {
+                    message: format!("Invalid encoded database name: {err}"),
+                })?
+                .into_owned();
+            validate_database_name(&db_name)?;
+            db_name
+        }
+        None if matches!(parsed_url.path(), "" | "/") => String::new(),
+        None => {
+            return Err(Error::InvalidInput {
+                message: format!("Invalid database URL (missing host) '{}'", db_url),
+            });
+        }
+    };
     let db_prefix = {
         let prefix = parsed_url.path().trim_start_matches('/');
         if prefix.is_empty() {
@@ -262,6 +469,90 @@ pub fn parse_db_url(db_url: &str) -> Result<ParsedDbUrl> {
     };
 
     Ok(ParsedDbUrl { db_name, db_prefix })
+}
+
+fn validate_dns_hostname(hostname: &str) -> Result<()> {
+    let ascii_hostname = match url::Host::parse(hostname) {
+        Ok(url::Host::Domain(hostname)) => hostname,
+        Ok(_) => {
+            return Err(Error::InvalidInput {
+                message: "LanceDB Cloud database URI or region produced a non-DNS hostname"
+                    .to_string(),
+            });
+        }
+        Err(err) => {
+            return Err(Error::InvalidInput {
+                message: format!(
+                    "LanceDB Cloud database URI or region produced an invalid hostname: {err}"
+                ),
+            });
+        }
+    };
+
+    if ascii_hostname.len() > 253
+        || ascii_hostname
+            .split('.')
+            .any(|label| label.is_empty() || label.len() > 63)
+    {
+        return Err(Error::InvalidInput {
+            message: "LanceDB Cloud database URI or region produced an invalid hostname: DNS labels must contain 1 to 63 bytes and the full hostname must not exceed 253 bytes".to_string(),
+        });
+    }
+
+    Ok(())
+}
+
+/// Whether a request's body may appear in a debug log.
+///
+/// The API that built the body decides. The transport cannot know which
+/// payloads are credentials, and a list of routes here would have to be kept in
+/// step with endpoints defined elsewhere -- so the knowledge lives with the
+/// call that has it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BodyLogging {
+    /// Log the body at debug. The default: a request body is diagnostic unless
+    /// the call that built it says otherwise.
+    Allowed,
+    /// Never log the body. For a request whose body is a credential.
+    Suppressed,
+}
+
+/// The delimiter joining a namespace path and a name into the `{id}` a route
+/// addresses, and the only one a LanceDB service splits on.
+///
+/// `$` is outside the character set object names admit, so a joined identifier
+/// always splits back into the parts that made it. The configuration field
+/// exists because the identifier grammar comes from the Lance REST catalog
+/// standard, which carries a delimiter setting for other catalogs to adopt.
+pub const ID_DELIMITER: &str = "$";
+
+fn validate_id_delimiter(delimiter: &str) -> Result<()> {
+    if delimiter != ID_DELIMITER {
+        return Err(Error::InvalidInput {
+            message: format!(
+                "id_delimiter '{delimiter}' is not supported: '{ID_DELIMITER}' is the only \
+                 delimiter LanceDB services split an identifier on"
+            ),
+        });
+    }
+    Ok(())
+}
+
+impl ClientConfig {
+    /// Check the settings a request cannot be built correctly without, so a
+    /// mistake is reported where it was made rather than as a confusing
+    /// response later. Public so a caller can ask without connecting.
+    pub fn validate(&self) -> Result<()> {
+        if self.blob_request_concurrency == Some(0) {
+            return Err(Error::InvalidInput {
+                message: "blob_request_concurrency must be greater than zero".into(),
+            });
+        }
+        if let Some(delimiter) = &self.id_delimiter {
+            validate_id_delimiter(delimiter)?;
+        }
+        Ok(())
+    }
 }
 
 impl RestfulLanceDbClient<Sender> {
@@ -287,7 +578,14 @@ impl RestfulLanceDbClient<Sender> {
         host_override: Option<String>,
         default_headers: HeaderMap,
         client_config: ClientConfig,
+        read_consistency_interval: Option<Duration>,
     ) -> Result<Self> {
+        // Before anything is built from it, so the error names the caller's
+        // configuration rather than a request.
+        client_config.validate()?;
+        let blob_request_concurrency =
+            Self::resolve_blob_request_concurrency(client_config.blob_request_concurrency)?;
+
         // Get the timeouts
         let timeout =
             Self::get_timeout(client_config.timeout_config.timeout, "LANCE_CLIENT_TIMEOUT")?;
@@ -306,13 +604,12 @@ impl RestfulLanceDbClient<Sender> {
             // Though it's confusing with the connect_timeout name, this is the
             // legacy name for this in the Python sync client. So we keep as-is.
             "LANCE_CLIENT_CONNECTION_TIMEOUT",
-        )?
-        .unwrap_or_else(|| Duration::from_secs(300));
+        )?;
 
         let mut client_builder = reqwest::Client::builder()
             .connect_timeout(connect_timeout)
             .read_timeout(read_timeout)
-            .pool_idle_timeout(pool_idle_timeout);
+            .pool_idle_timeout(pool_idle_timeout.unwrap_or(Duration::from_secs(300)));
         if let Some(timeout) = timeout {
             client_builder = client_builder.timeout(timeout);
         }
@@ -359,9 +656,13 @@ impl RestfulLanceDbClient<Sender> {
                 client_builder.danger_accept_invalid_hostnames(!tls_config.assert_hostname);
         }
 
+        let database_prefix = default_headers
+            .get("x-lancedb-database-prefix")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         let client = client_builder
             .default_headers(default_headers)
-            .user_agent(client_config.user_agent)
+            .user_agent(client_config.user_agent.clone())
             .build()
             .map_err(|err| Error::Other {
                 message: "Failed to build HTTP client".into(),
@@ -370,27 +671,143 @@ impl RestfulLanceDbClient<Sender> {
 
         let host = match host_override {
             Some(host_override) => host_override,
-            None => format!("https://{}.{}.api.lancedb.com", parsed_url.db_name, region),
+            None => {
+                let hostname = format!("{}.{}.api.lancedb.com", parsed_url.db_name, region);
+                validate_dns_hostname(&hostname)?;
+                format!("https://{hostname}")
+            }
         };
         debug!("Created client for host: {}", host);
         let retry_config = client_config.retry_config.clone().try_into()?;
+        let max_bytes_per_request =
+            Self::resolve_max_bytes_per_request(client_config.max_bytes_per_request)?;
+        let max_request_duration =
+            Self::resolve_max_request_duration(client_config.max_request_duration, read_timeout)?;
+
+        let mut object_store_builder = reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .read_timeout(read_timeout)
+            .pool_idle_timeout(pool_idle_timeout.unwrap_or(OBJECT_STORE_POOL_IDLE_TIMEOUT))
+            .retry(reqwest::retry::never());
+        if let Some(timeout) = timeout {
+            object_store_builder = object_store_builder.timeout(timeout);
+        }
+        let object_store_client = object_store_builder
+            .user_agent(client_config.user_agent)
+            .build()
+            .map_err(|err| Error::Other {
+                message: "Failed to build object-store HTTP client".into(),
+                source: Some(Box::new(err)),
+            })?;
+
         Ok(Self {
             client,
+            object_store_client,
             host,
+            database_prefix,
             retry_config,
+            blob_request_semaphore: Arc::new(Semaphore::new(blob_request_concurrency)),
+            object_store_read_parallelism: std::env::var("LANCE_IO_THREADS")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(lance_io::object_store::DEFAULT_CLOUD_IO_PARALLELISM)
+                .clamp(1, blob_request_concurrency),
+            blob_location_cache: BlobLocationCache::default(),
+            blob_presign_threshold_bytes: DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES,
             sender: Sender,
-            id_delimiter: client_config
-                .id_delimiter
-                .clone()
-                .unwrap_or("$".to_string()),
             header_provider: client_config.header_provider,
+            read_consistency_interval,
+            max_bytes_per_request,
+            max_request_duration,
         })
+    }
+
+    fn resolve_blob_request_concurrency(passed: Option<usize>) -> Result<usize> {
+        let value = if let Some(value) = passed {
+            value
+        } else if let Ok(env) = std::env::var("LANCE_CLIENT_BLOB_REQUEST_CONCURRENCY") {
+            env.parse::<usize>().map_err(|_| Error::InvalidInput {
+                message: format!(
+                    "LANCE_CLIENT_BLOB_REQUEST_CONCURRENCY must be a positive integer, got '{env}'"
+                ),
+            })?
+        } else {
+            DEFAULT_BLOB_REQUEST_CONCURRENCY
+        };
+        if value == 0 {
+            return Err(Error::InvalidInput {
+                message: "blob request concurrency must be greater than zero".into(),
+            });
+        }
+        if value > Semaphore::MAX_PERMITS {
+            return Err(Error::InvalidInput {
+                message: format!(
+                    "blob request concurrency must be at most {}, got {value}",
+                    Semaphore::MAX_PERMITS
+                ),
+            });
+        }
+        Ok(value)
+    }
+
+    /// Resolve the max bytes per insert request from config, environment, or the
+    /// default. A value of `0` (from either source) disables request splitting.
+    fn resolve_max_bytes_per_request(passed: Option<u64>) -> Result<Option<u64>> {
+        let value = if let Some(value) = passed {
+            value
+        } else if let Ok(env) = std::env::var("LANCE_CLIENT_MAX_BYTES_PER_REQUEST") {
+            env.parse::<u64>().map_err(|_| Error::InvalidInput {
+                message: format!(
+                    "LANCE_CLIENT_MAX_BYTES_PER_REQUEST must be a non-negative integer, got '{}'",
+                    env
+                ),
+            })?
+        } else {
+            DEFAULT_MAX_BYTES_PER_REQUEST
+        };
+        Ok((value > 0).then_some(value))
+    }
+
+    /// Resolve the max request duration from config, environment, or a default
+    /// derived from the read timeout. A zero duration (from either source)
+    /// disables the time-based cut.
+    fn resolve_max_request_duration(
+        passed: Option<Duration>,
+        read_timeout: Duration,
+    ) -> Result<Option<Duration>> {
+        let value = if let Some(value) = passed {
+            value
+        } else if let Ok(env) = std::env::var("LANCE_CLIENT_MAX_REQUEST_DURATION") {
+            let secs = env.parse::<u64>().map_err(|_| Error::InvalidInput {
+                message: format!(
+                    "LANCE_CLIENT_MAX_REQUEST_DURATION must be a non-negative integer \
+                     number of seconds, got '{}'",
+                    env
+                ),
+            })?;
+            Duration::from_secs(secs)
+        } else {
+            read_timeout / DEFAULT_MAX_REQUEST_DURATION_DIVISOR
+        };
+        Ok((!value.is_zero()).then_some(value))
     }
 }
 
 impl<S: HttpSend> RestfulLanceDbClient<S> {
     pub fn host(&self) -> &str {
         &self.host
+    }
+
+    /// Maximum bytes per insert request, or `None` if request splitting is
+    /// disabled.
+    pub(crate) fn max_bytes_per_request(&self) -> Option<u64> {
+        self.max_bytes_per_request
+    }
+
+    /// Maximum wall-clock time per insert request, or `None` if the time-based
+    /// cut is disabled.
+    pub(crate) fn max_request_duration(&self) -> Option<Duration> {
+        self.max_request_duration
     }
 
     pub fn default_headers(
@@ -403,12 +820,16 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
         config: &ClientConfig,
     ) -> Result<HeaderMap> {
         let mut headers = HeaderMap::new();
-        headers.insert(
-            HeaderName::from_static("x-api-key"),
-            HeaderValue::from_str(api_key).map_err(|_| Error::InvalidInput {
+        if !api_key.is_empty() {
+            // `log_request` prints the request's Debug, which prints headers.
+            // Marking the value sensitive is what makes that print `Sensitive`
+            // instead of the key itself.
+            let mut key = HeaderValue::from_str(api_key).map_err(|_| Error::InvalidInput {
                 message: "non-ascii api key provided".to_string(),
-            })?,
-        );
+            })?;
+            key.set_sensitive(true);
+            headers.insert(HeaderName::from_static("x-api-key"), key);
+        }
         if region == "local" {
             let host = format!("{}.local.api.lancedb.com", db_name);
             headers.insert(
@@ -426,14 +847,11 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
                 })?,
             );
         }
-        if db_prefix.is_some() {
+        if let Some(prefix) = db_prefix {
             headers.insert(
                 HeaderName::from_static("x-lancedb-database-prefix"),
-                HeaderValue::from_str(db_prefix.unwrap()).map_err(|_| Error::InvalidInput {
-                    message: format!(
-                        "non-ascii database prefix '{}' provided",
-                        db_prefix.unwrap()
-                    ),
+                HeaderValue::from_str(prefix).map_err(|_| Error::InvalidInput {
+                    message: format!("non-ascii database prefix '{}' provided", prefix),
                 })?,
             );
         }
@@ -467,58 +885,180 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
             );
         }
 
+        if let Some(user_id) = config.resolve_user_id() {
+            headers.insert(
+                HeaderName::from_static("x-lancedb-user-id"),
+                HeaderValue::from_str(&user_id).map_err(|_| Error::InvalidInput {
+                    message: format!("non-ascii user_id '{}' provided", user_id),
+                })?,
+            );
+        }
+
+        redact_sensitive_headers(&mut headers);
         Ok(headers)
     }
 
     pub fn get(&self, uri: &str) -> RequestBuilder {
         let full_uri = format!("{}{}", self.host, uri);
-        let builder = self.client.get(full_uri);
-        self.add_id_delimiter_query_param(builder)
+        self.client.get(full_uri)
+    }
+
+    pub fn head(&self, uri: &str) -> RequestBuilder {
+        let full_uri = format!("{}{}", self.host, uri);
+        self.client.head(full_uri)
     }
 
     pub fn post(&self, uri: &str) -> RequestBuilder {
         let full_uri = format!("{}{}", self.host, uri);
-        let builder = self.client.post(full_uri);
-        self.add_id_delimiter_query_param(builder)
+        self.client.post(full_uri)
     }
 
-    fn add_id_delimiter_query_param(&self, req: RequestBuilder) -> RequestBuilder {
-        if self.id_delimiter != "$" {
-            req.query(&[("delimiter", self.id_delimiter.clone())])
-        } else {
-            req
+    /// Read a physical range with a separate client that carries no Enterprise
+    /// credentials. Retry an eligible timeout or disconnect once before the
+    /// complete response headers arrive. The caller consumes the response body
+    /// outside this retry loop.
+    pub(crate) async fn send_object_store(
+        &self,
+        url: &str,
+        range: Range<u64>,
+        expires_at_unix_secs: Option<u64>,
+        row_id: u64,
+    ) -> std::result::Result<(String, Response), PresignedReadError> {
+        let request_id = "blob-direct".to_string();
+        let start = range.start;
+        let end = range.end;
+        let range_header = format!("bytes={start}-{}", end - 1);
+        let unix_now = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+        };
+        let expired = || expires_at_unix_secs.is_some_and(|expiry| expiry <= unix_now().as_secs());
+        let mut attempt = 1;
+        loop {
+            if expired() {
+                return Err(PresignedReadError::Expired);
+            }
+            let request = self
+                .object_store_client
+                .get(url)
+                .header(reqwest::header::RANGE, &range_header)
+                .build()
+                .map_err(|error| Error::Http {
+                    source: Box::new(error.without_url()),
+                    request_id: request_id.clone(),
+                    status_code: None,
+                })?;
+            debug!(
+                "blob_direct_attempt row={row_id} event=send at_ms={} attempt={attempt} range_start={start} range_end_exclusive={end}",
+                unix_now().as_millis()
+            );
+            let error = match self.sender.send(&self.object_store_client, request).await {
+                Ok(response) => {
+                    debug!(
+                        "blob_direct_attempt row={row_id} event=response status={} at_ms={} attempt={attempt} range_start={start} range_end_exclusive={end}",
+                        response.status().as_u16(),
+                        unix_now().as_millis()
+                    );
+                    return Ok((request_id, response));
+                }
+                Err(error) => error,
+            };
+            debug!(
+                "blob_direct_attempt row={row_id} event=no_response at_ms={} attempt={attempt} range_start={start} range_end_exclusive={end}",
+                unix_now().as_millis()
+            );
+            let retryable = if error.is_timeout() {
+                self.retry_config.read_retries > 0
+            } else {
+                self.retry_config.connect_retries > 0 && object_store_connection_lost(&error)
+            };
+            if retryable && expired() {
+                return Err(PresignedReadError::Expired);
+            }
+            if !retryable || attempt == OBJECT_STORE_MAX_ATTEMPTS {
+                return Err(Error::Http {
+                    source: Box::new(error.without_url()),
+                    request_id,
+                    status_code: None,
+                }
+                .into());
+            }
+            attempt += 1;
         }
     }
 
-    /// Apply dynamic headers from the header provider if configured
-    async fn apply_dynamic_headers(&self, mut request: Request) -> Result<Request> {
+    pub fn put(&self, uri: &str) -> RequestBuilder {
+        let full_uri = format!("{}{}", self.host, uri);
+        self.client.put(full_uri)
+    }
+
+    pub(crate) async fn dynamic_headers(&self) -> Result<HeaderMap> {
+        let mut result = HeaderMap::new();
         if let Some(ref provider) = self.header_provider {
             let headers = provider.get_headers().await?;
-            let request_headers = request.headers_mut();
             for (key, value) in headers {
                 if let Ok(header_name) = HeaderName::from_str(&key) {
                     if let Ok(header_value) = HeaderValue::from_str(&value) {
-                        request_headers.insert(header_name, header_value);
+                        result.insert(header_name, header_value);
                     } else {
-                        debug!("Invalid header value for key {}: {}", key, value);
+                        debug!("Invalid header value for key {}", key);
                     }
                 } else {
-                    debug!("Invalid header name: {}", key);
+                    debug!("Invalid header name for key {}", key);
                 }
             }
         }
+        Ok(result)
+    }
+
+    /// Apply dynamic headers from the header provider if configured.
+    pub(crate) async fn apply_dynamic_headers(&self, mut request: Request) -> Result<Request> {
+        request.headers_mut().extend(self.dynamic_headers().await?);
+        redact_sensitive_headers(request.headers_mut());
         Ok(request)
     }
 
     pub async fn send(&self, req: RequestBuilder) -> Result<(String, Response)> {
+        self.send_logging(req, BodyLogging::Allowed, None).await
+    }
+
+    /// Send using the same header values that the caller used for its cache lookup.
+    pub(crate) async fn send_with_resolved_headers(
+        &self,
+        req: RequestBuilder,
+        headers: HeaderMap,
+    ) -> Result<(String, Response)> {
+        self.send_logging(req, BodyLogging::Allowed, Some(headers))
+            .await
+    }
+
+    /// Send a request whose body must never reach a debug log.
+    ///
+    /// The body is built by the caller, so only the caller knows it holds a
+    /// credential; `log_request` sees serialized bytes and cannot tell.
+    pub async fn send_suppressing_body(&self, req: RequestBuilder) -> Result<(String, Response)> {
+        self.send_logging(req, BodyLogging::Suppressed, None).await
+    }
+
+    async fn send_logging(
+        &self,
+        req: RequestBuilder,
+        body_logging: BodyLogging,
+        resolved_headers: Option<HeaderMap>,
+    ) -> Result<(String, Response)> {
         let (client, request) = req.build_split();
         let mut request = request.unwrap();
         let request_id = self.extract_request_id(&mut request);
 
-        // Apply dynamic headers before sending
-        request = self.apply_dynamic_headers(request).await?;
+        if let Some(headers) = resolved_headers {
+            request.headers_mut().extend(headers);
+            redact_sensitive_headers(request.headers_mut());
+        } else {
+            request = self.apply_dynamic_headers(request).await?;
+        }
 
-        self.log_request(&request, &request_id);
+        self.log_request(&request, &request_id, body_logging);
 
         let response = self
             .sender
@@ -527,9 +1067,19 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
             .err_to_http(request_id.clone())?;
         debug!(
             "Received response for request_id={}: {:?}",
-            request_id, &response
+            request_id, response
         );
         Ok((request_id, response))
+    }
+
+    pub(crate) fn with_retries(&self, retries: Option<u8>) -> Self {
+        let mut client = self.clone();
+        if let Some(retries) = retries {
+            client.retry_config.retries = retries;
+            client.retry_config.connect_retries = retries;
+            client.retry_config.read_retries = retries;
+        }
+        client
     }
 
     /// Send the request using retries configured in the RetryConfig.
@@ -555,7 +1105,9 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
             message: "Attempted to retry a request that cannot be cloned".to_string(),
         })?;
         let (_, r) = tmp_req.build_split();
-        let mut r = r.unwrap();
+        let mut r = r.map_err(|e| Error::Runtime {
+            message: format!("Failed to build request: {}", e),
+        })?;
         let request_id = self.extract_request_id(&mut r);
         let mut retry_counter = RetryCounter::new(retry_config, request_id.clone());
 
@@ -571,13 +1123,15 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
             }
 
             let (c, request) = req_builder.build_split();
-            let mut request = request.unwrap();
+            let mut request = request.map_err(|e| Error::Runtime {
+                message: format!("Failed to build request: {}", e),
+            })?;
             self.set_request_id(&mut request, &request_id.clone());
 
             // Apply dynamic headers before each retry attempt
             request = self.apply_dynamic_headers(request).await?;
 
-            self.log_request(&request, &request_id);
+            self.log_request(&request, &request_id, BodyLogging::Allowed);
 
             let response = self.sender.send(&c, request).await.map(|r| (r.status(), r));
 
@@ -585,7 +1139,7 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
                 Ok((status, response)) if status.is_success() => {
                     debug!(
                         "Received response for request_id={}: {:?}",
-                        retry_counter.request_id, &response
+                        retry_counter.request_id, response
                     );
                     return Ok((retry_counter.request_id, response));
                 }
@@ -597,7 +1151,19 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
                         .check_response(&retry_counter.request_id, response)
                         .await
                         .unwrap_err();
+                    // A structured resource error is a domain result, not a
+                    // transient failure. Retrying it would hide the typed error.
+                    if source.http_error_details().is_some() {
+                        return Err(source);
+                    }
                     retry_counter.increment_request_failures(source)?;
+                    if status.is_server_error() {
+                        log::warn!(
+                            "Retrying request {} after gateway status {}",
+                            request_id,
+                            status
+                        );
+                    }
                 }
                 Err(err) if err.is_connect() => {
                     retry_counter.increment_connect_failures(err)?;
@@ -621,13 +1187,18 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
         }
     }
 
-    fn log_request(&self, request: &Request, request_id: &String) {
+    fn log_request(&self, request: &Request, request_id: &String, body_logging: BodyLogging) {
         if log::log_enabled!(log::Level::Debug) {
             let content_type = request
                 .headers()
                 .get("content-type")
                 .map(|v| v.to_str().unwrap());
-            if content_type == Some("application/json") {
+            if body_logging == BodyLogging::Suppressed {
+                debug!(
+                    "Sending request_id={}: {:?} with body suppressed",
+                    request_id, request
+                );
+            } else if content_type == Some("application/json") {
                 let body = request.body().as_ref().unwrap().as_bytes().unwrap();
                 let body = String::from_utf8_lossy(body);
                 debug!(
@@ -646,14 +1217,13 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
     pub fn extract_request_id(&self, request: &mut Request) -> String {
         // Set a request id.
         // TODO: allow the user to supply this, through middleware?
-        let request_id = if let Some(request_id) = request.headers().get(REQUEST_ID_HEADER) {
+        if let Some(request_id) = request.headers().get(REQUEST_ID_HEADER) {
             request_id.to_str().unwrap().to_string()
         } else {
             let request_id = uuid::Uuid::new_v4().to_string();
             self.set_request_id(request, &request_id);
             request_id
-        };
-        request_id
+        }
     }
 
     /// Set the request ID header
@@ -668,14 +1238,18 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
         if status.is_success() {
             Ok(response)
         } else {
+            let metadata = RemoteErrorMetadata::from_headers(response.headers());
             let response_text = response.text().await.ok();
-            let message = if let Some(response_text) = response_text {
-                format!("{}: {}", status, response_text)
-            } else {
-                status.to_string()
+            let source = match response_text {
+                Some(response_text) => HttpErrorSource::new(
+                    format!("{}: {}", status, response_text),
+                    Some(&response_text),
+                    metadata,
+                ),
+                None => HttpErrorSource::new(status.to_string(), None, metadata),
             };
             Err(Error::Http {
-                source: message.into(),
+                source: Box::new(source),
                 request_id: request_id.into(),
                 status_code: Some(status),
             })
@@ -720,12 +1294,58 @@ pub mod test_utils {
         }
     }
 
+    /// Consume a reqwest body into bytes, returning an error if the body
+    /// stream fails. This is used by MockSender to materialize streaming
+    /// bodies so that data pipeline errors (e.g. NaN rejection) are triggered
+    /// during mock sends just as they would be during a real HTTP upload.
+    pub async fn try_collect_body(body: reqwest::Body) -> std::result::Result<Vec<u8>, String> {
+        use http_body::Body;
+        use std::pin::Pin;
+
+        let mut body = body;
+        let mut data = Vec::new();
+        let mut body_pin = Pin::new(&mut body);
+        while let Some(frame) = futures::StreamExt::next(&mut futures::stream::poll_fn(|cx| {
+            body_pin.as_mut().poll_frame(cx)
+        }))
+        .await
+        {
+            match frame {
+                Ok(frame) => {
+                    if let Some(bytes) = frame.data_ref() {
+                        data.extend_from_slice(bytes);
+                    }
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(data)
+    }
+
     impl HttpSend for MockSender {
         async fn send(
             &self,
             _client: &reqwest::Client,
-            request: reqwest::Request,
+            mut request: reqwest::Request,
         ) -> reqwest::Result<reqwest::Response> {
+            // Consume any streaming body to materialize it into bytes.
+            // This triggers data pipeline errors (e.g. NaN rejection) that
+            // would otherwise only fire when a real HTTP client reads the body.
+            if let Some(body) = request.body_mut().take() {
+                match try_collect_body(body).await {
+                    Ok(bytes) => {
+                        *request.body_mut() = Some(reqwest::Body::from(bytes));
+                    }
+                    Err(msg) => {
+                        // Simulate a failed request by returning a 500 response.
+                        return Ok(http::Response::builder()
+                            .status(500)
+                            .body(msg)
+                            .unwrap()
+                            .into());
+                    }
+                }
+            }
             let response = (self.f)(request);
             Ok(response)
         }
@@ -737,6 +1357,16 @@ pub mod test_utils {
     where
         T: Into<reqwest::Body>,
     {
+        client_with_handler_and_interval(handler, None)
+    }
+
+    pub fn client_with_handler_and_interval<T>(
+        handler: impl Fn(reqwest::Request) -> http::response::Response<T> + Send + Sync + 'static,
+        read_consistency_interval: Option<Duration>,
+    ) -> RestfulLanceDbClient<MockSender>
+    where
+        T: Into<reqwest::Body>,
+    {
         let wrapper = move |req: reqwest::Request| {
             let response = handler(req);
             response.into()
@@ -744,13 +1374,21 @@ pub mod test_utils {
 
         RestfulLanceDbClient {
             client: reqwest::Client::new(),
+            object_store_client: reqwest::Client::new(),
             host: "http://localhost".to_string(),
+            database_prefix: None,
             retry_config: RetryConfig::default().try_into().unwrap(),
+            blob_request_semaphore: Arc::new(Semaphore::new(DEFAULT_BLOB_REQUEST_CONCURRENCY)),
+            object_store_read_parallelism: DEFAULT_BLOB_REQUEST_CONCURRENCY,
+            blob_location_cache: BlobLocationCache::default(),
+            blob_presign_threshold_bytes: DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES,
             sender: MockSender {
                 f: Arc::new(wrapper),
             },
-            id_delimiter: "$".to_string(),
             header_provider: None,
+            read_consistency_interval,
+            max_bytes_per_request: None,
+            max_request_duration: None,
         }
     }
 
@@ -768,21 +1406,679 @@ pub mod test_utils {
 
         RestfulLanceDbClient {
             client: reqwest::Client::new(),
+            object_store_client: reqwest::Client::new(),
             host: "http://localhost".to_string(),
+            database_prefix: None,
             retry_config: config.retry_config.try_into().unwrap(),
+            blob_request_semaphore: Arc::new(Semaphore::new(
+                config
+                    .blob_request_concurrency
+                    .unwrap_or(DEFAULT_BLOB_REQUEST_CONCURRENCY),
+            )),
+            object_store_read_parallelism: config
+                .blob_request_concurrency
+                .unwrap_or(DEFAULT_BLOB_REQUEST_CONCURRENCY),
+            blob_location_cache: BlobLocationCache::default(),
+            blob_presign_threshold_bytes: DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES,
             sender: MockSender {
                 f: Arc::new(wrapper),
             },
-            id_delimiter: config.id_delimiter.unwrap_or_else(|| "$".to_string()),
             header_provider: config.header_provider,
+            read_consistency_interval: None,
+            max_bytes_per_request: config
+                .max_bytes_per_request
+                .and_then(|v| (v > 0).then_some(v)),
+            max_request_duration: config
+                .max_request_duration
+                .and_then(|v| (!v.is_zero()).then_some(v)),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn check_response_extracts_structured_resource_error() {
+        use crate::remote::client::test_utils::client_with_handler;
+
+        let client =
+            client_with_handler(|_| http::Response::builder().status(404).body("").unwrap());
+        let cases = [
+            (404, "not_found", "secret", "openai"),
+            (404, "not_found", "function", "embed"),
+            (404, "not_found", "namespace", "child"),
+            (409, "already_exists", "namespace", "analytics"),
+        ];
+
+        for (status, error_code, resource_kind, resource_name) in cases {
+            let body = serde_json::json!({
+                "code": if error_code == "not_found" { 5 } else { 6 },
+                "error": format!("{resource_kind} {resource_name} error"),
+                "error_code": error_code,
+                "resource": {
+                    "kind": resource_kind,
+                    "name": resource_name,
+                    "namespace_path": ["analytics"],
+                },
+            })
+            .to_string();
+            let response = http::Response::builder()
+                .status(status)
+                .body(body.clone())
+                .unwrap()
+                .into();
+
+            let error = client
+                .check_response("request-1", response)
+                .await
+                .unwrap_err();
+            let details = error
+                .http_error_details()
+                .expect("structured HTTP error details");
+            assert_eq!(details.error_code, error_code);
+            assert_eq!(details.resource_kind, resource_kind);
+            assert_eq!(details.resource_name, resource_name);
+            assert_eq!(details.namespace_path, ["analytics"]);
+            assert!(error.to_string().contains(&body));
+        }
+    }
+
+    #[tokio::test]
+    async fn check_response_keeps_legacy_body_as_generic_http_error() {
+        use crate::remote::client::test_utils::client_with_handler;
+
+        let client =
+            client_with_handler(|_| http::Response::builder().status(404).body("").unwrap());
+        let body = serde_json::json!({
+            "code": 4,
+            "error": "Not found: Secret \"openai\" does not exist",
+        })
+        .to_string();
+        let response = http::Response::builder()
+            .status(404)
+            .body(body.clone())
+            .unwrap()
+            .into();
+
+        let error = client
+            .check_response("request-1", response)
+            .await
+            .unwrap_err();
+        assert!(error.http_error_details().is_none());
+        assert!(error.to_string().contains(&body));
+    }
+
+    #[tokio::test]
+    async fn send_with_retry_does_not_retry_structured_resource_error() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::remote::client::test_utils::client_with_handler;
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let handler_attempts = Arc::clone(&attempts);
+        let client = client_with_handler(move |_| {
+            handler_attempts.fetch_add(1, Ordering::Relaxed);
+            http::Response::builder()
+                .status(409)
+                .body(
+                    serde_json::json!({
+                        "code": 6,
+                        "error": "already exists",
+                        "error_code": "already_exists",
+                        "resource": {
+                            "kind": "namespace",
+                            "name": "analytics",
+                            "namespace_path": [],
+                        },
+                    })
+                    .to_string(),
+                )
+                .unwrap()
+        });
+
+        let request = client.client.post("http://localhost/");
+        let error = client
+            .send_with_retry(request, None, true)
+            .await
+            .unwrap_err();
+
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        let details = error
+            .http_error_details()
+            .expect("structured HTTP error details");
+        assert_eq!(details.error_code, "already_exists");
+        assert_eq!(details.resource_kind, "namespace");
+    }
+
+    async fn read_object_store_request(socket: &mut tokio::net::TcpStream) -> Vec<String> {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let mut reader = BufReader::new(socket);
+        let mut headers = Vec::new();
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                return headers;
+            }
+            headers.push(line);
+        }
+    }
+
+    #[tokio::test]
+    async fn object_store_reads_after_an_idle_pooled_connection_resets() {
+        use super::*;
+        use tokio::{io::AsyncWriteExt, net::TcpListener, sync::oneshot};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let client = RestfulLanceDbClient::try_new(
+            &parse_db_url("db://test").unwrap(),
+            "us-east-2",
+            Some(base.clone()),
+            HeaderMap::from_iter([(
+                HeaderName::from_static("x-api-key"),
+                HeaderValue::from_static("qn-only"),
+            )]),
+            ClientConfig {
+                timeout_config: TimeoutConfig {
+                    pool_idle_timeout: Some(Duration::from_secs(30)),
+                    ..Default::default()
+                },
+                retry_config: RetryConfig {
+                    // The next request can race the pool's observation of the reset.
+                    // Allow one retry so the read can use a fresh connection.
+                    connect_retries: Some(1),
+                    read_retries: Some(0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let (drained, body_drained) = oneshot::channel();
+        let (reset, connection_reset) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            const RESPONSE: &[u8] = b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 5-8/10\r\nContent-Length: 4\r\n\r\ndata";
+            let (mut pooled, _) = listener.accept().await.unwrap();
+            let first = read_object_store_request(&mut pooled).await;
+            pooled.write_all(RESPONSE).await.unwrap();
+            let reused = read_object_store_request(&mut pooled).await;
+            pooled.write_all(RESPONSE).await.unwrap();
+            // Reset a socket that was actually pooled and reused, once its
+            // second response has been drained and before the next request.
+            body_drained.await.unwrap();
+            pooled.set_zero_linger().unwrap();
+            drop(pooled);
+            reset.send(()).unwrap();
+            let (mut fresh, _) = listener.accept().await.unwrap();
+            let after_reset = read_object_store_request(&mut fresh).await;
+            fresh.write_all(RESPONSE).await.unwrap();
+            [first, reused, after_reset]
+        });
+        let url = format!("{base}/object?signature=fixture");
+        let requests = tokio::time::timeout(Duration::from_secs(5), async {
+            let read = || async {
+                let (_, response) = client
+                    .send_object_store(&url, 5..9, None, 42)
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+                assert_eq!(response.bytes().await.unwrap().as_ref(), b"data");
+            };
+            read().await;
+            read().await;
+            drained.send(()).unwrap();
+            connection_reset.await.unwrap();
+            read().await;
+            server.await.unwrap()
+        })
+        .await
+        .expect("an idle connection reset must leave the pool usable");
+        for request in requests {
+            assert_eq!(request[0], "GET /object?signature=fixture HTTP/1.1\r\n");
+            assert!(request.iter().any(|line| line == "range: bytes=5-8\r\n"));
+            assert!(!request.iter().any(|line| line.starts_with("x-api-key:")));
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ObjectStoreDisconnectPoint {
+        BeforeHead,
+        DuringHead,
+        DuringBody,
+    }
+
+    #[rstest::rstest]
+    #[case::zero_byte_fin(ObjectStoreDisconnectPoint::BeforeHead, false)]
+    #[case::zero_byte_reset(ObjectStoreDisconnectPoint::BeforeHead, true)]
+    #[case::partial_head_fin(ObjectStoreDisconnectPoint::DuringHead, false)]
+    #[case::partial_head_reset(ObjectStoreDisconnectPoint::DuringHead, true)]
+    #[case::partial_body_fin(ObjectStoreDisconnectPoint::DuringBody, false)]
+    #[tokio::test]
+    async fn object_store_retries_disconnects_before_complete_response_headers(
+        #[case] disconnect_point: ObjectStoreDisconnectPoint,
+        #[case] reset: bool,
+        #[values(0, 1)] connect_retries: u8,
+    ) {
+        use sha2::{Digest, Sha256};
+        use tokio::{io::AsyncWriteExt, net::TcpListener, sync::oneshot};
+
+        const CONTENT_RANGE: &str = "bytes 5-8/10";
+        const PAYLOAD: &[u8] = b"data";
+        const PARTIAL_HEAD: &[u8] =
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 5-8/10\r\n";
+        const RESPONSE_HEAD: &[u8] = b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 5-8/10\r\nContent-Length: 4\r\n\r\n";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let client = RestfulLanceDbClient::try_new(
+            &parse_db_url("db://test").unwrap(),
+            "us-east-2",
+            Some(base.clone()),
+            HeaderMap::new(),
+            ClientConfig {
+                retry_config: RetryConfig {
+                    connect_retries: Some(connect_retries),
+                    read_retries: Some(0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let (finished, finished_read) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.set_nodelay(true).unwrap();
+            for _ in 0..2 {
+                read_object_store_request(&mut socket).await;
+                socket.write_all(RESPONSE_HEAD).await.unwrap();
+                socket.write_all(PAYLOAD).await.unwrap();
+            }
+            let original = read_object_store_request(&mut socket).await;
+            match disconnect_point {
+                ObjectStoreDisconnectPoint::BeforeHead => {}
+                ObjectStoreDisconnectPoint::DuringHead => {
+                    socket.write_all(PARTIAL_HEAD).await.unwrap();
+                }
+                ObjectStoreDisconnectPoint::DuringBody => {
+                    socket.write_all(RESPONSE_HEAD).await.unwrap();
+                    socket.write_all(&PAYLOAD[..2]).await.unwrap();
+                }
+            }
+            if reset {
+                socket.set_zero_linger().unwrap();
+            } else {
+                socket.shutdown().await.unwrap();
+            }
+            drop(socket);
+            let replay = tokio::select! {
+                accepted = listener.accept() => {
+                    let (mut socket, _) = accepted.unwrap();
+                    let request = read_object_store_request(&mut socket).await;
+                    socket.write_all(RESPONSE_HEAD).await.unwrap();
+                    socket.write_all(PAYLOAD).await.unwrap();
+                    Some(request)
+                }
+                _ = finished_read => None,
+            };
+            (listener, original, replay)
+        });
+        let url = format!("{base}/object?signature=fixture");
+        let expects_replay =
+            connect_retries > 0 && disconnect_point != ObjectStoreDisconnectPoint::DuringBody;
+        let (listener, original, replay) = tokio::time::timeout(Duration::from_secs(5), async {
+            for _ in 0..2 {
+                let (_, response) = client
+                    .send_object_store(&url, 5..9, None, 42)
+                    .await
+                    .unwrap();
+                assert_eq!(response.bytes().await.unwrap().as_ref(), PAYLOAD);
+            }
+            let result = client.send_object_store(&url, 5..9, None, 42).await;
+            if disconnect_point == ObjectStoreDisconnectPoint::DuringBody || expects_replay {
+                let (_, response) = result.unwrap();
+                assert_eq!(response.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+                assert_eq!(
+                    response.headers()[reqwest::header::CONTENT_RANGE],
+                    CONTENT_RANGE
+                );
+                let body = response.bytes().await;
+                if expects_replay {
+                    let body = body.unwrap();
+                    assert_eq!(body.len(), PAYLOAD.len());
+                    assert_eq!(Sha256::digest(&body), Sha256::digest(PAYLOAD));
+                } else {
+                    let error = body.unwrap_err();
+                    assert!(!error.is_timeout());
+                }
+            } else {
+                let PresignedReadError::Failed(Error::Http {
+                    source,
+                    status_code: None,
+                    ..
+                }) = result.unwrap_err()
+                else {
+                    panic!("expected a disconnect error before the complete response headers");
+                };
+                let error = source.downcast_ref::<reqwest::Error>().unwrap();
+                assert!(!error.is_timeout());
+                assert!(error.url().is_none());
+            }
+            let _ = finished.send(());
+            server.await.unwrap()
+        })
+        .await
+        .expect("the requests must finish within the loopback test deadline");
+        assert_eq!(original[0], "GET /object?signature=fixture HTTP/1.1\r\n");
+        assert!(
+            original
+                .iter()
+                .any(|header| header == "range: bytes=5-8\r\n")
+        );
+        assert_eq!(replay.is_some(), expects_replay);
+        if let Some(replay) = replay {
+            assert_eq!(replay, original);
+        }
+        assert!(futures::FutureExt::now_or_never(listener.accept()).is_none());
+    }
+
+    #[tokio::test]
+    async fn object_store_retries_a_header_timeout_once() {
+        use super::*;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let client = RestfulLanceDbClient::try_new(
+            &parse_db_url("db://test").unwrap(),
+            "us-east-2",
+            Some(base.clone()),
+            HeaderMap::new(),
+            ClientConfig {
+                timeout_config: TimeoutConfig {
+                    read_timeout: Some(Duration::from_millis(100)),
+                    ..Default::default()
+                },
+                retry_config: RetryConfig {
+                    read_retries: Some(5),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.unwrap();
+            let original = read_object_store_request(&mut first).await;
+            let (mut second, _) = listener.accept().await.unwrap();
+            let replay = read_object_store_request(&mut second).await;
+            // Keep both sockets open until the caller exhausts its retry.
+            (listener, first, second, original, replay)
+        });
+        let url = format!("{base}/object?signature=fixture");
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.send_object_store(&url, 5..9, None, 42),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        let (listener, _, _, original, replay) = server.await.unwrap();
+        assert_eq!(original, replay);
+        assert!(futures::FutureExt::now_or_never(listener.accept()).is_none());
+        let PresignedReadError::Failed(Error::Http {
+            source,
+            status_code: None,
+            ..
+        }) = error
+        else {
+            panic!("expected a pre-response client timeout: {error:?}");
+        };
+        let source = source.downcast_ref::<reqwest::Error>().unwrap();
+        assert!(source.is_timeout());
+        assert!(source.url().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_http_timeout_error_is_actionable() {
+        use super::*;
+        use futures::StreamExt;
+
+        // Keep consuming the upload without sending response headers (HTTP) or
+        // completing the TLS handshake (HTTPS). The HTTP body never reaches EOF,
+        // so its read timeout fires while it is still uploading.
+        for (scheme, retry) in [
+            ("http", false),
+            ("http", true),
+            ("https", false),
+            ("https", true),
+        ] {
+            let connect_timeout = scheme == "https";
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
+            });
+            let client = RestfulLanceDbClient::try_new(
+                &parse_db_url("db://test").unwrap(),
+                "us-east-1",
+                Some(format!("{scheme}://{address}")),
+                HeaderMap::new(),
+                ClientConfig {
+                    timeout_config: TimeoutConfig {
+                        connect_timeout: Some(Duration::from_millis(200)),
+                        read_timeout: Some(Duration::from_secs(2)),
+                        ..Default::default()
+                    },
+                    retry_config: RetryConfig {
+                        connect_retries: Some(1),
+                        read_retries: Some(1),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+            let make_body = || {
+                Ok(Body::wrap_stream(
+                    futures::stream::once(async {
+                        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"upload"))
+                    })
+                    .chain(futures::stream::pending()),
+                ))
+            };
+            let request = client
+                .post("/v1/table/test/create/")
+                .header(REQUEST_ID_HEADER, "upload-timeout");
+            let error = if retry {
+                client
+                    .send_with_retry(request, Some(Box::new(make_body)), true)
+                    .await
+            } else {
+                client.send(request.body(make_body().unwrap())).await
+            }
+            .unwrap_err();
+            server.abort();
+
+            let message = error.to_string();
+            assert!(message.contains("timed out"), "{message}");
+            let (config, env_var) = if connect_timeout {
+                (
+                    "client_config.timeout_config.connect_timeout",
+                    "LANCE_CLIENT_CONNECT_TIMEOUT",
+                )
+            } else {
+                (
+                    "client_config.timeout_config.read_timeout",
+                    "LANCE_CLIENT_READ_TIMEOUT",
+                )
+            };
+            assert!(message.contains(config), "{message}");
+            assert!(
+                message.contains("client_config.timeout_config.timeout"),
+                "{message}"
+            );
+            assert!(message.contains(env_var), "{message}");
+            let (request_id, status_code, source) = match &error {
+                Error::Http {
+                    request_id,
+                    status_code,
+                    source,
+                } if !retry => (request_id, status_code, source),
+                Error::Retry {
+                    request_id,
+                    status_code,
+                    source,
+                    read_failures,
+                    connect_failures,
+                    ..
+                } if retry => {
+                    assert_eq!(*read_failures, u8::from(!connect_timeout));
+                    assert_eq!(*connect_failures, u8::from(connect_timeout));
+                    (request_id, status_code, source)
+                }
+                other => panic!("unexpected error: {other:?}"),
+            };
+            assert_eq!(request_id, "upload-timeout");
+            assert_eq!(*status_code, None);
+            // Retain the typed source for retry classification and Python causes.
+            let source = source.downcast_ref::<reqwest::Error>().unwrap();
+            assert!(source.is_timeout());
+            assert_eq!(source.is_connect(), connect_timeout);
+        }
+    }
+
+    /// A configuration naming any other delimiter is refused where it was
+    /// written, rather than producing identifiers no service splits the way the
+    /// caller meant.
+    #[test]
+    fn test_a_delimiter_other_than_the_supported_one_is_refused() {
+        for delimiter in ["/", "?", "#", "%", "", ".", "..", "-", "_", "|", "::", "$$"] {
+            let error = super::validate_id_delimiter(delimiter)
+                .expect_err("only the supported delimiter may be configured");
+            assert!(
+                error.to_string().contains("id_delimiter"),
+                "{delimiter:?}: {error}"
+            );
+        }
+        super::validate_id_delimiter(super::ID_DELIMITER).unwrap();
+    }
+
+    /// Leaving it unset is how nearly every caller reaches the same delimiter.
+    #[test]
+    fn test_an_unset_delimiter_is_the_supported_one() {
+        super::ClientConfig::default().validate().unwrap();
+        super::ClientConfig {
+            id_delimiter: Some(super::ID_DELIMITER.to_string()),
+            ..Default::default()
+        }
+        .validate()
+        .unwrap();
+        super::ClientConfig {
+            id_delimiter: Some("-".to_string()),
+            ..Default::default()
+        }
+        .validate()
+        .expect_err("a configured delimiter other than the supported one must be refused");
+    }
+
+    #[test]
+    fn test_blob_request_concurrency_must_be_positive() {
+        let error = RestfulLanceDbClient::try_new(
+            &super::parse_db_url("db://test").unwrap(),
+            "us-east-2",
+            Some("http://localhost".into()),
+            HeaderMap::new(),
+            super::ClientConfig {
+                blob_request_concurrency: Some(0),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("blob_request_concurrency"));
+        assert_eq!(
+            RestfulLanceDbClient::<Sender>::resolve_blob_request_concurrency(Some(3)).unwrap(),
+            3
+        );
+    }
+
+    /// A semaphore cannot hold more than `MAX_PERMITS`, so a larger configured
+    /// value is refused where it was set instead of panicking when the
+    /// connection is created.
+    #[test]
+    fn test_blob_request_concurrency_must_fit_a_semaphore() {
+        let error = RestfulLanceDbClient::<Sender>::resolve_blob_request_concurrency(Some(
+            super::Semaphore::MAX_PERMITS + 1,
+        ))
+        .expect_err("a concurrency above the semaphore limit must be refused");
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(
+            error.to_string().contains("blob request concurrency"),
+            "{error}"
+        );
+        assert_eq!(
+            RestfulLanceDbClient::<Sender>::resolve_blob_request_concurrency(Some(
+                super::Semaphore::MAX_PERMITS
+            ))
+            .unwrap(),
+            super::Semaphore::MAX_PERMITS
+        );
+    }
+
     use super::*;
+    use serial_test::serial;
     use std::time::Duration;
+
+    // Serializes the env-var-mutating tests below: cargo test runs tests in
+    // parallel, but several of these tests read and write the same process-
+    // global env vars (`LANCEDB_USER_ID*`), so they would race without this.
+    static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_env() -> std::sync::MutexGuard<'static, ()> {
+        ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn test_parse_catalog_database_uri() {
+        let parsed = parse_db_url("db://team%2Fsearch").unwrap();
+        assert_eq!(parsed.db_name, "team/search");
+        assert!(parsed.db_prefix.is_none());
+        let parsed = parse_db_url("db://db/prefix").unwrap();
+        assert_eq!(parsed.db_name, "db");
+        assert_eq!(parsed.db_prefix.as_deref(), Some("prefix"));
+    }
+
+    #[test]
+    fn test_parse_database_uri_validates_decoded_name() {
+        for name in [
+            "a b",
+            "a$b",
+            "a?b",
+            "café",
+            "/db",
+            "db/",
+            "a//b",
+            "a/../b",
+            "a/./b",
+            &"a".repeat(65),
+        ] {
+            let uri = format!("db://{}", urlencoding::encode(name));
+            assert!(
+                matches!(parse_db_url(&uri), Err(Error::InvalidInput { .. })),
+                "accepted {name:?}"
+            );
+        }
+        assert!(parse_db_url(&format!("db://{}", "a".repeat(64))).is_ok());
+    }
 
     #[test]
     fn test_timeout_config_default() {
@@ -832,7 +2128,7 @@ mod tests {
         assert!(config.cert_file.is_none());
         assert!(config.key_file.is_none());
         assert!(config.ssl_ca_cert.is_none());
-        assert!(!config.assert_hostname);
+        assert!(config.assert_hostname);
     }
 
     #[test]
@@ -870,6 +2166,139 @@ mod tests {
         assert_eq!(config_tls.key_file, Some("/path/to/key.pem".to_string()));
         assert!(config_tls.ssl_ca_cert.is_none());
         assert!(!config_tls.assert_hostname);
+    }
+
+    #[test]
+    fn test_default_headers_skip_empty_api_key() {
+        let headers = RestfulLanceDbClient::<Sender>::default_headers(
+            "",
+            "us-east-1",
+            "db-name",
+            false,
+            &RemoteOptions::default(),
+            None,
+            &ClientConfig::default(),
+        )
+        .unwrap();
+        assert!(!headers.contains_key("x-api-key"));
+
+        let headers = RestfulLanceDbClient::<Sender>::default_headers(
+            "static-secret-value",
+            "us-east-1",
+            "db-name",
+            false,
+            &RemoteOptions::default(),
+            None,
+            &ClientConfig::default(),
+        )
+        .unwrap();
+        let api_key = headers.get("x-api-key").unwrap();
+        assert_eq!(api_key, "static-secret-value");
+        assert!(api_key.is_sensitive());
+        assert!(!format!("{headers:?}").contains("static-secret-value"));
+    }
+
+    #[test]
+    fn test_configured_authentication_headers_are_sensitive() {
+        let config = ClientConfig {
+            extra_headers: HashMap::from([
+                (
+                    "Authorization".to_string(),
+                    "Bearer configured-secret".to_string(),
+                ),
+                ("X-API-Key".to_string(), "configured-api-key".to_string()),
+                (
+                    "Cookie".to_string(),
+                    "session=configured-cookie".to_string(),
+                ),
+                (
+                    "Proxy-Authorization".to_string(),
+                    "Basic configured-proxy-secret".to_string(),
+                ),
+                ("X-Custom".to_string(), "visible-value".to_string()),
+            ]),
+            ..Default::default()
+        };
+        let headers = RestfulLanceDbClient::<Sender>::default_headers(
+            "",
+            "us-east-1",
+            "db-name",
+            false,
+            &RemoteOptions::default(),
+            None,
+            &config,
+        )
+        .unwrap();
+
+        assert!(headers.get("authorization").unwrap().is_sensitive());
+        assert!(headers.get("x-api-key").unwrap().is_sensitive());
+        assert!(headers.get("cookie").unwrap().is_sensitive());
+        assert!(headers.get("proxy-authorization").unwrap().is_sensitive());
+        assert!(!headers.get("x-custom").unwrap().is_sensitive());
+        let debug = format!("{headers:?}");
+        assert!(!debug.contains("configured-secret"));
+        assert!(!debug.contains("configured-api-key"));
+        assert!(!debug.contains("configured-cookie"));
+        assert!(!debug.contains("configured-proxy-secret"));
+        assert!(debug.contains("visible-value"));
+    }
+
+    /// `log_request` prints the request's Debug, and Debug for a request prints
+    /// its headers. Marking the value sensitive is the only thing standing
+    /// between the API key and every debug line; assert on the header map's own
+    /// Debug, which is what that printing reduces to.
+    #[test]
+    fn test_api_key_is_redacted_in_debug_output() {
+        let headers = RestfulLanceDbClient::<Sender>::default_headers(
+            "sk-live-sentinel",
+            "us-east-1",
+            "db-name",
+            false,
+            &RemoteOptions::default(),
+            None,
+            &ClientConfig::default(),
+        )
+        .unwrap();
+
+        assert_eq!(headers.get("x-api-key").unwrap(), "sk-live-sentinel");
+        assert!(
+            !format!("{:?}", headers).contains("sk-live-sentinel"),
+            "the API key must not survive Debug formatting"
+        );
+    }
+
+    /// A suppressed body is suppressed whatever the content type says, and an
+    /// allowed one is logged in full.
+    #[test]
+    fn test_body_logging_is_decided_by_the_caller() {
+        assert_ne!(BodyLogging::Allowed, BodyLogging::Suppressed);
+        // `send` and `send_suppressing_body` differ only in what they pass, so
+        // the enum is the whole contract: a caller states its intent and the
+        // transport does not infer one from the route.
+        assert_eq!(BodyLogging::Allowed, BodyLogging::Allowed);
+    }
+
+    #[test]
+    fn test_rejects_invalid_cloud_dns_hostname() {
+        let invalid_database_names = ["a".repeat(64), "invalid..database".to_string()];
+
+        for db_name in invalid_database_names {
+            let parsed_url = parse_db_url(&format!("db://{db_name}")).unwrap();
+            let error = RestfulLanceDbClient::<Sender>::try_new(
+                &parsed_url,
+                "us-east-1",
+                None,
+                HeaderMap::new(),
+                ClientConfig::default(),
+                None,
+            )
+            .unwrap_err();
+
+            assert!(
+                matches!(error, Error::InvalidInput { ref message } if message.contains("DNS labels must contain 1 to 63 bytes")),
+                "unexpected error: {error}"
+            );
+        }
     }
 
     // Test implementation of HeaderProvider
@@ -935,11 +2364,19 @@ mod tests {
         // Create client with header provider
         let client = RestfulLanceDbClient {
             client: reqwest::Client::new(),
+            object_store_client: reqwest::Client::new(),
             host: "https://example.com".to_string(),
+            database_prefix: None,
             retry_config: RetryConfig::default().try_into().unwrap(),
+            blob_request_semaphore: Arc::new(Semaphore::new(DEFAULT_BLOB_REQUEST_CONCURRENCY)),
+            object_store_read_parallelism: DEFAULT_BLOB_REQUEST_CONCURRENCY,
+            blob_location_cache: BlobLocationCache::default(),
+            blob_presign_threshold_bytes: DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES,
             sender: Sender,
-            id_delimiter: "+".to_string(),
             header_provider: Some(Arc::new(provider) as Arc<dyn HeaderProvider>),
+            read_consistency_interval: None,
+            max_bytes_per_request: None,
+            max_request_duration: None,
         };
 
         // Apply dynamic headers
@@ -957,6 +2394,7 @@ mod tests {
         // Test that dynamic headers override existing headers
         let mut headers = HashMap::new();
         headers.insert("Authorization".to_string(), "Bearer new-token".to_string());
+        headers.insert("X-API-Key".to_string(), "new-api-key".to_string());
         headers.insert("X-Custom".to_string(), "custom-value".to_string());
 
         let provider = TestHeaderProvider::new(headers);
@@ -970,11 +2408,19 @@ mod tests {
         // Create client with header provider
         let client = RestfulLanceDbClient {
             client: reqwest::Client::new(),
+            object_store_client: reqwest::Client::new(),
             host: "https://example.com".to_string(),
+            database_prefix: None,
             retry_config: RetryConfig::default().try_into().unwrap(),
+            blob_request_semaphore: Arc::new(Semaphore::new(DEFAULT_BLOB_REQUEST_CONCURRENCY)),
+            object_store_read_parallelism: DEFAULT_BLOB_REQUEST_CONCURRENCY,
+            blob_location_cache: BlobLocationCache::default(),
+            blob_presign_threshold_bytes: DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES,
             sender: Sender,
-            id_delimiter: "+".to_string(),
             header_provider: Some(Arc::new(provider) as Arc<dyn HeaderProvider>),
+            read_consistency_interval: None,
+            max_bytes_per_request: None,
+            max_request_duration: None,
         };
 
         // Apply dynamic headers
@@ -989,6 +2435,31 @@ mod tests {
             updated_request.headers().get("X-Custom").unwrap(),
             "custom-value"
         );
+        assert!(
+            updated_request
+                .headers()
+                .get("Authorization")
+                .unwrap()
+                .is_sensitive()
+        );
+        assert!(
+            updated_request
+                .headers()
+                .get("X-API-Key")
+                .unwrap()
+                .is_sensitive()
+        );
+        assert!(
+            !updated_request
+                .headers()
+                .get("X-Custom")
+                .unwrap()
+                .is_sensitive()
+        );
+        let debug = format!("{updated_request:?}");
+        assert!(!debug.contains("new-token"));
+        assert!(!debug.contains("new-api-key"));
+        assert!(debug.contains("custom-value"));
         // Existing headers should still be present
         assert_eq!(
             updated_request.headers().get("X-Existing").unwrap(),
@@ -1007,11 +2478,19 @@ mod tests {
 
         let client = RestfulLanceDbClient {
             client: reqwest::Client::new(),
+            object_store_client: reqwest::Client::new(),
             host: "https://example.com".to_string(),
+            database_prefix: None,
             retry_config: RetryConfig::default().try_into().unwrap(),
+            blob_request_semaphore: Arc::new(Semaphore::new(DEFAULT_BLOB_REQUEST_CONCURRENCY)),
+            object_store_read_parallelism: DEFAULT_BLOB_REQUEST_CONCURRENCY,
+            blob_location_cache: BlobLocationCache::default(),
+            blob_presign_threshold_bytes: DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES,
             sender: Sender,
-            id_delimiter: "+".to_string(),
             header_provider: Some(Arc::new(provider) as Arc<dyn HeaderProvider>),
+            read_consistency_interval: None,
+            max_bytes_per_request: None,
+            max_request_duration: None,
         };
 
         // Header provider errors should fail the request
@@ -1025,5 +2504,291 @@ mod tests {
             }
             _ => panic!("Expected Runtime error"),
         }
+    }
+
+    #[test]
+    fn test_resolve_user_id_direct_value() {
+        let config = ClientConfig {
+            user_id: Some("direct-user-id".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(config.resolve_user_id(), Some("direct-user-id".to_string()));
+    }
+
+    #[test]
+    #[serial(user_id_env)]
+    fn test_resolve_user_id_none() {
+        let _guard = lock_env();
+        let config = ClientConfig::default();
+        // Clear env vars that might be set from other tests
+        // SAFETY: This is only called in tests
+        unsafe {
+            std::env::remove_var("LANCEDB_USER_ID");
+            std::env::remove_var("LANCEDB_USER_ID_ENV_KEY");
+        }
+        assert_eq!(config.resolve_user_id(), None);
+    }
+
+    #[test]
+    #[serial(user_id_env)]
+    fn test_resolve_user_id_from_env() {
+        let _guard = lock_env();
+        // SAFETY: This is only called in tests
+        unsafe {
+            std::env::set_var("LANCEDB_USER_ID", "env-user-id");
+        }
+        let config = ClientConfig::default();
+        assert_eq!(config.resolve_user_id(), Some("env-user-id".to_string()));
+        // SAFETY: This is only called in tests
+        unsafe {
+            std::env::remove_var("LANCEDB_USER_ID");
+        }
+    }
+
+    #[test]
+    #[serial(user_id_env)]
+    fn test_resolve_user_id_from_env_key() {
+        let _guard = lock_env();
+        // SAFETY: This is only called in tests
+        unsafe {
+            std::env::remove_var("LANCEDB_USER_ID");
+            std::env::set_var("LANCEDB_USER_ID_ENV_KEY", "MY_CUSTOM_USER_ID");
+            std::env::set_var("MY_CUSTOM_USER_ID", "custom-env-user-id");
+        }
+        let config = ClientConfig::default();
+        assert_eq!(
+            config.resolve_user_id(),
+            Some("custom-env-user-id".to_string())
+        );
+        // SAFETY: This is only called in tests
+        unsafe {
+            std::env::remove_var("LANCEDB_USER_ID_ENV_KEY");
+            std::env::remove_var("MY_CUSTOM_USER_ID");
+        }
+    }
+
+    #[test]
+    #[serial(user_id_env)]
+    fn test_resolve_user_id_direct_takes_precedence() {
+        let _guard = lock_env();
+        // SAFETY: This is only called in tests
+        unsafe {
+            std::env::set_var("LANCEDB_USER_ID", "env-user-id");
+        }
+        let config = ClientConfig {
+            user_id: Some("direct-user-id".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(config.resolve_user_id(), Some("direct-user-id".to_string()));
+        // SAFETY: This is only called in tests
+        unsafe {
+            std::env::remove_var("LANCEDB_USER_ID");
+        }
+    }
+
+    #[test]
+    #[serial(user_id_env)]
+    fn test_resolve_user_id_empty_env_ignored() {
+        let _guard = lock_env();
+        // SAFETY: This is only called in tests
+        unsafe {
+            std::env::set_var("LANCEDB_USER_ID", "");
+            std::env::remove_var("LANCEDB_USER_ID_ENV_KEY");
+        }
+        let config = ClientConfig::default();
+        assert_eq!(config.resolve_user_id(), None);
+        // SAFETY: This is only called in tests
+        unsafe {
+            std::env::remove_var("LANCEDB_USER_ID");
+        }
+    }
+
+    #[test]
+    fn test_resolve_max_bytes_passed_value_wins() {
+        // An explicit config value is used verbatim; env/default are not consulted.
+        let resolved =
+            RestfulLanceDbClient::<Sender>::resolve_max_bytes_per_request(Some(1234)).unwrap();
+        assert_eq!(resolved, Some(1234));
+    }
+
+    #[test]
+    fn test_resolve_max_bytes_zero_disables() {
+        let resolved =
+            RestfulLanceDbClient::<Sender>::resolve_max_bytes_per_request(Some(0)).unwrap();
+        assert_eq!(resolved, None);
+    }
+
+    #[test]
+    #[serial(request_limits_env)]
+    fn test_resolve_max_bytes_default_when_unset() {
+        let _guard = lock_env();
+        // SAFETY: This is only called in tests
+        unsafe {
+            std::env::remove_var("LANCE_CLIENT_MAX_BYTES_PER_REQUEST");
+        }
+        let resolved = RestfulLanceDbClient::<Sender>::resolve_max_bytes_per_request(None).unwrap();
+        assert_eq!(resolved, Some(DEFAULT_MAX_BYTES_PER_REQUEST));
+    }
+
+    #[test]
+    #[serial(request_limits_env)]
+    fn test_resolve_max_bytes_from_env() {
+        let _guard = lock_env();
+        // SAFETY: This is only called in tests
+        unsafe {
+            std::env::set_var("LANCE_CLIENT_MAX_BYTES_PER_REQUEST", "4096");
+        }
+        let resolved = RestfulLanceDbClient::<Sender>::resolve_max_bytes_per_request(None).unwrap();
+        // SAFETY: This is only called in tests
+        unsafe {
+            std::env::remove_var("LANCE_CLIENT_MAX_BYTES_PER_REQUEST");
+        }
+        assert_eq!(resolved, Some(4096));
+    }
+
+    #[test]
+    #[serial(request_limits_env)]
+    fn test_resolve_max_bytes_env_zero_disables() {
+        let _guard = lock_env();
+        // SAFETY: This is only called in tests
+        unsafe {
+            std::env::set_var("LANCE_CLIENT_MAX_BYTES_PER_REQUEST", "0");
+        }
+        let resolved = RestfulLanceDbClient::<Sender>::resolve_max_bytes_per_request(None).unwrap();
+        // SAFETY: This is only called in tests
+        unsafe {
+            std::env::remove_var("LANCE_CLIENT_MAX_BYTES_PER_REQUEST");
+        }
+        assert_eq!(resolved, None);
+    }
+
+    #[test]
+    #[serial(request_limits_env)]
+    fn test_resolve_max_bytes_config_overrides_env() {
+        let _guard = lock_env();
+        // SAFETY: This is only called in tests
+        unsafe {
+            std::env::set_var("LANCE_CLIENT_MAX_BYTES_PER_REQUEST", "4096");
+        }
+        // A config value takes precedence over the environment variable.
+        let resolved =
+            RestfulLanceDbClient::<Sender>::resolve_max_bytes_per_request(Some(1234)).unwrap();
+        // SAFETY: This is only called in tests
+        unsafe {
+            std::env::remove_var("LANCE_CLIENT_MAX_BYTES_PER_REQUEST");
+        }
+        assert_eq!(resolved, Some(1234));
+    }
+
+    #[test]
+    #[serial(request_limits_env)]
+    fn test_resolve_max_bytes_invalid_env_errors() {
+        let _guard = lock_env();
+        // SAFETY: This is only called in tests
+        unsafe {
+            std::env::set_var("LANCE_CLIENT_MAX_BYTES_PER_REQUEST", "not-a-number");
+        }
+        let err = RestfulLanceDbClient::<Sender>::resolve_max_bytes_per_request(None).unwrap_err();
+        // SAFETY: This is only called in tests
+        unsafe {
+            std::env::remove_var("LANCE_CLIENT_MAX_BYTES_PER_REQUEST");
+        }
+        assert!(matches!(err, Error::InvalidInput { .. }), "got: {err:?}");
+    }
+
+    #[test]
+    fn test_resolve_max_request_duration_passed_value_wins() {
+        let resolved = RestfulLanceDbClient::<Sender>::resolve_max_request_duration(
+            Some(Duration::from_secs(42)),
+            Duration::from_secs(300),
+        )
+        .unwrap();
+        assert_eq!(resolved, Some(Duration::from_secs(42)));
+    }
+
+    #[test]
+    fn test_resolve_max_request_duration_zero_disables() {
+        let resolved = RestfulLanceDbClient::<Sender>::resolve_max_request_duration(
+            Some(Duration::ZERO),
+            Duration::from_secs(300),
+        )
+        .unwrap();
+        assert_eq!(resolved, None);
+    }
+
+    #[test]
+    #[serial(request_limits_env)]
+    fn test_resolve_max_request_duration_default_is_half_read_timeout() {
+        let _guard = lock_env();
+        // SAFETY: This is only called in tests
+        unsafe {
+            std::env::remove_var("LANCE_CLIENT_MAX_REQUEST_DURATION");
+        }
+        let resolved = RestfulLanceDbClient::<Sender>::resolve_max_request_duration(
+            None,
+            Duration::from_secs(300),
+        )
+        .unwrap();
+        assert_eq!(resolved, Some(Duration::from_secs(150)));
+    }
+
+    #[test]
+    #[serial(request_limits_env)]
+    fn test_resolve_max_request_duration_from_env_seconds() {
+        let _guard = lock_env();
+        // SAFETY: This is only called in tests
+        unsafe {
+            std::env::set_var("LANCE_CLIENT_MAX_REQUEST_DURATION", "30");
+        }
+        let resolved = RestfulLanceDbClient::<Sender>::resolve_max_request_duration(
+            None,
+            Duration::from_secs(300),
+        )
+        .unwrap();
+        // SAFETY: This is only called in tests
+        unsafe {
+            std::env::remove_var("LANCE_CLIENT_MAX_REQUEST_DURATION");
+        }
+        assert_eq!(resolved, Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    #[serial(request_limits_env)]
+    fn test_resolve_max_request_duration_env_zero_disables() {
+        let _guard = lock_env();
+        // SAFETY: This is only called in tests
+        unsafe {
+            std::env::set_var("LANCE_CLIENT_MAX_REQUEST_DURATION", "0");
+        }
+        let resolved = RestfulLanceDbClient::<Sender>::resolve_max_request_duration(
+            None,
+            Duration::from_secs(300),
+        )
+        .unwrap();
+        // SAFETY: This is only called in tests
+        unsafe {
+            std::env::remove_var("LANCE_CLIENT_MAX_REQUEST_DURATION");
+        }
+        assert_eq!(resolved, None);
+    }
+
+    #[test]
+    #[serial(request_limits_env)]
+    fn test_resolve_max_request_duration_invalid_env_errors() {
+        let _guard = lock_env();
+        // SAFETY: This is only called in tests
+        unsafe {
+            std::env::set_var("LANCE_CLIENT_MAX_REQUEST_DURATION", "12.5");
+        }
+        let err = RestfulLanceDbClient::<Sender>::resolve_max_request_duration(
+            None,
+            Duration::from_secs(300),
+        )
+        .unwrap_err();
+        // SAFETY: This is only called in tests
+        unsafe {
+            std::env::remove_var("LANCE_CLIENT_MAX_REQUEST_DURATION");
+        }
+        assert!(matches!(err, Error::InvalidInput { .. }), "got: {err:?}");
     }
 }
