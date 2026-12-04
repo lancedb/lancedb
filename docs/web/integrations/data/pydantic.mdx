@@ -79,6 +79,7 @@ Current supported type conversions:
 | `Vector(n)`         | `pyarrow.FixedSizeList(float32, n)` |
 | `Literal["a", "b"]` | the Arrow type of its values, here `pyarrow.utf8()`; every value must have the same type |
 | `Literal["a", None]` | the same type, nullable, like `Optional[Literal["a"]]` |
+| `Literal[Color.RED]` | The Arrow type for `Color` when it mixes in its value type, such as `str` or `int`. Schema conversion raises `TypeError` for literals of plain `Enum` members, including nullable literals. Use `Color` to accept any member or `Literal["red"]` to accept only the string `"red"`. |
 | `pydantic.NaiveDatetime` | `pyarrow.timestamp("us")` |
 | `pydantic.AwareDatetime` | `pyarrow.timestamp("us", tz="UTC")` |
 | `pydantic.PastDatetime`, `pydantic.FutureDatetime` | `pyarrow.timestamp("us")`, like `datetime` |
