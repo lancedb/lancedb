@@ -4596,7 +4596,7 @@ impl NativeTable {
         &self,
         transforms: NewColumnTransform,
         read_columns: Option<Vec<String>>,
-        schema_metadata: HashMap<String, String>,
+        schema_metadata: Option<add_columns::SchemaMetadataUpdate>,
     ) -> Result<AddColumnsResult> {
         let result =
             schema_evolution::execute_add_columns(self, transforms, read_columns, schema_metadata)
@@ -5178,7 +5178,7 @@ impl BaseTable for NativeTable {
         transforms: NewColumnTransform,
         read_columns: Option<Vec<String>>,
     ) -> Result<AddColumnsResult> {
-        self.add_columns_with_schema_metadata(transforms, read_columns, HashMap::new())
+        self.add_columns_with_schema_metadata(transforms, read_columns, None)
             .await
     }
 

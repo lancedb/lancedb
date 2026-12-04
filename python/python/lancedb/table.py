@@ -4005,6 +4005,16 @@ class Table(ABC):
         >>> result = table.add_columns(pa.table({"score": [0.25, 0.75]}).to_reader())
         >>> table.to_arrow()["score"].to_pylist()
         [0.25, 0.75]
+
+        Backfill a vector column for articles already stored in LanceDB Embedded.
+
+        >>> from lancedb.embeddings import EmbeddingFunctionConfig, get_registry
+        >>> articles = db.create_table("articles", [{"text": "LanceDB"}])
+        >>> model = get_registry().get("sentence-transformers").create()
+        >>> config = EmbeddingFunctionConfig(
+        ...     source_column="text", vector_column="vector", function=model
+        ... )
+        >>> result = articles.add_columns(config)  # doctest: +SKIP
         """
         _resource_options(
             total_cpu_millis,
@@ -9824,6 +9834,15 @@ class AsyncTable:
         ...     auto_refresh_interval_seconds=300,
         ... )
 
+        For a LanceDB Embedded table with a ``text`` column, backfill its vectors.
+
+        >>> from lancedb.embeddings import EmbeddingFunctionConfig, get_registry
+        >>> model = get_registry().get("sentence-transformers").create()
+        >>> config = EmbeddingFunctionConfig(
+        ...     source_column="text", vector_column="vector", function=model
+        ... )
+        >>> result = await table.add_columns(config)  # doctest: +SKIP
+
         Returns
         -------
         AddColumnsResult
@@ -9932,17 +9951,6 @@ class AsyncTable:
     async def _add_embedding_column(
         self, config: EmbeddingFunctionConfig
     ) -> AddColumnsResult:
-        schema = await self.schema()
-        registry = EmbeddingFunctionRegistry.get_instance()
-        functions = registry.parse_functions(schema.metadata)
-        if config.source_column not in schema.names:
-            raise ValueError(f"Source column '{config.source_column}' does not exist")
-        if config.vector_column in schema.names or config.vector_column in functions:
-            raise ValueError(
-                f"Column '{config.vector_column}' already exists "
-                "or has an embedding function"
-            )
-
         function = config.function
         vector_type = pa.list_(pa.float32(), function.ndims())
         output_schema = pa.schema([pa.field(config.vector_column, vector_type)])
@@ -9955,12 +9963,27 @@ class AsyncTable:
                 [pa.array(list(vectors), type=vector_type)], schema=output_schema
             )
 
-        metadata = registry.get_table_metadata([*functions.values(), config])
+        def update_metadata(schema: pa.Schema) -> dict[str, str]:
+            if config.source_column not in schema.names:
+                raise ValueError(
+                    f"Source column '{config.source_column}' does not exist"
+                )
+            entries = json.loads(
+                (schema.metadata or {}).get(b"embedding_functions", b"[]")
+            )
+            if config.vector_column in schema.names or any(
+                entry["vector_column"] == config.vector_column for entry in entries
+            ):
+                raise ValueError(
+                    f"Column '{config.vector_column}' already exists "
+                    "or has an embedding function"
+                )
+            registry = EmbeddingFunctionRegistry.get_instance()
+            entries.append(registry.function_to_metadata(config))
+            return {"embedding_functions": json.dumps(entries, indent=2)}
+
         return await self._inner.add_columns_with_udf(
-            output_schema,
-            embed,
-            [config.source_column],
-            {k: v.decode("utf-8") for k, v in metadata.items()},
+            output_schema, embed, [config.source_column], update_metadata
         )
 
     async def refresh_column(

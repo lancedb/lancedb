@@ -6539,6 +6539,37 @@ def test_add_columns_embedding_function(tmp_db: DBConnection):
     assert result[0]["text"] == "a"
 
 
+@pytest.mark.asyncio
+async def test_add_columns_embedding_function_concurrent_registration(
+    tmp_path, tmp_db_async: AsyncConnection
+):
+    table = await tmp_db_async.create_table("t", [{"text": "a"}])
+    other = lancedb.connect(tmp_path).open_table("t")
+    first = EmbeddingFunctionConfig(
+        source_column="text", vector_column="va", function=DocQueryEmbeddings.create()
+    )
+    second = EmbeddingFunctionConfig(
+        source_column="text",
+        vector_column="vb",
+        function=MockTextEmbeddingFunction.create(),
+    )
+
+    # Commit on the other connection during the first model's initialization.
+    def ndims():
+        other.add_columns(second)
+        return 2
+
+    with patch.object(DocQueryEmbeddings, "ndims", side_effect=ndims):
+        await table.add_columns(first)
+
+    reopened = await tmp_db_async.open_table("t")
+    assert set(await reopened.embedding_functions()) == {"va", "vb"}
+    await reopened.add([{"text": "new"}])
+    rows = (await reopened.to_arrow()).sort_by("text").to_pylist()
+    assert [row["va"] for row in rows] == [[1, 1], [1, 3]]
+    assert all(row["vb"] is not None for row in rows)
+
+
 def test_add_columns_embedding_function_failure(tmp_db: DBConnection):
     class EmbeddingError(Exception):
         pass

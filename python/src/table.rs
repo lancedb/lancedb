@@ -2804,13 +2804,13 @@ impl Table {
     }
 
     /// Add the columns of `output_schema`, computed by calling `udf` on each
-    /// batch of `read_columns`, and set `schema_metadata` in the same commit.
+    /// batch of `read_columns`, and derive metadata from the backfill snapshot.
     pub fn add_columns_with_udf<'a>(
         self_: PyRef<'a, Self>,
         output_schema: PyArrowType<Schema>,
         udf: Py<PyAny>,
         read_columns: Vec<String>,
-        schema_metadata: HashMap<String, String>,
+        update_metadata: Py<PyAny>,
     ) -> PyResult<Bound<'a, PyAny>> {
         let mapper = move |batch: &arrow::record_batch::RecordBatch| {
             Python::attach(|py| {
@@ -2831,7 +2831,17 @@ impl Table {
                 .add_columns()
                 .transform(NewColumnTransform::BatchUDF(udf))
                 .read_columns(read_columns)
-                .schema_metadata(schema_metadata)
+                .schema_metadata(move |schema| {
+                    Python::attach(|py| {
+                        update_metadata
+                            .bind(py)
+                            .call1((schema.to_pyarrow(py)?,))?
+                            .extract()
+                    })
+                    .map_err(|err| lancedb::Error::External {
+                        source: Box::new(err),
+                    })
+                })
                 .execute()
                 .await
                 .infer_error()?;

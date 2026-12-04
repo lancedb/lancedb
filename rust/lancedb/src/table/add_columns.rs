@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use arrow_schema::Schema;
 use lance::dataset::NewColumnTransform;
 
 use super::computed_columns::ComputedColumnOptions;
@@ -14,6 +15,9 @@ use super::{BaseTable, NativeTableExt};
 use crate::function::FunctionApplication;
 use crate::{Error, Result};
 
+pub(crate) type SchemaMetadataUpdate =
+    Box<dyn FnOnce(&Schema) -> Result<HashMap<String, String>> + Send + Sync>;
+
 /// Adds columns to a table. See [`Table::add_columns`](super::Table::add_columns).
 pub struct AddColumnsBuilder {
     parent: Arc<dyn BaseTable>,
@@ -21,7 +25,7 @@ pub struct AddColumnsBuilder {
     computed: Vec<(String, String)>,
     functions: Vec<(FunctionApplication, Option<String>)>,
     read_columns: Option<Vec<String>>,
-    schema_metadata: HashMap<String, String>,
+    schema_metadata: Option<SchemaMetadataUpdate>,
     options: Option<ComputedColumnOptions>,
 }
 
@@ -33,7 +37,10 @@ impl std::fmt::Debug for AddColumnsBuilder {
             .field("computed", &self.computed)
             .field("function_count", &self.functions.len())
             .field("read_columns", &self.read_columns)
-            .field("schema_metadata", &self.schema_metadata)
+            .field(
+                "has_schema_metadata_update",
+                &self.schema_metadata.is_some(),
+            )
             .finish()
     }
 }
@@ -46,7 +53,7 @@ impl AddColumnsBuilder {
             computed: Vec::new(),
             functions: Vec::new(),
             read_columns: None,
-            schema_metadata: HashMap::new(),
+            schema_metadata: None,
             options: None,
         }
     }
@@ -185,19 +192,15 @@ impl AddColumnsBuilder {
         self
     }
 
-    /// Set schema metadata entries in the same commit that adds the columns,
-    /// replacing any existing value for each key. Readers never see the new
-    /// columns without this metadata, and a failure leaves the table as it
-    /// was. Applies only to a [`transform`](Self::transform) on a LanceDB
-    /// Embedded table.
+    /// Derive schema metadata entries from the same snapshot used to backfill
+    /// the new columns. Returned entries replace the corresponding keys in
+    /// the commit that adds the columns. Applies only to a
+    /// [`transform`](Self::transform) on a LanceDB Embedded table.
     pub fn schema_metadata(
         mut self,
-        entries: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
+        update: impl FnOnce(&Schema) -> Result<HashMap<String, String>> + Send + Sync + 'static,
     ) -> Self {
-        self.schema_metadata = entries
-            .into_iter()
-            .map(|(key, value)| (key.into(), value.into()))
-            .collect();
+        self.schema_metadata = Some(Box::new(update));
         self
     }
 
@@ -239,7 +242,7 @@ impl AddColumnsBuilder {
             schema_metadata,
             options,
         } = self;
-        if !schema_metadata.is_empty() && transform.is_none() {
+        if schema_metadata.is_some() && transform.is_none() {
             return Err(Error::InvalidInput {
                 message: "schema_metadata applies only to a transform".into(),
             });
@@ -281,7 +284,7 @@ impl AddColumnsBuilder {
                             .into(),
                     });
                 }
-                if schema_metadata.is_empty() {
+                if schema_metadata.is_none() {
                     return parent.add_columns(transform, read_columns).await;
                 }
                 let native = parent.as_native().ok_or_else(|| Error::NotSupported {
@@ -617,7 +620,10 @@ mod tests {
             .add_columns()
             .transform(NewColumnTransform::BatchUDF(udf))
             .read_columns(["x"])
-            .schema_metadata([("embedding_functions", "new")])
+            .schema_metadata(|schema| {
+                let old = &schema.metadata["embedding_functions"];
+                Ok([("embedding_functions".to_string(), format!("{old}+new"))].into())
+            })
             .execute()
             .await
             .unwrap();
@@ -625,7 +631,7 @@ mod tests {
         assert_eq!(result.version, version + 1);
         let schema = table.schema().await.unwrap();
         assert!(schema.field_with_name("doubled").is_ok());
-        assert_eq!(schema.metadata["embedding_functions"], "new");
+        assert_eq!(schema.metadata["embedding_functions"], "old+new");
         assert_eq!(schema.metadata["custom"], "kept");
         assert_eq!(
             table

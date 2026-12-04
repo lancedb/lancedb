@@ -785,7 +785,7 @@ class Table:
         output_schema: pa.Schema,
         udf: Callable[[pa.RecordBatch], pa.RecordBatch],
         read_columns: list[str],
-        schema_metadata: dict[str, str],
+        update_metadata: Callable[[pa.Schema], dict[str, str]],
     ) -> AddColumnsResult: ...
     async def add_computed_columns(
         self,

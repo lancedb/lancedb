@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use super::add_columns::SchemaMetadataUpdate;
 use super::computed_columns;
 use super::{BaseTable, ColumnKind, NativeTable, TableDefinition};
 use crate::{Error, Result};
@@ -104,7 +105,7 @@ pub(crate) async fn execute_add_columns(
     table: &NativeTable,
     transforms: NewColumnTransform,
     read_columns: Option<Vec<String>>,
-    schema_metadata: HashMap<String, String>,
+    schema_metadata: Option<SchemaMetadataUpdate>,
 ) -> Result<AddColumnsResult> {
     table.ensure_not_a_view("add columns to").await?;
     computed_columns::ensure_not_function_bound(
@@ -174,7 +175,7 @@ pub(crate) async fn execute_declare(
         unreachable!("declarations are all-null")
     };
     let transform = NewColumnTransform::AllNulls(Arc::new(options.apply_to_schema(&schema)?));
-    commit_add_columns(table, transform, None, HashMap::new()).await
+    commit_add_columns(table, transform, None, None).await
 }
 
 /// The top-level columns `transforms` adds.
@@ -203,18 +204,19 @@ pub(crate) async fn commit_add_columns(
     table: &NativeTable,
     transforms: NewColumnTransform,
     read_columns: Option<Vec<String>>,
-    schema_metadata: HashMap<String, String>,
+    schema_metadata: Option<SchemaMetadataUpdate>,
 ) -> Result<AddColumnsResult> {
     table.dataset.ensure_mutable()?;
     let mut dataset = (*table.dataset.get().await?).clone();
-    if !schema_metadata.is_empty() {
+    if let Some(update) = schema_metadata {
+        let entries = update(&ArrowSchema::from(dataset.schema()))?;
         // Lance commits the new columns merged into `dataset.schema()`, keeping
         // its metadata, so entries set on this private copy land in the same
         // commit. On failure the copy is dropped and the table is unchanged.
         Arc::make_mut(&mut dataset.manifest)
             .schema
             .metadata
-            .extend(schema_metadata);
+            .extend(entries);
     }
     dataset.add_columns(transforms, read_columns, None).await?;
     let version = dataset.version().version;
