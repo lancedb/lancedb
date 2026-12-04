@@ -251,6 +251,16 @@ def _py_type_to_arrow_type(py_type: Type[Any], field: FieldInfo) -> pa.DataType:
     elif py_type is datetime:
         tz = get_extras(field, "tz")
         return pa.timestamp("us", tz=tz)
+    elif py_type is pydantic.NaiveDatetime:
+        if get_extras(field, "tz") is not None:
+            raise ValueError(
+                "NaiveDatetime fields cannot specify a non-None 'tz' in "
+                "json_schema_extra. Remove the 'tz' setting or use AwareDatetime."
+            )
+        return pa.timestamp("us")
+    elif py_type is pydantic.AwareDatetime:
+        tz = get_extras(field, "tz") or "UTC"
+        return pa.timestamp("us", tz=tz)
     elif py_type is time:
         return pa.time64("us")
     elif py_type is timedelta:
@@ -503,6 +513,9 @@ def pydantic_to_schema(model: Type[pydantic.BaseModel]) -> pa.Schema:
         with different types, such as ``Tuple[int, str]``, use a nested
         ``LanceModel`` (an Arrow struct) instead. Enum values must also all
         have the same type.
+    ValueError
+        If a ``NaiveDatetime`` field specifies a non-``None`` ``tz`` in
+        ``json_schema_extra``.
 
     Examples
     --------
