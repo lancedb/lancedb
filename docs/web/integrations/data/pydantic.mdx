@@ -81,6 +81,8 @@ Current supported type conversions:
 | `Literal["a", None]` | the same type, nullable, like `Optional[Literal["a"]]` |
 | `pydantic.NaiveDatetime` | `pyarrow.timestamp("us")` |
 | `pydantic.AwareDatetime` | `pyarrow.timestamp("us", tz="UTC")` |
+| `pydantic.PastDatetime`, `pydantic.FutureDatetime` | `pyarrow.timestamp("us")`, like `datetime` |
+| `pydantic.PastDate`, `pydantic.FutureDate` | `pyarrow.date32()`, like `date` |
 
 `AwareDatetime` fields use UTC by default. To use another time zone for
 returned values, set it on the field with

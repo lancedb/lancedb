@@ -1811,6 +1811,56 @@ def test_aware_and_naive_datetime_round_trip(mem_db, storage_timezone, expected_
     assert all(row.aware.utcoffset() == expected_offset for row in result)
 
 
+def test_past_and_future_date_types():
+    class TestModel(pydantic.BaseModel):
+        past_date: pydantic.PastDate
+        future_date: pydantic.FutureDate
+        opt_past_date: Optional[pydantic.PastDate] = None
+        future_date_list: List[pydantic.FutureDate]
+        past_dt: pydantic.PastDatetime
+        future_dt: pydantic.FutureDatetime
+        past_dt_with_tz: pydantic.PastDatetime = Field(json_schema_extra={"tz": "UTC"})
+        opt_future_dt: Optional[pydantic.FutureDatetime] = None
+        past_dt_list: List[pydantic.PastDatetime]
+
+    schema = pydantic_to_schema(TestModel)
+
+    assert schema.field("past_date").type == pa.date32()
+    assert schema.field("future_date").type == pa.date32()
+    assert schema.field("opt_past_date").type == pa.date32()
+    assert schema.field("opt_past_date").nullable
+    assert schema.field("future_date_list").type == pa.list_(pa.date32())
+    assert schema.field("past_dt").type == pa.timestamp("us")
+    assert schema.field("future_dt").type == pa.timestamp("us")
+    assert schema.field("past_dt_with_tz").type == pa.timestamp("us", tz="UTC")
+    assert schema.field("opt_future_dt").type == pa.timestamp("us")
+    assert schema.field("opt_future_dt").nullable
+    assert schema.field("past_dt_list").type == pa.list_(pa.timestamp("us"))
+
+
+def test_past_and_future_date_round_trip(mem_db):
+    class TestModel(LanceModel):
+        past_date: pydantic.PastDate
+        future_date: pydantic.FutureDate
+        past_dt: pydantic.PastDatetime
+        future_dt: pydantic.FutureDatetime
+        vector: Vector(2)
+
+    rows = [
+        TestModel(
+            past_date=date(2020, 1, 2),
+            future_date=date(2999, 1, 2),
+            past_dt=datetime(2020, 1, 2, 3, 4, 5),
+            future_dt=datetime(2999, 1, 2, 3, 4, 5),
+            vector=[1.0, 2.0],
+        )
+    ]
+    tbl = mem_db.create_table("test", schema=TestModel)
+    tbl.add(rows)
+
+    assert tbl.search().to_pydantic(TestModel) == rows
+
+
 @pytest.mark.parametrize("container", ["field", "list", "nested", "enum"])
 def test_tz_aware_time_is_rejected_before_write(mem_db, container):
     class Nested(LanceModel):
