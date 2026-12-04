@@ -12,6 +12,7 @@ from typing import Optional
 from lancedb.conftest import MockTextEmbeddingFunction
 from lancedb.embeddings.base import EmbeddingFunctionConfig
 from lancedb.embeddings.registry import EmbeddingFunctionRegistry
+from lancedb.index import FTS
 from lancedb.table import (
     _append_vector_columns,
     _cast_to_target_schema,
@@ -1578,7 +1579,7 @@ async def test_auto_string_query_runs_fts_without_embeddings(
     for dim in range(2, 2 + vector_count):
         columns[f"vec_{dim}"] = pa.array([[1.0] * dim] * 2, pa.list_(pa.float32(), dim))
     table = lancedb.connect(tmp_path).create_table("documents", pa.table(columns))
-    table.create_fts_index("text")
+    table.create_index("text", config=FTS())
 
     if async_api:
         db = await lancedb.connect_async(tmp_path)
@@ -1617,7 +1618,7 @@ def test_auto_string_query_ignores_stale_embedding_metadata(column):
 @pytest.mark.parametrize(
     "vector_columns, embedded_columns",
     [
-        pytest.param(["vec-1"], ["vec-1"], id="single-vector"),
+        pytest.param(["vec`1"], ["vec`1"], id="single-vector"),
         pytest.param(["vec-1", "vec-2"], ["vec-1"], id="one-configured"),
         pytest.param(["vec-1", "vec-2"], ["vec-1", "vec-2"], id="both-configured"),
     ],
@@ -1634,8 +1635,9 @@ async def test_auto_string_query_with_literal_vector_columns(
     vectors = pa.array(
         func.generate_embeddings(columns["text"]), pa.list_(pa.float32(), func.ndims())
     )
-    for name in vector_columns:
-        columns[name] = vectors
+    columns[vector_columns[0]] = vectors
+    for name in vector_columns[1:]:
+        columns[name] = vectors.take([1, 0])
     table = lancedb.connect(tmp_path).create_table(
         "documents", pa.table(columns), embedding_functions=configs
     )

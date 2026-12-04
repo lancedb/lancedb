@@ -3027,7 +3027,7 @@ def test_sync_query_prepares_schema_once_per_execution(tmp_path, monkeypatch):
             }
         ),
     )
-    table.create_fts_index("text")
+    table.create_index("text", config=FTS())
 
     calls = 0
     original = AsyncTable._schema_sync
@@ -3047,7 +3047,7 @@ def test_sync_query_prepares_schema_once_per_execution(tmp_path, monkeypatch):
     calls = 0
     fts = table.search("fox", query_type="fts")
     assert calls == 0
-    assert fts.select(["id"]).to_list() == [{"id": 1}]
+    assert [row["id"] for row in fts.select(["id"]).to_list()] == [1]
 
     calls = 0
     table.search([1, 2], vector_column_name="vector").limit(1).to_arrow()
