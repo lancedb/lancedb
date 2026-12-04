@@ -44,8 +44,10 @@ from lancedb.functions import FunctionApplication, function
 from lancedb.query import (
     AsyncQuery,
     ColumnOrdering,
+    FullTextSearchQuery,
     LanceVectorQueryBuilder,
     MatchQuery,
+    Query,
 )
 from lancedb.index import BTree
 from lancedb.remote import ClientConfig
@@ -5610,8 +5612,46 @@ async def test_async_hybrid_zero_limit_sends_no_query(offset):
     assert query_ks == []
 
 
-@pytest.mark.parametrize("use_kwarg", [True, False])
-def test_query_sync_hybrid_fast_search(use_kwarg):
+@pytest.mark.parametrize("query_type", ["scan", "vector", "fts"])
+@pytest.mark.parametrize("fast_search", [None, True, False])
+def test_query_sync_fast_search(query_type, fast_search):
+    bodies = []
+
+    def handler(body):
+        bodies.append(body)
+        return pa.table({"text": ["puppy"]})
+
+    options = {} if fast_search is None else {"fast_search": fast_search}
+    with query_test_table(handler) as table:
+        if query_type == "scan":
+            query = table.search(**options).where("text = 'puppy'")
+        elif query_type == "fts":
+            query = table.search("puppy", query_type="fts", **options)
+        else:
+            query = table.search([1, 2, 3], **options)
+            if fast_search is False:
+                query = query.bypass_vector_index()
+        assert query.limit(1).to_list() == [{"text": "puppy"}]
+
+    (body,) = bodies
+    if fast_search is None:
+        assert "fast_search" not in body
+    else:
+        assert body["fast_search"] is fast_search
+    if query_type == "vector" and fast_search is False:
+        assert body["bypass_vector_index"] is True
+
+
+@pytest.mark.parametrize(
+    "options,use_method,expected",
+    [
+        ({}, False, None),
+        ({"fast_search": True}, False, True),
+        ({"fast_search": False}, False, False),
+        ({}, True, True),
+    ],
+)
+def test_query_sync_hybrid_fast_search(options, use_method, expected):
     bodies = []
 
     def handler(body):
@@ -5621,14 +5661,70 @@ def test_query_sync_hybrid_fast_search(use_kwarg):
         return pa.table({"_rowid": [1], "_distance": [0.1]})
 
     with query_test_table(handler) as table:
-        if use_kwarg:
-            query = table.search(query_type="hybrid", fast_search=True)
-        else:
-            query = table.search(query_type="hybrid").fast_search()
+        query = table.search(query_type="hybrid", **options)
+        if use_method:
+            query = query.fast_search()
         query.vector([1, 2, 3]).text("puppy").to_list()
 
     assert len(bodies) == 2
-    assert all(body.get("fast_search") is True for body in bodies)
+    for body in bodies:
+        if expected is None:
+            assert "fast_search" not in body
+        else:
+            assert body["fast_search"] is expected
+
+
+@pytest.mark.asyncio
+async def test_query_async_hybrid_fast_search_roundtrip():
+    requests = []
+
+    def query_handler(body):
+        requests.append(("query", body))
+        score = "_score" if "full_text_query" in body else "_distance"
+        return pa.table({"_rowid": pa.array([1], type=pa.uint64()), score: [0.1]})
+
+    default_handler = query_test_handler(query_handler)
+
+    def handler(request):
+        operation = request.path.rstrip("/").split("/")[-1]
+        if operation == "explain_plan":
+            requests.append((operation, read_json_body(request)["query"]))
+            send_json(request, "plan")
+        elif operation == "analyze_plan":
+            requests.append((operation, read_json_body(request)))
+            send_json(request, "plan")
+        else:
+            default_handler(request)
+
+    async with mock_lancedb_connection_async(handler) as db:
+        table = await db.open_table("test")
+        query = table._sync_query_to_async(
+            Query(
+                vector=[1, 2, 3],
+                full_text_query=FullTextSearchQuery(query="puppy"),
+                fast_search=False,
+                bypass_vector_index=True,
+            )
+        )
+        request = query.to_query_object()
+        assert request.fast_search is False
+        assert request.bypass_vector_index is True
+        rebuilt = table._sync_query_to_async(request)
+        assert (await rebuilt.to_arrow()).num_rows == 1
+        assert await rebuilt.explain_plan()
+        assert await rebuilt.analyze_plan()
+
+    assert len(requests) == 6
+    for operation in ("query", "explain_plan", "analyze_plan"):
+        bodies = [body for kind, body in requests if kind == operation]
+        assert len(bodies) == 2
+        assert {"full_text_query" in body for body in bodies} == {False, True}
+        for body in bodies:
+            assert body["fast_search"] is False
+            if "full_text_query" in body:
+                assert "bypass_vector_index" not in body
+            else:
+                assert body["bypass_vector_index"] is True
 
 
 def test_create_client():

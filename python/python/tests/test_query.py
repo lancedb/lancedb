@@ -13,7 +13,7 @@ from lancedb.db import AsyncConnection
 from lancedb.embeddings.base import TextEmbeddingFunction
 from lancedb.embeddings.registry import get_registry, register
 from lancedb.expr import col
-from lancedb.index import FTS, IvfPq
+from lancedb.index import BTree, FTS, IvfPq
 from lancedb.rerankers import RRFReranker, Reranker
 import lancedb.pydantic
 import numpy as np
@@ -3467,6 +3467,18 @@ def test_fast_search(tmp_path):
     # 2. Fast Search -> Should NOT include "LanceScan" (Uses Index)
     plan = table.search(q).fast_search().explain_plan(True)
     assert "LanceScan" not in plan
+
+
+@pytest.mark.parametrize("fast_search", [None, True, False])
+def test_fast_search_keyword_preserves_embedded_plain_scan(fast_search):
+    db = lancedb.connect("memory://")
+    table = db.create_table("plain_scan", [{"id": 0}, {"id": 1}])
+    table.create_index("id", config=BTree())
+    table.add([{"id": 0}])
+
+    query = table.search(fast_search=fast_search).where("id = 0")
+    assert query.to_query_object().fast_search is None
+    assert query.to_list() == [{"id": 0}, {"id": 0}]
 
 
 def test_blob_v2_with_row_id_bytes_pandas(tmp_db):

@@ -12,10 +12,59 @@ import pyarrow as pa
 import pytest
 from lancedb import LanceDBConnection, function
 from lancedb.compaction import CompactionResult
-from lancedb.index import FTS
+from lancedb.index import BTree, FTS, IvfFlat
 from lancedb.prewarm import PrewarmDataResult
 
 # TODO: setup integ test mark and script
+
+
+def test_fast_search_override_against_server():
+    """Run against an isolated loopback Sophon with PHALANX_FAST_SEARCH=true."""
+    port = os.environ.get("LANCEDB_FAST_SEARCH_TEST_PORT")
+    if port is None:
+        pytest.skip("Set LANCEDB_FAST_SEARCH_TEST_PORT for a default-true test server")
+    connection = lancedb.connect(
+        "db://dev",
+        api_key="sk_localtest",
+        host_override=f"http://127.0.0.1:{int(port)}",
+    )
+    name = f"fast_search_{uuid4().hex}"
+    indexed = [
+        {"id": i, "bucket": i, "text": "needle", "vector": [float(i + 1), 0, 0, 0]}
+        for i in range(32)
+    ]
+    table = connection.create_table(name, indexed)
+    try:
+        wait_timeout = timedelta(minutes=1)
+        table.create_index(
+            "vector", config=IvfFlat(num_partitions=1), wait_timeout=wait_timeout
+        )
+        table.create_index("text", config=FTS(), wait_timeout=wait_timeout)
+        table.create_index("bucket", config=BTree(), wait_timeout=wait_timeout)
+        table.add([{"id": 32, "bucket": 0, "text": "needle", "vector": [0, 0, 0, 0]}])
+
+        vector = [0.0, 0.0, 0.0, 0.0]
+        for options, sees_tail in [
+            ({}, False),
+            ({"fast_search": True}, False),
+            ({"fast_search": False}, True),
+        ]:
+            scan = table.search(**options).where("bucket = 0").limit(2).select(["id"])
+            knn = table.search(vector, **options).limit(1).select(["id"])
+            fts = table.search("needle", query_type="fts", **options).limit(64)
+            assert {row["id"] for row in scan.to_list()} == (
+                {0, 32} if sees_tail else {0}
+            )
+            assert knn.to_list()[0]["id"] == (32 if sees_tail else 0)
+            assert (32 in {row["id"] for row in fts.to_list()}) is sees_tail
+
+        exact = table.search(vector, fast_search=False).bypass_vector_index().limit(1)
+        assert exact.to_list()[0]["id"] == 32
+        plan = exact.explain_plan()
+        assert "KNNVectorDistance" in plan
+        assert "ANNSubIndex" not in plan
+    finally:
+        connection.drop_table(name)
 
 
 @pytest.fixture

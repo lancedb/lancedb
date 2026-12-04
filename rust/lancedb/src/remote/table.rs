@@ -1632,8 +1632,8 @@ impl<S: HttpSend> RemoteTable<S> {
             }
         }
 
-        if params.fast_search {
-            body["fast_search"] = serde_json::Value::Bool(true);
+        if let Some(fast_search) = params.fast_search_override() {
+            body["fast_search"] = serde_json::Value::Bool(fast_search);
         }
 
         if params.with_row_id {
