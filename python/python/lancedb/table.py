@@ -3043,6 +3043,10 @@ class Table(ABC):
             Use a path object with `query_type="vector"` when the embedding
             function supports image files.
 
+            - Writable NumPy inputs are snapshotted when the query is created;
+            PyArrow arrays and read-only NumPy arrays share backing buffers
+            zero-copy and must remain unchanged while the builder is in use.
+
             - If None then the select/where/limit clauses are applied to filter
             the table
         vector_column_name: str, optional
@@ -9133,6 +9137,10 @@ class AsyncTable:
             Acceptable types are: list, np.ndarray, PIL.Image.Image
             Use a path object with `query_type="vector"` when the embedding
             function supports image files.
+
+            - Writable NumPy inputs are snapshotted when the query is created;
+            PyArrow arrays and read-only NumPy arrays share backing buffers
+            zero-copy and must remain unchanged while the builder is in use.
 
             - If None then a plain [AsyncQuery][lancedb.query.AsyncQuery] is
             returned, equivalent to calling [query][lancedb.table.AsyncTable.query].

@@ -5822,3 +5822,144 @@ async def test_query_snapshots_writable_inputs_and_preserves_readonly_zero_copy(
     assert arr_m_ind.values.buffers()[1].address != m_indirect.ctypes.data
     m_indirect.base[:] = [[0.0, 1.0]]
     assert q_m_ind.limit(1).to_arrow()["id"].to_pylist() == [1]
+
+
+@pytest.mark.asyncio
+async def test_masked_array_query_vectors_rejected_and_unmasked_snapshotted(tmp_path):
+    """MaskedArray components must be rejected as non-null across all query paths,
+    while unmasked MaskedArray inputs snapshot cleanly and keep immutable zero-copy."""
+    from pydantic import ValidationError
+
+    from lancedb.query import LanceVectorQueryBuilder, _query_vector_to_arrow
+
+    db = lancedb.connect(tmp_path)
+    data = [
+        {"id": 1, "text": "alpha", "vector": [1.0, 0.0]},
+        {"id": 2, "text": "beta", "vector": [0.0, 1.0]},
+    ]
+    tbl = db.create_table("vectors", data)
+    tbl.create_fts_index("text")
+
+    adb = await lancedb.connect_async(tmp_path)
+    atbl = await adb.open_table("vectors")
+
+    def _ro_masked(values, mask, dtype=np.float32):
+        raw = np.array(values, dtype=dtype)
+        raw.setflags(write=False)
+        mask_arr = np.array(mask, dtype=bool)
+        mask_arr.setflags(write=False)
+        out = np.ma.MaskedArray(raw, mask=mask_arr, copy=False)
+        out.setflags(write=False)
+        return out
+
+    obj_nested = np.empty(2, dtype=object)
+    obj_nested[0] = np.array([1.0, 0.0], dtype=np.float32)
+    obj_nested[1] = np.array([0.0, 1.0], dtype=np.float32)
+
+    masked_cases = [
+        np.ma.array([1.0, 0.0], dtype=np.float32, mask=[True, False]),
+        np.ma.array([1.0, 0.0], dtype=np.float64, mask=[True, False]),
+        np.ma.array([1.0, 0.0], dtype=np.float16, mask=[True, False]),
+        np.ma.array([1, 0], dtype=np.int32, mask=[True, False]),
+        np.ma.array([True, False], dtype=bool, mask=[True, False]),
+        np.ma.array(["1.0", "0.0"], mask=[True, False]),
+        np.ma.array([1.0, 0.0], dtype=object, mask=[True, False]),
+        np.ma.array([1.0, 0.0], dtype=object, mask=[False, True]),
+        np.ma.array([1.0, 0.0], dtype=np.float32, mask=True),
+        _ro_masked([1.0, 0.0], [True, False]),
+        np.ma.array(
+            [[1.0, 0.0], [0.0, 1.0]],
+            dtype=np.float32,
+            mask=[[True, False], [False, False]],
+        ),
+        _ro_masked([[1.0, 0.0], [0.0, 1.0]], [[True, False], [False, False]]),
+        np.ma.array(
+            [[1.0, 0.0], [0.0, 1.0]],
+            dtype=np.float32,
+            mask=[[True, False], [False, False]],
+        ).T,
+        np.ma.array(
+            [[1.0, 0.0], [0.0, 1.0]],
+            dtype=object,
+            mask=[[False, True], [False, False]],
+        ),
+        np.array([1.0, np.ma.masked], dtype=object),
+        np.ma.array([[1.0, np.ma.masked], [0.0, 1.0]], dtype=object),
+        np.ma.array(obj_nested, mask=[True, False]),
+        [
+            np.ma.array([1.0, 0.0], dtype=np.float32, mask=[True, False]),
+            np.array([0.0, 1.0], dtype=np.float32),
+        ],
+    ]
+
+    for vec in masked_cases:
+        with pytest.raises(ValueError, match="non-null"):
+            _query_vector_to_arrow(vec, reject_empty=True)
+        with pytest.raises(ValueError, match="non-null"):
+            tbl.search(vec).limit(1).to_arrow()
+        with pytest.raises(ValueError, match="non-null"):
+            atbl.vector_search(vec)
+        with pytest.raises(ValueError, match="non-null"):
+            atbl.query().nearest_to(vec)
+        with pytest.raises(ValueError, match="non-null"):
+            atbl.query().nearest_to_text("alpha").nearest_to(vec)
+
+    # Direct builder & hybrid snapshot the mask lazily: unmasking afterward still fails
+    for vec in (
+        np.ma.array([1.0, 0.0], dtype=np.float32, mask=[True, False]),
+        np.ma.array(
+            [[1.0, 0.0], [0.0, 1.0]],
+            dtype=np.float32,
+            mask=[[True, False], [False, False]],
+        ),
+    ):
+        q_direct = LanceVectorQueryBuilder(tbl, vec, "vector")
+        q_hybrid = tbl.search(query_type="hybrid").vector(vec).text("alpha")
+        vec.mask[...] = False
+        vec.data[...] = 0.0
+        with pytest.raises(ValueError, match="non-null"):
+            q_direct.limit(1).to_arrow()
+        with pytest.raises(ValidationError):
+            q_direct.to_query_object()
+        with pytest.raises(ValueError, match="non-null"):
+            q_hybrid.limit(1).to_arrow()
+
+    # Unmasked MaskedArray snapshots cleanly and resists later mask/data mutation
+    for mask_init in (np.ma.nomask, [False, False]):
+        unmasked = np.ma.array([1.0, 0.0], dtype=np.float32, mask=mask_init)
+        q_sync = tbl.search(unmasked)
+        q_direct = LanceVectorQueryBuilder(tbl, unmasked, "vector")
+        q_hyb = tbl.search(query_type="hybrid").vector(unmasked).text("alpha")
+        q_async = atbl.vector_search(unmasked)
+        unmasked.mask = [True, False]
+        unmasked.data[:] = [0.0, 1.0]
+        assert q_sync.limit(1).to_arrow()["id"].to_pylist() == [1]
+        assert q_direct.limit(1).to_arrow()["id"].to_pylist() == [1]
+        assert q_hyb.limit(1).to_arrow()["id"].to_pylist() == [1]
+        assert (await q_async.limit(1).to_arrow())["id"].to_pylist() == [1]
+
+    # Unmasked MaskedArray with immutable data stays zero-copy and mask-mutation safe
+    ro_data = np.array([1.0, 0.0], dtype=np.float32)
+    ro_data.setflags(write=False)
+    ro_unmasked = np.ma.MaskedArray(ro_data, mask=[False, False], copy=False)
+    q_ro_unmasked = tbl.search(ro_unmasked)
+    q_ro_lazy = LanceVectorQueryBuilder(tbl, ro_unmasked, "vector")
+    arr_ro_unmasked = q_ro_unmasked._execution_query_object().vector
+    arr_ro_lazy = q_ro_lazy._execution_query_object().vector
+    assert arr_ro_unmasked.buffers()[1].address == ro_data.ctypes.data
+    assert arr_ro_lazy.buffers()[1].address == ro_data.ctypes.data
+    ro_unmasked.mask[0] = True
+    assert q_ro_unmasked.limit(1).to_arrow()["id"].to_pylist() == [1]
+    assert q_ro_lazy.limit(1).to_arrow()["id"].to_pylist() == [1]
+
+    # Empty, 3D, and complex MaskedArrays keep their existing validation errors
+    with pytest.raises(ValueError, match="must not be empty"):
+        tbl.search(np.ma.array([], dtype=np.float32, mask=[]))
+    with pytest.raises(ValueError, match="1D or 2D"):
+        _query_vector_to_arrow(
+            np.ma.array([[[1.0, 0.0]]], dtype=np.float32, mask=[[[True, False]]])
+        )
+    with pytest.raises(ValueError, match="Unsupported query vector dtype"):
+        _query_vector_to_arrow(
+            np.ma.array([1.0 + 2.0j, 0.0 + 0.0j], mask=[True, False])
+        )

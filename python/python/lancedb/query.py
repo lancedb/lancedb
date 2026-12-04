@@ -302,6 +302,10 @@ def _reject_unsupported_numpy_dtype(vec: np.ndarray) -> None:
 
 
 def _numpy_to_float32(vec: np.ndarray) -> np.ndarray:
+    if vec.dtype == object and any(
+        isinstance(item, np.ma.core.MaskedConstant) for item in vec.flat
+    ):
+        raise ValueError("Invalid input, Query vectors must be non-null")
     try:
         return vec.astype(np.float32, order="C", subok=False)
     except (TypeError, ValueError) as e:
@@ -373,6 +377,24 @@ def _snapshot_numpy_array(vec: np.ndarray) -> np.ndarray:
     return copied
 
 
+def _snapshot_masked_array(vec: np.ma.MaskedArray) -> np.ma.MaskedArray:
+    data = np.array(np.ma.getdata(vec), copy=True, order="C")
+    data.setflags(write=False)
+    mask = np.array(np.ma.getmaskarray(vec), dtype=bool, copy=True, order="C")
+    mask.setflags(write=False)
+    copied = np.ma.MaskedArray(data, mask=mask, copy=False)
+    copied.setflags(write=False)
+    return copied
+
+
+def _unwrap_masked_array(vec: np.ndarray) -> np.ndarray:
+    if isinstance(vec, np.ma.MaskedArray):
+        if np.ma.is_masked(vec):
+            raise ValueError("Invalid input, Query vectors must be non-null")
+        return np.ma.getdata(vec)
+    return vec
+
+
 def _snapshot_external_arrow_array(arr: pa.Array) -> pa.Array:
     if _is_nested_arrow_type(arr.type):
         return arr
@@ -410,6 +432,19 @@ def _snapshot_lazy_vector(
     if _depth >= 2:
         return vec
     if isinstance(vec, np.ndarray):
+        if isinstance(vec, np.ma.MaskedArray):
+            if (
+                (vec.ndim == 1 or (_depth == 0 and vec.ndim == 2))
+                and vec.size > 0
+                and vec.dtype.fields is None
+                and vec.dtype.type is not np.void
+                and vec.dtype.kind != "c"
+            ):
+                if np.ma.is_masked(vec):
+                    return _snapshot_masked_array(vec)
+                vec = np.ma.getdata(vec)
+            else:
+                return vec
         if (
             vec.dtype == object
             and vec.ndim == 1
@@ -525,6 +560,7 @@ def _1d_vector_to_arrow(vec: Any, *, _copy_writable: bool = True) -> pa.Array:
         if vec.ndim != 1:
             raise ValueError("Query vector must be a 1D or 2D array")
         _reject_unsupported_numpy_dtype(vec)
+        vec = _unwrap_masked_array(vec)
         if vec.dtype == object:
             vec = _numpy_to_float32(vec)
         elif (
@@ -632,6 +668,9 @@ def _query_vector_to_arrow(
                 if reject_empty:
                     raise ValueError("Query vector must not be empty")
                 return pa.array([], type=pa.float32())
+            if isinstance(query_vector, np.ma.MaskedArray):
+                _reject_unsupported_numpy_dtype(query_vector)
+                query_vector = _unwrap_masked_array(query_vector)
             if query_vector.dtype == object:
                 first = query_vector[0]
                 if first is None and any(
@@ -648,6 +687,7 @@ def _query_vector_to_arrow(
             if query_vector.size == 0:
                 raise ValueError("Query vector must not be empty")
             _reject_unsupported_numpy_dtype(query_vector)
+            query_vector = _unwrap_masked_array(query_vector)
             if query_vector.dtype == object:
                 contiguous = _numpy_to_float32(query_vector)
             elif not query_vector.flags.c_contiguous:
@@ -4947,7 +4987,10 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         Parameters
         ----------
         vector: list, tuple, np.ndarray, pa.Array, or pa.ChunkedArray
-            The vector to search for.
+            The vector to search for. Writable NumPy inputs are snapshotted
+            when set; PyArrow arrays and read-only NumPy arrays share backing
+            buffers zero-copy and must remain unchanged while the builder is in
+            use.
 
         Returns
         -------
@@ -6383,6 +6426,10 @@ class AsyncQuery(AsyncStandardQuery):
         something that can be converted to a pyarrow array of floats.  This
         includes lists, numpy arrays, and tuples.
 
+        Writable NumPy inputs are snapshotted when passed; PyArrow arrays and
+        read-only NumPy arrays share backing buffers zero-copy and must remain
+        unchanged while the builder is in use.
+
         If there is only one vector column (a column whose data type is a
         fixed size list of floats) then the column does not need to be specified.
         If there is more than one vector column you must use
@@ -6583,6 +6630,10 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
         By default, there is no embedding model, and the input should be
         something that can be converted to a pyarrow array of floats.  This
         includes lists, numpy arrays, and tuples.
+
+        Writable NumPy inputs are snapshotted when passed; PyArrow arrays and
+        read-only NumPy arrays share backing buffers zero-copy and must remain
+        unchanged while the builder is in use.
 
         If there is only one vector column (a column whose data type is a
         fixed size list of floats) then the column does not need to be specified.
