@@ -1381,6 +1381,17 @@ pub struct LiteralInputBinding {
     pub value: Value,
 }
 
+/// A parameter bound to a SQL expression over the table's columns. Its Arrow
+/// field is the one of the same name in the binding's `input_schema`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpressionInputBinding {
+    pub parameter: String,
+    /// SQL a refresh plans against the table schema.
+    pub expression: String,
+    /// Canonical paths of the columns the expression reads.
+    pub columns: Vec<String>,
+}
+
 /// Ordered result-field to table-field mapping for a Function binding.
 ///
 /// `nullable` describes the logical Function result. Physical computed-column
@@ -1411,6 +1422,9 @@ pub struct FunctionBinding {
     inputs: Vec<InputBinding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     literal_inputs: Vec<LiteralInputBinding>,
+    /// Parameters bound to expressions; `inputs` holds only column inputs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    expression_inputs: Vec<ExpressionInputBinding>,
     outputs: Vec<OutputMapping>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     assignment: Option<AssignmentMapping>,
@@ -1441,6 +1455,24 @@ impl FunctionBinding {
         &self.inputs
     }
 
+    pub fn expression_inputs(&self) -> &[ExpressionInputBinding] {
+        &self.expression_inputs
+    }
+
+    /// Every column path the binding reads: the column inputs as bound, then
+    /// the columns only expression inputs read.
+    pub fn input_columns(&self) -> Vec<String> {
+        let mut columns = (self.inputs.iter())
+            .map(|input| input.field_path.clone())
+            .collect::<Vec<_>>();
+        for path in (self.expression_inputs.iter()).flat_map(|input| &input.columns) {
+            if !columns.contains(path) {
+                columns.push(path.clone());
+            }
+        }
+        columns
+    }
+
     /// Constants supplied for every row; these are not table dependencies.
     pub fn literal_inputs(&self) -> &[LiteralInputBinding] {
         &self.literal_inputs
@@ -1453,6 +1485,7 @@ impl FunctionBinding {
             .iter()
             .map(|input| &input.parameter)
             .chain(self.literal_inputs.iter().map(|input| &input.parameter))
+            .chain(self.expression_inputs.iter().map(|input| &input.parameter))
         {
             if !parameters.insert(parameter) {
                 return Err(invalid_json(format!(
@@ -2478,6 +2511,26 @@ mod tests {
                 .unwrap()
                 .ends_with(r#""initialization":"QUJD","inputs":[],"outputs":[]}"#)
         );
+    }
+
+    #[test]
+    fn bindings_without_expression_inputs_encode_as_before() {
+        const BINDING: &str = include_str!(
+            "../tests/fixtures/first_class_functions/v1/remote_function_binding.canonical.json"
+        );
+        let binding = FunctionBinding::from_json(BINDING).unwrap();
+        assert!(binding.expression_inputs().is_empty());
+        assert_eq!(binding.input_columns(), ["title", "body"]);
+        assert_eq!(binding.to_canonical_json().unwrap(), BINDING.trim_end());
+    }
+
+    #[test]
+    fn binding_expression_inputs_round_trip() {
+        const BINDING: &str = r#"{"binding_id":"fb_1","expression_inputs":[{"columns":["recording","t_start"],"expression":"mcap_messages(recording, '/imu', t_start, t_start + 3)","parameter":"messages"}],"function":{"location":"l","manifest_digest":"sha256:x","name":"pose","object_id":"o","version":"1"},"inputs":[{"arrow_type":"int64","field_id":-1,"field_path":"t_start","nullable":false,"parameter":"start"}],"outputs":[]}"#;
+        let binding = FunctionBinding::from_json(BINDING).unwrap();
+        assert_eq!(binding.expression_inputs()[0].parameter, "messages");
+        assert_eq!(binding.input_columns(), ["t_start", "recording"]);
+        assert_eq!(binding.to_canonical_json().unwrap(), BINDING);
     }
 
     /// Unknown keys are how a newer server's payload reaches an older client,
