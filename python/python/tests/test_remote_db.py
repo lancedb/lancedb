@@ -9782,3 +9782,70 @@ async def test_function_profile_capture_wait_and_retained_export(
     else:
         async with mock_lancedb_connection_async(handler) as db:
             await exercise(db)
+
+
+@pytest.mark.parametrize(
+    "query_vec,expected_wire",
+    [
+        pytest.param(
+            np.array([1.0, 2.0, 3.0], dtype=np.float32), [1.0, 2.0, 3.0], id="1d-f32"
+        ),
+        pytest.param(
+            pa.array([1.0, 2.0, 3.0], type=pa.float32()), [1.0, 2.0, 3.0], id="1d-pa"
+        ),
+        pytest.param(np.array([1, 2, 3], dtype=np.uint8), [1.0, 2.0, 3.0], id="1d-u8"),
+        pytest.param(
+            np.array([[1.0, 2.0, 3.0]], dtype=np.float32), [1.0, 2.0, 3.0], id="2d-1xD"
+        ),
+        pytest.param(
+            np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=np.float32),
+            [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]],
+            id="2d-batch",
+        ),
+        pytest.param(
+            pa.array(
+                [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], type=pa.list_(pa.float32(), 3)
+            ),
+            [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]],
+            id="fsl-batch",
+        ),
+    ],
+)
+def test_remote_sync_vector_dispatch_wire_payload(query_vec, expected_wire):
+    seen_vectors = []
+
+    def query_handler(body):
+        seen_vectors.append(body["vector"])
+        return pa.table({"text": ["ok"]})
+
+    with query_test_table(query_handler, server_version=Version("0.2.0")) as table:
+        result = table.search(query_vec).limit(1).to_arrow()
+        assert result["text"].to_pylist() == ["ok"]
+
+    assert seen_vectors == [expected_wire]
+
+
+@pytest.mark.parametrize(
+    "bad_vec",
+    [
+        pytest.param([1.0, float("nan"), 3.0], id="nan"),
+        pytest.param([1.0, float("inf"), 3.0], id="inf"),
+        pytest.param([1.0, None, 3.0], id="null-1d"),
+        pytest.param([[1.0, None, 3.0], [4.0, 5.0, 6.0]], id="null-2d"),
+        pytest.param(["1.0", "bad", "3.0"], id="bad-str-1d"),
+        pytest.param([["1.0", "bad", "3.0"], ["4.0", "5.0", "6.0"]], id="bad-str-2d"),
+    ],
+)
+def test_remote_sync_vector_rejects_invalid_before_http(bad_vec):
+    query_calls = 0
+
+    def query_handler(body):
+        nonlocal query_calls
+        query_calls += 1
+        return pa.table({"text": ["unexpected"]})
+
+    with query_test_table(query_handler, server_version=Version("0.2.0")) as table:
+        with pytest.raises(ValueError):
+            table.search(bad_vec).limit(1).to_arrow()
+
+    assert query_calls == 0
