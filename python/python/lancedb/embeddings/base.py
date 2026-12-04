@@ -280,6 +280,11 @@ class ImageEmbeddingFunction(EmbeddingFunction):
     available when URL downloads are disabled. Applications must still validate
     untrusted image references, including their hosts and redirect destinations.
 
+    HTTPS downloads honor ``REQUESTS_CA_BUNDLE`` and its ``CURL_CA_BUNDLE``
+    fallback for custom CA files or directories. Otherwise, Python's default
+    certificate trust settings apply. Eligible cookies are carried across
+    redirects within one download and are not shared between downloads.
+
     Parameters
     ----------
     allow_image_downloads : bool, default True

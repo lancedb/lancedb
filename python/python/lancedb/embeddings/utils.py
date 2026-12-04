@@ -4,8 +4,10 @@
 
 import functools
 import math
+import os
 import random
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -428,6 +430,12 @@ def url_retrieve(
     """
     Download an HTTP(S) image with bounded reads, including after redirects.
 
+    HTTPS verification honors ``REQUESTS_CA_BUNDLE``, falling back to
+    ``CURL_CA_BUNDLE``, for a CA file or directory. Without either variable,
+    Python's default certificate trust settings apply. Redirect cookies follow
+    the cookie jar's domain, path, and secure rules and are discarded after
+    each download.
+
     Parameters
     ----------
     url: str
@@ -446,7 +454,21 @@ def url_retrieve(
     if not isinstance(max_bytes, int) or max_bytes <= 0:
         raise _ImageDownloadError("Image download max_bytes must be a positive integer")
 
-    opener = urllib.request.build_opener(_HTTPOnlyRedirectHandler())
+    # Match ColPali's requests.get transport settings without requiring Requests
+    # for the other image providers. Each call gets its own redirect cookie jar.
+    handlers: List[urllib.request.BaseHandler] = [
+        _HTTPOnlyRedirectHandler(),
+        urllib.request.HTTPCookieProcessor(),
+    ]
+    ca_bundle = os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE")
+    if ca_bundle:
+        ca_directory = os.path.isdir(ca_bundle)
+        context = ssl.create_default_context(
+            cafile=None if ca_directory else ca_bundle,
+            capath=ca_bundle if ca_directory else None,
+        )
+        handlers.append(urllib.request.HTTPSHandler(context=context))
+    opener = urllib.request.build_opener(*handlers)
     try:
         with opener.open(url, timeout=timeout) as conn:
             try:

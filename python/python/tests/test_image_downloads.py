@@ -5,8 +5,10 @@ import base64
 import io
 import ntpath
 import os
+import ssl
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -31,13 +33,31 @@ def image_bytes():
 
 
 @pytest.fixture
-def image_server(image_bytes):
+def image_server(image_bytes, request):
     release = threading.Event()
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             requests.append(self.path)
+            if self.path == "/redirect-cookie":
+                self.send_response(302)
+                self.send_header("Location", "/cookie/image")
+                self.send_header("Set-Cookie", "image_token=allowed; Path=/cookie")
+                self.send_header("Set-Cookie", "secure_only=1; Path=/cookie; Secure")
+                self.send_header("Set-Cookie", "other_path=1; Path=/elsewhere")
+                self.send_header(
+                    "Set-Cookie", "other_host=1; Domain=example.com; Path=/"
+                )
+                self.end_headers()
+                return
+            if self.path == "/cookie/image":
+                expected = "image_token=allowed"
+                if isinstance(self.connection, ssl.SSLSocket):
+                    expected += "; secure_only=1"
+                if self.headers.get("Cookie") != expected:
+                    self.send_error(403)
+                    return
             if self.path == "/slow-headers":
                 release.wait(5)
             if self.path.startswith("/redirect"):
@@ -89,10 +109,17 @@ def image_server(image_bytes):
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    scheme = getattr(request, "param", "http")
+    if scheme == "https":
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(
+            Path(__file__).parent / "fixtures/image-download-test.pem"
+        )
+        server.socket = context.wrap_socket(server.socket, server_side=True)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        yield f"http://127.0.0.1:{server.server_port}", requests
+        yield f"{scheme}://127.0.0.1:{server.server_port}", requests
     finally:
         release.set()
         server.shutdown()
@@ -138,6 +165,64 @@ def test_download_does_not_drain_redirect_bodies(image_server, image_bytes):
     url, requests = image_server
     assert url_retrieve(url + "/redirect-body", timeout=0.5) == image_bytes
     assert requests == ["/redirect-body", "/image"]
+
+
+@pytest.mark.parametrize("image_server", ["https"], indirect=True)
+@pytest.mark.parametrize("ca_variable", ["REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"])
+@pytest.mark.parametrize("ca_kind", ["file", "directory"])
+def test_colpali_honors_ca_bundle(
+    image_server, ca_variable, ca_kind, monkeypatch, tmp_path
+):
+    url, _ = image_server
+    for name in (
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    # The test server's self-signed certificate must not be trusted by default.
+    with pytest.raises(ConnectionError) as exc:
+        url_retrieve(url + "/image")
+    assert isinstance(exc.value.__cause__.reason, ssl.SSLCertVerificationError)
+
+    certificate = Path(__file__).parent / "fixtures/image-download-test.pem"
+    ca_bundle = certificate
+    if ca_kind == "directory":
+        ca_bundle = tmp_path / "ca"
+        ca_bundle.mkdir()
+        # Precomputed OpenSSL subject hash for the fixed test certificate.
+        (ca_bundle / "3b610858.0").write_bytes(certificate.read_bytes())
+    monkeypatch.setenv(ca_variable, str(ca_bundle))
+    if ca_variable == "REQUESTS_CA_BUNDLE":
+        # Requests gives its own variable precedence over the cURL fallback.
+        monkeypatch.setenv("CURL_CA_BUNDLE", str(certificate.with_name("missing.pem")))
+    provider = ColPaliEmbeddings.model_construct()
+    with prepare_image(provider, url + "/image") as image:
+        assert image.size == (4, 4)
+    provider.image_download_max_bytes = 32
+    with pytest.raises(ValueError, match="maximum size of 32 bytes"):
+        prepare_image(provider, url + "/image")
+    provider.image_download_max_bytes = 50 * 1024 * 1024
+    provider.image_download_timeout = 0.05
+    with pytest.raises(ValueError, match="Could not download image"):
+        prepare_image(provider, url + "/slow-body")
+
+
+@pytest.mark.parametrize("image_server", ["http", "https"], indirect=True)
+def test_colpali_redirect_cookies_are_scoped_to_one_download(image_server, monkeypatch):
+    url, requests = image_server
+    monkeypatch.setenv(
+        "REQUESTS_CA_BUNDLE",
+        str(Path(__file__).parent / "fixtures/image-download-test.pem"),
+    )
+    provider = ColPaliEmbeddings.model_construct()
+    with prepare_image(provider, url + "/redirect-cookie") as image:
+        assert image.size == (4, 4)
+    assert requests == ["/redirect-cookie", "/cookie/image"]
+    # A fresh download must not reuse the redirect chain's authentication cookie.
+    with pytest.raises(ValueError, match="403"):
+        prepare_image(provider, url + "/cookie/image")
 
 
 @pytest.mark.parametrize("scheme", ["file", "ftp", "data", "httpx"])
