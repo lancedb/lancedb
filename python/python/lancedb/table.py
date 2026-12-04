@@ -76,7 +76,7 @@ import numpy as np
 
 from .common import DATA, VEC, VECTOR_COLUMN_NAME
 from .embeddings import EmbeddingFunctionConfig, EmbeddingFunctionRegistry
-from .embeddings.registry import _embedding_column_pairs
+from .embeddings.registry import _embedding_column_pairs, _embedding_for_column
 from .index import (
     BTree,
     IvfFlat,
@@ -3056,8 +3056,8 @@ class Table(ABC):
             - If not specified then the vector column is inferred from
             the table schema
 
-            - If the table has multiple vector columns then the *vector_column_name*
-            needs to be specified. Otherwise, an error is raised.
+            - If the table has multiple vector columns and the query needs a
+            vector column, specify *vector_column_name* to resolve ambiguity.
         query_type: str
             *default "auto"*.
             Acceptable types are: "vector", "fts", "hybrid", or "auto"
@@ -3070,8 +3070,10 @@ class Table(ABC):
                 - If `query` is a PIL.Image.Image then either do vector search,
                 or raise an error if no corresponding embedding function is found.
 
-            - If `query` is a string, then the query type is "vector" if the
-            table has embedding functions else the query type is "fts"
+            - If `query` is a string, "auto" uses full-text search when no
+              vector column has an embedding function. Otherwise, it uses the
+              embedding function for the inferred or specified vector column,
+              when available.
 
         operator: "AND" or "OR", optional
             Combine terms in a string full-text query; the default is OR.
@@ -6507,16 +6509,17 @@ class LanceTable(Table):
             - If not specified then the vector column is inferred from
             the table schema
 
-            - If the table has multiple vector columns then the *vector_column_name*
-            needs to be specified. Otherwise, an error is raised.
+            - If the table has multiple vector columns and the query needs a
+            vector column, specify *vector_column_name* to resolve ambiguity.
         query_type: str, default "auto"
             "vector", "fts", or "auto"
             If "auto" then the query type is inferred from the query;
             If `query` is a list/np.ndarray then the query type is "vector";
             If `query` is a PIL.Image.Image then either do vector search
             or raise an error if no corresponding embedding function is found.
-            If the `query` is a string, then the query type is "vector" if the
-            table has embedding functions, else the query type is "fts"
+            If `query` is a string, it uses full-text search when no vector
+            column has an embedding function. Otherwise, it uses the embedding
+            function for the inferred or specified vector column, when available.
         fts_columns: str or list of str, default None
             The column(s) to search in for full-text search.
             If None then the search is performed on all indexed columns.
@@ -9152,8 +9155,8 @@ class AsyncTable:
             - If not specified then the vector column is inferred from
             the table schema
 
-            - If the table has multiple vector columns then the *vector_column_name*
-            needs to be specified. Otherwise, an error is raised.
+            - If the table has multiple vector columns and the query needs a
+            vector column, specify *vector_column_name* to resolve ambiguity.
         query_type: str
             *default "auto"*.
             Acceptable types are: "vector", "fts", "hybrid", or "auto"
@@ -9166,8 +9169,11 @@ class AsyncTable:
                 - If `query` is a PIL.Image.Image then either do vector search,
                 or raise an error if no corresponding embedding function is found.
 
-            - If `query` is a string, then the query type is "vector" if the
-              table has embedding functions else the query type is "fts"
+            - If `query` is a string, "auto" uses full-text search when no
+              vector column has an embedding function. Otherwise, it uses the
+              embedding function for the inferred or specified vector column,
+              when available. If an FTS index exists on the embedding source
+              column, it uses hybrid search.
 
         operator: "AND" or "OR", optional
             Combine terms in a string full-text query; the default is OR.
@@ -9195,21 +9201,22 @@ class AsyncTable:
             query: Optional[
                 Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple, FullTextQuery]
             ],
-        ) -> Tuple[str, EmbeddingFunctionConfig]:
-            if isinstance(query, FullTextQuery):
-                query_type = "fts"
+        ) -> Tuple[Optional[str], Optional[EmbeddingFunctionConfig]]:
             schema = await self.schema()
             vector_column_name = infer_vector_column_name(
                 schema=schema,
-                query_type=query_type,
+                query_type="fts" if isinstance(query, FullTextQuery) else query_type,
                 query=query,
                 vector_column_name=vector_column_name,
             )
+            if vector_column_name is None and query_type == "auto":
+                return None, None
+
             funcs = EmbeddingFunctionRegistry.get_instance().parse_functions(
                 schema.metadata
             )
-            func = funcs.get(vector_column_name)
-            if func is None:
+            func = _embedding_for_column(funcs, vector_column_name)
+            if func is None and query_type != "auto":
                 error = ValueError(
                     f"Column '{vector_column_name}' has no registered "
                     "embedding function."
@@ -9253,36 +9260,22 @@ class AsyncTable:
             elif isinstance(query, FullTextQuery):
                 query_type = "fts"
             elif isinstance(query, str):
-                try:
-                    (
-                        indices,
-                        (vector_column_name, embedding_conf),
-                    ) = await asyncio.gather(
-                        self.list_indices(),
-                        get_embedding_func(vector_column_name, "auto", query),
-                    )
-                except ValueError as e:
-                    if "Column" in str(
-                        e
-                    ) and "has no registered embedding function" in str(e):
-                        # If the column has no registered embedding function,
-                        # then it's an FTS query.
-                        query_type = "fts"
-                    else:
-                        raise e
+                vector_column_name, embedding_conf = await get_embedding_func(
+                    vector_column_name, query_type, query
+                )
+                if embedding_conf is None:
+                    query_type = "fts"
                 else:
-                    if embedding_conf is not None:
-                        vector_query = await make_embedding(embedding_conf, query)
-                        if any(
-                            i.columns[0] == embedding_conf.source_column
-                            and i.index_type == "FTS"
-                            for i in indices
-                        ):
-                            query_type = "hybrid"
-                        else:
-                            query_type = "vector"
+                    indices = await self.list_indices()
+                    vector_query = await make_embedding(embedding_conf, query)
+                    if any(
+                        i.columns[0] == embedding_conf.source_column
+                        and i.index_type == "FTS"
+                        for i in indices
+                    ):
+                        query_type = "hybrid"
                     else:
-                        query_type = "fts"
+                        query_type = "vector"
             else:
                 # it's an image or something else embeddable.
                 query_type = "vector"

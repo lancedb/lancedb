@@ -5,6 +5,7 @@
 import binascii
 import functools
 import importlib
+import json
 import math
 import os
 import pathlib
@@ -330,6 +331,29 @@ def _query_vector_dim(query: Optional[Any]) -> Optional[int]:
     return None
 
 
+def _has_embedding_vector_column(schema: pa.Schema) -> bool:
+    """Check for embedding metadata on a vector column without restoring models."""
+    metadata = schema.metadata or {}
+    serialized = metadata.get(
+        b"embedding_functions", metadata.get("embedding_functions")
+    )
+    if serialized is None:
+        return False
+
+    # Metadata uses literal top-level field names. Search uses field paths,
+    # which quote names containing punctuation.
+    field_names = set(schema.names)
+    embedding_paths = set()
+    for config in json.loads(serialized):
+        name = config["vector_column"]
+        embedding_paths.add(_format_field_path([name]) if name in field_names else name)
+    return any(
+        path in embedding_paths
+        for field in schema
+        for path in _iter_vector_columns(field, [])
+    )
+
+
 def infer_vector_column_name(
     schema: Optional[pa.Schema],
     query_type: str,
@@ -353,6 +377,13 @@ def infer_vector_column_name(
 
     if schema is None:
         raise ValueError("schema is required to infer a vector column")
+    if (
+        query_type == "auto"
+        and isinstance(query, str)
+        and not _has_embedding_vector_column(schema)
+    ):
+        return None
+
     vector_column_name = inf_vector_column_query(schema, dim=_query_vector_dim(query))
 
     if vector_column_name is None:

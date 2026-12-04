@@ -901,14 +901,14 @@ class RemoteTable(Table):
             - If not specified then the vector column is inferred from
             the table schema
 
-            - If the table has multiple vector columns then the *vector_column_name*
-            needs to be specified. Otherwise, an error is raised.
+            - If the table has multiple vector columns and the query needs a
+            vector column, specify *vector_column_name* to resolve ambiguity.
 
         query_type: str, default "auto"
             The type of search: "auto", "vector", "fts", or "hybrid".
-            With "auto", a string query uses the embedding function for the
-            inferred or specified vector column if available, otherwise it uses
-            full-text search.
+            With "auto", a string query uses full-text search if no vector
+            column has an embedding function. Otherwise, it uses the embedding
+            function for the inferred or specified vector column, when available.
 
         fast_search: bool, optional
             Skip a flat search of unindexed data. This may improve
@@ -935,14 +935,16 @@ class RemoteTable(Table):
         """
         if isinstance(query, FullTextQuery):
             query_type = "fts"
-        elif (
-            query_type == "auto"
-            and isinstance(query, str)
-            and not self.embedding_functions
+        if (
+            vector_column_name is None
+            and query_type != "fts"
+            and not (query is None and query_type != "hybrid")
         ):
-            query_type = "fts"
+            schema = self.schema
+        else:
+            schema = None
         vector_column_name = infer_vector_column_name(
-            schema=self.schema,
+            schema=schema,
             query_type=query_type,
             query=query,
             vector_column_name=vector_column_name,

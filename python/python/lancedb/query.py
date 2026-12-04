@@ -45,6 +45,7 @@ from lancedb.background_loop import LOOP
 from . import __version__
 from .arrow import AsyncRecordBatchReader
 from .dependencies import pandas as pd
+from .embeddings.registry import _embedding_for_column
 from .exceptions import UnsupportedMetadata
 from .query_result import AsyncQueryResult, QueryResult, _track_total_hits
 from .expr import Expr
@@ -1608,13 +1609,14 @@ class LanceQueryBuilder(ABC):
         elif query_type == "auto":
             if isinstance(query, _SYNC_VECTOR_QUERY_TYPES):
                 return query, "vector"
-            else:
-                conf = table.embedding_functions.get(vector_column_name)
+            if vector_column_name is not None:
+                conf = _embedding_for_column(
+                    table.embedding_functions, vector_column_name
+                )
                 if conf is not None:
                     query = conf.function.compute_query_embeddings_with_retry(query)[0]
                     return query, "vector"
-                else:
-                    return query, "fts"
+            return query, "fts"
         else:
             raise ValueError(
                 f"Invalid query_type, must be 'vector', 'fts', or 'auto': {query_type}"
@@ -1624,7 +1626,7 @@ class LanceQueryBuilder(ABC):
     def _query_to_vector(cls, table, query, vector_column_name):
         if isinstance(query, _SYNC_VECTOR_QUERY_TYPES):
             return query
-        conf = table.embedding_functions.get(vector_column_name)
+        conf = _embedding_for_column(table.embedding_functions, vector_column_name)
         if conf is not None:
             return conf.function.compute_query_embeddings_with_retry(query)[0]
         else:
