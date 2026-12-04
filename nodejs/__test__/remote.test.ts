@@ -109,6 +109,55 @@ async function withMockDatabase(
 }
 
 describe("remote connection", () => {
+  it("sends Arrow update values as exact SQL strings", async () => {
+    const updates: unknown[] = [];
+    await withMockDatabase(
+      (req, res) => {
+        if (req.url === "/v1/table/test/describe/") {
+          res
+            .writeHead(200, { "Content-Type": "application/json" })
+            .end(JSON.stringify({ version: 1, schema: { fields: [] } }));
+        } else if (
+          req.method === "POST" &&
+          req.url === "/v1/table/test/update/"
+        ) {
+          let body = "";
+          req.setEncoding("utf8");
+          req.on("data", (chunk: string) => {
+            body += chunk;
+          });
+          req.on("end", () => {
+            updates.push(JSON.parse(body));
+            res
+              .writeHead(200, { "Content-Type": "application/json" })
+              .end('{"updated_rows":1,"version":2}');
+          });
+        } else {
+          res.writeHead(404).end();
+        }
+      },
+      async (db) => {
+        const table = await db.openTable("test");
+        const vector = Float32Array.of(99, -0, 0.5, 99).subarray(1, 3);
+        await expect(
+          table.update({
+            where: "id = 1",
+            values: { big: 9_007_199_254_740_993n, vector },
+          }),
+        ).resolves.toMatchObject({ rowsUpdated: 1, version: 2 });
+      },
+    );
+    expect(updates).toEqual([
+      {
+        predicate: "id = 1",
+        updates: [
+          ["big", "CAST('9007199254740993' AS BIGINT)"],
+          ["vector", "[-0.0, 5e-1]"],
+        ],
+      },
+    ]);
+  });
+
   it.each([
     { dataStorageVersion: "2.0" },
     { enableV2ManifestPaths: false },
