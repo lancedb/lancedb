@@ -433,6 +433,7 @@ impl From<AnyQuery> for PyQueryRequest {
     fn from(query: AnyQuery) -> Self {
         match query {
             AnyQuery::Query(query_request) => Self {
+                fast_search: query_request.fast_search_override(),
                 limit: query_request.limit,
                 offset: query_request.offset,
                 take_offsets: query_request.take_offsets,
@@ -449,7 +450,6 @@ impl From<AnyQuery> for PyQueryRequest {
                     .and_then(|fts| fts.wand_factor),
                 select_source_columns: PySelect::source_columns(&query_request.select),
                 select: PySelect(query_request.select),
-                fast_search: Some(query_request.fast_search),
                 with_row_id: Some(query_request.with_row_id),
                 use_rte: query_request.use_rte,
                 column: None,
@@ -474,6 +474,7 @@ impl From<AnyQuery> for PyQueryRequest {
                 ordered_results: query_request.ordered_results,
             },
             AnyQuery::VectorQuery(vector_query) => Self {
+                fast_search: vector_query.base.fast_search_override(),
                 limit: vector_query.base.limit,
                 offset: vector_query.base.offset,
                 take_offsets: vector_query.base.take_offsets,
@@ -492,7 +493,6 @@ impl From<AnyQuery> for PyQueryRequest {
                     .and_then(|fts| fts.wand_factor),
                 select_source_columns: PySelect::source_columns(&vector_query.base.select),
                 select: PySelect(vector_query.base.select),
-                fast_search: Some(vector_query.base.fast_search),
                 with_row_id: Some(vector_query.base.with_row_id),
                 use_rte: vector_query.base.use_rte,
                 column: vector_query.column,
@@ -721,6 +721,10 @@ impl Query {
 
     pub fn fast_search(&mut self) {
         self.inner = self.inner.clone().fast_search();
+    }
+
+    pub fn _disable_fast_search(&mut self) {
+        self.inner.mut_query().set_fast_search(false);
     }
 
     pub fn use_rte(&mut self, enable: bool) {
@@ -1749,6 +1753,7 @@ impl HybridQuery {
         req.ef = vec_req.ef;
         req.approx_mode = vec_req.approx_mode;
         req.refine_factor = vec_req.refine_factor;
+        req.bypass_vector_index = vec_req.bypass_vector_index.filter(|&bypass| bypass);
         req.lower_bound = vec_req.lower_bound;
         req.upper_bound = vec_req.upper_bound;
         req

@@ -9456,7 +9456,9 @@ class AsyncTable:
             async_query = async_query.select(columns)
         if query.filter is not None:
             async_query = async_query.where(query.filter)
-        if query.fast_search:
+        if query.fast_search is False:
+            async_query._inner._disable_fast_search()
+        elif query.fast_search:
             async_query = async_query.fast_search()
         if query.use_rte is not None:
             async_query = async_query.use_rte(query.use_rte)

@@ -1907,10 +1907,12 @@ class Query(pydantic.BaseModel):
 
         This will only be set on FTS or hybrid queries.
     fast_search: Optional[bool]
-        Skip a flat search of unindexed data. This will improve
-        search performance but search results will not include unindexed data.
+        ``True`` searches only indexed data. ``False`` includes unindexed rows.
 
-        The default is False
+        With the default ``None``, Embedded includes unindexed rows and
+        Enterprise uses the server's fast search setting. In Python, use
+        ``table.search(query_vector, fast_search=False)`` to include unindexed
+        rows when the Enterprise server defaults to fast search.
     """
 
     # Internal: the sync query layer already prepared blob row ids.
@@ -2040,8 +2042,7 @@ class Query(pydantic.BaseModel):
         query.filter = req.filter
         query.full_text_query = req.full_text_search
         query.columns = req.select
-        # Keep the unset value for this opt-in flag, as in the sync builders.
-        query.fast_search = req.fast_search or None
+        query.fast_search = req.fast_search
         query.with_row_id = req.with_row_id
         # use_rte is a genuine tri-state (None / True / False); preserve it as-is
         # so a round-tripped query keeps an explicit False.
@@ -2155,7 +2156,10 @@ class LanceQueryBuilder(ABC):
             )
 
         if query is None:
-            return LanceEmptyQueryBuilder(table)
+            builder = LanceEmptyQueryBuilder(table)
+            if fast_search is not None and _is_remote_query_table(table):
+                builder._fast_search = fast_search
+            return builder
 
         # remember the string query for reranking purpose
         str_query = query if isinstance(query, str) else None
@@ -4160,6 +4164,8 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
 
 
 class LanceEmptyQueryBuilder(LanceQueryBuilder):
+    _fast_search: Optional[bool] = None
+
     def limit(self, limit: Union[int, None]) -> Self:
         """Set the maximum rows for a plain scan. Zero returns no rows.
 
@@ -4279,6 +4285,7 @@ class LanceEmptyQueryBuilder(LanceQueryBuilder):
             offset=self._offset,
             order_by=self._order_by,
             scan_in_order=self._scan_in_order,
+            fast_search=self._fast_search,
         )
 
     def output_schema(self) -> pa.Schema:
@@ -5131,7 +5138,10 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         )
         already_normalized = not isinstance(vector_query, str)
         self._fts_query = LanceFtsQueryBuilder(
-            self._table, fts_query, fts_columns=self._fts_columns
+            self._table,
+            fts_query,
+            fts_columns=self._fts_columns,
+            fast_search=self._fast_search,
         )
         vector_query = self._query_to_vector(
             self._table, vector_query, self._vector_column
@@ -5140,6 +5150,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             self._table,
             vector_query,
             self._vector_column,
+            fast_search=self._fast_search,
             _normalized=already_normalized,
         )
 
@@ -5211,9 +5222,6 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             self._vector_query.approx_mode(self._approx_mode)
         if self._bypass_vector_index:
             self._vector_query.bypass_vector_index()
-        if self._fast_search:
-            self._vector_query.fast_search()
-            self._fts_query.fast_search()
         if self._lower_bound is not None or self._upper_bound is not None:
             self._vector_query.distance_range(
                 lower_bound=self._lower_bound, upper_bound=self._upper_bound
