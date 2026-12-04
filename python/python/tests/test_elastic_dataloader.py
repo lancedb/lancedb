@@ -4853,7 +4853,7 @@ def test_persisted_plan_validates_type_schema_splits_and_metadata(tmp_path):
 
     server = MockPermutationServer(num_rows=8)
     with mock_remote_table(server) as remote:
-        with pytest.raises(NotImplementedError, match="Remote/Enterprise"):
+        with pytest.raises(NotImplementedError, match="Enterprise"):
             StreamingDataset(base, permutation_table=remote, num_splits=2)
 
     # Unnamed 4-split plan (no split_names metadata) must reject num_splits=2.
@@ -5362,3 +5362,49 @@ def test_persisted_plan_with_sql_projection_and_pack_sequences(tmp_path):
     blocks = list(packed)
     assert len(blocks) == 4
     assert all(b["input_ids"].shape == (4,) for b in blocks)
+
+
+def test_split_strategy_serialization_keeps_persisted_snapshot(tmp_path):
+    """Persisted plans returned by split_strategy stay pinned across overwrite."""
+    from lancedb.permutation import permutation_builder
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("items", pa.table({"id": list(range(16))}))
+    ds = StreamingDataset(
+        table,
+        num_splits=2,
+        split_strategy=lambda b: (
+            b.filter("id < 8").split_sequential(fixed=2).persist(db, "plan")
+        ),
+    )
+    checkpoint = ds.state_dict()
+    saved = ds.__getstate__()
+    assert "_perm_table" not in saved
+    assert saved["_perm_table_state"]["state"]["checkout_version"] == ds._plan_version
+
+    # Overwrite the persisted plan before reopening the serialized dataset.
+    (
+        permutation_builder(table)
+        .filter("id >= 8")
+        .split_sequential(fixed=2)
+        .persist(db, "plan", mode="overwrite")
+        .execute()
+    )
+
+    worker = StreamingDataset.__new__(StreamingDataset)
+    worker.__setstate__(saved)
+    worker.load_state_dict(checkpoint)
+    assert sorted(row["id"] for row in worker) == list(range(8))
+
+    # A plan without a captured snapshot version falls back to inline Arrow.
+    unpinned_ds = StreamingDataset(
+        table,
+        num_splits=2,
+        split_strategy=lambda b: (
+            b.filter("id < 8").split_sequential(fixed=2).persist(db, "plan_unpinned")
+        ),
+    )
+    unpinned_ds._plan_version = None
+    unpinned_state = unpinned_ds.__getstate__()
+    assert "_perm_table_state" not in unpinned_state
+    assert "_perm_table" in unpinned_state

@@ -727,16 +727,16 @@ class StreamingDataset(IterableDataset):
         construction skips building a new permutation and performs no
         base-table planning scan.  The plan table and base table may live on
         different connections (such as a local NVMe plan table paired with an
-        object-store or remote base table).  Persisted plans are pinned to
-        their current snapshot at construction and reopened by reference in
-        spawned DataLoader workers without copying the plan as Arrow data.
-        The plan must contain non-null ``row_id`` (``uint64``) and ``split_id``
-        (integer) columns with contiguous split IDs ``0..num_splits - 1`` and
-        equal row counts across all splits.  Cannot be combined with
-        ``filter``, ``shuffle``, ``shuffle_seed``, ``epoch``,
+        Embedded object-store or Enterprise base table).  Persisted plans are
+        pinned to their current snapshot at construction and reopened by
+        reference in spawned DataLoader workers without copying the plan as
+        Arrow data.  The plan must contain non-null ``row_id`` (``uint64``) and
+        ``split_id`` (integer) columns with contiguous split IDs
+        ``0..num_splits - 1`` and equal row counts across all splits.  Cannot
+        be combined with ``filter``, ``shuffle``, ``shuffle_seed``, ``epoch``,
         ``shuffle_clump_size``, ``split_strategy``, or ``block_size``; passing
         any of those alongside ``permutation_table`` raises ``ValueError``.
-        Remote/Enterprise permutation tables are not supported.
+        Enterprise permutation tables are not supported.
 
         ```python
         plan = (
@@ -1044,8 +1044,8 @@ class StreamingDataset(IterableDataset):
                 )
             if not isinstance(permutation_table, LanceTable):
                 raise NotImplementedError(
-                    "Remote/Enterprise permutation tables are not supported; "
-                    "persist the permutation plan to an embedded LanceDB table "
+                    "Enterprise permutation tables are not supported; "
+                    "persist the permutation plan to a LanceDB Embedded table "
                     "(local disk or object storage) instead"
                 )
             if split_strategy is not None:
@@ -1453,6 +1453,12 @@ class StreamingDataset(IterableDataset):
                 # Escape hatch: lets any PermutationBuilder split strategy drive
                 # this dataset without a bespoke parameter for each strategy.
                 self._perm_table = split_strategy(builder).execute()
+                if _is_persisted_plan(self._perm_table):
+                    # Pin before validating or fingerprinting so live reads,
+                    # checkpoints, and reopened workers stay on one snapshot.
+                    self._perm_table = self._perm_table._pin_current_snapshot()
+                    plan_version = self._perm_table.version
+                    plan_branch = self._perm_table.current_branch()
                 # _rank_splits assumes split ids are exactly 0..num_splits-1.
                 split_value_counts = (
                     self._perm_table.to_arrow().column("split_id").value_counts()
@@ -1495,8 +1501,8 @@ class StreamingDataset(IterableDataset):
             self._uses_split_strategy = split_strategy is not None
             self._uses_external_plan = False
             self._perm_fingerprint_cache: Optional[str] = None
-            self._plan_version = None
-            self._plan_branch = None
+            self._plan_version = plan_version
+            self._plan_branch = plan_branch
             self._plan_base_version = None
             self._plan_base_branch = None
 
@@ -2566,15 +2572,15 @@ class StreamingDataset(IterableDataset):
         if (
             self._perm_table is not None
             and _is_persisted_plan(self._perm_table)
+            and self._plan_version is not None
             and not base_is_memory
         ):
             plan_state = _table_to_pickle_state(self._perm_table)
             nested_state = plan_state["state"]
-            if self._plan_version is not None:
-                nested_state["checkout_version"] = self._plan_version
-                # None is the main branch; keep it explicit so a later checkout
-                # on another handle cannot shift what workers reopen.
-                nested_state["branch"] = self._plan_branch
+            nested_state["checkout_version"] = self._plan_version
+            # None is the main branch; keep it explicit so a later checkout
+            # on another handle cannot shift what workers reopen.
+            nested_state["branch"] = self._plan_branch
             state["_perm_table_state"] = plan_state
         elif self._perm_table is not None:
             state["_perm_table"] = (
