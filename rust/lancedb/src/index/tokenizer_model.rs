@@ -29,7 +29,7 @@ const LINDERA_FILES: &[&str] = &[
 ];
 
 #[derive(Clone, Copy)]
-pub(crate) struct Model<'a> {
+pub struct Model<'a> {
     name: &'a str,
     url: &'a str,
     digest: &'a str,
