@@ -1088,16 +1088,25 @@ impl<S: HttpSend> RemoteTable<S> {
         self.seed_blob_locations_capability(headers);
     }
 
-    /// Seed the schema cache from a `describe` body the caller already fetched.
+    pub(super) fn seed_from_describe_headers(&self, headers: &http::HeaderMap) {
+        self.seed_blob_capabilities(headers);
+        FreshnessHeaders::default().observe_headers(&self.freshness, headers);
+    }
+
+    /// Seed cached metadata from an already-fetched `describe` body.
     ///
-    /// Best effort. `open_table` succeeds today without reading this body, so a
-    /// body we cannot parse leaves the cache empty and the next schema read
-    /// fetches it again through the path that reports a real error.
+    /// Best effort: opening a table does not require a valid schema. If
+    /// decoding fails, the next schema read fetches it and reports errors.
     pub(crate) fn seed_schema(&self, describe_body: &str) {
         let Ok(description) = serde_json::from_str::<TableDescription>(describe_body) else {
             return;
         };
         self.track_read_version(description.version);
+        if let Some(location) = description.location
+            && let Ok(mut cached) = self.location.try_write()
+        {
+            cached.get_or_insert(location);
+        }
         if let Ok(schema) = schema_from_description(description.schema) {
             self.schema_cache.seed(schema);
         }
@@ -1277,6 +1286,21 @@ impl<S: HttpSend> RemoteTable<S> {
     ) -> Result<SchemaRef> {
         let description = self.describe_read_snapshot(read_snapshot).await?;
         schema_from_description(description.schema)
+    }
+
+    async fn cache_schema_read_snapshot(
+        &self,
+        read_snapshot: ReadSnapshot,
+        schema_cache_generation: u64,
+        schema: &SchemaRef,
+    ) {
+        // Serialize with checkout; the cache generation also fences schema
+        // mutations and refreshes that do not change the selector.
+        let _version = self.version.read().await;
+        if read_snapshot.freshness.is_current(&self.freshness) {
+            self.schema_cache
+                .seed_if_generation(schema_cache_generation, schema.clone());
+        }
     }
 
     async fn resolve_tag_version_with_request(
@@ -1934,10 +1958,23 @@ impl<S: HttpSend> RemoteTable<S> {
 
     async fn snapshot_read_state(&self) -> ReadSnapshot {
         let version = self.version.read().await;
+        self.read_state_for_version(*version)
+    }
+
+    async fn snapshot_read_state_with_schema_generation(&self) -> (ReadSnapshot, u64) {
+        let version = self.version.read().await;
+        (
+            self.read_state_for_version(*version),
+            self.schema_cache.generation(),
+        )
+    }
+
+    fn read_state_for_version(&self, version: Option<u64>) -> ReadSnapshot {
+        // The caller holds the selector lock while sampling freshness.
         let (freshness_state, freshness) =
             freshness_state_snapshot(&self.freshness, self.client.read_consistency_interval);
         ReadSnapshot {
-            version: *version,
+            version,
             freshness_state,
             freshness,
         }
@@ -2868,6 +2905,7 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
         body: &str,
         request_id: &str,
         read_snapshot: ReadSnapshot,
+        schema_cache_generation: u64,
         list_read_version: Option<u64>,
     ) -> Result<Vec<IndexConfig>> {
         use crate::index::IndexType;
@@ -2964,6 +3002,16 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
                 }
                 let schema = self.describe_schema_read_snapshot(schema_snapshot).await?;
                 let columns = resolve_columns(&schema)?;
+                // A legacy or lagging node can resolve a path only by case.
+                // Return that result, but don't cache its schema.
+                if columns_match_wire_paths(&columns) {
+                    self.cache_schema_read_snapshot(
+                        read_snapshot,
+                        schema_cache_generation,
+                        &schema,
+                    )
+                    .await;
+                }
                 (schema, columns)
             }
         };
@@ -3249,7 +3297,8 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         let request = self
             .client
             .post(&format!("/v1/table/{}/describe/", self.identifier));
-        self.describe_with_request(request, Some(version), None)
+        let description = self
+            .describe_with_request(request, Some(version), None)
             .await
             .map_err(|e| match e {
                 // try to map the error to a more user-friendly error telling them
@@ -3261,12 +3310,20 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
                 e => e,
             })?;
 
+        let schema = schema_from_description(description.schema).ok();
+        if let Some(location) = description.location {
+            self.location.write().await.get_or_insert(location);
+        }
+
         let mut write_guard = self.version.write().await;
-        // Commit the selector and its freshness mode while holding the selector
-        // write lock, with no cancellation point between the two updates.
+        // Commit the selector, freshness mode, and cache together, without
+        // a cancellation point between the updates.
         self.reset_freshness(None, true);
         *write_guard = Some(version);
-        self.invalidate_schema_cache();
+        match schema {
+            Some(schema) => self.schema_cache.seed(schema),
+            None => self.invalidate_schema_cache(),
+        }
         drop(write_guard);
 
         Ok(())
@@ -3300,14 +3357,26 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         // A checked-out handle already names its snapshot. Otherwise resolve
         // latest exactly once before creating the independent pinned handle.
         let read_snapshot = self.snapshot_read_state().await;
-        let version = match read_snapshot.version {
-            Some(version) => version,
-            None => self.describe_read_snapshot(read_snapshot).await?.version,
+        let (version, schema, location) = match read_snapshot.version {
+            Some(version) => (
+                version,
+                self.cached_schema_read_snapshot(read_snapshot),
+                self.location.read().await.clone(),
+            ),
+            None => {
+                let description = self.describe_read_snapshot(read_snapshot).await?;
+                let schema = schema_from_description(description.schema).ok();
+                (description.version, schema, description.location)
+            }
         };
 
         let snapshot = self.with_branch(self.branch.clone());
         *snapshot.version.write().await = Some(version);
+        *snapshot.location.write().await = location;
         snapshot.reset_freshness(None, true);
+        if let Some(schema) = schema {
+            snapshot.schema_cache.seed(schema);
+        }
         Ok(Some(Arc::new(snapshot)))
     }
     async fn restore(&self) -> Result<()> {
@@ -5224,7 +5293,8 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         let mut request = self
             .client
             .post(&format!("/v1/table/{}/index/list/", self.identifier));
-        let read_snapshot = self.snapshot_read_state().await;
+        let (read_snapshot, schema_cache_generation) =
+            self.snapshot_read_state_with_schema_generation().await;
         let mut body = serde_json::json!({ "version": read_snapshot.version });
         self.apply_branch_body(&mut body);
         request = request.json(&body);
@@ -5241,8 +5311,14 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             .filter(|version| *version > 0);
         let body = response.text().await.err_to_http(request_id.clone())?;
 
-        self.parse_index_list_response(&body, &request_id, read_snapshot, list_read_version)
-            .await
+        self.parse_index_list_response(
+            &body,
+            &request_id,
+            read_snapshot,
+            schema_cache_generation,
+            list_read_version,
+        )
+        .await
     }
 
     async fn index_stats(&self, index_name: &str) -> Result<Option<IndexStatistics>> {
@@ -10871,7 +10947,6 @@ mod tests {
             Field::new("w", DataType::Int32, false),
             Field::new(new_column, DataType::Int64, true),
         ]);
-        let updated_description = describe_response(&new_schema);
         let updated = Arc::new(AtomicBool::new(false));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let table = RemoteTable::new_mock_with_consistency_interval(
@@ -10942,12 +11017,119 @@ mod tests {
             assert_eq!(requests[1], "/v1/table/my_table/describe/");
         }
 
-        let fresh = table.with_branch(None);
-        fresh.seed_schema(&updated_description);
         requests.lock().unwrap().clear();
-        let fresh_indices = fresh.list_indices().await.unwrap();
+        let fresh_indices = table.list_indices().await.unwrap();
         assert_eq!(fresh_indices[1].columns, [new_column]);
+        assert!(
+            table
+                .schema()
+                .await
+                .unwrap()
+                .field_with_name(new_column)
+                .is_ok()
+        );
         assert_eq!(requests.lock().unwrap().len(), if enriched { 1 } else { 3 });
+    }
+
+    #[rstest]
+    #[case::missing("i")]
+    #[case::case_collision("W")]
+    #[tokio::test]
+    async fn test_list_indices_does_not_cache_unresolved_or_case_colliding_schema(
+        #[case] column: &'static str,
+    ) {
+        let describe_calls = Arc::new(AtomicUsize::new(0));
+        let calls = describe_calls.clone();
+        let description =
+            describe_response(&Schema::new(vec![Field::new("w", DataType::Int32, false)]));
+        let table = Table::new_with_handler("my_table", move |request| {
+            let body = match request.url().path() {
+                "/v1/table/my_table/index/list/" => json!({
+                    "indexes": [{"index_name": "idx", "columns": [column], "index_type": "BTREE"}]
+                })
+                .to_string(),
+                "/v1/table/my_table/describe/" => {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    description.clone()
+                }
+                path => panic!("unexpected path: {path}"),
+            };
+            http::Response::new(body)
+        });
+
+        let result = table.list_indices().await;
+        if column == "i" {
+            assert!(matches!(result, Err(Error::Schema { .. })));
+        } else {
+            assert_eq!(result.unwrap()[0].columns, ["w"]);
+        }
+        assert_eq!(describe_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(table.schema().await.unwrap().field(0).name(), "w");
+        assert_eq!(describe_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[rstest]
+    #[case::invalidation(false)]
+    #[case::checkout(true)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_list_indices_stale_describe_does_not_clobber_concurrent_change(
+        #[case] checkout: bool,
+    ) {
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+        let arrived_tx = Mutex::new(Some(arrived_tx));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let describe_calls = Arc::new(AtomicUsize::new(0));
+        let calls = describe_calls.clone();
+        let table = Arc::new(RemoteTable::new_mock(
+            "my_table".into(),
+            move |request| {
+                let body = match request.url().path() {
+                    "/v1/table/my_table/index/list/" => {
+                        r#"{"indexes":[{"index_name":"idx","columns":["old"],"index_type":"BTREE"}]}"#.into()
+                    }
+                    "/v1/table/my_table/describe/" => {
+                        let version = request_body_json(&request)["version"].as_u64();
+                        let field = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            assert_eq!(version, None);
+                            arrived_tx.lock().unwrap().take().unwrap().send(()).unwrap();
+                            release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                            "old"
+                        } else {
+                            assert_eq!(version, checkout.then_some(5));
+                            "new"
+                        };
+                        json!({
+                            "version": version.unwrap_or(4),
+                            "schema": {"fields": [
+                                {"name": field, "type": {"type": "int32"}, "nullable": false}
+                            ]}
+                        }).to_string()
+                    }
+                    path => panic!("unexpected path: {path}"),
+                };
+                http::Response::new(body)
+            },
+            None,
+        ));
+        let list = tokio::spawn({
+            let table = table.clone();
+            async move { table.list_indices().await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), arrived_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        if checkout {
+            table.checkout(5).await.unwrap();
+        } else {
+            table.invalidate_schema_cache();
+        }
+        release_tx.send(()).unwrap();
+
+        assert_eq!(list.await.unwrap().unwrap()[0].columns, ["old"]);
+        assert_eq!(table.schema().await.unwrap().field(0).name(), "new");
+        assert_eq!(describe_calls.load(Ordering::SeqCst), 2);
     }
 
     #[rstest]
@@ -16904,66 +17086,126 @@ mod tests {
         assert_eq!(describe_calls.load(Ordering::SeqCst), 1);
     }
 
-    /// Test that schema cache is invalidated after checkout
+    #[rstest]
+    #[case::version(false)]
+    #[case::tag(true)]
     #[tokio::test]
-    async fn test_schema_cache_invalidation_on_checkout() {
-        let call_count = Arc::new(AtomicUsize::new(0));
-        let call_count_clone = call_count.clone();
-
+    async fn test_schema_cache_seeding_on_checkout(#[case] by_tag: bool) {
+        let describe_calls = Arc::new(AtomicUsize::new(0));
+        let calls = describe_calls.clone();
         let table = Table::new_with_handler("my_table", move |request| {
-            let path = request.url().path();
-            call_count_clone.fetch_add(1, Ordering::SeqCst);
-            let count = call_count_clone.load(Ordering::SeqCst);
-
-            if path == "/v1/table/my_table/describe/" {
-                // Return different schemas for different calls
-                if count <= 2 {
-                    // First schema call and checkout validation
-                    http::Response::builder()
-                        .status(200)
-                        .body(
-                            r#"{"version": 1, "schema": {"fields": [
-                                {"name": "a", "type": { "type": "int32" }, "nullable": false}
-                            ]}}"#,
-                        )
-                        .unwrap()
-                } else {
-                    // After checkout
-                    http::Response::builder()
-                        .status(200)
-                        .body(
-                            r#"{"version": 2, "schema": {"fields": [
-                                {"name": "a", "type": { "type": "int32" }, "nullable": false},
-                                {"name": "b", "type": { "type": "int32" }, "nullable": false}
-                            ]}}"#,
-                        )
-                        .unwrap()
+            let body = match request.url().path() {
+                "/v1/table/my_table/describe/" => {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    match request_body_json(&request)["version"].as_u64() {
+                        None => {
+                            r#"{"version":1,"schema":{"fields":[
+                            {"name":"a","type":{"type":"int32"},"nullable":false}]}}"#
+                        }
+                        Some(2) => {
+                            r#"{"version":2,"schema":{"fields":[
+                            {"name":"a","type":{"type":"int32"},"nullable":false},
+                            {"name":"b","type":{"type":"int32"},"nullable":false}
+                        ]},"location":"s3://bucket/my_table"}"#
+                        }
+                        version => panic!("unexpected version: {version:?}"),
+                    }
                 }
-            } else {
-                http::Response::builder()
-                    .status(404)
-                    .body("not found")
-                    .unwrap()
-            }
+                "/v1/table/my_table/tags/list/" if by_tag => r#"{"tags":{"v2":{"version":2}}}"#,
+                "/v1/table/my_table/tags/version/" if by_tag => r#"{"version":2}"#,
+                path => panic!("unexpected path: {path}"),
+            };
+            http::Response::new(body)
         });
 
-        // First schema call
-        let schema1 = table.schema().await.unwrap();
-        assert_eq!(schema1.fields().len(), 1);
+        let before = table.schema().await.unwrap();
+        assert_eq!(before.fields().len(), 1);
+        if by_tag {
+            table.checkout_tag("v2").await.unwrap();
+        } else {
+            table.checkout(2).await.unwrap();
+        }
+        let after = table.schema().await.unwrap();
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert_eq!(after.fields().len(), 2);
+        assert_eq!(after.field(1).name(), "b");
+        assert_eq!(table.uri().await.unwrap(), "s3://bucket/my_table");
+        assert_eq!(describe_calls.load(Ordering::SeqCst), 2);
+    }
 
-        // Second schema call should use cached value (no new call)
-        let call_count_before = call_count.load(Ordering::SeqCst);
-        let schema2 = table.schema().await.unwrap();
-        assert_eq!(Arc::as_ptr(&schema2), Arc::as_ptr(&schema1));
-        assert_eq!(call_count.load(Ordering::SeqCst), call_count_before);
+    #[tokio::test]
+    async fn test_checkout_unparsable_schema_falls_back_to_invalidation() {
+        let describe_calls = Arc::new(AtomicUsize::new(0));
+        let calls = describe_calls.clone();
+        let table = RemoteTable::new_mock(
+            "my_table".into(),
+            move |request| {
+                assert_eq!(request.url().path(), "/v1/table/my_table/describe/");
+                assert_eq!(request_body_json(&request)["version"], 2);
+                calls.fetch_add(1, Ordering::SeqCst);
+                http::Response::new(
+                    r#"{"version":2,"schema":{"fields":[
+                {"name":"b","type":{"type":"unsupported_future_type"},"nullable":false}]}}"#,
+                )
+            },
+            None,
+        );
+        table.seed_schema(&describe_response(&Schema::new(vec![Field::new(
+            "a",
+            DataType::Int32,
+            false,
+        )])));
 
-        // Checkout to version 2 (makes a describe call to validate)
-        let _ = table.checkout(2).await;
+        table.checkout(2).await.unwrap();
+        assert_eq!(describe_calls.load(Ordering::SeqCst), 1);
+        let error = table.schema().await.unwrap_err();
+        assert!(
+            error.to_string().contains("unsupported_future_type"),
+            "{error}"
+        );
+        assert_eq!(describe_calls.load(Ordering::SeqCst), 2);
+    }
 
-        // Schema call after checkout should re-fetch (cache was invalidated)
-        let schema3 = table.schema().await.unwrap();
-        assert_eq!(schema3.fields().len(), 2);
-        assert_ne!(Arc::as_ptr(&schema3), Arc::as_ptr(&schema1));
+    #[rstest]
+    #[case::latest(false)]
+    #[case::pinned(true)]
+    #[tokio::test]
+    async fn test_snapshot_at_current_version_seeds_schema_and_location(#[case] pinned: bool) {
+        let describe_calls = Arc::new(AtomicUsize::new(0));
+        let calls = describe_calls.clone();
+        let table = RemoteTable::new_mock(
+            "my_table".into(),
+            move |request| {
+                assert_eq!(request.url().path(), "/v1/table/my_table/describe/");
+                assert_eq!(
+                    request_body_json(&request)["version"].as_u64(),
+                    pinned.then_some(5)
+                );
+                calls.fetch_add(1, Ordering::SeqCst);
+                http::Response::new(
+                    r#"{"version":5,"schema":{"fields":[
+                {"name":"a","type":{"type":"int32"},"nullable":false}
+            ]},"location":"s3://bucket/my_table"}"#,
+                )
+            },
+            None,
+        );
+        if pinned {
+            table.checkout(5).await.unwrap();
+            table.invalidate_schema_cache();
+            // Snapshot immediately after a fetch completes, before the background
+            // task has a chance to publish its result.
+            assert_eq!(table.schema().await.unwrap().field(0).name(), "a");
+        }
+        let before = describe_calls.load(Ordering::SeqCst);
+
+        let snapshot = table.snapshot_at_current_version().await.unwrap().unwrap();
+        assert_eq!(snapshot.schema().await.unwrap().field(0).name(), "a");
+        assert_eq!(snapshot.uri().await.unwrap(), "s3://bucket/my_table");
+        assert_eq!(
+            describe_calls.load(Ordering::SeqCst) - before,
+            usize::from(!pinned)
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -17055,73 +17297,6 @@ mod tests {
         assert_eq!(call_count.load(Ordering::SeqCst), 2);
     }
 
-    /// Test that schema cache is invalidated after checkout_tag
-    #[tokio::test]
-    async fn test_schema_cache_invalidation_on_checkout_tag() {
-        let call_count = Arc::new(AtomicUsize::new(0));
-        let call_count_clone = call_count.clone();
-
-        let table = Table::new_with_handler("my_table", move |request| {
-            let path = request.url().path();
-
-            if path == "/v1/table/my_table/describe/" {
-                call_count_clone.fetch_add(1, Ordering::SeqCst);
-                http::Response::builder()
-                    .status(200)
-                    .body(
-                        r#"{"version": 1, "schema": {"fields": [
-                            {"name": "a", "type": { "type": "int32" }, "nullable": false}
-                        ]}}"#,
-                    )
-                    .unwrap()
-            } else if path == "/v1/table/my_table/tags/list/" {
-                http::Response::builder()
-                    .status(200)
-                    .body(r#"{"tags": {"v2": {"version": 2}}}"#)
-                    .unwrap()
-            } else if path == "/v1/table/my_table/tags/version/" {
-                http::Response::builder()
-                    .status(200)
-                    .body(r#"{"version": 2}"#)
-                    .unwrap()
-            } else {
-                http::Response::builder()
-                    .status(404)
-                    .body("not found")
-                    .unwrap()
-            }
-        });
-
-        // First schema call
-        let schema1 = table.schema().await.unwrap();
-        assert_eq!(call_count.load(Ordering::SeqCst), 1);
-
-        // Second schema call should use cached value
-        let schema2 = table.schema().await.unwrap();
-        assert_eq!(Arc::as_ptr(&schema2), Arc::as_ptr(&schema1));
-        assert_eq!(call_count.load(Ordering::SeqCst), 1);
-
-        // Checkout tag
-        table
-            .checkout_tag("v2")
-            .await
-            .expect("checkout_tag should succeed");
-        assert_eq!(call_count.load(Ordering::SeqCst), 2);
-
-        // Schema call after checkout_tag should re-fetch (cache was invalidated)
-        let schema3 = table.schema().await.unwrap();
-        assert_eq!(
-            call_count.load(Ordering::SeqCst),
-            3,
-            "Cache should have been invalidated and re-fetched"
-        );
-        assert_ne!(
-            Arc::as_ptr(&schema3),
-            Arc::as_ptr(&schema1),
-            "Should be different Arc instances"
-        );
-    }
-
     /// Test that restore invalidates cache (via checkout_latest)
     #[tokio::test]
     async fn test_schema_cache_invalidation_on_restore() {
@@ -17158,12 +17333,12 @@ mod tests {
 
         // First schema call
         let schema1 = table.schema().await.unwrap();
-        assert_eq!(call_count.load(Ordering::SeqCst), 2);
+        assert_eq!(call_count.load(Ordering::SeqCst), 1);
 
         // Second schema call uses cache
         let schema2 = table.schema().await.unwrap();
         assert_eq!(Arc::as_ptr(&schema2), Arc::as_ptr(&schema1));
-        assert_eq!(call_count.load(Ordering::SeqCst), 2);
+        assert_eq!(call_count.load(Ordering::SeqCst), 1);
 
         // Restore operation
         table.restore().await.unwrap();
@@ -17171,7 +17346,7 @@ mod tests {
         // Schema call after restore should re-fetch (cache invalidated)
         let schema3 = table.schema().await.unwrap();
         assert_ne!(Arc::as_ptr(&schema3), Arc::as_ptr(&schema1));
-        assert_eq!(call_count.load(Ordering::SeqCst), 3);
+        assert_eq!(call_count.load(Ordering::SeqCst), 2);
     }
 
     /// Test that centralized error handling invalidates cache on query errors
