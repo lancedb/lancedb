@@ -24,6 +24,22 @@ export class RRFReranker {
     );
   }
 
+  /** Score vector search results by their one-based rank. */
+  async rerankVector(
+    query: string,
+    results: RecordBatch,
+  ): Promise<RecordBatch> {
+    const buffer = await this.inner.rerankVector(
+      query,
+      await fromRecordBatchToBuffer(results),
+    );
+    const recordBatch = await fromBufferToRecordBatch(buffer);
+    if (recordBatch === null) {
+      throw new Error("Expected an Arrow record batch from the RRF reranker");
+    }
+    return recordBatch;
+  }
+
   async rerankHybrid(
     query: string,
     vecResults: RecordBatch,

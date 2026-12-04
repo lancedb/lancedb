@@ -25,7 +25,7 @@ and removes it when finished.
 
 - **Python:** Install with `pip install lancedb`, save as `filtered_search.py`, then run `python filtered_search.py`.
 - **TypeScript:** Install with `npm install @lancedb/lancedb`, save as `filtered_search.mts`, then run `node filtered_search.mts` with Node.js 22.18 or later.
-- **Rust:** Download and extract the [complete Rust examples](/static/code/search-rust.zip), then run `cargo run --locked --bin filter_search` from the extracted directory.
+- **Rust:** Download and extract the [complete Rust examples](https://raw.githubusercontent.com/lancedb/lancedb/2af85bea8999c8cd23ec01ff62ba110c54652c10/docs/web/static/code/search-rust.zip), then run `cargo run --locked --bin filter_search` from the extracted directory.
 
 <CodeGroup>
 <CodeBlock filename="Python" language="python" icon="python">
@@ -58,6 +58,57 @@ vector and full-text searches.
 
 SDK filters use SQL expressions without requiring a SQL connection. For
 Enterprise SQL queries, see [SELECT](/sql/dql/select#filtering).
+
+## Prefilter with keys from another table {#prefilter-with-subquery}
+
+In LanceDB Embedded, use `IN (SELECT ...)` to restrict vector or full-text
+search to keys in another table in the same namespace. Use unqualified table
+names in the subquery. LanceDB computes the matching row IDs before ranking
+candidates, so `limit(1)` returns the best eligible row. When namespace query
+pushdown is enabled, this filter requires the client to have access to the
+table storage.
+
+Use a positive `IN (SELECT ...)` predicate on its own or join it to other
+conditions with `AND`. `OR` is allowed in a separate condition, such as
+`(status = 'draft' OR status = 'published') AND document_id IN (SELECT document_id FROM team_documents)`.
+A membership subquery wrapped in `OR`, `NOT`, or `IS NULL`, a `NOT IN (SELECT ...)`
+predicate, or a nested membership subquery returns an error. Literal `IN`
+and `NOT IN` lists keep their usual behavior.
+
+<CodeGroup>
+```python Python icon="python"
+matches = (
+    chunks.search(query_vector)
+    .where(
+        "document_id IN (SELECT document_id FROM team_documents WHERE team_id = 'Team 1')"
+    )
+    .limit(1)
+    .to_arrow()
+)
+```
+
+```typescript TypeScript icon="square-js"
+const matches = await chunks
+  .vectorSearch(queryVector)
+  .where(
+    "document_id IN (SELECT document_id FROM team_documents WHERE team_id = 'Team 1')",
+  )
+  .limit(1)
+  .toArray();
+```
+
+```rust Rust icon="rust"
+use lancedb::query::{ExecutableQuery, QueryBase};
+
+let matches = chunks
+    .query()
+    .nearest_to(query_vector)?
+    .only_if("document_id IN (SELECT document_id FROM team_documents WHERE team_id = 'Team 1')")
+    .limit(1)
+    .execute()
+    .await?;
+```
+</CodeGroup>
 
 ## Filtering examples by language {#example-metadata-filtering}
 
@@ -239,10 +290,12 @@ If your column name contains special characters, upper-case characters, or is a 
 you can use backtick (`` ` ``) to escape it. For nested fields, each segment of the
 path must be wrapped in backticks.
 
-```sql
+<CodeGroup>
+```sql SQL icon="database"
 `CUBE` = 10 AND `UpperCaseName` = '3' AND `column name with space` IS NOT NULL
 AND `nested with space`.`inner with space` < 2
 ```
+</CodeGroup>
 
 <Note>
 Periods separate nested fields. LanceDB does not allow a literal period in a
@@ -312,4 +365,4 @@ For a recall comparison, run the same query and predicate while bypassing the
 vector index on a suitably sized test table. Then compare the indexed query's
 results and latency while changing probe or refinement settings. Increasing
 those settings does not guarantee a full result set. See
-[vector search](/search/vector-search) and [query plans](/search/explain).
+[vector search](/search/vector-search) and [query plans](/basics/sql#query-plans).

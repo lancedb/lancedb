@@ -42,3 +42,58 @@ impl RecordBatchIterator {
         }
     }
 }
+
+/// A pull-driven result with interruptible reads and a final count.
+#[napi]
+pub struct NativeQueryResult {
+    reader: lancedb::query::metadata_reader::QueryResultReader,
+}
+
+#[napi(object)]
+pub struct NativeTotalHits {
+    pub value: BigInt,
+    pub relation: String,
+}
+
+#[napi]
+impl NativeQueryResult {
+    pub(crate) fn new(result: lancedb::query::QueryResult) -> Self {
+        Self {
+            reader: lancedb::query::metadata_reader::QueryResultReader::new(result),
+        }
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn next_batch(&self) -> napi::Result<Option<Buffer>> {
+        let batch = self
+            .reader
+            .next()
+            .await
+            .map_err(|e| crate::error::convert_error(&e))?;
+        batch
+            .map(|b| {
+                batches_to_ipc_file(&[b])
+                    .map(Buffer::from)
+                    .map_err(|e| crate::error::convert_error(&e))
+            })
+            .transpose()
+    }
+
+    #[napi]
+    pub fn total_hits(&self) -> napi::Result<Option<NativeTotalHits>> {
+        let metadata = self
+            .reader
+            .metadata()
+            .map_err(|e| napi::Error::from_reason(e.to_string()))?;
+        Ok(metadata.total_hits.as_ref().map(|hits| NativeTotalHits {
+            value: BigInt::from(hits.value),
+            relation: hits.relation.as_str().into(),
+        }))
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn close(&self) -> napi::Result<()> {
+        self.reader.close().await;
+        Ok(())
+    }
+}
