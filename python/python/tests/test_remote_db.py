@@ -3609,6 +3609,47 @@ def test_remote_create_rtree_index():
     ]
 
 
+def test_remote_create_bloom_filter_index():
+    from lancedb.index import BloomFilter
+
+    received_requests = []
+
+    def handler(request):
+        request.send_response(200)
+        request.send_header("Content-Type", "application/json")
+        request.end_headers()
+        if request.path == "/v1/table/test/describe/":
+            fields = [{"name": "user_id", "type": {"type": "int64"}, "nullable": False}]
+            request.wfile.write(
+                json.dumps({"version": 1, "schema": {"fields": fields}}).encode()
+            )
+        elif request.path == "/v1/table/test/create_index/":
+            received_requests.append(read_json_body(request))
+            request.wfile.write(b"{}")
+        else:
+            raise AssertionError(f"Unexpected request: {request.path}")
+
+    with mock_lancedb_connection(handler) as db:
+        table = db.open_table("test")
+        table.create_index("user_id", config=BloomFilter())
+        table.create_index(
+            "user_id",
+            config=BloomFilter(number_of_items=4096, probability=0.01),
+            name="user_id_bloom",
+        )
+
+    assert received_requests == [
+        {"column": "user_id", "index_type": "BLOOM_FILTER"},
+        {
+            "column": "user_id",
+            "index_type": "BLOOM_FILTER",
+            "name": "user_id_bloom",
+            "number_of_items": 4096,
+            "probability": 0.01,
+        },
+    ]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True])
 async def test_remote_scalar_plugin_nests_params(use_async):
@@ -4416,8 +4457,7 @@ def test_reset_table_overrides_sync_remote_table():
         assert table.reset_table_overrides() == {}
 
 
-@contextlib.contextmanager
-def query_test_table(
+def query_test_handler(
     query_handler,
     *,
     server_version=Version("0.1.0"),
@@ -4479,7 +4519,12 @@ def query_test_table(
             request.send_response(404)
             request.end_headers()
 
-    with mock_lancedb_connection(handler) as db:
+    return handler
+
+
+@contextlib.contextmanager
+def query_test_table(query_handler, **options):
+    with mock_lancedb_connection(query_test_handler(query_handler, **options)) as db:
         assert repr(db) == "RemoteConnect(name=dev)"
         table = db.open_table("test")
         assert repr(table) == "RemoteTable(dev.test)"
@@ -4581,9 +4626,11 @@ def test_query_sync_rejects_ambiguous_vector_column(mem_db):
         assert str(remote_error.value) == str(local_error.value)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_api", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("vector_columns", [{}, {"v1": 4, "v2": 8}])
 @pytest.mark.parametrize("query_type", ["auto", "fts"])
-def test_query_sync_fts_without_embeddings(vector_columns, query_type):
+async def test_query_fts_without_embeddings(vector_columns, query_type, async_api):
     seen = []
 
     def handler(body):
@@ -4593,8 +4640,17 @@ def test_query_sync_fts_without_embeddings(vector_columns, query_type):
         assert "vector_column" not in body
         return pa.table({"id": [1]})
 
-    with query_test_table(handler, vector_columns=vector_columns) as table:
-        assert table.search("hello", query_type=query_type).to_list() == [{"id": 1}]
+    if async_api:
+        request_handler = query_test_handler(handler, vector_columns=vector_columns)
+        # This server only implements describe and query. Automatic FTS should
+        # run even when the index listing endpoint is unavailable.
+        async with mock_lancedb_connection_async(request_handler) as db:
+            table = await db.open_table("test")
+            builder = await table.search("hello", query_type=query_type)
+            assert await builder.to_list() == [{"id": 1}]
+    else:
+        with query_test_table(handler, vector_columns=vector_columns) as table:
+            assert table.search("hello", query_type=query_type).to_list() == [{"id": 1}]
     assert len(seen) == 1
 
 
@@ -5015,6 +5071,28 @@ def test_query_sync_ambiguous_vector_columns(query_type):
         with pytest.raises(ValueError, match=r"Candidates: \['v1', 'v2'\]"):
             table.search("puppy", query_type=query_type).to_list()
     assert queries == []
+
+
+@pytest.mark.asyncio
+async def test_query_async_auto_string_rejects_ambiguous_literal_vector_columns():
+    config = EmbeddingFunctionConfig(
+        source_column="text",
+        vector_column="vec-1",
+        function=MockTextEmbeddingFunction.create(),
+    )
+
+    def unexpected_query(body):
+        pytest.fail("An ambiguous search should not send a query")
+
+    handler = query_test_handler(
+        unexpected_query,
+        vector_columns={"vec-1": 10, "vec-2": 10},
+        embedding_functions=[config],
+    )
+    async with mock_lancedb_connection_async(handler) as db:
+        table = await db.open_table("test")
+        with pytest.raises(ValueError, match="more than one vector column"):
+            await table.search("puppy")
 
 
 @pytest.mark.parametrize("vector_column, dim", [("v1", 3), ("v2", 4)])

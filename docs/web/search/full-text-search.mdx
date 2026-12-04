@@ -319,7 +319,7 @@ how existing text is tokenized.
 
 For multilingual use cases, use `base_tokenizer="icu"` for unicode-aware word segmentation on mixed-language text. ICU stands for [International Components for Unicode](https://icu.unicode.org/). The ICU tokenizer uses bundled ICU4X segmenter data, so it does not require external tokenizer model files. It is a good default when documents mix languages or include scripts where the simple tokenizer would keep an unspaced span as one large token.
 
-The Python API also supports tokenizer implementations that load language model files. Use `base_tokenizer="jieba/default"` for Jieba tokenization, which segments Chinese text into searchable word tokens when the text is written without spaces between words. Use Lindera-backed tokenizers for dictionary-based East Asian morphological segmentation, such as `base_tokenizer="lindera/ipadic"` for Japanese or `base_tokenizer="lindera/ko-dic"` for Korean when you have installed and compiled that Lindera model. These are language-specific tokenizers; ICU is the broader mixed-language option.
+For Chinese text without spaces, `base_tokenizer="jieba/default"` splits text into searchable words. Use `lindera/ipadic` or `lindera/unidic` for Japanese and `lindera/ko-dic` for Korean. LanceDB Embedded installs the dictionary the first time you build or query an index with one of these tokenizers.
 
 <CodeGroup>
 ```python Python icon="python"
@@ -334,7 +334,7 @@ table.create_fts_index(
 ```
 </CodeGroup>
 
-Model-backed tokenizers require tokenizer model files in Lance's language model home. Lance looks under the default platform data directory for `lance/language_models`, or you can set `LANCE_LANGUAGE_MODEL_HOME` to point to a different model root:
+To use a custom or preinstalled dictionary, set the model directory before building the index. LanceDB uses the files in that directory and skips downloads.
 
 <CodeGroup>
 ```bash Bash icon="terminal"
@@ -342,10 +342,7 @@ export LANCE_LANGUAGE_MODEL_HOME=/path/to/lance/language_models
 ```
 </CodeGroup>
 
-For example, `jieba/default` is resolved under `<model-home>/jieba/default/...`, `lindera/ipadic` under `<model-home>/lindera/ipadic/...`, and `lindera/ko-dic` under `<model-home>/lindera/ko-dic/...`.
-
-Model files must be installed where indexing and queries run: on your machine
-for LanceDB Embedded, or on the Enterprise cluster for an Enterprise table.
+For example, put the Jieba word list in `$LANCE_LANGUAGE_MODEL_HOME/jieba/default/dict.txt`. For download sizes, cache locations, and Enterprise configuration, see [Tokenizer choices](/indexing/fts-index#tokenizer-choices).
 
 <Note>
 Built-in stop-word removal supports Danish, Dutch, English, Finnish, French, German, Hungarian, Italian, Norwegian, Portuguese, Russian, Spanish, and Swedish. If you use another stemming language, such as Arabic, Greek, Romanian, Tamil, or Turkish, set `remove_stop_words=False` or pass `custom_stop_words`.

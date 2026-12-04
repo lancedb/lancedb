@@ -352,6 +352,24 @@ export interface OptimizeOptions {
   deleteUnverified: boolean;
 }
 
+/** Settings for index maintenance on LanceDB Embedded. */
+export interface OptimizeIndicesOptions {
+  /** Number of recent segments to merge, from 0 to 4294967295. Zero requests a new delta segment. Omit to let Lance select how to merge segments. */
+  numIndicesToMerge?: number;
+  /** Allow IVF partition rebalancing with an explicit merge count. Defaults to false. */
+  enablePartitionRebalancing?: boolean;
+  /** Names of the indices to update. Omit to update all indices. */
+  indexNames?: string[];
+  /** Retrain vector indices on the current data. Defaults to false. */
+  retrain?: boolean;
+  /** Positive safe-integer row limit for packing fragments into build tasks. Unbounded by default. */
+  maxRowsPerTask?: number;
+  /** Positive safe-integer row limit for packing output segments. Unbounded by default. */
+  maxRowsPerSegment?: number;
+  /** Positive safe-integer physical row budget for merging at least two complete vector index segments, starting with the newest. Unset by default. */
+  maxRowsToConsolidate?: number;
+}
+
 export interface Version {
   version: number;
   timestamp: Date;
@@ -1743,18 +1761,28 @@ export abstract class Table {
    * {@link Table.waitForIndex} to wait until an index is ready.
    */
   abstract listIndices(): Promise<IndexConfig[]>;
+
+  /**
+   * Run index maintenance on a LanceDB Embedded table.
+   *
+   * The returned promise rejects if the backend does not support explicit index maintenance.
+   *
+   * @example
+   * await table.optimizeIndices({ indexNames: ["id_idx"] });
+   */
+  async optimizeIndices(_options?: OptimizeIndicesOptions): Promise<void> {
+    throw new Error("optimizeIndices is not supported on this table type");
+  }
+
   /**
    * Tokenize a full-text search query using the tokenizer configured on an FTS index.
    *
    * Specify exactly one of `column` or `indexName`.
    *
-   * Model-backed tokenizers such as `jieba/*` and `lindera/*` are rebuilt in
-   * the client process from index metadata. In LanceDB Enterprise, this means the
-   * same tokenizer model files must also exist locally (under
-   * `LANCE_LANGUAGE_MODEL_HOME`) and must match the files the server uses. A
-   * mismatch cannot be detected: the returned tokens may differ from what the
-   * server's index produces. If the model files are missing, an error naming
-   * the tokenizer is raised.
+   * Tokenization runs on the client. Supported Jieba and Lindera dictionaries
+   * are downloaded on first use and reused offline. For an Enterprise index,
+   * the client dictionary must match the server's dictionary. To use a
+   * preinstalled dictionary, set `LANCE_LANGUAGE_MODEL_HOME`.
    */
   abstract tokenize(
     query: string,
@@ -2557,6 +2585,18 @@ export class LocalTable extends Table {
       options?.cleanupOlderThan?.getTime(),
       options?.deleteUnverified,
       options?.compactionOptions,
+    );
+  }
+
+  async optimizeIndices(options?: OptimizeIndicesOptions): Promise<void> {
+    await this.inner.optimizeIndices(
+      options?.numIndicesToMerge,
+      options?.enablePartitionRebalancing,
+      options?.indexNames,
+      options?.retrain,
+      options?.maxRowsPerTask,
+      options?.maxRowsPerSegment,
+      options?.maxRowsToConsolidate,
     );
   }
 

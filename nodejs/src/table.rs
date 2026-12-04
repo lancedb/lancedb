@@ -7,6 +7,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 
 use lancedb::ipc::{ipc_file_to_batches, ipc_file_to_schema};
+use lancedb::table::OptimizeOptions as IndexOptimizeOptions;
 use lancedb::table::{
     AddDataMode, ColumnAlteration as LanceColumnAlteration, DeltaRef as LanceDbDeltaRef,
     FieldMetadataUpdate as LanceFieldMetadataUpdate, FtsToken as LanceDbFtsToken,
@@ -1333,6 +1334,47 @@ impl Table {
                 old_versions_removed: prune_stats.old_versions as i64,
             },
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[napi(catch_unwind)]
+    pub async fn optimize_indices(
+        &self,
+        num_indices_to_merge: Option<f64>,
+        enable_partition_rebalancing: Option<bool>,
+        index_names: Option<Vec<String>>,
+        retrain: Option<bool>,
+        max_rows_per_task: Option<f64>,
+        max_rows_per_segment: Option<f64>,
+        max_rows_to_consolidate: Option<f64>,
+    ) -> napi::Result<()> {
+        let inner = self.inner_ref()?;
+        let mut options = IndexOptimizeOptions::default();
+        if let Some(value) = num_indices_to_merge {
+            if value.fract() != 0.0 || !(0.0..=f64::from(u32::MAX)).contains(&value) {
+                return Err(napi::Error::from_reason(
+                    "numIndicesToMerge must be a safe integer between 0 and 4294967295",
+                ));
+            }
+            options.num_indices_to_merge = Some(value as usize);
+        }
+        if let Some(enable_partition_rebalancing) = enable_partition_rebalancing {
+            options.enable_partition_rebalancing = enable_partition_rebalancing;
+        }
+        options.index_names = index_names;
+        if let Some(retrain) = retrain {
+            options.retrain = retrain;
+        }
+        options.max_rows_per_task = max_rows_per_task
+            .map(|value| positive_safe_integer(value, "maxRowsPerTask"))
+            .transpose()?;
+        options.max_rows_per_segment = max_rows_per_segment
+            .map(|value| positive_safe_integer(value, "maxRowsPerSegment"))
+            .transpose()?;
+        options.max_rows_to_consolidate = max_rows_to_consolidate
+            .map(|value| positive_safe_integer(value, "maxRowsToConsolidate"))
+            .transpose()?;
+        inner.optimize_indices(options).await.default_error()
     }
 
     #[napi(catch_unwind)]

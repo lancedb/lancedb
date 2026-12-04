@@ -1747,6 +1747,63 @@ def test_cross_encoder_reranker_nullable_documents(
         reranker.model.predict.assert_not_called()
 
 
+@pytest.mark.parametrize("reranker_cls", [AnswerdotaiRerankers, ColbertReranker])
+@pytest.mark.parametrize(
+    ("texts", "expected_ids"),
+    [
+        (["first document", None, "last document"], [2, 0]),
+        ([None, None, None], []),
+    ],
+)
+def test_answerdotai_reranker_nullable_documents(
+    tmp_path, mocker, reranker_cls, texts, expected_ids
+):
+    pytest.importorskip("rerankers")
+    mocker.patch("rerankers.Reranker")
+    table = lancedb.connect(tmp_path).create_table(
+        "documents",
+        pa.table(
+            {
+                "id": [0, 1, 2],
+                "text": pa.array(texts, type=pa.string()),
+                "vector": pa.array(
+                    [[0.0, 0.0], [0.5, 0.0], [1.0, 0.0]],
+                    type=pa.list_(pa.float32(), 2),
+                ),
+            }
+        ),
+    )
+    reranker = reranker_cls(return_score="all")
+    scores = {"first document": 0.7, "last document": 0.9}
+
+    def rank(query, docs, doc_ids):
+        # rerankers raises on a None document, so only text may get here
+        assert query == "Which document is last?"
+        assert docs == ["first document", "last document"]
+        results = mocker.Mock()
+        results.get_result_by_docid.side_effect = lambda i: mocker.Mock(
+            score=scores[docs[i]]
+        )
+        return results
+
+    reranker.reranker.rank.side_effect = rank
+    result = (
+        table.search([0.0, 0.0])
+        .limit(3)
+        .rerank(reranker, query_string="Which document is last?")
+        .to_arrow()
+    )
+
+    assert result["id"].to_pylist() == expected_ids
+    assert result.schema.field("_relevance_score").type == pa.float32()
+    assert "_distance" in result.column_names
+    if expected_ids:
+        assert result["_relevance_score"].to_pylist() == pytest.approx([0.9, 0.7])
+        reranker.reranker.rank.assert_called_once()
+    else:
+        reranker.reranker.rank.assert_not_called()
+
+
 class _QueryRecordingReranker(RRFReranker):
     def __init__(self):
         super().__init__()

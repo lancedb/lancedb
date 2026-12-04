@@ -400,6 +400,10 @@ def tokenize(
     code flags (``split_identifiers``, ``split_on_numerics``, ``preserve_original``
     and ``index_operators``) behave as they do on :class:`lancedb.index.FTS`.
 
+    Supported Jieba and Lindera dictionaries are downloaded on first use and
+    reused offline. Set ``LANCE_LANGUAGE_MODEL_HOME`` to select a preinstalled
+    dictionary and disable downloads. See [FTS][lancedb.index.FTS].
+
     Examples
     --------
     Inspect the identifier and subwords produced by the code analyzer:

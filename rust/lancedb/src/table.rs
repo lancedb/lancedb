@@ -568,7 +568,16 @@ pub struct FtsToken {
 /// This does not require a table or FTS index. Use
 /// [`crate::index::scalar::FtsIndexBuilder`] to supply the same tokenizer
 /// options used when creating an FTS index.
+/// The first use of a supported Jieba or Lindera tokenizer installs its default
+/// dictionary. Set `LANCE_LANGUAGE_MODEL_HOME` to use your own model files.
 pub fn tokenize(query: &str, params: &InvertedIndexParams) -> Result<Vec<FtsToken>> {
+    if let Some(model) = crate::index::tokenizer_model::Model::for_params(params)? {
+        model.ensure()?;
+    }
+    tokenize_with_params(query, params)
+}
+
+fn tokenize_with_params(query: &str, params: &InvertedIndexParams) -> Result<Vec<FtsToken>> {
     let mut tokenizer = params.build().map_err(|err| Error::InvalidInput {
         message: format!("Failed to build tokenizer: {}", err),
     })?;
@@ -3315,6 +3324,25 @@ impl Table {
         self.inner.list_versions().await
     }
 
+    /// Run the index maintenance stage of [`Self::optimize`].
+    ///
+    /// See [`OptimizeOptions`] for selecting indices, merging segments, and retraining.
+    /// LanceDB Enterprise returns [`Error::NotSupported`] for this action.
+    ///
+    /// ```
+    /// use lancedb::{Table, table::OptimizeOptions};
+    /// # async fn update_index(table: &Table) -> lancedb::Result<()> {
+    /// let mut options = OptimizeOptions::default();
+    /// options.index_names = Some(vec!["id_idx".into()]);
+    /// table.optimize_indices(options).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn optimize_indices(&self, options: OptimizeOptions) -> Result<()> {
+        self.optimize(OptimizeAction::Index(options)).await?;
+        Ok(())
+    }
+
     /// List all indices that have been created with [`Self::create_index`].
     ///
     /// On older remote servers, indices named `.`, `..` or the empty string are
@@ -3326,13 +3354,10 @@ impl Table {
 
     /// Tokenize a full-text search query using the tokenizer configured on an FTS index.
     ///
-    /// Model-backed tokenizers such as `jieba/*` and `lindera/*` are rebuilt in
-    /// the client process from index metadata. In LanceDB Enterprise, this means the
-    /// same tokenizer model files must also exist locally, and must match the
-    /// files the server uses: the client cannot detect a mismatch, so it may
-    /// return tokens the server's index never produces. If the model files are
-    /// missing, this returns an error naming the tokenizer and
-    /// `LANCE_LANGUAGE_MODEL_HOME`.
+    /// This runs on the client and downloads supported Jieba and Lindera dictionaries
+    /// on first use. For an Enterprise index, the client dictionary must match the
+    /// server's dictionary. Set `LANCE_LANGUAGE_MODEL_HOME` to use preinstalled
+    /// model files and disable downloads.
     pub async fn tokenize(&self, query: &str, index_name: &str) -> Result<Vec<FtsToken>> {
         let indices = self.inner.list_indices().await?;
         let matches = indices
@@ -3357,17 +3382,14 @@ impl Table {
                 message: format!("Index '{}' is not a full text search index", index_name),
             });
         }
-        self.tokenize_with_index(query, index, index_name)
+        self.tokenize_with_index(query, index, index_name).await
     }
 
     /// Tokenize a full-text search query using the tokenizer configured on the
     /// FTS index for a column.
     ///
-    /// The column must have exactly one FTS index. Model-backed tokenizers such
-    /// as `jieba/*` and `lindera/*` are rebuilt in the client process from
-    /// index metadata. In LanceDB Enterprise, this means the same tokenizer model
-    /// files must also exist locally, and must match the files the server uses
-    /// (see [`Self::tokenize`]).
+    /// The column must have exactly one FTS index. See [`Self::tokenize`] for
+    /// client dictionary setup and Enterprise requirements.
     pub async fn tokenize_with_column(&self, query: &str, column: &str) -> Result<Vec<FtsToken>> {
         let schema = self.inner.schema().await?;
         let (column, _) = resolve_arrow_field_path(schema.as_ref(), column)?;
@@ -3399,7 +3421,7 @@ impl Table {
         self.tokenize(query, &index.name).await
     }
 
-    fn tokenize_with_index(
+    async fn tokenize_with_index(
         &self,
         query: &str,
         index: &IndexConfig,
@@ -3423,24 +3445,26 @@ impl Table {
                 ),
             }
         })?;
-        let model_backed_tokenizer = serde_json::from_str::<serde_json::Value>(details)
-            .ok()
-            .and_then(|details| {
-                let tokenizer = details.get("base_tokenizer")?.as_str()?.to_string();
-                (tokenizer.starts_with("jieba/") || tokenizer.starts_with("lindera/"))
-                    .then_some(tokenizer)
-            });
-        tokenize(query, &params).map_err(|err| match err {
+        let tokenizer = lance_index::pbold::InvertedIndexDetails::try_from(&params)?
+            .base_tokenizer
+            .unwrap_or_default();
+        if let Some(model) = crate::index::tokenizer_model::Model::for_name(&tokenizer) {
+            model.ensure_async().await?;
+        }
+        tokenize_with_params(query, &params).map_err(|err| match err {
             Error::InvalidInput { message } => {
                 let mut message = format!(
                     "{} for full text search index '{}' for {}",
                     message, index.name, selector_description
                 );
-                if let Some(tokenizer) = model_backed_tokenizer {
+                if tokenizer == "jieba"
+                    || tokenizer.starts_with("jieba/")
+                    || tokenizer.starts_with("lindera/")
+                {
                     message.push_str(&format!(
                         ". tokenize() runs on the client: the '{}' tokenizer is rebuilt \
                          in this process from the index metadata, so its model files must \
-                         be available under LANCE_LANGUAGE_MODEL_HOME and, for remote \
+                         be available under LANCE_LANGUAGE_MODEL_HOME and, for Enterprise \
                          tables, match the files the server uses",
                         tokenizer
                     ));

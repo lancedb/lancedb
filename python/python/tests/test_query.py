@@ -3019,6 +3019,7 @@ def test_sync_query_prepares_schema_once_per_execution(tmp_path, monkeypatch):
         pa.table(
             {
                 "id": [1, 2, 3],
+                "text": ["quick brown fox", "lazy dog", "curious cat"],
                 "vector": pa.array(
                     [[1, 2], [3, 4], [5, 6]],
                     pa.list_(pa.float32(), list_size=2),
@@ -3026,6 +3027,7 @@ def test_sync_query_prepares_schema_once_per_execution(tmp_path, monkeypatch):
             }
         ),
     )
+    table.create_index("text", config=FTS())
 
     calls = 0
     original = AsyncTable._schema_sync
@@ -3037,8 +3039,15 @@ def test_sync_query_prepares_schema_once_per_execution(tmp_path, monkeypatch):
 
     monkeypatch.setattr(AsyncTable, "_schema_sync", counted)
 
-    table.search().where("id = 1").select(["id"]).to_arrow()
+    scan = table.search().where("id = 1").select(["id"])
+    assert calls == 0
+    scan.to_arrow()
     assert calls <= 1
+
+    calls = 0
+    fts = table.search("fox", query_type="fts")
+    assert calls == 0
+    assert [row["id"] for row in fts.select(["id"]).to_list()] == [1]
 
     calls = 0
     table.search([1, 2], vector_column_name="vector").limit(1).to_arrow()

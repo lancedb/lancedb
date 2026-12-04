@@ -26,6 +26,11 @@ resolving the table snapshot and writing the row permutation table.
 - `split` covers assigning rows to splits and ordering the permutation by split
   ID. With `block_size`, the initial permutation orders blocks, so `split` is zero.
 
+When you pass an existing `permutation_table`, `setup_time` includes pinning and
+validating the supplied plan. All three stage timings are zero because the
+permutation is already built. A `split_strategy` that builds and persists a
+plan during construction reports the build stages as usual.
+
 Construction records both measurements before estimating the packing budget for
 `blocks_per_epoch="auto"`. DataLoader workers receive the recorded values.
 

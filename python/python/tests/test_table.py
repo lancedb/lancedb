@@ -6993,6 +6993,27 @@ def test_optimize_warns_on_zero_cleanup_sync(mem_db: DBConnection):
     assert all("concurrent" in str(w.message) for w in seen)
 
 
+def test_optimize_selected_indices(tmp_db: DBConnection):
+    table = tmp_db.create_table("test", data=[{"id": 1, "category": 10}])
+    table.create_index("id", config=BTree())
+    table.create_index("category", config=BTree())
+    prior_version = table.version
+    table.add([{"id": 2, "category": 20}])
+    assert table.index_stats("id_idx").num_unindexed_rows == 1
+    untouched_stats = table.index_stats("category_idx")
+    assert untouched_stats.num_unindexed_rows == 1
+
+    table.optimize_indices(index_names=["id_idx"], max_rows_per_task=5)
+
+    assert table.index_stats("id_idx").num_indexed_rows == 2
+    assert table.index_stats("id_idx").num_unindexed_rows == 0
+    assert table.index_stats("category_idx") == untouched_stats
+    assert table.stats()["fragment_stats"]["num_fragments"] == 2
+    prior = tmp_db.open_table("test")
+    prior.checkout(prior_version)
+    assert prior.to_arrow().to_pylist() == [{"id": 1, "category": 10}]
+
+
 def test_optimize_retains_tagged_versions(tmp_db: DBConnection):
     # A tagged version older than the cleanup cutoff must be retained, not make
     # optimize() fail part-way (after compaction, before the index step).
