@@ -1476,9 +1476,31 @@ export async function fromDataToBuffer(
       return fromTableToBuffer(table, embeddings, schema);
     }
   } else {
-    const table = await convertToTable(data, embeddings, { schema });
+    const table = await convertToTable(data, embeddings, {
+      schema: schema && jsonTextSchema(schema),
+    });
     return fromTableToBuffer(table);
   }
+}
+
+/**
+ * Relabel stored JSON columns (`lance.json`, JSONB bytes) as `arrow.json` text.
+ *
+ * Records carry JSON as strings, and only `arrow.json` text is encoded to JSONB
+ * on write; a string placed in a `lance.json` column is stored as raw bytes.
+ */
+function jsonTextSchema(schema: Schema): Schema {
+  const fields = schema.fields.map((field) =>
+    field.metadata.get("ARROW:extension:name") === "lance.json"
+      ? new Field(
+          field.name,
+          new Utf8(),
+          field.nullable,
+          new Map([...field.metadata, ["ARROW:extension:name", "arrow.json"]]),
+        )
+      : field,
+  );
+  return new Schema(fields, schema.metadata);
 }
 
 /**
