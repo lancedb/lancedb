@@ -185,6 +185,7 @@
 - [NativeOAuthConfig](interfaces/NativeOAuthConfig.md)
 - [OAuthConfig](interfaces/OAuthConfig.md)
 - [OpenTableOptions](interfaces/OpenTableOptions.md)
+- [OptimizeIndicesOptions](interfaces/OptimizeIndicesOptions.md)
 - [OptimizeOptions](interfaces/OptimizeOptions.md)
 - [OptimizeStats](interfaces/OptimizeStats.md)
 - [PrewarmDataOptions](interfaces/PrewarmDataOptions.md)

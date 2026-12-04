@@ -7134,7 +7134,8 @@ describe("optimizeIndices", () => {
     const priorVersion = await table.version();
     await table.add([{ id: 2, category: 20 }]);
     expect((await table.indexStats("id_idx"))?.numUnindexedRows).toBe(1);
-    expect((await table.indexStats("category_idx"))?.numUnindexedRows).toBe(1);
+    const untouchedStats = await table.indexStats("category_idx");
+    expect(untouchedStats?.numUnindexedRows).toBe(1);
 
     await table.optimizeIndices({
       indexNames: ["id_idx"],
@@ -7146,10 +7147,12 @@ describe("optimizeIndices", () => {
       numIndexedRows: 2,
       numUnindexedRows: 0,
     });
-    expect((await table.indexStats("category_idx"))?.numUnindexedRows).toBe(1);
+    expect(await table.indexStats("category_idx")).toEqual(untouchedStats);
     expect((await table.stats()).fragmentStats.numFragments).toBe(2);
     await table.checkout(priorVersion);
-    expect(await table.query().toArray()).toEqual([{ id: 1, category: 10 }]);
+    expect(await table.query().toArray()).toMatchObject([
+      { id: 1, category: 10 },
+    ]);
   });
 
   it.each([

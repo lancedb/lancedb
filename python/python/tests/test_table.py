@@ -7000,13 +7000,14 @@ def test_optimize_selected_indices(tmp_db: DBConnection):
     prior_version = table.version
     table.add([{"id": 2, "category": 20}])
     assert table.index_stats("id_idx").num_unindexed_rows == 1
-    assert table.index_stats("category_idx").num_unindexed_rows == 1
+    untouched_stats = table.index_stats("category_idx")
+    assert untouched_stats.num_unindexed_rows == 1
 
     table.optimize_indices(index_names=["id_idx"], max_rows_per_task=5)
 
     assert table.index_stats("id_idx").num_indexed_rows == 2
     assert table.index_stats("id_idx").num_unindexed_rows == 0
-    assert table.index_stats("category_idx").num_unindexed_rows == 1
+    assert table.index_stats("category_idx") == untouched_stats
     assert table.stats()["fragment_stats"]["num_fragments"] == 2
     prior = tmp_db.open_table("test")
     prior.checkout(prior_version)

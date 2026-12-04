@@ -1387,6 +1387,32 @@ retrying with the settings removed.
 
 ***
 
+### optimizeIndices()
+
+```ts
+optimizeIndices(_options?): Promise<void>
+```
+
+Run index maintenance on a LanceDB Embedded table.
+
+The returned promise rejects if the backend does not support explicit index maintenance.
+
+#### Parameters
+
+* **\_options?**: [`OptimizeIndicesOptions`](../interfaces/OptimizeIndicesOptions.md)
+
+#### Returns
+
+`Promise`&lt;`void`&gt;
+
+#### Example
+
+```ts
+await table.optimizeIndices({ indexNames: ["id_idx"] });
+```
+
+***
+
 ### prewarmData()
 
 #### prewarmData(options)
