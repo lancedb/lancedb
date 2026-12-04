@@ -29,6 +29,11 @@ support:
 - macOS (Apple silicon / arm64)
 - Windows (x86_64 and aarch64)
 
+If you use a built-in embedding function, install its provider alongside LanceDB:
+
+- OpenAI: `npm install openai@^4.29.2`
+- Transformers.js: `npm install @huggingface/transformers@^4.3.2`
+
 ## Usage
 
 ### Basic Example
