@@ -436,10 +436,12 @@ class FTS:
 
     Notes
     -----
-    Model-backed tokenizers such as ``jieba/default`` and ``lindera/ipadic``
-    require tokenizer models in Lance's language model home. Set
-    ``LANCE_LANGUAGE_MODEL_HOME`` to override the default platform data
-    directory under ``lance/language_models``.
+    LanceDB Embedded downloads the default dictionary for ``jieba/default``,
+    ``lindera/ipadic``, ``lindera/ko-dic``, or ``lindera/unidic`` on first use
+    and reuses it offline. Downloads are cached in the platform cache directory
+    under ``lancedb/language-models``. To manage the files yourself, set
+    ``LANCE_LANGUAGE_MODEL_HOME`` to a populated model directory. This disables
+    downloads. Enterprise indexes use the dictionary installed on the server.
     """
 
     with_position: bool = False

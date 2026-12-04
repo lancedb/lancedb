@@ -2825,10 +2825,10 @@ class Table(ABC):
 
         Notes
         -----
-        Model-backed tokenizers such as ``jieba/default`` and ``lindera/ipadic``
-        require tokenizer models in Lance's language model home. Set
-        ``LANCE_LANGUAGE_MODEL_HOME`` to override the default platform data
-        directory under ``lance/language_models``.
+        Embedded indexes download and cache supported Jieba and Lindera
+        dictionaries on first use. Set ``LANCE_LANGUAGE_MODEL_HOME`` to use
+        preinstalled dictionaries offline. Enterprise builds the index with
+        the server's dictionary. See [FTS][lancedb.index.FTS].
         """
         raise NotImplementedError(
             "create_fts_index is not supported for this table type"
@@ -3905,13 +3905,10 @@ class Table(ABC):
 
         Specify exactly one of ``column`` or ``index_name``.
 
-        Model-backed tokenizers such as ``jieba/*`` and ``lindera/*`` are
-        rebuilt in the client process from index metadata. In LanceDB Enterprise,
-        this means the same tokenizer model files must also exist locally
-        (under ``LANCE_LANGUAGE_MODEL_HOME``) and must match the files the
-        server uses. A mismatch cannot be detected: the returned tokens may
-        differ from what the server's index produces. If the model files are
-        missing, an error naming the tokenizer is raised.
+        Tokenization runs on the client. Supported Jieba and Lindera dictionaries
+        are downloaded on first use and reused offline. For an Enterprise index,
+        the client dictionary must match the server's dictionary. To use a
+        preinstalled dictionary, set ``LANCE_LANGUAGE_MODEL_HOME``.
         """
 
     @abstractmethod
@@ -7132,13 +7129,10 @@ class LanceTable(Table):
 
         Specify exactly one of ``column`` or ``index_name``.
 
-        Model-backed tokenizers such as ``jieba/*`` and ``lindera/*`` are
-        rebuilt in the client process from index metadata. In LanceDB Enterprise,
-        this means the same tokenizer model files must also exist locally
-        (under ``LANCE_LANGUAGE_MODEL_HOME``) and must match the files the
-        server uses. A mismatch cannot be detected: the returned tokens may
-        differ from what the server's index produces. If the model files are
-        missing, an error naming the tokenizer is raised.
+        Tokenization runs on the client. Supported Jieba and Lindera dictionaries
+        are downloaded on first use and reused offline. For an Enterprise index,
+        the client dictionary must match the server's dictionary. To use a
+        preinstalled dictionary, set ``LANCE_LANGUAGE_MODEL_HOME``.
         """
         return LOOP.run(
             self._table.tokenize(query, column=column, index_name=index_name)
@@ -11177,13 +11171,10 @@ class AsyncTable:
 
         Specify exactly one of ``column`` or ``index_name``.
 
-        Model-backed tokenizers such as ``jieba/*`` and ``lindera/*`` are
-        rebuilt in the client process from index metadata. In LanceDB Enterprise,
-        this means the same tokenizer model files must also exist locally
-        (under ``LANCE_LANGUAGE_MODEL_HOME``) and must match the files the
-        server uses. A mismatch cannot be detected: the returned tokens may
-        differ from what the server's index produces. If the model files are
-        missing, an error naming the tokenizer is raised.
+        Tokenization runs on the client. Supported Jieba and Lindera dictionaries
+        are downloaded on first use and reused offline. For an Enterprise index,
+        the client dictionary must match the server's dictionary. To use a
+        preinstalled dictionary, set ``LANCE_LANGUAGE_MODEL_HOME``.
         """
         return await self._inner.tokenize(query, column=column, index_name=index_name)
 

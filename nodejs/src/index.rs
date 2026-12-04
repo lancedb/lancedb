@@ -114,7 +114,7 @@ impl CodeAnalyzerOptions {
 
 #[napi(catch_unwind)]
 #[allow(dead_code, clippy::too_many_arguments)]
-pub fn tokenize(
+pub async fn tokenize(
     query: String,
     base_tokenizer: Option<String>,
     language: Option<String>,
@@ -179,11 +179,11 @@ pub fn tokenize(
     }
     opts = code_options.apply(opts);
 
-    Ok(lancedb_tokenize(&query, &opts)
-        .default_error()?
-        .into_iter()
-        .map(FtsToken::from)
-        .collect())
+    let tokens = napi::bindgen_prelude::spawn_blocking(move || lancedb_tokenize(&query, &opts))
+        .await
+        .map_err(|err| napi::Error::from_reason(err.to_string()))?
+        .default_error()?;
+    Ok(tokens.into_iter().map(FtsToken::from).collect())
 }
 
 #[napi]
