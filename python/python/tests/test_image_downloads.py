@@ -112,6 +112,7 @@ def image_server(image_bytes, request):
     scheme = getattr(request, "param", "http")
     if scheme == "https":
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(
             Path(__file__).parent / "fixtures/image-download-test.pem"
         )
