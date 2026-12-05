@@ -111,7 +111,7 @@ export const menuQAFlow = ai.defineFlow(
     console.log("Extracted content:", extractedContent);
 
     const { text } = await ai.generate({
-      model: gemini("gemini-2.0-flash"),
+      model: gemini("gemini-3.5-flash-lite"),
       prompt: `
 You are acting as a helpful AI assistant that can answer 
 questions about the food available on the menu at Genkit Grub Pub.
