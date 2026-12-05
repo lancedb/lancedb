@@ -7312,6 +7312,137 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_fast_search_extension_rest_scan() {
+        use crate::query::fast_search::FastSearchExt;
+
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = bodies.clone();
+        let table = Table::new_with_handler("my_table", move |request| {
+            assert_eq!(request.method(), "POST");
+            assert_eq!(request.url().path(), "/v1/table/my_table/query/");
+            seen.lock().unwrap().push(request_body_json(&request));
+            let batch = RecordBatch::try_from_iter([(
+                "id",
+                Arc::new(Int32Array::from(vec![1])) as arrow_array::ArrayRef,
+            )])
+            .unwrap();
+            http::Response::builder()
+                .status(200)
+                .header(CONTENT_TYPE, ARROW_FILE_CONTENT_TYPE)
+                .body(write_ipc_file(&batch))
+                .unwrap()
+        });
+
+        let query = table.query().limit(3);
+        let mut expected = Vec::new();
+        for (query, enabled) in [
+            (query.clone(), None),
+            (query.clone().fast_search(), Some(true)),
+            (query.clone().with_fast_search(true), Some(true)),
+            (query.clone().with_fast_search(false), Some(false)),
+            (
+                query.clone().fast_search().with_fast_search(false),
+                Some(false),
+            ),
+            (query.with_fast_search(false).fast_search(), Some(true)),
+        ] {
+            query
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let mut body = json!({"k": 3, "prefilter": true, "vector": [], "version": null});
+            if let Some(enabled) = enabled {
+                body["fast_search"] = json!(enabled);
+            }
+            expected.push(body);
+        }
+        assert_eq!(*bodies.lock().unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn test_fast_search_extension_rest_hybrid() {
+        use arrow_array::{Float32Array, UInt64Array};
+
+        use crate::query::fast_search::FastSearchExt;
+
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = bodies.clone();
+        let table = Table::new_with_handler("my_table", move |request| {
+            assert_eq!(request.method(), "POST");
+            assert_eq!(request.url().path(), "/v1/table/my_table/query/");
+            let body = request_body_json(&request);
+            let score_column = if body.get("full_text_query").is_some() {
+                "_score"
+            } else {
+                "_distance"
+            };
+            seen.lock().unwrap().push(body);
+            let batch = RecordBatch::try_from_iter([
+                (
+                    "id",
+                    Arc::new(StringArray::from(vec!["a"])) as arrow_array::ArrayRef,
+                ),
+                (
+                    "_rowid",
+                    Arc::new(UInt64Array::from(vec![1])) as arrow_array::ArrayRef,
+                ),
+                (
+                    score_column,
+                    Arc::new(Float32Array::from(vec![1.0])) as arrow_array::ArrayRef,
+                ),
+            ])
+            .unwrap();
+            http::Response::builder()
+                .status(200)
+                .header(CONTENT_TYPE, ARROW_FILE_CONTENT_TYPE)
+                .body(write_ipc_file(&batch))
+                .unwrap()
+        });
+
+        let query = table
+            .query()
+            .limit(3)
+            .with_fast_search(false)
+            .full_text_search(FullTextSearchQuery::new("puppy".to_string()))
+            .nearest_to(vec![1.0, 2.0])
+            .unwrap()
+            .bypass_vector_index();
+        for (query, enabled) in [
+            (query.clone(), false),
+            (query.clone().fast_search().with_fast_search(false), false),
+            (query.with_fast_search(true), true),
+        ] {
+            query
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let mut actual = std::mem::take(&mut *bodies.lock().unwrap());
+            actual.sort_by_key(|body| body.get("full_text_query").is_none());
+            assert_eq!(
+                actual,
+                [
+                    json!({
+                        "k": 3, "prefilter": true, "vector": [], "version": null,
+                        "fast_search": enabled, "with_row_id": true,
+                        "full_text_query": {"columns": [], "query": "puppy"},
+                    }),
+                    json!({
+                        "k": 3, "prefilter": true, "vector": [1.0, 2.0], "version": null,
+                        "fast_search": enabled, "with_row_id": true, "bypass_vector_index": true,
+                        "lower_bound": null, "upper_bound": null, "ef": null, "refine_factor": null,
+                    }),
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn test_query_plain() {
         let expected_data = RecordBatch::try_new(
             Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)])),

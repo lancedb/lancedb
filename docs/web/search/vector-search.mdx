@@ -531,6 +531,9 @@ In Python, use `table.search(query_vector, fast_search=False)` to include
 unindexed rows when an Enterprise deployment enables fast search by default.
 In TypeScript, use `table.vectorSearch(queryVector).fastSearch(false)` for
 the same per-query override.
+In Rust, bring the extension trait into scope with
+`use lancedb::query::fast_search::FastSearchExt;`, then call
+`table.query().nearest_to(query_vector)?.with_fast_search(false)`.
 
 <CodeGroup>
 <CodeBlock filename="Python" language="python" icon="python">
