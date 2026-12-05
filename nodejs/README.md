@@ -1,6 +1,22 @@
 # LanceDB JavaScript SDK
 
-A JavaScript library for [LanceDB](https://github.com/lancedb/lancedb).
+LanceDB is the data platform for multimodal AI. Curate, transform, train on and search
+your data, all in one table. It is built on the open [Lance format](https://lance.org) and
+runs from a laptop to petabytes.
+
+- **Curate**: filter, sample, merge and delete rows; tag and time-travel versions.
+- **Transform**: add and backfill feature columns without rewriting the table.
+- **Train**: stream shuffled, split batches into your training loop.
+- **Search**: vector, full-text and hybrid search with SQL filters.
+
+Every Lance dataset is already a LanceDB table:
+
+```ts
+const db = await lancedb.connect("/data");
+const tbl = await db.openTable("frames"); // opens /data/frames.lance
+```
+
+Docs: https://docs.lancedb.com
 
 ## Installation
 

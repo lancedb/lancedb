@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 250" width="960" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="lancedb is the data platform and pylance is the Lance format library; both read and write the same Lance files.">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#847770"/></marker></defs>
+<rect x="10" y="10" width="560" height="130" rx="10" fill="#1e1b19" stroke="#ff734a" stroke-width="2"/>
+<text x="34" y="48" font-size="20" font-weight="700" fill="#ff734a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">lancedb</text>
+<text x="34" y="76" font-size="14" fill="#f4ebe8">The data platform. Use it for the pipeline.</text>
+<text x="34" y="96" font-size="14" fill="#ad9e95">Curate, transform, train on and search tables.</text>
+<text x="34" y="124" font-size="13" fill="#ad9e95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">pip install lancedb · npm i @lancedb/lancedb</text>
+<rect x="590" y="10" width="360" height="130" rx="10" fill="#1e1b19" stroke="#45403c" stroke-width="1"/>
+<text x="614" y="48" font-size="20" font-weight="700" fill="#f4ebe8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">pylance</text>
+<text x="614" y="76" font-size="14" fill="#f4ebe8">The Lance format's own library.</text>
+<text x="614" y="96" font-size="14" fill="#ad9e95">Low-level dataset and file access.</text>
+<text x="614" y="124" font-size="13" fill="#ad9e95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">pip install pylance · import lance</text>
+<line x1="290" y1="142" x2="290" y2="166" stroke="#847770" stroke-width="2" marker-end="url(#a)"/>
+<line x1="770" y1="142" x2="770" y2="166" stroke="#847770" stroke-width="2" marker-end="url(#a)"/>
+<rect x="10" y="170" width="940" height="70" rx="10" fill="#2a2725" stroke="#ff734a" stroke-width="1.5"/>
+<text x="480" y="200" text-anchor="middle" font-size="17" font-weight="600" fill="#f4ebe8">Lance format: the same files for both</text>
+<text x="480" y="224" text-anchor="middle" font-size="13" fill="#ad9e95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">/data/clips.lance  =  lancedb.connect("/data").open_table("clips")</text>
+</svg>

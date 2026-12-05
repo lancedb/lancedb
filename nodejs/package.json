@@ -1,6 +1,6 @@
 {
   "name": "@lancedb/lancedb",
-  "description": "LanceDB: A serverless, low-latency vector database for AI applications",
+  "description": "LanceDB: Multimodal AI data platform: curate, transform, train on and search data in one table, on the open Lance format",
   "keywords": [
     "database",
     "lance",
@@ -8,6 +8,10 @@
     "search",
     "vector",
     "vector database",
+    "multimodal",
+    "training",
+    "data-curation",
+    "vector-database",
     "ann"
   ],
   "private": false,
