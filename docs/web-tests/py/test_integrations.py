@@ -343,7 +343,7 @@ def test_embedding_ibm_usage() -> None:
         EmbeddingFunctionRegistry.get_instance()
         .get("watsonx")
         .create(
-            name="ibm/slate-125m-english-rtrvr",
+            name="ibm/granite-embedding-278m-multilingual",
             api_key=os.environ.get("WATSONX_API_KEY"),
             project_id=os.environ.get("WATSONX_PROJECT_ID"),
         )
