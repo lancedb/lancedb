@@ -9,7 +9,7 @@ import inspect
 import sys
 import types
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import date, datetime, time, timedelta
 from enum import Enum
 from typing import (
@@ -277,7 +277,7 @@ def _py_type_to_arrow_type(py_type: Type[Any], field: FieldInfo) -> pa.DataType:
                 f"{py_type}. All values of a Literal must have the same type."
             )
         return _pydantic_type_to_arrow_type(value_types.pop(), field)
-    elif getattr(py_type, "__origin__", None) in (list, tuple):
+    elif getattr(py_type, "__origin__", None) in (list, tuple, Sequence):
         # A bare, unparameterised ``typing.List`` / ``typing.Tuple`` matches this
         # branch (its ``__origin__`` is ``list`` / ``tuple``) but has no
         # ``__args__``, so we cannot infer the element type. Raise a clear
@@ -300,7 +300,7 @@ def _py_type_to_arrow_type(py_type: Type[Any], field: FieldInfo) -> pa.DataType:
             )
         child = args[0]
         return _pydantic_list_child_to_arrow(child, field)
-    elif py_type is dict or get_origin(py_type) is dict:
+    elif py_type is dict or get_origin(py_type) in (dict, Mapping):
         args = get_args(py_type)
         if len(args) != 2:
             raise TypeError(
