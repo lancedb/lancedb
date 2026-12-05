@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use arrow_array::RecordBatch;
 use datafusion::error::DataFusionError;
@@ -20,6 +20,7 @@ use crate::{
     dataloader::permutation::{
         shuffle::{PERMUTATION_SHUFFLE_RUN_ROWS, Shuffler, ShufflerConfig},
         split::{SPLIT_ID_COLUMN, SplitStrategy, Splitter},
+        timing::StageTimer,
         util::{TemporaryDirectory, rename_column},
     },
     query::{ExecutableQuery, QueryBase, Select},
@@ -115,6 +116,19 @@ pub enum ShuffleStrategy {
     /// This is useful for debugging and testing.
     #[default]
     None,
+}
+
+/// Elapsed time attributed to the stages of a permutation build.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct PermutationBuildTimings {
+    /// Counting eligible rows and producing ordered row IDs, including any filter
+    /// and projections evaluated by the scan.
+    pub filter_and_read: Duration,
+    /// Shuffling rows, including any temporary-file writes and reads.
+    pub shuffle: Duration,
+    /// Assigning rows to splits and ordering the permutation by split ID.
+    pub split: Duration,
 }
 
 /// Builder for creating a permutation table.
@@ -215,6 +229,19 @@ impl PermutationBuilder {
         self
     }
 
+    fn sort_memory_limit() -> usize {
+        std::env::var("LANCEDB_PERM_BUILDER_MEMORY_LIMIT")
+            .unwrap_or_else(|_| DEFAULT_MEMORY_LIMIT.to_string())
+            .parse::<usize>()
+            .unwrap_or_else(|_| {
+                log::error!(
+                    "Failed to parse LANCEDB_PERM_BUILDER_MEMORY_LIMIT, using default: {}",
+                    DEFAULT_MEMORY_LIMIT
+                );
+                DEFAULT_MEMORY_LIMIT
+            })
+    }
+
     async fn sort_by_column(
         &self,
         data: SendableRecordBatchStream,
@@ -296,20 +323,42 @@ impl PermutationBuilder {
 
     /// Builds the permutation table and stores it in the given database.
     pub async fn build(self) -> Result<Table> {
-        let memory_limit = std::env::var("LANCEDB_PERM_BUILDER_MEMORY_LIMIT")
-            .unwrap_or_else(|_| DEFAULT_MEMORY_LIMIT.to_string())
-            .parse::<usize>()
-            .unwrap_or_else(|_| {
-                log::error!(
-                    "Failed to parse LANCEDB_PERM_BUILDER_MEMORY_LIMIT, using default: {}",
-                    DEFAULT_MEMORY_LIMIT
-                );
-                DEFAULT_MEMORY_LIMIT
-            });
-        self.build_with_sort_memory_limit(memory_limit).await
+        self.build_inner(Self::sort_memory_limit(), false)
+            .await
+            .map(|(table, _)| table)
     }
 
-    async fn build_with_sort_memory_limit(mut self, memory_limit: usize) -> Result<Table> {
+    /// Builds the permutation table and reports elapsed time for its execution stages.
+    ///
+    /// Durations include time waiting for I/O within each stage. Other work, such as
+    /// resolving the base table snapshot and writing the finished permutation table,
+    /// contributes only to the caller's overall build time.
+    ///
+    /// ```
+    /// use lancedb::{Table, dataloader::permutation::builder::PermutationBuilder};
+    ///
+    /// # async fn build(table: Table) -> lancedb::Result<()> {
+    /// let (permutation, timings) = PermutationBuilder::new(table)
+    ///     .with_filter("id < 100".into())
+    ///     .build_with_timings()
+    ///     .await?;
+    /// println!("Read rows for {} in {:?}", permutation.name(), timings.filter_and_read);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn build_with_timings(self) -> Result<(Table, PermutationBuildTimings)> {
+        self.build_inner(Self::sort_memory_limit(), true).await
+    }
+
+    async fn build_inner(
+        mut self,
+        memory_limit: usize,
+        measure_timings: bool,
+    ) -> Result<(Table, PermutationBuildTimings)> {
+        let filter_and_read = StageTimer::new(measure_timings);
+        let shuffle = StageTimer::new(measure_timings);
+        let split = StageTimer::new(measure_timings);
+
         // Remote tables resolve latest independently for each request, and a
         // native handle can refresh or answer a query from a namespace server.
         // Use a separate pinned handle so count, projection, and scan all refer
@@ -362,9 +411,8 @@ impl PermutationBuilder {
         // split id)
         rows = splitter.project(rows);
 
-        let num_rows = self
-            .base_table
-            .count_rows(self.config.filter.clone())
+        let num_rows = filter_and_read
+            .measure(self.base_table.count_rows(self.config.filter.clone()))
             .await? as u64;
 
         self.config.split_strategy.validate(num_rows)?;
@@ -375,15 +423,21 @@ impl PermutationBuilder {
         // dimensions fail fast before materialization.
         let output_rows = splitter.try_output_row_count(num_rows)?;
 
-        // Apply splits
-        let rows = rows.execute().await?;
-        // Splits are assigned by position, so the scan has to arrive in a fixed order.
-        let rows = if self.base_table.base_table().scan_order_is_deterministic() {
-            rows
-        } else {
-            self.sort_by_column(rows, ROW_ID, memory_limit).await?
-        };
-        let split_data = splitter.apply(rows, num_rows).await?;
+        let rows = filter_and_read
+            .measure(async {
+                let rows = rows.execute().await?;
+                // Splits are assigned by position, so the scan must arrive in a fixed order.
+                if self.base_table.base_table().scan_order_is_deterministic() {
+                    Ok(rows)
+                } else {
+                    self.sort_by_column(rows, ROW_ID, memory_limit).await
+                }
+            })
+            .await?;
+        let rows = filter_and_read.measure_stream(rows);
+        let split_data = splitter
+            .apply_with_timings(rows, num_rows, &split, &shuffle)
+            .await?;
 
         // Shuffle data if requested
         let shuffled = match self.config.shuffle_strategy {
@@ -395,7 +449,9 @@ impl PermutationBuilder {
                     temp_dir: self.config.temp_dir.clone(),
                     max_rows_per_file: PERMUTATION_SHUFFLE_RUN_ROWS,
                 });
-                shuffler.shuffle(split_data, output_rows).await?
+                shuffle
+                    .transform(split_data, |input| shuffler.shuffle(input, output_rows))
+                    .await?
             }
         };
 
@@ -407,7 +463,10 @@ impl PermutationBuilder {
                 || !matches!(self.config.shuffle_strategy, ShuffleStrategy::None));
 
         let sorted = if needs_sort {
-            self.sort_by_column(shuffled, SPLIT_ID_COLUMN, memory_limit)
+            split
+                .transform(shuffled, |input| {
+                    self.sort_by_column(input, SPLIT_ID_COLUMN, memory_limit)
+                })
                 .await?
         } else {
             shuffled
@@ -463,8 +522,13 @@ impl PermutationBuilder {
         }
 
         let table = database.create_table(create_table_request).await?;
+        let timings = PermutationBuildTimings {
+            filter_and_read: filter_and_read.elapsed(),
+            shuffle: shuffle.elapsed(),
+            split: split.elapsed(),
+        };
 
-        Ok(Table::new(table, database))
+        Ok((Table::new(table, database), timings))
     }
 }
 
@@ -825,6 +889,82 @@ mod tests {
         assert_eq!(*planning_versions.lock().unwrap(), vec![7, 7, 6, 6]);
     }
 
+    #[cfg(feature = "remote")]
+    #[tokio::test(start_paused = true)]
+    async fn test_build_timings_attribute_delayed_scan_batches_to_read() {
+        use arrow_array::UInt64Array;
+        use arrow_schema::{DataType, Field, Schema};
+        use bytes::Bytes;
+        use futures::{StreamExt, stream};
+        use reqwest::Body;
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            ROW_ID,
+            DataType::UInt64,
+            false,
+        )]));
+        let rows = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(UInt64Array::from(vec![1, 2, 3, 4]))],
+        )
+        .unwrap();
+        let mut writer = arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &schema).unwrap();
+        writer.write(&rows.slice(0, 2)).unwrap();
+        let first = Bytes::copy_from_slice(writer.get_ref());
+        writer.write(&rows.slice(2, 2)).unwrap();
+        let remaining = Bytes::from(writer.into_inner().unwrap()).slice(first.len()..);
+
+        let delay = Duration::from_secs(5);
+        let table = Table::new_with_handler("timing", move |request| {
+            let response = http::Response::builder().status(200);
+            match request.url().path() {
+                "/v1/table/timing/describe/" => {
+                    response.body(Body::from(r#"{"version":1,"schema":{"fields":[]}}"#))
+                }
+                "/v1/table/timing/get_rte_spec/" => {
+                    response.body(Body::from(r#"{"rte_spec":null}"#))
+                }
+                "/v1/table/timing/count_rows/" => response.body(Body::from("4")),
+                "/v1/table/timing/query/" => {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(request.body().unwrap().as_bytes().unwrap())
+                            .unwrap();
+                    assert_eq!(body["filter"], "value > 0");
+                    // The query returns as soon as the first batch is decoded.
+                    let first = stream::iter([Ok::<_, std::io::Error>(first.clone())]);
+                    let remaining = remaining.clone();
+                    let tail = stream::once(async move {
+                        tokio::time::sleep(delay).await;
+                        Ok(remaining)
+                    });
+                    response
+                        .header("content-type", "application/vnd.apache.arrow.stream")
+                        .body(Body::wrap_stream(first.chain(tail)))
+                }
+                path => panic!("unexpected request: {path}"),
+            }
+            .unwrap()
+        });
+
+        let (permutation, timings) = PermutationBuilder::new(table)
+            .with_filter("value > 0".into())
+            .with_split_strategy(
+                SplitStrategy::Random {
+                    seed: Some(1),
+                    sizes: SplitSizes::Counts(vec![2, 2]),
+                    clump_size: None,
+                },
+                None,
+            )
+            .build_with_timings()
+            .await
+            .unwrap();
+        assert_eq!(permutation.count_rows(None).await.unwrap(), 4);
+        assert!(timings.filter_and_read >= delay, "{timings:?}");
+        assert!(timings.shuffle < delay, "{timings:?}");
+        assert!(timings.split < delay, "{timings:?}");
+    }
+
     #[tokio::test]
     async fn test_permutation_records_base_version() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1042,21 +1182,14 @@ mod tests {
             arrow::compute::concat_batches(&schema, &batches).unwrap()
         };
 
-        let reference = read(
-            builder()
-                .build_with_sort_memory_limit(DEFAULT_MEMORY_LIMIT)
-                .await
-                .unwrap(),
-        )
-        .await;
+        let (reference, _) = builder()
+            .build_inner(DEFAULT_MEMORY_LIMIT, false)
+            .await
+            .unwrap();
+        let reference = read(reference).await;
         let memory_limit = 64 * 1024;
-        let bounded = read(
-            builder()
-                .build_with_sort_memory_limit(memory_limit)
-                .await
-                .unwrap(),
-        )
-        .await;
+        let (bounded, _) = builder().build_inner(memory_limit, false).await.unwrap();
+        let bounded = read(bounded).await;
         assert_eq!(bounded.num_rows(), 3000);
         assert_eq!(bounded, reference);
 
@@ -1065,7 +1198,7 @@ mod tests {
                 seed: Some(13),
                 clump_size: None,
             })
-            .build_with_sort_memory_limit(memory_limit)
+            .build_inner(memory_limit, false)
             .await
             .unwrap_err();
         assert!(
@@ -1392,11 +1525,11 @@ mod tests {
         let build_with_tiny_sort_budget = |strategy: SplitStrategy, shuffle: ShuffleStrategy| {
             let base = base.clone();
             async move {
-                let perm = PermutationBuilder::new(base)
+                let (perm, _) = PermutationBuilder::new(base)
                     .with_split_strategy(strategy, None)
                     .with_shuffle_strategy(shuffle)
                     .with_temp_dir(TemporaryDirectory::None)
-                    .build_with_sort_memory_limit(1)
+                    .build_inner(1, false)
                     .await
                     .unwrap();
                 read_permutation_columns(&perm).await
@@ -1684,7 +1817,7 @@ mod tests {
                 .with_split_strategy(strategy.clone(), None)
                 .with_shuffle_strategy(shuffle.clone())
                 .with_temp_dir(TemporaryDirectory::None)
-                .build_with_sort_memory_limit(1)
+                .build_inner(1, false)
                 .await
                 .expect_err(&format!(
                     "expected sort_by_column to fail with 1-byte budget for {name}"
@@ -1695,11 +1828,11 @@ mod tests {
                 "expected LANCEDB_PERM_BUILDER_MEMORY_LIMIT in error for {name}, got: {err}"
             );
 
-            let perm = PermutationBuilder::new(base.clone())
+            let (perm, _) = PermutationBuilder::new(base.clone())
                 .with_split_strategy(strategy, None)
                 .with_shuffle_strategy(shuffle)
                 .with_temp_dir(TemporaryDirectory::None)
-                .build_with_sort_memory_limit(DEFAULT_MEMORY_LIMIT)
+                .build_inner(DEFAULT_MEMORY_LIMIT, false)
                 .await
                 .unwrap_or_else(|e| {
                     panic!("expected default budget build to succeed for {name}: {e}")

@@ -358,21 +358,30 @@ class PermutationBuilder:
         self._persist_namespace_path = namespace_path
         return self
 
+    async def _wrap_table(self, inner_tbl) -> LanceTable:
+        if self._persist_connection is None:
+            return await LanceTable.from_inner(inner_tbl)
+        return await LanceTable.from_inner(
+            inner_tbl,
+            connection=self._persist_connection,
+            name=self._persist_table_name,
+            namespace_path=self._persist_namespace_path,
+        )
+
     def execute(self) -> LanceTable:
         """
         Execute the configuration and create the permutation table.
         """
 
         async def do_execute():
-            inner_tbl = await self._async.execute()
-            if self._persist_connection is None:
-                return await LanceTable.from_inner(inner_tbl)
-            return await LanceTable.from_inner(
-                inner_tbl,
-                connection=self._persist_connection,
-                name=self._persist_table_name,
-                namespace_path=self._persist_namespace_path,
-            )
+            return await self._wrap_table(await self._async.execute())
+
+        return LOOP.run(do_execute())
+
+    def _execute_with_timings(self) -> tuple[LanceTable, dict[str, float]]:
+        async def do_execute():
+            inner_tbl, timings = await self._async.execute_with_timings()
+            return await self._wrap_table(inner_tbl), timings
 
         return LOOP.run(do_execute())
 

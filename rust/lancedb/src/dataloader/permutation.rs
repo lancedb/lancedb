@@ -15,4 +15,5 @@ pub mod builder;
 pub mod reader;
 pub mod shuffle;
 pub mod split;
+mod timing;
 pub mod util;
