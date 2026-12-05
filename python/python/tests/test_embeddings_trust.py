@@ -321,8 +321,9 @@ def test_openai_azure_request_from_table_metadata(
             "OpenAI",
             partial(openai.OpenAI, api_key="test-openai-key", http_client=transport),
         )
+        unapproved = db.open_table("docs")
         with pytest.raises(UntrustedEmbeddingConfigError, match="allow_endpoint"):
-            db.open_table("docs").add([{"text": "hello"}])
+            unapproved.search("hello", vector_column_name="vector").limit(1).to_list()
         assert not requests
 
         get_registry().allow_endpoint(endpoint)
