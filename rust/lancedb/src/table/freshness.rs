@@ -2577,6 +2577,26 @@ pub async fn prepare_row_repair_publication(
     }
     state.invalidate_failure_rows(&outcomes);
     apply_row_repair(&mut state.row_state, &selected, filled, skipped)?;
+    for id in outcomes.keys() {
+        let Some(dirty) = state.row_state.get(id) else {
+            continue;
+        };
+        let fragment = dataset
+            .get_fragment(*id as usize)
+            .ok_or_else(|| invalid(format!("row repair fragment {id} disappeared")))?;
+        let physical_rows = u32::try_from(fragment.physical_rows().await?)
+            .map_err(|_| invalid(format!("row repair fragment {id} has too many rows")))?;
+        let mut live = RoaringBitmap::new();
+        live.insert_range(0..physical_rows);
+        if let Some(deleted) = fragment.get_deletion_vector().await? {
+            live -= RoaringBitmap::from(deleted.as_ref());
+        }
+        // AllExcept remains symbolic after marking its last live row clean.
+        // Remove that state so a fully repaired fragment can be certified.
+        if dirty.live_dirty_rows(&live).is_empty() {
+            state.row_state.remove(id);
+        }
+    }
     let signatures = repairs
         .iter()
         .map(|(id, repair)| (*id, repair.signature.clone()))
@@ -4438,6 +4458,46 @@ mod tests {
             field_meta(&reader, COLUMN, RECORDED_AT_VERSION_META_KEY),
             Some((before + 1).to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn prepared_row_repair_certifies_a_fragment_when_its_last_live_rows_are_filled() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut dataset = table(uri).await;
+        dataset.delete("id = 2").await.unwrap();
+        let definition = definition_version(EXPRESSION);
+        let first = RoaringBitmap::from_iter([0, 1]);
+        let mut tail = RoaringBitmap::new();
+        tail.insert_range(3..50);
+        for (rows, complete) in [(first, false), (tail, true)] {
+            let version = dataset.version().version;
+            let prepared = prepare_row_repair_publication(
+                &dataset,
+                COLUMN,
+                &definition,
+                &inputs(&dataset),
+                &RowRepairPublication {
+                    repairs: &BTreeMap::from([(0, repair(&dataset, 0, rows.clone()))]),
+                    filled: &BTreeMap::from([(0, rows)]),
+                    skipped: &BTreeMap::new(),
+                    failures: &FailureEvidence::default(),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(prepared.clean_fragments.contains(&0), complete);
+            dataset
+                .update_field_metadata()
+                .update(COLUMN, prepared.updates)
+                .unwrap()
+                .with_expected_latest_version(version)
+                .await
+                .unwrap();
+            let reader = Dataset::open(uri).await.unwrap();
+            assert_eq!(plan(&reader).await.needs_recompute(0), !complete);
+            assert!(plan(&reader).await.needs_recompute(1));
+        }
     }
 
     #[tokio::test]
