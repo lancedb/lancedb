@@ -5,6 +5,8 @@ import { Float, Float32 } from "../arrow";
 import { EmbeddingFunction } from "./embedding_function";
 import { registerBuiltIn } from "./registry";
 
+class NoValidTokensError extends Error {}
+
 export type XenovaTransformerOptions = {
   /** The wasm compatible model to use */
   model: string;
@@ -142,7 +144,7 @@ export class TransformersEmbeddingFunction extends EmbeddingFunction<
       if (
         !attentionMask.data.slice(offset, offset + tokenCount).some(Boolean)
       ) {
-        throw new Error(
+        throw new NoValidTokensError(
           `Transformers embedding input at index ${index} has no valid tokens`,
         );
       }
@@ -169,6 +171,12 @@ export class TransformersEmbeddingFunction extends EmbeddingFunction<
 
   async computeQueryEmbeddings(data: string): Promise<number[]> {
     return (await this.computeSourceEmbeddings([data]))[0];
+  }
+
+  protected override isRetryableError(error: unknown): boolean {
+    return (
+      !(error instanceof NoValidTokensError) && super.isRetryableError(error)
+    );
   }
 }
 

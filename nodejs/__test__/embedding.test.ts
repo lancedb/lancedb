@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import timers = require("node:timers/promises");
 import * as tmp from "tmp";
 
 import { connect } from "../lancedb";
@@ -696,5 +697,226 @@ describe("embedding functions", () => {
     expect(
       [...parsed.values()].map(({ vectorColumn }) => vectorColumn).sort(),
     ).toEqual(["vector_a", "vector_b"]);
+  });
+
+  describe("embedding retries", () => {
+    class RetryEmbeddingFunction extends EmbeddingFunction<string> {
+      ndims() {
+        return 2;
+      }
+      embeddingDataType(): Float {
+        return new Float32();
+      }
+      async computeSourceEmbeddings(data: string[]) {
+        return data.map((text) => (text === "first" ? [1, 0] : [0, 1]));
+      }
+      async computeQueryEmbeddings(_data: string) {
+        return [0, 1];
+      }
+    }
+
+    let source: jest.SpiedFunction<
+      RetryEmbeddingFunction["computeSourceEmbeddings"]
+    >;
+    let query: jest.SpiedFunction<
+      RetryEmbeddingFunction["computeQueryEmbeddings"]
+    >;
+    let wait: jest.SpiedFunction<typeof timers.setTimeout>;
+    const rateLimit = Object.assign(new Error("Rate limited"), { status: 429 });
+
+    beforeEach(() => {
+      register("retry-test")(RetryEmbeddingFunction);
+      source = jest.spyOn(
+        RetryEmbeddingFunction.prototype,
+        "computeSourceEmbeddings",
+      );
+      query = jest.spyOn(
+        RetryEmbeddingFunction.prototype,
+        "computeQueryEmbeddings",
+      );
+      wait = jest.spyOn(timers, "setTimeout").mockResolvedValue(undefined);
+      jest.spyOn(Math, "random").mockReturnValue(0.5);
+    });
+
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    it("retries source embeddings on create and add", async () => {
+      const db = await connect(tmpDir.name);
+      source.mockRejectedValueOnce(rateLimit);
+      const table = await db.createTable("test", [{ text: "first" }], {
+        embeddingFunction: {
+          function: new RetryEmbeddingFunction(),
+          sourceColumn: "text",
+        },
+      });
+      source.mockRejectedValueOnce(rateLimit);
+      await table.add([{ text: "second" }]);
+
+      const rows = await table.query().toArray();
+      expect(
+        Object.fromEntries(rows.map((row) => [row.text, [...row.vector]])),
+      ).toEqual({ first: [1, 0], second: [0, 1] });
+      expect(source.mock.calls).toEqual([
+        [["first"]],
+        [["first"]],
+        [["second"]],
+        [["second"]],
+      ]);
+      expect(wait.mock.calls).toEqual([[1500], [1500]]);
+    });
+
+    it.each(["auto", "vector"])(
+      "retries query embeddings on %s search",
+      async (queryType) => {
+        const db = await connect(tmpDir.name);
+        const table = await db.createTable(
+          "test",
+          [{ text: "first" }, { text: "second" }],
+          {
+            embeddingFunction: {
+              function: new RetryEmbeddingFunction(),
+              sourceColumn: "text",
+            },
+          },
+        );
+        query.mockRejectedValueOnce(rateLimit);
+
+        const rows = await table.search("second", queryType).limit(1).toArray();
+        expect(rows.map((row) => row.text)).toEqual(["second"]);
+        expect(query.mock.calls).toEqual([["second"], ["second"]]);
+        expect(wait.mock.calls).toEqual([[1500]]);
+      },
+    );
+
+    it("caps retry delays and rethrows the last provider error", async () => {
+      source
+        .mockRejectedValueOnce(new Error("Temporary connection error"))
+        .mockRejectedValue(rateLimit);
+      const func = new RetryEmbeddingFunction();
+
+      const result = await func
+        .computeSourceEmbeddingsWithRetry(["first"])
+        .catch((error: unknown) => error);
+      expect(source).toHaveBeenCalledTimes(8);
+      expect(wait.mock.calls.map(([delay]) => delay)).toEqual([
+        1500, 3000, 6000, 12000, 24000, 45000, 45000,
+      ]);
+      expect(result).toBe(rateLimit);
+    });
+
+    it.each([0, 2])(
+      "respects maxRetries = %i and rethrows the provider error",
+      async (maxRetries) => {
+        query.mockRejectedValue(rateLimit);
+        const func = new RetryEmbeddingFunction();
+        func.maxRetries = maxRetries;
+
+        await expect(
+          func.computeQueryEmbeddingsWithRetry("second"),
+        ).rejects.toBe(rateLimit);
+        expect(query).toHaveBeenCalledTimes(maxRetries + 1);
+        expect(wait).toHaveBeenCalledTimes(maxRetries);
+      },
+    );
+
+    it("keeps direct embedding calls single-attempt", async () => {
+      source.mockRejectedValue(rateLimit);
+      query.mockRejectedValue(rateLimit);
+      const func = new RetryEmbeddingFunction();
+
+      await expect(func.computeSourceEmbeddings(["first"])).rejects.toBe(
+        rateLimit,
+      );
+      await expect(func.computeQueryEmbeddings("second")).rejects.toBe(
+        rateLimit,
+      );
+      expect(source).toHaveBeenCalledTimes(1);
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(wait).not.toHaveBeenCalled();
+    });
+
+    it("rejects an unbounded retry count", async () => {
+      const func = new RetryEmbeddingFunction();
+      func.maxRetries = Number.POSITIVE_INFINITY;
+
+      await expect(
+        func.computeSourceEmbeddingsWithRetry(["first"]),
+      ).rejects.toThrow(RangeError);
+      expect(source).not.toHaveBeenCalled();
+      expect(wait).not.toHaveBeenCalled();
+    });
+
+    class AuthenticationError extends Error {}
+
+    it.each([
+      {
+        label: "an authentication error class",
+        error: new AuthenticationError("Unauthorized"),
+      },
+      {
+        label: "an authentication error name",
+        error: Object.assign(new Error("Unauthorized"), {
+          name: "AuthenticationError",
+        }),
+      },
+      ...[400, 404, 422].map((status) => ({
+        label: `HTTP ${status}`,
+        error: Object.assign(new Error("Invalid request"), { status }),
+      })),
+      {
+        label: "HTTP 401",
+        error: Object.assign(new Error("Unauthorized"), { status: 401 }),
+      },
+      {
+        label: "HTTP 403 statusCode",
+        error: Object.assign(new Error("Forbidden"), { statusCode: 403 }),
+      },
+      {
+        label: "HTTP 403 status_code",
+        error: Object.assign(new Error("Forbidden"), {
+          // biome-ignore lint/style/useNamingConvention: provider status field
+          status_code: 403,
+        }),
+      },
+    ])("fails immediately for $label", async ({ error }) => {
+      source.mockRejectedValue(error);
+      const func = new RetryEmbeddingFunction();
+
+      await expect(
+        func.computeSourceEmbeddingsWithRetry(["first"]),
+      ).rejects.toBe(error);
+      expect(source).toHaveBeenCalledTimes(1);
+      expect(wait).not.toHaveBeenCalled();
+    });
+
+    it.each([408, 409, 429, 503])("retries HTTP %i", async (status) => {
+      query.mockRejectedValueOnce(Object.assign(new Error(), { status }));
+      query.mockResolvedValueOnce([1, 2]);
+      const func = new RetryEmbeddingFunction();
+
+      await expect(
+        func.computeQueryEmbeddingsWithRetry("second"),
+      ).resolves.toEqual([1, 2]);
+      expect(wait).toHaveBeenCalledTimes(1);
+    });
+
+    it("lets a provider classify its own permanent errors", async () => {
+      class ProviderEmbeddingFunction extends RetryEmbeddingFunction {
+        protected override isRetryableError(error: unknown): boolean {
+          return error !== rateLimit && super.isRetryableError(error);
+        }
+      }
+      query.mockRejectedValue(rateLimit);
+
+      await expect(
+        new ProviderEmbeddingFunction().computeQueryEmbeddingsWithRetry(
+          "second",
+        ),
+      ).rejects.toBe(rateLimit);
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(wait).not.toHaveBeenCalled();
+    });
   });
 });

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import { setTimeout } from "node:timers/promises";
 import "reflect-metadata";
 import {
   DataType,
@@ -16,6 +17,34 @@ import {
 } from "../arrow";
 import { sanitizeType } from "../sanitize";
 import { getRegistry } from "./registry";
+
+const MAX_RETRY_DELAY_MS = 60_000;
+
+async function retryWithExponentialBackoff<R>(
+  fn: () => Promise<R>,
+  maxRetries: number,
+  isRetryable: (error: unknown) => boolean,
+): Promise<R> {
+  if (!Number.isSafeInteger(maxRetries) || maxRetries < 0) {
+    throw new RangeError("maxRetries must be a nonnegative safe integer");
+  }
+
+  let delayMs = 1_000;
+  for (let retries = 0; ; retries++) {
+    try {
+      return await fn();
+    } catch (error) {
+      if (retries >= maxRetries || !isRetryable(error)) {
+        throw error;
+      }
+
+      delayMs = Math.min(delayMs * 2, MAX_RETRY_DELAY_MS);
+      // Keep retries spread out even once the base delay reaches the cap.
+      const waitMs = delayMs * (0.5 + Math.random() / 2);
+      await setTimeout(waitMs);
+    }
+  }
+}
 
 /**
  * Options for a given embedding function
@@ -61,6 +90,22 @@ export abstract class EmbeddingFunction<
    */
   // biome-ignore lint/style/useNamingConvention: we want to keep the name as it is
   readonly TOptions!: M;
+
+  /**
+   * Maximum number of additional attempts for a failed embedding call.
+   * Must be a nonnegative safe integer. Defaults to 7. Set to 0 to disable
+   * retries. The delay between attempts is capped at 60 seconds.
+   *
+   * Set this in your subclass to apply the same limit when LanceDB
+   * reconstructs the embedding function from table metadata.
+   *
+   * @example
+   * ```ts
+   * // In your EmbeddingFunction subclass
+   * override maxRetries = 0;
+   * ```
+   */
+  maxRetries = 7;
 
   #config: Partial<M>;
 
@@ -237,6 +282,74 @@ export abstract class EmbeddingFunction<
   async computeQueryEmbeddings(data: T): Promise<Awaited<IntoVector>> {
     return this.computeSourceEmbeddings([data]).then(
       (embeddings) => embeddings[0],
+    );
+  }
+
+  /**
+   * Compute a query embedding with up to {@link maxRetries} retries.
+   * @example
+   * ```ts
+   * const vector = await func.computeQueryEmbeddingsWithRetry("hello");
+   * ```
+   */
+  async computeQueryEmbeddingsWithRetry(data: T): Promise<Awaited<IntoVector>> {
+    return retryWithExponentialBackoff(
+      () => this.computeQueryEmbeddings(data),
+      this.maxRetries,
+      (error) => this.isRetryableError(error),
+    );
+  }
+
+  /**
+   * Compute source embeddings with up to {@link maxRetries} retries.
+   * @example
+   * ```ts
+   * const vectors = await func.computeSourceEmbeddingsWithRetry(["hello", "world"]);
+   * ```
+   */
+  async computeSourceEmbeddingsWithRetry(
+    data: T[],
+  ): Promise<number[][] | Float32Array[] | Float64Array[]> {
+    return retryWithExponentialBackoff(
+      () => this.computeSourceEmbeddings(data),
+      this.maxRetries,
+      (error) => this.isRetryableError(error),
+    );
+  }
+
+  /**
+   * Whether an embedding failure should be retried. Authentication errors and
+   * HTTP 4xx errors are raised immediately, except for 408, 409 and 429.
+   * Override this method to handle provider-specific errors.
+   */
+  protected isRetryableError(error: unknown): boolean {
+    if (typeof error !== "object" || error === null) {
+      return true;
+    }
+    const providerError = error as Record<string, unknown>;
+    if (
+      providerError.name === "AuthenticationError" ||
+      providerError.constructor?.name === "AuthenticationError"
+    ) {
+      return false;
+    }
+    const statuses = [
+      providerError.status,
+      providerError.statusCode,
+      providerError.status_code,
+    ];
+    const status = statuses.find(
+      (value): value is number =>
+        typeof value === "number" &&
+        Number.isInteger(value) &&
+        value >= 100 &&
+        value <= 599,
+    );
+    return (
+      status === undefined ||
+      status < 400 ||
+      status >= 500 ||
+      [408, 409, 429].includes(status)
     );
   }
 }
