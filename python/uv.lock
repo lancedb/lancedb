@@ -1365,6 +1365,15 @@ wheels = [
 ]
 
 [[package]]
+name = "httpx-sse"
+version = "0.4.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/4c/60/8f4281fa9bbf3c8034fd54c0e7412e66edbab6bc74c4996bd616f8d0406e/httpx-sse-0.4.0.tar.gz", hash = "sha256:1e81a3a3070ce322add1d3529ed42eb5f70817f45ed6ec915ab753f961139721", size = 12624, upload-time = "2023-12-22T08:01:21.083Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/e1/9b/a181f281f65d776426002f330c31849b86b31fc9d848db62e16f03ff739f/httpx_sse-0.4.0-py3-none-any.whl", hash = "sha256:f329af6eae57eaa2bdfd962b42524764af68075ea87370a2de920af5341e318f", size = 7819, upload-time = "2023-12-22T08:01:19.89Z" },
+]
+
+[[package]]
 name = "huggingface-hub"
 version = "1.22.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1834,6 +1843,7 @@ embeddings = [
     { name = "sentence-transformers" },
     { name = "sentencepiece" },
     { name = "torch" },
+    { name = "twelvelabs" },
 ]
 otel = [
     { name = "opentelemetry-api" },
@@ -1929,6 +1939,7 @@ requires-dist = [
     { name = "torch", marker = "extra == 'siglip'" },
     { name = "tqdm", specifier = ">=4.27.0" },
     { name = "transformers", marker = "extra == 'siglip'", specifier = ">=4.41.0" },
+    { name = "twelvelabs", marker = "extra == 'embeddings'", specifier = ">=1.2.8" },
 ]
 provides-extras = ["azure", "clip", "dev", "docs", "embeddings", "otel", "pylance", "siglip", "tests"]
 
@@ -4848,6 +4859,22 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/df/3d/9e7eee57b37c80cec63322c0231bb6da3cfe535a91d7a4d64896fcb89357/triton-3.6.0-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:a17a5d5985f0ac494ed8a8e54568f092f7057ef60e1b0fa09d3fd1512064e803", size = 188273063, upload-time = "2026-01-20T16:01:07.278Z" },
     { url = "https://files.pythonhosted.org/packages/48/db/56ee649cab5eaff4757541325aca81f52d02d4a7cd3506776cad2451e060/triton-3.6.0-cp314-cp314t-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:0b3a97e8ed304dfa9bd23bb41ca04cdf6b2e617d5e782a8653d616037a5d537d", size = 176274804, upload-time = "2026-01-20T16:16:31.528Z" },
     { url = "https://files.pythonhosted.org/packages/f6/56/6113c23ff46c00aae423333eb58b3e60bdfe9179d542781955a5e1514cb3/triton-3.6.0-cp314-cp314t-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:46bd1c1af4b6704e554cad2eeb3b0a6513a980d470ccfa63189737340c7746a7", size = 188397994, upload-time = "2026-01-20T16:01:14.236Z" },
+]
+
+[[package]]
+name = "twelvelabs"
+version = "1.3.8"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "httpx" },
+    { name = "httpx-sse" },
+    { name = "pydantic" },
+    { name = "pydantic-core" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/b6/ce/a0e4542d72a896d69244c8cc7aabc8be4da6433be90c5340b9e495b5bd32/twelvelabs-1.3.8.tar.gz", hash = "sha256:a2a86e2b4813bea96f36583db7f04f196ecc015711f857a978c4f0ca69630915", size = 286213, upload-time = "2026-11-05T11:58:43.392Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/e8/f1/12c9db9271777a77cd6273d5f9215677a2de254c7f99efced458c3f91877/twelvelabs-1.3.8-py3-none-any.whl", hash = "sha256:cd3f488aa37b4cf5440ea9fad5b2077d16e9e298f1f15124ebc9e21fc31261fd", size = 610398, upload-time = "2026-11-05T11:58:41.938Z" },
 ]
 
 [[package]]
