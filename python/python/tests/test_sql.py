@@ -222,11 +222,21 @@ def test_execute_query_async_rejects_invalid_namespace_components(
 
 def test_positional_parameters_keep_their_types():
     vector = np.array([0.1, 0.2, 0.3], dtype=np.float32)
+    dictionary_type = pa.dictionary(pa.int8(), pa.string())
+    dictionary_value = pa.array(["a"], type=dictionary_type)[0]
     batch = to_parameter_batch(
-        [42, 1.5, "a", np.float32(0.25), vector, pa.scalar(7, pa.int16())]
+        [
+            42,
+            1.5,
+            "a",
+            np.float32(0.25),
+            vector,
+            pa.scalar(7, pa.int16()),
+            dictionary_value,
+        ]
     )
     assert batch.num_rows == 1
-    assert batch.schema.names == ["1", "2", "3", "4", "5", "6"]
+    assert batch.schema.names == ["1", "2", "3", "4", "5", "6", "7"]
     assert batch.schema.types == [
         pa.int64(),
         pa.float64(),
@@ -234,7 +244,9 @@ def test_positional_parameters_keep_their_types():
         pa.float32(),
         pa.list_(pa.float32(), 3),
         pa.int16(),
+        dictionary_type,
     ]
+    assert batch.column(6)[0].equals(dictionary_value)
     sent = batch.column(4).flatten().to_numpy()
     assert sent.dtype == np.float32
     assert sent.tobytes() == vector.tobytes()
@@ -277,7 +289,130 @@ async def test_async_execute_query_sends_parameters_as_a_batch():
     assert unparameterized is None
 
 
-def test_parameters_reach_the_server_as_the_values_that_were_sent():
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw", [1001, 86399999999999, 1000, None])
+@pytest.mark.parametrize("named", [False, True])
+async def test_async_query_preserves_arrow_scalar_values(raw, named):
+    value = pa.scalar(raw, pa.time64("ns"))
+    native = FakeNativeConnection()
+    connection = AsyncConnection(native)
+    await connection.execute_query_async(
+        "SELECT $time" if named else "SELECT $1",
+        parameters={"time": value} if named else [value],
+    )
+    (sent,) = native.parameters
+    assert sent.schema.types == [value.type]
+    assert sent.column(0).cast(pa.int64()).to_pylist() == [raw]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("named", [False, True])
+@pytest.mark.parametrize(
+    "value",
+    [
+        pa.scalar(None, pa.list_(pa.float32(), 2)),
+        pa.scalar(None, pa.list_(pa.int64())),
+        pa.scalar(None, pa.map_(pa.string(), pa.int64())),
+        pa.scalar([[1, None], None], pa.list_(pa.list_(pa.int64()))),
+    ],
+    ids=["null-vector", "null-list", "null-map", "nested-null-list"],
+)
+async def test_async_query_preserves_arrow_scalars_with_nulls(value, named):
+    native = FakeNativeConnection()
+    connection = AsyncConnection(native)
+    await connection.execute_query_async(
+        "SELECT $value" if named else "SELECT $1",
+        parameters={"value": value} if named else [value],
+    )
+    (sent,) = native.parameters
+    assert sent.num_rows == 1
+    assert sent.schema.names == ["value" if named else "1"]
+    assert sent.column(0).type == value.type
+    assert sent.column(0)[0].equals(value)
+
+
+class SqlParameterExtensionType(pa.ExtensionType):
+    def __init__(self, storage_type):
+        super().__init__(storage_type, "lancedb.test.sql_parameter")
+
+    def __arrow_ext_serialize__(self):
+        return b""
+
+    @classmethod
+    def __arrow_ext_deserialize__(cls, storage_type, serialized):
+        return cls(storage_type)
+
+
+@pytest.mark.parametrize(
+    "wrap_type",
+    [
+        pytest.param(SqlParameterExtensionType, id="extension-storage"),
+        pytest.param(
+            lambda child: SqlParameterExtensionType(
+                pa.struct([("value", pa.list_(child))])
+            ),
+            id="extension-storage-fields",
+        ),
+        pytest.param(lambda child: pa.struct([("value", child)]), id="struct"),
+        pytest.param(lambda child: pa.list_(child, 2), id="fixed-size-list"),
+        pytest.param(lambda child: pa.map_(pa.string(), child), id="map"),
+        pytest.param(lambda child: pa.dictionary(pa.int8(), child), id="dictionary"),
+        pytest.param(
+            lambda child: pa.dense_union(
+                [pa.field("id", pa.int16()), pa.field("value", child)]
+            ),
+            id="union",
+        ),
+        pytest.param(
+            lambda child: pa.run_end_encoded(pa.int16(), child), id="run-end-encoded"
+        ),
+    ],
+)
+@pytest.mark.parametrize("named", [False, True], ids=["positional", "named"])
+def test_execute_query_rejects_nested_extension_scalar_types(
+    wrap_type, named, monkeypatch
+):
+    from unittest.mock import Mock
+
+    parameter_type = wrap_type(pa.fixed_shape_tensor(pa.float32(), [2]))
+    scalar_class = (
+        pa.ExtensionScalar
+        if isinstance(parameter_type, pa.BaseExtensionType)
+        else pa.Scalar
+    )
+    # A type-only stand-in keeps the test out of native scalar conversion.
+    parameter = Mock(spec=scalar_class, type=parameter_type, is_valid=False)
+
+    def unexpected_array_construction(*args, **kwargs):
+        pytest.fail("reject unsupported scalar types before constructing an array")
+
+    monkeypatch.setattr(pa, "repeat", unexpected_array_construction)
+    monkeypatch.setattr(pa, "nulls", unexpected_array_construction)
+    monkeypatch.setattr(pa, "array", unexpected_array_construction)
+    with pytest.raises(
+        pa.ArrowNotImplementedError, match="nested Arrow extension types"
+    ):
+        remote_connection().execute_query(
+            "SELECT $value" if named else "SELECT $1",
+            parameters={"value": parameter} if named else [parameter],
+        )
+
+
+@pytest.fixture
+def struct_parameter_type():
+    storage_type = pa.struct([("time", pa.time64("ns")), ("id", pa.int16())])
+    extension_type = SqlParameterExtensionType(storage_type)
+    pa.register_extension_type(extension_type)
+    try:
+        yield extension_type
+    finally:
+        pa.unregister_extension_type(extension_type.extension_name)
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_parameters_reach_the_server_as_the_values_that_were_sent(
+    named, struct_parameter_type
+):
     """A round trip through the bindings against a Flight server that answers
     each exchange with the parameter row it received."""
     flight = pytest.importorskip("pyarrow.flight")
@@ -297,6 +432,27 @@ def test_parameters_reach_the_server_as_the_values_that_were_sent():
             writer.close()
 
     vector = np.array([0.1, 1e-45, -0.0], dtype=np.float32)
+    tensor_type = pa.fixed_shape_tensor(pa.float32(), [2])
+    tensors = pa.ExtensionArray.from_storage(
+        tensor_type, pa.array([[0.5, 1.25], None], type=tensor_type.storage_type)
+    )
+    struct_storage = pa.array(
+        [{"time": 1001, "id": 7}, None], type=struct_parameter_type.storage_type
+    )
+    structs = pa.ExtensionArray.from_storage(struct_parameter_type, struct_storage)
+    parameters = {
+        "vector": vector,
+        "k": 10,
+        "time": pa.scalar(1001, pa.time64("ns")),
+        "null_vector": pa.scalar(None, pa.list_(pa.float32(), 2)),
+        "null_list": pa.scalar(None, pa.list_(pa.int64())),
+        "null_map": pa.scalar(None, pa.map_(pa.string(), pa.int64())),
+        "nested_list": pa.scalar([[1, None], None], pa.list_(pa.list_(pa.int64()))),
+        "tensor": tensors[0],
+        "null_tensor": tensors[1],
+        "struct_extension": structs[0],
+        "null_struct_extension": structs[1],
+    }
     with EchoServer() as server:
         db = lancedb.connect(
             "db://analytics",
@@ -305,16 +461,43 @@ def test_parameters_reach_the_server_as_the_values_that_were_sent():
             sql_host_override=f"grpc://127.0.0.1:{server.port}",
         )
         echoed = db.execute_query(
-            "SELECT echo", parameters={"vector": vector, "k": 10}
+            "SELECT echo",
+            parameters=parameters if named else list(parameters.values()),
         ).read_all()
         (command,) = server.commands
 
     assert b"CommandStatementQuery" in command
     assert b"SELECT echo" in command
+    assert echoed.schema.names == (
+        list(parameters) if named else [str(i + 1) for i in range(len(parameters))]
+    )
+    echoed = echoed.rename_columns(list(parameters))
     assert echoed.schema.field("vector").type == pa.list_(pa.float32(), 3)
     received = echoed.column("vector").combine_chunks().flatten().to_numpy()
     assert received.view(np.uint32).tolist() == vector.view(np.uint32).tolist()
     assert echoed.column("k").to_pylist() == [10]
+    assert echoed.schema.field("time").type == pa.time64("ns")
+    assert echoed.column("time").cast(pa.int64()).to_pylist() == [1001]
+    for name in (
+        "null_vector",
+        "null_list",
+        "null_map",
+        "nested_list",
+        "tensor",
+        "null_tensor",
+    ):
+        value = parameters[name]
+        assert echoed.schema.field(name).type == value.type
+        assert echoed.column(name)[0].equals(value)
+
+    for row, name in enumerate(("struct_extension", "null_struct_extension")):
+        extension = echoed.column(name).combine_chunks()
+        assert extension.type == struct_parameter_type
+        assert extension[0].is_valid == (row == 0)
+        storage = extension.storage
+        assert storage.field("time").type == pa.time64("ns")
+        assert storage.field("id").type == pa.int16()
+        assert storage.equals(struct_storage.slice(row, 1))
 
 
 @pytest.mark.asyncio
