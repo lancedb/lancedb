@@ -85,6 +85,10 @@ set the maximum number of results. The search also returns a ranking value:
 These values have different meanings. Do not compare a vector distance directly
 with a full-text score or treat a reranker score as a probability.
 
+Use column projection to return only the fields your application needs. See
+[Select columns](/sql/dql/select#projection) for Python, TypeScript, and Rust
+examples, including how to retain ranking values such as `_distance` and `_score`.
+
 ## Add filters and reranking {#performance}
 
 [Filters](/search/filtering) restrict which rows qualify, such as documents
