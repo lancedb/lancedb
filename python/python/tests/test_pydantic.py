@@ -2,9 +2,11 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import json
+import uuid
 from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
 from enum import Enum
-from typing import Dict, List, Literal, Optional, Tuple
+from typing import Annotated, Dict, List, Literal, Optional, Tuple
 
 import pyarrow as pa
 import pydantic
@@ -1895,3 +1897,107 @@ def test_tz_aware_time_is_rejected_before_write(mem_db, container):
     with pytest.raises(ValueError, match="timezone-naive wall-clock.*tzinfo"):
         mem_db.create_table(table_name, data=[row])
     assert table_name not in mem_db.table_names()
+
+
+def test_decimal_and_uuid_types():
+    class Nested(LanceModel):
+        ref: uuid.UUID
+
+    class TestModel(LanceModel):
+        id: uuid.UUID
+        price: Annotated[Decimal, Field(max_digits=10, decimal_places=2)]
+        tax: Optional[Annotated[Decimal, Field(max_digits=50, decimal_places=4)]]
+        ids: List[uuid.UUID]
+        nested: Nested
+
+    schema = pydantic_to_schema(TestModel)
+    assert schema.field("id").type == pa.utf8()
+    assert schema.field("price").type == pa.decimal128(10, 2)
+    assert schema.field("tax").type == pa.decimal256(50, 4)
+    assert schema.field("tax").nullable
+    assert schema.field("ids").type == pa.list_(pa.utf8())
+    assert schema.field("nested").type == pa.struct([pa.field("ref", pa.utf8(), False)])
+
+
+@pytest.mark.skipif(
+    Version(pydantic.VERSION) < Version("2.8"),
+    reason="Pydantic < 2.8 rejects max_digits on Annotated[Optional[Decimal], ...]",
+)
+def test_decimal_constraints_outside_optional():
+    class TestModel(LanceModel):
+        price: Annotated[Optional[Decimal], Field(max_digits=10, decimal_places=2)]
+
+    field = pydantic_to_schema(TestModel).field("price")
+    assert field.type == pa.decimal128(10, 2)
+    assert field.nullable
+
+
+def test_optional_decimal_without_constraints_raises_type_error():
+    class TestModel(LanceModel):
+        price: Optional[Decimal]
+
+    with pytest.raises(TypeError, match="Set both max_digits and decimal_places"):
+        pydantic_to_schema(TestModel)
+
+
+@pytest.mark.parametrize(
+    "annotation, message",
+    [
+        (Decimal, "Set both max_digits and decimal_places"),
+        (
+            Annotated[Decimal, Field(max_digits=10)],
+            "Set both max_digits and decimal_places",
+        ),
+        (
+            Annotated[Decimal, Field(max_digits=80, decimal_places=2)],
+            "at most 76 digits",
+        ),
+    ],
+)
+def test_decimal_without_usable_constraints_raises_type_error(annotation, message):
+    class TestModel(LanceModel):
+        value: annotation
+
+    with pytest.raises(TypeError, match=message):
+        pydantic_to_schema(TestModel)
+
+
+def test_decimal_and_uuid_round_trip(mem_db):
+    class Nested(LanceModel):
+        ref: uuid.UUID
+
+    class TestModel(LanceModel):
+        id: uuid.UUID
+        price: Annotated[Decimal, Field(max_digits=10, decimal_places=2)]
+        tax: Optional[Annotated[Decimal, Field(max_digits=50, decimal_places=4)]] = None
+        ids: List[uuid.UUID]
+        nested: Nested
+        by_name: Dict[str, uuid.UUID]
+        vector: Vector(2)
+
+    first = uuid.uuid4()
+    second = uuid.uuid4()
+    rows = [
+        TestModel(
+            id=first,
+            price=Decimal("12.34"),
+            tax=Decimal("1.2345"),
+            ids=[first, second],
+            nested=Nested(ref=second),
+            by_name={"a": first},
+            vector=[1.0, 2.0],
+        ),
+        TestModel(
+            id=second,
+            price=Decimal("0.05"),
+            ids=[],
+            nested=Nested(ref=first),
+            by_name={},
+            vector=[3.0, 4.0],
+        ),
+    ]
+    tbl = mem_db.create_table("test", schema=TestModel)
+    tbl.add(rows)
+
+    assert tbl.search().to_pydantic(TestModel) == rows
+    assert tbl.search().where(f"id = '{second}'").to_pydantic(TestModel) == [rows[1]]

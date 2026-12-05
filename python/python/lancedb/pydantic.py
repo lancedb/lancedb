@@ -5,15 +5,19 @@
 
 from __future__ import annotations
 
+import copy
 import inspect
 import sys
 import types
+import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 from enum import Enum
 from typing import (
     TYPE_CHECKING,
+    Annotated,
     Any,
     List,
     Literal,
@@ -228,6 +232,34 @@ def MultiVector(
     return MultiVectorList
 
 
+def _decimal_arrow_type(py_type: Any, field: FieldInfo) -> pa.DataType:
+    """Convert a ``Decimal`` field to the Arrow decimal type of its constraints.
+
+    The precision and scale come from ``Field(max_digits=..., decimal_places=...)``,
+    since a bare ``Decimal`` has neither.
+    """
+    max_digits = None
+    decimal_places = None
+    for meta in field.metadata:
+        max_digits = getattr(meta, "max_digits", max_digits)
+        decimal_places = getattr(meta, "decimal_places", decimal_places)
+    if max_digits is None or decimal_places is None:
+        raise TypeError(
+            "Converting Pydantic type to Arrow Type: unsupported type "
+            f"{py_type}. Set both max_digits and decimal_places, e.g. "
+            "Annotated[Decimal, Field(max_digits=10, decimal_places=2)]."
+        )
+    if max_digits <= 38:
+        return pa.decimal128(max_digits, decimal_places)
+    if max_digits <= 76:
+        return pa.decimal256(max_digits, decimal_places)
+    raise TypeError(
+        "Converting Pydantic type to Arrow Type: unsupported type "
+        f"{py_type}. Arrow decimals hold at most 76 digits, "
+        f"got max_digits={max_digits}."
+    )
+
+
 def _py_type_to_arrow_type(py_type: Type[Any], field: FieldInfo) -> pa.DataType:
     """Convert a field with native Python type to Arrow data type.
 
@@ -267,6 +299,12 @@ def _py_type_to_arrow_type(py_type: Type[Any], field: FieldInfo) -> pa.DataType:
         return pa.time64("us")
     elif py_type is timedelta:
         return pa.duration("us")
+    elif py_type is Decimal:
+        return _decimal_arrow_type(py_type, field)
+    elif py_type is uuid.UUID:
+        # Stored as its canonical string: pyarrow cannot yet convert a UUID nested in
+        # a list, a struct or a map to the Arrow uuid extension type.
+        return pa.utf8()
     elif get_origin(py_type) is Literal:
         # Store a Literal as the type of its values, e.g. Literal["a", "b"] as utf8.
         # A None value makes the field nullable and has no type of its own.
@@ -341,6 +379,23 @@ def _pydantic_type_to_arrow_type(tp: Any, field: FieldInfo) -> pa.DataType:
             return issubclass(candidate, base)
         except TypeError:
             return False
+
+    if get_origin(tp) is Annotated:
+        # Pydantic keeps Annotated on a constrained type nested in an Optional or a
+        # container, e.g. Optional[Annotated[Decimal, Field(max_digits=10, ...)]].
+        # Its constraints, which a Decimal needs for its precision and scale, are
+        # not on the field then, so add them to it.
+        inner, *annotations = get_args(tp)
+        constraints = []
+        for annotation in annotations:
+            constraints.extend(getattr(annotation, "metadata", [annotation]))
+        if constraints:
+            field = copy.copy(field)
+            field.metadata = [*field.metadata, *constraints]
+        unwrapped = _unwrap_optional_annotation(inner)
+        return _pydantic_type_to_arrow_type(
+            inner if unwrapped is None else unwrapped, field
+        )
 
     if inspect.isclass(tp):
         if _safe_issubclass(tp, pydantic.BaseModel):
@@ -654,6 +709,8 @@ def _model_value_to_arrow_compatible(value: Any) -> Any:
     # which is what the Arrow type of the field is derived from.
     if isinstance(value, Enum):
         value = value.value
+    if isinstance(value, uuid.UUID):
+        return str(value)
     if isinstance(value, time):
         if value.tzinfo is not None:
             raise ValueError(
