@@ -1906,7 +1906,7 @@ def test_decimal_and_uuid_types():
     class TestModel(LanceModel):
         id: uuid.UUID
         price: Annotated[Decimal, Field(max_digits=10, decimal_places=2)]
-        tax: Annotated[Optional[Decimal], Field(max_digits=50, decimal_places=4)]
+        tax: Optional[Annotated[Decimal, Field(max_digits=50, decimal_places=4)]]
         ids: List[uuid.UUID]
         nested: Nested
 
@@ -1917,6 +1917,27 @@ def test_decimal_and_uuid_types():
     assert schema.field("tax").nullable
     assert schema.field("ids").type == pa.list_(pa.utf8())
     assert schema.field("nested").type == pa.struct([pa.field("ref", pa.utf8(), False)])
+
+
+@pytest.mark.skipif(
+    Version(pydantic.VERSION) < Version("2.8"),
+    reason="Pydantic < 2.8 rejects max_digits on Annotated[Optional[Decimal], ...]",
+)
+def test_decimal_constraints_outside_optional():
+    class TestModel(LanceModel):
+        price: Annotated[Optional[Decimal], Field(max_digits=10, decimal_places=2)]
+
+    field = pydantic_to_schema(TestModel).field("price")
+    assert field.type == pa.decimal128(10, 2)
+    assert field.nullable
+
+
+def test_optional_decimal_without_constraints_raises_type_error():
+    class TestModel(LanceModel):
+        price: Optional[Decimal]
+
+    with pytest.raises(TypeError, match="Set both max_digits and decimal_places"):
+        pydantic_to_schema(TestModel)
 
 
 @pytest.mark.parametrize(
@@ -1948,7 +1969,7 @@ def test_decimal_and_uuid_round_trip(mem_db):
     class TestModel(LanceModel):
         id: uuid.UUID
         price: Annotated[Decimal, Field(max_digits=10, decimal_places=2)]
-        tax: Annotated[Optional[Decimal], Field(max_digits=50, decimal_places=4)] = None
+        tax: Optional[Annotated[Decimal, Field(max_digits=50, decimal_places=4)]] = None
         ids: List[uuid.UUID]
         nested: Nested
         by_name: Dict[str, uuid.UUID]

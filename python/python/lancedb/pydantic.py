@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import copy
 import inspect
 import sys
 import types
@@ -16,6 +17,7 @@ from decimal import Decimal
 from enum import Enum
 from typing import (
     TYPE_CHECKING,
+    Annotated,
     Any,
     List,
     Literal,
@@ -377,6 +379,23 @@ def _pydantic_type_to_arrow_type(tp: Any, field: FieldInfo) -> pa.DataType:
             return issubclass(candidate, base)
         except TypeError:
             return False
+
+    if get_origin(tp) is Annotated:
+        # Pydantic keeps Annotated on a constrained type nested in an Optional or a
+        # container, e.g. Optional[Annotated[Decimal, Field(max_digits=10, ...)]].
+        # Its constraints, which a Decimal needs for its precision and scale, are
+        # not on the field then, so add them to it.
+        inner, *annotations = get_args(tp)
+        constraints = []
+        for annotation in annotations:
+            constraints.extend(getattr(annotation, "metadata", [annotation]))
+        if constraints:
+            field = copy.copy(field)
+            field.metadata = [*field.metadata, *constraints]
+        unwrapped = _unwrap_optional_annotation(inner)
+        return _pydantic_type_to_arrow_type(
+            inner if unwrapped is None else unwrapped, field
+        )
 
     if inspect.isclass(tp):
         if _safe_issubclass(tp, pydantic.BaseModel):
