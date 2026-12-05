@@ -277,6 +277,16 @@ def _py_type_to_arrow_type(py_type: Type[Any], field: FieldInfo) -> pa.DataType:
                 f"{py_type}. All values of a Literal must have the same type."
             )
         return _pydantic_type_to_arrow_type(value_types.pop(), field)
+    elif getattr(py_type, "__origin__", None) in (set, frozenset):
+        # Stored as a list of its elements.
+        args = getattr(py_type, "__args__", None)
+        if not args:
+            raise TypeError(
+                "Converting Pydantic type to Arrow Type: unsupported type "
+                f"{py_type}. Specify the element type, e.g. set[int] instead "
+                "of a bare set."
+            )
+        return _pydantic_list_child_to_arrow(args[0], field)
     elif getattr(py_type, "__origin__", None) in (list, tuple):
         # A bare, unparameterised ``typing.List`` / ``typing.Tuple`` matches this
         # branch (its ``__origin__`` is ``list`` / ``tuple``) but has no
@@ -654,6 +664,13 @@ def _model_value_to_arrow_compatible(value: Any) -> Any:
     # which is what the Arrow type of the field is derived from.
     if isinstance(value, Enum):
         value = value.value
+    if isinstance(value, (set, frozenset)):
+        # A set is written as a list. Sort it when the elements allow, so that the
+        # stored order does not depend on hashing.
+        try:
+            value = sorted(value)
+        except TypeError:
+            value = list(value)
     if isinstance(value, time):
         if value.tzinfo is not None:
             raise ValueError(

@@ -4,7 +4,7 @@
 import json
 from datetime import date, datetime, time, timedelta, timezone
 from enum import Enum
-from typing import Dict, List, Literal, Optional, Tuple
+from typing import Dict, FrozenSet, List, Literal, Optional, Set, Tuple
 
 import pyarrow as pa
 import pydantic
@@ -1895,3 +1895,69 @@ def test_tz_aware_time_is_rejected_before_write(mem_db, container):
     with pytest.raises(ValueError, match="timezone-naive wall-clock.*tzinfo"):
         mem_db.create_table(table_name, data=[row])
     assert table_name not in mem_db.table_names()
+
+
+def test_set_and_frozenset_types():
+    class TestModel(LanceModel):
+        ids: set[int]
+        names: FrozenSet[str]
+        optional_ids: Optional[Set[int]]
+        nullable_items: Set[Optional[int]]
+        groups: List[frozenset[int]]
+        days: set[date]
+
+    class Concrete(LanceModel):
+        ids: List[int]
+        names: List[str]
+        optional_ids: Optional[List[int]]
+        nullable_items: List[Optional[int]]
+        groups: List[List[int]]
+        days: List[date]
+
+    assert pydantic_to_schema(TestModel) == pydantic_to_schema(Concrete)
+
+
+def test_set_and_frozenset_round_trip(mem_db):
+    class Nested(LanceModel):
+        tags: Set[str]
+
+    class TestModel(LanceModel):
+        ids: set[int]
+        names: FrozenSet[str]
+        nullable_items: Set[Optional[int]]
+        groups: List[frozenset[int]]
+        nested: Nested
+        vector: Vector(2)
+
+    rows = [
+        TestModel(
+            ids={3, 1, 2},
+            names=frozenset({"x", "a"}),
+            nullable_items={None, 1},
+            groups=[frozenset({1}), frozenset({2, 3})],
+            nested=Nested(tags={"p", "q"}),
+            vector=[1.0, 2.0],
+        ),
+        TestModel(
+            ids=set(),
+            names=frozenset(),
+            nullable_items=set(),
+            groups=[],
+            nested=Nested(tags=set()),
+            vector=[3.0, 4.0],
+        ),
+    ]
+    tbl = mem_db.create_table("test", schema=TestModel)
+    tbl.add(rows)
+
+    assert tbl.search().to_pydantic(TestModel) == rows
+    # Elements that can be ordered are stored in order, not in hash order.
+    assert tbl.to_arrow().column("ids").to_pylist()[0] == [1, 2, 3]
+
+
+def test_bare_set_raises_type_error():
+    class TestModel(LanceModel):
+        value: Set
+
+    with pytest.raises(TypeError, match="Specify the element type"):
+        pydantic_to_schema(TestModel)
