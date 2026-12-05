@@ -1943,3 +1943,30 @@ def test_bare_abstract_collection_raises_type_error(annotation):
 
     with pytest.raises(TypeError, match="Specify the"):
         pydantic_to_schema(TestModel)
+
+
+@pytest.mark.parametrize("annotation", [Sequence[float], Optional[Sequence[float]]])
+def test_embedding_sequence(annotation):
+    embedding = MockTextEmbeddingFunction.create()
+
+    class Row(LanceModel):
+        text: str = embedding.SourceField()
+        vector: annotation = embedding.VectorField()
+
+    field = pydantic_to_schema(Row).field("vector")
+    assert field.type == pa.list_(pa.float32(), embedding.ndims())
+    assert field.nullable
+    assert Row.parse_embedding_functions()[0].vector_column == "vector"
+
+
+def test_embedding_sequence_round_trip(mem_db):
+    embedding = MockTextEmbeddingFunction.create()
+
+    class Row(LanceModel):
+        text: str = embedding.SourceField()
+        vector: Sequence[float] = embedding.VectorField()
+
+    tbl = mem_db.create_table("test", schema=Row)
+    tbl.add([{"text": "hello"}])
+
+    assert len(tbl.to_arrow().column("vector")[0]) == embedding.ndims()

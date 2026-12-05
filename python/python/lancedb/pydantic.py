@@ -457,7 +457,7 @@ def _is_embedding_vector_annotation(field: FieldInfo) -> bool:
 
     origin = getattr(annotation, "__origin__", None)
     args = getattr(annotation, "__args__", ())
-    return origin is list and args == (float,)
+    return origin in (list, Sequence) and args == (float,)
 
 
 def is_nullable(field: FieldInfo) -> bool:
