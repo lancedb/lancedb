@@ -29,7 +29,7 @@ use lancedb::blob::{BlobDescriptor, BlobFile, BlobRangeRequest};
 use lancedb::connection::LanceFileVersion;
 use lancedb::index::scalar::FtsIndexBuilder;
 use lancedb::table::{
-    AddDataMode, ColumnAlteration, CompactionMode, CompactionOptions, DeltaRef, Duration,
+    AddDataMode, BatchUDF, ColumnAlteration, CompactionMode, CompactionOptions, DeltaRef, Duration,
     FieldMetadataUpdate, FtsToken as LanceDbFtsToken, FunctionRefreshPlanningConfig,
     FunctionRefreshPodResources, IndexRemapMode, NewColumnTransform, Ref, RefreshColumnOptions,
     StagedWrite as LanceDbStagedWrite, Table as LanceDbTable, TableDelta as LanceDbTableDelta,
@@ -2835,6 +2835,52 @@ impl Table {
             let result = inner
                 .add_columns()
                 .transform(NewColumnTransform::Reader(Box::new(reader)))
+                .execute()
+                .await
+                .infer_error()?;
+            Ok(AddColumnsResult::from(result))
+        })
+    }
+
+    /// Add the columns of `output_schema`, computed by calling `udf` on each
+    /// batch of `read_columns`, and derive metadata from the backfill snapshot.
+    pub fn add_columns_with_udf<'a>(
+        self_: PyRef<'a, Self>,
+        output_schema: PyArrowType<Schema>,
+        udf: Py<PyAny>,
+        read_columns: Vec<String>,
+        update_metadata: Py<PyAny>,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let mapper = move |batch: &arrow::record_batch::RecordBatch| {
+            Python::attach(|py| {
+                let output = udf.bind(py).call1((batch.to_pyarrow(py)?,))?;
+                arrow::record_batch::RecordBatch::from_pyarrow_bound(&output)
+            })
+            // Keep the Python exception so the caller gets its type and traceback.
+            .map_err(|err| lance_core::Error::external(Box::new(err)))
+        };
+        let udf = BatchUDF {
+            mapper: Box::new(mapper),
+            output_schema: Arc::new(output_schema.0),
+            result_checkpoint: None,
+        };
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let result = inner
+                .add_columns()
+                .transform(NewColumnTransform::BatchUDF(udf))
+                .read_columns(read_columns)
+                .schema_metadata(move |schema| {
+                    Python::attach(|py| {
+                        update_metadata
+                            .bind(py)
+                            .call1((schema.to_pyarrow(py)?,))?
+                            .extract()
+                    })
+                    .map_err(|err| lancedb::Error::External {
+                        source: Box::new(err),
+                    })
+                })
                 .execute()
                 .await
                 .infer_error()?;

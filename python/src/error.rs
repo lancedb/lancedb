@@ -249,6 +249,10 @@ impl<T> PythonErrorExt<T> for std::result::Result<T, LanceError> {
                         .getattr(intern!(py, "JobNotFoundError"))?;
                     Err(PyErr::from_value(cls.call1((err.to_string(),))?))
                 }),
+                // An exception raised by Python code that Rust called back into.
+                LanceError::External { source } if source.is::<PyErr>() => {
+                    Python::attach(|py| Err(source.downcast_ref::<PyErr>().unwrap().clone_ref(py)))
+                }
                 _ => self.runtime_error(),
             },
         }
