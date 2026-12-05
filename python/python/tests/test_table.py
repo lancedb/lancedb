@@ -17,7 +17,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, localcontext
 from time import sleep
 from types import MappingProxyType
-from typing import Any, List
+from typing import Any, List, cast
 from unittest.mock import MagicMock, patch
 
 import lancedb
@@ -7818,3 +7818,442 @@ async def test_data_prewarm_job_is_unsupported_locally(tmp_path, asynchronous, m
             NotImplementedError, match="only supported on remote tables"
         ):
             getattr(table, method)(filter="id > 0", concurrency=2)
+
+
+@pytest.mark.asyncio
+async def test_merge_insert_source_collect_threshold_propagation_and_override(tmp_path):
+    default_conn = lancedb.connect(tmp_path / "default_sync")
+    assert (
+        getattr(default_conn, "_inner").source_collect_threshold_bytes
+        == 64 * 1024 * 1024
+    )
+    default_tbl = default_conn.create_table("t", [{"id": 1, "val": 10}])
+    assert (
+        getattr(default_tbl, "_inner").source_collect_threshold_bytes
+        == 64 * 1024 * 1024
+    )
+
+    custom_conn = lancedb.connect(
+        tmp_path / "custom_sync", source_collect_threshold_bytes=1024
+    )
+    assert getattr(custom_conn, "_inner").source_collect_threshold_bytes == 1024
+    created = custom_conn.create_table("t", [{"id": 1, "val": 10}])
+    assert getattr(created, "_inner").source_collect_threshold_bytes == 1024
+    opened = custom_conn.open_table("t")
+    assert getattr(opened, "_inner").source_collect_threshold_bytes == 1024
+
+    builder = opened.merge_insert("id").source_collect_threshold_bytes(1)
+    assert builder._source_collect_threshold_bytes == 1
+    reader = pa.RecordBatchReader.from_batches(
+        pa.schema([pa.field("id", pa.int64()), pa.field("val", pa.int64())]),
+        [pa.record_batch({"id": [1, 2], "val": [100, 200]})],
+    )
+    res = (
+        builder.when_matched_update_all().when_not_matched_insert_all().execute(reader)
+    )
+    assert res.num_updated_rows == 1
+    assert res.num_inserted_rows == 1
+
+    async_conn = await lancedb.connect_async(
+        tmp_path / "custom_async", source_collect_threshold_bytes=2048
+    )
+    assert async_conn._inner.source_collect_threshold_bytes == 2048
+    async_tbl = await async_conn.create_table("t", [{"id": 1, "val": 10}])
+    assert getattr(async_tbl, "_inner").source_collect_threshold_bytes == 2048
+    async_opened = await async_conn.open_table("t")
+    assert getattr(async_opened, "_inner").source_collect_threshold_bytes == 2048
+
+    with pytest.raises(ValueError, match="non-negative integer"):
+        lancedb.connect(tmp_path / "neg", source_collect_threshold_bytes=-1)
+    with pytest.raises(ValueError, match="non-negative integer"):
+        await lancedb.connect_async(
+            tmp_path / "bool_async", source_collect_threshold_bytes=True
+        )
+    with pytest.raises(ValueError, match="non-negative integer"):
+        opened.merge_insert("id").source_collect_threshold_bytes(-5)
+
+
+def test_merge_insert_pandas_map_column(tmp_path):
+    pd = pytest.importorskip("pandas")
+
+    db = lancedb.connect(tmp_path)
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("attrs", pa.map_(pa.string(), pa.int64())),
+        ]
+    )
+    table = db.create_table(
+        "pandas_map_merge",
+        pa.Table.from_pylist([{"id": 1, "attrs": [("before", 1)]}], schema=schema),
+    )
+    source = pd.DataFrame([{"id": 1, "attrs": {"after": 2}}])
+
+    result = table.merge_insert("id").when_matched_update_all().execute(source)
+
+    assert result.num_updated_rows == 1
+    assert table.to_arrow().to_pylist() == [{"id": 1, "attrs": [("after", 2)]}]
+
+
+@pytest.mark.asyncio
+async def test_merge_insert_pandas_map_column_async(tmp_path):
+    pd = pytest.importorskip("pandas")
+
+    db = await lancedb.connect_async(tmp_path)
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("attrs", pa.map_(pa.string(), pa.int64())),
+        ]
+    )
+    table = await db.create_table(
+        "pandas_map_merge",
+        pa.Table.from_pylist([{"id": 1, "attrs": [("before", 1)]}], schema=schema),
+    )
+    source = pd.DataFrame([{"id": 1, "attrs": {"after": 2}}])
+
+    result = await table.merge_insert("id").when_matched_update_all().execute(source)
+
+    assert result.num_updated_rows == 1
+    assert (await table.to_arrow()).to_pylist() == [{"id": 1, "attrs": [("after", 2)]}]
+
+
+def test_merge_insert_scannable_sources(tmp_path):
+    import pyarrow.dataset as ds
+
+    schema = pa.schema([pa.field("id", pa.int64()), pa.field("val", pa.int64())])
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "sources", pa.table({"id": [1], "val": [10]}, schema=schema)
+    )
+
+    # 1. PyArrow Table
+    table.merge_insert(
+        "id"
+    ).when_matched_update_all().when_not_matched_insert_all().execute(
+        pa.table({"id": [2], "val": [20]}, schema=schema)
+    )
+    # 2. PyArrow RecordBatch
+    table.merge_insert(
+        "id"
+    ).when_matched_update_all().when_not_matched_insert_all().execute(
+        pa.record_batch({"id": [3], "val": [30]}, schema=schema)
+    )
+    # 3. PyArrow RecordBatchReader
+    reader = pa.RecordBatchReader.from_batches(
+        schema, [pa.record_batch({"id": [4], "val": [40]}, schema=schema)]
+    )
+    table.merge_insert(
+        "id"
+    ).when_matched_update_all().when_not_matched_insert_all().execute(reader)
+    # 4. PyArrow Dataset
+    dataset = ds.dataset(pa.table({"id": [5], "val": [50]}, schema=schema))
+    table.merge_insert(
+        "id"
+    ).when_matched_update_all().when_not_matched_insert_all().execute(dataset)
+    # 5. PyArrow Scanner
+    scanner = dataset.scanner()
+    table.merge_insert(
+        "id"
+    ).when_matched_update_all().when_not_matched_insert_all().execute(
+        ds.dataset(pa.table({"id": [6], "val": [60]}, schema=schema)).scanner()
+    )
+    assert scanner is not None
+
+    # 6. Generator / iterable
+    def gen():
+        yield pa.record_batch({"id": [7], "val": [70]}, schema=schema)
+
+    table.merge_insert(
+        "id"
+    ).when_matched_update_all().when_not_matched_insert_all().execute(gen())
+    expected_ids = list(range(1, 8))
+
+    # 7. Pandas DataFrame (if installed)
+    try:
+        import pandas as pd
+    except ImportError:
+        pd = None
+    if pd is not None:
+        from lancedb.scannable import to_scannable
+
+        df = pd.DataFrame({"id": [8], "val": [80]})
+        df_scannable = to_scannable(df)
+        assert df_scannable.num_rows == 1
+        assert df_scannable.rescannable is True
+        table.merge_insert(
+            "id"
+        ).when_matched_update_all().when_not_matched_insert_all().execute(df)
+        expected_ids.append(8)
+
+    # 8. Polars DataFrame (if installed)
+    try:
+        import polars as pl
+    except ImportError:
+        pl = None
+    if pl is not None:
+        table.merge_insert(
+            "id"
+        ).when_matched_update_all().when_not_matched_insert_all().execute(
+            pl.DataFrame({"id": [9], "val": [90]})
+        )
+        expected_ids.append(9)
+
+    actual_ids = sorted(row["id"] for row in table.to_arrow().to_pylist())
+    assert actual_ids == expected_ids
+
+
+def test_merge_insert_normalizes_fixed_size_list_and_int32_preserving_scannable(
+    tmp_path,
+):
+    from lancedb.scannable import to_scannable
+    from lancedb.table import _normalize_merge_scannable
+
+    # 1. Supplied fixed-size-list vector reproducer
+    fsl_schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("vector", pa.list_(pa.float32(), 2)),
+        ]
+    )
+    db = lancedb.connect(tmp_path)
+    fsl_table = db.create_table(
+        "fsl_t",
+        pa.Table.from_pylist([{"id": 1, "vector": [1.0, 2.0]}], schema=fsl_schema),
+    )
+    fsl_source = pa.table({"id": [1], "vector": [[3.0, 4.0]]})
+    wrapped = _normalize_merge_scannable(to_scannable(fsl_source), fsl_schema)
+    assert wrapped.rescannable is True
+    assert wrapped.num_rows == 1
+    assert wrapped.schema.field("vector").type == pa.list_(pa.float32(), 2)
+    # Rescanning normalizes on every scan
+    assert wrapped.reader().read_all().schema.field("vector").type == pa.list_(
+        pa.float32(), 2
+    )
+    assert wrapped.reader().read_all().schema.field("vector").type == pa.list_(
+        pa.float32(), 2
+    )
+
+    fsl_table.merge_insert("id").when_matched_update_all().execute(fsl_source)
+    assert fsl_table.to_arrow().to_pylist() == [{"id": 1, "vector": [3.0, 4.0]}]
+
+    # 2. int64 source merged into int32 target
+    int32_schema = pa.schema([pa.field("id", pa.int32()), pa.field("val", pa.int32())])
+    int32_table = db.create_table(
+        "int32_t",
+        pa.Table.from_pylist([{"id": 1, "val": 10}], schema=int32_schema),
+    )
+    int64_source = pa.table({"id": [1, 2], "val": [100, 200]})
+    int32_table.merge_insert(
+        "id"
+    ).when_matched_update_all().when_not_matched_insert_all().execute(int64_source)
+    rows = sorted(int32_table.to_arrow().to_pylist(), key=lambda r: r["id"])
+    assert rows == [{"id": 1, "val": 100}, {"id": 2, "val": 200}]
+
+    # 3. Matching schema preserves statistics and rescannability while wrapping lazily
+    matching_base = to_scannable(
+        pa.Table.from_pylist([{"id": 1, "val": 10}], schema=int32_schema)
+    )
+    matching_wrapped = _normalize_merge_scannable(matching_base, int32_schema)
+    assert matching_wrapped.rescannable is True
+    assert matching_wrapped.num_rows == 1
+    assert matching_wrapped.schema.equals(int32_schema, check_metadata=True)
+
+    # 4. One-shot RecordBatchReader is not consumed during wrapper construction
+    oneshot_reader = pa.RecordBatchReader.from_batches(
+        pa.schema([pa.field("id", pa.int64()), pa.field("val", pa.int64())]),
+        [pa.record_batch({"id": [3], "val": [300]})],
+    )
+    oneshot_wrapped = _normalize_merge_scannable(
+        to_scannable(oneshot_reader), int32_schema
+    )
+    assert oneshot_wrapped.rescannable is False
+    assert oneshot_wrapped.num_rows is None
+    out = oneshot_wrapped.reader().read_all()
+    assert out.num_rows == 1
+    assert out.schema.field("id").type == pa.int32()
+
+    # 5. on_bad_vectors="drop" clears num_rows and drops invalid vectors
+    bad_vec_source = pa.table({"id": [1, 2], "vector": [[5.0, 6.0], [7.0, 8.0, 9.0]]})
+    drop_wrapped = _normalize_merge_scannable(
+        to_scannable(bad_vec_source), fsl_schema, on_bad_vectors="drop"
+    )
+    assert drop_wrapped.num_rows is None
+    assert drop_wrapped.rescannable is True
+    fsl_table.merge_insert("id").when_matched_update_all().execute(
+        bad_vec_source, on_bad_vectors="drop"
+    )
+    assert fsl_table.to_arrow().to_pylist() == [{"id": 1, "vector": [5.0, 6.0]}]
+
+
+def test_merge_insert_generates_embeddings_and_preserves_rescannable(
+    mem_db: DBConnection,
+):
+    from lancedb.scannable import to_scannable
+    from lancedb.table import _normalize_merge_scannable
+
+    func = EmbeddingFunctionRegistry.get_instance().get("test").create()
+
+    class EmbedModel(LanceModel):
+        id: int
+        text: str = func.SourceField()
+        vector: Vector(func.ndims()) = func.VectorField()
+
+    table = mem_db.create_table("embed_merge", schema=cast(LanceModel, EmbedModel))
+    table.add([{"id": 1, "text": "initial text"}])
+
+    source = pa.table({"id": [1, 2], "text": ["updated text", "inserted text"]})
+    wrapped = _normalize_merge_scannable(to_scannable(source), table.schema)
+    assert wrapped.rescannable is True
+    assert wrapped.num_rows == 2
+
+    scan1 = wrapped.reader().read_all().to_pylist()
+    scan2 = wrapped.reader().read_all().to_pylist()
+    assert scan1 == scan2
+    expected_vecs = func.compute_source_embeddings(["updated text", "inserted text"])
+    assert scan1[0]["vector"] == pytest.approx(expected_vecs[0], rel=1e-5)
+    assert scan1[1]["vector"] == pytest.approx(expected_vecs[1], rel=1e-5)
+
+    res = (
+        table.merge_insert("id")
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .execute(source)
+    )
+    assert res.num_updated_rows == 1
+    assert res.num_inserted_rows == 1
+    rows = sorted(table.to_arrow().to_pylist(), key=lambda r: r["id"])
+    assert rows[0]["vector"] == pytest.approx(expected_vecs[0], rel=1e-5)
+    assert rows[1]["vector"] == pytest.approx(expected_vecs[1], rel=1e-5)
+
+
+def test_merge_insert_validates_bad_vectors_on_schema_matching_scannable(
+    mem_db: DBConnection,
+):
+    try:
+        import pandas as pd
+    except ImportError:
+        pd = None
+
+    from lancedb.scannable import to_scannable
+    from lancedb.table import _normalize_merge_scannable
+
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("vector", pa.list_(pa.float32(), 2)),
+        ]
+    )
+    table = mem_db.create_table(
+        "bad_vec_merge",
+        pa.Table.from_pylist([{"id": 1, "vector": [1.0, 2.0]}], schema=schema),
+    )
+
+    # 1. Exact Copilot reproducers: NaN and null vector child with matching schema
+    nan_source = pa.Table.from_pylist(
+        [{"id": 1, "vector": [float("nan"), 4.0]}], schema=schema
+    )
+    nan_wrapped = _normalize_merge_scannable(to_scannable(nan_source), table.schema)
+    assert nan_wrapped.rescannable is True
+    assert nan_wrapped.num_rows == 1
+    with pytest.raises(ValueError, match="NaNs or null values"):
+        nan_wrapped.reader().read_all()
+
+    with pytest.raises((ValueError, RuntimeError), match="NaNs or null values"):
+        table.merge_insert("id").when_matched_update_all().execute(nan_source)
+    assert table.to_arrow().to_pylist() == [{"id": 1, "vector": [1.0, 2.0]}]
+
+    null_child_source = pa.Table.from_pylist(
+        [{"id": 1, "vector": [None, 4.0]}], schema=schema
+    )
+    with pytest.raises((ValueError, RuntimeError), match="NaNs or null values"):
+        table.merge_insert("id").when_matched_update_all().execute(null_child_source)
+    assert table.to_arrow().to_pylist() == [{"id": 1, "vector": [1.0, 2.0]}]
+
+    # 2. One-shot RecordBatchReader is not consumed during wrapper construction,
+    # remains one-shot, and rejects invalid vectors without partial commit.
+    oneshot_reader = pa.RecordBatchReader.from_batches(
+        schema,
+        [
+            pa.RecordBatch.from_pylist(
+                [{"id": 1, "vector": [float("nan"), 4.0]}], schema=schema
+            )
+        ],
+    )
+    oneshot_wrapped = _normalize_merge_scannable(
+        to_scannable(oneshot_reader), table.schema
+    )
+    assert oneshot_wrapped.rescannable is False
+    assert oneshot_wrapped.num_rows is None
+    with pytest.raises(ValueError, match="NaNs or null values"):
+        oneshot_wrapped.reader().read_all()
+
+    oneshot_reader2 = pa.RecordBatchReader.from_batches(
+        schema,
+        [pa.RecordBatch.from_pylist([{"id": 1, "vector": [None, 4.0]}], schema=schema)],
+    )
+    with pytest.raises((ValueError, RuntimeError), match="NaNs or null values"):
+        table.merge_insert("id").when_matched_update_all().execute(oneshot_reader2)
+    assert table.to_arrow().to_pylist() == [{"id": 1, "vector": [1.0, 2.0]}]
+
+    # 3. Pandas DataFrame rejects invalid vectors without partial commit
+    if pd is not None:
+        df_bad = pd.DataFrame({"id": [1], "vector": [[float("nan"), 4.0]]})
+        with pytest.raises((ValueError, RuntimeError), match="NaNs or null values"):
+            table.merge_insert("id").when_matched_update_all().execute(df_bad)
+
+        assert table.to_arrow().to_pylist() == [{"id": 1, "vector": [1.0, 2.0]}]
+
+    # 4. on_bad_vectors="fill" preserves num_rows/rescannable and fills bad components
+    fill_wrapped = _normalize_merge_scannable(
+        to_scannable(nan_source), table.schema, on_bad_vectors="fill", fill_value=9.0
+    )
+    assert fill_wrapped.rescannable is True
+    assert fill_wrapped.num_rows == 1
+    table.merge_insert("id").when_matched_update_all().execute(
+        nan_source, on_bad_vectors="fill", fill_value=9.0
+    )
+    assert table.to_arrow().to_pylist() == [{"id": 1, "vector": [9.0, 4.0]}]
+
+    # 5. on_bad_vectors="null" preserves num_rows/rescannable and nullifies bad vectors
+    null_wrapped = _normalize_merge_scannable(
+        to_scannable(null_child_source), table.schema, on_bad_vectors="null"
+    )
+    assert null_wrapped.rescannable is True
+    assert null_wrapped.num_rows == 1
+    table.merge_insert("id").when_matched_update_all().execute(
+        null_child_source, on_bad_vectors="null"
+    )
+    assert table.to_arrow().to_pylist() == [{"id": 1, "vector": None}]
+
+    # 6. on_bad_vectors="drop" clears num_rows and drops bad rows
+    mixed_source = pa.Table.from_pylist(
+        [
+            {"id": 1, "vector": [float("nan"), 4.0]},
+            {"id": 2, "vector": [5.0, 6.0]},
+        ],
+        schema=schema,
+    )
+    drop_wrapped = _normalize_merge_scannable(
+        to_scannable(mixed_source), table.schema, on_bad_vectors="drop"
+    )
+    assert drop_wrapped.rescannable is True
+    assert drop_wrapped.num_rows is None
+    table.merge_insert(
+        "id"
+    ).when_matched_update_all().when_not_matched_insert_all().execute(
+        mixed_source, on_bad_vectors="drop"
+    )
+    rows = sorted(table.to_arrow().to_pylist(), key=lambda r: r["id"])
+    assert rows == [{"id": 1, "vector": None}, {"id": 2, "vector": [5.0, 6.0]}]
+
+    # 7. Valid schema-matching Arrow source still merges successfully
+    valid_source = pa.Table.from_pylist(
+        [{"id": 1, "vector": [3.0, 4.0]}], schema=schema
+    )
+    valid_wrapped = _normalize_merge_scannable(to_scannable(valid_source), table.schema)
+    assert valid_wrapped.rescannable is True
+    assert valid_wrapped.num_rows == 1
+    table.merge_insert("id").when_matched_update_all().execute(valid_source)
+    rows = sorted(table.to_arrow().to_pylist(), key=lambda r: r["id"])
+    assert rows == [{"id": 1, "vector": [3.0, 4.0]}, {"id": 2, "vector": [5.0, 6.0]}]

@@ -155,8 +155,20 @@ impl Connection {
         if let Some(session) = options.session {
             builder = builder.session(session.inner.clone());
         }
+        if let Some(bytes) = options.source_collect_threshold_bytes {
+            let bytes = usize::try_from(bytes).map_err(|_| {
+                napi::Error::from_reason("sourceCollectThresholdBytes must be non-negative")
+            })?;
+            builder = builder.source_collect_threshold_bytes(bytes);
+        }
 
         Ok(Self::inner_new(builder.execute().await.default_error()?))
+    }
+
+    /// Default threshold in bytes for collecting non-rescannable merge_insert sources.
+    #[napi(getter)]
+    pub fn source_collect_threshold_bytes(&self) -> napi::Result<i64> {
+        Ok(self.get_inner()?.source_collect_threshold_bytes() as i64)
     }
 
     /// Create a new Connection instance backed by a namespace implementation.
@@ -187,6 +199,12 @@ impl Connection {
         }
         if let Some(session) = options.session {
             builder = builder.session(session.inner.clone());
+        }
+        if let Some(bytes) = options.source_collect_threshold_bytes {
+            let bytes = usize::try_from(bytes).map_err(|_| {
+                napi::Error::from_reason("sourceCollectThresholdBytes must be non-negative")
+            })?;
+            builder = builder.source_collect_threshold_bytes(bytes);
         }
 
         Ok(Self::inner_new(builder.execute().await.default_error()?))

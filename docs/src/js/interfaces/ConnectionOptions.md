@@ -123,6 +123,18 @@ shared caches and other session-specific state.
 
 ***
 
+### sourceCollectThresholdBytes?
+
+```ts
+optional sourceCollectThresholdBytes: number;
+```
+
+(For LanceDB Embedded only): default threshold in bytes for collecting
+non-rescannable merge_insert sources in memory before falling back to
+Lance's replay path. Defaults to 64 MiB.
+
+***
+
 ### storageOptions?
 
 ```ts

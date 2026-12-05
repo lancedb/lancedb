@@ -1423,6 +1423,11 @@ impl Table {
         Ok(self.inner_ref()?.merge_insert(on.as_slice()).into())
     }
 
+    #[napi(getter)]
+    pub fn source_collect_threshold_bytes(&self) -> napi::Result<i64> {
+        Ok(self.inner_ref()?.source_collect_threshold_bytes() as i64)
+    }
+
     #[napi(catch_unwind)]
     pub async fn uses_v2_manifest_paths(&self) -> napi::Result<bool> {
         self.inner_ref()?
