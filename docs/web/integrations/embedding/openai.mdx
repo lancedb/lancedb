@@ -33,9 +33,10 @@ export OPENAI_API_KEY="your-api-key"
 ## Azure OpenAI
 
 Set `AZURE_OPENAI_API_KEY` in your environment. Pass the resource URL as
-`azure_endpoint` and set `name` to the Azure deployment name. If the deployment
-name differs from the names in `model_names()`, set `dim` to the embedding width
-for a model that supports the `dimensions` parameter.
+`azure_endpoint`, with or without a trailing slash, and set `name` to the Azure
+deployment name. If the deployment name differs from the names in `model_names()`,
+set `dim` to the embedding width for a model that supports the `dimensions`
+parameter.
 
 <CodeGroup>
 ```python Python icon="python"

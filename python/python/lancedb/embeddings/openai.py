@@ -40,12 +40,11 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
         )
     ```
 
-    For Azure OpenAI, set `use_azure=True` and use `azure_endpoint` for
-    the resource URL and `name` for the deployment name. Set either
-    `azure_endpoint` or `base_url`. The SDK uses `base_url` as the API base
-    for gateways and deployment URLs. The SDK reads `AZURE_OPENAI_ENDPOINT`
-    when neither URL is set and `OPENAI_API_VERSION` when `api_version` is
-    unset.
+    For Azure OpenAI, set `use_azure=True` and use the deployment name as
+    `name`. Supply either `azure_endpoint` for a resource URL (with or without a
+    trailing slash) or `base_url` for a gateway or deployment API base. The
+    SDK reads `AZURE_OPENAI_ENDPOINT` when neither URL is set and
+    `OPENAI_API_VERSION` when `api_version` is unset.
     """
 
     name: str = "text-embedding-ada-002"
@@ -128,10 +127,9 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
                 "input": texts_batch,
                 "model": self.name,
             }
-            # Only send `dimensions` when it is set: Azure OpenAI rejects
-            # `dimensions=None`.
             if self.name != "text-embedding-ada-002" and self.dim is not None:
-                kwargs["dimensions"] = self.dim
+                # Older OpenAI SDKs only accept dimensions through extra_body.
+                kwargs["extra_body"] = {"dimensions": self.dim}
 
             rs = self._openai_client.embeddings.create(**kwargs)
             embeddings = {}
@@ -187,7 +185,8 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
 
         if self.use_azure:
             if self.azure_endpoint:
-                kwargs["azure_endpoint"] = self.azure_endpoint
+                # Older OpenAI SDKs append /openai directly to this URL.
+                kwargs["azure_endpoint"] = self.azure_endpoint.rstrip("/")
             if self.api_version is not None:
                 kwargs["api_version"] = self.api_version
             return openai.AzureOpenAI(**kwargs)

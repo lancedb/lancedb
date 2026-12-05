@@ -1195,7 +1195,9 @@ def test_openai_keeps_embedding_indices_aligned_with_input_rows(mock_openai_clie
         None,
     ]
     mock_openai_client.embeddings.create.assert_called_once_with(
-        input=["alpha", "beta"], model="text-embedding-3-small", dimensions=2
+        input=["alpha", "beta"],
+        model="text-embedding-3-small",
+        extra_body={"dimensions": 2},
     )
 
 

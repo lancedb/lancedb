@@ -261,6 +261,7 @@ def test_restored_custom_endpoint_requires_allowlist(name, model, monkeypatch):
     ("url_option", "endpoint", "options", "path_prefix"),
     [
         ("base_url", "https://azure-gateway.example.test", {}, ""),
+        ("azure_endpoint", "https://azure-resource.example.test/", {}, "/openai"),
         (
             "azure_endpoint",
             "https://azure-resource.example.test/",
@@ -268,7 +269,7 @@ def test_restored_custom_endpoint_requires_allowlist(name, model, monkeypatch):
             "/openai",
         ),
     ],
-    ids=["saved-gateway", "resource-endpoint"],
+    ids=["saved-gateway", "resource-default-dim", "resource-explicit-dim"],
 )
 def test_openai_azure_request_from_table_metadata(
     tmp_path, monkeypatch, url_option, endpoint, options, path_prefix
@@ -306,7 +307,14 @@ def test_openai_azure_request_from_table_metadata(
             pa.field("vector", pa.list_(pa.float32(), width)),
         ],
         metadata=metadata_for(
-            "openai", {"name": name, "use_azure": True, url_option: endpoint, **options}
+            "openai",
+            {
+                "name": name,
+                "use_azure": True,
+                "max_retries": 0,
+                url_option: endpoint,
+                **options,
+            },
         ),
     )
     db = lancedb.connect(tmp_path)
@@ -333,6 +341,7 @@ def test_openai_azure_request_from_table_metadata(
     assert reopened.to_arrow().to_pylist() == [{"text": "hello", "vector": embedding}]
     (request,) = requests
     assert request.method == "POST"
+    assert request.headers["api-key"] == "test-azure-key"
     expected_version = options.get("api_version", "2024-02-01")
     assert str(request.url) == (
         f"{endpoint.rstrip('/')}{path_prefix}/deployments/{name}/embeddings"
