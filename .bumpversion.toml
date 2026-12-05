@@ -41,6 +41,11 @@ search = "\"version\": \"{current_version}\","
 # Cargo files
 # ------------
 [[tool.bumpversion.files]]
+filename = "Cargo.toml"
+search = 'lancedb = {{ path = "rust/lancedb", version = "={current_version}"'
+replace = 'lancedb = {{ path = "rust/lancedb", version = "={new_version}"'
+
+[[tool.bumpversion.files]]
 filename = "rust/lancedb/Cargo.toml"
 replace = "\nversion = \"{new_version}\""
 search = "\nversion = \"{current_version}\""

@@ -529,6 +529,8 @@ time and omit recent records.
 
 In Python, use `table.search(query_vector, fast_search=False)` to include
 unindexed rows when an Enterprise deployment enables fast search by default.
+In TypeScript, use `table.vectorSearch(queryVector).fastSearch(false)` for
+the same per-query override.
 
 <CodeGroup>
 <CodeBlock filename="Python" language="python" icon="python">
