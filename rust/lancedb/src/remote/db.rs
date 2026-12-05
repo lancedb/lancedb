@@ -9,7 +9,6 @@ use async_trait::async_trait;
 use http::StatusCode;
 use lance_io::object_store::StorageOptions;
 use lance_namespace_impls::{DynamicContextProvider, OperationInfo};
-use moka::future::Cache;
 use reqwest::Response;
 use reqwest::header::CONTENT_TYPE;
 
@@ -250,8 +249,6 @@ impl RemoteDatabaseOptionsBuilder {
 #[derive(Debug)]
 pub struct RemoteDatabase<S: HttpSend = Sender> {
     pub(super) client: RestfulLanceDbClient<S>,
-    // Cache existence and server capabilities, not mutable per-handle table state.
-    table_cache: Cache<String, ServerVersion>,
     db_name: String,
     uri: String,
     /// Headers to pass to the namespace client for authentication
@@ -411,14 +408,6 @@ impl RemoteDatabase {
         read_consistency_interval: Option<std::time::Duration>,
         parsed: super::client::ParsedDbUrl,
     ) -> Result<Self> {
-        let sql_client = SqlClient::new(
-            parsed.db_name.clone(),
-            parsed.db_prefix.clone(),
-            api_key.to_string(),
-            host_overrides.rest.clone(),
-            host_overrides.sql,
-            client_config.clone(),
-        );
         let header_map = RestfulLanceDbClient::<Sender>::default_headers(
             api_key,
             region,
@@ -429,6 +418,27 @@ impl RemoteDatabase {
             &client_config,
         )?;
 
+        // Preserve the resolved source-account hint when table operations use SQL.
+        let mut sql_config = client_config.clone();
+        if let Some(account) = header_map.get("x-azure-storage-account-name") {
+            sql_config.extra_headers.insert(
+                "x-azure-storage-account-name".into(),
+                account
+                    .to_str()
+                    .map_err(|error| Error::InvalidInput {
+                        message: error.to_string(),
+                    })?
+                    .into(),
+            );
+        }
+        let sql_client = SqlClient::new(
+            parsed.db_name.clone(),
+            parsed.db_prefix.clone(),
+            api_key.to_string(),
+            host_overrides.rest.clone(),
+            host_overrides.sql,
+            sql_config,
+        );
         let namespace_headers: HashMap<String, String> = header_map
             .iter()
             .filter_map(|(k, v)| {
@@ -457,14 +467,8 @@ impl RemoteDatabase {
             read_consistency_interval,
         )?;
 
-        let table_cache = Cache::builder()
-            .time_to_live(std::time::Duration::from_secs(300))
-            .max_capacity(10_000)
-            .build();
-
         Ok(Self {
             client,
-            table_cache,
             db_name: parsed.db_name,
             uri: uri.to_owned(),
             namespace_headers,
@@ -515,11 +519,9 @@ impl<S: HttpSend> RemoteDatabase<S> {
         namespace_path: &[String],
     ) -> Result<(String, Response)> {
         let identifier = build_table_identifier(name, namespace_path)?;
-        let cache_key = build_cache_key(name, namespace_path);
         let req = self.client.post(&format!("/v1/table/{}/drop/", identifier));
         let (request_id, resp) = self.client.send(req).await?;
         let resp = self.client.check_response(&request_id, resp).await?;
-        self.table_cache.remove(&cache_key).await;
         Ok((request_id, resp))
     }
 
@@ -534,16 +536,11 @@ impl<S: HttpSend> RemoteDatabase<S> {
     ///
     /// This is the cost `table_names` already paid -- the server used to enumerate and sort the
     /// namespace on every request -- and it is why `list_tables` replaces it.
-    async fn table_names_in_namespace(
-        &self,
-        request: &TableNamesRequest,
-    ) -> Result<(Vec<String>, ServerVersion)> {
+    async fn table_names_in_namespace(&self, request: &TableNamesRequest) -> Result<Vec<String>> {
         let namespace_id = build_namespace_identifier(&request.namespace_path)?;
         let path = format!("/v1/namespace/{}/table/list", namespace_id);
 
         let mut names = Vec::new();
-        // Every page reports the same server, so keep the first page's version.
-        let mut version: Option<ServerVersion> = None;
         let mut page_token: Option<String> = None;
         loop {
             let mut req = self.client.get(&path);
@@ -552,9 +549,6 @@ impl<S: HttpSend> RemoteDatabase<S> {
             }
             let (request_id, rsp) = self.client.send_with_retry(req, None, true).await?;
             let rsp = self.client.check_response(&request_id, rsp).await?;
-            if version.is_none() {
-                version = Some(parse_server_version(&request_id, &rsp)?);
-            }
             let response: ListTablesResponse = rsp.json().await.err_to_http(request_id)?;
             names.extend(response.tables);
             // An empty token is the end of the listing, not a token to send back: a server
@@ -575,7 +569,7 @@ impl<S: HttpSend> RemoteDatabase<S> {
         if let Some(limit) = request.limit {
             names.truncate(limit as usize);
         }
-        Ok((names, version.unwrap_or_default()))
+        Ok(names)
     }
 }
 
@@ -595,7 +589,6 @@ mod test_utils {
             let client = client_with_handler(handler);
             Self {
                 client,
-                table_cache: Cache::new(0),
                 db_name: "default".to_string(),
                 uri: "http://localhost".to_string(),
                 namespace_headers: HashMap::new(),
@@ -625,7 +618,6 @@ mod test_utils {
                 });
             Self {
                 client,
-                table_cache: Cache::new(0),
                 db_name: "default".to_string(),
                 uri: "http://localhost".to_string(),
                 namespace_headers: config.extra_headers.clone(),
@@ -694,29 +686,6 @@ fn build_property_graph_identifier(name: &str, namespace: &[String]) -> Result<S
     build_compound_identifier(name, namespace)
 }
 
-/// Build a secure cache key using length prefixes.
-/// This format is completely unambiguous regardless of delimiter or content.
-/// Format: [u32_len][namespace1][u32_len][namespace2]...[u32_len][table_name]
-/// Returns a hex-encoded string for use as a cache key.
-fn build_cache_key(name: &str, namespace: &[String]) -> String {
-    let mut key = Vec::new();
-
-    // Add each namespace component with length prefix
-    for ns in namespace {
-        let bytes = ns.as_bytes();
-        key.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-        key.extend_from_slice(bytes);
-    }
-
-    // Add table name with length prefix
-    let name_bytes = name.as_bytes();
-    key.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
-    key.extend_from_slice(name_bytes);
-
-    // Convert to hex string for use as a cache key
-    key.iter().map(|b| format!("{:02x}", b)).collect()
-}
-
 #[derive(serde::Deserialize)]
 struct RemoteListJobRow {
     job_id: String,
@@ -728,6 +697,18 @@ struct RemoteListJobRow {
     state: String,
     #[serde(default)]
     created_at_millis: i64,
+    #[serde(default)]
+    completed_at_millis: Option<i64>,
+    #[serde(default)]
+    duration_millis: Option<i64>,
+    #[serde(default)]
+    columns: Vec<String>,
+    #[serde(default)]
+    function_name: Option<String>,
+    #[serde(default)]
+    function_version: Option<String>,
+    #[serde(default)]
+    failure: Option<crate::error::JobFailure>,
     #[serde(default)]
     progress: Option<serde_json::Value>,
     #[serde(default)]
@@ -798,6 +779,33 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
         if let Some(seconds) = request.auto_refresh_interval_seconds {
             options.push(format!("auto_refresh_interval_seconds = {seconds}"));
         }
+        if request.total_cpu_millis == Some(0) || request.total_memory_bytes == Some(0) {
+            return Err(Error::InvalidInput {
+                message: "total_cpu_millis and total_memory_bytes must be positive integers".into(),
+            });
+        }
+        for (key, value) in [
+            ("total_cpu_millis", request.total_cpu_millis),
+            ("total_memory_bytes", request.total_memory_bytes),
+            ("total_gpu_count", request.total_gpu_count.map(u64::from)),
+        ] {
+            if let Some(value) = value {
+                options.push(format!("{key} = {value}"));
+            }
+        }
+
+        if let Some(class) = &request.gpu_class {
+            crate::function::validate_gpu_class_name(class)?;
+            options.push(format!("gpu_class = '{class}'"));
+        }
+        if let Some(count) = request.gpu_count {
+            if count == 0 {
+                return Err(Error::InvalidInput {
+                    message: "gpu_count must be positive".into(),
+                });
+            }
+            options.push(format!("gpu_count = {count}"));
+        }
         let name = request.name.replace('"', "\"\"");
         let options = if options.is_empty() {
             String::new()
@@ -847,16 +855,11 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
             .ok_or_else(|| Error::NotSupported {
                 message: "SQL is unavailable for this remote database client".into(),
             })?;
-        let cache = self.table_cache.clone();
-        let key = build_cache_key(name, namespace_path);
         client
             .submit_as_job(
                 format!("DROP MATERIALIZED VIEW {}", quote_identifier(name)),
                 namespace_path.to_vec(),
-                move || async move {
-                    cache.remove(&key).await;
-                    Ok(())
-                },
+                || async { Ok(()) },
             )
             .await
     }
@@ -983,6 +986,7 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
                 query: sql,
                 default_namespace_path: namespace_path.to_vec(),
                 parameters: None,
+                options: Default::default(),
             })
             .await?;
         integration_sql::decode_info(&result.reader().await?.try_collect::<Vec<_>>().await?)
@@ -996,12 +1000,13 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
         let name = integration_sql::object_name(name, namespace_path)?;
         let result = self
             .execute_query_async(ExecuteQueryRequest {
-                query: format!("DESCRIBE STORAGE INTEGRATION {name}"),
+                query: format!("DESCRIBE STORAGE INTEGRATION {name} FORMAT JSON"),
                 default_namespace_path: namespace_path.to_vec(),
                 parameters: None,
+                options: Default::default(),
             })
             .await?;
-        integration_sql::decode_info(&result.reader().await?.try_collect::<Vec<_>>().await?)
+        super::sql::description(result.reader().await?.try_collect::<Vec<_>>().await?)
     }
 
     async fn list_storage_integrations(
@@ -1021,6 +1026,7 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
                 query: format!("DROP STORAGE INTEGRATION {name}"),
                 default_namespace_path: namespace_path.to_vec(),
                 parameters: None,
+                options: Default::default(),
             })
             .await?;
         result.reader().await?.try_collect::<Vec<_>>().await?;
@@ -1358,6 +1364,12 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
                 job_type: row.job_type,
                 state: job_state_to_client(&row.state),
                 created_at_millis: row.created_at_millis,
+                completed_at_millis: row.completed_at_millis,
+                duration_millis: row.duration_millis,
+                columns: row.columns,
+                function_name: row.function_name,
+                function_version: row.function_version,
+                failure: row.failure,
                 progress: row.progress,
                 phase: row.phase,
                 paused: row.paused,
@@ -1454,12 +1466,11 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
         if request.limit == Some(0) {
             return Ok(Vec::new());
         }
-        let (tables, version) = if request.namespace_path.is_empty() {
+        if request.namespace_path.is_empty() {
             // The flat route resumes after a table name and orders by name, which is exactly
             // what `start_after` means. Subsequent cursors come from the server and may be
             // opaque. Follow them until the requested limit or the end of the listing.
             let mut tables = Vec::new();
-            let mut version = None;
             let mut page_token = request.start_after.clone();
             let mut seen_tokens = HashSet::new();
             if let Some(ref token) = page_token {
@@ -1475,9 +1486,6 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
                 }
                 let (request_id, rsp) = self.client.send_with_retry(req, None, true).await?;
                 let rsp = self.client.check_response(&request_id, rsp).await?;
-                if version.is_none() {
-                    version = Some(parse_server_version(&request_id, &rsp)?);
-                }
                 let response: ListTablesResponse = rsp.json().await.err_to_http(request_id)?;
                 tables.extend(response.tables);
                 if let Some(limit) = request.limit
@@ -1492,17 +1500,10 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
                     _ => break,
                 }
             }
-            (tables, version.unwrap_or_default())
+            Ok(tables)
         } else {
-            self.table_names_in_namespace(&request).await?
-        };
-
-        for table in &tables {
-            build_table_identifier(table, &request.namespace_path)?;
-            let cache_key = build_cache_key(table, &request.namespace_path);
-            self.table_cache.insert(cache_key, version.clone()).await;
+            self.table_names_in_namespace(&request).await
         }
-        Ok(tables)
     }
 
     async fn list_tables(&self, request: ListTablesRequest) -> Result<ListTablesResponse> {
@@ -1521,24 +1522,37 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
 
         let (request_id, rsp) = self.client.send_with_retry(req, None, true).await?;
         let rsp = self.client.check_response(&request_id, rsp).await?;
-        let version = parse_server_version(&request_id, &rsp)?;
-        let response: ListTablesResponse = rsp.json().await.err_to_http(request_id)?;
-
-        // Cache the tables for future use
-        let namespace_vec = namespace_parts.to_vec();
-        for table in &response.tables {
-            build_table_identifier(table, &namespace_vec)?;
-            let cache_key = build_cache_key(table, &namespace_vec);
-            self.table_cache.insert(cache_key, version.clone()).await;
-        }
-
-        Ok(response)
+        rsp.json().await.err_to_http(request_id)
     }
 
     async fn create_table(&self, mut request: CreateTableRequest) -> Result<Arc<dyn BaseTable>> {
         // The remote create endpoint does not transmit Lance write parameters.
         // Reject them before consuming data or issuing a request, especially
         // for overwrite: silently using the server's format can lose intent.
+        //
+        // Name the blob-base options specifically: they carry data placement
+        // and URI-resolution semantics the server cannot honor, and a generic
+        // "write_options" message would not tell the caller which input to drop.
+        if let Some(params) = request.write_options.lance_write_params.as_ref() {
+            let unsupported = if params
+                .initial_bases
+                .as_ref()
+                .is_some_and(|bases| !bases.is_empty())
+            {
+                Some("initial_bases")
+            } else if params.allow_external_blob_outside_bases {
+                Some("allow_external_blob_outside_bases")
+            } else {
+                None
+            };
+            if let Some(option) = unsupported {
+                return Err(Error::NotSupported {
+                    message: format!(
+                        "{option} is not supported for table creation in LanceDB Enterprise"
+                    ),
+                });
+            }
+        }
         for (option, provided) in [
             (
                 "write_options (including storage_options)",
@@ -1620,19 +1634,15 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
         }
         let rsp = self.client.check_response(&request_id, rsp).await?;
         let version = parse_server_version(&request_id, &rsp)?;
-        let table_identifier = build_table_identifier(&request.name, &request.namespace_path)?;
-        let cache_key = build_cache_key(&request.name, &request.namespace_path);
         let table = Arc::new(RemoteTable::new_with_sql_client(
             self.client.clone(),
             self.db_name.clone(),
-            request.name.clone(),
-            request.namespace_path.clone(),
-            table_identifier,
-            version.clone(),
+            request.name,
+            request.namespace_path,
+            identifier,
+            version,
             self.sql_client.clone(),
         ));
-        self.table_cache.insert(cache_key, version).await;
-
         Ok(table)
     }
 
@@ -1649,7 +1659,7 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
 
         let mut req = self
             .client
-            .post(&format!("/v1/table/{}/clone", table_identifier.clone()))
+            .post(&format!("/v1/table/{}/clone", table_identifier))
             .json(&remote_request);
         if request.exist_ok {
             req = req.query(&[("exist_ok", true)]);
@@ -1668,23 +1678,20 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
         }
 
         let version = parse_server_version(&request_id, &rsp)?;
-        let cache_key = build_cache_key(&request.target_table_name, &request.target_namespace_path);
         let table = Arc::new(RemoteTable::new_with_sql_client(
             self.client.clone(),
             self.db_name.clone(),
-            request.target_table_name.clone(),
-            request.target_namespace_path.clone(),
+            request.target_table_name,
+            request.target_namespace_path,
             table_identifier,
-            version.clone(),
+            version,
             self.sql_client.clone(),
         ));
-        self.table_cache.insert(cache_key, version).await;
-
         Ok(table)
     }
 
     async fn open_table(&self, request: OpenTableRequest) -> Result<Arc<dyn BaseTable>> {
-        // Validate before looking in the cache as well as before sending HTTP.
+        // Validate options before sending HTTP.
         for (option, provided) in [
             ("index_cache_size", request.index_cache_size.is_some()),
             (
@@ -1704,63 +1711,34 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
             }
         }
         let identifier = build_table_identifier(&request.name, &request.namespace_path)?;
-        let cache_key = build_cache_key(&request.name, &request.namespace_path);
 
-        // Every open gets its own checkout, schema cache, and freshness state.
-        if let Some(version) = self.table_cache.get(&cache_key).await {
-            // A cached version can outlive a drop from another connection. Verify that
-            // the table still exists before returning a handle for it.
-            let req = self
-                .client
-                .post(&format!("/v1/table/{}/describe/", identifier))
-                .json(&serde_json::json!({}));
-            let (request_id, rsp) = self.client.send_with_retry(req, None, true).await?;
-            let rsp =
-                RemoteTable::<S>::handle_table_not_found(&request.name, rsp, &request_id).await?;
-            let rsp = self.client.check_response(&request_id, rsp).await?;
-
-            let table = Arc::new(RemoteTable::new_with_sql_client(
-                self.client.clone(),
-                self.db_name.clone(),
-                request.name,
-                request.namespace_path,
-                identifier,
-                version,
-                self.sql_client.clone(),
-            ));
-            table.seed_blob_ranges_capability(rsp.headers());
-            Ok(table)
-        } else {
-            // Describe the table to confirm it exists before moving on.
-            let req = self
-                .client
-                .post(&format!("/v1/table/{}/describe/", identifier));
-            let (request_id, rsp) = self.client.send_with_retry(req, None, true).await?;
-            let rsp =
-                RemoteTable::<S>::handle_table_not_found(&request.name, rsp, &request_id).await?;
-            let rsp = self.client.check_response(&request_id, rsp).await?;
-            let version = parse_server_version(&request_id, &rsp)?;
-            let describe_headers = rsp.headers().clone();
-            let describe_body = rsp.text().await.ok();
-            let table = Arc::new(RemoteTable::new_with_sql_client(
-                self.client.clone(),
-                self.db_name.clone(),
-                request.name.clone(),
-                request.namespace_path.clone(),
-                identifier,
-                version.clone(),
-                self.sql_client.clone(),
-            ));
-            table.seed_blob_ranges_capability(&describe_headers);
-            // This describe already carries the schema, so hand it to the table
-            // instead of making the first schema read fetch it again. A version or
-            // branch pin applied after this invalidates the cache.
-            if let Some(body) = &describe_body {
-                table.seed_schema(body);
-            }
-            self.table_cache.insert(cache_key, version).await;
-            Ok(table)
+        // Check existence and seed each new handle with the live server's
+        // capabilities and table metadata. Checkout and freshness are per handle.
+        // The Lance Namespace REST adapter requires a JSON body for describe.
+        let req = self
+            .client
+            .post(&format!("/v1/table/{}/describe/", identifier))
+            .header(CONTENT_TYPE, "application/json")
+            .body("{}");
+        let (request_id, rsp) = self.client.send_with_retry(req, None, true).await?;
+        let rsp = RemoteTable::<S>::handle_table_not_found(&request.name, rsp, &request_id).await?;
+        let rsp = self.client.check_response(&request_id, rsp).await?;
+        let version = parse_server_version(&request_id, &rsp)?;
+        let table = Arc::new(RemoteTable::new_with_sql_client(
+            self.client.clone(),
+            self.db_name.clone(),
+            request.name,
+            request.namespace_path,
+            identifier,
+            version,
+            self.sql_client.clone(),
+        ));
+        table.seed_from_describe_headers(rsp.headers());
+        // Drain even an unparsable body so the HTTP connection can be reused.
+        if let Ok(body) = rsp.text().await {
+            table.seed_schema(&body);
         }
+        Ok(table)
     }
 
     async fn rename_table(
@@ -1771,8 +1749,6 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
         new_namespace_path: &[String],
     ) -> Result<()> {
         let current_identifier = build_table_identifier(current_name, cur_namespace_path)?;
-        let current_cache_key = build_cache_key(current_name, cur_namespace_path);
-        let new_cache_key = build_cache_key(new_name, new_namespace_path);
 
         let mut body = serde_json::json!({ "new_table_name": new_name });
         if !new_namespace_path.is_empty() {
@@ -1789,10 +1765,6 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
             .json(&body);
         let (request_id, resp) = self.client.send(req).await?;
         self.client.check_response(&request_id, resp).await?;
-        let table = self.table_cache.remove(&current_cache_key).await;
-        if let Some(table) = table {
-            self.table_cache.insert(new_cache_key, table).await;
-        }
         Ok(())
     }
 
@@ -2034,7 +2006,7 @@ impl From<StorageOptions> for RemoteOptions {
 
 #[cfg(test)]
 mod tests {
-    use super::{NamespaceHeaderProviderContext, build_cache_key};
+    use super::NamespaceHeaderProviderContext;
     use crate::listing::{Listing, ListingOptions};
     use futures::TryStreamExt;
     use std::collections::HashMap;
@@ -2137,38 +2109,6 @@ mod tests {
                 "accepted {path:?}"
             );
         }
-    }
-
-    #[test]
-    fn test_cache_key_security() {
-        // Test that cache keys are unique regardless of delimiter manipulation
-
-        // Case 1: Different delimiters should not affect cache key
-        let key1 = build_cache_key("table1", &["ns1".to_string(), "ns2".to_string()]);
-        let key2 = build_cache_key("table1", &["ns1$ns2".to_string()]);
-        assert_ne!(
-            key1, key2,
-            "Cache keys should differ for different namespace structures"
-        );
-
-        // Case 2: Table name containing delimiter should not cause collision
-        let key3 = build_cache_key("ns2$table1", &["ns1".to_string()]);
-        assert_ne!(
-            key1, key3,
-            "Cache key should be different when table name contains delimiter"
-        );
-
-        // Case 3: Empty namespace vs namespace with empty string
-        let key4 = build_cache_key("table1", &[]);
-        let key5 = build_cache_key("table1", &["".to_string()]);
-        assert_ne!(
-            key4, key5,
-            "Empty namespace should differ from namespace with empty string"
-        );
-
-        // Case 4: Verify same inputs produce same key (consistency)
-        let key6 = build_cache_key("table1", &["ns1".to_string(), "ns2".to_string()]);
-        assert_eq!(key1, key6, "Same inputs should produce same cache key");
     }
 
     #[tokio::test]
@@ -2489,10 +2429,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_open_table_checks_that_a_cached_table_still_exists() {
+    async fn test_open_table_rechecks_existence_on_every_open() {
         let describe_calls = Arc::new(AtomicUsize::new(0));
         let calls = describe_calls.clone();
-        let mut db = super::RemoteDatabase::new_mock(move |request| {
+        let db = super::RemoteDatabase::new_mock(move |request| {
             assert_eq!(request.url().path(), "/v1/table/table1/describe/");
             match calls.fetch_add(1, Ordering::SeqCst) {
                 0 => http::Response::builder()
@@ -2506,7 +2446,6 @@ mod tests {
                 call => panic!("unexpected describe call: {call}"),
             }
         });
-        db.table_cache = moka::future::Cache::new(10);
         let conn = Connection::new(
             Arc::new(db),
             Arc::new(crate::embeddings::MemoryRegistry::new()),
@@ -2523,7 +2462,7 @@ mod tests {
     async fn test_open_table_checkout_is_independent_per_handle() {
         let latest = Arc::new(AtomicUsize::new(2));
         let current = latest.clone();
-        let mut db = super::RemoteDatabase::new_mock(move |request| {
+        let db = super::RemoteDatabase::new_mock(move |request| {
             let body = match request.url().path() {
                 "/v1/table/table1/describe/" => {
                     let requested_version = request
@@ -2549,7 +2488,6 @@ mod tests {
             };
             http::Response::builder().status(200).body(body).unwrap()
         });
-        db.table_cache = moka::future::Cache::new(10);
         let conn = Connection::new(
             Arc::new(db),
             Arc::new(crate::embeddings::MemoryRegistry::new()),
@@ -2573,43 +2511,194 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_open_table_seeds_the_schema_from_its_describe() {
+    async fn test_open_table_repeated_opens_seed_schema_location_watermark_and_server_version() {
+        use arrow_array::LargeBinaryArray;
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "image",
+            DataType::LargeBinary,
+            false,
+        )]));
+        let location = "s3://bucket/table1";
+        let description = serde_json::json!({
+            "version": 7,
+            "schema": lance::arrow::json::JsonSchema::try_from(schema.as_ref()).unwrap(),
+            "location": location,
+        })
+        .to_string();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(LargeBinaryArray::from(vec![Some(&b"data"[..])]))],
+        )
+        .unwrap();
+        let mut ipc = Vec::new();
+        {
+            let mut writer = arrow_ipc::writer::StreamWriter::try_new(&mut ipc, &schema).unwrap();
+            writer.write(&batch).unwrap();
+            writer.finish().unwrap();
+        }
+
         let describe_calls = Arc::new(AtomicUsize::new(0));
         let counted = describe_calls.clone();
         let conn = Connection::new_with_handler(move |request| {
-            assert_eq!(request.url().path(), "/v1/table/table1/describe/");
-            counted.fetch_add(1, Ordering::SeqCst);
-            http::Response::builder()
-                .status(200)
-                .body(
-                    r#"{"version": 1, "schema": {"fields": [
-                        {"name": "id", "type": {"type": "int64"}, "nullable": false}
-                    ]}}"#
-                        .to_string(),
-                )
-                .unwrap()
+            let mut response = http::Response::builder().status(200);
+            let body = match request.url().path() {
+                "/v1/table/" => {
+                    response = response.header("phalanx-version", "0.1.0");
+                    br#"{"tables":["table1"]}"#.to_vec()
+                }
+                "/v1/table/table1/describe/" => {
+                    let version = if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                        "0.1.0"
+                    } else {
+                        "0.5.0"
+                    };
+                    response = response.header("phalanx-version", version);
+                    description.as_bytes().to_vec()
+                }
+                "/v1/table/table1/count_rows/" => {
+                    assert_eq!(request.headers()["x-lancedb-min-read-version"], "7");
+                    b"1".to_vec()
+                }
+                "/v1/table/table1/fetch_blobs/" => {
+                    response =
+                        response.header(reqwest::header::CONTENT_TYPE, ARROW_STREAM_CONTENT_TYPE);
+                    ipc.clone()
+                }
+                path => panic!("unexpected path: {path}"),
+            };
+            response.body(body).unwrap()
         });
 
-        let table = conn.open_table("table1").execute().await.unwrap();
-        let schema = table.schema().await.unwrap();
+        assert_eq!(conn.table_names().execute().await.unwrap(), ["table1"]);
+        let first = conn.open_table("table1").execute().await.unwrap();
+        let second = conn.open_table("table1").execute().await.unwrap();
+        for table in [&first, &second] {
+            assert_eq!(table.schema().await.unwrap(), schema);
+            assert_eq!(table.uri().await.unwrap(), location);
+            assert_eq!(table.count_rows(None).await.unwrap(), 1);
+        }
+        assert!(matches!(
+            first.fetch_blobs("image", &[0]).await,
+            Err(Error::NotSupported { .. })
+        ));
+        assert_eq!(
+            second.fetch_blobs("image", &[0]).await.unwrap().value(0),
+            b"data"
+        );
+        assert_eq!(describe_calls.load(Ordering::SeqCst), 2);
+    }
 
-        assert_eq!(schema.field(0).name(), "id");
-        assert_eq!(describe_calls.load(Ordering::SeqCst), 1);
+    #[tokio::test]
+    async fn test_open_table_reuses_http11_keep_alive_connection() {
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        const VALID: &[u8] = br#"{"version":7,"schema":{"fields":[
+            {"name":"id","type":{"type":"int64"},"nullable":false}]}}"#;
+        const INVALID: &[u8] = br#"{"table":"table1"}"#;
+        const PADDING: &[u8] = &[b' '; 64 * 1024];
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let db = super::RemoteDatabase::try_new(
+            "db://test",
+            "fake",
+            "us-east-1",
+            super::RemoteHostOverrides {
+                rest: Some(format!("http://{}", listener.local_addr().unwrap())),
+                sql: None,
+            },
+            ClientConfig::default(),
+            Default::default(),
+            None,
+        )
+        .unwrap();
+        let conn = Connection::new(
+            Arc::new(db),
+            Arc::new(crate::embeddings::MemoryRegistry::new()),
+        );
+
+        let serve = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            let responses = async {
+                for body in [VALID, VALID, INVALID, VALID] {
+                    line.clear();
+                    socket.read_line(&mut line).await.unwrap();
+                    assert_eq!(line.trim_end(), "POST /v1/table/table1/describe/ HTTP/1.1");
+
+                    let mut content_length = 0;
+                    loop {
+                        line.clear();
+                        assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = value.trim().parse().unwrap();
+                        }
+                    }
+                    let drained = tokio::io::copy(
+                        &mut (&mut socket).take(content_length),
+                        &mut tokio::io::sink(),
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(drained, content_length);
+
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: {}\r\n\r\n",
+                        body.len() + 2 * PADDING.len()
+                    );
+                    socket.write_all(header.as_bytes()).await.unwrap();
+                    socket.flush().await.unwrap();
+                    // The padding cannot fit in Hyper's read buffer.
+                    socket.write_all(PADDING).await.unwrap();
+                    socket.write_all(PADDING).await.unwrap();
+                    socket.write_all(body).await.unwrap();
+                }
+            };
+            tokio::select! {
+                () = responses => {}
+                _ = listener.accept() => panic!("opening the table created a second TCP connection"),
+            }
+        };
+        let opens = async {
+            for valid in [true, true, false, true] {
+                let table = conn.open_table("table1").execute().await.unwrap();
+                if valid {
+                    assert_eq!(table.schema().await.unwrap().field(0).name(), "id");
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(serve, opens) })
+            .await
+            .expect("all four describe requests must complete on one connection");
     }
 
     #[tokio::test]
     async fn test_open_table_survives_a_describe_body_it_cannot_parse() {
-        let conn = Connection::new_with_handler(|request| {
-            assert_eq!(request.url().path(), "/v1/table/table1/describe/");
-            http::Response::builder()
+        let conn = Connection::new_with_handler(|request| match request.url().path() {
+            "/v1/table/table1/describe/" => http::Response::builder()
                 .status(200)
-                .body(r#"{"table": "table1"}"#.to_string())
-                .unwrap()
+                .header("x-lancedb-version", "7")
+                .body(r#"{"table": "table1"}"#)
+                .unwrap(),
+            "/v1/table/table1/count_rows/" => {
+                assert_eq!(request.headers()["x-lancedb-min-read-version"], "7");
+                http::Response::builder().status(200).body("1").unwrap()
+            }
+            path => panic!("unexpected path: {path}"),
         });
 
         let table = conn.open_table("table1").execute().await.unwrap();
 
         assert_eq!(table.name(), "table1");
+        assert_eq!(table.count_rows(None).await.unwrap(), 1);
     }
 
     #[tokio::test]
@@ -2770,7 +2859,9 @@ mod tests {
         let mut bytes = vec![0; 128 * 72 * 1024];
         SmallRng::seed_from_u64(4977).fill_bytes(&mut bytes);
         let strings: Vec<String> = bytes
-            .chunks_exact(72 * 1024)
+            .as_chunks::<{ 72 * 1024 }>()
+            .0
+            .iter()
             .map(|chunk| chunk.iter().map(|b| char::from(b'!' + b % 90)).collect())
             .collect();
         let mut batches = Vec::new();
@@ -2900,32 +2991,108 @@ mod tests {
         }
     }
 
-    #[rstest]
     #[tokio::test]
-    async fn test_open_rejects_local_options_even_when_cached(#[values(false, true)] cached: bool) {
-        let mut db = super::RemoteDatabase::new_mock(|request| {
+    async fn test_create_rejects_blob_base_options_before_reading_input() {
+        let conn = Connection::new_with_handler(|_| -> http::Response<&'static str> {
+            panic!("must not send a create request")
+        });
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let base = crate::BasePath::new(1, "s3://bucket/prefix".to_string(), None, false);
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let data: Box<dyn arrow_array::RecordBatchReader + Send> = Box::new(CountingReader {
+            schema: schema.clone(),
+            reads: reads.clone(),
+        });
+        let err = conn
+            .create_table("table1", data)
+            .initial_bases(vec![base])
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::NotSupported { ref message } if message.contains("initial_bases")),
+            "got {err:?}"
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+        let err = conn
+            .create_empty_table("table1", schema)
+            .allow_external_blob_outside_bases(true)
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::NotSupported { ref message } if message.contains("allow_external_blob_outside_bases")),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_create_accepts_empty_blob_base_options() {
+        // Empty bases and the explicit opt-out are not customization: the remote
+        // create must stay an ordinary request.
+        let conn = Connection::new_with_handler(|request| {
             assert_eq!(request.url().path(), "/v1/table/table1/create/");
             http::Response::builder().status(200).body("").unwrap()
         });
-        db.table_cache = moka::future::Cache::new(10);
-        let table_cache = db.table_cache.clone();
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let data = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
+        )
+        .unwrap();
+        for builder in [
+            conn.create_table("table1", data)
+                .initial_bases(Vec::new())
+                .allow_external_blob_outside_bases(false),
+            conn.create_empty_table("table1", schema)
+                .initial_bases(Vec::new())
+                .allow_external_blob_outside_bases(false),
+        ] {
+            assert!(builder.execute().await.is_ok());
+        }
+    }
+
+    struct CountingReader {
+        schema: Arc<Schema>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl Iterator for CountingReader {
+        type Item = Result<RecordBatch, arrow_schema::ArrowError>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            None
+        }
+    }
+
+    impl arrow_array::RecordBatchReader for CountingReader {
+        fn schema(&self) -> arrow_schema::SchemaRef {
+            self.schema.clone()
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_open_rejects_embedded_options_even_after_create(
+        #[values(false, true)] after_create: bool,
+    ) {
+        let db = super::RemoteDatabase::new_mock(|request| {
+            assert_eq!(request.url().path(), "/v1/table/table1/create/");
+            http::Response::builder().status(200).body("").unwrap()
+        });
         let conn = Connection::new(
             Arc::new(db),
             Arc::new(crate::embeddings::MemoryRegistry::new()),
         );
-        if cached {
+        if after_create {
             conn.create_empty_table("table1", Arc::new(Schema::empty()))
                 .execute()
                 .await
                 .unwrap();
         }
-        assert_eq!(
-            table_cache
-                .get(&build_cache_key("table1", &[]))
-                .await
-                .is_some(),
-            cached
-        );
         for (option, builder) in [
             (
                 "index_cache_size",
@@ -2980,7 +3147,7 @@ mod tests {
         #[case] existing_field: Field,
         #[case] matches: bool,
         #[values(false, true)] empty: bool,
-        #[values(false, true)] cached: bool,
+        #[values(false, true)] previously_opened: bool,
     ) {
         let existing_schema = Schema::new(vec![existing_field]);
         let description = serde_json::json!({
@@ -2988,7 +3155,9 @@ mod tests {
             "schema": lance::arrow::json::JsonSchema::try_from(&existing_schema).unwrap(),
         })
         .to_string();
-        let mut db = super::RemoteDatabase::new_mock(move |request| {
+        let describe_calls = Arc::new(AtomicUsize::new(0));
+        let calls = describe_calls.clone();
+        let db = super::RemoteDatabase::new_mock(move |request| {
             assert_eq!(request.method(), &reqwest::Method::POST);
             match request.url().path() {
                 "/v1/table/table1/create/" => {
@@ -2998,19 +3167,21 @@ mod tests {
                         .body("Table table1 already exists".to_string())
                         .unwrap()
                 }
-                "/v1/table/table1/describe/" => http::Response::builder()
-                    .status(200)
-                    .body(description.clone())
-                    .unwrap(),
+                "/v1/table/table1/describe/" => {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    http::Response::builder()
+                        .status(200)
+                        .body(description.clone())
+                        .unwrap()
+                }
                 path => panic!("unexpected path: {path}"),
             }
         });
-        db.table_cache = moka::future::Cache::new(10);
         let conn = Connection::new(
             Arc::new(db),
             Arc::new(crate::embeddings::MemoryRegistry::new()),
         );
-        if cached {
+        if previously_opened {
             conn.open_table("table1").execute().await.unwrap();
         }
 
@@ -3037,6 +3208,10 @@ mod tests {
             assert!(matches!(result, Err(Error::Schema { message })
                 if message == "Provided schema does not match existing table schema"));
         }
+        assert_eq!(
+            describe_calls.load(Ordering::SeqCst),
+            1 + usize::from(previously_opened)
+        );
     }
 
     #[tokio::test]
@@ -4508,7 +4683,7 @@ mod tests {
                     http::Response::builder()
                         .status(200)
                         .body(
-                            r#"{"jobs": [{"job_id": "job-2", "table": "t2", "job_type": "create_index", "state": "succeeded", "created_at_millis": 2000}, {"job_id": "job-3", "table": "t3", "job_type": "create_index", "state": "timed_out", "created_at_millis": 3000}]}"#,
+                            r#"{"jobs": [{"job_id": "job-2", "table": "t2", "job_type": "create_index", "state": "succeeded", "created_at_millis": 2000}, {"job_id": "job-3", "table": "t3", "job_type": "create_index", "state": "timed_out", "created_at_millis": 3000, "completed_at_millis": 3000, "duration_millis": 0, "columns": ["embedding"], "function_name": "features$embed", "function_version": "7", "failure": {"phase": "execute", "message": "worker failed", "retryable": false}}]}"#,
                         )
                         .unwrap()
                 }
@@ -4526,11 +4701,26 @@ mod tests {
         assert_eq!(jobs[0].progress.as_ref().unwrap()["rows_computed"], 4);
         assert_eq!(jobs[0].phase.as_deref(), Some("running"));
         assert!(jobs[0].paused);
+        assert_eq!(jobs[0].completed_at_millis, None);
+        assert_eq!(jobs[0].duration_millis, None);
+        assert!(jobs[0].columns.is_empty());
+        assert_eq!(jobs[0].function_name, None);
+        assert_eq!(jobs[0].function_version, None);
+        assert_eq!(jobs[0].failure, None);
         assert_eq!(jobs[1].job_id, "job-2");
         assert_eq!(jobs[1].state, "finished");
         assert_eq!(jobs[1].created_at_millis, 2000);
         assert_eq!(jobs[2].job_id, "job-3");
         assert_eq!(jobs[2].state, "failed");
+        assert_eq!(jobs[2].completed_at_millis, Some(3000));
+        assert_eq!(jobs[2].duration_millis, Some(0));
+        assert_eq!(jobs[2].columns, ["embedding"]);
+        assert_eq!(jobs[2].function_name.as_deref(), Some("features$embed"));
+        assert_eq!(jobs[2].function_version.as_deref(), Some("7"));
+        let failure = jobs[2].failure.as_ref().unwrap();
+        assert_eq!(failure.message.as_deref(), Some("worker failed"));
+        assert_eq!(failure.retryable, Some(false));
+        assert_eq!(failure.traceback, None);
     }
 
     #[tokio::test]
@@ -4944,6 +5134,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn function_refresh_status_tracks_capacity_without_ending_wait() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let count = polls.clone();
+        let conn = Connection::new_with_handler(move |request| {
+            assert_eq!(request.url().path(), "/v1/jobs/describe");
+            // Open, status while waiting, status after admission, another wait
+            // observed inside wait(), and finally a successful completion.
+            let (state, phase) = match count.fetch_add(1, Ordering::SeqCst) {
+                0 | 1 | 3 => ("IN_PROGRESS", "waiting_for_capacity"),
+                2 => ("IN_PROGRESS", "running"),
+                _ => ("SUCCEEDED", "waiting_for_capacity"),
+            };
+            http::Response::builder()
+                .status(200)
+                .body(
+                    serde_json::json!({
+                        "job_id": "job-1", "job_type": "function_refresh",
+                        "job_state": state, "phase": phase, "creation_ms": 1
+                    })
+                    .to_string(),
+                )
+                .unwrap()
+        });
+        let job = conn.open_job("job-1").await.unwrap();
+        assert_eq!(job.status().await.unwrap(), "waiting_for_capacity");
+        assert_eq!(job.state().as_deref(), Some("running"));
+        assert_eq!(job.status().await.unwrap(), "running");
+        job.wait().await.unwrap();
+        assert_eq!(job.status().await.unwrap(), "finished");
+        assert!(polls.load(Ordering::SeqCst) >= 6);
+    }
+
+    #[tokio::test]
+    async fn capacity_status_requires_an_active_function_refresh() {
+        for (job_type, lifecycle, phase, paused_at) in [
+            (
+                "create_index",
+                "in_progress",
+                Some("waiting_for_capacity"),
+                None,
+            ),
+            (
+                "function_refresh",
+                "in_progress",
+                Some("waiting_for_capacity"),
+                Some(42),
+            ),
+            (
+                "function_refresh",
+                "queued",
+                Some("waiting_for_capacity"),
+                None,
+            ),
+            ("function_refresh", "in_progress", None, None),
+        ] {
+            let conn = Connection::new_with_handler(move |_| {
+                http::Response::builder().status(200).body(
+                    serde_json::json!({
+                        "job_id": "job-1", "job_type": job_type, "job_state": "IN_PROGRESS",
+                        "lifecycle_state": lifecycle, "phase": phase, "paused_at_millis": paused_at
+                    }).to_string()
+                ).unwrap()
+            });
+            let job = conn.open_job("job-1").await.unwrap();
+            assert_eq!(job.status().await.unwrap(), "running");
+        }
+    }
+
+    #[tokio::test]
     async fn test_conn_job_waits_to_done() {
         let polls = Arc::new(AtomicUsize::new(0));
         let polls_ref = polls.clone();
@@ -4981,6 +5240,12 @@ mod tests {
         for seconds in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             let result = db
                 .create_materialized_view_async(CreateMaterializedViewRequest {
+                    gpu_class: Default::default(),
+                    gpu_count: Default::default(),
+                    total_cpu_millis: None,
+                    total_memory_bytes: None,
+                    total_gpu_count: None,
+
                     exist_ok: false,
                     name: "adults".into(),
                     namespace_path: vec![],

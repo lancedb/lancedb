@@ -106,6 +106,11 @@ pub(crate) struct WriteProgressTracker {
     /// Multipart progress excludes input scanning and counts only acknowledged parts.
     acknowledged_parts: AtomicBool,
     active_tasks: Arc<AtomicUsize>,
+    /// Set once the write is over (success, error, or cancellation). The final
+    /// `done=true` callback is deferred until every tracked task has exited.
+    finish_requested: AtomicBool,
+    /// Guards against emitting the final callback twice.
+    finished: AtomicBool,
     total_tasks: AtomicUsize,
     start: Instant,
     /// Known total rows from the input source, if available.
@@ -120,6 +125,8 @@ impl WriteProgressTracker {
             wire_bytes: AtomicUsize::new(0),
             acknowledged_parts: AtomicBool::new(false),
             active_tasks: Arc::new(AtomicUsize::new(0)),
+            finish_requested: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
             total_tasks: AtomicUsize::new(1),
             start: Instant::now(),
             total_rows,
@@ -138,9 +145,13 @@ impl WriteProgressTracker {
     }
 
     /// Increment the active task count. Returns a guard that decrements on drop.
-    pub fn track_task(&self) -> ActiveTaskGuard {
-        self.active_tasks.fetch_add(1, Ordering::Relaxed);
-        ActiveTaskGuard(self.active_tasks.clone())
+    ///
+    /// When the last guard drops after [`Self::finish`] was requested, the final
+    /// `done=true` callback is emitted. This keeps `done` from being reported
+    /// while detached writers are still running.
+    pub fn track_task(self: &Arc<Self>) -> ActiveTaskGuard {
+        self.active_tasks.fetch_add(1, Ordering::SeqCst);
+        ActiveTaskGuard(self.clone())
     }
 
     /// Record a batch of rows passing through the scan node.
@@ -148,6 +159,12 @@ impl WriteProgressTracker {
         // Lock order: callback first, then rows_and_bytes. This is the only
         // order used anywhere, so deadlocks cannot occur.
         let mut cb = self.callback.lock().unwrap_or_else(|e| e.into_inner());
+        // The terminal callback has already fired: writers that finish later
+        // (e.g. Lance's write-progress callback) must not emit progress after
+        // `done=true`.
+        if self.finished.load(Ordering::SeqCst) {
+            return;
+        }
         let mut guard = self
             .rows_and_bytes
             .lock()
@@ -164,6 +181,12 @@ impl WriteProgressTracker {
     /// Record one successfully staged part, after any retries have finished.
     pub fn record_acknowledged_part(&self, rows: usize, bytes: usize) {
         let mut cb = self.callback.lock().unwrap_or_else(|e| e.into_inner());
+        // The terminal callback has already fired: writers that finish later
+        // (e.g. Lance's write-progress callback) must not emit progress after
+        // `done=true`.
+        if self.finished.load(Ordering::SeqCst) {
+            return;
+        }
         let mut guard = self
             .rows_and_bytes
             .lock()
@@ -183,6 +206,12 @@ impl WriteProgressTracker {
     pub fn record_bytes(&self, bytes: usize) {
         self.wire_bytes.fetch_add(bytes, Ordering::Relaxed);
         let mut cb = self.callback.lock().unwrap_or_else(|e| e.into_inner());
+        // The terminal callback has already fired: writers that finish later
+        // (e.g. Lance's write-progress callback) must not emit progress after
+        // `done=true`.
+        if self.finished.load(Ordering::SeqCst) {
+            return;
+        }
         let guard = self
             .rows_and_bytes
             .lock()
@@ -197,6 +226,21 @@ impl WriteProgressTracker {
     /// `total_rows` is always `Some` on the final callback: it uses the known
     /// total if available, or falls back to the number of rows actually written.
     pub fn finish(&self) {
+        self.finish_requested.store(true, Ordering::SeqCst);
+        self.emit_final_if_drained();
+    }
+
+    /// Emit the terminal callback only once every tracked task has exited.
+    fn emit_final_if_drained(&self) {
+        if !self.finish_requested.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.active_tasks.load(Ordering::SeqCst) != 0 {
+            return;
+        }
+        if self.finished.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let mut cb = self.callback.lock().unwrap_or_else(|e| e.into_inner());
         let guard = self
             .rows_and_bytes
@@ -230,18 +274,22 @@ impl WriteProgressTracker {
 }
 
 /// RAII guard that decrements the active task count when dropped.
-pub(crate) struct ActiveTaskGuard(Arc<AtomicUsize>);
+pub(crate) struct ActiveTaskGuard(Arc<WriteProgressTracker>);
 
 impl Drop for ActiveTaskGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        let previous = self.0.active_tasks.fetch_sub(1, Ordering::SeqCst);
+        if previous == 1 {
+            self.0.emit_final_if_drained();
+        }
     }
 }
 
 /// RAII guard that calls [`WriteProgressTracker::finish`] on drop.
 ///
-/// This ensures the final `done=true` callback fires even if the write
-/// errors or the future is cancelled.
+/// This requests the final callback; it is only emitted once every tracked
+/// writer has left its guard, so a cancelled write cannot report `done=true`
+/// while background tasks are still running.
 pub(crate) struct FinishOnDrop(pub Option<Arc<WriteProgressTracker>>);
 
 impl Drop for FinishOnDrop {

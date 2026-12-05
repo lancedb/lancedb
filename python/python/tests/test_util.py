@@ -12,6 +12,7 @@ from typing import Optional
 from lancedb.conftest import MockTextEmbeddingFunction
 from lancedb.embeddings.base import EmbeddingFunctionConfig
 from lancedb.embeddings.registry import EmbeddingFunctionRegistry
+from lancedb.index import FTS
 from lancedb.table import (
     _append_vector_columns,
     _cast_to_target_schema,
@@ -24,6 +25,7 @@ from lancedb.table import (
     has_nan_values,
     sanitize_create_table,
 )
+import numpy as np
 import pyarrow as pa
 import polars as pl
 import pytest
@@ -33,6 +35,7 @@ from lancedb.util import (
     get_uri_location,
     get_uri_scheme,
     inf_vector_column_query,
+    infer_vector_column_name,
     join_uri,
     value_to_sql,
 )
@@ -271,6 +274,35 @@ def test_value_to_sql_time_and_timedelta(tmp_path):
         assert table.search().where(where).to_arrow()["id"].to_pylist() == [1]
 
 
+@pytest.mark.parametrize(
+    "value,count,unit",
+    [
+        (np.timedelta64(3_000_000, "ns"), 3_000_000, "Nanosecond"),
+        (np.timedelta64(3, "ms"), 3, "Millisecond"),
+        (np.timedelta64(-2, "s"), -2, "Second"),
+        (np.timedelta64(1, "D"), 86400, "Second"),
+        (np.timedelta64(-2, "W"), -1209600, "Second"),
+        (np.timedelta64(2, "h"), 7200, "Second"),
+        (np.timedelta64(2, "m"), 120, "Second"),
+        (np.timedelta64(3, "2ms"), 6, "Millisecond"),
+    ],
+)
+def test_value_to_sql_numpy_timedelta(value, count, unit):
+    assert value_to_sql(value) == f"arrow_cast({count}, 'Duration({unit})')"
+
+
+def test_value_to_sql_numpy_timedelta_special_values():
+    assert value_to_sql(np.timedelta64("NaT")) == "NULL"
+    with pytest.raises(ValueError, match="NumPy timedelta64 unit"):
+        value_to_sql(np.timedelta64(5))
+
+
+@pytest.mark.parametrize("count", [2**62, -(2**62)])
+def test_value_to_sql_numpy_timedelta_overflow(count):
+    with pytest.raises(ValueError, match="out of range"):
+        value_to_sql(np.timedelta64(count, "D"))
+
+
 def test_value_to_sql_keeps_nanoseconds(tmp_path):
     # Arrow scalars and pandas.Timedelta values can hold nanoseconds, which a
     # Python timedelta or time would round to microseconds.
@@ -405,6 +437,33 @@ def test_value_to_sql_nan_and_infinity(tmp_path):
     assert rows[2]["f64"] == math.inf and rows[2]["f32"] == math.inf
     assert rows[3]["f64"] == -math.inf and rows[3]["f32"] == -math.inf
     assert rows[4]["f64"] == 4.0 and rows[4]["f32"] == 4.0
+
+
+def test_value_to_sql_enum_members(tmp_path):
+    # str() of an int- or float-valued Enum member is its name, which SQL reads
+    # as a field access, and a plain Enum member raised NotImplementedError.
+    import enum
+
+    class Priority(int, enum.Enum):
+        LOW = 1
+        HIGH = 2
+
+    class Weight(float, enum.Enum):
+        HALF = 0.5
+
+    class Color(enum.Enum):
+        RED = "red"
+
+    assert value_to_sql(Priority.HIGH) == "2"
+    assert value_to_sql(Weight.HALF) == "0.5"
+    assert value_to_sql(Color.RED) == "'red'"
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "test", pa.table({"id": [1], "p": [1], "w": [1.0], "c": ["blue"]})
+    )
+    table.update(values={"p": Priority.HIGH, "w": Weight.HALF, "c": Color.RED})
+    assert table.to_arrow().to_pylist() == [{"id": 1, "p": 2, "w": 0.5, "c": "red"}]
 
 
 def test_append_vector_columns():
@@ -888,6 +947,23 @@ def test_infer_target_schema():
     expected = example
     output, _ = _infer_target_schema(data.to_reader())
     assert output == expected
+
+
+@pytest.mark.parametrize(
+    ("name", "data_type"),
+    [
+        ("vector", pa.list_(pa.float32())),
+        ("embedding", pa.large_list(pa.float64())),
+        ("vector", pa.list_(pa.int32())),
+    ],
+)
+def test_infer_target_schema_empty_reader(name, data_type):
+    data = pa.table({name: pa.array([], type=data_type)})
+
+    schema, reader = _infer_target_schema(data.to_reader())
+
+    assert schema == data.schema
+    assert sum(batch.num_rows for batch in reader) == 0
 
 
 def test_infer_target_schema_with_vector_embedding_names():
@@ -1491,3 +1567,101 @@ def test_inf_vector_column_query_dim_mismatch_with_multiple_columns():
 
     with pytest.raises(ValueError, match="more than one vector column"):
         inf_vector_column_query(schema, dim=99)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_api", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("vector_count", [0, 1, 2])
+async def test_auto_string_query_runs_fts_without_embeddings(
+    tmp_path, monkeypatch, async_api, vector_count
+):
+    columns = {"id": [1, 2], "text": ["quick brown fox", "lazy dog"]}
+    for dim in range(2, 2 + vector_count):
+        columns[f"vec_{dim}"] = pa.array([[1.0] * dim] * 2, pa.list_(pa.float32(), dim))
+    table = lancedb.connect(tmp_path).create_table("documents", pa.table(columns))
+    table.create_index("text", config=FTS())
+
+    if async_api:
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.open_table("documents")
+
+        async def unexpected_list_indices(self):
+            pytest.fail("Automatic FTS without embeddings should not list indices")
+
+        monkeypatch.setattr(type(table), "list_indices", unexpected_list_indices)
+        rows = await (await table.search("fox")).to_list()
+    else:
+        rows = table.search("fox").to_list()
+    assert [row["id"] for row in rows] == [1]
+
+
+@pytest.mark.parametrize("column", ["gone", "text"])
+def test_auto_string_query_ignores_stale_embedding_metadata(column):
+    config = EmbeddingFunctionConfig(
+        source_column="text",
+        vector_column=column,
+        function=MockTextEmbeddingFunction.create(),
+    )
+    schema = pa.schema(
+        [
+            pa.field("text", pa.string()),
+            pa.field("va", pa.list_(pa.float32(), 2)),
+            pa.field("vb", pa.list_(pa.float32(), 3)),
+        ],
+        metadata=EmbeddingFunctionRegistry.get_instance().get_table_metadata([config]),
+    )
+    assert infer_vector_column_name(schema, "auto", "fox", None) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_api", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "vector_columns, embedded_columns",
+    [
+        pytest.param(["vec`1"], ["vec`1"], id="single-vector"),
+        pytest.param(["vec-1", "vec-2"], ["vec-1"], id="one-configured"),
+        pytest.param(["vec-1", "vec-2"], ["vec-1", "vec-2"], id="both-configured"),
+    ],
+)
+async def test_auto_string_query_with_literal_vector_columns(
+    tmp_path, async_api, vector_columns, embedded_columns
+):
+    func = MockTextEmbeddingFunction.create()
+    configs = [
+        EmbeddingFunctionConfig(source_column="text", vector_column=name, function=func)
+        for name in embedded_columns
+    ]
+    columns = {"id": [1, 2], "text": ["puppy dogs", "kitten cat"]}
+    vectors = pa.array(
+        func.generate_embeddings(columns["text"]), pa.list_(pa.float32(), func.ndims())
+    )
+    columns[vector_columns[0]] = vectors
+    for name in vector_columns[1:]:
+        columns[name] = vectors.take([1, 0])
+    table = lancedb.connect(tmp_path).create_table(
+        "documents", pa.table(columns), embedding_functions=configs
+    )
+
+    query = "puppy dogs"
+    ambiguous = len(vector_columns) > 1
+    if async_api:
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.open_table("documents")
+        if ambiguous:
+            with pytest.raises(ValueError, match="more than one vector column"):
+                await table.search(query)
+        builder = await table.search(
+            query, vector_column_name="vec-1" if ambiguous else None
+        )
+        rows = await builder.limit(1).to_list()
+    else:
+        if ambiguous:
+            with pytest.raises(ValueError, match="more than one vector column"):
+                table.search(query)
+        rows = (
+            table.search(query, vector_column_name="vec-1" if ambiguous else None)
+            .limit(1)
+            .to_list()
+        )
+    assert rows[0]["id"] == 1
+    assert rows[0]["_distance"] == pytest.approx(0.0)

@@ -4,7 +4,6 @@
 from functools import cached_property
 from typing import TYPE_CHECKING, List, Optional, Union
 import logging
-from urllib.parse import urlparse
 
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
@@ -41,6 +40,12 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
         )
     ```
 
+    For Azure OpenAI, set `use_azure=True` and use `azure_endpoint` for
+    the resource URL and `name` for the deployment name. Set either
+    `azure_endpoint` or `base_url`. The SDK uses `base_url` as the API base
+    for gateways and deployment URLs. The SDK reads `AZURE_OPENAI_ENDPOINT`
+    when neither URL is set and `OPENAI_API_VERSION` when `api_version` is
+    unset.
     """
 
     name: str = "text-embedding-ada-002"
@@ -50,10 +55,9 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
     organization: Optional[str] = None
     api_key: Optional[str] = None
 
-    # Set true to use Azure OpenAI API
+    # Azure OpenAI client options
     use_azure: bool = False
-    # Azure OpenAI API version. Falls back to the OPENAI_API_VERSION
-    # environment variable when not set. Only used when `use_azure` is true.
+    azure_endpoint: Optional[str] = None
     api_version: Optional[str] = None
 
     def ndims(self):
@@ -64,7 +68,10 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
         return ["api_key"]
 
     def endpoints(self) -> List[str]:
-        return [self.base_url] if self.base_url else []
+        urls = [self.base_url] if self.base_url else []
+        if self.use_azure and self.azure_endpoint:
+            urls.append(self.azure_endpoint)
+        return urls
 
     @staticmethod
     def model_names():
@@ -103,14 +110,17 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
         texts: list[str] or np.ndarray (of str)
             The texts to embed
         """
-        openai = attempt_import_or_raise("openai")
-
         valid_texts = []
         valid_indices = []
         for idx, text in enumerate(texts):
             if text:
                 valid_texts.append(text)
                 valid_indices.append(idx)
+
+        if not valid_texts:
+            return [None] * len(texts)
+
+        openai = attempt_import_or_raise("openai")
 
         # TODO retry, rate limit, token limit
         def embed_batch(texts_batch, indices_batch):
@@ -124,7 +134,20 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
                 kwargs["dimensions"] = self.dim
 
             rs = self._openai_client.embeddings.create(**kwargs)
-            return {idx: v.embedding for v, idx in zip(rs.data, indices_batch)}
+            embeddings = {}
+            for item in rs.data:
+                index = item.index
+                if type(index) is not int or not 0 <= index < len(indices_batch):
+                    raise ValueError(
+                        f"OpenAI returned an invalid embedding index: {index!r}"
+                    )
+                row_index = indices_batch[index]
+                if row_index in embeddings:
+                    raise ValueError(
+                        f"OpenAI returned a duplicate embedding index: {index}"
+                    )
+                embeddings[row_index] = item.embedding
+            return embeddings
 
         def embed_one_or_log(idx, text):
             # Retry a single rejected input
@@ -154,13 +177,7 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
         openai = attempt_import_or_raise("openai")
         kwargs = {}
         if self.base_url:
-            if self.use_azure and not urlparse(self.base_url).path.strip("/"):
-                # A bare resource URL such as https://<name>.openai.azure.com
-                # must be passed as `azure_endpoint` so that the client adds
-                # the `/openai/deployments/<model>` prefix to request paths.
-                kwargs["azure_endpoint"] = self.base_url
-            else:
-                kwargs["base_url"] = self.base_url
+            kwargs["base_url"] = self.base_url
         if self.default_headers:
             kwargs["default_headers"] = self.default_headers
         if self.organization:
@@ -169,7 +186,9 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
             kwargs["api_key"] = self.api_key
 
         if self.use_azure:
-            if self.api_version:
+            if self.azure_endpoint:
+                kwargs["azure_endpoint"] = self.azure_endpoint
+            if self.api_version is not None:
                 kwargs["api_version"] = self.api_version
             return openai.AzureOpenAI(**kwargs)
         else:

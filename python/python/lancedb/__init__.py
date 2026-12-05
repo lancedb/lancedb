@@ -29,7 +29,6 @@ from ._lancedb import (
 )
 from ._lancedb import FunctionErrorFragment as FunctionErrorFragment
 from ._lancedb import FunctionErrorRecord as FunctionErrorRecord
-from ._lancedb import FunctionErrors as FunctionErrors
 from ._lancedb import GpuClass as GpuClass
 from ._lancedb import RTEWriteSpec
 from ._lancedb import tokenize as _tokenize
@@ -39,13 +38,18 @@ from .db import AsyncConnection, DBConnection, LanceDBConnection
 from .remote import ClientConfig
 from .remote.db import RemoteDBConnection
 from .expr import Expr, col, lit, func
-from .schema import blob, vector
+from .schema import BasePath, blob, blob_uri_array, vector
 from ._blob_reader import BlobReader as BlobReader
-from .job import AsyncJob, Job
+from .job import AsyncJob, Job, JobState
 from .sql import AsyncQuery as AsyncSqlQuery
 from .sql import Query as SqlQuery
 from .sql import QueryDescription
 from .functions import (
+    FunctionErrors as FunctionErrors,
+    AsyncFunctionErrors as AsyncFunctionErrors,
+    FunctionErrorGroup as FunctionErrorGroup,
+    FunctionProvenance as FunctionProvenance,
+    FunctionValueProvenance as FunctionValueProvenance,
     AssignmentMapping as AssignmentMapping,
     FunctionArtifactRequest as FunctionArtifactRequest,
     FunctionApplication as FunctionApplication,
@@ -74,7 +78,8 @@ from .materialized_view import (
 )
 from .view import ViewDescription as ViewDescription
 from .graph import PropertyGraph, PropertyGraphDescription
-from .table import AsyncTable, CompactionOptions, Table
+from .table import AsyncStagedWrite, AsyncTable, CompactionOptions, StagedWrite, Table
+from .query import ColumnOrdering as ColumnOrdering
 from .types import BaseTokenizerType
 from ._lancedb import Session
 from .namespace import (
@@ -395,6 +400,10 @@ def tokenize(
     code flags (``split_identifiers``, ``split_on_numerics``, ``preserve_original``
     and ``index_operators``) behave as they do on :class:`lancedb.index.FTS`.
 
+    Supported Jieba and Lindera dictionaries are downloaded on first use and
+    reused offline. Set ``LANCE_LANGUAGE_MODEL_HOME`` to select a preinstalled
+    dictionary and disable downloads. See [FTS][lancedb.index.FTS].
+
     Examples
     --------
     Inspect the identifier and subwords produced by the code analyzer:
@@ -672,12 +681,19 @@ __all__ = [
     "AsyncSqlQuery",
     "AsyncLanceNamespaceDBConnection",
     "AsyncTable",
+    "AsyncStagedWrite",
+    "StagedWrite",
     "CompactionOptions",
     "FtsToken",
     "FunctionColumnAutoRefreshStatus",
     "FunctionColumnLastRefreshJob",
     "FunctionColumnStatus",
     "FunctionColumnVersionStatus",
+    "FunctionErrors",
+    "AsyncFunctionErrors",
+    "FunctionErrorGroup",
+    "FunctionProvenance",
+    "FunctionValueProvenance",
     "col",
     "Expr",
     "func",
@@ -686,9 +702,12 @@ __all__ = [
     "sanitize_uri",
     "blob",
     "BlobType",
+    "BasePath",
+    "blob_uri_array",
     "vector",
     "DBConnection",
     "Job",
+    "JobState",
     "QueryDescription",
     "SqlQuery",
     "LanceDBConnection",

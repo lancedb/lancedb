@@ -1,10 +1,12 @@
 [package]
 name = "lancedb-cli"
-version = "0.42.0-beta.18"
+version = "0.43.0-beta.3"
 edition = "2021"
+description = "Command-line client for LanceDB SQL, authentication, and connection profiles"
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
+publish = ["crates-io"]
 
 [[bin]]
 name = "lancedb"

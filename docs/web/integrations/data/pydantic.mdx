@@ -75,7 +75,20 @@ Current supported type conversions:
 | `str`               | `pyarrow.utf8()`    |
 | `list`              | `pyarrow.List`    |
 | `BaseModel`         | `pyarrow.Struct`    |
+| `dict[K, V]`, `Dict[K, V]` | `pyarrow.Map(K, V)`; keys must be typed and cannot be `Optional` |
 | `Vector(n)`         | `pyarrow.FixedSizeList(float32, n)` |
+| `Literal["a", "b"]` | the Arrow type of its values, here `pyarrow.utf8()`; every value must have the same type |
+| `Literal["a", None]` | the same type, nullable, like `Optional[Literal["a"]]` |
+| `pydantic.NaiveDatetime` | `pyarrow.timestamp("us")` |
+| `pydantic.AwareDatetime` | `pyarrow.timestamp("us", tz="UTC")` |
+| `pydantic.PastDatetime`, `pydantic.FutureDatetime` | `pyarrow.timestamp("us")`, like `datetime` |
+| `pydantic.PastDate`, `pydantic.FutureDate` | `pyarrow.date32()`, like `date` |
+
+`AwareDatetime` fields use UTC by default. To use another time zone for
+returned values, set it on the field with
+`Field(json_schema_extra={"tz": "Asia/Shanghai"})`.
+Schema conversion raises `ValueError` if a `NaiveDatetime` field has a
+non-`None` `tz` extra.
 
 LanceDB supports to create Apache Arrow Schema from a
 `pydantic.BaseModel`

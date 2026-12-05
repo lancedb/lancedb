@@ -17,6 +17,7 @@ import json
 import os
 import random
 import shutil
+import sys
 from unittest import mock
 from pathlib import Path
 import zipfile
@@ -1266,6 +1267,37 @@ def test_fts_jieba_tokenizer(mem_db: DBConnection, language_model_home):
     assert [row["text"] for row in results] == ["我们都有光明的前途"]
 
 
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="isolates platform directories using XDG"
+)
+def test_reopened_fts_index_prepares_only_its_own_dictionary(
+    tmp_path, language_model_home, monkeypatch
+):
+    db_path = tmp_path / "db"
+    table = ldb.connect(db_path).create_table(
+        "docs", pa.table({"en": ["airport"], "zh": ["我们都有光明的前途"]})
+    )
+    table.create_index("en", config=FTS())
+    table.create_index("zh", config=FTS(base_tokenizer="jieba/default"))
+
+    data_home = tmp_path / "reader-data"
+    cache_home = tmp_path / "reader-cache"
+    cache_home.touch()  # A cache miss will fail before any HTTP request.
+    monkeypatch.delenv("LANCE_LANGUAGE_MODEL_HOME")
+    monkeypatch.setenv("XDG_DATA_HOME", str(data_home))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_home))
+    reopened = ldb.connect(db_path, session=ldb.Session()).open_table("docs")
+    assert reopened.search("airport", fts_columns="en").to_list()[0]["en"] == "airport"
+    with pytest.raises(
+        RuntimeError, match="Could not install the jieba/default dictionary"
+    ):
+        reopened.search("我们", fts_columns="zh").to_list()
+
+    # A manually installed model is usable even with the cache unavailable.
+    shutil.copytree(language_model_home, data_home / "lance" / "language_models")
+    assert reopened.search("我们", fts_columns="zh").to_list()[0]["en"] == "airport"
+
+
 def test_fts_jieba_missing_language_model_note(
     mem_db: DBConnection, monkeypatch, tmp_path
 ):
@@ -1655,7 +1687,9 @@ def test_fts_phrase_query_is_preserved_in_query_object():
 def test_fts_phrase_query_execution_preserves_user_text():
     table = mock.Mock()
     table.schema = pa.schema([])
-    table._execute_query.return_value = pa.table({"text": ["result"]}).to_reader()
+    # to_arrow() collects through the eager path; keep a real Table so the
+    # reranker still receives and returns the real result contract.
+    table._execute_arrow.return_value = pa.table({"text": ["result"]})
 
     class CapturingReranker:
         score = "relevance"
@@ -1677,7 +1711,7 @@ def test_fts_phrase_query_execution_preserves_user_text():
 
     query.to_arrow()
 
-    backend_query = table._execute_query.call_args.args[0]
+    backend_query = table._execute_arrow.call_args.args[0]
     assert (
         backend_query.full_text_query.query,
         reranker.queries,

@@ -17,9 +17,10 @@ use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion_physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
 };
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use http::header::CONTENT_TYPE;
 use lance::io::exec::utils::InstrumentedRecordBatchStreamAdapter;
+use uuid::Uuid;
 
 use crate::Error;
 use crate::remote::ARROW_STREAM_CONTENT_TYPE;
@@ -30,7 +31,7 @@ use crate::remote::table::{
 };
 use crate::table::datafusion::insert::COUNT_SCHEMA;
 use crate::table::write_progress::WriteProgressTracker;
-use crate::table::{AddResult, MergeResult};
+use crate::table::{AddResult, MergeResult, PreprocessingOutput};
 
 /// The write operation a [`RemoteWriteExec`] performs. Both variants share the
 /// same Arrow-IPC streaming body and error side-channel; only the target
@@ -351,6 +352,59 @@ struct PartRequestCtx<'a, S: HttpSend> {
     upload_id: &'a str,
     branch: Option<&'a str>,
     overwrite: bool,
+    part_namespace: Option<Uuid>,
+}
+
+impl<S: HttpSend> RemoteTable<S> {
+    pub(super) async fn send_staged_parts(
+        &self,
+        upload: Uuid,
+        output: PreprocessingOutput,
+        part_namespace: Uuid,
+    ) -> crate::Result<()> {
+        let input =
+            datafusion_physical_plan::execute_stream(output.plan.clone(), Default::default())?;
+        let schema = input.schema();
+        let mut nonempty = input.try_filter(|batch| futures::future::ready(batch.num_rows() != 0));
+        // Enterprise multipart overwrite drops the top-level metadata map.
+        // Check for rows first to preserve the no-op for an empty worker stream.
+        if output.overwrite && !schema.metadata().is_empty() {
+            return match nonempty.try_next().await? {
+                Some(_) => Err(Error::NotSupported {
+                    message: "staged overwrites on LanceDB Enterprise require an empty top-level schema metadata map".into(),
+                }),
+                None => Ok(()),
+            };
+        }
+        let input = Box::pin(RecordBatchStreamAdapter::new(schema, nonempty));
+        let client = self.client.with_retries(output.retries);
+        let freshness = WriteFreshness {
+            state: Some(self.freshness.clone()),
+            read_consistency_interval: self.client.read_consistency_interval,
+        };
+        let upload_id = upload.to_string();
+        let context = PartRequestCtx {
+            client: &client,
+            freshness: &freshness,
+            identifier: &self.identifier,
+            table_name: &self.name,
+            upload_id: &upload_id,
+            branch: self.branch.as_deref(),
+            overwrite: output.overwrite,
+            part_namespace: Some(part_namespace),
+        };
+        // The preprocessing plan has one partition. Use bytes alone to cut
+        // parts so a worker retry chooses the same parts regardless of timing.
+        context
+            .send_multipart_chunked(
+                client.max_bytes_per_request().unwrap_or(u64::MAX),
+                None,
+                input,
+                None,
+            )
+            .await?;
+        Ok(())
+    }
 }
 
 impl<S: HttpSend + 'static> PartRequestCtx<'_, S> {
@@ -386,19 +440,23 @@ impl<S: HttpSend + 'static> PartRequestCtx<'_, S> {
             Box::pin(RecordBatchStreamAdapter::new(schema.clone(), stream));
 
         let mut pending = std::collections::VecDeque::new();
+        let mut chunk = 0_u64;
         loop {
-            let first = match pending.pop_front() {
-                Some(batch) => batch,
-                None => match input.next().await {
-                    Some(batch) => batch?,
+            if pending.is_empty() {
+                match input.next().await {
+                    Some(batch) => pending.push_front(batch?),
                     None => break,
-                },
+                }
+            }
+            let part_id = match self.part_namespace {
+                Some(namespace) => Uuid::new_v5(&namespace, &chunk.to_be_bytes()),
+                None => Uuid::new_v4(),
             };
             if self
                 .send_one_part(
                     max_bytes,
                     max_duration,
-                    first,
+                    part_id.to_string(),
                     &mut input,
                     &mut pending,
                     &tracker,
@@ -407,6 +465,7 @@ impl<S: HttpSend + 'static> PartRequestCtx<'_, S> {
             {
                 break;
             }
+            chunk += 1;
         }
 
         Ok(())
@@ -464,7 +523,7 @@ impl<S: HttpSend + 'static> PartRequestCtx<'_, S> {
         &self,
         max_bytes: u64,
         max_duration: Option<Duration>,
-        first: RecordBatch,
+        part_id: String,
         input: &mut SendableRecordBatchStream,
         queued: &mut std::collections::VecDeque<RecordBatch>,
         tracker: &Option<Arc<WriteProgressTracker>>,
@@ -478,12 +537,11 @@ impl<S: HttpSend + 'static> PartRequestCtx<'_, S> {
             options.clone(),
         )?;
         let started = Instant::now();
-        let mut pending = Some(first);
         let mut has_batch = false;
         let mut part_rows = 0;
         let mut input_ended = false;
         loop {
-            let batch = match pending.take().or_else(|| queued.pop_front()) {
+            let batch = match queued.pop_front() {
                 Some(batch) => batch,
                 None => match input.next().await {
                     Some(batch) => batch?,
@@ -508,7 +566,7 @@ impl<S: HttpSend + 'static> PartRequestCtx<'_, S> {
                     queued.push_front(crate::remote::util::compact_batch_dictionaries(
                         batch.slice(middle, batch.num_rows() - middle),
                     )?);
-                    pending = Some(crate::remote::util::compact_batch_dictionaries(
+                    queued.push_front(crate::remote::util::compact_batch_dictionaries(
                         batch.slice(0, middle),
                     )?);
                     writer = arrow_ipc::writer::StreamWriter::try_new_with_options(
@@ -530,7 +588,6 @@ impl<S: HttpSend + 'static> PartRequestCtx<'_, S> {
         }
         writer.finish()?;
         let body = bytes::Bytes::from(writer.into_inner()?);
-        let part_id = uuid::Uuid::new_v4().to_string();
         let mut retries =
             crate::remote::retry::RetryCounter::new(&self.client.retry_config, part_id.clone());
         loop {
@@ -717,6 +774,7 @@ impl<S: HttpSend + 'static> ExecutionPlan for RemoteWriteExec<S> {
                     upload_id,
                     branch: branch.as_deref(),
                     overwrite,
+                    part_namespace: None,
                 };
                 ctx.send_multipart_chunked(max_bytes, max_request_duration, input_stream, tracker)
                     .await?;
@@ -1282,7 +1340,8 @@ mod tests {
         use rand::{RngCore, SeedableRng, rngs::SmallRng};
         let mut bytes = vec![0; 128 * 1024];
         SmallRng::seed_from_u64(7).fill_bytes(&mut bytes);
-        let values = arrow_array::LargeBinaryArray::from_iter_values(bytes.chunks_exact(1024));
+        let values =
+            arrow_array::LargeBinaryArray::from_iter_values(bytes.as_chunks::<1024>().0.iter());
         let schema = Arc::new(ArrowSchema::new(vec![Field::new(
             "payload",
             DataType::LargeBinary,
@@ -1735,7 +1794,8 @@ mod tests {
         let mut batches = Vec::new();
         for shift in [0, 1] {
             let values = BinaryArray::from_iter(
-                std::iter::once(None).chain(bytes.chunks_exact(1024).skip(shift).map(Some)),
+                std::iter::once(None)
+                    .chain(bytes.as_chunks::<1024>().0.iter().skip(shift).map(Some)),
             );
             let keys = UInt8Array::from(vec![
                 Some(120),

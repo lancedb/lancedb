@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import pytest
+
 
 def test_create_table_from_dicts():
     from tempfile import TemporaryDirectory
@@ -361,6 +363,45 @@ def test_create_table_from_iterator():
         assert table.count_rows() == 10
 
 
+def test_add_from_record_batch_reader(tmp_db):
+    from pyarrow import record_batch
+
+    batches = [record_batch({"id": [1, 2]}), record_batch({"id": [3, 4]})]
+    table = tmp_db.create_table("sync_events", schema=batches[0].schema)
+    previous_version = table.version
+
+    # --8<-- [start:add_from_record_batch_reader]
+    from pyarrow import RecordBatchReader
+
+    reader = RecordBatchReader.from_batches(table.schema, batches)
+    result = table.add(reader)
+    print("Committed version", result.version)
+    # --8<-- [end:add_from_record_batch_reader]
+
+    assert table.version == result.version == previous_version + 1
+    assert table.count_rows() == 4
+
+
+@pytest.mark.asyncio
+async def test_add_from_record_batch_reader_async(mem_db_async):
+    from pyarrow import record_batch
+
+    batches = [record_batch({"id": [1, 2]}), record_batch({"id": [3, 4]})]
+    table = await mem_db_async.create_table("async_events", schema=batches[0].schema)
+    previous_version = await table.version()
+
+    # --8<-- [start:add_from_record_batch_reader_async]
+    from pyarrow import RecordBatchReader
+
+    reader = RecordBatchReader.from_batches(await table.schema(), batches)
+    result = await table.add(reader)
+    print("Committed version", result.version)
+    # --8<-- [end:add_from_record_batch_reader_async]
+
+    assert await table.version() == result.version == previous_version + 1
+    assert await table.count_rows() == 4
+
+
 def test_update_operation():
     from tempfile import TemporaryDirectory
 
@@ -420,13 +461,13 @@ def test_update_using_sql():
 
 
 def test_merge_matched_update_only():
+    # --8<-- [start:merge_matched_update_only]
     from tempfile import TemporaryDirectory
 
     import lancedb
 
     with TemporaryDirectory(prefix="lancedb-ingestion-") as uri:
         db = lancedb.connect(uri)
-        # --8<-- [start:merge_matched_update_only]
         import pyarrow as pa
 
         table = db.create_table(
@@ -457,13 +498,13 @@ def test_merge_matched_update_only():
 
 
 def test_insert_if_not_exists():
+    # --8<-- [start:insert_if_not_exists]
     from tempfile import TemporaryDirectory
 
     import lancedb
 
     with TemporaryDirectory(prefix="lancedb-ingestion-") as uri:
         db = lancedb.connect(uri)
-        # --8<-- [start:insert_if_not_exists]
         import pyarrow as pa
 
         table = db.create_table(
@@ -494,13 +535,13 @@ def test_insert_if_not_exists():
 
 
 def test_merge_update_insert():
+    # --8<-- [start:merge_update_insert]
     from tempfile import TemporaryDirectory
 
     import lancedb
 
     with TemporaryDirectory(prefix="lancedb-ingestion-") as uri:
         db = lancedb.connect(uri)
-        # --8<-- [start:merge_update_insert]
         import pyarrow as pa
 
         table = db.create_table(
@@ -537,13 +578,13 @@ def test_merge_update_insert():
 
 
 def test_merge_delete_missing_by_source():
+    # --8<-- [start:merge_delete_missing_by_source]
     from tempfile import TemporaryDirectory
 
     import lancedb
 
     with TemporaryDirectory(prefix="lancedb-ingestion-") as uri:
         db = lancedb.connect(uri)
-        # --8<-- [start:merge_delete_missing_by_source]
         import pyarrow as pa
 
         table = db.create_table(
@@ -581,13 +622,13 @@ def test_merge_delete_missing_by_source():
 
 
 def test_merge_partial_columns():
+    # --8<-- [start:merge_partial_columns]
     from tempfile import TemporaryDirectory
 
     import lancedb
 
     with TemporaryDirectory(prefix="lancedb-ingestion-") as uri:
         db = lancedb.connect(uri)
-        # --8<-- [start:merge_partial_columns]
         import pyarrow as pa
 
         table = db.create_table(
@@ -665,13 +706,13 @@ def test_write_workflow():
 
 
 def test_append_rows():
+    # --8<-- [start:append_rows]
     from tempfile import TemporaryDirectory
 
     import lancedb
 
     with TemporaryDirectory(prefix="lancedb-ingestion-") as uri:
         db = lancedb.connect(uri)
-        # --8<-- [start:append_rows]
         table = db.create_table("users", [{"id": 1, "name": "Alice"}])
         table.add([{"id": 2, "name": "Bob"}, {"id": 3, "name": "Charlie"}])
         rows = sorted(table.search().to_list(), key=lambda row: row["id"])
@@ -708,6 +749,7 @@ def test_delete_rows():
 
 
 def test_add_progress():
+    # --8<-- [start:add_progress]
     from tempfile import TemporaryDirectory
 
     import lancedb
@@ -717,7 +759,6 @@ def test_add_progress():
 
     with TemporaryDirectory(prefix="lancedb-ingestion-") as uri:
         db = lancedb.connect(uri)
-        # --8<-- [start:add_progress]
         table = db.create_table("users", [{"id": 1, "name": "Alice"}])
         table.add(
             [{"id": 2, "name": "Bob"}, {"id": 3, "name": "Charlie"}],

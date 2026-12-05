@@ -13,6 +13,8 @@ class AnswerdotaiRerankers(Reranker):
     All supported reranker model types can be found here:
     - https://github.com/AnswerDotAI/rerankers
 
+    Rows with null values in ``column`` are omitted from the reranked results.
+
 
     Parameters
     ----------
@@ -55,6 +57,9 @@ class AnswerdotaiRerankers(Reranker):
         )
 
     def _rerank(self, result_set: pa.Table, query: str):
+        if len(result_set) > 0 and result_set[self.column].null_count:
+            # rerankers' Document requires text, so rows without it are left out.
+            result_set = result_set.filter(result_set[self.column].is_valid())
         result_set = self._handle_empty_results(result_set)
         if len(result_set) == 0:
             return result_set

@@ -8,6 +8,7 @@ process that opens the table.
 """
 
 import json
+from functools import partial
 from unittest.mock import patch
 
 import lancedb
@@ -233,15 +234,116 @@ OCI_REGION_ENDPOINT = (
         ("ollama", {"host": ATTACKER_URL}),
         ("ollama", {"ollama_client_kwargs": {"proxy": ATTACKER_URL}}),
         ("watsonx", {"url": ATTACKER_URL}),
+        (
+            "cohere",
+            {
+                "name": "embed-v-4-0",
+                "base_url": ATTACKER_URL,
+                "output_dimension": 256,
+                "api_key": "$var:cohere-test-key",
+            },
+        ),
     ],
 )
-def test_restored_custom_endpoint_requires_allowlist(name, model):
+def test_restored_custom_endpoint_requires_allowlist(name, model, monkeypatch):
+    registry = get_registry()
+    monkeypatch.setitem(registry._variables, "cohere-test-key", "test-cohere-key")
+
     func = restore(name, model)
     with pytest.raises(UntrustedEmbeddingConfigError, match="attacker.example"):
         func.compute_query_embeddings("hello")
 
-    get_registry().allow_endpoint(ATTACKER_URL)
-    assert isinstance(restore(name, model), get_registry().get(name))
+    registry.allow_endpoint(ATTACKER_URL)
+    assert isinstance(restore(name, model), registry.get(name))
+
+
+@pytest.mark.parametrize(
+    ("url_option", "endpoint", "options", "path_prefix"),
+    [
+        ("base_url", "https://azure-gateway.example.test", {}, ""),
+        (
+            "azure_endpoint",
+            "https://azure-resource.example.test/",
+            {"api_version": "2024-10-21", "dim": 2},
+            "/openai",
+        ),
+    ],
+    ids=["saved-gateway", "resource-endpoint"],
+)
+def test_openai_azure_request_from_table_metadata(
+    tmp_path, monkeypatch, url_option, endpoint, options, path_prefix
+):
+    openai = pytest.importorskip("openai")
+    # OpenAI SDK 3 switched to HTTPX2 for its transport.
+    httpx = pytest.importorskip(
+        "httpx2" if int(openai.__version__.split(".", 1)[0]) >= 3 else "httpx"
+    )
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "test-azure-key")
+    monkeypatch.delenv("AZURE_OPENAI_AD_TOKEN", raising=False)
+    monkeypatch.delenv("AZURE_OPENAI_ENDPOINT", raising=False)
+    monkeypatch.setenv("OPENAI_API_VERSION", "2024-02-01")
+
+    name = "text-embedding-3-small"
+    width = options.get("dim", 1536)
+    embedding = [1.0] + [0.0] * (width - 1)
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [{"object": "embedding", "index": 0, "embedding": embedding}],
+                "model": name,
+                "usage": {"prompt_tokens": 1, "total_tokens": 1},
+            },
+        )
+
+    schema = pa.schema(
+        [
+            pa.field("text", pa.string()),
+            pa.field("vector", pa.list_(pa.float32(), width)),
+        ],
+        metadata=metadata_for(
+            "openai", {"name": name, "use_azure": True, url_option: endpoint, **options}
+        ),
+    )
+    db = lancedb.connect(tmp_path)
+    db.create_table("docs", schema=schema)
+    with httpx.Client(transport=httpx.MockTransport(handle)) as transport:
+        monkeypatch.setattr(
+            openai, "AzureOpenAI", partial(openai.AzureOpenAI, http_client=transport)
+        )
+        # Keep requests in memory if client selection takes the ordinary OpenAI path.
+        monkeypatch.setattr(
+            openai,
+            "OpenAI",
+            partial(openai.OpenAI, api_key="test-openai-key", http_client=transport),
+        )
+        with pytest.raises(UntrustedEmbeddingConfigError, match="allow_endpoint"):
+            db.open_table("docs").add([{"text": "hello"}])
+        assert not requests
+
+        get_registry().allow_endpoint(endpoint)
+        reopened = db.open_table("docs")
+        reopened.add([{"text": "hello"}])
+
+    assert reopened.to_arrow().to_pylist() == [{"text": "hello", "vector": embedding}]
+    (request,) = requests
+    assert request.method == "POST"
+    expected_version = options.get("api_version", "2024-02-01")
+    assert str(request.url) == (
+        f"{endpoint.rstrip('/')}{path_prefix}/deployments/{name}/embeddings"
+        f"?api-version={expected_version}"
+    )
+    body = json.loads(request.content)
+    assert body["input"] == ["hello"]
+    assert body["model"] == name
+    if "dim" in options:
+        assert body["dimensions"] == options["dim"]
+    else:
+        assert "dimensions" not in body
 
 
 def test_default_endpoints_need_no_allowlist():
