@@ -1819,7 +1819,11 @@ export abstract class Table {
    */
   abstract indexStats(name: string): Promise<IndexStatistics | undefined>;
 
-  /** Returns table and fragment statistics
+  /** Returns table and fragment statistics.
+   *
+   * In LanceDB Enterprise, statistics for a checked-out version require
+   * server support for versioned table statistics. Older servers return
+   * statistics for the latest version of the selected branch.
    *
    * @returns {TableStatistics} The table and fragment statistics
    *

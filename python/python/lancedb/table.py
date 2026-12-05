@@ -2634,6 +2634,10 @@ class Table(ABC):
     def stats(self) -> TableStatistics:
         """
         Retrieve table and fragment statistics.
+
+        In LanceDB Enterprise, statistics for a checked-out version require
+        server support for versioned table statistics. Older servers return
+        statistics for the latest version of the selected branch.
         """
         raise NotImplementedError("stats is not supported for this table type")
 
@@ -8912,6 +8916,10 @@ class AsyncTable:
     async def stats(self) -> TableStatistics:
         """
         Retrieve table and fragment statistics.
+
+        In LanceDB Enterprise, statistics for a checked-out version require
+        server support for versioned table statistics. Older servers return
+        statistics for the latest version of the selected branch.
         """
         return await self._inner.stats()
 

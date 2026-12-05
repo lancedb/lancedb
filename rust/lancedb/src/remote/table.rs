@@ -3266,6 +3266,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         let schema = schema_from_description(schema)?;
         let snapshot = self.with_branch(self.branch.clone());
         *snapshot.version.write().await = Some(version);
+        snapshot.reset_freshness(None, true);
         *snapshot.location.write().await = location;
         snapshot.schema_cache.seed(schema);
         Ok(Arc::new(snapshot))
@@ -3285,6 +3286,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         let schema = schema_from_description(schema)?;
         let snapshot = self.with_branch(self.branch.clone());
         *snapshot.version.write().await = Some(version);
+        snapshot.reset_freshness(None, true);
         *snapshot.location.write().await = location;
         snapshot.schema_cache.seed(schema);
         Ok(Arc::new(snapshot))
@@ -5476,13 +5478,20 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
     }
 
     async fn stats(&self) -> Result<TableStatistics> {
+        let read_snapshot = self.snapshot_read_state().await;
         let mut request = self
             .client
             .post(&format!("/v1/table/{}/stats/", self.identifier));
-        if let Some(branch) = &self.branch {
+        if let Some(version) = read_snapshot.version {
+            let mut body = serde_json::json!({ "version": version });
+            self.apply_branch_body(&mut body);
+            request = request.json(&body);
+        } else if let Some(branch) = &self.branch {
             request = request.json(&serde_json::json!({ "branch": branch }));
         }
-        let (request_id, response) = self.send(request, true).await?;
+        let (request_id, response) = self
+            .send_with_freshness(request, true, read_snapshot.freshness)
+            .await?;
         let response = self.check_table_response(&request_id, response).await?;
         let body = response.text().await.err_to_http(request_id.clone())?;
 
@@ -21189,38 +21198,104 @@ mod tests {
         assert!(branch.index_stats("my_index").await.unwrap().is_some());
     }
 
+    #[rstest]
+    #[case(false, false, None)]
+    #[case(true, false, Some(serde_json::json!({"branch": "exp"})))]
+    #[case(false, true, Some(serde_json::json!({"version": 2})))]
+    #[case(true, true, Some(serde_json::json!({"branch": "exp", "version": 2})))]
     #[tokio::test]
-    async fn test_branch_stats_attaches_body_while_main_omits_it() {
+    async fn test_stats_sends_branch_and_checkout_version(
+        #[case] on_branch: bool,
+        #[case] pinned: bool,
+        #[case] expected_body: Option<serde_json::Value>,
+    ) {
         use lance::dataset::refs::Ref;
-        // stats has a bespoke conditional body: a main handle stays a bodyless
-        // POST, while a branch handle attaches {"branch": ...}.
         let stats_body = r#"{"total_bytes":1,"num_rows":3,"num_indices":0,"fragment_stats":{"num_fragments":1,"num_small_fragments":0,"lengths":{"min":3,"max":3,"mean":3,"p25":3,"p50":3,"p75":3,"p99":3}}}"#;
-        let table =
-            Table::new_with_handler("my_table", move |request| match request.url().path() {
+        let table = Table::new_with_handler_and_interval(
+            "my_table",
+            move |request| match request.url().path() {
                 "/v1/table/my_table/branches/create/" => http::Response::builder()
                     .status(200)
-                    .body(stats_body.to_string())
+                    .body("{}".to_string())
+                    .unwrap(),
+                "/v1/table/my_table/describe/" => http::Response::builder()
+                    .status(200)
+                    .body(r#"{"version":2,"schema":{"fields":[]}}"#.to_string())
                     .unwrap(),
                 "/v1/table/my_table/stats/" => {
-                    match request.body() {
-                        // main handle: byte-identical to the pre-branch wire format.
-                        None => {}
-                        // branch handle: branch travels in the body.
-                        Some(_) => assert_eq!(request_body_json(&request)["branch"], "exp"),
-                    }
+                    let body = request.body().map(|_| request_body_json(&request));
+                    assert_eq!(body, expected_body);
+                    assert_eq!(
+                        request.headers().contains_key(MIN_TIMESTAMP_HEADER),
+                        !pinned
+                    );
                     http::Response::builder()
                         .status(200)
                         .body(stats_body.to_string())
                         .unwrap()
                 }
                 path => panic!("unexpected request path: {path}"),
-            });
-        table.stats().await.unwrap();
-        let branch = table
-            .create_branch("exp", Ref::Version(None, None))
-            .await
-            .unwrap();
-        branch.stats().await.unwrap();
+            },
+            Some(Duration::from_secs(30)),
+        );
+        let table = if on_branch {
+            table
+                .create_branch("exp", Ref::Version(None, None))
+                .await
+                .unwrap()
+        } else {
+            table
+        };
+        // Exercise the transition back to an unpinned handle as well.
+        table.checkout(2).await.unwrap();
+        if !pinned {
+            table.checkout_latest().await.unwrap();
+        }
+        assert_eq!(table.stats().await.unwrap().num_rows, 3);
+    }
+
+    #[tokio::test]
+    async fn test_stats_on_snapshot_handles_omits_freshness_headers() {
+        let table = Table::new_with_handler_and_interval(
+            "my_table",
+            move |request| match request.url().path() {
+                "/v1/table/my_table/describe/" => http::Response::builder()
+                    .status(200)
+                    .body(r#"{"version":2,"schema":{"fields":[]}}"#.to_string())
+                    .unwrap(),
+                "/v1/table/my_table/stats/" => {
+                    assert_eq!(
+                        request_body_json(&request),
+                        serde_json::json!({"version": 2})
+                    );
+                    for header in [
+                        MIN_VERSION_HEADER,
+                        MIN_TIMESTAMP_HEADER,
+                        MIN_READ_VERSION_HEADER,
+                    ] {
+                        assert!(
+                            !request.headers().contains_key(&header),
+                            "unexpected {header}"
+                        );
+                    }
+                    http::Response::builder()
+                        .status(200)
+                        .header(VERSION_HEADER, "2")
+                        .body(r#"{"total_bytes":1,"num_rows":3,"num_indices":0,"fragment_stats":{"num_fragments":1,"num_small_fragments":0,"lengths":{"min":3,"max":3,"mean":3,"p25":3,"p50":3,"p75":3,"p99":3}}}"#.to_string())
+                        .unwrap()
+                }
+                path => panic!("unexpected request path: {path}"),
+            },
+            Some(Duration::from_secs(30)),
+        );
+        for snapshot in [
+            table.checkout_current().await.unwrap(),
+            table.query_snapshot().await.unwrap(),
+        ] {
+            for _ in 0..2 {
+                assert_eq!(snapshot.stats().await.unwrap().num_rows, 3);
+            }
+        }
     }
 
     // WAL-PK-FUSION: delete everything from here to the end of `mod tests`.

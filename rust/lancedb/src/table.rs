@@ -3718,7 +3718,11 @@ impl Table {
         self.inner.current_branch()
     }
 
-    /// Retrieve statistics on the table
+    /// Retrieve table and fragment statistics.
+    ///
+    /// In LanceDB Enterprise, statistics for a checked-out version require
+    /// server support for versioned table statistics. Older servers return
+    /// statistics for the latest version of the selected branch.
     pub async fn stats(&self) -> Result<TableStatistics> {
         self.inner.stats().await
     }
