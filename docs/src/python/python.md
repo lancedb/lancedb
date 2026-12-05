@@ -815,6 +815,8 @@ with BlobReader(read_range, len(payload)) as reader:
 
 ::: lancedb.functions.LiteralInputBinding
 
+::: lancedb.functions.ExpressionInputBinding
+
 ::: lancedb.functions.OutputMapping
 
 ::: lancedb.functions.AssignmentMapping

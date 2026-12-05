@@ -1216,6 +1216,15 @@ class LiteralInputBinding(_RemoteValue):
         return _validate_literal(value)
 
 
+class ExpressionInputBinding(_RemoteValue):
+    """SQL expression over the row supplied to a Function parameter."""
+
+    parameter: str
+    expression: str
+    columns: tuple[str, ...]
+    """Canonical paths of the columns the expression reads."""
+
+
 class OutputMapping(_RemoteValue):
     """One stable result-field mapping."""
 
@@ -1241,6 +1250,7 @@ class FunctionBinding(_RemoteValue):
     function: FunctionVersionRef
     inputs: tuple[InputBinding, ...]
     literal_inputs: tuple[LiteralInputBinding, ...] = ()
+    expression_inputs: tuple[ExpressionInputBinding, ...] = ()
     outputs: tuple[OutputMapping, ...]
     assignment: Optional[AssignmentMapping] = None
     input_schema: Optional[Mapping[str, Any]] = None
@@ -1250,7 +1260,10 @@ class FunctionBinding(_RemoteValue):
 
     @model_validator(mode="after")
     def _validate_input_parameters(self):
-        parameters = [input.parameter for input in (*self.inputs, *self.literal_inputs)]
+        parameters = [
+            input.parameter
+            for input in (*self.inputs, *self.literal_inputs, *self.expression_inputs)
+        ]
         if len(parameters) != len(set(parameters)):
             raise ValueError("Function binding input parameters must be unique")
         return self
@@ -4244,6 +4257,7 @@ __all__ = [
     "FunctionVersion",
     "FunctionVersionRef",
     "HuggingFaceModel",
+    "ExpressionInputBinding",
     "InputBinding",
     "LiteralInputBinding",
     "OutputMapping",
