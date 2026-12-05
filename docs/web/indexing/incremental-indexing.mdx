@@ -57,6 +57,32 @@ In LanceDB Embedded, table optimization performs three maintenance operations:
     </CodeBlock>
 </CodeGroup>
 
+For index maintenance alone on LanceDB Embedded, use `optimize_indices()` in
+Python or Rust, or `optimizeIndices()` in TypeScript. Pass index names to
+update a subset of indices. Omitting the names updates all indices.
+
+<CodeGroup>
+```python Python icon="python"
+table.optimize_indices(index_names=["id_idx"])
+```
+
+```python Python async icon="python"
+await table.optimize_indices(index_names=["id_idx"])
+```
+
+```typescript TypeScript
+await table.optimizeIndices({ indexNames: ["id_idx"] });
+```
+
+```rust Rust
+use lancedb::table::OptimizeOptions;
+
+let mut options = OptimizeOptions::default();
+options.index_names = Some(vec!["id_idx".into()]);
+table.optimize_indices(options).await?;
+```
+</CodeGroup>
+
 <Badge color="red">Enterprise</Badge>
 
 LanceDB Enterprise supports incremental reindexing through an automated background process. Once enough new rows have been added to a table, the system automatically adds them to its indexes. As the dataset grows, indexes are asynchronously updated in the background.

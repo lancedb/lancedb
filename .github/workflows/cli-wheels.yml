@@ -71,7 +71,9 @@ jobs:
         with:
           python-version: '3.13'
       - name: Test stable publishing checks
-        run: bash ci/cli_wheel/test_publish_checks.sh
+        run: |
+          bash ci/cli_wheel/test_publish_checks.sh
+          python -m unittest discover -s ci/cli_wheel -p test_verify_pypi.py
       - run: python -m pip install wheel==0.48.0 build
       - name: Build wheels from published release archives
         env:
@@ -191,7 +193,13 @@ jobs:
     concurrency: pypi-lancedb-tools-${{ github.event.workflow_run.head_branch || inputs.tag }}
     permissions:
       id-token: write
+      contents: read
     steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: ci/cli_wheel/verify_pypi.py
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@v8
         with:
           pattern: lancedb-tools-*
@@ -203,11 +211,4 @@ jobs:
           # A retry of this job can finish a partially uploaded release.
           skip-existing: true
       - name: Verify the published distribution checksums
-        working-directory: dist
-        run: |
-          curl --fail --silent --show-error --retry 5 --retry-all-errors \
-            "https://pypi.org/pypi/lancedb-tools/${CLI_TAG#v}/json" -o "$RUNNER_TEMP/pypi.json"
-          for file in *.whl *.tar.gz; do
-            digest=$(jq -er --arg file "$file" '.urls[] | select(.filename == $file) | .digests.sha256' "$RUNNER_TEMP/pypi.json")
-            echo "$digest  $file" | sha256sum --check
-          done
+        run: python3 ci/cli_wheel/verify_pypi.py "${CLI_TAG#v}" dist

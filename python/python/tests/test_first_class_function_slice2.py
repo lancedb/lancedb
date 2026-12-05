@@ -2800,6 +2800,60 @@ async def test_registration_job_emits_per_platform_environment_warnings():
     assert caught == []
 
 
+@pytest.mark.asyncio
+async def test_create_function_input_storage_preserves_the_pinned_binding():
+    payload = _function_version_with_resolved_environment()
+    payload.pop("resolved_environment", None)
+    binding = {
+        "integration": {"object_type": "storage_integration", "name": "input_objects"},
+        "external_id": "1c19cc12-2059-4d39-8719-5874f7ac0562",
+        "scope": "s3://example-input/images/frame.bin",
+    }
+    payload["input_storage"] = binding
+    requests = []
+
+    class InnerJob:
+        async def wait(self):
+            return json.dumps(payload)
+
+    class Inner:
+        async def create_function_async(
+            self, request_json, namespace_path=None, *, exist_ok=False
+        ):
+            requests.append(json.loads(request_json))
+            return InnerJob()
+
+        async def get_function(self, name, version, namespace_path):
+            assert name == payload["name"]
+            assert version == payload["version"]
+            return json.dumps(payload)
+
+    connection = object.__new__(RemoteDBConnection)
+    connection._conn = AsyncConnection(Inner())
+    blocking = connection.create_function(
+        normalize_score, storage_integration="input_objects"
+    )
+    assert requests[0]["storage_integration"] == "input_objects"
+    assert "storage_integration_scope" not in requests[0]
+
+    job = await connection._conn.create_function_async(
+        normalize_score,
+        storage_integration="input_objects",
+        storage_integration_scope=binding["scope"],
+    )
+    version = await job.wait()
+    assert requests[1]["storage_integration"] == "input_objects"
+    assert requests[1]["storage_integration_scope"] == binding["scope"]
+    reconnect = AsyncConnection(Inner())
+    reopened = await reconnect.get_function(version.name, version=version.version)
+    assert (
+        reopened.input_storage
+        == version.input_storage
+        == blocking.input_storage
+        == binding
+    )
+
+
 def test_blocking_create_function_emits_server_environment_warnings():
     payload = _function_version_with_resolved_environment()
 

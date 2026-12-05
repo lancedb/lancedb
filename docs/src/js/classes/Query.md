@@ -156,17 +156,31 @@ const plan = await table.query().nearestTo([0.5, 0.2]).explainPlan();
 ### fastSearch()
 
 ```ts
-fastSearch(): this
+fastSearch(enabled?): this
 ```
 
-Skip searching un-indexed data. This can make search faster, but will miss
-any data that is not yet indexed.
+Control whether this query skips unindexed data. Skipping it can make
+search faster at the cost of missing rows that have not been indexed yet.
 
-Use [Table#optimize](Table.md#optimize) to index all un-indexed data.
+Without a call to this method, Enterprise uses the deployment default
+and Embedded allows searching unindexed data. Use [Table#optimize](Table.md#optimize)
+to index unindexed data.
+
+#### Parameters
+
+* **enabled?**: `boolean`
+    Pass `false` to allow searching unindexed data.
+    Defaults to `true` when called without an argument.
 
 #### Returns
 
 `this`
+
+#### Example
+
+```ts
+const results = await table.vectorSearch(vector).fastSearch(false).toArray();
+```
 
 #### Inherited from
 

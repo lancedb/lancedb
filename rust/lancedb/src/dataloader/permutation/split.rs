@@ -19,7 +19,7 @@ use crate::{
     Error, Result,
     arrow::{SendableRecordBatchStream, SimpleRecordBatchStream},
     dataloader::{
-        permutation::shuffle::{Shuffler, ShufflerConfig},
+        permutation::shuffle::{PERMUTATION_SHUFFLE_RUN_ROWS, Shuffler, ShufflerConfig},
         permutation::util::{TemporaryDirectory, non_crypto_rng},
     },
     query::{Query, QueryBase, Select},
@@ -531,7 +531,7 @@ impl Splitter {
                 let shuffler = Shuffler::new(ShufflerConfig {
                     seed: *seed,
                     // In this case we are only shuffling row ids so we can use a large max_rows_per_file
-                    max_rows_per_file: 10 * 1024 * 1024,
+                    max_rows_per_file: PERMUTATION_SHUFFLE_RUN_ROWS,
                     temp_dir: self.temp_dir.clone(),
                     clump_size: *clump_size,
                 });
@@ -579,20 +579,41 @@ impl Splitter {
         }
     }
 
+    /// Returns `true` if this split strategy inherently emits rows in non-decreasing `split_id`
+    /// order from [`Self::apply`].
+    ///
+    /// This classifies the strategy itself (`NoSplit`, `Sequential`, `Random`, and `Bootstrap`
+    /// return `true`; `Hash` and `Calculated` return `false` regardless of weight count).
+    /// Single-split sort elision (including 1-weight `Hash` and single-split post-shuffle) is
+    /// handled separately by the permutation builder.
     pub fn orders_by_split_id(&self) -> bool {
+        // Single-split sort elision is checked via `Self::has_single_split`.
         match &self.strategy {
-            // Bootstrap emits samples grouped split-by-split already (see apply_bootstrap),
+            // NoSplit and Sequential assign split IDs monotonically via `apply_sequential`.
+            // Random shuffles first and then assigns split IDs via `apply_sequential`, so its
+            // output is also ordered by split_id (for both single-run and multi-run shuffles).
+            // Bootstrap emits samples grouped split-by-split already (see `apply_bootstrap`),
             // rather than relying on the shared pipeline's sort-by-split-id step: within-split
             // draw order is meaningful to callers (e.g. a warmup/measured split within one
             // split's stream), and sort stability for ties isn't documented behavior to lean on.
-            SplitStrategy::Hash { .. }
-            | SplitStrategy::Calculated { .. }
-            | SplitStrategy::Bootstrap { .. } => true,
             SplitStrategy::NoSplit
             | SplitStrategy::Sequential { .. }
-            // It may be strange but for random we shuffle and then assign splits so the result is
-            // sorted by split id
-            | SplitStrategy::Random { .. } => false,
+            | SplitStrategy::Random { .. }
+            | SplitStrategy::Bootstrap { .. } => true,
+            SplitStrategy::Hash { .. } | SplitStrategy::Calculated { .. } => false,
+        }
+    }
+
+    /// Returns `true` if every row emitted by [`Self::apply`] is guaranteed to have the same
+    /// `split_id` (`0`), so even a subsequent shuffle cannot disturb `split_id` ordering.
+    pub(crate) fn has_single_split(&self) -> bool {
+        match &self.strategy {
+            SplitStrategy::NoSplit => true,
+            SplitStrategy::Sequential { sizes }
+            | SplitStrategy::Random { sizes, .. }
+            | SplitStrategy::Bootstrap { sizes, .. } => sizes.is_single_split(),
+            SplitStrategy::Hash { split_weights, .. } => split_weights.len() <= 1,
+            SplitStrategy::Calculated { .. } => false,
         }
     }
 
@@ -675,6 +696,14 @@ impl Default for SplitSizes {
 }
 
 impl SplitSizes {
+    pub(crate) fn is_single_split(&self) -> bool {
+        match self {
+            Self::Percentages(percentages) => percentages.len() <= 1,
+            Self::Counts(counts) => counts.len() <= 1,
+            Self::Fixed(num_splits) => *num_splits <= 1,
+        }
+    }
+
     pub fn validate(&self, num_rows: u64) -> Result<()> {
         match self {
             Self::Percentages(percentages) => {
@@ -1574,5 +1603,198 @@ mod tests {
             SplitSizes::Fixed(MAX_U64_VEC_LEN + 1).try_to_counts(MAX_U64_VEC_LEN + 1),
             Err(Error::InvalidInput { .. })
         ));
+    }
+
+    #[test]
+    fn test_orders_by_split_id() {
+        let ordered_strategies = vec![
+            SplitStrategy::NoSplit,
+            SplitStrategy::Sequential {
+                sizes: SplitSizes::Fixed(2),
+            },
+            SplitStrategy::Random {
+                seed: Some(42),
+                sizes: SplitSizes::Fixed(2),
+                clump_size: None,
+            },
+            SplitStrategy::Bootstrap {
+                num_samples: 100,
+                sizes: SplitSizes::Fixed(2),
+                seed: Some(42),
+            },
+        ];
+        for strategy in ordered_strategies {
+            let splitter = Splitter::new(TemporaryDirectory::None, strategy);
+            assert!(
+                splitter.orders_by_split_id(),
+                "expected orders_by_split_id() == true for {:?}",
+                splitter.strategy
+            );
+        }
+
+        let unordered_strategies = vec![
+            SplitStrategy::Hash {
+                columns: vec!["value".to_string()],
+                split_weights: vec![1],
+                discard_weight: 0,
+            },
+            SplitStrategy::Hash {
+                columns: vec!["value".to_string()],
+                split_weights: vec![1, 2],
+                discard_weight: 0,
+            },
+            SplitStrategy::Calculated {
+                calculation: "value % 3".to_string(),
+            },
+        ];
+        for strategy in unordered_strategies {
+            let splitter = Splitter::new(TemporaryDirectory::None, strategy);
+            assert!(
+                !splitter.orders_by_split_id(),
+                "expected orders_by_split_id() == false for {:?}",
+                splitter.strategy
+            );
+        }
+    }
+
+    #[test]
+    fn test_has_single_split() {
+        let single_sizes = vec![
+            SplitSizes::Fixed(1),
+            SplitSizes::Counts(vec![10]),
+            SplitSizes::Percentages(vec![1.0]),
+        ];
+        let mut single_split_strategies = vec![
+            SplitStrategy::NoSplit,
+            SplitStrategy::Hash {
+                columns: vec!["value".to_string()],
+                split_weights: vec![1],
+                discard_weight: 0,
+            },
+        ];
+        for sizes in single_sizes {
+            single_split_strategies.push(SplitStrategy::Sequential {
+                sizes: sizes.clone(),
+            });
+            single_split_strategies.push(SplitStrategy::Random {
+                seed: Some(42),
+                sizes: sizes.clone(),
+                clump_size: None,
+            });
+            single_split_strategies.push(SplitStrategy::Bootstrap {
+                num_samples: 10,
+                sizes,
+                seed: Some(42),
+            });
+        }
+        for strategy in single_split_strategies {
+            let splitter = Splitter::new(TemporaryDirectory::None, strategy);
+            assert!(
+                splitter.has_single_split(),
+                "expected has_single_split() == true for {:?}",
+                splitter.strategy
+            );
+        }
+
+        let multi_sizes = vec![
+            SplitSizes::Fixed(2),
+            SplitSizes::Counts(vec![5, 5]),
+            SplitSizes::Percentages(vec![0.5, 0.5]),
+        ];
+        let mut multi_split_strategies = vec![
+            SplitStrategy::Hash {
+                columns: vec!["value".to_string()],
+                split_weights: vec![1, 2],
+                discard_weight: 0,
+            },
+            SplitStrategy::Calculated {
+                calculation: "value % 3".to_string(),
+            },
+        ];
+        for sizes in multi_sizes {
+            multi_split_strategies.push(SplitStrategy::Sequential {
+                sizes: sizes.clone(),
+            });
+            multi_split_strategies.push(SplitStrategy::Random {
+                seed: Some(42),
+                sizes: sizes.clone(),
+                clump_size: None,
+            });
+            multi_split_strategies.push(SplitStrategy::Bootstrap {
+                num_samples: 10,
+                sizes,
+                seed: Some(42),
+            });
+        }
+        for strategy in multi_split_strategies {
+            let splitter = Splitter::new(TemporaryDirectory::None, strategy);
+            assert!(
+                !splitter.has_single_split(),
+                "expected has_single_split() == false for {:?}",
+                splitter.strategy
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_multi_run_shuffler_apply_sequential_orders_by_split_id() {
+        let data = lance_datagen::gen_batch()
+            .with_seed(Seed::from(42))
+            .col(ID_COLUMN, lance_datagen::array::step::<Int32Type>())
+            .into_ldb_stream(RowCount::from(100), BatchCount::from(5));
+
+        let shuffler = Shuffler::new(ShufflerConfig {
+            seed: Some(42),
+            max_rows_per_file: 100,
+            temp_dir: TemporaryDirectory::OsDefault,
+            clump_size: None,
+        });
+        let shuffled = shuffler.shuffle(data, 500).await.unwrap();
+
+        let sizes = SplitSizes::Counts(vec![150, 200, 100]);
+        let splitter = Splitter::new(
+            TemporaryDirectory::OsDefault,
+            SplitStrategy::Sequential {
+                sizes: sizes.clone(),
+            },
+        );
+        let batches: Vec<RecordBatch> = splitter
+            .apply_sequential(shuffled, 500, &sizes)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+
+        assert!(
+            batches.len() > 1,
+            "expected multiple batches from external multi-run shuffle, got {}",
+            batches.len()
+        );
+
+        let schema = batches[0].schema();
+        let combined = concat_batches(&schema, &batches).unwrap();
+        assert_eq!(combined.num_rows(), 450);
+
+        let split_ids = combined[SPLIT_ID_COLUMN]
+            .as_primitive::<UInt64Type>()
+            .values();
+        let split_counts = [
+            split_ids.iter().filter(|&&v| v == 0).count(),
+            split_ids.iter().filter(|&&v| v == 1).count(),
+            split_ids.iter().filter(|&&v| v == 2).count(),
+        ];
+        assert_eq!(split_counts, [150, 200, 100]);
+
+        let mut expected_split_ids = Vec::with_capacity(450);
+        expected_split_ids.extend(std::iter::repeat_n(0u64, 150));
+        expected_split_ids.extend(std::iter::repeat_n(1u64, 200));
+        expected_split_ids.extend(std::iter::repeat_n(2u64, 100));
+        assert_eq!(split_ids.as_ref(), expected_split_ids.as_slice());
+
+        let ids = combined[ID_COLUMN].as_primitive::<Int32Type>().values();
+        let unique_ids: std::collections::HashSet<i32> = ids.iter().copied().collect();
+        assert_eq!(unique_ids.len(), 450);
+        assert!(unique_ids.iter().all(|&id| (0..500).contains(&id)));
     }
 }

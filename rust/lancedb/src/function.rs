@@ -746,6 +746,8 @@ pub struct FunctionVersion {
     signature: FunctionSignature,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     secret_bindings: Vec<SecretBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    input_storage: Option<Value>,
     /// When this version was created, in milliseconds since the epoch.
     created_at_millis: i64,
     metadata: BTreeMap<String, String>,
@@ -877,6 +879,11 @@ impl FunctionVersion {
     /// version also requires matching its source and other registration inputs.
     pub fn runtime_digest(&self) -> Option<&str> {
         self.runtime_digest.as_deref()
+    }
+
+    /// Storage Integration and input scope pinned to this version.
+    pub fn input_storage(&self) -> Option<&Value> {
+        self.input_storage.as_ref()
     }
 
     /// Operator-defined GPU class declared at registration.
@@ -1179,6 +1186,15 @@ pub struct FunctionRegistrationRequest {
     /// declared against this version, not here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secret_bindings: Vec<SecretBinding>,
+    /// AWS role Storage Integration used for read-only input object access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_integration: Option<String>,
+    /// Optional S3 directory (ending in `/`) or exact object URI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_integration_scope: Option<String>,
+    /// Optional key ARN for SSE-KMS input objects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_integration_kms_key_arn: Option<String>,
     /// Model snapshots prepared by the service before user code runs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<HuggingFaceModel>,
@@ -1230,6 +1246,14 @@ impl FunctionRegistrationRequest {
         validate_batch_size_value(self.batch_size).map_err(invalid_input)?;
         validate_max_concurrency_value(self.max_concurrency).map_err(invalid_input)?;
         validate_row_timeout_value(self.row_timeout_seconds).map_err(invalid_input)?;
+        if self.storage_integration.is_none()
+            && (self.storage_integration_scope.is_some()
+                || self.storage_integration_kms_key_arn.is_some())
+        {
+            return Err(invalid_input(
+                "storage_integration_scope and storage_integration_kms_key_arn require storage_integration",
+            ));
+        }
         if let Some(policy) = &self.retry_policy {
             policy.validate()?;
         }
@@ -2096,6 +2120,34 @@ mod tests {
             assert!(error.to_string().contains(
                 "runtime.environment.build is unsupported in typed Function registration"
             ));
+        }
+    }
+
+    #[test]
+    fn registration_preserves_explicit_input_storage_and_omits_legacy_fields() {
+        const REQUEST: &str = include_str!(
+            "../tests/fixtures/first_class_functions/v1/remote_function_registration_request.json"
+        );
+        let mut document: Value = serde_json::from_str(REQUEST).unwrap();
+        let request = FunctionRegistrationRequest::from_json(REQUEST).unwrap();
+        let canonical: Value = serde_json::from_str(&request.to_canonical_json().unwrap()).unwrap();
+        assert!(canonical.get("storage_integration").is_none());
+        assert!(canonical.get("storage_integration_scope").is_none());
+        document["storage_integration_scope"] = serde_json::json!("s3://example-input/frame.bin");
+        let incomplete = FunctionRegistrationRequest::from_json(&document.to_string()).unwrap();
+        assert!(incomplete.validate().is_err());
+        document["storage_integration"] = serde_json::json!("input_objects");
+        document["storage_integration_kms_key_arn"] = serde_json::json!(
+            "arn:aws:kms:us-east-1:111122223333:key/1c19cc12-2059-4d39-8719-5874f7ac0562"
+        );
+        let request = FunctionRegistrationRequest::from_json(&document.to_string()).unwrap();
+        let canonical: Value = serde_json::from_str(&request.to_canonical_json().unwrap()).unwrap();
+        for field in [
+            "storage_integration",
+            "storage_integration_scope",
+            "storage_integration_kms_key_arn",
+        ] {
+            assert_eq!(canonical[field], document[field]);
         }
     }
 

@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
-from collections import defaultdict
 import pyarrow as pa
 
 from .base import Reranker
@@ -102,18 +101,27 @@ class LinearCombinationReranker(Reranker):
                     pa.nulls(len(vector_results), type=pa.float32()),
                 )
             return results
-        results = defaultdict()
-        for vector_result in vector_results.to_pylist():
-            results[vector_result["_rowid"]] = vector_result
-        for fts_result in fts_results.to_pylist():
+        # Convert only the values used for scoring to Python. The payload stays
+        # in Arrow so types such as time64[ns] keep their full precision.
+        score_columns = ("_rowid", "_distance", "_score")
+        vector_scores = vector_results.select(
+            [name for name in score_columns if name in vector_results.column_names]
+        )
+        fts_scores = fts_results.select(
+            [name for name in score_columns if name in fts_results.column_names]
+        )
+        results = {}
+        for index, vector_result in enumerate(vector_scores.to_pylist()):
+            results[vector_result["_rowid"]] = (index, vector_result)
+        for index, fts_result in enumerate(fts_scores.to_pylist(), len(vector_results)):
             row_id = fts_result["_rowid"]
             if row_id in results:
-                results[row_id]["_score"] = fts_result["_score"]
+                results[row_id][1]["_score"] = fts_result["_score"]
             else:
-                results[row_id] = fts_result
+                results[row_id] = (index, fts_result)
 
-        combined_list = []
-        for row_id, result in results.items():
+        relevance_scores = []
+        for _, result in results.values():
             # Convert vector distance to a relevance score in [0, 1] where
             # higher is better.  Missing vector entries are penalised with
             # `_invert_score(fill)` = 1 - fill (= 0.0 for the default fill=1).
@@ -123,20 +131,33 @@ class LinearCombinationReranker(Reranker):
             # `1 - fill` so that the same `fill` value drives both missing-vector
             # and missing-FTS penalties in the same direction.
             fts_score = result.get("_score", missing_fts_score)
-            result["_relevance_score"] = self._combine_score(vector_score, fts_score)
-            combined_list.append(result)
+            relevance_scores.append(self._combine_score(vector_score, fts_score))
 
-        relevance_score_schema = pa.schema(
-            [
-                pa.field("_relevance_score", pa.float32()),
-            ]
-        )
-        combined_schema = pa.unify_schemas(
-            [vector_results.schema, fts_results.schema, relevance_score_schema]
-        )
-        tbl = pa.Table.from_pylist(combined_list, schema=combined_schema).sort_by(
-            [("_relevance_score", "descending")]
-        )
+        tbl = pa.concat_tables(
+            [vector_results, fts_results], **self._concat_tables_args
+        ).take([index for index, _ in results.values()])
+        if self.score == "all" and "_score" in tbl.column_names:
+            score_index = tbl.schema.get_field_index("_score")
+            score_field = tbl.schema.field(score_index)
+            tbl = tbl.set_column(
+                score_index,
+                score_field,
+                pa.array(
+                    [result.get("_score") for _, result in results.values()],
+                    type=score_field.type,
+                ),
+            )
+        relevance = pa.array(relevance_scores, type=pa.float32())
+        relevance_index = tbl.schema.get_field_index("_relevance_score")
+        if relevance_index >= 0:
+            tbl = tbl.set_column(
+                relevance_index,
+                tbl.schema.field(relevance_index).with_type(relevance.type),
+                relevance,
+            )
+        else:
+            tbl = tbl.append_column("_relevance_score", relevance)
+        tbl = tbl.sort_by([("_relevance_score", "descending")])
         if self.score == "relevance":
             tbl = self._keep_relevance_score(tbl)
         return tbl

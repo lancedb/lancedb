@@ -13,6 +13,7 @@ import {
     PyCreateEmbeddingFunction,
     PyManualQuerySearch,
     PyEmbeddingFunction,
+    PyMultipleEmbeddingColumns,
     PyRegisterDevice,
     PyRegisterSecret,
     TsOpenaiEmbeddings,
@@ -178,6 +179,29 @@ maps one source column to one vector column, and the table schema can contain mu
 
 The exact setup differs by SDK, but the underlying pattern is the same: define a distinct source/vector pair
 for each embedding function you want applied during ingest.
+
+### Multiple embedding pairs with Pydantic {#multiple-embedding-pairs-with-pydantic}
+
+In a Python `LanceModel`, use the same embedding function instance for one `SourceField()` and one
+`VectorField()`. Create a separate instance for each pair, even when the two instances use the same
+model and settings. To embed several inputs together, combine them into a single source field before
+ingestion.
+
+Install the example's dependencies with `pip install lancedb sentence-transformers`. The first run
+downloads the model if it is absent from the cache.
+
+This LanceDB Embedded example fills both vector columns when you add articles. The table schema
+stores both field pairs so you can use them after reopening the table. For a text vector search on
+this table, specify `vector_column_name` to select the column and the embedding function that encodes
+the query. With two candidate vector columns, leaving the name out raises an ambiguity error.
+
+<CodeGroup>
+    <CodeBlock filename="Python" language="python" icon="python">
+    {PyMultipleEmbeddingColumns}
+    </CodeBlock>
+</CodeGroup>
+
+### Querying multiple embedding columns in TypeScript {#querying-multiple-embedding-columns-in-typescript}
 
 In TypeScript, automatic query embedding currently uses the first embedding function stored in the
 table metadata. If a table has multiple embedding definitions and you need to query a specific vector

@@ -391,7 +391,7 @@ impl PreparedSubquery {
 pub(super) struct SubqueryPrefilterExec {
     eligibility: Arc<PreparedSubquery>,
     scanner: Scanner,
-    query: crate::query::VectorQueryRequest,
+    plan_options: super::ScannerPlanOptions,
     preview: Arc<dyn ExecutionPlan>,
     properties: Arc<PlanProperties>,
 }
@@ -400,7 +400,7 @@ impl SubqueryPrefilterExec {
     pub(super) fn new(
         eligibility: Arc<PreparedSubquery>,
         scanner: Scanner,
-        query: crate::query::VectorQueryRequest,
+        plan_options: super::ScannerPlanOptions,
         preview: Arc<dyn ExecutionPlan>,
     ) -> Self {
         let properties = Arc::new(PlanProperties::new(
@@ -412,7 +412,7 @@ impl SubqueryPrefilterExec {
         Self {
             eligibility,
             scanner,
-            query,
+            plan_options,
             preview,
             properties,
         }
@@ -483,14 +483,17 @@ impl ExecutionPlan for SubqueryPrefilterExec {
         }
         let eligibility = self.eligibility.clone();
         let mut scanner = self.scanner.clone();
-        let query = self.query.clone();
+        let plan_options = self.plan_options;
         let stream = stream::once(async move {
             let mask = eligibility.row_mask().await?;
             scanner.with_row_id_prefilter((*mask).clone());
-            let plan =
-                super::create_scanner_plan(&mut scanner, eligibility.dataset.schema(), &query)
-                    .await
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let plan = super::create_scanner_plan(
+                &mut scanner,
+                eligibility.dataset.schema(),
+                plan_options,
+            )
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
             execute_stream(plan, context)
         })
         .try_flatten();
