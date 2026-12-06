@@ -1319,6 +1319,11 @@ export function newVectorType<T extends Float>(
   return new FixedSizeList(dim, children);
 }
 
+/** Wrap an IPC writer's freshly assembled output as a Buffer without copying it. */
+function bufferView(bytes: Uint8Array): Buffer {
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
 /**
  * Serialize an Array of records into a buffer using the Arrow IPC File serialization
  *
@@ -1336,7 +1341,7 @@ export async function fromRecordsToBuffer(
   }
   const table = await convertToTable(data, embeddings, { schema });
   const writer = RecordBatchFileWriter.writeAll(table);
-  return Buffer.from(await writer.toUint8Array());
+  return bufferView(await writer.toUint8Array());
 }
 
 /**
@@ -1356,7 +1361,7 @@ export async function fromRecordsToStreamBuffer(
   }
   const table = await convertToTable(data, embeddings, { schema });
   const writer = RecordBatchStreamWriter.writeAll(table);
-  return Buffer.from(await writer.toUint8Array());
+  return bufferView(await writer.toUint8Array());
 }
 
 // `Type.Utf8View` / `Type.BinaryView` as numbers: the enum members only exist
@@ -1445,7 +1450,7 @@ export async function fromTableToBuffer(
   );
   validateBlobSchema(tableWithEmbeddings.schema);
   const writer = RecordBatchFileWriter.writeAll(tableWithEmbeddings);
-  return Buffer.from(await writer.toUint8Array());
+  return bufferView(await writer.toUint8Array());
 }
 
 /**
@@ -1504,7 +1509,7 @@ export async function fromRecordBatchToBuffer(
   // Arrow writers require data types from their own library instance.
   const table = sanitizeTable({ schema: batch.schema, batches: [batch] });
   const writer = new RecordBatchFileWriter().writeAll(table);
-  return Buffer.from(await writer.toUint8Array());
+  return bufferView(await writer.toUint8Array());
 }
 
 /**
@@ -1517,7 +1522,7 @@ export async function fromRecordBatchToStreamBuffer(
 ): Promise<Buffer> {
   const table = materializeViewColumns(new ArrowTable([batch]));
   const writer = RecordBatchStreamWriter.writeAll(table);
-  return Buffer.from(await writer.toUint8Array());
+  return bufferView(await writer.toUint8Array());
 }
 
 /**
@@ -1537,7 +1542,7 @@ export async function fromTableToStreamBuffer(
     await applyEmbeddings(table, embeddings, schema),
   );
   const writer = RecordBatchStreamWriter.writeAll(tableWithEmbeddings);
-  return Buffer.from(await writer.toUint8Array());
+  return bufferView(await writer.toUint8Array());
 }
 
 /**
