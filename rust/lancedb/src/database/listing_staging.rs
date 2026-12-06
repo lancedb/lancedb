@@ -446,44 +446,19 @@ pub async fn resolve_stageable_local_target(
 
     let effective_session = write_params.session.as_ref().unwrap_or(db_session);
 
-    let (scheme, raw_final_dir, resolved_store) = if let Some(loc) = explicit_location {
+    let (scheme, raw_final_dir, target_uri_to_resolve) = if let Some(loc) = explicit_location {
         let Some((scheme, path)) = parse_plain_local_uri(loc) else {
             return Ok(None);
         };
-        let store_params = write_params.store_params.clone().unwrap_or_default();
-        let (store, _) = ObjectStore::from_uri_and_params(
-            effective_session.store_registry(),
-            loc,
-            &store_params,
-        )
-        .await?;
-        if !store.has_direct_local_paths() {
-            return Ok(None);
-        }
-        (scheme, path, store)
+        (scheme, path, loc)
     } else {
         if !db_object_store.has_direct_local_paths() {
             return Ok(None);
         }
-        let store = if write_params.session.is_some() || write_params.store_params.is_some() {
-            let store_params = write_params.store_params.clone().unwrap_or_default();
-            let (s, _) = ObjectStore::from_uri_and_params(
-                effective_session.store_registry(),
-                final_table_uri,
-                &store_params,
-            )
-            .await?;
-            if !s.has_direct_local_paths() {
-                return Ok(None);
-            }
-            s
-        } else {
-            db_object_store.clone()
-        };
         let dir_name = format!("{table_name}.{LANCE_FILE_EXTENSION}");
         let full_path = db_base_path.clone().join(dir_name);
         let local_path = PathBuf::from(lance_io::local::to_local_path(&full_path));
-        (scheme_from_db_uri(db_uri), local_path, store)
+        (scheme_from_db_uri(db_uri), local_path, final_table_uri)
     };
 
     // Resolve relative paths (including bare names like `"t.lance"` whose `.parent()`
@@ -509,14 +484,65 @@ pub async fn resolve_stageable_local_target(
     if final_dir.file_name().is_none() || parent_dir.as_os_str().is_empty() {
         return Ok(None);
     }
+
+    // Resolve BOTH the target URI and a sibling staging probe URI through the
+    // request's session store registry BEFORE touching the local filesystem.
+    // Disabled providers fail cleanly here without creating any directories, and
+    // custom `file` providers that either disallow direct local paths or remap
+    // paths via `extract_path` bypass local staging and keep direct ownership.
+    let store_params = write_params.store_params.clone().unwrap_or_default();
+    let (resolved_store, resolved_obj_path) = ObjectStore::from_uri_and_params(
+        effective_session.store_registry(),
+        target_uri_to_resolve,
+        &store_params,
+    )
+    .await?;
+    if !resolved_store.has_direct_local_paths() {
+        return Ok(None);
+    }
+    let resolved_target_local = PathBuf::from(lance_io::local::to_local_path(&resolved_obj_path));
+    if !resolved_target_local
+        .components()
+        .eq(final_dir.components())
+    {
+        return Ok(None);
+    }
+
+    let candidate = StageableLocalTarget {
+        final_dir,
+        parent_dir,
+        final_table_uri: final_table_uri.to_string(),
+        scheme,
+        resolved_store,
+    };
+
+    let probe_staging_path = candidate.parent_dir.join(".lancedb_staging_probe");
+    let probe_staging_uri = candidate.staging_uri(&probe_staging_path)?;
+    let (probe_store, probe_obj_path) = ObjectStore::from_uri_and_params(
+        effective_session.store_registry(),
+        &probe_staging_uri,
+        &store_params,
+    )
+    .await?;
+    if !probe_store.has_direct_local_paths() {
+        return Ok(None);
+    }
+    let probe_resolved_local = PathBuf::from(lance_io::local::to_local_path(&probe_obj_path));
+    if !probe_resolved_local
+        .components()
+        .eq(probe_staging_path.components())
+    {
+        return Ok(None);
+    }
+
     // If `<final_dir>` already exists before this call (existing committed table
     // or pre-existing uncommitted orphan stub), keep the existing direct path so
     // `Overwrite`, `ExistOk`, `Create -> TableAlreadyExists`, and orphan-create
     // semantics stay intact.
-    if final_dir.try_exists().map_err(|e| Error::Other {
+    if candidate.final_dir.try_exists().map_err(|e| Error::Other {
         message: format!(
             "Failed to inspect target table directory '{}': {}",
-            final_dir.display(),
+            candidate.final_dir.display(),
             e
         ),
         source: Some(e.into()),
@@ -524,13 +550,7 @@ pub async fn resolve_stageable_local_target(
         return Ok(None);
     }
 
-    Ok(Some(StageableLocalTarget {
-        final_dir,
-        parent_dir,
-        final_table_uri: final_table_uri.to_string(),
-        scheme,
-        resolved_store,
-    }))
+    Ok(Some(candidate))
 }
 
 /// Parses `local_fsync` using the exact rules of pinned `lance-io`
@@ -4613,5 +4633,110 @@ mod tests {
             !target.exists(),
             "custom file provider must own its filesystem mapping"
         );
+    }
+
+    #[tokio::test]
+    async fn test_remapping_local_file_provider_bypasses_staging_for_explicit_and_named() {
+        // Reproduces Gate 2 catch: a custom `file` provider that still reports
+        // `has_direct_local_paths() == true` (wrapping `LocalStoreProvider`) but
+        // remaps `/alias/...` to `/backing/...` via `extract_path` must bypass
+        // local filesystem staging so Lance writes and reopens directly under
+        // `/backing/...` without creating or renaming anything under `/alias/...`.
+        use lance_io::object_store::{ObjectStoreParams, ObjectStoreProvider, ObjectStoreRegistry};
+        use url::Url;
+
+        #[derive(Debug)]
+        struct RemappingLocalFileProvider {
+            inner: Arc<dyn ObjectStoreProvider>,
+            alias_root: PathBuf,
+            backing_root: PathBuf,
+        }
+
+        impl RemappingLocalFileProvider {
+            fn remap_url(&self, url: &Url) -> Url {
+                if let Ok(path) = url.to_file_path()
+                    && let Ok(rel) = path.strip_prefix(&self.alias_root)
+                {
+                    return Url::from_file_path(self.backing_root.join(rel)).unwrap();
+                }
+                url.clone()
+            }
+        }
+
+        #[async_trait]
+        impl ObjectStoreProvider for RemappingLocalFileProvider {
+            async fn new_store(
+                &self,
+                url: Url,
+                params: &ObjectStoreParams,
+            ) -> lance_core::Result<ObjectStore> {
+                let remapped = self.remap_url(&url);
+                self.inner.new_store(remapped, params).await
+            }
+
+            fn extract_path(&self, url: &Url) -> lance_core::Result<ObjectPath> {
+                let remapped = self.remap_url(url);
+                self.inner.extract_path(&remapped)
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let alias_root = temp.path().join("alias");
+        let backing_root = temp.path().join("backing");
+        std::fs::create_dir_all(&backing_root).unwrap();
+
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        let default_file_provider = registry.get_provider("file").unwrap();
+        registry.insert(
+            "file",
+            Arc::new(RemappingLocalFileProvider {
+                inner: default_file_provider,
+                alias_root: alias_root.clone(),
+                backing_root: backing_root.clone(),
+            }),
+        );
+        let session = Arc::new(lance::session::Session::new(16, 16, registry));
+
+        // 1) Explicit location through remapping provider.
+        let mem_db = connect("memory:///gate_remap_explicit")
+            .session(session.clone())
+            .execute()
+            .await
+            .unwrap();
+        let alias_explicit = alias_root.join("explicit_tbl.lance");
+        let backing_explicit = backing_root.join("explicit_tbl.lance");
+        let tbl = mem_db
+            .create_table("explicit_tbl", int_batch(vec![10, 20]))
+            .location(alias_explicit.to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(read_ids(&tbl).await, vec![10, 20]);
+        assert!(backing_explicit.exists());
+        assert!(!alias_root.exists());
+
+        // 2) Named table under a local DB rooted at `alias_root`.
+        let local_db = connect(alias_root.to_str().unwrap())
+            .session(session)
+            .execute()
+            .await
+            .unwrap();
+        let named_tbl = local_db
+            .create_table("named_tbl", int_batch(vec![30, 40]))
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(read_ids(&named_tbl).await, vec![30, 40]);
+        let reopened = local_db.open_table("named_tbl").execute().await.unwrap();
+        assert_eq!(read_ids(&reopened).await, vec![30, 40]);
+        assert!(backing_root.join("named_tbl.lance").exists());
+        assert!(!alias_root.join("named_tbl.lance").exists());
+        if alias_root.exists() {
+            assert_eq!(
+                std::fs::read_dir(&alias_root).unwrap().count(),
+                0,
+                "remapped named table must not create any table or staging entries under alias_root"
+            );
+        }
     }
 }
