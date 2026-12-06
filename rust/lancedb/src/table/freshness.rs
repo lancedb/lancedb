@@ -1807,11 +1807,7 @@ pub async fn preserve_function_freshness(
         .collect::<HashSet<_>>();
     let mut pending = Vec::new();
     for binding in bindings {
-        let paths = binding
-            .inputs()
-            .iter()
-            .map(|input| input.field_path.clone())
-            .collect::<Vec<_>>();
+        let paths = binding.input_columns();
         let mut preserved = true;
         for path in &paths {
             preserved &= write.preserves_input(path, &before_schema)?;
