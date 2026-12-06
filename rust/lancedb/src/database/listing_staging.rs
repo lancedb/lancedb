@@ -49,7 +49,6 @@ use lance_table::io::commit::{
 use object_store::ObjectStore as OSObjectStore;
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
-use tempfile::TempDir;
 use tokio::sync::watch;
 
 use crate::arrow::{SendableRecordBatchStream, SimpleRecordBatchStream};
@@ -287,47 +286,84 @@ pub struct StageableLocalTarget {
     pub final_dir: PathBuf,
     pub parent_dir: PathBuf,
     pub final_table_uri: String,
-    scheme: Option<String>,
+    staging_path: PathBuf,
+    staging_uri: String,
     resolved_store: Arc<ObjectStore>,
 }
 
-impl StageableLocalTarget {
-    fn staging_uri(&self, staging_path: &Path) -> Result<String> {
-        match &self.scheme {
-            Some(scheme) => {
-                // Build a properly percent-encoded `file://` URL from the filesystem path
-                // so characters like `#`, `?`, `%`, or spaces in parent directory names
-                // cannot be misinterpreted as URI fragments or queries.
-                let file_url =
-                    url::Url::from_file_path(staging_path).map_err(|()| Error::InvalidInput {
-                        message: format!(
-                            "Staging path '{}' cannot be represented as a file URL",
-                            staging_path.display()
-                        ),
-                    })?;
-                let encoded = file_url.as_str();
-                if scheme == "file" {
-                    Ok(encoded.to_string())
-                } else {
-                    let rest =
-                        encoded
-                            .strip_prefix("file://")
-                            .ok_or_else(|| Error::InvalidInput {
-                                message: format!("Unexpected file URL format: {encoded}"),
-                            })?;
-                    Ok(format!("{scheme}://{rest}"))
-                }
-            }
-            None => staging_path
-                .to_str()
-                .map(ToString::to_string)
-                .ok_or_else(|| Error::InvalidInput {
+/// Exclusive staging directory created with `0o700` permissions on Unix and
+/// automatically removed on drop unless disarmed after atomic publication.
+struct StagingDirGuard {
+    path: PathBuf,
+    disarmed: bool,
+}
+
+impl StagingDirGuard {
+    fn create_exclusive(path: PathBuf) -> std::io::Result<Self> {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&path)?;
+        Ok(Self {
+            path,
+            disarmed: false,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn format_staging_uri(scheme: Option<&str>, staging_path: &Path) -> Result<String> {
+    match scheme {
+        Some(scheme) => {
+            // Build a properly percent-encoded `file://` URL from the filesystem path
+            // so characters like `#`, `?`, `%`, or spaces in parent directory names
+            // cannot be misinterpreted as URI fragments or queries.
+            let file_url =
+                url::Url::from_file_path(staging_path).map_err(|()| Error::InvalidInput {
                     message: format!(
-                        "Staging path '{}' is not valid UTF-8",
+                        "Staging path '{}' cannot be represented as a file URL",
                         staging_path.display()
                     ),
-                }),
+                })?;
+            let encoded = file_url.as_str();
+            if scheme == "file" {
+                Ok(encoded.to_string())
+            } else {
+                let rest = encoded
+                    .strip_prefix("file://")
+                    .ok_or_else(|| Error::InvalidInput {
+                        message: format!("Unexpected file URL format: {encoded}"),
+                    })?;
+                Ok(format!("{scheme}://{rest}"))
+            }
         }
+        None => staging_path
+            .to_str()
+            .map(ToString::to_string)
+            .ok_or_else(|| Error::InvalidInput {
+                message: format!(
+                    "Staging path '{}' is not valid UTF-8",
+                    staging_path.display()
+                ),
+            }),
     }
 }
 
@@ -446,20 +482,25 @@ pub async fn resolve_stageable_local_target(
 
     let effective_session = write_params.session.as_ref().unwrap_or(db_session);
 
-    let (scheme, raw_final_dir, target_uri_to_resolve) = if let Some(loc) = explicit_location {
-        let Some((scheme, path)) = parse_plain_local_uri(loc) else {
-            return Ok(None);
+    let (scheme, raw_final_dir, expected_db_local, target_uri_to_resolve) =
+        if let Some(loc) = explicit_location {
+            let Some((scheme, path)) = parse_plain_local_uri(loc) else {
+                return Ok(None);
+            };
+            (scheme, path, None, loc)
+        } else {
+            if !db_object_store.has_direct_local_paths() {
+                return Ok(None);
+            }
+            let Some((parsed_scheme, parsed_path)) = parse_plain_local_uri(final_table_uri) else {
+                return Ok(None);
+            };
+            let dir_name = format!("{table_name}.{LANCE_FILE_EXTENSION}");
+            let full_path = db_base_path.clone().join(dir_name);
+            let db_local = PathBuf::from(lance_io::local::to_local_path(&full_path));
+            let scheme = parsed_scheme.or_else(|| scheme_from_db_uri(db_uri));
+            (scheme, parsed_path, Some(db_local), final_table_uri)
         };
-        (scheme, path, loc)
-    } else {
-        if !db_object_store.has_direct_local_paths() {
-            return Ok(None);
-        }
-        let dir_name = format!("{table_name}.{LANCE_FILE_EXTENSION}");
-        let full_path = db_base_path.clone().join(dir_name);
-        let local_path = PathBuf::from(lance_io::local::to_local_path(&full_path));
-        (scheme_from_db_uri(db_uri), local_path, final_table_uri)
-    };
 
     // Resolve relative paths (including bare names like `"t.lance"` whose `.parent()`
     // is `""`) against the current working directory so `parent_dir` is always a real
@@ -478,6 +519,12 @@ pub async fn resolve_stageable_local_target(
         raw_final_dir
     };
 
+    if let Some(db_local) = expected_db_local
+        && !db_local.components().eq(final_dir.components())
+    {
+        return Ok(None);
+    }
+
     let Some(parent_dir) = final_dir.parent().map(Path::to_path_buf) else {
         return Ok(None);
     };
@@ -485,11 +532,10 @@ pub async fn resolve_stageable_local_target(
         return Ok(None);
     }
 
-    // Resolve BOTH the target URI and a sibling staging probe URI through the
-    // request's session store registry BEFORE touching the local filesystem.
-    // Disabled providers fail cleanly here without creating any directories, and
-    // custom `file` providers that either disallow direct local paths or remap
-    // paths via `extract_path` bypass local staging and keep direct ownership.
+    // Resolve the target URI through the request's session store registry BEFORE
+    // touching the local filesystem. Disabled providers fail cleanly here with
+    // zero filesystem mutations, and custom `file` providers that either disallow
+    // direct local paths or remap paths via `extract_path` bypass local staging.
     let store_params = write_params.store_params.clone().unwrap_or_default();
     let (resolved_store, resolved_obj_path) = ObjectStore::from_uri_and_params(
         effective_session.store_registry(),
@@ -508,32 +554,45 @@ pub async fn resolve_stageable_local_target(
         return Ok(None);
     }
 
+    // Generate the EXACT staging path/URI that will be created and written, and
+    // verify it through the same store registry. If the provider rejects hidden
+    // siblings or remaps the actual staging path (e.g. case folding), gracefully
+    // fall back to the direct non-staged create path before consuming input.
+    let staging_path = parent_dir.join(format!(
+        ".lancedb_staging_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let Ok(staging_uri) = format_staging_uri(scheme.as_deref(), &staging_path) else {
+        return Ok(None);
+    };
+    let Ok((staging_store, staging_obj_path)) = ObjectStore::from_uri_and_params(
+        effective_session.store_registry(),
+        &staging_uri,
+        &store_params,
+    )
+    .await
+    else {
+        return Ok(None);
+    };
+    if !staging_store.has_direct_local_paths() {
+        return Ok(None);
+    }
+    let staging_resolved_local = PathBuf::from(lance_io::local::to_local_path(&staging_obj_path));
+    if !staging_resolved_local
+        .components()
+        .eq(staging_path.components())
+    {
+        return Ok(None);
+    }
+
     let candidate = StageableLocalTarget {
         final_dir,
         parent_dir,
         final_table_uri: final_table_uri.to_string(),
-        scheme,
+        staging_path,
+        staging_uri,
         resolved_store,
     };
-
-    let probe_staging_path = candidate.parent_dir.join(".lancedb_staging_probe");
-    let probe_staging_uri = candidate.staging_uri(&probe_staging_path)?;
-    let (probe_store, probe_obj_path) = ObjectStore::from_uri_and_params(
-        effective_session.store_registry(),
-        &probe_staging_uri,
-        &store_params,
-    )
-    .await?;
-    if !probe_store.has_direct_local_paths() {
-        return Ok(None);
-    }
-    let probe_resolved_local = PathBuf::from(lance_io::local::to_local_path(&probe_obj_path));
-    if !probe_resolved_local
-        .components()
-        .eq(probe_staging_path.components())
-    {
-        return Ok(None);
-    }
 
     // If `<final_dir>` already exists before this call (existing committed table
     // or pre-existing uncommitted orphan stub), keep the existing direct path so
@@ -2177,31 +2236,21 @@ pub async fn execute_staged_local_create(
     let local_fsync = parse_local_fsync(&write_params)?;
     let parent_chain = ensure_dir_all_tracking_ancestors(&target.parent_dir)?;
 
-    let staging_dir: TempDir = match tempfile::Builder::new()
-        .prefix(".lancedb_staging_")
-        .tempdir_in(&target.parent_dir)
-    {
+    let staging_dir = match StagingDirGuard::create_exclusive(target.staging_path.clone()) {
         Ok(dir) => dir,
         Err(e) => {
             cleanup_empty_created_parents(&parent_chain.created_dirs);
             return Err(Error::Other {
                 message: format!(
-                    "Failed to create staging directory in '{}': {}",
-                    target.parent_dir.display(),
+                    "Failed to create staging directory '{}': {}",
+                    target.staging_path.display(),
                     e
                 ),
                 source: Some(e.into()),
             });
         }
     };
-    let staging_uri = match target.staging_uri(staging_dir.path()) {
-        Ok(uri) => uri,
-        Err(err) => {
-            drop(staging_dir);
-            cleanup_empty_created_parents(&parent_chain.created_dirs);
-            return Err(err);
-        }
-    };
+    let staging_uri = target.staging_uri.clone();
 
     let gate = Arc::new(PublishGate::new());
     let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -2254,7 +2303,7 @@ pub async fn execute_staged_local_create(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_staged_worker(
-    staging_dir: TempDir,
+    mut staging_dir: StagingDirGuard,
     staging_uri: String,
     target: StageableLocalTarget,
     parent_chain: CreatedParentChain,
@@ -2305,9 +2354,10 @@ async fn run_staged_worker(
 
     match rename_res {
         Ok(()) => {
-            // Table directory is now published at `target.final_dir`; disarm `TempDir`
-            // immediately so it can NEVER delete the published table on subsequent error.
-            let _ = staging_dir.keep();
+            // Table directory is now published at `target.final_dir`; disarm
+            // `StagingDirGuard` immediately so it can NEVER delete the published
+            // table on subsequent error.
+            staging_dir.disarm();
 
             #[cfg(unix)]
             if local_fsync {
@@ -4697,20 +4747,45 @@ mod tests {
         );
         let session = Arc::new(lance::session::Session::new(16, 16, registry));
 
+        // Arm before-rename hooks that would block forever if either remapped
+        // create entered local staging — completing proves staging was bypassed!
+        let explicit_entered = Arc::new(Notify::new());
+        let explicit_release = Arc::new(Notify::new());
+        let _h_explicit = test_hooks::arm_before_rename(
+            "remapped_explicit_tbl",
+            test_hooks::StagePauseHook {
+                entered: explicit_entered.clone(),
+                release: explicit_release.clone(),
+            },
+        );
+        let named_entered = Arc::new(Notify::new());
+        let named_release = Arc::new(Notify::new());
+        let _h_named = test_hooks::arm_before_rename(
+            "remapped_named_tbl",
+            test_hooks::StagePauseHook {
+                entered: named_entered.clone(),
+                release: named_release.clone(),
+            },
+        );
+
         // 1) Explicit location through remapping provider.
         let mem_db = connect("memory:///gate_remap_explicit")
             .session(session.clone())
             .execute()
             .await
             .unwrap();
-        let alias_explicit = alias_root.join("explicit_tbl.lance");
-        let backing_explicit = backing_root.join("explicit_tbl.lance");
-        let tbl = mem_db
-            .create_table("explicit_tbl", int_batch(vec![10, 20]))
-            .location(alias_explicit.to_str().unwrap())
-            .execute()
-            .await
-            .unwrap();
+        let alias_explicit = alias_root.join("remapped_explicit_tbl.lance");
+        let backing_explicit = backing_root.join("remapped_explicit_tbl.lance");
+        let tbl = tokio::time::timeout(
+            Duration::from_secs(10),
+            mem_db
+                .create_table("remapped_explicit_tbl", int_batch(vec![10, 20]))
+                .location(alias_explicit.to_str().unwrap())
+                .execute(),
+        )
+        .await
+        .expect("explicit remapped create must bypass staging")
+        .unwrap();
         assert_eq!(read_ids(&tbl).await, vec![10, 20]);
         assert!(backing_explicit.exists());
         assert!(!alias_root.exists());
@@ -4721,16 +4796,24 @@ mod tests {
             .execute()
             .await
             .unwrap();
-        let named_tbl = local_db
-            .create_table("named_tbl", int_batch(vec![30, 40]))
+        let named_tbl = tokio::time::timeout(
+            Duration::from_secs(10),
+            local_db
+                .create_table("remapped_named_tbl", int_batch(vec![30, 40]))
+                .execute(),
+        )
+        .await
+        .expect("named remapped create must bypass staging")
+        .unwrap();
+        assert_eq!(read_ids(&named_tbl).await, vec![30, 40]);
+        let reopened = local_db
+            .open_table("remapped_named_tbl")
             .execute()
             .await
             .unwrap();
-        assert_eq!(read_ids(&named_tbl).await, vec![30, 40]);
-        let reopened = local_db.open_table("named_tbl").execute().await.unwrap();
         assert_eq!(read_ids(&reopened).await, vec![30, 40]);
-        assert!(backing_root.join("named_tbl.lance").exists());
-        assert!(!alias_root.join("named_tbl.lance").exists());
+        assert!(backing_root.join("remapped_named_tbl.lance").exists());
+        assert!(!alias_root.join("remapped_named_tbl.lance").exists());
         if alias_root.exists() {
             assert_eq!(
                 std::fs::read_dir(&alias_root).unwrap().count(),
@@ -4738,5 +4821,66 @@ mod tests {
                 "remapped named table must not create any table or staging entries under alias_root"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_provider_rejecting_hidden_staging_sibling_falls_back_to_direct_create() {
+        // Reproduces Gate 2 catch: a custom `file` provider that accepts `.lance`
+        // table targets (`has_direct_local_paths() == true`) but rejects hidden
+        // `.lancedb_staging_*` siblings must NOT fail `create_table`; staging
+        // resolution must gracefully fall back to direct create before consuming
+        // input or creating any staging directory.
+        use lance_io::object_store::{ObjectStoreParams, ObjectStoreProvider, ObjectStoreRegistry};
+        use url::Url;
+
+        #[derive(Debug)]
+        struct RejectHiddenStagingProvider {
+            inner: Arc<dyn ObjectStoreProvider>,
+        }
+
+        #[async_trait]
+        impl ObjectStoreProvider for RejectHiddenStagingProvider {
+            async fn new_store(
+                &self,
+                url: Url,
+                params: &ObjectStoreParams,
+            ) -> lance_core::Result<ObjectStore> {
+                if url.path().contains(".lancedb_staging_") {
+                    return Err(lance_core::Error::invalid_input(
+                        "hidden staging paths are disallowed by provider".to_string(),
+                    ));
+                }
+                self.inner.new_store(url, params).await
+            }
+
+            fn extract_path(&self, url: &Url) -> lance_core::Result<ObjectPath> {
+                self.inner.extract_path(url)
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        let default_file_provider = registry.get_provider("file").unwrap();
+        registry.insert(
+            "file",
+            Arc::new(RejectHiddenStagingProvider {
+                inner: default_file_provider,
+            }),
+        );
+        let session = Arc::new(lance::session::Session::new(16, 16, registry));
+        let db = connect(temp.path().to_str().unwrap())
+            .session(session)
+            .execute()
+            .await
+            .unwrap();
+
+        let tbl = db
+            .create_table("direct_only_tbl", int_batch(vec![1, 2, 3]))
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(read_ids(&tbl).await, vec![1, 2, 3]);
+        assert!(temp.path().join("direct_only_tbl.lance").exists());
+        assert_eq!(count_staging_dirs(temp.path()), 0);
     }
 }
