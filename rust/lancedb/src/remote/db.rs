@@ -25,7 +25,9 @@ use crate::database::{
     TableNamesRequest,
 };
 use crate::error::Result;
-use crate::function::{FunctionRegistrationRequest, FunctionVersion, GpuClass};
+use crate::function::{
+    FunctionRegistrationRequest, FunctionResultStability, FunctionVersion, GpuClass,
+};
 use crate::graph::{PropertyGraphDefinition, PropertyGraphDescription};
 use crate::job::Job;
 use crate::listing::{ListingOptions, ListingPage};
@@ -883,10 +885,20 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
         request: FunctionRegistrationRequest,
         namespace_path: &[String],
     ) -> Result<Job<FunctionVersion>> {
+        self.create_function_async_with_result_stability(request, namespace_path, None)
+            .await
+    }
+
+    async fn create_function_async_with_result_stability(
+        &self,
+        request: FunctionRegistrationRequest,
+        namespace_path: &[String],
+        result_stability: Option<FunctionResultStability>,
+    ) -> Result<Job<FunctionVersion>> {
         validate_function_name(&request.name)?;
         validate_namespace(namespace_path)?;
         self.sql_client()?
-            .register_function(request, namespace_path)
+            .register_function(request, namespace_path, result_stability)
             .await
     }
 

@@ -1191,9 +1191,6 @@ pub struct FunctionRegistrationRequest {
         deserialize_with = "deserialize_row_timeout"
     )]
     pub row_timeout_seconds: Option<f64>,
-    /// Declared result stability. The service defaults to per-call behavior.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result_stability: Option<FunctionResultStability>,
     /// Declared environment variable name to the Secret it binds. A binding is
     /// a reference: whether the Secret exists is answered when a column is
     /// declared against this version, not here.
@@ -1238,6 +1235,25 @@ impl FunctionRegistrationRequest {
     /// Nonempty environment build settings are rejected by this typed API.
     pub fn from_json(json: &str) -> Result<Self> {
         from_json(json)
+    }
+
+    /// Decode a language binding request and its optional stability declaration.
+    #[doc(hidden)]
+    pub fn from_json_with_result_stability(
+        json: &str,
+    ) -> Result<(Self, Option<FunctionResultStability>)> {
+        #[derive(Deserialize)]
+        struct AuthoredRequest {
+            #[serde(flatten)]
+            request: FunctionRegistrationRequest,
+            result_stability: Option<FunctionResultStability>,
+        }
+
+        let AuthoredRequest {
+            request,
+            result_stability,
+        } = from_json(json)?;
+        Ok((request, result_stability))
     }
 
     /// Encode the known client contract with bytewise-sorted JSON keys.
