@@ -1003,9 +1003,8 @@ def summarize_latency_observations(
 
     for rank in sorted(by_rank_raw):
         rank_obs = sorted(by_rank_raw[rank], key=lambda o: o.step)
-        skipped = min(warmup, len(rank_obs))
-        warmup_skipped += skipped
-        steady = rank_obs[skipped:]
+        steady = [o for o in rank_obs if o.step >= warmup]
+        warmup_skipped += len(rank_obs) - len(steady)
         if steady:
             by_rank_kept[rank] = steady
             kept.extend(steady)
@@ -3291,7 +3290,19 @@ class StreamingDataset(IterableDataset):
         if self._metrics_history_size > 0:
             self._latency_observations.append(obs)
         if self._metrics_callback is not None:
-            self._metrics_callback(obs)
+            try:
+                self._metrics_callback(obs)
+            except StopIteration as exc:
+                err = RuntimeError(
+                    "metrics_callback raised StopIteration before batch delivery"
+                )
+                self._invalidate_checkpoint(str(err))
+                raise err from exc
+            except BaseException as exc:
+                self._invalidate_checkpoint(
+                    f"metrics_callback failed before batch delivery: {exc}"
+                )
+                raise
 
     @property
     def latency_observations(self) -> tuple[BatchLatencyObservation, ...]:

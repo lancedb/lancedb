@@ -6580,3 +6580,70 @@ def test_latency_metrics_eight_rank_straggler_benchmark_consumer(tmp_path):
     assert slowest_rank == straggler_rank
     assert slowest_stats.transform_ms.p50_ms >= 8.0
     assert slowest_stats.consumer_wait_ms.p95_ms > fastest_p95
+
+
+def test_metrics_callback_failure_invalidates_checkpoint(tmp_path):
+    """Callback errors (including StopIteration) invalidate undelivered checkpoints."""
+    table = lancedb.connect(tmp_path).create_table(
+        "items", pa.table({"id": list(range(8))})
+    )
+
+    def fail_runtime(_):
+        raise RuntimeError("metrics sink unavailable")
+
+    def fail_stop(_):
+        raise StopIteration()
+
+    # StreamingDataLoader path with RuntimeError.
+    ds_loader = StreamingDataset(
+        table, num_splits=1, shuffle=False, metrics_callback=fail_runtime
+    )
+    it_loader = iter(StreamingDataLoader(ds_loader, batch_size=2, num_workers=0))
+    try:
+        with pytest.raises(RuntimeError, match="metrics sink unavailable"):
+            next(it_loader)
+        with pytest.raises(RuntimeError, match="checkpointing is invalid"):
+            ds_loader.state_dict()
+    finally:
+        it_loader._shutdown_workers()
+
+    # StreamingDataLoader path with StopIteration must not masquerade as exhaustion.
+    ds_stop = StreamingDataset(
+        table, num_splits=1, shuffle=False, metrics_callback=fail_stop
+    )
+    it_stop = iter(StreamingDataLoader(ds_stop, batch_size=2, num_workers=0))
+    try:
+        with pytest.raises(RuntimeError, match="raised StopIteration"):
+            next(it_stop)
+        with pytest.raises(RuntimeError, match="checkpointing is invalid"):
+            ds_stop.state_dict()
+    finally:
+        it_stop._shutdown_workers()
+
+    # Direct dataset iteration path.
+    ds_direct = StreamingDataset(
+        table, num_splits=1, shuffle=False, metrics_callback=fail_runtime
+    )
+    it_direct = iter(ds_direct)
+    try:
+        with pytest.raises(RuntimeError, match="metrics sink unavailable"):
+            next(it_direct)
+        with pytest.raises(RuntimeError, match="checkpointing is invalid"):
+            ds_direct.state_dict()
+    finally:
+        it_direct.close()
+
+
+def test_latency_summary_warmup_after_history_rollover(tmp_path):
+    """Warmup filters by emission step so post-warmup retained entries stay included."""
+    table = lancedb.connect(tmp_path).create_table(
+        "items", pa.table({"id": list(range(12))})
+    )
+    ds = StreamingDataset(table, num_splits=1, shuffle=False, metrics_history_size=4)
+    assert len(list(ds)) == 12
+    assert [o.step for o in ds.latency_observations] == [8, 9, 10, 11]
+
+    summary = ds.latency_summary(warmup=4)
+    assert summary.count == 4
+    assert summary.warmup_skipped == 0
+    assert summary.overall.consumer_wait_ms.count == 4
