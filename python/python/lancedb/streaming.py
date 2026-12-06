@@ -1537,7 +1537,10 @@ class StreamingDataset(IterableDataset):
         Optional callable invoked in the consumer/parent process with each
         :class:`BatchLatencyObservation` as batches are emitted.  Not pickled
         into DataLoader worker processes, so closures and non-picklable sinks
-        work with ``StreamingDataLoader(..., num_workers > 0)``.
+        work with ``StreamingDataLoader(..., num_workers > 0)``.  If the
+        callback raises, checkpointing is invalidated for this dataset
+        instance; recover by loading the last valid checkpoint into a fresh
+        dataset.
     """
 
     def __init__(
