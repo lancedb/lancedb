@@ -28,6 +28,7 @@ import numpy as np
 import polars as pl
 import pyarrow as pa
 import pyarrow.dataset
+import pyarrow.parquet as pq
 import pytest
 from lancedb.conftest import MockTextEmbeddingFunction
 from lancedb.db import AsyncConnection, DBConnection
@@ -619,12 +620,181 @@ def test_add_blob_with_dictionary_fields_missing_from_first_row(mem_db):
     ]
     table.add(rows)
 
-    assert table.search().select(["id", "note"]).to_arrow().sort_by(
-        "id"
-    ).to_pylist() == [
-        {"id": 1, "note": None},
-        {"id": 2, "note": "keep me"},
+    assert table.to_arrow(blob_mode="bytes").sort_by("id").to_pylist() == [
+        {"id": 1, "note": None, "blob": b"first"},
+        {"id": 2, "note": "keep me", "blob": b"second"},
     ]
+
+
+@pytest.mark.parametrize("operation", ["create", "add", "merge"])
+def test_map_with_dictionary_fields_missing_from_first_row(mem_db, operation):
+    schema = pa.schema(
+        {
+            "id": pa.int64(),
+            "tags": pa.map_(pa.int64(), pa.string()),
+            "note": pa.string(),
+        }
+    )
+    rows = [{"id": 1, "tags": {2: "first"}}, {"id": 2, "tags": {}, "note": "keep me"}]
+    if operation == "create":
+        table = mem_db.create_table("test", data=rows, schema=schema)
+    else:
+        table = mem_db.create_table("test", schema=schema)
+        if operation == "add":
+            table.add(rows)
+        else:
+            table.merge_insert("id").when_not_matched_insert_all().execute(rows)
+
+    assert table.to_arrow().sort_by("id").to_pylist() == [
+        {"id": 1, "tags": [(2, "first")], "note": None},
+        {"id": 2, "tags": [], "note": "keep me"},
+    ]
+
+
+def test_create_table_preserves_explicit_non_nullable_schema(tmp_path):
+    schema = pa.schema(
+        [pa.field("id", pa.int64()), pa.field("note", pa.string(), False)]
+    )
+    db = lancedb.connect(tmp_path)
+    rows = [{"id": 1, "note": "first"}, {"id": 2, "note": "second"}]
+    db.create_table("test", data=rows, schema=schema)
+
+    reopened = lancedb.connect(tmp_path).open_table("test")
+    assert not reopened.schema.field("note").nullable
+    assert reopened.to_arrow().sort_by("id").to_pylist() == rows
+
+    with pytest.raises(
+        (ValueError, RuntimeError), match=r"(?=.*note)(?=.*non-nullable)"
+    ):
+        db.create_table("bad", data=[{"id": 1}, rows[1]], schema=schema)
+
+
+@pytest.mark.parametrize("source", ["rows", "parquet"])
+def test_create_table_enforces_required_children_under_present_parents(
+    tmp_path, source
+):
+    profile = pa.struct([pa.field("country", pa.string(), nullable=False)])
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("profile", profile),
+            pa.field("tag", pa.dictionary(pa.int32(), pa.string())),
+        ]
+    )
+    rows = [
+        {"id": 1, "tag": "absent"},
+        {"id": 2, "profile": {"country": "CN"}, "tag": "present"},
+    ]
+    if source == "parquet":
+        # Parquet can leave a physical null in a required child under a null parent.
+        sink = pa.BufferOutputStream()
+        pq.write_table(pa.Table.from_pylist(rows[::-1]), sink)
+        data = pq.read_table(pa.BufferReader(sink.getvalue()), read_dictionary=["tag"])
+    else:
+        data = rows
+
+    db = lancedb.connect(tmp_path)
+    db.create_table(
+        "test",
+        data=data,
+        schema=schema,
+        storage_options={"new_table_data_storage_version": "2.2"},
+    )
+    reopened = lancedb.connect(tmp_path).open_table("test")
+    assert reopened.schema.field("profile").type == profile
+    assert reopened.schema.field("tag").type == schema.field("tag").type
+    assert reopened.to_arrow().sort_by("id").to_pylist() == [
+        {**rows[0], "profile": None},
+        rows[1],
+    ]
+
+
+def test_create_table_keeps_required_child_when_all_parents_are_null(mem_db):
+    profile = pa.struct(
+        [
+            pa.field("city", pa.string()),
+            pa.field("country", pa.string(), nullable=False),
+        ]
+    )
+    data = pa.table(
+        {"profile": pa.array([None], type=pa.struct([("city", pa.string())]))}
+    )
+    table = mem_db.create_table(
+        "test", data=data, schema=pa.schema({"profile": profile})
+    )
+    assert table.schema.field("profile").type == profile
+    assert table.to_arrow().to_pylist() == [{"profile": None}]
+
+
+@pytest.mark.parametrize(
+    "profiles",
+    [
+        [{"country": "CN"}, {"country": None}],
+        [{"country": "CN"}, {"city": "Shanghai"}],
+        [{"city": "Shanghai"}],
+    ],
+    ids=["null-child", "omitted-in-one-row", "omitted-from-batch"],
+)
+def test_create_table_rejects_missing_required_struct_child(mem_db, profiles):
+    profile = pa.struct(
+        [
+            pa.field("country", pa.string(), nullable=False),
+            pa.field("city", pa.string()),
+        ]
+    )
+    schema = pa.schema({"profile": profile})
+    rows = [{"profile": value} for value in profiles]
+    with pytest.raises(
+        (ValueError, RuntimeError), match=r"(?=.*country)(?=.*non-nullable)"
+    ):
+        mem_db.create_table("test", rows, schema=schema)
+
+
+@pytest.mark.parametrize("operation", ["add", "merge"])
+def test_reopened_table_rejects_null_required_struct_child(tmp_path, operation):
+    profile = pa.struct([pa.field("country", pa.string(), nullable=False)])
+    schema = pa.schema({"id": pa.int64(), "profile": profile})
+    rows = [{"id": 1, "profile": {"country": "CN"}}]
+    db = lancedb.connect(tmp_path)
+    db.create_table("test", data=rows, schema=schema)
+    table = lancedb.connect(tmp_path).open_table("test")
+    version = table.version
+    invalid = [{"id": 2, "profile": {"country": "MX"}}, {"id": 3, "profile": {}}]
+
+    with pytest.raises(
+        (ValueError, RuntimeError), match=r"(?=.*country)(?=.*non-null)"
+    ):
+        if operation == "add":
+            table.add(invalid)
+        else:
+            table.merge_insert("id").when_not_matched_insert_all().execute(invalid)
+
+    assert table.version == version
+    assert table.to_arrow().to_pylist() == rows
+
+
+def test_create_table_enforces_required_children_in_map_items(tmp_path):
+    profile = pa.struct([pa.field("country", pa.string(), nullable=False)])
+    schema = pa.schema({"profiles": pa.map_(pa.string(), profile)})
+    inferred = pa.map_(pa.string(), pa.struct([("country", pa.string())]))
+    column = pa.array(
+        [[("present", {"country": "CN"})], [("absent", None)]], type=inferred
+    )
+    sink = pa.BufferOutputStream()
+    pq.write_table(pa.table({"profiles": column}), sink)
+    data = pq.read_table(pa.BufferReader(sink.getvalue()))
+
+    db = lancedb.connect(tmp_path)
+    db.create_table("test", data=data, schema=schema)
+    reopened = lancedb.connect(tmp_path).open_table("test")
+    assert reopened.schema.field("profiles").type.item_type == profile
+    assert reopened.to_arrow().to_pylist() == data.to_pylist()
+
+    rows = [{"profiles": {"present": {"country": None}}}]
+    with pytest.raises(
+        (ValueError, RuntimeError), match=r"(?=.*country)(?=.*non-nullable)"
+    ):
+        db.create_table("bad", data=rows, schema=schema)
 
 
 def test_create_table_rejects_single_dictionary(mem_db: DBConnection):
@@ -5047,14 +5217,42 @@ def test_merge_insert_dictionary_fields_missing_from_first_row(mem_db, reverse):
             {"id": 2, "note": "old", "untouched": "second"},
         ],
     )
-    rows = [{"id": 1}, {"id": 2, "note": "new"}]
+    rows = [{"id": 1}, {"id": 2, "note": "new"}, {"id": 3, "note": "inserted"}]
     if reverse:
         rows.reverse()
-    table.merge_insert("id").when_matched_update_all().execute(rows)
+    result = (
+        table.merge_insert("id")
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .execute(rows)
+    )
 
+    assert (result.num_updated_rows, result.num_inserted_rows) == (2, 1)
     assert table.to_arrow().sort_by("id").to_pylist() == [
         {"id": 1, "note": None, "untouched": "first"},
         {"id": 2, "note": "new", "untouched": "second"},
+        {"id": 3, "note": "inserted", "untouched": None},
+    ]
+
+
+def test_conditional_merge_filters_nulls_before_writing_required_fields(mem_db):
+    schema = pa.schema(
+        [pa.field("id", pa.int64()), pa.field("note", pa.string(), False)]
+    )
+    initial = pa.Table.from_pylist(
+        [{"id": 1, "note": "keep"}, {"id": 2, "note": "old"}], schema=schema
+    )
+    table = mem_db.create_table("test", data=initial)
+    result = (
+        table.merge_insert("id")
+        .when_matched_update_all(where="source.note IS NOT NULL")
+        .execute([{"id": 1}, {"id": 2, "note": "new"}])
+    )
+
+    assert result.num_updated_rows == 1
+    assert table.to_arrow().sort_by("id").to_pylist() == [
+        {"id": 1, "note": "keep"},
+        {"id": 2, "note": "new"},
     ]
 
 
