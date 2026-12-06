@@ -1,11 +1,25 @@
 # LanceDB Rust SDK
 
-<a href="https://crates.io/crates/vectordb">![img](https://img.shields.io/crates/v/vectordb)</a>
-<a href="https://docs.rs/vectordb/latest/vectordb/">![Docs.rs](https://img.shields.io/docsrs/vectordb)</a>
+<a href="https://crates.io/crates/lancedb">![img](https://img.shields.io/crates/v/lancedb)</a>
+<a href="https://docs.rs/lancedb/latest/lancedb/">![Docs.rs](https://img.shields.io/docsrs/lancedb)</a>
 
-LanceDB Rust SDK, a serverless vector database.
+LanceDB is the data platform for multimodal AI. Curate, transform, train on and search
+your data, all in one table. It is built on the open [Lance format](https://lance.org) and
+runs from a laptop to petabytes.
 
-Read more at: https://lancedb.com/
+- **Curate**: filter, sample, merge and delete rows; tag and time-travel versions.
+- **Transform**: add and backfill feature columns without rewriting the table.
+- **Train**: stream shuffled, split batches into your training loop.
+- **Search**: vector, full-text and hybrid search with SQL filters.
+
+Every Lance dataset is already a LanceDB table:
+
+```rust
+let db = lancedb::connect("/data").execute().await?;
+let tbl = db.open_table("frames").execute().await?; // opens /data/frames.lance
+```
+
+Docs: https://docs.lancedb.com
 
 > [!TIP]
 > A transitive dependency of `lancedb` is `lzma-sys`, which uses dynamic linking
