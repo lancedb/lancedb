@@ -671,13 +671,38 @@ fn has_committed_manifest_in_dir(versions_dir: &Path) -> std::io::Result<bool> {
     Ok(false)
 }
 
-struct LockFileGuard {
-    path: PathBuf,
+#[cfg(unix)]
+fn file_matches_path_inode(file: &std::fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(f_meta) = file.metadata() else {
+        return false;
+    };
+    let Ok(p_meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    f_meta.dev() == p_meta.dev() && f_meta.ino() == p_meta.ino()
 }
 
-impl Drop for LockFileGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+/// Acquires an OS-managed exclusive advisory lock on `lock_path`.
+///
+/// Unlike `O_CREAT|O_EXCL` sentinel files, kernel file locks (`flock` /
+/// `LockFileEx`) are automatically released if the holding process terminates
+/// abnormally, so a leftover `.lancedb_v1.lock` file on disk never blocks
+/// subsequent recovery or table creation.
+fn acquire_initial_version_lock(lock_path: &Path) -> std::io::Result<std::fs::File> {
+    loop {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path)?;
+        file.lock()?;
+        #[cfg(unix)]
+        if !file_matches_path_inode(&file, lock_path) {
+            continue;
+        }
+        return Ok(file);
     }
 }
 
@@ -821,63 +846,22 @@ async fn commit_initial_version_atomic_versions(
                 }
 
                 // `_versions` exists with stray non-manifest entries and zero committed
-                // manifests: serialize version-1 publication via an atomic O_CREAT|O_EXCL
-                // lock file inside `_versions` so concurrent V1/V2 writers still arbitrate
-                // cleanly while recovering from orphan `.tmp` artifacts.
+                // manifests: serialize version-1 publication via an OS kernel exclusive
+                // file lock (automatically released by the kernel on crash, so a stale
+                // `.lancedb_v1.lock` file left by a killed process never blocks retries).
                 let lock_path = final_versions_dir.join(".lancedb_v1.lock");
-                let _lock_guard = {
-                    let mut acquired = None;
-                    for _ in 0..100 {
-                        match std::fs::OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .open(&lock_path)
-                        {
-                            Ok(_) => {
-                                acquired = Some(LockFileGuard {
-                                    path: lock_path.clone(),
-                                });
-                                break;
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                                if has_committed_manifest_in_dir(&final_versions_dir).map_err(
-                                    |err| {
-                                        CommitError::OtherError(lance::Error::io(err.to_string()))
-                                    },
-                                )? {
-                                    drop(temp_ver);
-                                    cleanup_empty_created_parents(&created_chain.created_dirs);
-                                    return Err(v1_conflict_error(
-                                        strict_create_only,
-                                        base_path_str,
-                                    ));
-                                }
-                                std::thread::sleep(std::time::Duration::from_millis(5));
-                            }
-                            Err(e) => {
-                                drop(temp_ver);
-                                cleanup_empty_created_parents(&created_chain.created_dirs);
-                                return Err(CommitError::OtherError(lance::Error::io(format!(
-                                    "Failed to acquire initial version lock '{}': {}",
-                                    lock_path.display(),
-                                    e
-                                ))));
-                            }
-                        }
-                    }
-                    match acquired {
-                        Some(guard) => guard,
-                        None => {
-                            drop(temp_ver);
-                            cleanup_empty_created_parents(&created_chain.created_dirs);
-                            return Err(v1_conflict_error(strict_create_only, base_path_str));
-                        }
-                    }
-                };
+                let lock_file = acquire_initial_version_lock(&lock_path).map_err(|e| {
+                    CommitError::OtherError(lance::Error::io(format!(
+                        "Failed to acquire initial version lock '{}': {}",
+                        lock_path.display(),
+                        e
+                    )))
+                })?;
 
                 if has_committed_manifest_in_dir(&final_versions_dir)
                     .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?
                 {
+                    drop(lock_file);
                     drop(temp_ver);
                     cleanup_empty_created_parents(&created_chain.created_dirs);
                     return Err(v1_conflict_error(strict_create_only, base_path_str));
@@ -891,7 +875,10 @@ async fn commit_initial_version_atomic_versions(
                         e
                     )))
                 })?;
-                drop(_lock_guard);
+                // Unlink after the manifest is published so any waiter waking on the
+                // old inode or opening a fresh inode sees the committed manifest.
+                let _ = std::fs::remove_file(&lock_path);
+                drop(lock_file);
                 drop(temp_ver);
 
                 #[cfg(unix)]
@@ -4114,6 +4101,21 @@ mod tests {
         assert!(!versions_dir.join(".lancedb_v1.lock").exists());
         let reopened = db.open_table("orphan_tmp").execute().await.unwrap();
         assert_eq!(read_ids(&reopened).await, vec![7, 8, 9]);
+
+        // Also verify a stale `.lancedb_v1.lock` left behind by a killed process
+        // (with zero committed manifests) does not block subsequent creation.
+        let stale_versions_dir = dir.path().join("stale_lock.lance").join("_versions");
+        std::fs::create_dir_all(&stale_versions_dir).unwrap();
+        std::fs::write(stale_versions_dir.join(".lancedb_v1.lock"), b"").unwrap();
+        let recovered = db
+            .create_table("stale_lock", int_batch(vec![11, 12]))
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(read_ids(&recovered).await, vec![11, 12]);
+        assert!(!stale_versions_dir.join(".lancedb_v1.lock").exists());
+        let reopened_stale = db.open_table("stale_lock").execute().await.unwrap();
+        assert_eq!(read_ids(&reopened_stale).await, vec![11, 12]);
     }
 
     #[tokio::test]

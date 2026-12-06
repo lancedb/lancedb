@@ -2063,6 +2063,10 @@ pub(super) async fn sort_by_column_chunked(
     let sort_col_idx = original_schema.index_of(column)?;
 
     let chunk_budget = (memory_limit / 8).clamp(1, MAX_CHUNK_BUDGET_BYTES);
+    // Bound per-chunk row count as well as raw bytes so 1-bit/1-byte columns
+    // (e.g. Boolean/Int8) cannot admit a single chunk whose `RowConverter` +
+    // `u32` sort-index allocation exceeds `memory_limit`.
+    let max_chunk_rows = (memory_limit / 64).clamp(1, 8192);
 
     let tie_col_name =
         stable_fifo.then(|| unique_tie_breaker_column_name(original_schema.as_ref()));
@@ -2103,12 +2107,23 @@ pub(super) async fn sort_by_column_chunked(
         }
         let mut offset = 0usize;
         while offset < batch.num_rows() {
-            let chunk = if offset == 0 && batch.get_array_memory_size() <= chunk_budget {
+            let chunk = if offset == 0
+                && batch.num_rows() <= max_chunk_rows
+                && batch.get_array_memory_size() <= chunk_budget
+            {
                 offset = batch.num_rows();
                 batch.clone()
             } else {
+                let remaining = batch.num_rows() - offset;
+                let window = if remaining > max_chunk_rows {
+                    batch.slice(offset, max_chunk_rows)
+                } else if offset > 0 {
+                    batch.slice(offset, remaining)
+                } else {
+                    batch.clone()
+                };
                 let (compacted, consumed) =
-                    next_compacted_chunk(&batch, offset, chunk_budget, memory_limit, column)?;
+                    next_compacted_chunk(&window, 0, chunk_budget, memory_limit, column)?;
                 offset += consumed;
                 compacted
             };
