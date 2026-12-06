@@ -1081,19 +1081,46 @@ impl Database for ListingDatabase {
 
         let data_schema = request.data.arrow_schema();
 
-        match NativeTable::create(
-            &table_uri,
-            &request.name,
-            request.namespace_path.clone(),
-            request.data,
-            self.store_wrapper.clone(),
-            Some(write_params),
-            self.read_consistency_interval,
-            request.namespace_client,
-            HashSet::new(), // listing database doesn't support server-side queries
-        )
-        .await
-        {
+        let create_result = if let Some(target) =
+            super::listing_staging::resolve_stageable_local_target(
+                &self.uri,
+                &self.base_path,
+                &self.object_store,
+                self.store_wrapper.is_some(),
+                self.query_string.is_some(),
+                &request.name,
+                request.location.as_deref(),
+                &table_uri,
+                &write_params,
+            )? {
+            let create_only = !matches!(request.mode, CreateTableMode::Overwrite);
+            super::listing_staging::execute_staged_local_create(
+                target,
+                request.name.clone(),
+                request.data,
+                create_only,
+                write_params,
+                self.session.clone(),
+                self.read_consistency_interval,
+                request.namespace_client,
+            )
+            .await
+        } else {
+            NativeTable::create(
+                &table_uri,
+                &request.name,
+                request.namespace_path.clone(),
+                request.data,
+                self.store_wrapper.clone(),
+                Some(write_params),
+                self.read_consistency_interval,
+                request.namespace_client,
+                HashSet::new(), // listing database doesn't support server-side queries
+            )
+            .await
+        };
+
+        match create_result {
             Ok(table) => Ok(Arc::new(table)),
             Err(Error::TableAlreadyExists { .. }) => {
                 self.handle_table_exists(

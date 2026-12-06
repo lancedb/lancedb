@@ -40,6 +40,7 @@ use crate::table::{BaseTable, WriteOptions};
 use crate::view::ViewDescription;
 
 pub mod listing;
+pub(crate) mod listing_staging;
 pub mod namespace;
 pub(crate) mod read_freshness;
 

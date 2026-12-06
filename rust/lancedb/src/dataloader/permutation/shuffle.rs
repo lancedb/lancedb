@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 
 use arrow::compute::concat_batches;
-use arrow_array::{RecordBatch, UInt64Array};
+use arrow_array::{RecordBatch, UInt32Array, UInt64Array};
 use futures::{StreamExt, TryStreamExt};
 use lance::io::ObjectStore;
 use lance_core::{cache::LanceCache, utils::futures::FinallyStreamExt};
@@ -91,21 +91,44 @@ impl Shuffler {
         rng: &mut dyn RngCore,
         clump_size: u64,
     ) -> Result<RecordBatch> {
-        let num_clumps = (batch.num_rows() as u64).div_ceil(clump_size);
-        let mut indices = (0..num_clumps).collect::<Vec<_>>();
-        indices.shuffle(rng);
-        let indices = if clump_size == 1 {
-            UInt64Array::from(indices)
+        let num_rows = batch.num_rows();
+        let num_clumps = (num_rows as u64).div_ceil(clump_size);
+        if num_rows <= u32::MAX as usize {
+            // `SliceRandom::shuffle` performs identical RNG draws for any slice length, so
+            // using `u32` indices preserves exact seeded output while halving index memory.
+            let mut indices = (0..num_clumps as u32).collect::<Vec<_>>();
+            indices.shuffle(rng);
+            let indices = if clump_size == 1 {
+                UInt32Array::from(indices)
+            } else {
+                let clump_u32 = clump_size as u32;
+                let num_clumps_u32 = num_clumps as u32;
+                let num_rows_u32 = num_rows as u32;
+                UInt32Array::from_iter_values(indices.iter().flat_map(|&clump_index| {
+                    if clump_index == num_clumps_u32 - 1 {
+                        clump_index * clump_u32..num_rows_u32
+                    } else {
+                        clump_index * clump_u32..(clump_index + 1) * clump_u32
+                    }
+                }))
+            };
+            Ok(arrow::compute::take_record_batch(batch, &indices)?)
         } else {
-            UInt64Array::from_iter_values(indices.iter().flat_map(|&clump_index| {
-                if clump_index == num_clumps - 1 {
-                    clump_index * clump_size..batch.num_rows() as u64
-                } else {
-                    clump_index * clump_size..(clump_index + 1) * clump_size
-                }
-            }))
-        };
-        Ok(arrow::compute::take_record_batch(batch, &indices)?)
+            let mut indices = (0..num_clumps).collect::<Vec<_>>();
+            indices.shuffle(rng);
+            let indices = if clump_size == 1 {
+                UInt64Array::from(indices)
+            } else {
+                UInt64Array::from_iter_values(indices.iter().flat_map(|&clump_index| {
+                    if clump_index == num_clumps - 1 {
+                        clump_index * clump_size..num_rows as u64
+                    } else {
+                        clump_index * clump_size..(clump_index + 1) * clump_size
+                    }
+                }))
+            };
+            Ok(arrow::compute::take_record_batch(batch, &indices)?)
+        }
     }
 
     async fn in_memory_shuffle(
@@ -114,8 +137,12 @@ impl Shuffler {
         mut rng: Box<dyn RngCore + Send>,
     ) -> Result<SendableRecordBatchStream> {
         let schema = data.schema();
-        let batches = data.try_collect::<Vec<_>>().await?;
-        let batch = concat_batches(&schema, &batches)?;
+        let mut batches = data.try_collect::<Vec<_>>().await?;
+        let batch = if batches.len() == 1 {
+            batches.pop().unwrap()
+        } else {
+            concat_batches(&schema, &batches)?
+        };
         let shuffled = Self::shuffle_batch(&batch, &mut rng, self.config.clump_size.unwrap_or(1))?;
         log::debug!("Shuffle job {}: in-memory shuffle complete", self.id);
         Ok(Box::pin(SimpleRecordBatchStream::new(
@@ -256,7 +283,12 @@ impl Shuffler {
                         .await?;
                     // An empty file yields no batches; fall back to an empty batch
                     // with the expected schema so shuffling handles it gracefully.
-                    let batch = concat_batches(&read_schema, &batches)?;
+                    let mut batches = batches;
+                    let batch = if batches.len() == 1 {
+                        batches.pop().unwrap()
+                    } else {
+                        concat_batches(&read_schema, &batches)?
+                    };
                     let mut rng = rng.lock().unwrap_or_else(|e| e.into_inner());
                     Self::shuffle_batch(&batch, &mut rng, clump_size)
                 }
