@@ -31,7 +31,11 @@ import pyarrow.dataset
 import pytest
 from lancedb.conftest import MockTextEmbeddingFunction
 from lancedb.db import AsyncConnection, DBConnection
-from lancedb.embeddings import EmbeddingFunctionConfig, EmbeddingFunctionRegistry
+from lancedb.embeddings import (
+    EmbeddingFunctionConfig,
+    EmbeddingFunctionRegistry,
+    TextEmbeddingFunction,
+)
 from lancedb.expr import col, lit
 from lancedb.pydantic import LanceModel, Vector
 from lancedb.table import LanceTable
@@ -6479,6 +6483,117 @@ def test_add_columns(mem_db: DBConnection):
     add_columns_res = table.add_columns({"null_int": "cast(null as bigint)"})
     assert add_columns_res.version == 3
     assert table.schema.field("null_int").type == pa.int64()
+
+
+@EmbeddingFunctionRegistry.get_instance().register("doc-query-test")
+class DocQueryEmbeddings(TextEmbeddingFunction):
+    """Embed a document as [1, len] and a query as [len, 1]."""
+
+    def ndims(self):
+        return 2
+
+    def generate_embeddings(self, texts):
+        return [[1.0, float(len(text))] for text in texts]
+
+    def compute_query_embeddings(self, query, *args, **kwargs):
+        return [[float(len(query)), 1.0]]
+
+
+def _two_fragment_table(db: DBConnection) -> LanceTable:
+    schema = pa.schema([pa.field("text", pa.string())], metadata={"custom": "kept"})
+    table = db.create_table(
+        "t",
+        pa.table({"text": ["a", "bbbb"]}, schema=schema),
+        embedding_functions=[
+            EmbeddingFunctionConfig(
+                source_column="text",
+                vector_column="v0",
+                function=MockTextEmbeddingFunction.create(),
+            )
+        ],
+    )
+    table.add([{"text": "cc"}])
+    return table
+
+
+def test_add_columns_embedding_function(tmp_db: DBConnection):
+    table = _two_fragment_table(tmp_db)
+    version = table.version
+    assert set(table.embedding_functions) == {"v0"}
+    conf = EmbeddingFunctionConfig(
+        source_column="text",
+        vector_column="vector",
+        function=DocQueryEmbeddings.create(),
+    )
+    assert table.add_columns(conf).version == version + 1
+    assert set(table.embedding_functions) == {"v0", "vector"}
+
+    table = tmp_db.open_table("t")
+    assert table.schema.metadata[b"custom"] == b"kept"
+    assert set(table.embedding_functions) == {"v0", "vector"}
+    table.add([{"text": "ddd"}])
+    rows = table.to_arrow().sort_by("text").to_pylist()
+    assert [row["vector"] for row in rows] == [[1, 1], [1, 4], [1, 2], [1, 3]]
+    # The query embedding [4, 1] is nearest to "a"; the document one, to "bbbb".
+    result = table.search("bbbb", vector_column_name="vector").limit(1).to_list()
+    assert result[0]["text"] == "a"
+
+
+@pytest.mark.asyncio
+async def test_add_columns_embedding_function_concurrent_registration(
+    tmp_path, tmp_db_async: AsyncConnection
+):
+    table = await tmp_db_async.create_table("t", [{"text": "a"}])
+    other = lancedb.connect(tmp_path).open_table("t")
+    first = EmbeddingFunctionConfig(
+        source_column="text", vector_column="va", function=DocQueryEmbeddings.create()
+    )
+    second = EmbeddingFunctionConfig(
+        source_column="text",
+        vector_column="vb",
+        function=MockTextEmbeddingFunction.create(),
+    )
+
+    # Commit on the other connection during the first model's initialization.
+    def ndims():
+        other.add_columns(second)
+        return 2
+
+    with patch.object(DocQueryEmbeddings, "ndims", side_effect=ndims):
+        await table.add_columns(first)
+
+    reopened = await tmp_db_async.open_table("t")
+    assert set(await reopened.embedding_functions()) == {"va", "vb"}
+    await reopened.add([{"text": "new"}])
+    rows = (await reopened.to_arrow()).sort_by("text").to_pylist()
+    assert [row["va"] for row in rows] == [[1, 1], [1, 3]]
+    assert all(row["vb"] is not None for row in rows)
+
+
+def test_add_columns_embedding_function_failure(tmp_db: DBConnection):
+    class EmbeddingError(Exception):
+        pass
+
+    table = _two_fragment_table(tmp_db)
+    schema, version = table.schema, table.version
+    conf = EmbeddingFunctionConfig(
+        source_column="text",
+        vector_column="vector",
+        function=DocQueryEmbeddings.create(max_retries=0),
+    )
+    # The first fragment embeds; the second fails.
+    side_effect = [[[1.0, 1.0], [1.0, 4.0]], EmbeddingError("boom")]
+    with patch.object(
+        DocQueryEmbeddings, "generate_embeddings", side_effect=side_effect
+    ):
+        with pytest.raises(Exception, match="Maximum number of retries") as error:
+            table.add_columns(conf)
+    assert isinstance(error.value.__cause__, EmbeddingError)
+    assert table.version == version
+    assert table.schema.equals(schema, check_metadata=True)
+
+    table.add_columns(conf)
+    assert "vector" in table.embedding_functions
 
 
 @pytest.mark.asyncio

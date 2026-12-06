@@ -2667,6 +2667,7 @@ pub(super) async fn add_foreign_kind(table: &crate::Table, name: &str, kind: &st
         table.as_native().unwrap(),
         NewColumnTransform::AllNulls(Arc::new(ArrowSchema::new(vec![field]))),
         None,
+        None,
     )
     .await
     .unwrap();
