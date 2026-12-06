@@ -33,6 +33,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
 from multiprocessing import RawArray, get_all_start_methods, get_context
 from typing import Any, Callable, cast, Iterator, Literal, NamedTuple, Optional, Union
+from urllib.parse import urlsplit
 
 import numpy as np
 import pyarrow as pa
@@ -92,8 +93,10 @@ _EXTERNAL_PLAN_CHECKPOINT_KEYS = (
 )
 _CHECKPOINT_PROVENANCE_KEYS = (
     "table_id",
-    "table_version",
+    "table_uri_fingerprint",
     "table_branch",
+    "table_generation",
+    "table_version",
     "filter",
     "columns",
     "output_schema_fingerprint",
@@ -163,6 +166,134 @@ def _resolve_output_schema(
         return pa.schema([table.schema.field(name) for name in columns])
     except KeyError:
         return table.search().select(list(columns)).limit(1).output_schema()
+
+
+def _sanitize_uri_for_identity(uri: str) -> str:
+    """Normalize a database/backend URI without embedding credentials or queries."""
+    parsed = urlsplit(uri)
+    if not parsed.scheme or parsed.scheme == "file":
+        local_path = parsed.path if parsed.scheme == "file" else uri
+        return os.path.realpath(local_path)
+    if parsed.scheme == "memory":
+        return "memory://"
+    host = parsed.hostname or ""
+    port = f":{parsed.port}" if parsed.port is not None else ""
+    return f"{parsed.scheme}://{host}{port}{parsed.path}"
+
+
+def _compute_table_identity(table) -> tuple[str, Optional[str]]:
+    """Compute a credential-free backend URI fingerprint and dataset generation.
+
+    ``table_uri_fingerprint`` binds the checkpoint to the database/backend and
+    table identifier. ``table_generation`` binds it to the dataset's creation
+    generation (the root transaction UUID on Embedded Lance tables, or the
+    earliest manifest timestamp on memory/Enterprise tables) so dropping and
+    recreating a table at the same path and version is detected while
+    compaction (``table.optimize()``) preserves the same generation.
+    """
+    table_id = getattr(table, "id", table.name)
+    conn = getattr(table, "_conn", None)
+    raw_uri = getattr(conn, "uri", None) or getattr(table, "_dataset_uri", "") or ""
+    if isinstance(table, LanceTable):
+        if str(raw_uri).startswith("memory://"):
+            backend_coord = f"memory:{id(conn)}"
+        else:
+            backend_coord = f"embedded:{_sanitize_uri_for_identity(str(raw_uri))}"
+    else:
+        db_name = getattr(conn, "_db_name", "")
+        client_uri = (
+            getattr(getattr(conn, "_client", None), "uri", None) or raw_uri or ""
+        )
+        backend_coord = (
+            f"enterprise:{_sanitize_uri_for_identity(str(client_uri))}:{db_name}"
+        )
+    uri_fp = hashlib.sha256(
+        json.dumps([backend_coord, table_id], separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+    generation: Optional[str] = None
+    if isinstance(table, LanceTable) and not str(raw_uri).startswith("memory://"):
+        try:
+            lance_ds = table.to_lance()
+            try:
+                generation = f"tx:1:{lance_ds.read_transaction(1).uuid}"
+            except Exception:
+                versions = table.list_versions()
+                if versions:
+                    first_ver = versions[0]["version"]
+                    try:
+                        first_uuid = lance_ds.read_transaction(first_ver).uuid
+                        generation = f"tx:{first_ver}:{first_uuid}"
+                    except Exception:
+                        ts = versions[0].get("timestamp")
+                        if ts is not None:
+                            generation = f"ts:{first_ver}:{ts.isoformat()}"
+        except Exception:
+            generation = None
+    else:
+        try:
+            versions = table.list_versions()
+            if versions:
+                first_ver = versions[0]["version"]
+                ts = versions[0].get("timestamp")
+                if ts is not None:
+                    generation = f"ts:{first_ver}:{ts.isoformat()}"
+        except Exception:
+            generation = None
+
+    return uri_fp, generation
+
+
+def _extract_plan_base_pin(
+    perm_table: Optional[LanceTable],
+) -> tuple[Optional[int], Optional[str]]:
+    """Read ``base_version`` and ``base_branch`` pinned in a permutation table."""
+    if perm_table is None:
+        return None, None
+    metadata = dict(perm_table.schema.metadata or {})
+    raw_version = metadata.get(b"base_version")
+    base_version: Optional[int] = None
+    if raw_version is not None:
+        try:
+            base_version = int(raw_version.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            base_version = None
+    raw_branch = metadata.get(b"base_branch")
+    base_branch: Optional[str] = None
+    if raw_branch is not None:
+        try:
+            decoded = raw_branch.decode("utf-8")
+            base_branch = decoded or None
+        except UnicodeDecodeError:
+            base_branch = None
+    return base_version, base_branch
+
+
+def _checkout_private_snapshot(table, version: Optional[int], branch: Optional[str]):
+    """Return a private table handle pinned to ``(version, branch)`` without
+    mutating the caller's ``table`` handle.
+    """
+    if version is None:
+        return table
+    conn_uri = getattr(getattr(table, "_conn", None), "uri", "")
+    if str(conn_uri).startswith("memory://"):
+        return table
+    try:
+        if isinstance(table, LanceTable):
+            if branch != table.current_branch():
+                handle = table._conn.open_table(
+                    table.name,
+                    namespace=getattr(table, "namespace", None) or None,
+                    branch=branch,
+                )
+            else:
+                handle = table._private_copy()
+        else:
+            handle = deepcopy(table)
+        handle.checkout(version)
+        return handle
+    except Exception:
+        return table
 
 
 def _parse_checkpoint_version(state: dict, source: str) -> int:
@@ -1476,8 +1607,17 @@ class StreamingDataset(IterableDataset):
             self._uses_split_strategy = False
             self._uses_external_plan = True
             self._plan_mode = "external"
-            self._table_version: int = table.version
-            self._table_branch: Optional[str] = table.current_branch()
+            self._table_version: int = (
+                plan_base_version if plan_base_version is not None else table.version
+            )
+            self._table_branch: Optional[str] = (
+                plan_base_branch
+                if plan_base_version is not None
+                else table.current_branch()
+            )
+            provenance_table = _checkout_private_snapshot(
+                table, self._table_version, self._table_branch
+            )
             self._perm_fingerprint_cache: Optional[str] = plan_fingerprint
             self._plan_version: Optional[int] = plan_version
             self._plan_branch: Optional[str] = plan_branch
@@ -1597,6 +1737,7 @@ class StreamingDataset(IterableDataset):
             self._plan_mode = "two_phase"
             self._table_version = self._pinned_version
             self._table_branch = self._pinned_branch
+            provenance_table = pinned_for_setup
             self._perm_fingerprint_cache: Optional[str] = None
             self._plan_version = None
             self._plan_branch = None
@@ -1618,6 +1759,8 @@ class StreamingDataset(IterableDataset):
                 else self._window_blocks * block_size
             )
         else:  # 1-phase shuffled read
+            pre_plan_version = table.version
+            pre_plan_branch = table.current_branch()
             # Build the permutation table once, deterministically.
             builder = permutation_builder(table)
             if filter is not None:
@@ -1676,17 +1819,33 @@ class StreamingDataset(IterableDataset):
             self._plan_mode = (
                 "split_strategy" if split_strategy is not None else "default"
             )
-            self._table_version = table.version
-            self._table_branch = table.current_branch()
+            # Derive the snapshot version and branch from the built permutation
+            # plan's pinned metadata so a concurrent write during construction
+            # cannot mislabel a v1 plan as v2.
+            pinned_plan_version, pinned_plan_branch = _extract_plan_base_pin(
+                self._perm_table
+            )
+            if pinned_plan_version is not None:
+                self._table_version = pinned_plan_version
+                self._table_branch = pinned_plan_branch
+            else:
+                self._table_version = pre_plan_version
+                self._table_branch = pre_plan_branch
+            provenance_table = _checkout_private_snapshot(
+                table, self._table_version, self._table_branch
+            )
             self._perm_fingerprint_cache: Optional[str] = None
             self._plan_version = plan_version
             self._plan_branch = plan_branch
             self._plan_base_version = None
             self._plan_base_branch = None
 
+        self._table_uri_fingerprint, self._table_generation = _compute_table_identity(
+            provenance_table
+        )
         try:
             self._output_schema_fingerprint: Optional[str] = _schema_fingerprint(
-                _resolve_output_schema(table, self._columns)
+                _resolve_output_schema(provenance_table, self._columns)
             )
         except Exception:
             # Defer invalid-column errors to iteration or checkpointing so
@@ -3032,6 +3191,8 @@ class StreamingDataset(IterableDataset):
         return {
             "checkpoint_version": CHECKPOINT_VERSION,
             "table_id": self._table_id,
+            "table_uri_fingerprint": self._table_uri_fingerprint,
+            "table_generation": self._table_generation,
             "table_version": self._table_version,
             "table_branch": self._table_branch,
             "filter": self._filter,
@@ -3269,10 +3430,10 @@ class StreamingDataset(IterableDataset):
 
         Checkpoints emitted by ``state_dict()`` carry
         ``checkpoint_version == 2`` along with dataset provenance metadata:
-        base-table identity (``table_id``, ``table_version``,
-        ``table_branch``), ``filter``, ``columns``,
-        ``output_schema_fingerprint``, ``shuffle``, ``shuffle_seed``,
-        ``epoch``, ``shuffle_clump_size``, ``num_splits``, ``plan_mode``,
+        base-table identity (``table_id``, ``table_uri_fingerprint``,
+        ``table_generation``, ``table_version``, ``table_branch``),
+        ``filter``, ``columns``, ``output_schema_fingerprint``, ``shuffle``,
+        ``shuffle_seed``, ``epoch``, ``shuffle_clump_size``, ``num_splits``,
         ``on_transform_error``, and optional caller-supplied
         ``policy_fingerprint``.
 

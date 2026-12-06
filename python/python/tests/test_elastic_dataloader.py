@@ -5442,6 +5442,10 @@ def test_checkpoint_provenance_schema_fields_and_exact_resume(tmp_path):
 
     assert checkpoint["checkpoint_version"] == streaming.CHECKPOINT_VERSION
     assert checkpoint["table_id"] == table.id
+    assert isinstance(checkpoint["table_uri_fingerprint"], str)
+    assert len(checkpoint["table_uri_fingerprint"]) == 64
+    assert isinstance(checkpoint["table_generation"], str)
+    assert checkpoint["table_generation"].startswith("tx:1:")
     assert checkpoint["table_version"] == table.version
     assert checkpoint["table_branch"] is None
     assert checkpoint["filter"] == "id >= 4"
@@ -5572,22 +5576,11 @@ def test_checkpoint_provenance_rejects_filter_columns_and_schema_mismatches(tmp_
     with pytest.raises(ValueError, match="columns mismatch"):
         ds_sql_b.load_state_dict(ds_sql_a.state_dict())
 
-    # Same table name, version, and column list, but different column dtype ->
+    # Same table identity/version/columns, but mismatched output schema fingerprint ->
     # output_schema_fingerprint mismatch.
-    db_other = lancedb.connect(tmp_path / "other_db")
-    table_float = db_other.create_table(
-        "items",
-        pa.table({"id": list(range(16)), "val": [float(i) for i in range(16)]}),
-    )
-    ds_float = StreamingDataset(
-        table_float,
-        num_splits=2,
-        shuffle_seed=3,
-        filter="id >= 2",
-        columns=["id", "val"],
-    )
+    tampered_schema_cp = dict(cp_base, output_schema_fingerprint="0" * 64)
     with pytest.raises(ValueError, match="output_schema_fingerprint mismatch"):
-        ds_float.load_state_dict(cp_base)
+        ds_base.load_state_dict(tampered_schema_cp)
 
 
 def test_checkpoint_provenance_rejects_epoch_shuffle_clump_and_error_policy_mismatches(
@@ -5691,16 +5684,16 @@ def test_checkpoint_provenance_policy_fingerprint_and_plan_mode_mismatches(tmp_p
         ds_none.load_state_dict(cp_a)
 
     # plan_mode mismatch between default and split_strategy.
-    ds_strat = StreamingDataset(
+    ds_strategy = StreamingDataset(
         table,
         num_splits=2,
         shuffle_seed=9,
         split_strategy=lambda b: b.split_sequential(fixed=2),
     )
-    cp_strat = ds_strat.state_dict()
-    assert cp_strat["plan_mode"] == "split_strategy"
+    cp_strategy = ds_strategy.state_dict()
+    assert cp_strategy["plan_mode"] == "split_strategy"
     with pytest.raises(ValueError, match="permutation mismatch"):
-        ds_none.load_state_dict(cp_strat)
+        ds_none.load_state_dict(cp_strategy)
 
     tampered = dict(ds_none.state_dict(), plan_mode="split_strategy")
     with pytest.raises(ValueError, match="plan_mode mismatch"):
@@ -5900,6 +5893,8 @@ def test_merge_state_dicts_enforces_provenance_order_independently(tmp_path):
     # Mismatched provenance fields are rejected regardless of input order.
     for key, bad_val in (
         ("table_id", "other_table"),
+        ("table_uri_fingerprint", "0" * 64),
+        ("table_generation", "tx:1:00000000-0000-0000-0000-000000000000"),
         ("table_version", s0["table_version"] + 1),
         ("table_branch", "other_branch"),
         ("filter", "id >= 2"),
@@ -5929,3 +5924,86 @@ def test_merge_state_dicts_enforces_provenance_order_independently(tmp_path):
         StreamingDataset.merge_state_dicts([s0, legacy_v1])
     with pytest.raises(ValueError, match="checkpoint_version mismatch"):
         StreamingDataset.merge_state_dicts([legacy_v1, s0])
+
+
+def test_checkpoint_provenance_rejects_same_name_in_another_database(tmp_path):
+    """Tables with the same name and schema in different databases are rejected."""
+    table_a = lancedb.connect(tmp_path / "a").create_table(
+        "items", pa.table({"id": list(range(8))})
+    )
+    table_b = lancedb.connect(tmp_path / "b").create_table(
+        "items", pa.table({"id": list(range(100, 108))})
+    )
+
+    source = StreamingDataset(table_a, num_splits=1, shuffle=False)
+    it = iter(source)
+    assert [next(it)["id"] for _ in range(2)] == [0, 1]
+    saved = source.state_dict()
+    it.close()
+
+    target = StreamingDataset(table_b, num_splits=1, shuffle=False)
+    with pytest.raises(ValueError, match="table_uri_fingerprint mismatch"):
+        target.load_state_dict(saved)
+
+    # Separate in-memory databases with the same table name are also distinct.
+    mem_a = lancedb.connect("memory://").create_table(
+        "items", pa.table({"id": list(range(8))})
+    )
+    mem_b = lancedb.connect("memory://").create_table(
+        "items", pa.table({"id": list(range(100, 108))})
+    )
+    mem_source = StreamingDataset(mem_a, num_splits=1, shuffle=False)
+    mem_target = StreamingDataset(mem_b, num_splits=1, shuffle=False)
+    with pytest.raises(ValueError, match="table_uri_fingerprint mismatch"):
+        mem_target.load_state_dict(mem_source.state_dict())
+
+
+def test_checkpoint_provenance_rejects_dropped_and_recreated_table(tmp_path):
+    """Dropping and recreating a table with the same name/schema/version is rejected."""
+    db = lancedb.connect(tmp_path)
+    table_orig = db.create_table("items", pa.table({"id": list(range(8))}))
+    source = StreamingDataset(table_orig, num_splits=1, shuffle=False)
+    it = iter(source)
+    assert [next(it)["id"] for _ in range(2)] == [0, 1]
+    saved = source.state_dict()
+    it.close()
+
+    db.drop_table("items")
+    table_recreated = db.create_table("items", pa.table({"id": list(range(100, 108))}))
+    assert table_recreated.version == 1
+
+    target = StreamingDataset(table_recreated, num_splits=1, shuffle=False)
+    with pytest.raises(ValueError, match="table_generation mismatch"):
+        target.load_state_dict(saved)
+
+
+def test_checkpoint_provenance_uses_built_plan_snapshot_under_concurrent_write(
+    tmp_path,
+):
+    """Provenance version/schema comes from the plan's pinned snapshot."""
+    from lancedb.permutation import PermutationBuilder
+
+    table = lancedb.connect(tmp_path).create_table(
+        "items", pa.table({"id": list(range(8))})
+    )
+    execute = PermutationBuilder.execute
+
+    def execute_then_update(builder):
+        plan = execute(builder)
+        table.update(values_sql={"id": "id + 100"})
+        return plan
+
+    with patch.object(PermutationBuilder, "execute", execute_then_update):
+        source = StreamingDataset(table, num_splits=1, shuffle=False)
+
+    it = iter(source)
+    assert [next(it)["id"] for _ in range(2)] == [0, 1]
+    saved = source.state_dict()
+    it.close()
+
+    assert saved["table_version"] == 1
+    assert table.version == 2
+
+    target = StreamingDataset(table, num_splits=1, shuffle=False)
+    with pytest.raises(ValueError, match="table_version mismatch"):
+        target.load_state_dict(saved)
