@@ -6134,3 +6134,74 @@ def test_checkpoint_provenance_memory_table_unchanged_resumes(block_size):
     target = StreamingDataset(table, **options)
     target.load_state_dict(checkpoint)
     assert [row["id"] for row in target] == list(range(2, 8))
+
+
+def test_checkpoint_provenance_policy_fingerprint_does_not_bypass_missing_generation(
+    tmp_path,
+):
+    """Application policy_fingerprint must not bypass unavailable table_generation."""
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("items", pa.table({"id": list(range(8))}))
+    policy = "mel-v2:accum=4:workers=4"
+
+    with patch.object(streaming, "_generation_for_version", return_value=None):
+        source = StreamingDataset(
+            table, num_splits=1, shuffle=False, policy_fingerprint=policy
+        )
+        checkpoint = source.state_dict()
+        assert checkpoint["table_generation"] is None
+
+        db.drop_table("items")
+        replacement = db.create_table("items", pa.table({"id": list(range(100, 108))}))
+        target = StreamingDataset(
+            replacement, num_splits=1, shuffle=False, policy_fingerprint=policy
+        )
+        with pytest.raises(ValueError, match="table_generation is unavailable"):
+            target.load_state_dict(checkpoint)
+
+
+def test_checkpoint_provenance_catalog_oauth_keeps_endpoint_identity():
+    """Catalog OAuth Enterprise connections still distinguish endpoints."""
+    from lancedb.remote.db import RemoteDBConnection
+
+    class _VersionServer(MockPermutationServer):
+        def __call__(self, request):
+            if request.path == f"/v1/table/{self.name}/version/list/":
+                self._read_body(request)
+                return self._json(
+                    request,
+                    {"versions": [{"version": 1, "timestamp_millis": 1770000000000}]},
+                )
+            return super().__call__(request)
+
+    def _catalog_table(table):
+        original = table._connection_state.__self__
+        conn = RemoteDBConnection._from_catalog(
+            original._conn,
+            original.db_name,
+            original.host_override,
+            "fake",
+            None,
+            object(),
+            None,
+            None,
+        )
+        return conn.open_table(table.name)
+
+    server_a = _VersionServer(name="items", num_rows=8)
+    server_b = _VersionServer(name="items", num_rows=8)
+    server_b.version_rows[1] = list(range(100, 108))
+    with mock_remote_table(server_a) as raw_a, mock_remote_table(server_b) as raw_b:
+        table_a, table_b = _catalog_table(raw_a), _catalog_table(raw_b)
+        with pytest.raises(ValueError, match="OAuth"):
+            table_a._serialized_connection_state()
+
+        source = StreamingDataset(table_a, num_splits=1, shuffle=False)
+        it = iter(source)
+        assert [next(it)["id"] for _ in range(2)] == [0, 1]
+        checkpoint = source.state_dict()
+        it.close()
+
+        target = StreamingDataset(table_b, num_splits=1, shuffle=False)
+        with pytest.raises(ValueError, match="table_uri_fingerprint mismatch"):
+            target.load_state_dict(checkpoint)

@@ -235,21 +235,47 @@ def _compute_table_identity(
         db_url = ""
         region = ""
         host_override = ""
-        conn_state_fn = getattr(table, "_serialized_connection_state", None)
-        if callable(conn_state_fn):
-            try:
-                parsed_state = json.loads(conn_state_fn())
-                if isinstance(parsed_state, dict):
-                    raw_db_url = parsed_state.get("db_url")
-                    if raw_db_url:
-                        db_url = _sanitize_uri_for_identity(str(raw_db_url))
-                    region = str(parsed_state.get("region") or "")
-                    raw_host = parsed_state.get("host_override")
-                    if raw_host:
-                        host_override = _sanitize_uri_for_identity(str(raw_host))
-            except Exception:
-                pass
-        if db_name or db_url or host_override:
+        raw_conn_state = getattr(table, "_connection_state", None)
+        conn_obj = (
+            getattr(raw_conn_state, "__self__", None)
+            if callable(raw_conn_state)
+            else None
+        )
+        if conn_obj is not None:
+            raw_db_url = getattr(conn_obj, "db_url", None)
+            if raw_db_url:
+                db_url = _sanitize_uri_for_identity(str(raw_db_url))
+            region = str(getattr(conn_obj, "region", None) or "")
+            raw_host = getattr(conn_obj, "host_override", None)
+            if raw_host:
+                host_override = _sanitize_uri_for_identity(str(raw_host))
+        else:
+            serialized: Optional[str] = None
+            if isinstance(raw_conn_state, str):
+                serialized = raw_conn_state
+            else:
+                conn_state_fn = getattr(table, "_serialized_connection_state", None)
+                if callable(conn_state_fn):
+                    try:
+                        serialized = conn_state_fn()
+                    except Exception:
+                        serialized = None
+            if isinstance(serialized, str):
+                try:
+                    parsed_state = json.loads(serialized)
+                    if isinstance(parsed_state, dict):
+                        raw_db_url = parsed_state.get("db_url")
+                        if raw_db_url:
+                            db_url = _sanitize_uri_for_identity(str(raw_db_url))
+                        region = str(parsed_state.get("region") or "")
+                        raw_host = parsed_state.get("host_override")
+                        if raw_host:
+                            host_override = _sanitize_uri_for_identity(str(raw_host))
+                except Exception:
+                    pass
+        has_db = bool(db_name or db_url)
+        has_endpoint = bool(host_override or region)
+        if has_db and has_endpoint:
             backend_coord = json.dumps(
                 ["enterprise", db_name, db_url, region, host_override],
                 separators=(",", ":"),
@@ -3263,10 +3289,6 @@ class StreamingDataset(IterableDataset):
 
         ours = self._checkpoint_provenance()
         compaction_advanced = False
-        has_caller_policy = (
-            self._policy_fingerprint is not None
-            and state.get("policy_fingerprint") == self._policy_fingerprint
-        )
         for key in _CHECKPOINT_PROVENANCE_KEYS:
             if key not in state:
                 if checkpoint_version >= 2:
@@ -3277,10 +3299,10 @@ class StreamingDataset(IterableDataset):
             saved_val = state[key]
             cur_val = ours[key]
             if key == "table_uri_fingerprint":
-                if (saved_val is None or cur_val is None) and not has_caller_policy:
+                if saved_val is None or cur_val is None:
                     raise ValueError(
-                        "table_uri_fingerprint is unavailable; provide an explicit "
-                        "policy_fingerprint to verify dataset identity on resume"
+                        "table_uri_fingerprint is unavailable; cannot verify "
+                        "dataset backend identity on resume"
                     )
                 if saved_val != cur_val:
                     raise ValueError(
@@ -3312,12 +3334,10 @@ class StreamingDataset(IterableDataset):
                     if compaction_advanced
                     else cur_val
                 )
-                if (
-                    saved_val is None or expected_gen is None
-                ) and not has_caller_policy:
+                if saved_val is None or expected_gen is None:
                     raise ValueError(
-                        "table_generation is unavailable; provide an explicit "
-                        "policy_fingerprint to verify dataset generation on resume"
+                        "table_generation is unavailable; cannot verify "
+                        "dataset generation on resume"
                     )
                 if saved_val != expected_gen:
                     raise ValueError(
