@@ -2,6 +2,12 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 import * as fs from "node:fs";
 import * as vm from "node:vm";
+import {
+  Field as PinnedField,
+  FixedSizeList as PinnedFixedSizeList,
+  Float32 as PinnedFloat32,
+  vectorFromArray as pinnedVectorFromArray,
+} from "apache-arrow";
 
 import { type ApacheArrow, arrow15, arrowVersions } from "./arrow_versions";
 
@@ -21,6 +27,7 @@ import {
   fromRecordBatchToBuffer,
   fromTableToBuffer,
   makeArrowTable,
+  makeArrowTableInternal,
   makeEmptyTable,
   makeJsonField,
 } from "../lancedb/arrow";
@@ -1847,6 +1854,155 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       expect(result[2].text).toBe("world");
       expect(result[2].number).toBe(123);
       expect(result[2].bool).toBe(null);
+    });
+  });
+
+  describe("float vector fast path precision and non-nullable validation", () => {
+    it("preserves Float32, Float64, typed-array, and Float16 vector values", async () => {
+      const specialRow = [Number.NaN, -0, 1e-45, 3.4e38];
+      const expectedF32 = Float32Array.from(specialRow);
+
+      // Inferred Float32 vector column (fast path on fixed-stride runtimes)
+      const inferredTable = makeArrowTable([{ vector: specialRow }]);
+      const inferredRow = inferredTable.getChild("vector")!.get(0)!;
+      for (let i = 0; i < expectedF32.length; i++) {
+        expect(Object.is(inferredRow.get(i), expectedF32[i])).toBe(true);
+      }
+
+      // Schema-provided Float32 and Float64 children with typed-array rows
+      const f32Schema = new Schema([
+        new Field(
+          "vector",
+          new FixedSizeList(4, new Field("item", new Float32(), true)),
+          true,
+        ),
+      ]);
+      const f64Schema = new Schema([
+        new Field(
+          "vector",
+          new FixedSizeList(4, new Field("item", new Float64(), true)),
+          true,
+        ),
+      ]);
+
+      type Float16ArrayCtor = new (
+        values: Iterable<number>,
+      ) => ArrayLike<number>;
+      const float16Ctor = (globalThis as unknown as Record<string, unknown>)
+        .Float16Array as Float16ArrayCtor | undefined;
+
+      const typedRows: ArrayLike<number>[] = [
+        new Float64Array(specialRow),
+        new Int8Array([-128, -1, 0, 127]),
+      ];
+      if (float16Ctor !== undefined) {
+        typedRows.push(new float16Ctor([Number.NaN, -0, 0.5, 65504]));
+      }
+
+      for (const row of typedRows) {
+        const expected32 = Float32Array.from(row);
+        const expected64 = Float64Array.from(row);
+
+        for (const trusted of [false, true]) {
+          const t32 = trusted
+            ? makeArrowTableInternal(
+                [{ vector: row }],
+                { schema: f32Schema },
+                undefined,
+                { schemaTrusted: true },
+              )
+            : makeArrowTable([{ vector: row }], { schema: f32Schema });
+          const actual32 = t32.getChild("vector")!.get(0)!;
+          for (let i = 0; i < expected32.length; i++) {
+            expect(Object.is(actual32.get(i), expected32[i])).toBe(true);
+          }
+
+          const t64 = trusted
+            ? makeArrowTableInternal(
+                [{ vector: row }],
+                { schema: f64Schema },
+                undefined,
+                { schemaTrusted: true },
+              )
+            : makeArrowTable([{ vector: row }], { schema: f64Schema });
+          const actual64 = t64.getChild("vector")!.get(0)!;
+          for (let i = 0; i < expected64.length; i++) {
+            expect(Object.is(actual64.get(i), expected64[i])).toBe(true);
+          }
+        }
+
+        // Inferred Float64Array column reaches the fast path as FixedSizeList<Float64>
+        if (row instanceof Float64Array) {
+          const tInferred64 = makeArrowTable([{ emb: row }]);
+          const actualInferred64 = tInferred64.getChild("emb")!.get(0)!;
+          for (let i = 0; i < expected64.length; i++) {
+            expect(Object.is(actualInferred64.get(i), expected64[i])).toBe(
+              true,
+            );
+          }
+        }
+      }
+
+      // Float16 child still round-trips through Arrow's builder
+      const f16Schema = new Schema([
+        new Field(
+          "vector",
+          new FixedSizeList(4, new Field("item", new Float16(), true)),
+          true,
+        ),
+      ]);
+      const f16Input = [0.5, -1.25, 0, 65504];
+      const f16Table = makeArrowTable([{ vector: f16Input }], {
+        schema: f16Schema,
+      });
+      const roundTripped = tableFromIPC(await fromTableToBuffer(f16Table));
+      const actual16 = roundTripped.getChild("vector")!.get(0)!;
+      expect(Array.from(actual16)).toEqual(f16Input);
+    });
+
+    it("throws the pinned runtime TypeError for a non-nullable undefined vector after a valid record", () => {
+      const schema = new Schema([
+        new Field(
+          "vector",
+          new FixedSizeList(2, new Field("item", new Float32(), true)),
+          false,
+        ),
+      ]);
+      const pinnedType = new PinnedFixedSizeList(
+        2,
+        new PinnedField("item", new PinnedFloat32(), true),
+      );
+      let oracleError: unknown;
+      try {
+        pinnedVectorFromArray([[1, 2], undefined, [0, 0]], pinnedType);
+      } catch (err) {
+        oracleError = err;
+      }
+      expect(oracleError).toBeInstanceOf(TypeError);
+
+      for (const trusted of [false, true]) {
+        let actualError: unknown;
+        try {
+          if (trusted) {
+            makeArrowTableInternal(
+              [{ vector: [1, 2] }, { vector: undefined }],
+              { schema },
+              undefined,
+              { schemaTrusted: true },
+            );
+          } else {
+            makeArrowTable([{ vector: [1, 2] }, { vector: undefined }], {
+              schema,
+            });
+          }
+        } catch (err) {
+          actualError = err;
+        }
+        expect(actualError).toBeInstanceOf(TypeError);
+        expect((actualError as Error).message).toBe(
+          (oracleError as Error).message,
+        );
+      }
     });
   });
 });

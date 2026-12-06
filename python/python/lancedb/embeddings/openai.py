@@ -40,6 +40,11 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
         )
     ```
 
+    For Azure OpenAI, set `use_azure=True` and use the deployment name as
+    `name`. Supply either `azure_endpoint` for a resource URL (with or without a
+    trailing slash) or `base_url` for a gateway or deployment API base. The
+    SDK reads `AZURE_OPENAI_ENDPOINT` when neither URL is set and
+    `OPENAI_API_VERSION` when `api_version` is unset.
     """
 
     name: str = "text-embedding-ada-002"
@@ -49,8 +54,10 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
     organization: Optional[str] = None
     api_key: Optional[str] = None
 
-    # Set true to use Azure OpenAI API
+    # Azure OpenAI client options
     use_azure: bool = False
+    azure_endpoint: Optional[str] = None
+    api_version: Optional[str] = None
 
     def ndims(self):
         return self._ndims
@@ -60,7 +67,10 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
         return ["api_key"]
 
     def endpoints(self) -> List[str]:
-        return [self.base_url] if self.base_url else []
+        urls = [self.base_url] if self.base_url else []
+        if self.use_azure and self.azure_endpoint:
+            urls.append(self.azure_endpoint)
+        return urls
 
     @staticmethod
     def model_names():
@@ -117,8 +127,9 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
                 "input": texts_batch,
                 "model": self.name,
             }
-            if self.name != "text-embedding-ada-002":
-                kwargs["dimensions"] = self.dim
+            if self.name != "text-embedding-ada-002" and self.dim is not None:
+                # Older OpenAI SDKs only accept dimensions through extra_body.
+                kwargs["extra_body"] = {"dimensions": self.dim}
 
             rs = self._openai_client.embeddings.create(**kwargs)
             embeddings = {}
@@ -173,6 +184,11 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
             kwargs["api_key"] = self.api_key
 
         if self.use_azure:
+            if self.azure_endpoint:
+                # Older OpenAI SDKs append /openai directly to this URL.
+                kwargs["azure_endpoint"] = self.azure_endpoint.rstrip("/")
+            if self.api_version is not None:
+                kwargs["api_version"] = self.api_version
             return openai.AzureOpenAI(**kwargs)
         else:
             return openai.OpenAI(**kwargs)

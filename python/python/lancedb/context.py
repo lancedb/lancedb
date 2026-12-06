@@ -230,7 +230,9 @@ class Contextualizer:
 
         if self._groupby is None:
             return process_group(self._raw_df)
+        groups = [process_group(grp) for _, grp in self._raw_df.groupby(self._groupby)]
+        if not groups:
+            # No rows left to group (pandas drops null keys): window zero rows
+            return process_group(self._raw_df.iloc[0:0])
         # concat result from all groups
-        return pd.concat(
-            [process_group(grp) for _, grp in self._raw_df.groupby(self._groupby)]
-        )
+        return pd.concat(groups)

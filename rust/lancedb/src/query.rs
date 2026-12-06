@@ -55,6 +55,7 @@ use crate::{
     table::AnyQuery,
 };
 
+pub mod fast_search;
 mod hybrid;
 mod metadata;
 #[doc(hidden)]
@@ -635,8 +636,7 @@ impl<T: HasQuery> QueryBase for T {
     }
 
     fn only_if(mut self, filter: impl AsRef<str>) -> Self {
-        self.mut_query()
-            .add_filter(QueryFilter::Sql(filter.as_ref().to_string()));
+        self.mut_query().add_sql_filter(filter.as_ref());
         self
     }
 
@@ -659,7 +659,7 @@ impl<T: HasQuery> QueryBase for T {
     }
 
     fn fast_search(mut self) -> Self {
-        self.mut_query().fast_search = true;
+        self.mut_query().set_fast_search(true);
         self
     }
 
@@ -984,6 +984,14 @@ pub struct QueryRequest {
     /// Apply filter to the returned rows.
     pub filter: Option<QueryFilter>,
 
+    /// Tracks the SQL string most recently canonicalized by [`Self::add_sql_filter`],
+    /// [`Self::add_filter`], or [`crate::table::AnyQuery::canonicalize_in_place`].
+    /// Because `filter` is public, dispatch checks exact string equality against
+    /// this value so direct construction or in-place mutation of `filter` can never
+    /// bypass canonicalization, while cloning `QueryRequest` only bumps an `Arc`
+    /// refcount.
+    pub(crate) canonicalized_sql: Option<Arc<str>>,
+
     /// An error recorded while combining repeated filters that could not be
     /// composed (see [`QueryRequest::add_filter`]). It is surfaced when the
     /// query is executed via [`QueryRequest::check_filter`]. We defer the error
@@ -1008,6 +1016,10 @@ pub struct QueryRequest {
     ///
     /// By default, this is false.
     pub fast_search: bool,
+
+    // A public fast_search value of false also represents the legacy default.
+    // Track when the caller explicitly wants to override an Enterprise default.
+    pub(crate) fast_search_explicitly_disabled: bool,
 
     /// If set to true, the query will return the `_rowid` meta column.
     ///
@@ -1079,12 +1091,14 @@ impl Default for QueryRequest {
             take_row_ids: None,
             preserve_order: false,
             filter: None,
+            canonicalized_sql: None,
             filter_error: None,
             database: None,
             prepared_subquery: None,
             full_text_search: None,
             select: Select::All,
             fast_search: false,
+            fast_search_explicitly_disabled: false,
             with_row_id: false,
             with_row_address: false,
             prefilter: true,
@@ -1100,8 +1114,38 @@ impl Default for QueryRequest {
 }
 
 impl QueryRequest {
+    /// Set the fast-search option for SDK bindings.
+    #[doc(hidden)]
+    pub fn set_fast_search(&mut self, enabled: bool) {
+        self.fast_search = enabled;
+        self.fast_search_explicitly_disabled = !enabled;
+    }
+
+    /// Get the explicit fast-search option for SDK bindings and REST requests.
+    #[doc(hidden)]
+    pub fn fast_search_override(&self) -> Option<bool> {
+        if self.fast_search {
+            Some(true)
+        } else {
+            self.fast_search_explicitly_disabled.then_some(false)
+        }
+    }
+
     pub(crate) fn has_take(&self) -> bool {
         self.take_offsets.is_some() || self.take_row_ids.is_some()
+    }
+
+    pub(crate) fn add_sql_filter(&mut self, filter: &str) {
+        self.prepared_subquery = None;
+        let canonical = match crate::expr::canonicalize_sql_predicate(filter) {
+            Ok(filter) => filter,
+            Err(err) => {
+                self.canonicalized_sql = None;
+                self.filter_error = Some(err.to_string());
+                return;
+            }
+        };
+        self.combine_canonical_filter(QueryFilter::Sql(canonical));
     }
 
     /// Add a filter, combining it with any existing filter using a logical AND.
@@ -1110,19 +1154,38 @@ impl QueryRequest {
     /// use different representations) the error is recorded and surfaced later
     /// by [`Self::check_filter`].
     pub(crate) fn add_filter(&mut self, new: QueryFilter) {
-        self.prepared_subquery = None;
-        let new = match new {
-            QueryFilter::Sql(filter) => match crate::expr::canonicalize_sql_predicate(&filter) {
-                Ok(filter) => QueryFilter::Sql(filter),
-                Err(err) => {
-                    self.filter_error = Some(err.to_string());
-                    return;
-                }
-            },
-            other => other,
+        match new {
+            QueryFilter::Sql(filter) => self.add_sql_filter(&filter),
+            other => {
+                self.prepared_subquery = None;
+                self.combine_canonical_filter(other);
+            }
+        }
+    }
+
+    fn combine_canonical_filter(&mut self, new: QueryFilter) {
+        let existing_is_canonical_sql = matches!(
+            &self.filter,
+            Some(QueryFilter::Sql(sql))
+                if self.canonicalized_sql.as_deref() == Some(sql.as_str())
+        );
+        self.canonicalized_sql = None;
+
+        let existing = self.filter.take();
+        // In PredicateDialect (GenericDialect), `--` is the only single-line
+        // comment delimiter that could swallow the surrounding `)` in
+        // `({lhs}) AND ({rhs})` and alter tokenization of a subsequent clause.
+        // When neither side contains `--` and both sides are already canonical
+        // SQL, the parenthesized conjunction is guaranteed canonical as-is.
+        let can_mark_canonical = match (&existing, &new) {
+            (None, QueryFilter::Sql(_)) => true,
+            (Some(QueryFilter::Sql(lhs)), QueryFilter::Sql(rhs)) => {
+                existing_is_canonical_sql && !lhs.contains("--") && !rhs.contains("--")
+            }
+            _ => false,
         };
 
-        self.filter = Some(match self.filter.take() {
+        self.filter = Some(match existing {
             None => new,
             Some(existing) => match and_filters(existing, new) {
                 Ok(combined) => combined,
@@ -1135,6 +1198,10 @@ impl QueryRequest {
                 }
             },
         });
+
+        if can_mark_canonical && let Some(QueryFilter::Sql(sql)) = &self.filter {
+            self.canonicalized_sql = Some(Arc::from(sql.as_str()));
+        }
     }
 
     /// Return an error if combining filters failed (see [`Self::add_filter`]).
@@ -1544,6 +1611,43 @@ impl VectorQueryRequest {
         Self {
             base: query,
             ..Default::default()
+        }
+    }
+
+    pub(crate) fn with_single_query_vector(&self, query_vector: Arc<dyn Array>) -> Self {
+        let Self {
+            base,
+            column,
+            query_vector: _,
+            nprobes,
+            minimum_nprobes,
+            maximum_nprobes,
+            search_effort,
+            query_parallelism,
+            lower_bound,
+            upper_bound,
+            ef,
+            refine_factor,
+            distance_type,
+            approx_mode,
+            use_index,
+        } = self;
+        Self {
+            base: base.clone(),
+            column: column.clone(),
+            query_vector: vec![query_vector],
+            nprobes: *nprobes,
+            minimum_nprobes: *minimum_nprobes,
+            maximum_nprobes: *maximum_nprobes,
+            search_effort: *search_effort,
+            query_parallelism: *query_parallelism,
+            lower_bound: *lower_bound,
+            upper_bound: *upper_bound,
+            ef: *ef,
+            refine_factor: *refine_factor,
+            distance_type: *distance_type,
+            approx_mode: *approx_mode,
+            use_index: *use_index,
         }
     }
 }
@@ -4350,6 +4454,27 @@ mod tests {
                 .to_string()
                 .contains("No vector column found to match with the query vector dimension: 3")
         );
+    }
+
+    #[test]
+    fn test_fast_search_override_respects_public_field() {
+        let mut request = QueryRequest::default();
+        assert_eq!(request.fast_search_override(), None);
+
+        request.fast_search = true;
+        assert_eq!(request.fast_search_override(), Some(true));
+        request.fast_search = false;
+        assert_eq!(request.fast_search_override(), None);
+
+        request.set_fast_search(false);
+        assert!(!request.fast_search);
+        assert_eq!(request.fast_search_override(), Some(false));
+        request.fast_search = true;
+        assert_eq!(request.fast_search_override(), Some(true));
+
+        request.set_fast_search(true);
+        request.fast_search = false;
+        assert_eq!(request.fast_search_override(), None);
     }
 
     #[tokio::test]

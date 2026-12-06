@@ -13,12 +13,14 @@ class AnswerdotaiRerankers(Reranker):
     All supported reranker model types can be found here:
     - https://github.com/AnswerDotAI/rerankers
 
+    Rows with null values in ``column`` are omitted from the reranked results.
+
 
     Parameters
     ----------
     model_type : str, default "colbert"
         The type of the model to use.
-    model_name : str, default "rerank-english-v2.0"
+    model_name : str, default "answerdotai/answerai-colbert-small-v1"
         The name of the model to use from the given model type.
     column : str, default "text"
         The name of the column to use as input to the cross encoder model.
@@ -55,6 +57,9 @@ class AnswerdotaiRerankers(Reranker):
         )
 
     def _rerank(self, result_set: pa.Table, query: str):
+        if len(result_set) > 0 and result_set[self.column].null_count:
+            # rerankers' Document requires text, so rows without it are left out.
+            result_set = result_set.filter(result_set[self.column].is_valid())
         result_set = self._handle_empty_results(result_set)
         if len(result_set) == 0:
             return result_set

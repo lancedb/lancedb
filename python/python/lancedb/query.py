@@ -6,11 +6,14 @@ from __future__ import annotations
 import asyncio
 import inspect
 import math
+import sys
 from abc import ABC, abstractmethod
+from collections.abc import Iterable as AbcIterable, Sequence as AbcSequence
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 from datetime import timedelta
 from enum import Enum
+from itertools import islice
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -45,6 +48,7 @@ from lancedb.background_loop import LOOP
 from . import __version__
 from .arrow import AsyncRecordBatchReader
 from .dependencies import pandas as pd
+from .embeddings.registry import _embedding_for_column
 from .exceptions import UnsupportedMetadata
 from .query_result import AsyncQueryResult, QueryResult, _track_total_hits
 from .expr import Expr
@@ -58,6 +62,7 @@ from .schema import (
     type_contains_map,
 )
 from .util import (
+    _unwrap_rank1_tensor_type,
     _validate_query_vector,
     add_note,
     flatten_columns,
@@ -231,6 +236,562 @@ def _rows_to_models(model: type[T], rows: List[dict]) -> List[T]:
 
 AnalyzePlanDistributedMetrics = Literal["aggregate", "per_worker", "full"]
 _SYNC_VECTOR_QUERY_TYPES = (list, tuple, np.ndarray, pa.Array, pa.ChunkedArray)
+_NESTED_VECTOR_ELEMENT_TYPES = (list, tuple, np.ndarray, pa.Array, pa.ChunkedArray)
+
+
+def _is_nested_arrow_type(dtype: pa.DataType) -> bool:
+    while isinstance(dtype, pa.BaseExtensionType):
+        dtype = dtype.storage_type
+    return pa.types.is_nested(dtype)
+
+
+def _needs_float32_cast(dtype: pa.DataType) -> bool:
+    if pa.types.is_floating(dtype) or pa.types.is_integer(dtype):
+        return False
+    return (
+        pa.types.is_string(dtype)
+        or pa.types.is_large_string(dtype)
+        or pa.types.is_string_view(dtype)
+        or pa.types.is_boolean(dtype)
+    )
+
+
+def _cast_to_float32(arr: pa.Array) -> pa.Array:
+    if pa.types.is_string_view(arr.type):
+        # PyArrow 16 (`min-deps` CI) lacks utf8_view cast kernels, and
+        # Arrow 18+ may lack direct utf8_view -> float32 parsing on some
+        # versions; try direct cast first, then utf8, then to_pylist().
+        try:
+            return arr.cast(pa.float32())
+        except pa.ArrowNotImplementedError:
+            try:
+                arr = arr.cast(pa.string())
+            except pa.ArrowNotImplementedError:
+                arr = pa.array(arr.to_pylist(), type=pa.string())
+    return arr.cast(pa.float32())
+
+
+def _coerce_non_numeric_arrow_vector(arr: pa.Array) -> pa.Array:
+    if _needs_float32_cast(arr.type):
+        return _cast_to_float32(arr)
+    return arr
+
+
+def _unwrap_1d_tensor_storage(arr: pa.Array) -> pa.Array:
+    if isinstance(arr, pa.ExtensionArray):
+        storage = arr.storage
+        if isinstance(arr.type, pa.FixedShapeTensorType):
+            if (
+                len(arr.type.shape) == 1
+                and pa.types.is_fixed_size_list(storage.type)
+                and not _is_nested_arrow_type(storage.type.value_type)
+            ):
+                return storage
+            raise ValueError("Query vector must be a 1D or 2D array")
+        if _is_nested_arrow_type(arr.type):
+            raise ValueError("Query vector must be a 1D or 2D array")
+    return arr
+
+
+def _reject_unsupported_numpy_dtype(vec: np.ndarray) -> None:
+    if (
+        vec.dtype.fields is not None
+        or vec.dtype.type is np.void
+        or vec.dtype.kind == "c"
+    ):
+        raise ValueError(f"Unsupported query vector dtype: {vec.dtype}")
+
+
+def _numpy_to_float32(vec: np.ndarray) -> np.ndarray:
+    if vec.dtype == object and any(
+        isinstance(item, np.ma.core.MaskedConstant) for item in vec.flat
+    ):
+        raise ValueError("Invalid input, Query vectors must be non-null")
+    try:
+        return vec.astype(np.float32, order="C", subok=False)
+    except (TypeError, ValueError) as e:
+        raise ValueError(
+            f"Failed to convert query vector with dtype {vec.dtype} to float32: {e}"
+        ) from e
+
+
+def _is_zero_copy_arrow_numpy_dtype(dtype: np.dtype) -> bool:
+    return dtype.kind in ("f", "i", "u") and dtype.isnative
+
+
+def _has_external_array_protocol(vec: Any) -> bool:
+    return (
+        hasattr(vec, "__array__")
+        or hasattr(vec, "__array_interface__")
+        or hasattr(vec, "__arrow_array__")
+        or hasattr(vec, "__arrow_c_array__")
+        or hasattr(vec, "__arrow_c_device_array__")
+    )
+
+
+def _is_writable_numpy(vec: np.ndarray) -> bool:
+    if vec.flags.writeable:  # spellchecker:disable-line
+        return True
+    cur: Any = vec.base
+    if cur is None:
+        return False
+    # Track ids without pinning ephemeral views; an id() reuse fails closed.
+    seen: set[int] = {id(vec)}
+    while cur is not None:
+        obj_id = id(cur)
+        if obj_id in seen:
+            return True
+        seen.add(obj_id)
+        if isinstance(cur, np.ndarray):
+            if cur.flags.writeable:  # spellchecker:disable-line
+                return True
+            cur = cur.base
+            continue
+        if isinstance(cur, memoryview):
+            try:
+                if not cur.readonly:
+                    return True
+                cur = cur.obj
+            except ValueError:
+                return True
+            continue
+        if isinstance(cur, (bytes, pa.Array, pa.ChunkedArray)):
+            return False
+        if isinstance(cur, bytearray):
+            return True
+        try:
+            with memoryview(cur) as mv:
+                if not mv.readonly:
+                    return True
+                next_obj = mv.obj
+        except (TypeError, ValueError, BufferError):
+            return True
+        if next_obj is None or next_obj is cur:
+            return False
+        cur = next_obj
+    return False
+
+
+def _snapshot_numpy_array(vec: np.ndarray) -> np.ndarray:
+    copied = np.array(vec, copy=True, order="C")
+    copied.setflags(write=False)
+    return copied
+
+
+def _snapshot_masked_array(vec: np.ma.MaskedArray) -> np.ma.MaskedArray:
+    data = np.array(np.ma.getdata(vec), copy=True, order="C")
+    data.setflags(write=False)
+    mask = np.array(np.ma.getmaskarray(vec), dtype=bool, copy=True, order="C")
+    mask.setflags(write=False)
+    copied = np.ma.MaskedArray(data, mask=mask, copy=False)
+    copied.setflags(write=False)
+    return copied
+
+
+def _unwrap_masked_array(vec: np.ndarray) -> np.ndarray:
+    if isinstance(vec, np.ma.MaskedArray):
+        if np.ma.is_masked(vec):
+            raise ValueError("Invalid input, Query vectors must be non-null")
+        return np.ma.getdata(vec)
+    return vec
+
+
+def _snapshot_external_arrow_array(arr: pa.Array) -> pa.Array:
+    if _is_nested_arrow_type(arr.type):
+        return arr
+    if isinstance(arr, pa.ExtensionArray):
+        base = arr.storage
+        if base.null_count == 0 and (
+            pa.types.is_floating(base.type) or pa.types.is_integer(base.type)
+        ):
+            try:
+                copied = _snapshot_numpy_array(base.to_numpy(zero_copy_only=True))
+            except pa.ArrowInvalid:
+                copied = np.ascontiguousarray(base.to_numpy(zero_copy_only=False))
+                copied.setflags(write=False)
+            return pa.ExtensionArray.from_storage(arr.type, pa.array(copied))
+        return arr
+    if arr.null_count == 0 and (
+        pa.types.is_floating(arr.type) or pa.types.is_integer(arr.type)
+    ):
+        try:
+            copied = _snapshot_numpy_array(arr.to_numpy(zero_copy_only=True))
+        except pa.ArrowInvalid:
+            copied = np.ascontiguousarray(arr.to_numpy(zero_copy_only=False))
+            copied.setflags(write=False)
+        return pa.array(copied)
+    return arr
+
+
+def _snapshot_lazy_vector(
+    vec: Any,
+    *,
+    _depth: int = 0,
+    _snapshot_top_level_external: bool = False,
+) -> Any:
+    """Snapshot mutable vector inputs without eager validation."""
+    if _depth >= 2:
+        return vec
+    if isinstance(vec, np.ndarray):
+        if isinstance(vec, np.ma.MaskedArray):
+            if (
+                (vec.ndim == 1 or (_depth == 0 and vec.ndim == 2))
+                and vec.size > 0
+                and vec.dtype.fields is None
+                and vec.dtype.type is not np.void
+                and vec.dtype.kind != "c"
+            ):
+                if np.ma.is_masked(vec):
+                    return _snapshot_masked_array(vec)
+                vec = np.ma.getdata(vec)
+            else:
+                return vec
+        if (
+            vec.dtype == object
+            and vec.ndim == 1
+            and vec.size > 0
+            and isinstance(vec[0], _NESTED_VECTOR_ELEMENT_TYPES)
+        ):
+            copied_obj = np.empty(len(vec), dtype=object)
+            for i, item in enumerate(vec):
+                copied_obj[i] = _snapshot_lazy_vector(item, _depth=_depth + 1)
+            copied_obj.setflags(write=False)
+            return copied_obj
+        if (
+            (vec.ndim == 1 or (_depth == 0 and vec.ndim == 2))
+            and vec.size > 0
+            and vec.dtype.fields is None
+            and vec.dtype.type is not np.void
+            and vec.dtype.kind != "c"
+            and _is_writable_numpy(vec)
+        ):
+            return _snapshot_numpy_array(vec)
+        return vec
+    if isinstance(vec, list):
+        if not vec:
+            return []
+        if isinstance(vec[0], _NESTED_VECTOR_ELEMENT_TYPES):
+            return [_snapshot_lazy_vector(item, _depth=_depth + 1) for item in vec]
+        return list(vec)
+    if isinstance(vec, tuple):
+        if vec and isinstance(vec[0], _NESTED_VECTOR_ELEMENT_TYPES):
+            return tuple(_snapshot_lazy_vector(item, _depth=_depth + 1) for item in vec)
+        return vec
+    if (_depth == 1 or _snapshot_top_level_external) and not isinstance(
+        vec,
+        (
+            int,
+            float,
+            bool,
+            complex,
+            type(None),
+            np.generic,
+            str,
+            bytes,
+            bytearray,
+            dict,
+            pa.Array,
+            pa.ChunkedArray,
+        ),
+    ):
+        pil_image_cls = getattr(sys.modules.get("PIL.Image"), "Image", None)
+        if pil_image_cls is not None and isinstance(vec, pil_image_cls):
+            return vec
+        if _has_external_array_protocol(vec):
+            try:
+                arr = pa.array(vec)
+            except Exception:
+                return vec
+            if not _is_nested_arrow_type(arr.type):
+                base = arr.storage if isinstance(arr, pa.ExtensionArray) else arr
+                if len(base) > 0 and (
+                    pa.types.is_floating(base.type)
+                    or pa.types.is_integer(base.type)
+                    or _needs_float32_cast(base.type)
+                ):
+                    return (
+                        _snapshot_external_arrow_array(arr)
+                        if base.null_count == 0
+                        else arr
+                    )
+            return vec
+        mmap_cls = getattr(sys.modules.get("mmap"), "mmap", None)
+        if isinstance(vec, AbcIterable) and (
+            mmap_cls is None or not isinstance(vec, mmap_cls)
+        ):
+            buf: Any = vec
+            try:
+                with memoryview(buf):
+                    arr_np = np.asarray(vec)
+            except (TypeError, ValueError, BufferError):
+                arr_np = None
+            if arr_np is not None:
+                if (
+                    arr_np.ndim == 1
+                    and arr_np.size > 0
+                    and arr_np.dtype.kind in ("f", "i", "u", "b")
+                ):
+                    return _snapshot_numpy_array(arr_np)
+                return vec
+        if isinstance(vec, memoryview):
+            return vec
+        if isinstance(vec, AbcSequence):
+            if _depth == 0 and (
+                not vec
+                or isinstance(vec[0], _NESTED_VECTOR_ELEMENT_TYPES)
+                or (
+                    vec[0] is None
+                    and any(
+                        isinstance(v, _NESTED_VECTOR_ELEMENT_TYPES)
+                        for v in islice(vec, 1, None)
+                    )
+                )
+            ):
+                return vec
+            return list(vec)
+    return vec
+
+
+def _1d_vector_to_arrow(vec: Any, *, _copy_writable: bool = True) -> pa.Array:
+    if isinstance(vec, pa.ChunkedArray):
+        arr = vec.combine_chunks()
+    elif isinstance(vec, pa.Array):
+        arr = vec
+    elif isinstance(vec, np.ndarray):
+        if vec.ndim != 1:
+            raise ValueError("Query vector must be a 1D or 2D array")
+        _reject_unsupported_numpy_dtype(vec)
+        vec = _unwrap_masked_array(vec)
+        if vec.dtype == object:
+            vec = _numpy_to_float32(vec)
+        elif (
+            _copy_writable
+            and _is_zero_copy_arrow_numpy_dtype(vec.dtype)
+            and _is_writable_numpy(vec)
+        ):
+            vec = _snapshot_numpy_array(vec)
+        try:
+            arr = pa.array(vec)
+        except (pa.ArrowInvalid, pa.ArrowTypeError, pa.ArrowNotImplementedError):
+            arr = pa.array(_numpy_to_float32(vec))
+    elif isinstance(vec, (list, tuple)):
+        try:
+            arr = pa.array(vec, type=pa.float32())
+        except (pa.ArrowInvalid, pa.ArrowTypeError):
+            try:
+                arr = pa.array(vec)
+            except pa.ArrowTypeError as e:
+                raise ValueError(str(e)) from e
+    else:
+        arr = pa.array(vec)
+        if _copy_writable and _has_external_array_protocol(vec):
+            arr = _snapshot_external_arrow_array(arr)
+
+    if _is_nested_arrow_type(arr.type):
+        raise ValueError("Query vector must be a 1D or 2D array")
+    return _coerce_non_numeric_arrow_vector(arr)
+
+
+def _arrow_list_to_vectors(
+    arr: Union[pa.ListArray, pa.LargeListArray],
+) -> List[pa.Array]:
+    if len(arr) == 0:
+        raise ValueError("Query vector must not be empty")
+    if arr.null_count > 0:
+        raise ValueError("Invalid input, Query vectors must be non-null")
+    if _is_nested_arrow_type(arr.values.type):
+        raise ValueError("Query vector must be a 1D or 2D array")
+    offsets = arr.offsets.to_numpy(zero_copy_only=False)
+    lengths = offsets[1:] - offsets[:-1]
+    if np.any(lengths == 0):
+        raise ValueError("Query vector must not be empty")
+    values = arr.values
+    if _needs_float32_cast(values.type):
+        start = int(offsets[0])
+        end = int(offsets[-1])
+        casted = _cast_to_float32(values.slice(start, end - start))
+        return [
+            casted.slice(int(offsets[i]) - start, int(lengths[i]))
+            for i in range(len(arr))
+        ]
+    return [values.slice(int(offsets[i]), int(lengths[i])) for i in range(len(arr))]
+
+
+def _convert_nested_sequence(seq: Any, *, reject_empty: bool) -> List[pa.Array]:
+    result: List[pa.Array] = []
+    for item in seq:
+        if item is None:
+            raise ValueError("Invalid input, Query vectors must be non-null")
+        if isinstance(item, (str, bytes, bytearray, dict)) or not isinstance(
+            item, AbcIterable
+        ):
+            raise ValueError("Query vector must be a 1D or 2D array")
+        arr = _1d_vector_to_arrow(item)
+        if reject_empty and len(arr) == 0:
+            raise ValueError("Query vector must not be empty")
+        result.append(arr)
+    return result
+
+
+def _query_vector_to_arrow(
+    query_vector: Any, *, reject_empty: bool = False
+) -> Union[pa.Array, List[pa.Array]]:
+    if isinstance(query_vector, pa.ChunkedArray):
+        query_vector = query_vector.combine_chunks()
+    if isinstance(query_vector, pa.Array):
+        query_vector = _unwrap_1d_tensor_storage(query_vector)
+        if pa.types.is_fixed_size_list(query_vector.type):
+            if _is_nested_arrow_type(query_vector.type.value_type):
+                raise ValueError("Query vector must be a 1D or 2D array")
+            if len(query_vector) == 0 or query_vector.type.list_size == 0:
+                raise ValueError("Query vector must not be empty")
+            if query_vector.null_count > 0:
+                raise ValueError("Invalid input, Query vectors must be non-null")
+            if _needs_float32_cast(query_vector.type.value_type):
+                dim = query_vector.type.list_size
+                flat = query_vector.values.slice(
+                    query_vector.offset * dim, len(query_vector) * dim
+                )
+                return pa.FixedSizeListArray.from_arrays(_cast_to_float32(flat), dim)
+            return query_vector
+        if pa.types.is_list(query_vector.type) or pa.types.is_large_list(
+            query_vector.type
+        ):
+            return _arrow_list_to_vectors(query_vector)
+        if _is_nested_arrow_type(query_vector.type):
+            raise ValueError("Query vector must be a 1D or 2D array")
+        if reject_empty and len(query_vector) == 0:
+            raise ValueError("Query vector must not be empty")
+        return _coerce_non_numeric_arrow_vector(query_vector)
+    if isinstance(query_vector, np.ndarray):
+        if query_vector.ndim == 1:
+            if query_vector.size == 0:
+                if reject_empty:
+                    raise ValueError("Query vector must not be empty")
+                return pa.array([], type=pa.float32())
+            if isinstance(query_vector, np.ma.MaskedArray):
+                _reject_unsupported_numpy_dtype(query_vector)
+                query_vector = _unwrap_masked_array(query_vector)
+            if query_vector.dtype == object:
+                first = query_vector[0]
+                if first is None and any(
+                    isinstance(v, _NESTED_VECTOR_ELEMENT_TYPES)
+                    for v in query_vector[1:]
+                ):
+                    raise ValueError("Invalid input, Query vectors must be non-null")
+                if isinstance(first, _NESTED_VECTOR_ELEMENT_TYPES):
+                    return _convert_nested_sequence(
+                        query_vector, reject_empty=reject_empty
+                    )
+            return _1d_vector_to_arrow(query_vector)
+        if query_vector.ndim == 2:
+            if query_vector.size == 0:
+                raise ValueError("Query vector must not be empty")
+            _reject_unsupported_numpy_dtype(query_vector)
+            query_vector = _unwrap_masked_array(query_vector)
+            if query_vector.dtype == object:
+                contiguous = _numpy_to_float32(query_vector)
+            elif not query_vector.flags.c_contiguous:
+                contiguous = np.ascontiguousarray(query_vector)
+            elif _is_zero_copy_arrow_numpy_dtype(
+                query_vector.dtype
+            ) and _is_writable_numpy(query_vector):
+                contiguous = _snapshot_numpy_array(query_vector)
+            else:
+                contiguous = np.asarray(query_vector)
+            flat = _1d_vector_to_arrow(contiguous.ravel(), _copy_writable=False)
+            return pa.FixedSizeListArray.from_arrays(flat, query_vector.shape[1])
+        raise ValueError("Query vector must be a 1D or 2D array")
+    if isinstance(query_vector, (list, tuple)):
+        if len(query_vector) == 0:
+            if reject_empty:
+                raise ValueError("Query vector must not be empty")
+            return pa.array([], type=pa.float32())
+        first = query_vector[0]
+        if first is None and any(
+            isinstance(v, _NESTED_VECTOR_ELEMENT_TYPES) for v in query_vector[1:]
+        ):
+            raise ValueError("Invalid input, Query vectors must be non-null")
+        if isinstance(first, _NESTED_VECTOR_ELEMENT_TYPES):
+            if isinstance(query_vector, list) and all(
+                isinstance(item, pa.Array)
+                and not isinstance(item, pa.ExtensionArray)
+                and not pa.types.is_nested(item.type)
+                and not _needs_float32_cast(item.type)
+                and (not reject_empty or len(item) > 0)
+                for item in query_vector
+            ):
+                return list(query_vector)
+            return _convert_nested_sequence(query_vector, reject_empty=reject_empty)
+        return _1d_vector_to_arrow(query_vector)
+    return _1d_vector_to_arrow(query_vector)
+
+
+def _arrow_vector_to_json_list(arr: pa.Array) -> List[Any]:
+    if isinstance(arr, pa.ExtensionArray) and isinstance(
+        arr.type, pa.FixedShapeTensorType
+    ):
+        arr = arr.storage
+    dtype = arr.type
+    if pa.types.is_float16(dtype):
+        arr = arr.cast(pa.float32())
+    elif pa.types.is_fixed_size_list(dtype) and pa.types.is_float16(dtype.value_type):
+        arr = arr.cast(pa.list_(pa.float32(), dtype.list_size))
+    elif pa.types.is_list(dtype) and pa.types.is_float16(dtype.value_type):
+        arr = arr.cast(pa.list_(pa.float32()))
+    elif pa.types.is_large_list(dtype) and pa.types.is_float16(dtype.value_type):
+        arr = arr.cast(pa.large_list(pa.float32()))
+    return arr.to_pylist()
+
+
+def _query_vector_to_pylist(vec: Any) -> Any:
+    if isinstance(vec, pa.ChunkedArray):
+        return _arrow_vector_to_json_list(vec.combine_chunks())
+    if isinstance(vec, pa.Array):
+        return _arrow_vector_to_json_list(vec)
+    if isinstance(vec, np.ndarray):
+        if (
+            vec.dtype == object
+            and vec.ndim == 1
+            and len(vec) > 0
+            and isinstance(vec[0], _NESTED_VECTOR_ELEMENT_TYPES)
+        ):
+            return [_query_vector_to_pylist(v) for v in vec]
+        return vec.tolist()
+    if isinstance(vec, (list, tuple)):
+        if vec and isinstance(vec[0], _NESTED_VECTOR_ELEMENT_TYPES):
+            return [_query_vector_to_pylist(v) for v in vec]
+        return list(vec)
+    return vec
+
+
+def _multivector_batch_dim(vectors: Any) -> Optional[int]:
+    if isinstance(vectors, pa.Array) and len(vectors) > 1:
+        dtype = _unwrap_rank1_tensor_type(vectors.type)
+        if pa.types.is_fixed_size_list(dtype):
+            return dtype.list_size
+        if pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
+            first = vectors[0]
+            return len(first) if first.is_valid else None
+        return None
+    if (
+        isinstance(vectors, list)
+        and len(vectors) > 1
+        and isinstance(vectors[0], (list, pa.Array))
+    ):
+        return len(vectors[0])
+    return None
+
+
+def _dispatch_nearest_to(inner: Any, query_vector: Any) -> Any:
+    if query_vector is None:
+        raise ValueError("query_vector can not be None")
+    arrow_vec = _query_vector_to_arrow(query_vector, reject_empty=False)
+    if isinstance(arrow_vec, list):
+        if len(arrow_vec) == 1:
+            return inner.nearest_to(arrow_vec[0])
+        return inner.nearest_to_many(arrow_vec)
+    return inner.nearest_to(arrow_vec)
 
 
 def _uses_single_list_rrf(reranker: Optional[Reranker]) -> bool:
@@ -375,6 +936,24 @@ def _validate_result_scan(query: LanceQueryBuilder | AsyncQueryBase) -> None:
 
 def _query_needs_lance_scanner(builder: Any) -> bool:
     """Whether the query sets options that to_arrow ignores."""
+    builder_dict = getattr(builder, "__dict__", {})
+    if (
+        isinstance(builder, BaseQueryBuilder)
+        and "to_query_object" not in builder_dict
+        and type(builder).to_query_object is _BUILTIN_BASE_TO_QUERY_OBJECT
+    ):
+        builder = builder._inner
+        builder_dict = getattr(builder, "__dict__", {})
+    if "to_query_object" not in builder_dict:
+        method = getattr(type(builder), "to_query_object", None)
+        if method is _BUILTIN_HYBRID_TO_QUERY_OBJECT:
+            return False
+        if method in _BUILTIN_DIRECT_SCANNER_TO_QUERY_OBJECT:
+            return (
+                builder._fragments is not None
+                or builder._fragment_ids is not None
+                or bool(builder._with_row_address)
+            )
     to_query_object = getattr(builder, "to_query_object", None)
     if to_query_object is None:
         return False
@@ -503,6 +1082,12 @@ def _query_request_projection(req: "PyQueryRequest") -> QueryProjection:
     if req.select_source_columns:
         return req.select_source_columns
     return req.select
+
+
+def _inner_query_projection(inner: Any) -> QueryProjection:
+    if hasattr(inner, "_projection"):
+        return inner._projection()
+    return _query_request_projection(inner.to_query_request())
 
 
 def _scanner_kwargs_for_query(
@@ -727,6 +1312,17 @@ def ensure_vector_query(
     if isinstance(sample, float):
         # val is a list of floats
         return val
+
+
+def _validate_query_vector_field(
+    val: Any, handler: pydantic.ValidatorFunctionWrapHandler
+) -> Any:
+    if val is None or isinstance(val, pa.Array):
+        return val
+    if isinstance(val, list) and val and isinstance(val[0], pa.Array):
+        if all(isinstance(item, pa.Array) for item in val):
+            return list(val)
+    return handler(val)
 
 
 class ColumnOrdering(pydantic.BaseModel):
@@ -1128,6 +1724,33 @@ def _validate_wand_factor(wand_factor: Optional[float]) -> Optional[float]:
     return wand_factor
 
 
+def _fts_query_text(query: Union[str, FullTextQuery]) -> str:
+    """Return the text of a full-text query, as passed to rerankers.
+
+    Leaf queries give the same text as the native query (a phrase is quoted).
+    A boolean query has no single text, so the texts of its MUST clauses and
+    then its SHOULD clauses are joined with spaces. MUST_NOT clauses describe
+    what to exclude and are left out.
+    """
+    if isinstance(query, str):
+        return query
+    if isinstance(query, PhraseQuery):
+        return f'"{query.query}"'
+    if isinstance(query, (MatchQuery, MultiMatchQuery, CombinedFieldsQuery)):
+        return query.query
+    if isinstance(query, BoostQuery):
+        return _fts_query_text(query.positive)
+    if isinstance(query, BooleanQuery):
+        texts = [
+            _fts_query_text(clause)
+            for occur in (Occur.MUST, Occur.SHOULD)
+            for clause_occur, clause in query.queries
+            if clause_occur == occur
+        ]
+        return " ".join(text for text in texts if text)
+    raise TypeError(f"Unsupported full-text query type: {type(query).__name__}")
+
+
 class FullTextSearchQuery(pydantic.BaseModel):
     """A LanceDB Full Text Search Query
 
@@ -1284,10 +1907,12 @@ class Query(pydantic.BaseModel):
 
         This will only be set on FTS or hybrid queries.
     fast_search: Optional[bool]
-        Skip a flat search of unindexed data. This will improve
-        search performance but search results will not include unindexed data.
+        ``True`` searches only indexed data. ``False`` includes unindexed rows.
 
-        The default is False
+        With the default ``None``, Embedded includes unindexed rows and
+        Enterprise uses the server's fast search setting. In Python, use
+        ``table.search(query_vector, fast_search=False)`` to include unindexed
+        rows when the Enterprise server defaults to fast search.
     """
 
     # Internal: the sync query layer already prepared blob row ids.
@@ -1302,11 +1927,13 @@ class Query(pydantic.BaseModel):
 
     # vector to search for
     #
-    # Note: today this will be floats on the sync path and pa.Array on the async
-    # path though in the future we should unify this to pa.Array everywhere
+    # Note: public `to_query_object()` returns Python floats on the sync path
+    # and `pa.Array` / `List[pa.Array]` on the async path; internal sync
+    # execution passes `pa.Array` / `List[pa.Array]` directly (zero-copy for
+    # Arrow and read-only NumPy inputs; snapshotted once for writable NumPy).
     vector: Annotated[
-        Optional[Union[List[float], List[List[float]], pa.Array, List[pa.Array]]],
-        ensure_vector_query,
+        Optional[Union[pa.Array, List[float], List[List[float]], List[pa.Array]]],
+        pydantic.WrapValidator(_validate_query_vector_field),
     ] = None
 
     # sql filter or type-safe Expr to refine the query with
@@ -1415,8 +2042,7 @@ class Query(pydantic.BaseModel):
         query.filter = req.filter
         query.full_text_query = req.full_text_search
         query.columns = req.select
-        # Keep the unset value for this opt-in flag, as in the sync builders.
-        query.fast_search = req.fast_search or None
+        query.fast_search = req.fast_search
         query.with_row_id = req.with_row_id
         # use_rte is a genuine tri-state (None / True / False); preserve it as-is
         # so a round-tripped query keeps an explicit False.
@@ -1446,6 +2072,17 @@ class Query(pydantic.BaseModel):
                 wand_factor=getattr(req, "wand_factor", None),
             )
         return query
+
+    @pydantic.field_serializer("vector", when_used="json-unless-none")
+    def _serialize_vector_json(
+        self,
+        value: Union[pa.Array, List[pa.Array], List[float], List[List[float]]],
+    ) -> List[Any]:
+        if isinstance(value, pa.Array):
+            return _arrow_vector_to_json_list(value)
+        if value and isinstance(value[0], pa.Array):
+            return [_arrow_vector_to_json_list(v) for v in value]
+        return value
 
     # This tells pydantic to allow custom types (needed for the `vector` query since
     # pa.Array wouldn't be allowed otherwise)
@@ -1511,11 +2148,18 @@ class LanceQueryBuilder(ABC):
         if query_type == "hybrid":
             # hybrid fts and vector query
             return LanceHybridQueryBuilder(
-                table, query, vector_column_name, fts_columns=fts_columns
+                table,
+                query,
+                vector_column_name,
+                fts_columns=fts_columns,
+                fast_search=fast_search,
             )
 
         if query is None:
-            return LanceEmptyQueryBuilder(table)
+            builder = LanceEmptyQueryBuilder(table)
+            if fast_search is not None and _is_remote_query_table(table):
+                builder._fast_search = fast_search
+            return builder
 
         # remember the string query for reranking purpose
         str_query = query if isinstance(query, str) else None
@@ -1531,7 +2175,11 @@ class LanceQueryBuilder(ABC):
 
         if query_type == "hybrid":
             return LanceHybridQueryBuilder(
-                table, query, vector_column_name, fts_columns=fts_columns
+                table,
+                query,
+                vector_column_name,
+                fts_columns=fts_columns,
+                fast_search=fast_search,
             )
 
         if isinstance(query, (str, FullTextQuery)):
@@ -1544,17 +2192,13 @@ class LanceQueryBuilder(ABC):
                 fast_search=fast_search,
             ).operator(operator)
 
-        if isinstance(query, (list, tuple)):
-            query = np.array(query, dtype=np.float32)
-        elif isinstance(query, np.ndarray):
-            query = query.astype(np.float32)
-        elif isinstance(query, (pa.Array, pa.ChunkedArray)):
-            query = np.array(query.to_pylist(), dtype=np.float32)
+        if isinstance(query, _SYNC_VECTOR_QUERY_TYPES):
+            query = _query_vector_to_arrow(query, reject_empty=True)
         else:
             raise TypeError(f"Unsupported query type: {type(query)}")
 
         return LanceVectorQueryBuilder(
-            table, query, vector_column_name, str_query, fast_search
+            table, query, vector_column_name, str_query, fast_search, _normalized=True
         )
 
     @classmethod
@@ -1573,13 +2217,14 @@ class LanceQueryBuilder(ABC):
         elif query_type == "auto":
             if isinstance(query, _SYNC_VECTOR_QUERY_TYPES):
                 return query, "vector"
-            else:
-                conf = table.embedding_functions.get(vector_column_name)
+            if vector_column_name is not None:
+                conf = _embedding_for_column(
+                    table.embedding_functions, vector_column_name
+                )
                 if conf is not None:
                     query = conf.function.compute_query_embeddings_with_retry(query)[0]
                     return query, "vector"
-                else:
-                    return query, "fts"
+            return query, "fts"
         else:
             raise ValueError(
                 f"Invalid query_type, must be 'vector', 'fts', or 'auto': {query_type}"
@@ -1589,7 +2234,7 @@ class LanceQueryBuilder(ABC):
     def _query_to_vector(cls, table, query, vector_column_name):
         if isinstance(query, _SYNC_VECTOR_QUERY_TYPES):
             return query
-        conf = table.embedding_functions.get(vector_column_name)
+        conf = _embedding_for_column(table.embedding_functions, vector_column_name)
         if conf is not None:
             return conf.function.compute_query_embeddings_with_retry(query)[0]
         else:
@@ -1749,7 +2394,7 @@ class LanceQueryBuilder(ABC):
                 return QueryResult(self.to_arrow().to_reader())
             return QueryResult(self.to_batches())
 
-        request = self.to_query_object()
+        request = self._execution_query_object()
         if isinstance(
             self._table, LanceTable
         ) and self._table._uses_python_query_pushdown(request):
@@ -2109,7 +2754,7 @@ class LanceQueryBuilder(ABC):
         schema: Optional[pa.Schema] = None,
     ) -> Query:
         self._ensure_fragment_constraints_supported("this query")
-        query = self.to_query_object()
+        query = self._execution_query_object()
         if schema is None:
             schema = self._row_id_schema()
         if self._scan_needs_row_id(schema) or blob_sources:
@@ -2438,7 +3083,9 @@ class LanceQueryBuilder(ABC):
         plan : str
         """  # noqa: E501
         self._ensure_fragment_constraints_supported("explain_plan()")
-        return self._table._explain_plan(self.to_query_object(), verbose=verbose)
+        return self._table._explain_plan(
+            self._execution_query_object(), verbose=verbose
+        )
 
     def order_by(self, ordering: _OrderingInput = None) -> Self:
         """
@@ -2529,7 +3176,7 @@ class LanceQueryBuilder(ABC):
         """
         self._ensure_fragment_constraints_supported("analyze_plan()")
         return self._table._analyze_plan(
-            self.to_query_object(), distributed_metrics=distributed_metrics
+            self._execution_query_object(), distributed_metrics=distributed_metrics
         )
 
     def vector(self, vector: Union[VEC, Tuple]) -> Self:
@@ -2587,7 +3234,7 @@ class LanceQueryBuilder(ABC):
         _schema: Optional[pa.Schema] = None,
         **kwargs,
     ) -> Optional["pd.DataFrame"]:
-        query = self.to_query_object()
+        query = self._execution_query_object()
         if not _query_is_plain_scan(query):
             return None
         schema = self._table.schema if _schema is None else _schema
@@ -2652,6 +3299,10 @@ class LanceQueryBuilder(ABC):
         """
         raise NotImplementedError
 
+    def _execution_query_object(self) -> Query:
+        """Return the Query used for internal execution."""
+        return self.to_query_object()
+
 
 class _RankedResultOrder:
     _ordered_results: bool = True
@@ -2693,14 +3344,21 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
     def __init__(
         self,
         table: "Table",
-        query: Union[np.ndarray, list, "PIL.Image.Image"],
+        query: Union[
+            np.ndarray, list, tuple, pa.Array, pa.ChunkedArray, "PIL.Image.Image"
+        ],
         vector_column: str,
         str_query: Optional[str] = None,
         fast_search: bool = None,
+        *,
+        _normalized: bool = False,
     ):
-        _validate_query_vector(query)
+        if not _normalized:
+            _validate_query_vector(query)
+            query = _snapshot_lazy_vector(query, _snapshot_top_level_external=True)
         super().__init__(table)
         self._query = query
+        self._query_normalized = _normalized
         self._distance_type = None
         self._nprobes = None
         self._minimum_nprobes = None
@@ -2960,7 +3618,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
 
         This does not execute the query.
         """
-        return self._table._output_schema(self.to_query_object())
+        return self._table._output_schema(self._execution_query_object())
 
     def to_arrow(
         self,
@@ -3029,33 +3687,40 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             schema=schema,
         )
 
+    def _can_fetch_plain_legacy_blobs(self, blob_mode: BlobMode) -> bool:
+        return False
+
+    def _plain_scan_to_pandas(
+        self,
+        blob_mode: BlobMode,
+        flatten: Optional[Union[int, bool]] = None,
+        *,
+        _schema: Optional[pa.Schema] = None,
+        **kwargs,
+    ) -> Optional["pd.DataFrame"]:
+        return None
+
     def _query_for_scan(
         self,
         blob_sources: Optional[dict[str, str]] = None,
         schema: Optional[pa.Schema] = None,
     ) -> Query:
         query = super()._query_for_scan(blob_sources, schema)
-        vectors = query.vector
-        if (
-            _uses_single_list_rrf(self._reranker)
-            and vectors
-            and len(vectors) > 1
-            and isinstance(vectors[0], list)
-        ):
-            if schema is None:
-                schema = self._table.schema
-            _check_rrf_multivector_column(schema, query.vector_column, len(vectors[0]))
+        if _uses_single_list_rrf(self._reranker):
+            dimension = _multivector_batch_dim(query.vector)
+            if dimension is not None:
+                if schema is None:
+                    schema = self._table.schema
+                _check_rrf_multivector_column(schema, query.vector_column, dimension)
         return query
 
-    def to_query_object(self) -> Query:
-        """
-        Build a Query object
+    def _uses_builtin_to_query_object(self) -> bool:
+        return (
+            "to_query_object" not in self.__dict__
+            and type(self).to_query_object is _BUILTIN_VECTOR_TO_QUERY_OBJECT
+        )
 
-        This can be used to serialize a query
-        """
-        vector = self._query if isinstance(self._query, list) else self._query.tolist()
-        if isinstance(vector[0], np.ndarray):
-            vector = [v.tolist() for v in vector]
+    def _build_query(self, vector: Any) -> Query:
         query = Query(
             vector=vector,
             filter=self._where,
@@ -3090,6 +3755,24 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         if self._force_local_namespace:
             query._force_local_namespace = True
         return query
+
+    def to_query_object(self) -> Query:
+        """
+        Build a Query object
+
+        This can be used to serialize a query
+        """
+        return self._build_query(_query_vector_to_pylist(self._query))
+
+    def _execution_query_object(self) -> Query:
+        if not self._uses_builtin_to_query_object():
+            return self.to_query_object()
+        vector = (
+            self._query
+            if self._query_normalized
+            else _query_vector_to_arrow(self._query, reject_empty=True)
+        )
+        return self._build_query(vector)
 
     def _to_batches_prepared(
         self,
@@ -3441,7 +4124,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             results = self._execute_query_prepared(query, timeout=timeout).read_all()
         if self._reranker is not None:
             source = results
-            results = self._reranker.rerank_fts(self._query, results)
+            results = self._reranker.rerank_fts(_fts_query_text(self._query), results)
             check_reranker_result(results)
             results = _merge_query_snapshot(results, source)
         return self._finalize_blob_query_table(
@@ -3481,6 +4164,8 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
 
 
 class LanceEmptyQueryBuilder(LanceQueryBuilder):
+    _fast_search: Optional[bool] = None
+
     def limit(self, limit: Union[int, None]) -> Self:
         """Set the maximum rows for a plain scan. Zero returns no rows.
 
@@ -3600,6 +4285,7 @@ class LanceEmptyQueryBuilder(LanceQueryBuilder):
             offset=self._offset,
             order_by=self._order_by,
             scan_in_order=self._scan_in_order,
+            fast_search=self._fast_search,
         )
 
     def output_schema(self) -> pa.Schema:
@@ -3657,11 +4343,13 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         query: Optional[Union[str, FullTextQuery]] = None,
         vector_column: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: bool = None,
     ):
         super().__init__(table)
         self._query = query
         self._vector_column = vector_column
         self._fts_columns = fts_columns
+        self._fast_search = fast_search
         self._norm = None
         self._reranker = None
         self._nprobes = None
@@ -3715,12 +4403,9 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         vector_query = vector if vector is not None else query
         # Accept the same containers as the vector search path, which
         # normalizes them in `LanceQueryBuilder.create`.
-        if isinstance(vector_query, (list, tuple)):
-            vector_query = np.array(vector_query, dtype=np.float32)
-        elif isinstance(vector_query, np.ndarray):
-            vector_query = vector_query.astype(np.float32)
-        elif isinstance(vector_query, (pa.Array, pa.ChunkedArray)):
-            vector_query = np.array(vector_query.to_pylist(), dtype=np.float32)
+        if isinstance(vector_query, _SYNC_VECTOR_QUERY_TYPES):
+            _validate_query_vector(vector_query)
+            vector_query = _query_vector_to_arrow(vector_query, reject_empty=True)
         elif not isinstance(vector_query, str):
             raise ValueError("Vector query must be either a string or a vector")
 
@@ -3835,7 +4520,9 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             self._table._ensure_no_legacy_fts_index()
             async_table = self._table._table
             fts = async_table._sync_query_to_async(fts_query.to_query_object())
-            vec = async_table._sync_query_to_async(vector_query.to_query_object())
+            vec = async_table._sync_query_to_async(
+                vector_query._execution_query_object()
+            )
             fts_results, vector_results = LOOP.run(
                 _execute_hybrid_subquery_legs(fts, vec, timeout, schema=schema)
             )
@@ -3858,7 +4545,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             fts_results=fts_results,
             vector_results=vector_results,
             norm=self._norm,
-            fts_query=self._fts_query._query,
+            fts_query=_fts_query_text(self._fts_query._query),
             reranker=self._reranker,
             limit=self._limit or DEFAULT_HYBRID_LIMIT,
             with_row_ids=True,
@@ -4315,14 +5002,17 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         Parameters
         ----------
         vector: list, tuple, np.ndarray, pa.Array, or pa.ChunkedArray
-            The vector to search for.
+            The vector to search for. Writable NumPy inputs are snapshotted
+            when set; PyArrow arrays and read-only NumPy arrays share backing
+            buffers zero-copy and must remain unchanged while the builder is in
+            use.
 
         Returns
         -------
         LanceHybridQueryBuilder
             The LanceHybridQueryBuilder object.
         """
-        self._vector = vector
+        self._vector = _snapshot_lazy_vector(vector)
         return self
 
     def text(self, text: str | FullTextQuery) -> LanceHybridQueryBuilder:
@@ -4345,6 +5035,20 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             The LanceHybridQueryBuilder object.
         """
         self._bypass_vector_index = True
+        return self
+
+    def fast_search(self) -> LanceHybridQueryBuilder:
+        """
+        Skip a flat search of unindexed data in both the vector and the full
+        text search. This will improve search performance but search results
+        will not include unindexed data.
+
+        Returns
+        -------
+        LanceHybridQueryBuilder
+            The LanceHybridQueryBuilder object.
+        """
+        self._fast_search = True
         return self
 
     def explain_plan(self, verbose: Optional[bool] = False) -> str:
@@ -4379,7 +5083,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
 
         reranker_label = str(self._reranker) if self._reranker else "No reranker"
         vector_plan = self._table._explain_plan(
-            self._vector_query.to_query_object(), verbose=verbose
+            self._vector_query._execution_query_object(), verbose=verbose
         )
         fts_plan = self._table._explain_plan(
             self._fts_query.to_query_object(), verbose=verbose
@@ -4409,7 +5113,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         results = ["Vector Search Plan:"]
         results.append(
             self._table._analyze_plan(
-                self._vector_query.to_query_object(),
+                self._vector_query._execution_query_object(),
                 distributed_metrics=distributed_metrics,
             )
         )
@@ -4432,14 +5136,22 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         vector_query, fts_query = self._validate_query(
             self._query, self._vector, self._text
         )
+        already_normalized = not isinstance(vector_query, str)
         self._fts_query = LanceFtsQueryBuilder(
-            self._table, fts_query, fts_columns=self._fts_columns
+            self._table,
+            fts_query,
+            fts_columns=self._fts_columns,
+            fast_search=self._fast_search,
         )
         vector_query = self._query_to_vector(
             self._table, vector_query, self._vector_column
         )
         self._vector_query = LanceVectorQueryBuilder(
-            self._table, vector_query, self._vector_column
+            self._table,
+            vector_query,
+            self._vector_column,
+            fast_search=self._fast_search,
+            _normalized=already_normalized,
         )
 
         # Apply common configurations
@@ -4610,8 +5322,7 @@ class AsyncQueryBase(object):
             self._blob_paths = ()
             return
 
-        req = self._inner.to_query_request()
-        projection = _query_request_projection(req)
+        projection = _inner_query_projection(self._inner)
         self._blob_auto_row_id = blob_auto_row_id_for_scan(
             schema,
             projection,
@@ -4636,8 +5347,7 @@ class AsyncQueryBase(object):
             self._blob_paths = ()
             return
 
-        req = self._inner.to_query_request()
-        projection = _query_request_projection(req)
+        projection = _inner_query_projection(self._inner)
         self._blob_auto_row_id = blob_auto_row_id_for_scan(
             schema,
             projection,
@@ -4649,20 +5359,33 @@ class AsyncQueryBase(object):
         self._blob_paths = tuple(blob_v2_projection_sources(schema, projection).keys())
         self._inner.with_row_id()
 
+    def _needs_lance_scanner(self) -> bool:
+        if (
+            "to_query_object" not in self.__dict__
+            and type(self).to_query_object is _BUILTIN_ASYNC_TO_QUERY_OBJECT
+        ):
+            return (
+                self._fragments is not None
+                or self._fragment_ids is not None
+                or bool(self._with_row_address)
+            )
+        return _query_needs_lance_scanner(self)
+
     async def _can_fetch_plain_legacy_blobs(self, blob_mode: BlobMode) -> bool:
-        if blob_mode != "bytes" or self._table is None:
+        if (
+            blob_mode != "bytes"
+            or self._table is None
+            or getattr(self, "_reranker", None) is not None
+            or self._needs_lance_scanner()
+            or not self._table._inner._is_native()
+            or not _supports_blob_fetch(self._table, self._table._pushdown_operations)
+        ):
             return False
         try:
             query = self.to_query_object()
         except NotImplementedError:
             return False
-        return (
-            _query_is_plain_blob_scan(query)
-            and getattr(self, "_reranker", None) is None
-            and not _query_needs_lance_scanner(self)
-            and self._table._inner._is_native()
-            and _supports_blob_fetch(self._table, self._table._pushdown_operations)
-        )
+        return _query_is_plain_blob_scan(query)
 
     def select(self, columns: Union[List[str], dict[str, str]]) -> Self:
         """
@@ -4840,17 +5563,28 @@ class AsyncQueryBase(object):
         blob_sources: dict[str, str],
         schema: Optional[pa.Schema] = None,
     ) -> AsyncRecordBatchReader:
-        reader = await self._execute_batches(
-            max_batch_length=max_batch_length,
-            timeout=timeout,
-            blob_sources=blob_sources,
-            schema=schema,
-        )
+        if blob_mode == "descriptions":
+            reader = await self._execute_batches(
+                max_batch_length=max_batch_length,
+                timeout=timeout,
+                blob_sources={},
+                schema=schema,
+                prepare_blob_row_id=False,
+            )
+        else:
+            reader = await self._execute_batches(
+                max_batch_length=max_batch_length,
+                timeout=timeout,
+                blob_sources=blob_sources if blob_mode == "bytes" else {},
+                schema=schema,
+            )
         if blob_mode == "lazy":
             return reader
 
         async def convert(tbl: pa.Table) -> pa.Table:
-            if not (blob_mode == "bytes" and blob_sources):
+            if blob_mode != "descriptions" and not (
+                blob_mode == "bytes" and blob_sources
+            ):
                 tbl = self._finalize_blob_query_table(tbl)
             tbl = await self._apply_arrow_blob_mode(tbl, blob_mode, blob_sources)
             if not self._user_requested_row_id() and "_rowid" in tbl.column_names:
@@ -4901,6 +5635,7 @@ class AsyncQueryBase(object):
         timeout: Optional[timedelta] = None,
         blob_sources: Optional[dict[str, str]] = None,
         schema: Optional[pa.Schema] = None,
+        prepare_blob_row_id: bool = True,
     ) -> AsyncRecordBatchReader:
         self._ensure_fragment_constraints_supported("to_batches()")
         if (
@@ -4920,7 +5655,7 @@ class AsyncQueryBase(object):
                 timeout=timeout,
                 schema=schema,
             )
-        if not self._blob_row_id_prepared:
+        if prepare_blob_row_id and not self._blob_row_id_prepared:
             await self._maybe_add_blob_row_id(schema=schema)
         return AsyncRecordBatchReader(
             await self._inner.execute(
@@ -4965,7 +5700,7 @@ class AsyncQueryBase(object):
             schema = await self._table.schema()
         if not schema_has_blob_field(schema):
             return {}
-        projection = _query_request_projection(self._inner.to_query_request())
+        projection = _inner_query_projection(self._inner)
         blob_sources = blob_projection_sources(
             schema,
             projection,
@@ -5224,7 +5959,7 @@ class AsyncQueryBase(object):
                 )
                 if df is not None:
                     return df
-            if _query_needs_lance_scanner(self):
+            if self._needs_lance_scanner():
                 raise _unsupported_blob_pandas_error(
                     "this query shape cannot use Lance native pandas conversion"
                 )
@@ -5320,7 +6055,7 @@ class AsyncQueryBase(object):
             get_uri_scheme(await self._table.uri()) == "memory"
         ):
             return None
-        if not _query_needs_lance_scanner(self) and (
+        if not self._needs_lance_scanner() and (
             (blob_mode == "bytes" and blob_sources)
             or (
                 blob_mode == "descriptions"
@@ -5463,6 +6198,7 @@ class AsyncQueryBase(object):
 
 _BUILTIN_ASYNC_TO_ARROW = AsyncQueryBase.to_arrow
 _BUILTIN_ASYNC_TO_BATCHES = AsyncQueryBase.to_batches
+_BUILTIN_ASYNC_TO_QUERY_OBJECT = AsyncQueryBase.to_query_object
 
 
 class AsyncStandardQuery(AsyncQueryBase):
@@ -5710,21 +6446,8 @@ class AsyncQuery(AsyncStandardQuery):
         return self
 
     @classmethod
-    def _query_vec_to_array(self, vec: Union[VEC, Tuple]):
-        if isinstance(vec, list):
-            return pa.array(vec)
-        if isinstance(vec, np.ndarray):
-            return pa.array(vec)
-        if isinstance(vec, pa.Array):
-            return vec
-        if isinstance(vec, pa.ChunkedArray):
-            return vec.combine_chunks()
-        if isinstance(vec, tuple):
-            return pa.array(vec)
-        # We've checked everything we formally support in our typings
-        # but, as a fallback, let pyarrow try and convert it anyway.
-        # This can allow for some more exotic things like iterables
-        return pa.array(vec)
+    def _query_vec_to_array(cls, vec: Union[VEC, Tuple]):
+        return _1d_vector_to_arrow(vec)
 
     def nearest_to(
         self,
@@ -5742,6 +6465,10 @@ class AsyncQuery(AsyncStandardQuery):
         By default, there is no embedding model, and the input should be
         something that can be converted to a pyarrow array of floats.  This
         includes lists, numpy arrays, and tuples.
+
+        Writable NumPy inputs are snapshotted when passed; PyArrow arrays and
+        read-only NumPy arrays share backing buffers zero-copy and must remain
+        unchanged while the builder is in use.
 
         If there is only one vector column (a column whose data type is a
         fixed size list of floats) then the column does not need to be specified.
@@ -5779,31 +6506,12 @@ class AsyncQuery(AsyncStandardQuery):
         an additional column `query_index` will be added to the results. This column
         will contain the index of the query vector that the result is nearest to.
         """
-        if query_vector is None:
-            raise ValueError("query_vector can not be None")
-
-        if (
-            isinstance(query_vector, (list, np.ndarray, pa.Array))
-            and len(query_vector) > 0
-            and isinstance(query_vector[0], (list, np.ndarray, pa.Array))
-        ):
-            # multiple have been passed
-            query_vectors = [AsyncQuery._query_vec_to_array(v) for v in query_vector]
-            new_self = self._inner.nearest_to(query_vectors[0])
-            for v in query_vectors[1:]:
-                new_self.add_query_vector(v)
-            return self._inherit_fragment_constraints(
-                AsyncVectorQuery(new_self, self._table)
+        return self._inherit_fragment_constraints(
+            AsyncVectorQuery(
+                _dispatch_nearest_to(self._inner, query_vector),
+                self._table,
             )
-        else:
-            return self._inherit_fragment_constraints(
-                AsyncVectorQuery(
-                    self._inner.nearest_to(
-                        AsyncQuery._query_vec_to_array(query_vector)
-                    ),
-                    self._table,
-                )
-            )
+        )
 
     def nearest_to_text(
         self,
@@ -5927,6 +6635,14 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
     def get_wand_factor(self) -> Optional[float]:
         return self._inner.get_wand_factor()
 
+    def _reranker_query_text(self) -> str:
+        # get_query() is empty for a boolean query, so derive the reranker text
+        # directly in Rust without cloning the full request or constructing
+        # Python FullTextQuery dataclasses.
+        if hasattr(self._inner, "_reranker_query_text"):
+            return self._inner._reranker_query_text()
+        return _fts_query_text(self._inner.to_query_request().full_text_search)
+
     def rerank(
         self,
         reranker: Reranker = RRFReranker(),
@@ -5957,6 +6673,10 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
         By default, there is no embedding model, and the input should be
         something that can be converted to a pyarrow array of floats.  This
         includes lists, numpy arrays, and tuples.
+
+        Writable NumPy inputs are snapshotted when passed; PyArrow arrays and
+        read-only NumPy arrays share backing buffers zero-copy and must remain
+        unchanged while the builder is in use.
 
         If there is only one vector column (a column whose data type is a
         fixed size list of floats) then the column does not need to be specified.
@@ -5991,31 +6711,12 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
         will be added to the results.  This column will contain the index of the
         query vector that the result is nearest to.
         """
-        if query_vector is None:
-            raise ValueError("query_vector can not be None")
-
-        if (
-            isinstance(query_vector, list)
-            and len(query_vector) > 0
-            and not isinstance(query_vector[0], (float, int))
-        ):
-            # multiple have been passed
-            query_vectors = [AsyncQuery._query_vec_to_array(v) for v in query_vector]
-            new_self = self._inner.nearest_to(query_vectors[0])
-            for v in query_vectors[1:]:
-                new_self.add_query_vector(v)
-            return self._inherit_fragment_constraints(
-                AsyncHybridQuery(new_self, self._table)
+        return self._inherit_fragment_constraints(
+            AsyncHybridQuery(
+                _dispatch_nearest_to(self._inner, query_vector),
+                self._table,
             )
-        else:
-            return self._inherit_fragment_constraints(
-                AsyncHybridQuery(
-                    self._inner.nearest_to(
-                        AsyncQuery._query_vec_to_array(query_vector)
-                    ),
-                    self._table,
-                )
-            )
+        )
 
     async def _execute_eager(
         self,
@@ -6030,7 +6731,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
             raise
         if self._reranker:
             source = results
-            results = self._reranker.rerank_fts(self.get_query(), results)
+            results = self._reranker.rerank_fts(self._reranker_query_text(), results)
             results = _merge_query_snapshot(results, source)
         return results
 
@@ -6046,7 +6747,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
             raise
         if self._reranker:
             source = results
-            results = self._reranker.rerank_fts(self.get_query(), results)
+            results = self._reranker.rerank_fts(self._reranker_query_text(), results)
             results = _merge_query_snapshot(results, source)
         return results
 
@@ -6057,6 +6758,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
         timeout: Optional[timedelta] = None,
         blob_sources: Optional[dict[str, str]] = None,
         schema: Optional[pa.Schema] = None,
+        prepare_blob_row_id: bool = True,
     ) -> AsyncRecordBatchReader:
         try:
             reader = await super()._execute_batches(
@@ -6064,6 +6766,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
                 timeout=timeout,
                 blob_sources=blob_sources,
                 schema=schema,
+                prepare_blob_row_id=prepare_blob_row_id,
             )
             results = pa.Table.from_batches(await reader.read_all(), reader.schema)
         except Exception as error:
@@ -6071,9 +6774,22 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
             raise
         if self._reranker:
             source = results
-            results = self._reranker.rerank_fts(self.get_query(), results)
+            results = self._reranker.rerank_fts(self._reranker_query_text(), results)
             results = _merge_query_snapshot(results, source)
         return AsyncRecordBatchReader(results, max_batch_length=max_batch_length)
+
+    async def _can_fetch_plain_legacy_blobs(self, blob_mode: BlobMode) -> bool:
+        return False
+
+    async def _plain_scan_to_pandas(
+        self,
+        blob_mode: BlobMode,
+        flatten: Optional[Union[int, bool]] = None,
+        *,
+        _schema: Optional[pa.Schema] = None,
+        **kwargs,
+    ) -> Optional["pd.DataFrame"]:
+        return None
 
 
 class AsyncVectorQueryBase:
@@ -6423,10 +7139,25 @@ class AsyncVectorQuery(
 
     def _rrf_multivector_input(self) -> Optional[tuple[Optional[str], int]]:
         if _uses_single_list_rrf(self._reranker):
+            if hasattr(self._inner, "_multivector_meta"):
+                return self._inner._multivector_meta()
             request = self._inner.to_query_request()
             vectors = request.query_vector
             if vectors and len(vectors) > 1:
                 return request.column, len(vectors[0])
+        return None
+
+    async def _can_fetch_plain_legacy_blobs(self, blob_mode: BlobMode) -> bool:
+        return False
+
+    async def _plain_scan_to_pandas(
+        self,
+        blob_mode: BlobMode,
+        flatten: Optional[Union[int, bool]] = None,
+        *,
+        _schema: Optional[pa.Schema] = None,
+        **kwargs,
+    ) -> Optional["pd.DataFrame"]:
         return None
 
     async def _check_rrf_vector_query(self, schema: Optional[pa.Schema] = None) -> None:
@@ -6478,6 +7209,7 @@ class AsyncVectorQuery(
         timeout: Optional[timedelta] = None,
         blob_sources: Optional[dict[str, str]] = None,
         schema: Optional[pa.Schema] = None,
+        prepare_blob_row_id: bool = True,
     ) -> AsyncRecordBatchReader:
         await self._check_rrf_vector_query(schema=schema)
         reader = await super()._execute_batches(
@@ -6485,6 +7217,7 @@ class AsyncVectorQuery(
             timeout=timeout,
             blob_sources=blob_sources,
             schema=schema,
+            prepare_blob_row_id=prepare_blob_row_id,
         )
         if self._reranker is None:
             return reader
@@ -6598,6 +7331,19 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
     def get_wand_factor(self) -> Optional[float]:
         return self._inner.get_wand_factor()
 
+    async def _can_fetch_plain_legacy_blobs(self, blob_mode: BlobMode) -> bool:
+        return False
+
+    async def _plain_scan_to_pandas(
+        self,
+        blob_mode: BlobMode,
+        flatten: Optional[Union[int, bool]] = None,
+        *,
+        _schema: Optional[pa.Schema] = None,
+        **kwargs,
+    ) -> Optional["pd.DataFrame"]:
+        return None
+
     def _reject_explicit_zero_limit(self) -> None:
         """Reject an explicit zero limit before any work runs for this query.
 
@@ -6607,9 +7353,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         can sit on either sub-query (see `_create_child_queries`), so look
         at both.
         """
-        fts_req = self._inner.to_fts_query().to_query_request()
-        vec_req = self._inner.to_vector_query().to_query_request()
-        limit = fts_req.limit if fts_req.limit is not None else vec_req.limit
+        limit, _ = self._inner._limit_offset()
         if limit is None:
             limit = DEFAULT_HYBRID_LIMIT
         if limit == 0:
@@ -6662,30 +7406,26 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         if self.get_wand_factor() is not None and self.get_wand_factor() != 1.0:
             vec_query._force_local_namespace_execution()
 
-        fts_req = fts_query._inner.to_query_request()
-        vec_req = vec_query._inner.to_query_request()
-
         # Only one of the two sub-queries carries the limit when it was never
         # set explicitly: nearest_to()/nearest_to_text() build the sibling query
         # from scratch, and that is where the default gets filled in. Which one
         # that is depends on the order the hybrid query was built in, so look at
         # both rather than at a single side.
-        limit = fts_req.limit if fts_req.limit is not None else vec_req.limit
+        limit, offset = self._inner._limit_offset()
         if limit is None:
             limit = DEFAULT_HYBRID_LIMIT
-        offset = fts_req.offset or vec_req.offset or 0
 
         # WAL-PK-FUSION: without the fallback, keep only the two `with_row_id`
         # calls.
         self._pk_fusion = None
         if self._table is not None and _wal_hybrid.pk_fusion_learned(
-            self._table, fts_req.use_rte
+            self._table, self._inner._use_rte()
         ):
             if schema is None:
                 schema = await self._table.schema()
             self._pk_fusion = _wal_hybrid.PkFusion.for_query(
                 schema,
-                _query_request_projection(fts_req),
+                _inner_query_projection(self._inner),
                 caller_requested_row_id=self._user_requested_row_id(),
             )
         if self._pk_fusion is None:
@@ -6693,10 +7433,10 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
             vec_query.with_row_id()
         else:
             # Ask for the key columns instead, and never for `_rowid`.
-            # `select` carries the whole projection; `select_source_columns`
-            # keeps only plain column references, so rebuilding from it would
-            # drop computed ones.
-            columns = self._pk_fusion.inject(fts_req.select)
+            # `_select()` carries the whole projection; `_projection()` keeps
+            # only plain column references, so rebuilding from it would drop
+            # computed ones.
+            columns = self._pk_fusion.inject(self._inner._select())
             if self._pk_fusion.injected:
                 fts_query.select(columns)
                 vec_query.select(columns)
@@ -6733,7 +7473,9 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         timeout: Optional[timedelta] = None,
         blob_sources: Optional[dict[str, str]] = None,
         schema: Optional[pa.Schema] = None,
+        prepare_blob_row_id: bool = True,
     ) -> AsyncRecordBatchReader:
+        del prepare_blob_row_id
         # WAL-PK-FUSION: without the fallback, this body is `_run_hybrid`'s.
         return await _wal_hybrid.with_pk_fallback_async(
             lambda: self._run_hybrid(
@@ -6771,14 +7513,13 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
                 "k must be positive: a hybrid query needs limit(1) or more"
             )
 
-        req = fts_query._inner.to_query_request()
         blob_auto_row_id = bool(blob_sources)
         blob_paths: tuple[str, ...] = ()
         if self._table is not None:
             if schema is None:
                 schema = await self._table.schema()
             if schema_has_blob_field(schema):
-                projection = _query_request_projection(req)
+                projection = _inner_query_projection(fts_query._inner)
                 blob_auto_row_id = blob_auto_row_id or blob_auto_row_id_for_scan(
                     schema, projection, with_row_id=self._with_row_id
                 )
@@ -6788,8 +7529,13 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
                     )
         self._blob_auto_row_id = blob_auto_row_id
         self._blob_paths = blob_paths
+        # `_run_hybrid` has resolved blob row-id requirements for all blob modes
+        # (and `PkFusion.for_query` rejects projected blobs on RTE tables), so
+        # child legs do not need to re-probe blob state.
+        fts_query._blob_row_id_prepared = True
+        vec_query._blob_row_id_prepared = True
 
-        if isinstance(req.filter, str) and _uses_sql_subquery_filter(req.filter):
+        if fts_query._inner._has_sql_subquery_filter():
             fts_results, vector_results = await _execute_hybrid_subquery_legs(
                 fts_query, vec_query, timeout, schema=schema
             )
@@ -6807,7 +7553,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
             fts_results=fts_results,
             vector_results=vector_results,
             norm=self._norm,
-            fts_query=fts_query.get_query(),
+            fts_query=fts_query._reranker_query_text(),
             reranker=self._reranker,
             limit=limit,
             with_row_ids=True,
@@ -6923,6 +7669,9 @@ class AsyncTakeQuery(AsyncQueryBase):
         """
         self._inner.use_rte(enable)
         return self
+
+    async def _can_fetch_plain_legacy_blobs(self, blob_mode: BlobMode) -> bool:
+        return False
 
     async def _plain_scan_to_pandas(
         self,
@@ -7265,6 +8014,19 @@ class BaseQueryBuilder(object):
         plan : str
         """
         return LOOP.run(self._inner.analyze_plan(distributed_metrics))
+
+
+_BUILTIN_VECTOR_TO_QUERY_OBJECT = LanceVectorQueryBuilder.to_query_object
+_BUILTIN_HYBRID_TO_QUERY_OBJECT = LanceHybridQueryBuilder.to_query_object
+_BUILTIN_BASE_TO_QUERY_OBJECT = BaseQueryBuilder.to_query_object
+_BUILTIN_DIRECT_SCANNER_TO_QUERY_OBJECT = frozenset(
+    {
+        LanceVectorQueryBuilder.to_query_object,
+        LanceEmptyQueryBuilder.to_query_object,
+        LanceFtsQueryBuilder.to_query_object,
+        AsyncQueryBase.to_query_object,
+    }
+)
 
 
 class LanceTakeQueryBuilder(BaseQueryBuilder):

@@ -15,7 +15,7 @@ MOCK
 chmod +x "$work/bin/mvn"
 export PATH="$work/bin:$PATH"
 
-git ls-files -z .bumpversion.toml ci/bump_version.sh ci/semver_sort.py \
+git ls-files -z Cargo.toml .bumpversion.toml ci/bump_version.sh ci/semver_sort.py \
     nodejs/package.json 'nodejs/npm/*/package.json' nodejs/Cargo.toml \
     rust/lancedb/Cargo.toml rust/lancedb/cli/Cargo.toml python/Cargo.toml \
     docs/src/java/java.md java/pom.xml java/lancedb-core/pom.xml |
@@ -61,12 +61,15 @@ check_java_release() {
     python - "$release_type" "$expected_version" <<'PY'
 import subprocess
 import sys
+import tomllib
 import xml.etree.ElementTree as ET
 
 release_type, expected_version = sys.argv[1:]
 case = f"test_java_release_version_matches_tag ({release_type})"
 tag = subprocess.check_output(["git", "describe", "--tags", "--exact-match", "HEAD"], text=True).strip()
 assert tag == f"v{expected_version}", f"{case}: expected v{expected_version}, got {tag}"
+workspace = tomllib.loads(subprocess.check_output(["git", "show", f"{tag}:Cargo.toml"], text=True))
+assert workspace["workspace"]["dependencies"]["lancedb"]["version"] == f"={expected_version}"
 namespace = {"m": "http://maven.apache.org/POM/4.0.0"}
 for path, version_path in (
     ("java/pom.xml", "m:version"),

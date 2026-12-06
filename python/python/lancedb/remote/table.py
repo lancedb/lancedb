@@ -60,7 +60,11 @@ from lancedb.functions import (
     RefreshColumnResult,
 )
 from lancedb.remote.db import LOOP
-from lancedb.table import IndexConfigType, _maybe_add_fts_error_note
+from lancedb.table import (
+    IndexConfigType,
+    _legacy_create_index_params,
+    _maybe_add_fts_error_note,
+)
 import pyarrow as pa
 
 from lancedb.common import DATA, VEC, VECTOR_COLUMN_NAME
@@ -376,13 +380,10 @@ class RemoteTable(Table):
     ) -> Iterable[FtsToken]:
         """Tokenize a query using the tokenizer configured on an FTS index.
 
-        Model-backed tokenizers such as ``jieba/*`` and ``lindera/*`` are
-        rebuilt in the client process from index metadata. In LanceDB Enterprise,
-        this means the same tokenizer model files must also exist locally
-        (under ``LANCE_LANGUAGE_MODEL_HOME``) and must match the files the
-        server uses. A mismatch cannot be detected: the returned tokens may
-        differ from what the server's index produces. If the model files are
-        missing, an error naming the tokenizer is raised.
+        Tokenization runs on the client. Supported Jieba and Lindera dictionaries
+        are downloaded on first use and reused offline. For an Enterprise index,
+        the client dictionary must match the server's dictionary. To use a
+        preinstalled dictionary, set ``LANCE_LANGUAGE_MODEL_HOME``.
         """
         return LOOP.run(
             self._table.tokenize(query, column=column, index_name=index_name)
@@ -663,15 +664,21 @@ class RemoteTable(Table):
         ... )
         """
         # Detect whether this is a legacy API call
-        is_legacy = self._is_legacy_create_index_call(
-            metric,
-            config,
-            num_partitions,
-            num_sub_vectors,
-            vector_column_name,
-            accelerator,
-            index_cache_size,
+        legacy_params = _legacy_create_index_params(
+            num_partitions=num_partitions,
+            num_sub_vectors=num_sub_vectors,
+            vector_column_name=vector_column_name,
+            accelerator=accelerator,
+            index_cache_size=index_cache_size,
+            num_bits=num_bits,
+            index_type=index_type,
+            max_iterations=max_iterations,
+            sample_rate=sample_rate,
+            m=m,
+            ef_construction=ef_construction,
+            target_partition_size=target_partition_size,
         )
+        is_legacy = self._is_legacy_create_index_call(metric, config, legacy_params)
 
         if is_legacy:
             warnings.warn(
@@ -686,8 +693,10 @@ class RemoteTable(Table):
                 stacklevel=2,
             )
 
-            # Legacy API: first arg is the distance metric
-            column = vector_column_name
+            # Legacy API: first arg is usually the distance metric
+            column, metric = self._legacy_create_index_column(
+                metric, vector_column_name
+            )
 
             if accelerator is not None:
                 logging.warning(
@@ -889,20 +898,21 @@ class RemoteTable(Table):
             - If not specified then the vector column is inferred from
             the table schema
 
-            - If the table has multiple vector columns then the *vector_column_name*
-            needs to be specified. Otherwise, an error is raised.
+            - If the table has multiple vector columns and the query needs a
+            vector column, specify *vector_column_name* to resolve ambiguity.
 
         query_type: str, default "auto"
             The type of search: "auto", "vector", "fts", or "hybrid".
-            With "auto", a string query uses the embedding function for the
-            inferred or specified vector column if available, otherwise it uses
-            full-text search.
+            With "auto", a string query uses full-text search if no vector
+            column has an embedding function. Otherwise, it uses the embedding
+            function for the inferred or specified vector column, when available.
 
         fast_search: bool, optional
             Skip a flat search of unindexed data. This may improve
             search performance but search results will not include unindexed data.
 
-            - *default None*, which leaves fast search disabled.
+            Pass ``False`` to include unindexed data. The default, ``None``,
+            uses the server's fast search setting.
 
         operator: "AND" or "OR", optional
             Combine terms in a string full-text query; the default is OR.
@@ -923,14 +933,16 @@ class RemoteTable(Table):
         """
         if isinstance(query, FullTextQuery):
             query_type = "fts"
-        elif (
-            query_type == "auto"
-            and isinstance(query, str)
-            and not self.embedding_functions
+        if (
+            vector_column_name is None
+            and query_type != "fts"
+            and not (query is None and query_type != "hybrid")
         ):
-            query_type = "fts"
+            schema = self.schema
+        else:
+            schema = None
         vector_column_name = infer_vector_column_name(
-            schema=self.schema,
+            schema=schema,
             query_type=query_type,
             query=query,
             vector_column_name=vector_column_name,
@@ -1203,6 +1215,29 @@ class RemoteTable(Table):
                 delete_unverified=delete_unverified,
                 retrain=retrain,
                 compaction_options=compaction_options,
+            )
+        )
+
+    def optimize_indices(
+        self,
+        *,
+        num_indices_to_merge: Optional[int] = None,
+        enable_partition_rebalancing: bool = False,
+        index_names: Optional[List[str]] = None,
+        retrain: bool = False,
+        max_rows_per_task: Optional[int] = None,
+        max_rows_per_segment: Optional[int] = None,
+        max_rows_to_consolidate: Optional[int] = None,
+    ) -> None:
+        LOOP.run(
+            self._table.optimize_indices(
+                num_indices_to_merge=num_indices_to_merge,
+                enable_partition_rebalancing=enable_partition_rebalancing,
+                index_names=index_names,
+                retrain=retrain,
+                max_rows_per_task=max_rows_per_task,
+                max_rows_per_segment=max_rows_per_segment,
+                max_rows_to_consolidate=max_rows_to_consolidate,
             )
         )
 

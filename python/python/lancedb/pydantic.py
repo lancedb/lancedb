@@ -9,7 +9,7 @@ import inspect
 import sys
 import types
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import date, datetime, time, timedelta
 from enum import Enum
 from typing import (
@@ -246,10 +246,22 @@ def _py_type_to_arrow_type(py_type: Type[Any], field: FieldInfo) -> pa.DataType:
         return pa.bool_()
     elif py_type is bytes:
         return pa.binary()
-    elif py_type is date:
+    elif py_type in (date, pydantic.PastDate, pydantic.FutureDate):
         return pa.date32()
-    elif py_type is datetime:
+    elif py_type in (datetime, pydantic.PastDatetime, pydantic.FutureDatetime):
+        # PastDatetime/FutureDatetime only constrain the value and accept naive and
+        # aware values alike, so they are stored like a plain datetime.
         tz = get_extras(field, "tz")
+        return pa.timestamp("us", tz=tz)
+    elif py_type is pydantic.NaiveDatetime:
+        if get_extras(field, "tz") is not None:
+            raise ValueError(
+                "NaiveDatetime fields cannot specify a non-None 'tz' in "
+                "json_schema_extra. Remove the 'tz' setting or use AwareDatetime."
+            )
+        return pa.timestamp("us")
+    elif py_type is pydantic.AwareDatetime:
+        tz = get_extras(field, "tz") or "UTC"
         return pa.timestamp("us", tz=tz)
     elif py_type is time:
         return pa.time64("us")
@@ -265,7 +277,7 @@ def _py_type_to_arrow_type(py_type: Type[Any], field: FieldInfo) -> pa.DataType:
                 f"{py_type}. All values of a Literal must have the same type."
             )
         return _pydantic_type_to_arrow_type(value_types.pop(), field)
-    elif getattr(py_type, "__origin__", None) in (list, tuple):
+    elif getattr(py_type, "__origin__", None) in (list, tuple, Sequence):
         # A bare, unparameterised ``typing.List`` / ``typing.Tuple`` matches this
         # branch (its ``__origin__`` is ``list`` / ``tuple``) but has no
         # ``__args__``, so we cannot infer the element type. Raise a clear
@@ -288,7 +300,7 @@ def _py_type_to_arrow_type(py_type: Type[Any], field: FieldInfo) -> pa.DataType:
             )
         child = args[0]
         return _pydantic_list_child_to_arrow(child, field)
-    elif py_type is dict or get_origin(py_type) is dict:
+    elif py_type is dict or get_origin(py_type) in (dict, Mapping):
         args = get_args(py_type)
         if len(args) != 2:
             raise TypeError(
@@ -445,7 +457,7 @@ def _is_embedding_vector_annotation(field: FieldInfo) -> bool:
 
     origin = getattr(annotation, "__origin__", None)
     args = getattr(annotation, "__args__", ())
-    return origin is list and args == (float,)
+    return origin in (list, Sequence) and args == (float,)
 
 
 def is_nullable(field: FieldInfo) -> bool:
@@ -503,6 +515,9 @@ def pydantic_to_schema(model: Type[pydantic.BaseModel]) -> pa.Schema:
         with different types, such as ``Tuple[int, str]``, use a nested
         ``LanceModel`` (an Arrow struct) instead. Enum values must also all
         have the same type.
+    ValueError
+        If a ``NaiveDatetime`` field specifies a non-``None`` ``tz`` in
+        ``json_schema_extra``.
 
     Examples
     --------

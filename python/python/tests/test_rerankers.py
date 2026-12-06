@@ -29,6 +29,15 @@ from lancedb.rerankers import (
     MRRReranker,
     WatsonxReranker,
 )
+from lancedb.query import (
+    BooleanQuery,
+    BoostQuery,
+    CombinedFieldsQuery,
+    MatchQuery,
+    MultiMatchQuery,
+    Occur,
+    PhraseQuery,
+)
 from lancedb.table import LanceTable
 from lancedb.rerankers.base import Reranker
 
@@ -1736,3 +1745,158 @@ def test_cross_encoder_reranker_nullable_documents(
         reranker.model.predict.assert_called_once()
     else:
         reranker.model.predict.assert_not_called()
+
+
+@pytest.mark.parametrize("reranker_cls", [AnswerdotaiRerankers, ColbertReranker])
+@pytest.mark.parametrize(
+    ("texts", "expected_ids"),
+    [
+        (["first document", None, "last document"], [2, 0]),
+        ([None, None, None], []),
+    ],
+)
+def test_answerdotai_reranker_nullable_documents(
+    tmp_path, mocker, reranker_cls, texts, expected_ids
+):
+    pytest.importorskip("rerankers")
+    mocker.patch("rerankers.Reranker")
+    table = lancedb.connect(tmp_path).create_table(
+        "documents",
+        pa.table(
+            {
+                "id": [0, 1, 2],
+                "text": pa.array(texts, type=pa.string()),
+                "vector": pa.array(
+                    [[0.0, 0.0], [0.5, 0.0], [1.0, 0.0]],
+                    type=pa.list_(pa.float32(), 2),
+                ),
+            }
+        ),
+    )
+    reranker = reranker_cls(return_score="all")
+    scores = {"first document": 0.7, "last document": 0.9}
+
+    def rank(query, docs, doc_ids):
+        # rerankers raises on a None document, so only text may get here
+        assert query == "Which document is last?"
+        assert docs == ["first document", "last document"]
+        results = mocker.Mock()
+        results.get_result_by_docid.side_effect = lambda i: mocker.Mock(
+            score=scores[docs[i]]
+        )
+        return results
+
+    reranker.reranker.rank.side_effect = rank
+    result = (
+        table.search([0.0, 0.0])
+        .limit(3)
+        .rerank(reranker, query_string="Which document is last?")
+        .to_arrow()
+    )
+
+    assert result["id"].to_pylist() == expected_ids
+    assert result.schema.field("_relevance_score").type == pa.float32()
+    assert "_distance" in result.column_names
+    if expected_ids:
+        assert result["_relevance_score"].to_pylist() == pytest.approx([0.9, 0.7])
+        reranker.reranker.rank.assert_called_once()
+    else:
+        reranker.reranker.rank.assert_not_called()
+
+
+class _QueryRecordingReranker(RRFReranker):
+    def __init__(self):
+        super().__init__()
+        self.queries = []
+
+    def rerank_fts(self, query, fts_results):
+        self.queries.append(query)
+        scores = pa.array([1.0] * len(fts_results), type=pa.float32())
+        return fts_results.append_column("_relevance_score", scores)
+
+    def rerank_hybrid(self, query, vector_results, fts_results):
+        self.queries.append(query)
+        return super().rerank_hybrid(query, vector_results, fts_results)
+
+
+_FTS_QUERY_TEXTS = [
+    pytest.param("hello", "hello", id="str"),
+    pytest.param(MatchQuery("hello", "text"), "hello", id="match"),
+    pytest.param(PhraseQuery("hello world", "text"), '"hello world"', id="phrase"),
+    pytest.param(MultiMatchQuery("hello", ["text"]), "hello", id="multi-match"),
+    pytest.param(
+        CombinedFieldsQuery("hello world", ["text"]),
+        "hello world",
+        id="combined-fields",
+    ),
+    pytest.param(
+        BoostQuery(MatchQuery("hello", "text"), MatchQuery("bye", "text")),
+        "hello",
+        id="boost",
+    ),
+    pytest.param(
+        BooleanQuery(
+            [
+                (Occur.SHOULD, MatchQuery("world", "text")),
+                (Occur.MUST, MatchQuery("hello", "text")),
+                (Occur.MUST_NOT, MatchQuery("bye", "text")),
+            ]
+        ),
+        "hello world",
+        id="boolean",
+    ),
+    pytest.param(
+        MatchQuery("hello", "text") & MatchQuery("world", "text"),
+        "hello world",
+        id="and",
+    ),
+]
+
+
+def _query_text_table_data():
+    return pa.table(
+        {
+            "text": ["hello world", "hello there", "goodbye world"],
+            "vector": pa.array(
+                [[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]],
+                type=pa.list_(pa.float32(), 2),
+            ),
+        }
+    )
+
+
+@pytest.mark.parametrize("query,expected", _FTS_QUERY_TEXTS)
+def test_rerankers_receive_query_text_sync(tmp_path, query, expected):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("test", _query_text_table_data())
+    table.create_index("text", config=FTS(with_position=True))
+
+    reranker = _QueryRecordingReranker()
+    table.search(query, query_type="fts").rerank(reranker).to_arrow()
+    (
+        table.search(query_type="hybrid")
+        .vector([0.1, 0.2])
+        .text(query)
+        .rerank(reranker)
+        .to_arrow()
+    )
+    assert reranker.queries == [expected, expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query,expected", _FTS_QUERY_TEXTS)
+async def test_rerankers_receive_query_text_async(tmp_path, query, expected):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("test", _query_text_table_data())
+    await table.create_index("text", config=FTS(with_position=True))
+
+    reranker = _QueryRecordingReranker()
+    await table.query().nearest_to_text(query).rerank(reranker).to_arrow()
+    await (
+        table.query()
+        .nearest_to([0.1, 0.2])
+        .nearest_to_text(query)
+        .rerank(reranker)
+        .to_arrow()
+    )
+    assert reranker.queries == [expected, expected]
