@@ -95,8 +95,8 @@ _CHECKPOINT_PROVENANCE_KEYS = (
     "table_id",
     "table_uri_fingerprint",
     "table_branch",
-    "table_generation",
     "table_version",
+    "table_generation",
     "filter",
     "columns",
     "output_schema_fingerprint",
@@ -181,66 +181,87 @@ def _sanitize_uri_for_identity(uri: str) -> str:
     return f"{parsed.scheme}://{host}{port}{parsed.path}"
 
 
-def _compute_table_identity(table) -> tuple[str, Optional[str]]:
-    """Compute a credential-free backend URI fingerprint and dataset generation.
+def _generation_for_version(table, version: int) -> Optional[str]:
+    """Return an immutable generation token for ``version`` on ``table``.
 
-    ``table_uri_fingerprint`` binds the checkpoint to the database/backend and
-    table identifier. ``table_generation`` binds it to the dataset's creation
-    generation (the root transaction UUID on Embedded Lance tables, or the
-    earliest manifest timestamp on memory/Enterprise tables) so dropping and
-    recreating a table at the same path and version is detected while
-    compaction (``table.optimize()``) preserves the same generation.
+    On Embedded Lance tables (non-``memory://``), prefers the transaction UUID
+    for ``version`` (survives retention cleanup of older manifests) and falls
+    back to ``table.list_versions()`` timestamps when optional ``pylance`` is
+    not installed. On ``memory://`` and Enterprise tables, uses the manifest
+    timestamp for ``version`` from ``table.list_versions()``.
     """
-    table_id = getattr(table, "id", table.name)
     conn = getattr(table, "_conn", None)
     raw_uri = getattr(conn, "uri", None) or getattr(table, "_dataset_uri", "") or ""
-    if isinstance(table, LanceTable):
-        if str(raw_uri).startswith("memory://"):
-            backend_coord = f"memory:{id(conn)}"
-        else:
-            backend_coord = f"embedded:{_sanitize_uri_for_identity(str(raw_uri))}"
-    else:
-        db_name = getattr(conn, "_db_name", "")
-        client_uri = (
-            getattr(getattr(conn, "_client", None), "uri", None) or raw_uri or ""
-        )
-        backend_coord = (
-            f"enterprise:{_sanitize_uri_for_identity(str(client_uri))}:{db_name}"
-        )
-    uri_fp = hashlib.sha256(
-        json.dumps([backend_coord, table_id], separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-
-    generation: Optional[str] = None
     if isinstance(table, LanceTable) and not str(raw_uri).startswith("memory://"):
         try:
             lance_ds = table.to_lance()
-            try:
-                generation = f"tx:1:{lance_ds.read_transaction(1).uuid}"
-            except Exception:
-                versions = table.list_versions()
-                if versions:
-                    first_ver = versions[0]["version"]
-                    try:
-                        first_uuid = lance_ds.read_transaction(first_ver).uuid
-                        generation = f"tx:{first_ver}:{first_uuid}"
-                    except Exception:
-                        ts = versions[0].get("timestamp")
-                        if ts is not None:
-                            generation = f"ts:{first_ver}:{ts.isoformat()}"
+            return f"tx:{version}:{lance_ds.read_transaction(version).uuid}"
         except Exception:
-            generation = None
-    else:
-        try:
-            versions = table.list_versions()
-            if versions:
-                first_ver = versions[0]["version"]
-                ts = versions[0].get("timestamp")
+            pass
+    try:
+        for entry in table.list_versions():
+            if entry.get("version") == version:
+                ts = entry.get("timestamp")
                 if ts is not None:
-                    generation = f"ts:{first_ver}:{ts.isoformat()}"
-        except Exception:
-            generation = None
+                    return f"ts:{version}:{ts.isoformat()}"
+                break
+    except Exception:
+        return None
+    return None
 
+
+def _compute_table_identity(
+    table, pinned_version: int
+) -> tuple[Optional[str], Optional[str]]:
+    """Compute a credential-free backend URI fingerprint and snapshot generation.
+
+    ``table_uri_fingerprint`` binds the checkpoint to the database/backend and
+    table identifier without embedding credentials. ``table_generation`` binds
+    it to ``pinned_version``'s own transaction UUID (or manifest timestamp) so
+    dropping and recreating a table is detected while normal retention cleanup
+    of older versions preserves the current snapshot's generation.
+    """
+    table_id = getattr(table, "id", table.name)
+    backend_coord: Optional[str] = None
+    if isinstance(table, LanceTable):
+        conn = getattr(table, "_conn", None)
+        raw_uri = getattr(conn, "uri", None) or getattr(table, "_dataset_uri", "") or ""
+        if str(raw_uri).startswith("memory://"):
+            backend_coord = f"memory:{id(conn)}"
+        elif raw_uri:
+            backend_coord = f"embedded:{_sanitize_uri_for_identity(str(raw_uri))}"
+    else:
+        db_name = getattr(table, "db_name", None) or ""
+        db_url = ""
+        region = ""
+        host_override = ""
+        conn_state_fn = getattr(table, "_serialized_connection_state", None)
+        if callable(conn_state_fn):
+            try:
+                parsed_state = json.loads(conn_state_fn())
+                if isinstance(parsed_state, dict):
+                    raw_db_url = parsed_state.get("db_url")
+                    if raw_db_url:
+                        db_url = _sanitize_uri_for_identity(str(raw_db_url))
+                    region = str(parsed_state.get("region") or "")
+                    raw_host = parsed_state.get("host_override")
+                    if raw_host:
+                        host_override = _sanitize_uri_for_identity(str(raw_host))
+            except Exception:
+                pass
+        if db_name or db_url or host_override:
+            backend_coord = json.dumps(
+                ["enterprise", db_name, db_url, region, host_override],
+                separators=(",", ":"),
+            )
+
+    uri_fp: Optional[str] = None
+    if backend_coord is not None:
+        uri_fp = hashlib.sha256(
+            json.dumps([backend_coord, table_id], separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+
+    generation = _generation_for_version(table, pinned_version)
     return uri_fp, generation
 
 
@@ -1840,8 +1861,12 @@ class StreamingDataset(IterableDataset):
             self._plan_base_version = None
             self._plan_base_branch = None
 
+        # Derive backend/source identity from the caller's original table (so
+        # private memory:// snapshot copies don't mint fresh connection IDs or
+        # timestamps), while reading version, branch, and output schema from
+        # the pinned snapshot handle.
         self._table_uri_fingerprint, self._table_generation = _compute_table_identity(
-            provenance_table
+            table, self._table_version
         )
         try:
             self._output_schema_fingerprint: Optional[str] = _schema_fingerprint(
@@ -3237,6 +3262,11 @@ class StreamingDataset(IterableDataset):
                 )
 
         ours = self._checkpoint_provenance()
+        compaction_advanced = False
+        has_caller_policy = (
+            self._policy_fingerprint is not None
+            and state.get("policy_fingerprint") == self._policy_fingerprint
+        )
         for key in _CHECKPOINT_PROVENANCE_KEYS:
             if key not in state:
                 if checkpoint_version >= 2:
@@ -3246,6 +3276,18 @@ class StreamingDataset(IterableDataset):
                 continue
             saved_val = state[key]
             cur_val = ours[key]
+            if key == "table_uri_fingerprint":
+                if (saved_val is None or cur_val is None) and not has_caller_policy:
+                    raise ValueError(
+                        "table_uri_fingerprint is unavailable; provide an explicit "
+                        "policy_fingerprint to verify dataset identity on resume"
+                    )
+                if saved_val != cur_val:
+                    raise ValueError(
+                        f"table_uri_fingerprint mismatch: {source} has {saved_val!r}, "
+                        f"current dataset has {cur_val!r}"
+                    )
+                continue
             if key == "table_version":
                 if saved_val == cur_val:
                     continue
@@ -3258,11 +3300,31 @@ class StreamingDataset(IterableDataset):
                         self._table, saved_val, cur_val
                     )
                 ):
+                    compaction_advanced = True
                     continue
                 raise ValueError(
                     f"table_version mismatch: {source} has {saved_val}, "
                     f"current dataset has {cur_val}"
                 )
+            if key == "table_generation":
+                expected_gen = (
+                    _generation_for_version(self._table, state["table_version"])
+                    if compaction_advanced
+                    else cur_val
+                )
+                if (
+                    saved_val is None or expected_gen is None
+                ) and not has_caller_policy:
+                    raise ValueError(
+                        "table_generation is unavailable; provide an explicit "
+                        "policy_fingerprint to verify dataset generation on resume"
+                    )
+                if saved_val != expected_gen:
+                    raise ValueError(
+                        f"table_generation mismatch: {source} has {saved_val!r}, "
+                        f"current dataset has {expected_gen!r}"
+                    )
+                continue
             if saved_val != cur_val:
                 raise ValueError(
                     f"{key} mismatch: {source} has {saved_val!r}, "

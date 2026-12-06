@@ -6007,3 +6007,130 @@ def test_checkpoint_provenance_uses_built_plan_snapshot_under_concurrent_write(
     target = StreamingDataset(table, num_splits=1, shuffle=False)
     with pytest.raises(ValueError, match="table_version mismatch"):
         target.load_state_dict(saved)
+
+
+def test_checkpoint_provenance_rejects_recreation_without_pylance(tmp_path):
+    """Drop-and-recreate is still rejected when optional pylance is unavailable."""
+    import builtins
+
+    original_import = builtins.__import__
+
+    def no_pylance(name, *args, **kwargs):
+        if name == "lance" or name.startswith("lance."):
+            raise ImportError("simulated missing optional pylance")
+        return original_import(name, *args, **kwargs)
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("items", pa.table({"id": list(range(8))}))
+    with patch("builtins.__import__", side_effect=no_pylance):
+        source = StreamingDataset(table, num_splits=1, shuffle=False)
+        it = iter(source)
+        assert [next(it)["id"] for _ in range(2)] == [0, 1]
+        checkpoint = source.state_dict()
+        it.close()
+        assert checkpoint["table_generation"] is not None
+        assert checkpoint["table_generation"].startswith("ts:1:")
+
+        db.drop_table("items")
+        replacement = db.create_table("items", pa.table({"id": list(range(100, 108))}))
+        target = StreamingDataset(replacement, num_splits=1, shuffle=False)
+        with pytest.raises(ValueError, match="table_generation mismatch"):
+            target.load_state_dict(checkpoint)
+
+        # Unavailable generation is rejected unless caller supplies policy_fingerprint.
+        no_gen = dict(checkpoint, table_generation=None)
+        with pytest.raises(ValueError, match="table_generation is unavailable"):
+            source.load_state_dict(no_gen)
+
+
+def test_checkpoint_provenance_enterprise_databases_reject_each_other():
+    """Enterprise tables in distinct databases with matching timestamps are rejected."""
+    import contextlib
+    import http.server
+    from utils import _make_handler, start_server_thread
+
+    class _VersionServer(MockPermutationServer):
+        def __call__(self, request):
+            if request.path == f"/v1/table/{self.name}/version/list/":
+                self._read_body(request)
+                return self._json(
+                    request,
+                    {"versions": [{"version": 1, "timestamp_millis": 1770000000000}]},
+                )
+            return super().__call__(request)
+
+    @contextlib.contextmanager
+    def _enterprise_table(server, database):
+        with http.server.ThreadingHTTPServer(
+            ("127.0.0.1", 0), _make_handler(server)
+        ) as srv:
+            thread = start_server_thread(srv)
+            try:
+                conn = lancedb.connect(
+                    f"db://{database}",
+                    api_key="fake",
+                    host_override=f"http://127.0.0.1:{srv.server_address[1]}",
+                    client_config={"timeout_config": {"connect_timeout": 5}},
+                )
+                yield conn.open_table(server.name)
+            finally:
+                srv.shutdown()
+                thread.join()
+
+    server_a = _VersionServer(name="items", num_rows=8)
+    server_b = _VersionServer(name="items", num_rows=8)
+    server_b.version_rows[1] = list(range(100, 108))
+    with (
+        _enterprise_table(server_a, "alpha") as table_a,
+        _enterprise_table(server_b, "beta") as table_b,
+    ):
+        source = StreamingDataset(table_a, num_splits=1, shuffle=False)
+        it = iter(source)
+        assert [next(it)["id"] for _ in range(2)] == [0, 1]
+        checkpoint = source.state_dict()
+        it.close()
+
+        target = StreamingDataset(table_b, num_splits=1, shuffle=False)
+        with pytest.raises(ValueError, match="table_uri_fingerprint mismatch"):
+            target.load_state_dict(checkpoint)
+
+
+def test_checkpoint_provenance_survives_old_version_cleanup(tmp_path):
+    """Pruning older manifests preserves the current snapshot's generation identity."""
+    from datetime import timedelta
+
+    table = lancedb.connect(tmp_path).create_table(
+        "items", pa.table({"id": list(range(4))})
+    )
+    table.add(pa.table({"id": list(range(4, 8))}))
+
+    source = StreamingDataset(table, num_splits=1, shuffle=False)
+    it = iter(source)
+    assert [next(it)["id"] for _ in range(2)] == [0, 1]
+    checkpoint = source.state_dict()
+    it.close()
+
+    table.cleanup_old_versions(timedelta(seconds=0), delete_unverified=True)
+    target = StreamingDataset(table, num_splits=1, shuffle=False)
+    assert checkpoint["table_version"] == target.state_dict()["table_version"] == 2
+    assert checkpoint["table_generation"] == target.state_dict()["table_generation"]
+    target.load_state_dict(checkpoint)
+    assert [row["id"] for row in target] == list(range(2, 8))
+
+
+@pytest.mark.parametrize("block_size", [None, 2])
+def test_checkpoint_provenance_memory_table_unchanged_resumes(block_size):
+    """Unchanged memory:// checkpoints resume in both 1-phase and 2-phase modes."""
+    table = lancedb.connect("memory://").create_table(
+        "items", pa.table({"id": list(range(8))})
+    )
+    options = dict(num_splits=1, shuffle=False, block_size=block_size)
+    source = StreamingDataset(table, **options)
+    it = iter(source)
+    assert [next(it)["id"] for _ in range(2)] == [0, 1]
+    checkpoint = source.state_dict()
+    it.close()
+
+    target = StreamingDataset(table, **options)
+    target.load_state_dict(checkpoint)
+    assert [row["id"] for row in target] == list(range(2, 8))
