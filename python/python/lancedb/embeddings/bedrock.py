@@ -28,16 +28,21 @@ class _BedrockEmbeddingFunction(EmbeddingFunction):
     model_config = ConfigDict(ignored_types=(cached_property,))
 
     def _invoke_model(self, body: str, *, max_retries: int = 0) -> dict:
-        invoke = self.client.invoke_model
+        invoke_model = self.client.invoke_model
+
+        # Read the body inside the retry too: a response cut off mid-body
+        # fails in read(), after invoke_model() has returned.
+        def invoke(**kwargs):
+            return json.loads(invoke_model(**kwargs)["body"].read())
+
         if max_retries > 0:
             invoke = retry_with_exponential_backoff(invoke, max_retries=max_retries)
-        response = invoke(
+        return invoke(
             body=body,
             modelId=self.name,
             accept="application/json",
             contentType="application/json",
         )
-        return json.loads(response["body"].read())
 
     @cached_property
     def client(self):
