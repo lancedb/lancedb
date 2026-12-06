@@ -746,7 +746,10 @@ def _rows_to_arrow(data: Any, schema: Optional[pa.Schema]) -> Optional[pa.Table]
 
 
 def _into_pyarrow_reader(
-    data, schema: Optional[pa.Schema] = None
+    data,
+    schema: Optional[pa.Schema] = None,
+    *,
+    embedding_metadata: Optional[dict] = None,
 ) -> pa.RecordBatchReader:
     from lancedb.dependencies import datasets
 
@@ -779,7 +782,7 @@ def _into_pyarrow_reader(
 
         # convert to list of dict if data is a bunch of LanceModels
         if isinstance(data[0], LanceModel):
-            model_schema = data[0].__class__.to_arrow_schema()
+            model_schema = _model_to_arrow_schema(type(data[0]), embedding_metadata)
             data = [model_to_dict(d) for d in data]
             data = _serialize_json_values(data, schema or model_schema)
             return pa.Table.from_pylist(data, schema=model_schema).to_reader()
@@ -822,7 +825,7 @@ def _into_pyarrow_reader(
     ):
         return data.collect().to_arrow().to_reader()
     elif isinstance(data, Iterable) and not isinstance(data, str):
-        return _iterator_to_reader(data, schema)
+        return _iterator_to_reader(data, schema, embedding_metadata=embedding_metadata)
     else:
         raise TypeError(
             f"Unknown data type {type(data)}. "
@@ -833,7 +836,10 @@ def _into_pyarrow_reader(
 
 
 def _iterator_to_reader(
-    data: Iterable, schema: Optional[pa.Schema] = None
+    data: Iterable,
+    schema: Optional[pa.Schema],
+    *,
+    embedding_metadata: Optional[dict],
 ) -> pa.RecordBatchReader:
     # Each batch is treated as it's own reader, mainly so we can
     # re-use the _into_pyarrow_reader logic.
@@ -844,13 +850,15 @@ def _iterator_to_reader(
         if schema is None:
             raise ValueError("Cannot create table from empty iterable without a schema")
         return pa.RecordBatchReader.from_batches(schema, [])
-    first = _into_pyarrow_reader(first_batch)
+    first = _into_pyarrow_reader(first_batch, embedding_metadata=embedding_metadata)
     schema = first.schema
 
     def gen():
         yield from first
         for batch in data:
-            table: pa.Table = _into_pyarrow_reader(batch).read_all()
+            table = _into_pyarrow_reader(
+                batch, embedding_metadata=embedding_metadata
+            ).read_all()
             if table.schema != schema:
                 try:
                     table = table.cast(schema)
@@ -965,7 +973,7 @@ def _sanitize_data(
     # 1. There might be embedding columns missing that will be added
     #    in the add_embeddings step.
     # 2. If `allow_subschemas` is True, there might be columns missing.
-    reader = _into_pyarrow_reader(data, target_schema)
+    reader = _into_pyarrow_reader(data, target_schema, embedding_metadata=metadata)
 
     reader = _append_vector_columns(reader, target_schema, metadata=metadata)
 
@@ -1624,6 +1632,17 @@ def _infer_subschema(
     return fields
 
 
+def _model_to_arrow_schema(
+    model: type[LanceModel], embedding_metadata: Optional[dict]
+) -> pa.Schema:
+    if b"embedding_functions" in _merge_metadata(embedding_metadata):
+        from .pydantic import pydantic_to_schema
+
+        # The caller has already supplied the source and vector mappings.
+        return pydantic_to_schema(model)
+    return model.to_arrow_schema()
+
+
 def sanitize_create_table(
     data,
     schema: Union[pa.Schema, LanceModel],
@@ -1634,10 +1653,7 @@ def sanitize_create_table(
     overwrite_schema: Optional[pa.Schema] = None,
 ):
     if inspect.isclass(schema) and issubclass(schema, LanceModel):
-        # convert LanceModel to pyarrow schema
-        # note that it's possible this contains
-        # embedding function metadata already
-        schema: pa.Schema = schema.to_arrow_schema()
+        schema = _model_to_arrow_schema(schema, metadata)
 
     if data is not None:
         if metadata is None and schema is not None:
