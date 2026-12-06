@@ -423,6 +423,11 @@ impl Connection {
         })
     }
 
+    #[getter]
+    pub fn source_collect_threshold_bytes(&self) -> PyResult<usize> {
+        Ok(self.get_inner()?.source_collect_threshold_bytes())
+    }
+
     #[pyo3(signature = ())]
     pub fn get_read_consistency_interval(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.get_inner()?.clone();
@@ -1633,7 +1638,7 @@ impl Connection {
 }
 
 #[pyfunction]
-#[pyo3(signature = (uri, api_key=None, region=None, host_override=None, sql_host_override=None, read_consistency_interval=None, client_config=None, storage_options=None, session=None, manifest_enabled=false, namespace_client_properties=None, oauth_config=None))]
+#[pyo3(signature = (uri, api_key=None, region=None, host_override=None, sql_host_override=None, read_consistency_interval=None, client_config=None, storage_options=None, session=None, manifest_enabled=false, namespace_client_properties=None, oauth_config=None, source_collect_threshold_bytes=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn connect(
     py: Python<'_>,
@@ -1649,6 +1654,7 @@ pub fn connect(
     manifest_enabled: bool,
     namespace_client_properties: Option<HashMap<String, String>>,
     oauth_config: Option<crate::oauth::PyOAuthConfig>,
+    source_collect_threshold_bytes: Option<usize>,
 ) -> PyResult<Bound<'_, PyAny>> {
     let read_consistency_interval = parse_read_consistency_interval(read_consistency_interval)?;
     future_into_py(py, async move {
@@ -1691,6 +1697,9 @@ pub fn connect(
         }
         if let Some(session) = session {
             builder = builder.session(session.inner.clone());
+        }
+        if let Some(source_collect_threshold_bytes) = source_collect_threshold_bytes {
+            builder = builder.source_collect_threshold_bytes(source_collect_threshold_bytes);
         }
         Ok(Connection::new(builder.execute().await.infer_error()?))
     })
@@ -1764,6 +1773,7 @@ pub fn connect_namespace_client(
     storage_options=None,
     session=None,
     namespace_client_pushdown_operations=None,
+    source_collect_threshold_bytes=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn connect_namespace(
@@ -1773,6 +1783,7 @@ pub fn connect_namespace(
     storage_options: Option<HashMap<String, String>>,
     session: Option<crate::session::Session>,
     namespace_client_pushdown_operations: Option<Vec<String>>,
+    source_collect_threshold_bytes: Option<usize>,
 ) -> PyResult<Connection> {
     let read_consistency_interval = parse_read_consistency_interval(read_consistency_interval)?;
     let namespace_client_pushdown_operations =
@@ -1789,6 +1800,9 @@ pub fn connect_namespace(
     }
     if let Some(session) = session {
         builder = builder.session(session.inner.clone());
+    }
+    if let Some(source_collect_threshold_bytes) = source_collect_threshold_bytes {
+        builder = builder.source_collect_threshold_bytes(source_collect_threshold_bytes);
     }
 
     Ok(Connection::new(

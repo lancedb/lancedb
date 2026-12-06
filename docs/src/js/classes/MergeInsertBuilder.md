@@ -57,6 +57,28 @@ the merge result
 
 ***
 
+### sourceCollectThresholdBytes()
+
+```ts
+sourceCollectThresholdBytes(bytes): MergeInsertBuilder
+```
+
+Override the non-rescannable merge source collection threshold in bytes.
+
+Defaults to the connection's `sourceCollectThresholdBytes` (64 MiB).
+
+#### Parameters
+
+* **bytes**: `number`
+    Maximum number of array memory bytes to collect before
+    falling back to Lance's streaming replay path.
+
+#### Returns
+
+[`MergeInsertBuilder`](MergeInsertBuilder.md)
+
+***
+
 ### useIndex()
 
 ```ts

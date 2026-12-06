@@ -235,6 +235,9 @@ name = "bench_streaming_dataloader"
 name = "bench_open_missing_table"
 
 [[example]]
+name = "bench_merge_insert_stats"
+
+[[example]]
 name = "simple"
 
 [[example]]
