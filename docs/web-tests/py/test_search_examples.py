@@ -187,6 +187,27 @@ def test_filter_search():
     assert all(row["category"] == "animals" for row in rows)
 
 
+def test_scan_batches():
+    import lancedb
+
+    db = lancedb.connect("memory://")
+    table = db.create_table(
+        "documents",
+        [
+            {"text": "A puppy playing in the park", "category": "animals"},
+            {"text": "A dog resting at home", "category": "animals"},
+            {"text": "A guide to growing tomatoes", "category": "gardening"},
+        ],
+    )
+    # --8<-- [start:scan_batches]
+    query = table.search().select(["text", "category"]).with_row_id(True)
+    rows_read = 0
+    for batch in query.to_batches(batch_size=1024):
+        rows_read += batch.num_rows
+    # --8<-- [end:scan_batches]
+    assert rows_read == 3
+
+
 def test_query_plan():
     from tempfile import TemporaryDirectory
 

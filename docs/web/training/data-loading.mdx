@@ -12,6 +12,7 @@ Advanced data loading scenarios can be handled by the `StreamingDataset`. This o
 
 <CodeGroup>
 ```py Python icon=Python
+import lancedb
 import torch
 from lancedb.streaming import StreamingDataset
 
@@ -137,6 +138,43 @@ for epoch in range(num_epochs):
 ```
 </CodeGroup>
 
+### Reusing a Persisted Plan {#reusing-a-persisted-plan}
+
+By default, every `StreamingDataset` builds a new in-memory permutation during initialization. In multi-rank training jobs, you can build and persist the fixed-split permutation once with [`PermutationBuilder.persist`](/training/permutation#persisting), then pass the opened plan table to `StreamingDataset(table, permutation_table=plan)` on every rank. Construction validates the plan's split manifest without scanning the base table, pins the plan to its current snapshot, and reopens persisted plans by reference in spawned DataLoader workers instead of copying the full plan into each worker's pickle payload.
+
+The plan table and base table can use different connections, such as a persisted plan on local NVMe paired with a base table in object storage or LanceDB Enterprise. Because row selection and ordering come from the plan, `permutation_table` cannot be combined with `filter`, `shuffle`, `shuffle_seed`, `epoch`, `shuffle_clump_size`, `split_strategy`, or `block_size`.
+
+<CodeGroup>
+```py Python icon=Python
+import lancedb
+from lancedb.permutation import permutation_builder
+from lancedb.streaming import StreamingDataLoader, StreamingDataset
+
+base_db = lancedb.connect("file://some/base/db")
+plan_db = lancedb.connect("file://nvme/plans")
+table = base_db.open_table("some_table")
+
+# Build and persist the plan once (e.g., on rank 0 or offline).
+(
+    permutation_builder(table)
+    .split_random(fixed=8, seed=42)
+    .persist(plan_db, "train_epoch_0")
+    .execute()
+)
+
+# Each rank opens the persisted plan without scanning the base table.
+plan = plan_db.open_table("train_epoch_0")
+ds = StreamingDataset(
+    table,
+    permutation_table=plan,
+    num_splits=8,
+    rank=rank,
+    world_size=world_size,
+)
+loader = StreamingDataLoader(ds, batch_size=32, num_workers=2)
+```
+</CodeGroup>
+
 ## Fetching {#fetching}
 
 Traditional datasets have often been designed to yield a single sample at a time upon iteration. However, in modern use cases,  accessing data on object storage one row at a time introduces too much per-call overhead. Thus, `StreamingDataset` fetches data in read batches, whose size is controlled by the `read_batch_size` parameter (defaults = `64`).
@@ -154,7 +192,13 @@ ds = StreamingDataset(
 ```
 </CodeGroup>
 
+If you already have a sampler that produces batches of offsets, you can
+[group several training batches into one take](/curation/selective-sampling#group-training-batches)
+against a fixed table version.
+
 ## Transforming {#transforming}
+
+To compute columns while reading, pass a dictionary of output names and SQL expressions to `columns`. For a sales table with `price` and `quantity` columns, `StreamingDataset(sales, columns={"total": "price * quantity"})` yields rows with a single `total` field. If you also pass a Python `transform`, its input batch contains the projected columns.
 
 Many model training workloads require performing a transformation to the data after it is loaded from object storage and before it is passed to the GPU. For example, we may need to decode images, tokenize text, or normalize vectors. A transformation function can be provided using the `transform` parameter.
 

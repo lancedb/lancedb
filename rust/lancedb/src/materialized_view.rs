@@ -1268,7 +1268,12 @@ impl PreparedDeclaration {
             vec![];
         let reader: Box<dyn arrow_array::RecordBatchReader + Send> =
             Box::new(arrow_array::RecordBatchIterator::new(empty, self.schema));
-        let mut request = CreateTableRequest::new(name.to_string(), Box::new(reader));
+        let mut request = CreateTableRequest::new(
+            name.to_string(),
+            Box::new(crate::data::scannable::RecordBatchReaderScannable::new(
+                reader,
+            )),
+        );
         request.namespace_path = namespace_path.to_vec();
         let table = self.database.clone().create_table(request).await?;
         let table = Table::new(table, self.database);
@@ -2068,6 +2073,7 @@ impl RefreshMaterializedViewOptions {
         Ok(())
     }
 
+    #[cfg(feature = "remote")]
     pub(crate) fn sql_clause(&self, full: bool) -> Result<String> {
         self.validate()?;
         let mut values = Vec::new();

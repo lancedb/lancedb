@@ -143,6 +143,20 @@ def _view_description(
     )
 
 
+def _function_input_storage_options(
+    integration: Optional[str], scope: Optional[str], kms_key_arn: Optional[str]
+) -> Dict[str, str]:
+    return {
+        name: value
+        for name, value in (
+            ("storage_integration", integration),
+            ("storage_integration_scope", scope),
+            ("storage_integration_kms_key_arn", kms_key_arn),
+        )
+        if value is not None
+    }
+
+
 def _normalize_function_version(version: Optional[Union[int, str]]) -> Optional[str]:
     if version is None:
         return None
@@ -1103,6 +1117,9 @@ class DBConnection(EnforceOverrides):
         definition: FunctionDefinition,
         *,
         secrets: Optional[Sequence[EnvVarSecret]] = None,
+        storage_integration: Optional[str] = None,
+        storage_integration_scope: Optional[str] = None,
+        storage_integration_kms_key_arn: Optional[str] = None,
         exist_ok: bool = False,
         namespace_path: Optional[List[str]] = None,
         refresh_lock: bool = False,
@@ -1126,6 +1143,15 @@ class DBConnection(EnforceOverrides):
             Function needs, each naming a Secret and the environment variable
             its value arrives in. The Function's source is unchanged by this;
             it reads the variable the way it already did.
+        storage_integration : str, optional
+            One AWS role Storage Integration supplying read-only Function input
+            objects through the AWS default credential chain.
+        storage_integration_scope : str, optional
+            A narrower S3 directory URI ending in `/` or an exact object URI.
+            Required for a catch-all integration. A concrete bucket or
+            directory is inherited when this argument is omitted.
+        storage_integration_kms_key_arn : str, optional
+            One AWS KMS key for reading SSE-KMS input objects.
         namespace_path : list of str, optional
             The namespace holding the Function. None or an empty list is the
             root namespace.
@@ -1136,6 +1162,8 @@ class DBConnection(EnforceOverrides):
             Display lifecycle state and elapsed time, or receive structured
             snapshots through a callback. See [Job.wait][lancedb.job.Job.wait].
 
+        Notes
+        -----
         When the registration job resolves, each resolved-environment warning
         reported by the server is emitted as a Python ``UserWarning``. Catalog
         reads do not replay those registration warnings.
@@ -1157,6 +1185,11 @@ class DBConnection(EnforceOverrides):
         job = self.create_function_async(
             definition,
             secrets=secrets,
+            **_function_input_storage_options(
+                storage_integration,
+                storage_integration_scope,
+                storage_integration_kms_key_arn,
+            ),
             exist_ok=exist_ok,
             namespace_path=namespace_path,
             refresh_lock=refresh_lock,
@@ -1170,6 +1203,9 @@ class DBConnection(EnforceOverrides):
         definition: FunctionDefinition,
         *,
         secrets: Optional[Sequence[EnvVarSecret]] = None,
+        storage_integration: Optional[str] = None,
+        storage_integration_scope: Optional[str] = None,
+        storage_integration_kms_key_arn: Optional[str] = None,
         exist_ok: bool = False,
         namespace_path: Optional[List[str]] = None,
         refresh_lock: bool = False,
@@ -1187,7 +1223,9 @@ class DBConnection(EnforceOverrides):
         ``refresh_lock`` asks the server to resolve a fresh environment lock
         instead of reusing the published version's lock. Waiting on the job
         emits the server's resolved-environment warnings as Python warnings;
-        reading the same version later does not repeat them.
+        reading the same version later does not repeat them. The Storage
+        Integration arguments have the same meaning as in
+        [create_function][lancedb.db.DBConnection.create_function].
         """
         raise NotImplementedError(
             _append_doc_url(
@@ -2373,7 +2411,7 @@ class LanceDBConnection(DBConnection):
         ``experimental-functions`` Cargo feature. Published packages leave it
         disabled; LanceDB Enterprise operations remain available.
         See
-        [DBConnection.create_materialized_view][lancedb.DBConnection.create_materialized_view].
+        [DBConnection.create_materialized_view][lancedb.db.DBConnection.create_materialized_view].
 
         Examples
         --------
@@ -2661,6 +2699,9 @@ class LanceDBConnection(DBConnection):
         definition: FunctionDefinition,
         *,
         secrets: Optional[Sequence[EnvVarSecret]] = None,
+        storage_integration: Optional[str] = None,
+        storage_integration_scope: Optional[str] = None,
+        storage_integration_kms_key_arn: Optional[str] = None,
         exist_ok: bool = False,
         namespace_path: Optional[List[str]] = None,
         refresh_lock: bool = False,
@@ -2669,6 +2710,11 @@ class LanceDBConnection(DBConnection):
             self._conn.create_function_async(
                 definition,
                 secrets=secrets,
+                **_function_input_storage_options(
+                    storage_integration,
+                    storage_integration_scope,
+                    storage_integration_kms_key_arn,
+                ),
                 exist_ok=exist_ok,
                 namespace_path=namespace_path,
                 refresh_lock=refresh_lock,
@@ -3800,7 +3846,7 @@ class AsyncConnection(object):
         ``experimental-functions`` Cargo feature. Published packages leave it
         disabled; LanceDB Enterprise operations remain available.
         See
-        [DBConnection.create_materialized_view][lancedb.DBConnection.create_materialized_view].
+        [DBConnection.create_materialized_view][lancedb.db.DBConnection.create_materialized_view].
         """
         _resource_options(
             total_cpu_millis,
@@ -4134,6 +4180,9 @@ class AsyncConnection(object):
         definition: FunctionDefinition,
         *,
         secrets: Optional[Sequence[EnvVarSecret]] = None,
+        storage_integration: Optional[str] = None,
+        storage_integration_scope: Optional[str] = None,
+        storage_integration_kms_key_arn: Optional[str] = None,
         exist_ok: bool = False,
         namespace_path: Optional[List[str]] = None,
         refresh_lock: bool = False,
@@ -4145,7 +4194,9 @@ class AsyncConnection(object):
 
         The server-side job builds the OCI image, then registers the completed
         artifact. The returned job has type ``query`` and the SQL query UUID as
-        its ID. Waiting on it returns the immutable Function version.
+        its ID. Waiting on it returns the immutable Function version. See
+        [create_function][lancedb.db.DBConnection.create_function] for the
+        Storage Integration arguments.
         ``secrets`` is a sequence of
         [EnvVarSecret][lancedb.secrets.EnvVarSecret], each naming a Secret and
         the environment variable its value arrives in. ``namespace_path`` is
@@ -4156,7 +4207,16 @@ class AsyncConnection(object):
         """
         if not isinstance(definition, FunctionDefinition):
             raise TypeError("create_function_async requires a @function definition")
-        request = definition.bind_secrets(secrets).with_refresh_lock(refresh_lock)
+        storage = _function_input_storage_options(
+            storage_integration,
+            storage_integration_scope,
+            storage_integration_kms_key_arn,
+        )
+        request = (
+            definition.bind_secrets(secrets)
+            .with_refresh_lock(refresh_lock)
+            ._with_input_storage(storage)
+        )
         inner = await self._inner.create_function_async(
             request.to_canonical_json(), namespace_path, exist_ok=exist_ok
         )
@@ -4561,7 +4621,7 @@ class AsyncConnection(object):
         """Create a view: a named query the database plans on every read.
 
         See
-        [DBConnection.create_view][lancedb.DBConnection.create_view].
+        [DBConnection.create_view][lancedb.db.DBConnection.create_view].
         """
         return _view_description(
             await self._inner.create_view(
@@ -4638,7 +4698,7 @@ class AsyncConnection(object):
         """Create a property graph over tables in its namespace.
 
         See
-        [DBConnection.create_property_graph][lancedb.DBConnection.create_property_graph].
+        [DBConnection.create_property_graph][lancedb.db.DBConnection.create_property_graph].
         """
         definition = _definition_json(nodes, edges)
         graph = AsyncPropertyGraph(self._inner, name, namespace_path)
@@ -4652,7 +4712,7 @@ class AsyncConnection(object):
         it exists.
 
         See
-        [DBConnection.open_property_graph][lancedb.DBConnection.open_property_graph].
+        [DBConnection.open_property_graph][lancedb.db.DBConnection.open_property_graph].
         """
         graph = AsyncPropertyGraph(self._inner, name, namespace_path)
         await graph.describe()

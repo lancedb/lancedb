@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import pytest
+
 
 def test_create_table_from_dicts():
     from tempfile import TemporaryDirectory
@@ -359,6 +361,45 @@ def test_create_table_from_iterator():
         print("Rows:", table.count_rows())
         # --8<-- [end:create_table_from_iterator]
         assert table.count_rows() == 10
+
+
+def test_add_from_record_batch_reader(tmp_db):
+    from pyarrow import record_batch
+
+    batches = [record_batch({"id": [1, 2]}), record_batch({"id": [3, 4]})]
+    table = tmp_db.create_table("sync_events", schema=batches[0].schema)
+    previous_version = table.version
+
+    # --8<-- [start:add_from_record_batch_reader]
+    from pyarrow import RecordBatchReader
+
+    reader = RecordBatchReader.from_batches(table.schema, batches)
+    result = table.add(reader)
+    print("Committed version", result.version)
+    # --8<-- [end:add_from_record_batch_reader]
+
+    assert table.version == result.version == previous_version + 1
+    assert table.count_rows() == 4
+
+
+@pytest.mark.asyncio
+async def test_add_from_record_batch_reader_async(mem_db_async):
+    from pyarrow import record_batch
+
+    batches = [record_batch({"id": [1, 2]}), record_batch({"id": [3, 4]})]
+    table = await mem_db_async.create_table("async_events", schema=batches[0].schema)
+    previous_version = await table.version()
+
+    # --8<-- [start:add_from_record_batch_reader_async]
+    from pyarrow import RecordBatchReader
+
+    reader = RecordBatchReader.from_batches(await table.schema(), batches)
+    result = await table.add(reader)
+    print("Committed version", result.version)
+    # --8<-- [end:add_from_record_batch_reader_async]
+
+    assert await table.version() == result.version == previous_version + 1
+    assert await table.count_rows() == 4
 
 
 def test_update_operation():

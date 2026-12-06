@@ -44,6 +44,27 @@ table.add_columns({"doubled": version(value=col("value"))})
 immutable version, so changing one produces a new version rather than
 altering rows a previous version already filled.
 
+{/*
+Draft for the upcoming Python SDK release with the `result_stability` keyword.
+
+Use `result_stability="input_and_context"` with a Python SDK that supports
+this keyword and a LanceDB Enterprise server that supports refresh recovery.
+With stable results and no side effects, refresh recovery can rerun work
+when it needs to recompute an affected fragment.
+
+```python
+from lancedb import function
+
+@function(result_stability="input_and_context")
+def double(value: int) -> int:
+    return value * 2
+```
+
+Declare stability only when repeated calls with the same inputs and
+execution context produce the same result. Omit the keyword or use
+`"per_call"` if results can vary between calls.
+*/}
+
 ## Supported Function signatures {#signature-types}
 
 A table's [Arrow schema](/sql/data-types#supported) can contain types that a
@@ -321,14 +342,11 @@ frames = db.create_table("frames", [
 
 ### Produce a blob {#produce-blobs}
 
-{/*
-Draft for the streaming Blob output release.
-
 Use `BlobWriter` during computed column refresh to produce a Blob v2 value in
-chunks. Register the Function with a Python SDK that exposes `BlobWriter`
-after upgrading the LanceDB Enterprise server and Function worker images to
-versions that support streaming Blob output. Keep returning `bytes` with an
-explicit Blob v2 output schema on deployments without writer support.
+chunks. Upgrade the server and Function worker images to LanceDB Enterprise
+1.16.0 before registering the Function with the `lancedb` Python SDK
+`0.42.0b38`. On deployments without writer support, return `bytes` with an
+explicit Blob v2 output schema.
 
 Import `BlobWriter` from `lancedb.functions`. In a scalar Function,
 `-> BlobWriter` infers a non-nullable Blob v2 output. For a vectorized
@@ -342,7 +360,6 @@ Open a writer with `BlobWriter.open()`, pass each chunk to `write()`, and
 return the sealed writer after leaving its context manager. For plain SQL
 `SELECT`, use a byte-returning Function within the query's Arrow output
 limits.
-*/}
 
 `extract_frame` reads one frame from a video and returns JPEG bytes. Its
 explicit output schema declares a Blob v2 result. The `BlobReader` input

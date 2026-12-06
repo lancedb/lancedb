@@ -48,8 +48,8 @@ class BTree:
     sizeof(Scalar) * 4096 bytes to find the correct row ids.
 
     This index is good for scalar columns with mostly distinct values and does best
-    when the query is highly selective. It works with numeric, temporal, and string
-    columns.
+    when the query is highly selective. It works with numeric, temporal, string,
+    and binary columns.
 
     The btree index does not currently have any parameters though parameters such as
     the block size may be added in the future.
@@ -266,6 +266,35 @@ class ScalarPlugin:
 
 
 @dataclass
+class BloomFilter:
+    """Describe a BloomFilter index configuration.
+
+    A `BloomFilter` index is a scalar index that stores a compact probabilistic
+    set-membership filter for each block of rows. It accelerates equality and
+    `IN (...)` filters on high-cardinality columns by skipping blocks that
+    provably cannot contain a queried value. A Bloom filter can report a false
+    positive but never a false negative, so candidate blocks are still scanned
+    and the results are identical with or without the index.
+
+    Unlike `Bitmap`, which does best on low-cardinality columns, `BloomFilter`
+    targets high-cardinality columns such as `id`, `uuid`, or `hash`.
+
+    Parameters
+    ----------
+    number_of_items: Optional[int], default None
+        The expected number of rows covered by each Bloom filter. Must be
+        greater than zero. When unset, Lance's default is used.
+    probability: Optional[float], default None
+        The desired false-positive probability for each Bloom filter. Must be
+        finite and strictly between 0 and 1; lower values use more space. When
+        unset, Lance's default is used.
+    """
+
+    number_of_items: Optional[int] = None
+    probability: Optional[float] = None
+
+
+@dataclass
 class FTS:
     """Describe a FTS index configuration.
 
@@ -407,10 +436,12 @@ class FTS:
 
     Notes
     -----
-    Model-backed tokenizers such as ``jieba/default`` and ``lindera/ipadic``
-    require tokenizer models in Lance's language model home. Set
-    ``LANCE_LANGUAGE_MODEL_HOME`` to override the default platform data
-    directory under ``lance/language_models``.
+    LanceDB Embedded downloads the default dictionary for ``jieba/default``,
+    ``lindera/ipadic``, ``lindera/ko-dic``, or ``lindera/unidic`` on first use
+    and reuses it offline. Downloads are cached in the platform cache directory
+    under ``lancedb/language-models``. To manage the files yourself, set
+    ``LANCE_LANGUAGE_MODEL_HOME`` to a populated model directory. This disables
+    downloads. Enterprise indexes use the dictionary installed on the server.
     """
 
     with_position: bool = False
@@ -1121,4 +1152,5 @@ __all__ = [
     "NGram",
     "RTree",
     "ScalarPlugin",
+    "BloomFilter",
 ]

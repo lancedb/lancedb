@@ -14,7 +14,7 @@ from test_remote_db import mock_lancedb_connection
 
 @pytest.fixture
 def legacy_table():
-    """Implement the pre-existing abstract API without the two new members."""
+    """Implement the pre-existing abstract API without newly added members."""
 
     def unsupported(self, *args, **kwargs):
         raise NotImplementedError
@@ -23,12 +23,11 @@ def legacy_table():
         self.metadata_updates.append(updates)
         return object()  # The deprecated wrapper must not expose this result.
 
-    # Supply concrete implementations through normal ABC class creation. Leave
-    # namespace and replace_field_metadata inherited, as an old subclass would.
+    # Leave the added methods inherited as an existing subclass would.
     implementations = {
         name: unsupported
         for name in Table.__abstractmethods__
-        if name not in {"namespace", "replace_field_metadata"}
+        if name not in {"namespace", "replace_field_metadata", "optimize_indices"}
     }
     implementations.update(
         name=property(lambda self: "legacy"),
@@ -56,6 +55,11 @@ def test_legacy_table_replace_field_metadata(legacy_table):
     assert legacy_table.metadata_updates == [
         {"path": "nested.field", "metadata": {"a": "b"}, "replace": True}
     ]
+
+
+def test_legacy_table_optimize_indices(legacy_table):
+    with pytest.raises(NotImplementedError, match="optimize_indices"):
+        legacy_table.optimize_indices(index_names=["id_idx"])
 
 
 def respond(request, body, status=200):
@@ -118,6 +122,21 @@ def test_remote_table_identifiers(namespace):
         table = db.open_table("rfm", namespace_path=namespace)
         assert table.namespace == namespace
         assert table.id == "$".join(namespace + ["rfm"])
+
+
+def test_remote_optimize_indices_uses_backend_support():
+    requests = []
+
+    def handler(request):
+        requests.append(request.path)
+        respond(request, {"version": 1, "schema": {"fields": []}})
+
+    with mock_lancedb_connection(handler) as db:
+        table = db.open_table("test")
+        requests.clear()
+        with pytest.raises(NotImplementedError, match="index optimization"):
+            table.optimize_indices(index_names=["id_idx"])
+        assert requests == []
 
 
 def test_remote_replace_field_metadata():

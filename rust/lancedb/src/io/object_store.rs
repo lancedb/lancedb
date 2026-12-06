@@ -38,7 +38,19 @@ trait PrimaryOnly {
 
 impl PrimaryOnly for Path {
     fn primary_only(&self) -> bool {
-        self.filename().unwrap_or("") == "_latest.manifest"
+        if self.filename() == Some("_latest.manifest") {
+            return true;
+        }
+        // Staged write state uses conditional creation. A write or failure on
+        // the secondary must not affect ownership of an authoritative slot.
+        let path = self.as_ref();
+        let staged = path
+            .rsplit_once("/data/_transactions/")
+            .map(|(_, staged)| staged)
+            .or_else(|| path.strip_prefix("data/_transactions/"));
+        staged
+            .and_then(|staged| staged.split_once('/'))
+            .is_some_and(|(upload, _)| uuid::Uuid::parse_str(upload).is_ok())
     }
 }
 

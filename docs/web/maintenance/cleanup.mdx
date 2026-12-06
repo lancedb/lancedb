@@ -60,19 +60,13 @@ data it inherited and its own older versions are pruned, cleanup prunes the
 fork version like any other.
 */}
 
-To keep a version recoverable, tag it, subject to the policy below, or keep
-the window wide enough to cover it.
+To keep a version recoverable, tag it or keep the window wide enough to cover
+it.
 
-Under the default policy, a tag can also stop cleanup. When a tagged version is
-older than the window and is not the latest, cleanup refuses to run: it raises
-an error naming the tag and prunes nothing. To let it proceed, move the tag to a
-version inside the window, delete the tag, or widen the window.
-
-A tag on the latest version does not stop cleanup. But `optimize()` compacts
-before it prunes, and compacting commits a new version whenever it merges
-files, so a tag on what was the latest version can become an older one by the
-time cleanup runs. `optimize()` then raises after compacting, and its index
-update does not run.
+In LanceDB Embedded, a tagged version older than the window doesn't stop
+cleanup: `optimize()` keeps it, prunes the other eligible versions and still
+runs its index update. To let cleanup remove a tagged version, delete its tag or
+move the tag to another version.
 
 Enterprise background cleanup keeps tagged snapshots while pruning unrelated
 expired versions. If you rely on reading untagged old versions, set the window
