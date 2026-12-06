@@ -1230,6 +1230,9 @@ describe.each(FIXED_STRIDE)("SDK running on Arrow %s", (major) => {
     });
 
     it("does not trust a schema after an embedding provider handoff", async () => {
+      const { EmbeddingFunction } = jest.requireActual<
+        typeof import("../lancedb/embedding/embedding_function")
+      >("../lancedb/embedding/embedding_function");
       const makeProviderCase = async (fastEnabled: boolean) => {
         rt.sdk.setVectorFastPathEnabled(fastEnabled);
         try {
@@ -1252,28 +1255,32 @@ describe.each(FIXED_STRIDE)("SDK running on Arrow %s", (major) => {
             ),
           ]);
           const secondRow = [1, 2];
-          const embeddings = {
-            sourceColumn: "src",
-            vectorColumn: "dest",
-            function: {
-              ndims: () => 2,
-              embeddingDataType: () => new rt.arrow.Float32(),
-              toJSON: () => ({}),
-              computeSourceEmbeddings: async (values: unknown[]) => {
-                const firstVec = values[0] as { type: ArrowNs.DataType };
-                Object.defineProperty(firstVec.type, "ArrayType", {
-                  value: makeMutatingArrayType(Float32Array, secondRow),
-                  configurable: true,
-                });
-                return values.map(() => [0.5, 0.5]);
-              },
-            },
-          };
+          class MutatingEmbedding extends EmbeddingFunction<{
+            type: ArrowNs.DataType;
+          }> {
+            ndims() {
+              return 2;
+            }
+            embeddingDataType() {
+              return new rt.arrow.Float32();
+            }
+            async computeSourceEmbeddings(
+              values: { type: ArrowNs.DataType }[],
+            ) {
+              Object.defineProperty(values[0].type, "ArrayType", {
+                value: makeMutatingArrayType(Float32Array, secondRow),
+                configurable: true,
+              });
+              return values.map(() => [0.5, 0.5]);
+            }
+          }
           await rt.sdk.convertToTable(
             [{ src: [1, 2] }],
-            embeddings as unknown as Parameters<
-              typeof rt.sdk.convertToTable
-            >[1],
+            {
+              sourceColumn: "src",
+              vectorColumn: "dest",
+              function: new MutatingEmbedding(),
+            },
             { schema },
             { schemaTrusted: true },
           );

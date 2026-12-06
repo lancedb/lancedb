@@ -2215,7 +2215,9 @@ export class LocalTable extends Table {
         // parseFunctions either yields a provider or reports malformed metadata.
         if (!embeddingFunc)
           throw new Error("Invalid embedding function metadata");
-        return await embeddingFunc.function.computeQueryEmbeddings(query);
+        return await embeddingFunc.function.computeQueryEmbeddingsWithRetry(
+          query,
+        );
       });
     }
 
@@ -2228,7 +2230,9 @@ export class LocalTable extends Table {
       if (!embeddingFunc) {
         throw new Error("No embedding functions are defined in the table");
       }
-      return await embeddingFunc.function.computeQueryEmbeddings(query);
+      return await embeddingFunc.function.computeQueryEmbeddingsWithRetry(
+        query,
+      );
     });
   }
 
