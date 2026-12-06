@@ -2356,16 +2356,21 @@ pub(super) async fn sort_by_column_chunked(
     // or `memory_limit` (including active run footprints + output batch headroom).
     let needs_view_or_dict_compaction = schema_has_view_or_dict(&sort_schema);
     loop {
-        let fan_in = choose_merge_fan_in(
-            &spilled_runs,
-            memory_limit,
-            chunk_budget,
-            needs_view_or_dict_compaction,
-            column,
-        )?;
-        if spilled_runs.len() <= fan_in {
+        // First check whether all remaining runs fit directly into the final merge
+        // using a single output buffer: the final merge yields batches directly to
+        // the caller without running an intermediate `compact_batch_sliced` pass.
+        let final_fan_in =
+            choose_merge_fan_in(&spilled_runs, memory_limit, chunk_budget, false, column)?;
+        if spilled_runs.len() <= final_fan_in {
             break;
         }
+        // An intermediate spill pass is required; reserve a second output buffer
+        // only when view/dictionary compaction can run during that intermediate pass.
+        let fan_in = if needs_view_or_dict_compaction {
+            choose_merge_fan_in(&spilled_runs, memory_limit, chunk_budget, true, column)?
+        } else {
+            final_fan_in
+        };
         let batch_runs: Vec<SpilledIpcRun> = (0..fan_in)
             .filter_map(|_| spilled_runs.pop_front())
             .collect();
@@ -3686,6 +3691,58 @@ mod tests {
             .flat_map(|b| b[ROW_ID].as_primitive::<UInt64Type>().values().to_vec())
             .collect();
         assert_eq!(ids, (0..n as u64).collect::<Vec<_>>());
+        assert_eq!(count_entries_in_dir(spill_dir.path()), 0);
+    }
+
+    #[tokio::test]
+    async fn test_fallback_sort_direct_final_merge_300kib_large_binary_plus_utf8_view_under_1mib() {
+        // Reproduces R6 catch: 2 runs each containing a 300 KiB `LargeBinary` plus
+        // a short `Utf8View` under a 1 MiB budget fit directly into the final 2-way
+        // merge (which yields directly without intermediate `compact_batch_sliced`),
+        // so `choose_merge_fan_in` must check direct final merge with 1x output
+        // headroom before reserving 2x output headroom for intermediate compaction.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new("payload", DataType::LargeBinary, false),
+            Field::new("tag", DataType::Utf8View, false),
+        ]));
+        assert!(schema_has_view_or_dict(&schema));
+
+        let p0 = vec![0x11u8; 300 * 1024];
+        let p1 = vec![0x22u8; 300 * 1024];
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt64Array::from(vec![8, 3])),
+                Arc::new(LargeBinaryArray::from(vec![p0.as_slice(), p1.as_slice()])),
+                Arc::new(StringViewArray::from(vec!["hi", "lo"])),
+            ],
+        )
+        .unwrap();
+
+        let spill_dir = tempfile::tempdir().unwrap();
+        let stream: SendableRecordBatchStream = Box::pin(SimpleRecordBatchStream::new(
+            futures::stream::once(std::future::ready(Ok(batch))),
+            schema,
+        ));
+        let sorted: Vec<RecordBatch> = sort_by_column_chunked(
+            stream,
+            ROW_ID,
+            TemporaryDirectory::Specific(spill_dir.path().to_path_buf()),
+            1024 * 1024, // 1 MiB -> 2 single-row runs -> direct final 2-way merge
+            false,
+        )
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+
+        let ids: Vec<u64> = sorted
+            .iter()
+            .flat_map(|b| b[ROW_ID].as_primitive::<UInt64Type>().values().to_vec())
+            .collect();
+        assert_eq!(ids, vec![3, 8]);
         assert_eq!(count_entries_in_dir(spill_dir.path()), 0);
     }
 }
