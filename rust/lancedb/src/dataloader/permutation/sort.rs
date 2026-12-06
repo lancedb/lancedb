@@ -1879,6 +1879,7 @@ fn heap_pop(heap: &mut Vec<usize>, active: &[Option<ActiveRunBatch>]) -> Option<
 struct KWayMergeState {
     readers: Vec<Option<StreamReader<BufReader<File>>>>,
     active: Vec<Option<ActiveRunBatch>>,
+    pending_refill: Option<usize>,
     heap: Vec<usize>,
     converter: RowConverter,
     sort_col_idx: usize,
@@ -1918,6 +1919,7 @@ impl KWayMergeState {
         let mut state = Self {
             readers,
             active: (0..n).map(|_| None).collect(),
+            pending_refill: None,
             heap: Vec::with_capacity(n),
             converter,
             sort_col_idx,
@@ -1968,10 +1970,14 @@ impl KWayMergeState {
         }
     }
 
-    /// Produces the next byte-bounded sorted batch, flushing and dropping any
-    /// exhausted input batch before refilling from disk so held RAM stays
-    /// strictly bounded by `active_runs + 1 output batch`.
+    /// Produces the next byte-bounded sorted batch, immediately freeing any
+    /// exhausted input batch and deferring disk refill until the start of the
+    /// next call (after the caller has consumed and dropped the yielded batch)
+    /// so refilled inputs never overlap with the emitted output batch.
     fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
+        if let Some(run_idx) = self.pending_refill.take() {
+            self.load_next_batch(run_idx)?;
+        }
         if self.heap.is_empty() {
             return Ok(None);
         }
@@ -2022,7 +2028,7 @@ impl KWayMergeState {
 
         if let Some(run_idx) = exhausted_run {
             self.active[run_idx] = None;
-            self.load_next_batch(run_idx)?;
+            self.pending_refill = Some(run_idx);
         }
 
         let out = if self.strip_tie {
@@ -2038,19 +2044,48 @@ impl KWayMergeState {
     }
 }
 
+fn data_type_has_view_or_dict(dt: &DataType) -> bool {
+    match dt {
+        DataType::Utf8View | DataType::BinaryView | DataType::Dictionary(_, _) => true,
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|f| data_type_has_view_or_dict(f.data_type())),
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::Map(f, _)
+        | DataType::RunEndEncoded(_, f) => data_type_has_view_or_dict(f.data_type()),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, f)| data_type_has_view_or_dict(f.data_type())),
+        _ => false,
+    }
+}
+
+fn schema_has_view_or_dict(schema: &Schema) -> bool {
+    schema
+        .fields()
+        .iter()
+        .any(|f| data_type_has_view_or_dict(f.data_type()))
+}
+
 /// Selects how many front runs (`>= 2` whenever `runs.len() >= 2`) can be
-/// merged simultaneously while keeping `sum(active_run_footprints) + output_batch`
+/// merged simultaneously while keeping `sum(active_run_footprints) + output_headroom`
 /// within `memory_limit`. Returns `ResourcesExhausted` if even the minimum
 /// 2-way merge would exceed `memory_limit`.
 fn choose_merge_fan_in(
     runs: &VecDeque<SpilledIpcRun>,
     memory_limit: usize,
     chunk_budget: usize,
+    needs_view_or_dict_compaction: bool,
     column: &str,
 ) -> Result<usize> {
     if runs.len() <= 1 {
         return Ok(runs.len());
     }
+    let out_multiplier = if needs_view_or_dict_compaction { 2 } else { 1 };
     let mut k = 0usize;
     let mut active_bytes = 0usize;
     let mut max_out_bytes = chunk_budget;
@@ -2060,7 +2095,7 @@ fn choose_merge_fan_in(
         }
         let next_active = active_bytes.saturating_add(run.max_merge_batch_bytes);
         let next_out = max_out_bytes.max(run.max_raw_batch_bytes);
-        let projected_total = next_active.saturating_add(next_out);
+        let projected_total = next_active.saturating_add(next_out.saturating_mul(out_multiplier));
         if projected_total > memory_limit {
             if k < 2 {
                 return Err(resources_exhausted_error(
@@ -2319,8 +2354,15 @@ pub(super) async fn sort_by_column_chunked(
 
     // Multi-pass fan-in reduction whenever open runs would exceed `MAX_OPEN_SPILL_FDS`
     // or `memory_limit` (including active run footprints + output batch headroom).
+    let needs_view_or_dict_compaction = schema_has_view_or_dict(&sort_schema);
     loop {
-        let fan_in = choose_merge_fan_in(&spilled_runs, memory_limit, chunk_budget, column)?;
+        let fan_in = choose_merge_fan_in(
+            &spilled_runs,
+            memory_limit,
+            chunk_budget,
+            needs_view_or_dict_compaction,
+            column,
+        )?;
         if spilled_runs.len() <= fan_in {
             break;
         }
@@ -2353,7 +2395,14 @@ pub(super) async fn sort_by_column_chunked(
                 let mut max_merge_batch_bytes = 1usize;
                 let mut max_raw_batch_bytes = 1usize;
                 while let Some(batch) = merger.next_batch()? {
-                    let compact = if batch.get_array_memory_size() > chunk_budget {
+                    // Only compact interleaved outputs for schemas containing `Utf8View`,
+                    // `BinaryView`, or `Dictionary` (where `interleave` may retain unused
+                    // shared buffers); primitive / `LargeBinary` / `Utf8` outputs from
+                    // `interleave_record_batch` are already exact-sized fresh allocations,
+                    // avoiding a redundant fourth payload copy during multi-pass merge.
+                    let compact = if needs_view_or_dict_compaction
+                        && batch.get_array_memory_size() > chunk_budget
+                    {
                         compact_batch_sliced(&batch)?
                     } else {
                         batch
@@ -3581,6 +3630,62 @@ mod tests {
             .flat_map(|b| b[ROW_ID].as_primitive::<UInt64Type>().values().to_vec())
             .collect();
         assert_eq!(ids, vec![1, 2]);
+        assert_eq!(count_entries_in_dir(spill_dir.path()), 0);
+    }
+
+    #[tokio::test]
+    async fn test_fallback_sort_multipass_300kib_large_binary_under_1mib_defers_refill_and_skips_redundant_copy()
+     {
+        // Reproduces R5 #4: 8 rows x 300 KiB `LargeBinary` under a 1 MiB budget.
+        // - `schema_has_view_or_dict` is `false`, so intermediate merge skips
+        //   redundant `compact_batch_sliced` copying;
+        // - `KWayMergeState::next_batch` frees exhausted active inputs and defers
+        //   disk refill until the next call so at most 3 payload buffers (900 KiB <= 1 MiB)
+        //   are ever simultaneously live.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new("payload", DataType::LargeBinary, false),
+        ]));
+        assert!(!schema_has_view_or_dict(&schema));
+
+        let n = 8usize;
+        let payloads: Vec<Vec<u8>> = (0..n)
+            .map(|i| vec![(i as u8).wrapping_add(1); 300 * 1024])
+            .collect();
+        let row_ids = UInt64Array::from_iter_values((0..n as u64).rev());
+        let bin_refs: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(row_ids),
+                Arc::new(LargeBinaryArray::from(bin_refs)),
+            ],
+        )
+        .unwrap();
+
+        let spill_dir = tempfile::tempdir().unwrap();
+        let stream: SendableRecordBatchStream = Box::pin(SimpleRecordBatchStream::new(
+            futures::stream::once(std::future::ready(Ok(batch))),
+            schema,
+        ));
+        let sorted: Vec<RecordBatch> = sort_by_column_chunked(
+            stream,
+            ROW_ID,
+            TemporaryDirectory::Specific(spill_dir.path().to_path_buf()),
+            1024 * 1024, // 1 MiB -> 8 single-row runs -> multi-pass 2-way merges
+            false,
+        )
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+
+        let ids: Vec<u64> = sorted
+            .iter()
+            .flat_map(|b| b[ROW_ID].as_primitive::<UInt64Type>().values().to_vec())
+            .collect();
+        assert_eq!(ids, (0..n as u64).collect::<Vec<_>>());
         assert_eq!(count_entries_in_dir(spill_dir.path()), 0);
     }
 }

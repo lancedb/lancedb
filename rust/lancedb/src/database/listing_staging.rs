@@ -79,21 +79,22 @@ pub mod test_hooks {
     static BEFORE_ATOMIC_V1_COMMIT_HOOKS: LazyLock<
         Mutex<HashMap<std::path::PathBuf, StagePauseHook>>,
     > = LazyLock::new(|| Mutex::new(HashMap::new()));
+    static AFTER_RECOVERY_HARD_LINK_HOOKS: LazyLock<
+        Mutex<HashMap<std::path::PathBuf, StagePauseHook>>,
+    > = LazyLock::new(|| Mutex::new(HashMap::new()));
     static INJECT_POST_VERSIONS_RENAME_FSYNC_ERR: LazyLock<Mutex<HashSet<std::path::PathBuf>>> =
         LazyLock::new(|| Mutex::new(HashSet::new()));
     static WORKER_DONE_NOTIFIES: LazyLock<Mutex<HashMap<String, std::sync::Arc<Notify>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
 
     pub struct PathHookGuard {
+        slot: &'static LazyLock<Mutex<HashMap<std::path::PathBuf, StagePauseHook>>>,
         target_dir: std::path::PathBuf,
     }
 
     impl Drop for PathHookGuard {
         fn drop(&mut self) {
-            BEFORE_ATOMIC_V1_COMMIT_HOOKS
-                .lock()
-                .unwrap()
-                .remove(&self.target_dir);
+            self.slot.lock().unwrap().remove(&self.target_dir);
         }
     }
 
@@ -186,6 +187,21 @@ pub mod test_hooks {
             .unwrap()
             .insert(target_dir.to_path_buf(), hook);
         PathHookGuard {
+            slot: &BEFORE_ATOMIC_V1_COMMIT_HOOKS,
+            target_dir: target_dir.to_path_buf(),
+        }
+    }
+
+    pub fn arm_after_recovery_hard_link(
+        target_dir: &std::path::Path,
+        hook: StagePauseHook,
+    ) -> PathHookGuard {
+        AFTER_RECOVERY_HARD_LINK_HOOKS
+            .lock()
+            .unwrap()
+            .insert(target_dir.to_path_buf(), hook);
+        PathHookGuard {
+            slot: &AFTER_RECOVERY_HARD_LINK_HOOKS,
             target_dir: target_dir.to_path_buf(),
         }
     }
@@ -238,6 +254,17 @@ pub mod test_hooks {
         if let Some(hook) = hook {
             hook.entered.notify_waiters();
             hook.release.notified().await;
+        }
+    }
+
+    pub(super) fn pause_after_recovery_hard_link_blocking(target_dir: &std::path::Path) {
+        let hook = AFTER_RECOVERY_HARD_LINK_HOOKS
+            .lock()
+            .unwrap()
+            .remove(target_dir);
+        if let Some(hook) = hook {
+            hook.entered.notify_waiters();
+            tokio::runtime::Handle::current().block_on(hook.release.notified());
         }
     }
 
@@ -691,20 +718,19 @@ fn has_committed_manifest_in_dir(versions_dir: &Path) -> std::io::Result<bool> {
     Ok(false)
 }
 
-fn has_other_committed_manifest_in_dir(
+/// Returns `true` only if the opposite naming scheme's version-1 manifest
+/// (`1.manifest` when publishing V2, or `18446744073709551614.manifest` when
+/// publishing V1) is present in `versions_dir`.
+///
+/// Checking strictly the opposite scheme's version-1 filename ensures a
+/// legitimate concurrent `append` that advances the newly created table to
+/// version 2+ (`2.manifest` or `18446744073709551613.manifest`) is never
+/// misclassified as a conflicting initial creation.
+fn has_conflicting_v1_manifest_in_dir(
     versions_dir: &Path,
-    own_manifest_filename: &str,
+    opposite_v1_filename: &str,
 ) -> std::io::Result<bool> {
-    for entry in std::fs::read_dir(versions_dir)? {
-        let entry = entry?;
-        if let Some(name) = entry.file_name().to_str()
-            && name != own_manifest_filename
-            && is_committed_manifest_filename(name)
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    versions_dir.join(opposite_v1_filename).try_exists()
 }
 
 fn has_in_flight_manifest_staging_file(versions_dir: &Path) -> std::io::Result<bool> {
@@ -719,32 +745,14 @@ fn has_in_flight_manifest_staging_file(versions_dir: &Path) -> std::io::Result<b
     Ok(false)
 }
 
-/// Publishes `staged_manifest` to `final_manifest_path` without ever overwriting
-/// an existing file (using atomic `hard_link`, falling back to `O_CREAT|O_EXCL`
-/// write on filesystems without hard-link support).
+/// Atomically publishes `staged_manifest` to `final_manifest_path` via
+/// `std::fs::hard_link` without ever overwriting an existing manifest or
+/// exposing a zero-byte file before contents are written.
 fn publish_manifest_create_only(
     staged_manifest: &Path,
     final_manifest_path: &Path,
-    manifest_bytes: &[u8],
-    local_fsync: bool,
 ) -> std::io::Result<()> {
-    match std::fs::hard_link(staged_manifest, final_manifest_path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
-        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
-            use std::io::Write;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(final_manifest_path)?;
-            f.write_all(manifest_bytes)?;
-            if local_fsync {
-                f.sync_all()?;
-            }
-            Ok(())
-        }
-        Err(e) => Err(e),
-    }
+    std::fs::hard_link(staged_manifest, final_manifest_path)
 }
 
 #[cfg(unix)]
@@ -826,6 +834,19 @@ async fn commit_initial_version_atomic_versions(
             CommitError::OtherError(lance::Error::io(format!(
                 "Invalid manifest path without filename: {path}"
             )))
+        })?
+        .to_string();
+    let opposite_scheme = match naming_scheme {
+        ManifestNamingScheme::V1 => ManifestNamingScheme::V2,
+        ManifestNamingScheme::V2 => ManifestNamingScheme::V1,
+    };
+    let opposite_v1_filename = opposite_scheme
+        .manifest_path(base_path, 1)
+        .filename()
+        .ok_or_else(|| {
+            CommitError::OtherError(lance::Error::io(
+                "Invalid opposite manifest path without filename".to_string(),
+            ))
         })?
         .to_string();
 
@@ -964,13 +985,11 @@ async fn commit_initial_version_atomic_versions(
                 }
 
                 let final_manifest_path = final_versions_dir.join(&manifest_filename);
-                // Atomically link (never overwrite an existing manifest on Unix).
-                if let Err(link_err) = publish_manifest_create_only(
-                    &staged_manifest,
-                    &final_manifest_path,
-                    &manifest_bytes,
-                    local_fsync,
-                ) {
+                // Atomically link (never overwrite an existing manifest or expose a
+                // zero-byte partial file).
+                if let Err(link_err) =
+                    publish_manifest_create_only(&staged_manifest, &final_manifest_path)
+                {
                     drop(lock_file);
                     drop(temp_ver);
                     cleanup_empty_created_parents(&created_chain.created_dirs);
@@ -984,10 +1003,14 @@ async fn commit_initial_version_atomic_versions(
                     ))));
                 }
 
+                #[cfg(test)]
+                test_hooks::pause_after_recovery_hard_link_blocking(&final_dir);
+
                 // Verify no external writer using the opposite manifest naming scheme
-                // committed concurrently between our pre-check and `hard_link`; if one
-                // did, roll back our manifest immediately so mixed V1+V2 never persists.
-                if has_other_committed_manifest_in_dir(&final_versions_dir, &manifest_filename)
+                // published a conflicting version-1 manifest concurrently between our
+                // pre-check and `hard_link`. Strictly ignore version 2+ manifests
+                // created by a legitimate concurrent `append` after v1 became visible.
+                if has_conflicting_v1_manifest_in_dir(&final_versions_dir, &opposite_v1_filename)
                     .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?
                 {
                     let _ = std::fs::remove_file(&final_manifest_path);
@@ -4283,9 +4306,7 @@ mod tests {
         let staged_path = dir.path().join("loser_staged.manifest");
         std::fs::write(&staged_path, b"loser-v1-bytes").unwrap();
 
-        let err =
-            publish_manifest_create_only(&staged_path, &winner_path, b"loser-v1-bytes", false)
-                .unwrap_err();
+        let err = publish_manifest_create_only(&staged_path, &winner_path).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&winner_path).unwrap(), b"winner-v1-bytes");
 
@@ -4387,5 +4408,61 @@ mod tests {
             q_params.commit_handler.is_some(),
             "query-string local file:// URI must attach AtomicInitialVersionCommitHandler"
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_recovery_publish_concurrent_append_v2_does_not_delete_v1() {
+        // Reproduces R5 #2: `_versions/` has an interrupted `.tmp` file so create
+        // takes the recovery `hard_link` path. Immediately after `hard_link`
+        // publishes version 1 (before post-link verification runs), another reader
+        // opens version 1 and appends version 2. Resuming create MUST succeed and
+        // MUST preserve both version 1 and version 2 intact!
+        let dir = tempfile::tempdir().unwrap();
+        let target_dir = dir.path().join("recovery_append_v2.lance");
+        let versions_dir = target_dir.join("_versions");
+        std::fs::create_dir_all(&versions_dir).unwrap();
+        std::fs::write(versions_dir.join(".tmp-interrupted-manifest"), b"partial").unwrap();
+
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let _h = test_hooks::arm_after_recovery_hard_link(
+            &target_dir,
+            test_hooks::StagePauseHook {
+                entered: entered.clone(),
+                release: release.clone(),
+            },
+        );
+
+        let db_clone = db.clone();
+        let create_task = tokio::spawn(async move {
+            db_clone
+                .create_table("recovery_append_v2", int_batch(vec![1, 2, 3]))
+                .execute()
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .unwrap();
+
+        // Version 1 is now published via `hard_link`; open it and append version 2!
+        let opened_v1 = db.open_table("recovery_append_v2").execute().await.unwrap();
+        opened_v1.add(int_batch(vec![4])).execute().await.unwrap();
+
+        // Resume create -> must NOT treat version 2 as a conflict or delete version 1!
+        release.notify_waiters();
+        let _created = create_task.await.unwrap().unwrap();
+
+        let final_tbl = db.open_table("recovery_append_v2").execute().await.unwrap();
+        assert_eq!(read_ids(&final_tbl).await, vec![1, 2, 3, 4]);
+        let ds = final_tbl.as_native().unwrap().dataset.get().await.unwrap();
+        let v1 = ds.checkout_version(1).await.unwrap();
+        assert_eq!(v1.count_rows(None).await.unwrap(), 3);
     }
 }
