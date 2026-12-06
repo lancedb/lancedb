@@ -33,6 +33,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
 from multiprocessing import RawArray, get_all_start_methods, get_context
 from typing import Any, Callable, cast, Iterator, Literal, NamedTuple, Optional, Union
+from urllib.parse import urlsplit
 
 import numpy as np
 import pyarrow as pa
@@ -72,11 +73,17 @@ DEFAULT_PREFETCH_BATCHES = 4
 # was flat across window sizes.
 DEFAULT_WINDOW_BLOCKS = 8
 _UNSET = object()
+# Checkpoint schema version emitted by StreamingDataset.state_dict().
+# Version 1 refers to legacy checkpoints saved before provenance metadata was
+# added; load_state_dict() and merge_state_dicts() remain backward-compatible
+# with v1 checkpoints.
+CHECKPOINT_VERSION = 2
+_SUPPORTED_CHECKPOINT_VERSIONS = (1, CHECKPOINT_VERSION)
+
 # Checkpoint keys pinning the 2-phase read order; absent in 1-phase checkpoints.
 # block_size comes first so a 1-phase/2-phase mix reports the mode setting.
 _TWO_PHASE_CHECKPOINT_KEYS = (
     "block_size",
-    "shuffle",
     "max_shuffle_distance",
     "reshuffle_blocks_per_epoch",
 )
@@ -84,6 +91,325 @@ _EXTERNAL_PLAN_CHECKPOINT_KEYS = (
     "plan_base_version",
     "plan_base_branch",
 )
+_CHECKPOINT_PROVENANCE_KEYS = (
+    "table_id",
+    "table_uri_fingerprint",
+    "table_branch",
+    "table_version",
+    "table_generation",
+    "filter",
+    "columns",
+    "output_schema_fingerprint",
+    "shuffle",
+    "shuffle_clump_size",
+    "plan_mode",
+    "on_transform_error",
+    "policy_fingerprint",
+)
+_COMPACTION_NOOP_METADATA_KEYS = (
+    "total_rows",
+    "total_data_file_rows",
+    "total_deletion_file_rows",
+    "total_fragments",
+    "total_data_files",
+    "total_files_size",
+)
+
+
+def _strip_field_metadata(field: pa.Field) -> pa.Field:
+    """Return a copy of ``field`` with metadata stripped recursively."""
+    field_type = field.type
+    if pa.types.is_struct(field_type):
+        field_type = pa.struct(
+            [
+                _strip_field_metadata(field_type.field(i))
+                for i in range(field_type.num_fields)
+            ]
+        )
+    elif pa.types.is_list(field_type):
+        field_type = pa.list_(_strip_field_metadata(field_type.value_field))
+    elif pa.types.is_large_list(field_type):
+        field_type = pa.large_list(_strip_field_metadata(field_type.value_field))
+    elif pa.types.is_fixed_size_list(field_type):
+        field_type = pa.list_(
+            _strip_field_metadata(field_type.value_field), field_type.list_size
+        )
+    return pa.field(field.name, field_type, nullable=field.nullable)
+
+
+def _schema_fingerprint(schema: pa.Schema) -> str:
+    """Compute a deterministic SHA-256 fingerprint for an output Arrow schema."""
+    canonical = pa.schema([_strip_field_metadata(field) for field in schema])
+    return hashlib.sha256(canonical.serialize().to_pybytes()).hexdigest()
+
+
+def _normalize_checkpoint_columns(
+    columns: Optional[list[str] | dict[str, str]],
+) -> Optional[list[str] | dict[str, str]]:
+    """Return a JSON/pickle-safe copy of the column projection specification."""
+    if columns is None:
+        return None
+    if isinstance(columns, dict):
+        return dict(columns)
+    return list(columns)
+
+
+def _resolve_output_schema(
+    table, columns: Optional[list[str] | dict[str, str]]
+) -> pa.Schema:
+    """Resolve the projected Arrow schema without scanning table rows."""
+    if columns is None:
+        return table.schema
+    if isinstance(columns, dict):
+        return table.search().select(columns).limit(1).output_schema()
+    try:
+        return pa.schema([table.schema.field(name) for name in columns])
+    except KeyError:
+        return table.search().select(list(columns)).limit(1).output_schema()
+
+
+def _sanitize_uri_for_identity(uri: str) -> str:
+    """Normalize a database/backend URI without embedding credentials or queries."""
+    parsed = urlsplit(uri)
+    if not parsed.scheme or parsed.scheme == "file":
+        local_path = parsed.path if parsed.scheme == "file" else uri
+        return os.path.realpath(local_path)
+    if parsed.scheme == "memory":
+        return "memory://"
+    host = parsed.hostname or ""
+    port = f":{parsed.port}" if parsed.port is not None else ""
+    return f"{parsed.scheme}://{host}{port}{parsed.path}"
+
+
+def _generation_for_version(table, version: int) -> Optional[str]:
+    """Return an immutable generation token for ``version`` on ``table``.
+
+    On Embedded Lance tables (non-``memory://``), prefers the transaction UUID
+    for ``version`` (survives retention cleanup of older manifests) and falls
+    back to ``table.list_versions()`` timestamps when optional ``pylance`` is
+    not installed. On ``memory://`` and Enterprise tables, uses the manifest
+    timestamp for ``version`` from ``table.list_versions()``.
+    """
+    conn = getattr(table, "_conn", None)
+    raw_uri = getattr(conn, "uri", None) or getattr(table, "_dataset_uri", "") or ""
+    if isinstance(table, LanceTable) and not str(raw_uri).startswith("memory://"):
+        try:
+            lance_ds = table.to_lance()
+            return f"tx:{version}:{lance_ds.read_transaction(version).uuid}"
+        except Exception:
+            pass
+    try:
+        for entry in table.list_versions():
+            if entry.get("version") == version:
+                ts = entry.get("timestamp")
+                if ts is not None:
+                    # list_versions() exposes naive local datetimes; convert to
+                    # UTC epoch microseconds so generation is timezone-agnostic.
+                    utc_us = int(round(ts.timestamp() * 1_000_000))
+                    return f"ts:{version}:{utc_us}"
+                break
+    except Exception:
+        return None
+    return None
+
+
+def _compute_table_identity(
+    table, pinned_version: int
+) -> tuple[Optional[str], Optional[str]]:
+    """Compute a credential-free backend URI fingerprint and snapshot generation.
+
+    ``table_uri_fingerprint`` binds the checkpoint to the database/backend and
+    table identifier without embedding credentials. ``table_generation`` binds
+    it to ``pinned_version``'s own transaction UUID (or manifest timestamp) so
+    dropping and recreating a table is detected while normal retention cleanup
+    of older versions preserves the current snapshot's generation.
+    """
+    table_id = getattr(table, "id", table.name)
+    backend_coord: Optional[str] = None
+    if isinstance(table, LanceTable):
+        conn = getattr(table, "_conn", None)
+        raw_uri = getattr(conn, "uri", None) or getattr(table, "_dataset_uri", "") or ""
+        if str(raw_uri).startswith("memory://"):
+            backend_coord = f"memory:{id(conn)}"
+        elif raw_uri:
+            backend_coord = f"embedded:{_sanitize_uri_for_identity(str(raw_uri))}"
+    else:
+        db_name = getattr(table, "db_name", None) or ""
+        db_url = ""
+        region = ""
+        host_override = ""
+        raw_conn_state = getattr(table, "_connection_state", None)
+        conn_obj = (
+            getattr(raw_conn_state, "__self__", None)
+            if callable(raw_conn_state)
+            else None
+        )
+        if conn_obj is not None:
+            raw_db_url = getattr(conn_obj, "db_url", None)
+            if raw_db_url:
+                db_url = _sanitize_uri_for_identity(str(raw_db_url))
+            region = str(getattr(conn_obj, "region", None) or "")
+            raw_host = getattr(conn_obj, "host_override", None)
+            if raw_host:
+                host_override = _sanitize_uri_for_identity(str(raw_host))
+        else:
+            serialized: Optional[str] = None
+            if isinstance(raw_conn_state, str):
+                serialized = raw_conn_state
+            else:
+                conn_state_fn = getattr(table, "_serialized_connection_state", None)
+                if callable(conn_state_fn):
+                    try:
+                        serialized = conn_state_fn()
+                    except Exception:
+                        serialized = None
+            if isinstance(serialized, str):
+                try:
+                    parsed_state = json.loads(serialized)
+                    if isinstance(parsed_state, dict):
+                        raw_db_url = parsed_state.get("db_url")
+                        if raw_db_url:
+                            db_url = _sanitize_uri_for_identity(str(raw_db_url))
+                        region = str(parsed_state.get("region") or "")
+                        raw_host = parsed_state.get("host_override")
+                        if raw_host:
+                            host_override = _sanitize_uri_for_identity(str(raw_host))
+                except Exception:
+                    pass
+        has_db = bool(db_name or db_url)
+        has_endpoint = bool(host_override or region)
+        if has_db and has_endpoint:
+            backend_coord = json.dumps(
+                ["enterprise", db_name, db_url, region, host_override],
+                separators=(",", ":"),
+            )
+
+    uri_fp: Optional[str] = None
+    if backend_coord is not None:
+        uri_fp = hashlib.sha256(
+            json.dumps([backend_coord, table_id], separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+
+    generation = _generation_for_version(table, pinned_version)
+    return uri_fp, generation
+
+
+def _extract_plan_base_pin(
+    perm_table: Optional[LanceTable],
+) -> tuple[Optional[int], Optional[str]]:
+    """Read ``base_version`` and ``base_branch`` pinned in a permutation table."""
+    if perm_table is None:
+        return None, None
+    metadata = dict(perm_table.schema.metadata or {})
+    raw_version = metadata.get(b"base_version")
+    base_version: Optional[int] = None
+    if raw_version is not None:
+        try:
+            base_version = int(raw_version.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            base_version = None
+    raw_branch = metadata.get(b"base_branch")
+    base_branch: Optional[str] = None
+    if raw_branch is not None:
+        try:
+            decoded = raw_branch.decode("utf-8")
+            base_branch = decoded or None
+        except UnicodeDecodeError:
+            base_branch = None
+    return base_version, base_branch
+
+
+def _checkout_private_snapshot(table, version: Optional[int], branch: Optional[str]):
+    """Return a private table handle pinned to ``(version, branch)`` without
+    mutating the caller's ``table`` handle.
+    """
+    if version is None:
+        return table
+    conn_uri = getattr(getattr(table, "_conn", None), "uri", "")
+    if str(conn_uri).startswith("memory://"):
+        return table
+    try:
+        if isinstance(table, LanceTable):
+            if branch != table.current_branch():
+                handle = table._conn.open_table(
+                    table.name,
+                    namespace=getattr(table, "namespace", None) or None,
+                    branch=branch,
+                )
+            else:
+                handle = table._private_copy()
+        else:
+            handle = deepcopy(table)
+        handle.checkout(version)
+        return handle
+    except Exception:
+        return table
+
+
+def _parse_checkpoint_version(state: dict, source: str) -> int:
+    """Validate and return the checkpoint schema version (defaulting to legacy v1)."""
+    if "checkpoint_version" not in state:
+        return 1
+    version = state["checkpoint_version"]
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise ValueError(
+            f"Unsupported checkpoint_version in {source}: {version!r}; "
+            f"supported versions are {list(_SUPPORTED_CHECKPOINT_VERSIONS)}"
+        )
+    if version not in _SUPPORTED_CHECKPOINT_VERSIONS:
+        raise ValueError(
+            f"Unsupported checkpoint_version in {source}: {version}; "
+            f"supported versions are {list(_SUPPORTED_CHECKPOINT_VERSIONS)}"
+        )
+    return version
+
+
+def _is_compaction_only_version_advance(
+    table, saved_version: int, current_version: int
+) -> bool:
+    """Return True if every version in (saved_version, current_version] on an
+    Embedded LanceTable is a non-data-mutating maintenance operation (compaction,
+    index creation, or fragment reservation).
+    """
+    if not isinstance(table, LanceTable) or current_version <= saved_version:
+        return False
+    conn_uri = getattr(getattr(table, "_conn", None), "uri", "")
+    if conn_uri.startswith("memory://"):
+        return False
+    try:
+        from lance._dataset.transaction import LanceOperation
+
+        lance_ds = table.to_lance()
+        version_meta = {
+            entry["version"]: entry.get("metadata") or {}
+            for entry in table.list_versions()
+        }
+    except Exception:
+        return False
+
+    saved_rows = version_meta.get(saved_version, {}).get("total_rows")
+    for version in range(saved_version + 1, current_version + 1):
+        try:
+            tx = lance_ds.read_transaction(version)
+        except Exception:
+            return False
+        op = tx.operation
+        cur_meta = version_meta.get(version, {})
+        if isinstance(op, (LanceOperation.Rewrite, LanceOperation.CreateIndex)):
+            if saved_rows is not None and cur_meta.get("total_rows") != saved_rows:
+                return False
+            continue
+        if type(op) is LanceOperation.BaseOperation:
+            prev_meta = version_meta.get(version - 1)
+            if prev_meta is None:
+                return False
+            if all(
+                cur_meta.get(key) == prev_meta.get(key)
+                for key in _COMPACTION_NOOP_METADATA_KEYS
+            ):
+                continue
+        return False
+    return True
 
 
 def _validate_external_plan(
@@ -981,6 +1307,13 @@ class StreamingDataset(IterableDataset):
         that need to simulate multiple workers without spawning real processes.
         If both this and the real worker info are non-None a warning is logged
         and the override takes precedence.
+    policy_fingerprint:
+        Optional caller-provided non-empty string recorded in
+        ``state_dict()`` and verified by ``load_state_dict()`` and
+        ``merge_state_dicts()``.  Use this to bind checkpoints to
+        application-level settings that ``StreamingDataset`` cannot derive
+        itself, such as transform versions, duration boundaries, tail/padding
+        policy, gradient accumulation steps, or strict worker/topology pinning.
     """
 
     def __init__(
@@ -1018,6 +1351,7 @@ class StreamingDataset(IterableDataset):
         transform_queue_depth: Optional[int] = None,
         connection_factory: Optional[Callable[[str], Any]] = None,
         worker_info_override=None,
+        policy_fingerprint: Optional[str] = None,
         # Deprecated; use io_queue_depth instead.
         prefetch_batches: Optional[int] = None,
     ):
@@ -1212,6 +1546,14 @@ class StreamingDataset(IterableDataset):
             raise ValueError("fill_value and repair require on_transform_error='fill'")
         if transform_queue_depth is not None and transform_queue_depth <= 0:
             raise ValueError("transform_queue_depth must be greater than 0")
+        if policy_fingerprint is not None:
+            if not isinstance(policy_fingerprint, str):
+                raise TypeError(
+                    "policy_fingerprint must be a str or None, "
+                    f"got {type(policy_fingerprint).__name__}"
+                )
+            if not policy_fingerprint:
+                raise ValueError("policy_fingerprint must be a non-empty string")
 
         self._table = table
         self._num_splits = num_splits
@@ -1238,6 +1580,12 @@ class StreamingDataset(IterableDataset):
         self._transform_queue_depth = transform_queue_depth
         self._connection_factory = connection_factory
         self._worker_info_override = worker_info_override
+        self._policy_fingerprint = policy_fingerprint
+        self._table_id: str = getattr(table, "id", table.name)
+        self._checkpoint_columns = _normalize_checkpoint_columns(self._columns)
+        self._checkpoint_on_transform_error: str = (
+            on_transform_error if isinstance(on_transform_error, str) else "callable"
+        )
 
         # Packing resume state: permutation positions and partial-block buffers.
         self._pack_consumed: list[int] = [0] * num_splits
@@ -1308,6 +1656,18 @@ class StreamingDataset(IterableDataset):
             self._perm_table = pinned_external_plan
             self._uses_split_strategy = False
             self._uses_external_plan = True
+            self._plan_mode = "external"
+            self._table_version: int = (
+                plan_base_version if plan_base_version is not None else table.version
+            )
+            self._table_branch: Optional[str] = (
+                plan_base_branch
+                if plan_base_version is not None
+                else table.current_branch()
+            )
+            provenance_table = _checkout_private_snapshot(
+                table, self._table_version, self._table_branch
+            )
             self._perm_fingerprint_cache: Optional[str] = plan_fingerprint
             self._plan_version: Optional[int] = plan_version
             self._plan_branch: Optional[str] = plan_branch
@@ -1424,6 +1784,10 @@ class StreamingDataset(IterableDataset):
             # These fields still drive common checkpoint code.
             self._uses_split_strategy = False
             self._uses_external_plan = False
+            self._plan_mode = "two_phase"
+            self._table_version = self._pinned_version
+            self._table_branch = self._pinned_branch
+            provenance_table = pinned_for_setup
             self._perm_fingerprint_cache: Optional[str] = None
             self._plan_version = None
             self._plan_branch = None
@@ -1445,6 +1809,8 @@ class StreamingDataset(IterableDataset):
                 else self._window_blocks * block_size
             )
         else:  # 1-phase shuffled read
+            pre_plan_version = table.version
+            pre_plan_branch = table.current_branch()
             # Build the permutation table once, deterministically.
             builder = permutation_builder(table)
             if filter is not None:
@@ -1500,11 +1866,45 @@ class StreamingDataset(IterableDataset):
             # across compaction.
             self._uses_split_strategy = split_strategy is not None
             self._uses_external_plan = False
+            self._plan_mode = (
+                "split_strategy" if split_strategy is not None else "default"
+            )
+            # Derive the snapshot version and branch from the built permutation
+            # plan's pinned metadata so a concurrent write during construction
+            # cannot mislabel a v1 plan as v2.
+            pinned_plan_version, pinned_plan_branch = _extract_plan_base_pin(
+                self._perm_table
+            )
+            if pinned_plan_version is not None:
+                self._table_version = pinned_plan_version
+                self._table_branch = pinned_plan_branch
+            else:
+                self._table_version = pre_plan_version
+                self._table_branch = pre_plan_branch
+            provenance_table = _checkout_private_snapshot(
+                table, self._table_version, self._table_branch
+            )
             self._perm_fingerprint_cache: Optional[str] = None
             self._plan_version = plan_version
             self._plan_branch = plan_branch
             self._plan_base_version = None
             self._plan_base_branch = None
+
+        # Derive backend/source identity from the caller's original table (so
+        # private memory:// snapshot copies don't mint fresh connection IDs or
+        # timestamps), while reading version, branch, and output schema from
+        # the pinned snapshot handle.
+        self._table_uri_fingerprint, self._table_generation = _compute_table_identity(
+            table, self._table_version
+        )
+        try:
+            self._output_schema_fingerprint: Optional[str] = _schema_fingerprint(
+                _resolve_output_schema(provenance_table, self._columns)
+            )
+        except Exception:
+            # Defer invalid-column errors to iteration or checkpointing so
+            # construction preserves existing lazy-validation behavior.
+            self._output_schema_fingerprint = None
 
         if self._blocks_per_epoch == "auto":
             self._blocks_per_epoch = self._estimate_blocks_per_epoch()
@@ -2833,15 +3233,144 @@ class StreamingDataset(IterableDataset):
                 "rows."
             )
 
+    def _ensure_output_schema_fingerprint(self) -> str:
+        if self._output_schema_fingerprint is None:
+            self._output_schema_fingerprint = _schema_fingerprint(
+                _resolve_output_schema(self._table, self._columns)
+            )
+        return self._output_schema_fingerprint
+
+    def _checkpoint_provenance(self) -> dict:
+        """Versioned provenance metadata binding a checkpoint to its dataset."""
+        return {
+            "checkpoint_version": CHECKPOINT_VERSION,
+            "table_id": self._table_id,
+            "table_uri_fingerprint": self._table_uri_fingerprint,
+            "table_generation": self._table_generation,
+            "table_version": self._table_version,
+            "table_branch": self._table_branch,
+            "filter": self._filter,
+            "columns": _normalize_checkpoint_columns(self._checkpoint_columns),
+            "output_schema_fingerprint": self._ensure_output_schema_fingerprint(),
+            "shuffle": self._shuffle,
+            "shuffle_clump_size": self._shuffle_clump_size,
+            "plan_mode": self._plan_mode,
+            "on_transform_error": self._checkpoint_on_transform_error,
+            "policy_fingerprint": self._policy_fingerprint,
+        }
+
+    def _validate_checkpoint_provenance(
+        self,
+        state: dict,
+        source: str,
+        *,
+        allow_compaction: bool,
+        require_identity: bool = True,
+    ) -> int:
+        """Validate schema version and provenance fields without mutating self."""
+        checkpoint_version = _parse_checkpoint_version(state, source)
+        for key in ("num_splits", "shuffle_seed"):
+            if key not in state:
+                raise ValueError(f"{source} is missing required field {key!r}")
+        if state["num_splits"] != self._num_splits:
+            raise ValueError(
+                f"num_splits mismatch: {source} has {state['num_splits']}, "
+                f"current dataset has {self._num_splits}"
+            )
+        self._check_plan_checkpoint_identity(state, source)
+        if state["shuffle_seed"] != self._shuffle_seed:
+            raise ValueError(
+                f"shuffle_seed mismatch: {source} has {state['shuffle_seed']}, "
+                f"current dataset has {self._shuffle_seed}"
+            )
+        self._check_two_phase_checkpoint_config(state, source)
+        if "epoch" in state or checkpoint_version >= 2:
+            if "epoch" not in state:
+                raise ValueError(
+                    f"{source} is missing required provenance field 'epoch'"
+                )
+            if state["epoch"] != self._epoch:
+                raise ValueError(
+                    f"epoch mismatch: {source} has {state['epoch']}, "
+                    f"current dataset has {self._epoch}"
+                )
+
+        ours = self._checkpoint_provenance()
+        compaction_advanced = False
+        for key in _CHECKPOINT_PROVENANCE_KEYS:
+            if key not in state:
+                if checkpoint_version >= 2:
+                    raise ValueError(
+                        f"{source} is missing required provenance field {key!r}"
+                    )
+                continue
+            saved_val = state[key]
+            cur_val = ours[key]
+            if key == "table_uri_fingerprint":
+                if require_identity and (saved_val is None or cur_val is None):
+                    raise ValueError(
+                        "table_uri_fingerprint is unavailable; cannot verify "
+                        "dataset backend identity on resume"
+                    )
+                if saved_val != cur_val:
+                    raise ValueError(
+                        f"table_uri_fingerprint mismatch: {source} has {saved_val!r}, "
+                        f"current dataset has {cur_val!r}"
+                    )
+                continue
+            if key == "table_version":
+                if saved_val == cur_val:
+                    continue
+                if (
+                    allow_compaction
+                    and self._plan_mode == "default"
+                    and isinstance(saved_val, int)
+                    and not isinstance(saved_val, bool)
+                    and _is_compaction_only_version_advance(
+                        self._table, saved_val, cur_val
+                    )
+                ):
+                    compaction_advanced = True
+                    continue
+                raise ValueError(
+                    f"table_version mismatch: {source} has {saved_val}, "
+                    f"current dataset has {cur_val}"
+                )
+            if key == "table_generation":
+                expected_gen = (
+                    _generation_for_version(self._table, state["table_version"])
+                    if compaction_advanced
+                    else cur_val
+                )
+                if require_identity and (saved_val is None or expected_gen is None):
+                    raise ValueError(
+                        "table_generation is unavailable; cannot verify "
+                        "dataset generation on resume"
+                    )
+                if saved_val != expected_gen:
+                    raise ValueError(
+                        f"table_generation mismatch: {source} has {saved_val!r}, "
+                        f"current dataset has {expected_gen!r}"
+                    )
+                continue
+            if saved_val != cur_val:
+                raise ValueError(
+                    f"{key} mismatch: {source} has {saved_val!r}, "
+                    f"current dataset has {cur_val!r}"
+                )
+        return checkpoint_version
+
     def _checkpoint_snapshot(self) -> dict:
         # Only recorded for external plans and split_strategy: split_random /
         # split_sequential are already pinned by shuffle_seed/num_splits below,
         # and row ids are not stable across compaction by default, so
         # fingerprinting them unconditionally would reject an otherwise-valid
         # resume after the table got compacted.
+        provenance = self._checkpoint_provenance()
         plan_identity = self._plan_checkpoint_metadata()
         if self._pack_sequences is not None:
             return {
+                **provenance,
                 "shuffle_seed": self._shuffle_seed,
                 "num_splits": self._num_splits,
                 **plan_identity,
@@ -2864,6 +3393,7 @@ class StreamingDataset(IterableDataset):
             for split in range(self._num_splits)
         ]
         return {
+            **provenance,
             "shuffle_seed": self._shuffle_seed,
             "num_splits": self._num_splits,
             **plan_identity,
@@ -2928,18 +3458,12 @@ class StreamingDataset(IterableDataset):
 
     def _commit_worker_state(self, state: dict, *, require_uniform: bool) -> None:
         """Merge one trainer-consumed worker batch into parent state."""
-        for key, expected in (
-            ("shuffle_seed", self._shuffle_seed),
-            ("num_splits", self._num_splits),
-            ("epoch", self._epoch),
-        ):
-            if state.get(key) != expected:
-                raise ValueError(
-                    f"{key} mismatch in worker checkpoint: "
-                    f"{state.get(key)} != {expected}"
-                )
-        self._check_plan_checkpoint_identity(state, "worker checkpoint")
-        self._check_two_phase_checkpoint_config(state, "worker checkpoint")
+        self._validate_checkpoint_provenance(
+            state,
+            "worker checkpoint",
+            allow_compaction=False,
+            require_identity=False,
+        )
         packed = "pack_buffers" in state
         if packed != (self._pack_sequences is not None):
             raise ValueError("worker checkpoint mode does not match the dataset")
@@ -2997,38 +3521,38 @@ class StreamingDataset(IterableDataset):
     def load_state_dict(self, state: dict) -> None:
         """Resume from a previously snapshotted state.
 
-        Raises ``ValueError`` if ``num_splits`` or ``shuffle_seed`` differ
-        from the checkpoint, since a different split structure or shuffle order
-        makes mid-epoch resumption meaningless. Also raises if the checkpoint
-        was built with ``permutation_table`` or ``split_strategy`` and records
-        a permutation identity (fingerprint, ``plan_base_version``, or
-        ``plan_base_branch``) that does not match the current dataset -- this
-        catches a changed, overwritten, or non-deterministically-reseeded plan
-        that ``num_splits``/``shuffle_seed`` alone cannot detect, since
-        ``shuffle_seed`` is unused on those paths. Checkpoints from
-        ``split_random``/``split_sequential`` never carry this fingerprint
-        (row ids are not stable across compaction, so it would reject an
-        otherwise-valid resume), and continue to rely on
-        ``shuffle_seed``/``num_splits`` alone as before.
+        Checkpoints emitted by ``state_dict()`` carry
+        ``checkpoint_version == 2`` along with dataset provenance metadata:
+        base-table identity (``table_id``, ``table_uri_fingerprint``,
+        ``table_generation``, ``table_version``, ``table_branch``),
+        ``filter``, ``columns``, ``output_schema_fingerprint``, ``shuffle``,
+        ``shuffle_seed``, ``epoch``, ``shuffle_clump_size``, ``num_splits``,
+        ``on_transform_error``, and optional caller-supplied
+        ``policy_fingerprint``.
+
+        Raises ``ValueError`` (without mutating this dataset's cursor) if any
+        provenance or mode-specific field mismatches, or if
+        ``checkpoint_version`` is unsupported. For built-in 1-phase plans
+        (``split_random`` / ``split_sequential``) on an Embedded table,
+        non-data-mutating maintenance versions (such as ``table.optimize()``
+        compaction or index creation) are accepted while data mutations
+        (``add``, ``delete``, ``update``, ``overwrite``, or older checkouts)
+        are rejected.
+
+        Legacy v1 checkpoints (saved without ``checkpoint_version``) remain
+        backward-compatible: fields present in the legacy dict are validated,
+        while newly added v2 provenance fields are not required.
+
+        Checkpoints built with ``permutation_table`` or ``split_strategy``
+        also pin their permutation identity (``perm_fingerprint``, and for
+        external plans ``plan_base_version`` and ``plan_base_branch``).
         Packed checkpoints pin ``pack_sequences``, ``eos_id``, ``pad_id``,
         ``blocks_per_epoch``, and ``epoch``. Checkpoints from a ``block_size``
-        dataset pin ``shuffle``, ``block_size``, ``max_shuffle_distance`` and
+        dataset pin ``block_size``, ``shuffle``, ``max_shuffle_distance``, and
         ``reshuffle_blocks_per_epoch``, and are rejected by a 1-phase dataset
         and vice versa.
         """
-        if state["num_splits"] != self._num_splits:
-            raise ValueError(
-                f"num_splits mismatch: checkpoint has {state['num_splits']}, "
-                f"current dataset has {self._num_splits}"
-            )
-        self._check_plan_checkpoint_identity(state, "checkpoint")
-        if state["shuffle_seed"] != self._shuffle_seed:
-            raise ValueError(
-                f"shuffle_seed mismatch: checkpoint has {state['shuffle_seed']}, "
-                f"current dataset has {self._shuffle_seed}"
-            )
-        self._check_two_phase_checkpoint_config(state, "checkpoint")
-        self._consumer_checkpoint_requires_uniform = False
+        self._validate_checkpoint_provenance(state, "checkpoint", allow_compaction=True)
 
         if "pack_buffers" in state or self._pack_sequences is not None:
             for key in (
@@ -3044,35 +3568,54 @@ class StreamingDataset(IterableDataset):
                         f"{key} mismatch: checkpoint has {state.get(key)}, "
                         f"current dataset has {ours}"
                     )
-            self._pack_consumed = [int(c) for c in state["samples_consumed_per_split"]]
-            self._pack_blocks_emitted = [
-                int(c) for c in state["blocks_emitted_per_split"]
-            ]
-            self._pack_buffers = {
+            samples = state["samples_consumed_per_split"]
+            emitted = state["blocks_emitted_per_split"]
+            if len(samples) != self._num_splits or len(emitted) != self._num_splits:
+                raise ValueError("packed checkpoint must contain one entry per split")
+            new_pack_consumed = [int(c) for c in samples]
+            new_pack_emitted = [int(c) for c in emitted]
+            new_pack_buffers = {
                 int(g): {"tokens": list(b["tokens"]), "starts": list(b["starts"])}
                 for g, b in state["pack_buffers"].items()
             }
+            self._consumer_checkpoint_requires_uniform = False
+            self._pack_consumed = new_pack_consumed
+            self._pack_blocks_emitted = new_pack_emitted
+            self._pack_buffers = new_pack_buffers
             return
 
         consumed = state["samples_consumed_per_split"]
         if isinstance(consumed, list):
-            self._resume_offset = min(consumed) if consumed else 0
-            self._resume_samples = {
+            if len(consumed) != self._num_splits:
+                raise ValueError(
+                    "samples_consumed_per_split must contain one entry per split"
+                )
+            new_resume_offset = min(consumed) if consumed else 0
+            new_resume_samples = {
                 split: int(count) for split, count in enumerate(consumed)
             }
         else:
-            self._resume_offset = int(consumed)
-            self._resume_samples = {}
+            new_resume_offset = int(consumed)
+            new_resume_samples = {}
         # Older checkpoints predate positions_consumed_per_split; without
         # skipped rows positions equal sample counts, so falling back to
         # the per-split sample count (the .get default in __iter__) is exact.
         positions = state.get("positions_consumed_per_split")
         if positions is None:
-            self._resume_positions = {}
+            new_resume_positions = {}
         else:
-            self._resume_positions = {
+            if len(positions) != self._num_splits:
+                raise ValueError(
+                    "positions_consumed_per_split must contain one entry per split"
+                )
+            new_resume_positions = {
                 split: int(pos) for split, pos in enumerate(positions)
             }
+
+        self._consumer_checkpoint_requires_uniform = False
+        self._resume_offset = new_resume_offset
+        self._resume_samples = new_resume_samples
+        self._resume_positions = new_resume_positions
 
     @staticmethod
     def merge_state_dicts(states: list[dict]) -> dict:
@@ -3131,23 +3674,38 @@ class StreamingDataset(IterableDataset):
         if not states:
             raise ValueError("merge_state_dicts requires at least one state dict")
         first = states[0]
+        first_version = _parse_checkpoint_version(first, "state dict")
+        if first_version >= 2:
+            for key in _CHECKPOINT_PROVENANCE_KEYS:
+                if key not in first:
+                    raise ValueError(
+                        f"state dict is missing required provenance field {key!r}"
+                    )
         packed = "pack_buffers" in first
         config_keys = ["shuffle_seed", "num_splits", "epoch"]
-        if "perm_fingerprint" in first:
-            # Absent only in checkpoints saved before this key existed; skip rather
-            # than KeyError so old checkpoints keep merging.
-            config_keys.append("perm_fingerprint")
         if packed:
             config_keys.extend(
                 ["pack_sequences", "eos_id", "pad_id", "blocks_per_epoch"]
             )
 
         for state in states[1:]:
+            state_version = _parse_checkpoint_version(state, "state dict")
+            if state_version != first_version:
+                raise ValueError(
+                    "checkpoint_version mismatch across state dicts: "
+                    f"{state_version} != {first_version}"
+                )
+            if state_version >= 2:
+                for key in _CHECKPOINT_PROVENANCE_KEYS:
+                    if key not in state:
+                        raise ValueError(
+                            f"state dict is missing required provenance field {key!r}"
+                        )
             if ("pack_buffers" in state) != packed:
                 raise ValueError("cannot merge packed and unpacked state dicts")
             # Absent on purpose in 1-phase states, so compare presence too.
             for key in _TWO_PHASE_CHECKPOINT_KEYS:
-                if state.get(key) != first.get(key):
+                if (key in state) != (key in first) or state.get(key) != first.get(key):
                     raise ValueError(
                         f"{key} mismatch across state dicts: "
                         f"{state.get(key)} != {first.get(key)}"
@@ -3159,12 +3717,16 @@ class StreamingDataset(IterableDataset):
                         f"{state.get(key)!r} != {first.get(key)!r}"
                     )
             for key in config_keys:
-                if key not in state:
-                    continue
-                if state[key] != first[key]:
+                if (key in state) != (key in first) or state.get(key) != first.get(key):
                     raise ValueError(
                         f"{key} mismatch across state dicts: "
-                        f"{state[key]} != {first[key]}"
+                        f"{state.get(key)} != {first.get(key)}"
+                    )
+            for key in _CHECKPOINT_PROVENANCE_KEYS:
+                if (key in state) != (key in first) or state.get(key) != first.get(key):
+                    raise ValueError(
+                        f"{key} mismatch across state dicts: "
+                        f"{state.get(key)!r} != {first.get(key)!r}"
                     )
 
         if packed:
@@ -3215,6 +3777,20 @@ class StreamingDataset(IterableDataset):
             merged["blocks_emitted_per_split"] = merged_emitted
             merged["pack_buffers"] = merged_buffers
             return merged
+
+        num_splits = first["num_splits"]
+        for state in states:
+            if len(state["samples_consumed_per_split"]) != num_splits:
+                raise ValueError(
+                    "samples_consumed_per_split must contain one entry "
+                    "per logical split"
+                )
+            positions = state.get("positions_consumed_per_split")
+            if positions is not None and len(positions) != num_splits:
+                raise ValueError(
+                    "positions_consumed_per_split must contain one entry "
+                    "per logical split"
+                )
 
         merged = dict(first)
         merged["samples_consumed_per_split"] = [
