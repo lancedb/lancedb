@@ -1117,6 +1117,16 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// How a Function result depends on the call inputs and execution context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FunctionResultStability {
+    /// A result may vary across calls with the same inputs and context.
+    PerCall,
+    /// The same inputs and execution context produce the same result.
+    InputAndContext,
+}
+
 /// Stable request envelope for remote immutable Function registration.
 ///
 /// Credential values deliberately have no field here. The only secret-shaped
@@ -1181,6 +1191,9 @@ pub struct FunctionRegistrationRequest {
         deserialize_with = "deserialize_row_timeout"
     )]
     pub row_timeout_seconds: Option<f64>,
+    /// Declared result stability. The service defaults to per-call behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_stability: Option<FunctionResultStability>,
     /// Declared environment variable name to the Secret it binds. A binding is
     /// a reference: whether the Secret exists is answered when a column is
     /// declared against this version, not here.
