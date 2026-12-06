@@ -29,8 +29,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use arrow_array::RecordBatch;
-use arrow_schema::{Schema, SchemaRef};
+use arrow_array::cast::AsArray;
+use arrow_array::types::UInt64Type;
+use arrow_array::{Array, RecordBatch};
+use arrow_schema::{DataType, Schema, SchemaRef};
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use lance::dataset::{
@@ -42,9 +44,10 @@ use lance_namespace::LanceNamespace;
 use lance_table::format::{IndexMetadata, Manifest, Transaction};
 use lance_table::io::commit::{
     CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme, ManifestWriter,
-    PredecessorIdentity, commit_handler_from_url,
+    PredecessorIdentity, commit_handler_from_url, write_version_hint,
 };
 use object_store::ObjectStore as OSObjectStore;
+use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
 use tempfile::TempDir;
 use tokio::sync::watch;
@@ -185,30 +188,45 @@ pub struct StageableLocalTarget {
     pub final_dir: PathBuf,
     pub parent_dir: PathBuf,
     pub final_table_uri: String,
-    scheme_prefix: Option<String>,
+    scheme: Option<String>,
 }
 
 impl StageableLocalTarget {
     fn staging_uri(&self, staging_path: &Path) -> Result<String> {
-        let path_str = staging_path.to_str().ok_or_else(|| Error::InvalidInput {
-            message: format!(
-                "Staging path '{}' is not valid UTF-8",
-                staging_path.display()
-            ),
-        })?;
-        match &self.scheme_prefix {
-            Some(prefix) => {
-                // `prefix` ends with `://` (e.g. `file://` or `file+uring://`).
-                // On Unix `path_str` starts with `/`, producing `file:///...`.
-                // On Windows `path_str` like `C:\...` becomes `file:///C:/...`.
-                let normalized = path_str.replace('\\', "/");
-                if normalized.starts_with('/') {
-                    Ok(format!("{prefix}{normalized}"))
+        match &self.scheme {
+            Some(scheme) => {
+                // Build a properly percent-encoded `file://` URL from the filesystem path
+                // so characters like `#`, `?`, `%`, or spaces in parent directory names
+                // cannot be misinterpreted as URI fragments or queries.
+                let file_url =
+                    url::Url::from_file_path(staging_path).map_err(|()| Error::InvalidInput {
+                        message: format!(
+                            "Staging path '{}' cannot be represented as a file URL",
+                            staging_path.display()
+                        ),
+                    })?;
+                let encoded = file_url.as_str();
+                if scheme == "file" {
+                    Ok(encoded.to_string())
                 } else {
-                    Ok(format!("{prefix}/{normalized}"))
+                    let rest =
+                        encoded
+                            .strip_prefix("file://")
+                            .ok_or_else(|| Error::InvalidInput {
+                                message: format!("Unexpected file URL format: {encoded}"),
+                            })?;
+                    Ok(format!("{scheme}://{rest}"))
                 }
             }
-            None => Ok(path_str.to_string()),
+            None => staging_path
+                .to_str()
+                .map(ToString::to_string)
+                .ok_or_else(|| Error::InvalidInput {
+                    message: format!(
+                        "Staging path '{}' is not valid UTF-8",
+                        staging_path.display()
+                    ),
+                }),
         }
     }
 }
@@ -239,7 +257,7 @@ fn parse_plain_local_uri(uri: &str) -> Option<(Option<String>, PathBuf)> {
             let mut file_url = url.clone();
             let _ = file_url.set_scheme("file");
             let local_path = file_url.to_file_path().ok()?;
-            Some((Some(format!("{scheme}://")), local_path))
+            Some((Some(scheme.to_string()), local_path))
         }
         Err(_) => {
             // Plain filesystem path (no URI scheme). Reject anything that looks like
@@ -252,10 +270,10 @@ fn parse_plain_local_uri(uri: &str) -> Option<(Option<String>, PathBuf)> {
     }
 }
 
-fn scheme_prefix_from_db_uri(db_uri: &str) -> Option<String> {
+fn scheme_from_db_uri(db_uri: &str) -> Option<String> {
     match url::Url::parse(db_uri) {
         Ok(url) if url.scheme().len() == 1 && cfg!(windows) => None,
-        Ok(url) if supported_local_scheme(url.scheme()) => Some(format!("{}://", url.scheme())),
+        Ok(url) if supported_local_scheme(url.scheme()) => Some(url.scheme().to_string()),
         _ => None,
     }
 }
@@ -302,11 +320,11 @@ pub fn resolve_stageable_local_target(
         return Ok(None);
     }
 
-    let (scheme_prefix, final_dir) = if let Some(loc) = explicit_location {
-        let Some((prefix, path)) = parse_plain_local_uri(loc) else {
+    let (scheme, raw_final_dir) = if let Some(loc) = explicit_location {
+        let Some((scheme, path)) = parse_plain_local_uri(loc) else {
             return Ok(None);
         };
-        (prefix, path)
+        (scheme, path)
     } else {
         if !db_object_store.has_direct_local_paths() {
             return Ok(None);
@@ -314,13 +332,30 @@ pub fn resolve_stageable_local_target(
         let dir_name = format!("{table_name}.{LANCE_FILE_EXTENSION}");
         let full_path = db_base_path.clone().join(dir_name);
         let local_path = PathBuf::from(lance_io::local::to_local_path(&full_path));
-        (scheme_prefix_from_db_uri(db_uri), local_path)
+        (scheme_from_db_uri(db_uri), local_path)
+    };
+
+    // Resolve relative paths (including bare names like `"t.lance"` whose `.parent()`
+    // is `""`) against the current working directory so `parent_dir` is always a real
+    // directory and `Url::from_file_path` always succeeds.
+    let final_dir = if raw_final_dir.is_relative() {
+        let cwd = std::env::current_dir().map_err(|e| Error::Other {
+            message: format!(
+                "Failed to resolve current working directory for '{}': {}",
+                raw_final_dir.display(),
+                e
+            ),
+            source: Some(e.into()),
+        })?;
+        cwd.join(raw_final_dir)
+    } else {
+        raw_final_dir
     };
 
     let Some(parent_dir) = final_dir.parent().map(Path::to_path_buf) else {
         return Ok(None);
     };
-    if final_dir.file_name().is_none() || !parent_dir.try_exists().unwrap_or(false) {
+    if final_dir.file_name().is_none() || parent_dir.as_os_str().is_empty() {
         return Ok(None);
     }
     // If `<final_dir>` already exists before this call (existing committed table
@@ -342,7 +377,7 @@ pub fn resolve_stageable_local_target(
         final_dir,
         parent_dir,
         final_table_uri: final_table_uri.to_string(),
-        scheme_prefix,
+        scheme,
     }))
 }
 
@@ -525,6 +560,11 @@ fn wrap_stream_with_cancel(
     Box::pin(SimpleRecordBatchStream::new(stream, schema))
 }
 
+/// Maximum total Blob V2 payload bytes materialized per `transform_batch` call
+/// during collision replay, preventing a large descriptor batch from allocating
+/// gigabytes in a single `LargeBinaryBuilder`.
+const MAX_BLOB_V2_REPLAY_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
 /// Commit handler wrapper used exclusively during conflict replay onto
 /// `final_table_uri`.
 ///
@@ -538,6 +578,9 @@ fn wrap_stream_with_cancel(
 struct ReplayCommitHandler {
     inner: Arc<dyn CommitHandler>,
     create_only: bool,
+    final_dir: PathBuf,
+    parent_dir: PathBuf,
+    local_fsync: bool,
     gate: Arc<PublishGate>,
     #[cfg(test)]
     table_name: String,
@@ -585,6 +628,126 @@ impl ReplayCommitHandler {
         test_hooks::pause_during_replay_publishing(&self.table_name).await;
 
         Ok(())
+    }
+
+    /// Atomically publishes initial version 1 by staging the single manifest inside
+    /// a hidden sibling directory and renaming it onto `<final_dir>/_versions`.
+    ///
+    /// Because POSIX/Windows `rename(dir, non_empty_dir)` atomically fails with
+    /// `ENOTEMPTY`/`EEXIST` regardless of whether a concurrent winner wrote a V1
+    /// (`1.manifest`) or V2 (`18446744073709551614.manifest`) filename, two writers
+    /// with different manifest naming schemes can NEVER produce a mixed `_versions`
+    /// directory.
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_create_only_atomic_versions(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &ObjectPath,
+        object_store: &ObjectStore,
+        manifest_writer: ManifestWriter,
+        naming_scheme: ManifestNamingScheme,
+        transaction: Option<Transaction>,
+    ) -> std::result::Result<ManifestLocation, CommitError> {
+        let path = naming_scheme.manifest_path(base_path, manifest.version);
+        let manifest_filename = path
+            .filename()
+            .ok_or_else(|| {
+                CommitError::OtherError(lance::Error::io(format!(
+                    "Invalid manifest path without filename: {path}"
+                )))
+            })?
+            .to_string();
+
+        let memory_store = ObjectStore::memory();
+        let dummy_path = ObjectPath::from("dummy");
+        manifest_writer(&memory_store, manifest, indices, &dummy_path, transaction).await?;
+        let manifest_bytes = memory_store.read_one_all(&dummy_path).await?;
+        let size = manifest_bytes.len() as u64;
+
+        let parent_dir = self.parent_dir.clone();
+        let final_dir = self.final_dir.clone();
+        let final_versions_dir = final_dir.join("_versions");
+        let local_fsync = self.local_fsync;
+        let base_path_str = base_path.to_string();
+
+        tokio::task::spawn_blocking(move || -> std::result::Result<(), CommitError> {
+            let temp_ver = tempfile::Builder::new()
+                .prefix(".lancedb_ver_")
+                .tempdir_in(&parent_dir)
+                .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?;
+            let staged_manifest = temp_ver.path().join(&manifest_filename);
+            {
+                use std::io::Write;
+                let mut f = std::fs::File::create(&staged_manifest)
+                    .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?;
+                f.write_all(&manifest_bytes)
+                    .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?;
+                if local_fsync {
+                    f.sync_all()
+                        .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?;
+                }
+            }
+            #[cfg(unix)]
+            if local_fsync {
+                std::fs::File::open(temp_ver.path())
+                    .and_then(|d| d.sync_all())
+                    .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?;
+            }
+
+            // On Windows, `std::fs::rename` fails if the destination directory exists even
+            // when empty; `remove_dir` atomically removes ONLY an empty `_versions` dir.
+            #[cfg(windows)]
+            if final_versions_dir.is_dir() {
+                let _ = std::fs::remove_dir(&final_versions_dir);
+            }
+
+            match std::fs::rename(temp_ver.path(), &final_versions_dir) {
+                Ok(()) => {
+                    let _ = temp_ver.keep();
+                    #[cfg(unix)]
+                    if local_fsync {
+                        std::fs::File::open(&final_dir)
+                            .and_then(|d| d.sync_all())
+                            .map_err(|e| {
+                                CommitError::OtherError(lance::Error::io(e.to_string()))
+                            })?;
+                    }
+                    Ok(())
+                }
+                Err(rename_err) => {
+                    if final_versions_dir.try_exists().unwrap_or(false) {
+                        Err(CommitError::OtherError(
+                            lance::Error::dataset_already_exists(base_path_str),
+                        ))
+                    } else {
+                        Err(CommitError::OtherError(lance::Error::io(format!(
+                            "Failed to publish initial _versions directory '{}': {}",
+                            final_versions_dir.display(),
+                            rename_err
+                        ))))
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))??;
+
+        write_version_hint(object_store, base_path, manifest.version).await;
+        let published = object_store
+            .inner
+            .head(&path)
+            .await
+            .map_err(|e| CommitError::OtherError(e.into()))?;
+        Ok(ManifestLocation {
+            version: manifest.version,
+            path,
+            size: Some(size),
+            naming_scheme,
+            e_tag: published.e_tag,
+            identity: None,
+            last_modified: None,
+        })
     }
 
     fn handle_commit_result(
@@ -703,9 +866,8 @@ impl CommitHandler for ReplayCommitHandler {
     ) -> std::result::Result<ManifestLocation, CommitError> {
         self.pre_commit_check(manifest, base_path, object_store)
             .await?;
-        let res = self
-            .inner
-            .commit(
+        let res = if self.create_only {
+            self.commit_create_only_atomic_versions(
                 manifest,
                 indices,
                 base_path,
@@ -714,7 +876,20 @@ impl CommitHandler for ReplayCommitHandler {
                 naming_scheme,
                 transaction,
             )
-            .await;
+            .await
+        } else {
+            self.inner
+                .commit(
+                    manifest,
+                    indices,
+                    base_path,
+                    object_store,
+                    manifest_writer,
+                    naming_scheme,
+                    transaction,
+                )
+                .await
+        };
         self.handle_commit_result(res)
     }
 
@@ -732,9 +907,8 @@ impl CommitHandler for ReplayCommitHandler {
     ) -> std::result::Result<ManifestLocation, CommitError> {
         self.pre_commit_check(manifest, base_path, object_store)
             .await?;
-        let res = self
-            .inner
-            .commit_with_transaction_id(
+        let res = if self.create_only {
+            self.commit_create_only_atomic_versions(
                 manifest,
                 indices,
                 base_path,
@@ -742,10 +916,23 @@ impl CommitHandler for ReplayCommitHandler {
                 manifest_writer,
                 naming_scheme,
                 transaction,
-                transaction_uuid,
-                read_version,
             )
-            .await;
+            .await
+        } else {
+            self.inner
+                .commit_with_transaction_id(
+                    manifest,
+                    indices,
+                    base_path,
+                    object_store,
+                    manifest_writer,
+                    naming_scheme,
+                    transaction,
+                    transaction_uuid,
+                    read_version,
+                )
+                .await
+        };
         self.handle_commit_result(res)
     }
 
@@ -802,10 +989,104 @@ fn effective_read_params(
     read_params
 }
 
+fn estimate_blob_v2_row_payload_bytes(
+    array: &dyn Array,
+    field: &lance_core::datatypes::Field,
+    row: usize,
+) -> usize {
+    if field.is_blob_v2() {
+        let Some(struct_arr) = array.as_struct_opt() else {
+            return 0;
+        };
+        if struct_arr.is_null(row) {
+            return 0;
+        }
+        if let Some(size_col) = struct_arr.column_by_name("size")
+            && let Some(sizes) = size_col.as_primitive_opt::<UInt64Type>()
+            && !sizes.is_null(row)
+        {
+            return usize::try_from(sizes.value(row)).unwrap_or(usize::MAX);
+        }
+        return 0;
+    }
+    if matches!(field.data_type(), DataType::Struct(_)) {
+        let Some(struct_arr) = array.as_struct_opt() else {
+            return 0;
+        };
+        if struct_arr.is_null(row) {
+            return 0;
+        }
+        let mut total = 0usize;
+        for child_field in &field.children {
+            if let Some(child_arr) = struct_arr.column_by_name(&child_field.name) {
+                total = total.saturating_add(estimate_blob_v2_row_payload_bytes(
+                    child_arr.as_ref(),
+                    child_field,
+                    row,
+                ));
+            }
+        }
+        return total;
+    }
+    0
+}
+
+/// Computes the next sub-batch row count starting at `offset` whose summed Blob V2
+/// descriptor payload sizes stay within `max_payload_bytes` (always advancing by
+/// at least 1 row so single large blobs still replay).
+pub fn next_blob_v2_replay_chunk_rows(
+    batch: &RecordBatch,
+    lance_fields: &[lance_core::datatypes::Field],
+    offset: usize,
+    max_payload_bytes: usize,
+) -> usize {
+    let total_rows = batch.num_rows();
+    if offset >= total_rows {
+        return 0;
+    }
+    let blob_cols: Vec<(usize, &lance_core::datatypes::Field)> = lance_fields
+        .iter()
+        .filter_map(|f| {
+            let has_v2 = f.is_blob_v2() || f.children.iter().any(|c| c.is_blob_v2());
+            if !has_v2 && !matches!(f.data_type(), DataType::Struct(_)) {
+                return None;
+            }
+            batch.schema().index_of(&f.name).ok().map(|idx| (idx, f))
+        })
+        .collect();
+    if blob_cols.is_empty() {
+        return total_rows - offset;
+    }
+
+    let mut acc_bytes: usize = 0;
+    let mut rows: usize = 0;
+    while offset + rows < total_rows {
+        let row_idx = offset + rows;
+        let mut row_bytes = 0usize;
+        for &(col_idx, field) in &blob_cols {
+            row_bytes = row_bytes.saturating_add(estimate_blob_v2_row_payload_bytes(
+                batch.column(col_idx).as_ref(),
+                field,
+                row_idx,
+            ));
+        }
+        if rows > 0 && acc_bytes.saturating_add(row_bytes) > max_payload_bytes {
+            break;
+        }
+        acc_bytes = acc_bytes.saturating_add(row_bytes);
+        rows += 1;
+        if acc_bytes >= max_payload_bytes {
+            break;
+        }
+    }
+    rows.max(1)
+}
+
 /// Builds a replay stream from the committed staged dataset, preserving legacy
 /// Blob v1 payload bytes (`BlobHandling::SomeBlobsBinary`) and materializing
-/// Blob V2 payloads (`BlobV2BatchRewritePlan` with `preserve_managed=false`) so
-/// the target owns all blob payloads independently after `staging_dir` drops.
+/// Blob V2 payloads (`BlobV2BatchRewritePlan` with `preserve_managed=false`) in
+/// payload-bounded sub-batches so the target owns all blob payloads independently
+/// after `staging_dir` drops without unbounded single-batch builder allocation.
 async fn build_staged_replay_stream(
     staging_uri: &str,
     read_params: ReadParams,
@@ -866,17 +1147,60 @@ async fn build_staged_replay_stream(
             })
             .collect::<Vec<_>>();
         let output_schema = Arc::new(Schema::new_with_metadata(fields, table_metadata));
-        let ds_for_map = staged_ds.clone();
-        let out_schema_for_map = output_schema.clone();
-        let mapped = raw_stream.map_err(Error::from).and_then(move |batch| {
-            let ds = ds_for_map.clone();
-            let rewrite = rewrite.clone();
-            let schema = out_schema_for_map.clone();
-            async move {
-                let rewritten = rewrite.transform_batch(&ds, batch).await?;
-                Ok(RecordBatch::try_new(schema, rewritten.columns().to_vec())?)
-            }
-        });
+        let lance_fields = Arc::new(lance_schema.fields.clone());
+        let ds_for_stream = staged_ds.clone();
+        let out_schema_for_stream = output_schema.clone();
+        let chunk_budget = MAX_BLOB_V2_REPLAY_BATCH_BYTES;
+
+        let mapped = futures::stream::unfold(
+            (
+                raw_stream,
+                None::<(RecordBatch, usize)>,
+                ds_for_stream,
+                rewrite,
+                lance_fields,
+                out_schema_for_stream,
+            ),
+            move |(mut raw, mut pending, ds, rewrite, lance_fields, schema)| async move {
+                loop {
+                    let (batch, offset) = match pending.take() {
+                        Some((b, off)) if off < b.num_rows() => (b, off),
+                        _ => match raw.try_next().await {
+                            Ok(Some(b)) if b.num_rows() == 0 => continue,
+                            Ok(Some(b)) => (b, 0),
+                            Ok(None) => return None,
+                            Err(e) => {
+                                return Some((
+                                    Err(Error::from(e)),
+                                    (raw, None, ds, rewrite, lance_fields, schema),
+                                ));
+                            }
+                        },
+                    };
+
+                    let take =
+                        next_blob_v2_replay_chunk_rows(&batch, &lance_fields, offset, chunk_budget);
+                    let sub_batch = if offset == 0 && take == batch.num_rows() {
+                        batch
+                    } else {
+                        let slice = batch.slice(offset, take);
+                        if offset + take < batch.num_rows() {
+                            pending = Some((batch, offset + take));
+                        }
+                        slice
+                    };
+
+                    let res = match rewrite.transform_batch(&ds, sub_batch).await {
+                        Ok(rewritten) => {
+                            RecordBatch::try_new(schema.clone(), rewritten.columns().to_vec())
+                                .map_err(Error::from)
+                        }
+                        Err(e) => Err(Error::from(e)),
+                    };
+                    return Some((res, (raw, pending, ds, rewrite, lance_fields, schema)));
+                }
+            },
+        );
         let stream: SendableRecordBatchStream =
             Box::pin(SimpleRecordBatchStream::new(mapped, output_schema.clone()));
         Ok(wrap_stream_with_cancel(stream, output_schema, cancel_rx))
@@ -912,6 +1236,49 @@ async fn build_staged_replay_stream(
     }
 }
 
+/// Ensures `parent_dir` exists before creating a sibling staging directory,
+/// returning the list of newly created ancestor directories (deepest first) so
+/// empty created parents can be pruned on failure.
+fn ensure_parent_dir_for_staging(parent_dir: &Path) -> Result<Vec<PathBuf>> {
+    if parent_dir.try_exists().map_err(|e| Error::Other {
+        message: format!(
+            "Failed to inspect parent directory '{}': {}",
+            parent_dir.display(),
+            e
+        ),
+        source: Some(e.into()),
+    })? {
+        return Ok(Vec::new());
+    }
+
+    let mut missing = Vec::new();
+    let mut cur = Some(parent_dir);
+    while let Some(path) = cur {
+        if path.try_exists().unwrap_or(false) {
+            break;
+        }
+        missing.push(path.to_path_buf());
+        cur = path.parent();
+    }
+    std::fs::create_dir_all(parent_dir).map_err(|e| Error::Other {
+        message: format!(
+            "Failed to create parent directory '{}': {}",
+            parent_dir.display(),
+            e
+        ),
+        source: Some(e.into()),
+    })?;
+    Ok(missing)
+}
+
+fn cleanup_empty_created_parents(created_parents: &[PathBuf]) {
+    for dir in created_parents {
+        // `remove_dir` removes ONLY empty directories and safely fails if another
+        // concurrent writer created files/tables inside the parent directory.
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
 /// Executes a staged local `Create` inside a cancellation-safe spawned worker
 /// that owns `staging_dir: TempDir` until all Lance I/O settles.
 #[allow(clippy::too_many_arguments)]
@@ -926,19 +1293,33 @@ pub async fn execute_staged_local_create(
     namespace_client: Option<Arc<dyn LanceNamespace>>,
 ) -> Result<NativeTable> {
     let local_fsync = parse_local_fsync(&write_params)?;
+    let created_parents = ensure_parent_dir_for_staging(&target.parent_dir)?;
 
-    let staging_dir: TempDir = tempfile::Builder::new()
+    let staging_dir: TempDir = match tempfile::Builder::new()
         .prefix(".lancedb_staging_")
         .tempdir_in(&target.parent_dir)
-        .map_err(|e| Error::Other {
-            message: format!(
-                "Failed to create staging directory in '{}': {}",
-                target.parent_dir.display(),
-                e
-            ),
-            source: Some(e.into()),
-        })?;
-    let staging_uri = target.staging_uri(staging_dir.path())?;
+    {
+        Ok(dir) => dir,
+        Err(e) => {
+            cleanup_empty_created_parents(&created_parents);
+            return Err(Error::Other {
+                message: format!(
+                    "Failed to create staging directory in '{}': {}",
+                    target.parent_dir.display(),
+                    e
+                ),
+                source: Some(e.into()),
+            });
+        }
+    };
+    let staging_uri = match target.staging_uri(staging_dir.path()) {
+        Ok(uri) => uri,
+        Err(err) => {
+            drop(staging_dir);
+            cleanup_empty_created_parents(&created_parents);
+            return Err(err);
+        }
+    };
 
     let gate = Arc::new(PublishGate::new());
     let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -972,6 +1353,9 @@ pub async fn execute_staged_local_create(
             cancel_rx,
         )
         .await;
+        if result.is_err() {
+            cleanup_empty_created_parents(&created_parents);
+        }
         #[cfg(test)]
         test_hooks::notify_worker_done(&notify_table_name);
         result
@@ -1066,6 +1450,9 @@ async fn run_staged_worker(
             }
 
             let read_params = effective_read_params(&write_params, &session);
+            // Pass `managed_versioning = Some(false)` so reopening preserves the exact
+            // non-managed local commit semantics of `NativeTable::create` without issuing
+            // an extra `namespace_client.describe_table(...)` RPC.
             NativeTable::open_with_params(
                 &target.final_table_uri,
                 &table_name,
@@ -1075,7 +1462,7 @@ async fn run_staged_worker(
                 read_consistency_interval,
                 namespace_client,
                 HashSet::new(),
-                None,
+                Some(false),
             )
             .await
             .map_err(|err| Error::Runtime {
@@ -1116,6 +1503,9 @@ async fn run_staged_worker(
             let replay_handler: Arc<dyn CommitHandler> = Arc::new(ReplayCommitHandler {
                 inner: inner_handler,
                 create_only,
+                final_dir: target.final_dir.clone(),
+                parent_dir: target.parent_dir.clone(),
+                local_fsync,
                 gate: gate.clone(),
                 #[cfg(test)]
                 table_name: table_name.clone(),
@@ -1143,8 +1533,8 @@ async fn run_staged_worker(
             .await?;
 
             // Drop `replay_table` (which holds `ReplayCommitHandler` in `TableState`)
-            // and reopen with the normal commit handler so subsequent `add()` / writes
-            // on the returned handle commit v2+ cleanly.
+            // and reopen with the normal commit handler (`managed_versioning = Some(false)`)
+            // so subsequent `add()` / writes commit v2+ cleanly without calling `describe_table`.
             drop(replay_table);
 
             let reopened = NativeTable::open_with_params(
@@ -1156,7 +1546,7 @@ async fn run_staged_worker(
                 read_consistency_interval,
                 namespace_client,
                 HashSet::new(),
-                None,
+                Some(false),
             )
             .await?;
 
@@ -1978,5 +2368,400 @@ mod tests {
             .unwrap();
         assert_eq!(read_ids(&table).await, vec![42, 43]);
         assert_eq!(count_staging_dirs(dir.path()), 0);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_replay_mixed_v1_v2_during_publishing_leaves_single_manifest_and_readable_winner()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let rename_entered = Arc::new(Notify::new());
+        let rename_release = Arc::new(Notify::new());
+        let pub_entered = Arc::new(Notify::new());
+        let pub_release = Arc::new(Notify::new());
+        let _h1 = test_hooks::arm_before_rename(
+            "mixed_pub_race",
+            test_hooks::StagePauseHook {
+                entered: rename_entered.clone(),
+                release: rename_release.clone(),
+            },
+        );
+        let _h2 = test_hooks::arm_during_replay_publishing(
+            "mixed_pub_race",
+            test_hooks::StagePauseHook {
+                entered: pub_entered.clone(),
+                release: pub_release.clone(),
+            },
+        );
+
+        // Writer A uses V2 manifest naming and enters replay on an uncommitted dir.
+        let wp_v2 = WriteParams {
+            enable_v2_manifest_paths: true,
+            ..Default::default()
+        };
+        let db_clone = db.clone();
+        let replay_task = tokio::spawn(async move {
+            db_clone
+                .create_table("mixed_pub_race", int_batch(vec![100, 200]))
+                .write_options(WriteOptions {
+                    lance_write_params: Some(wp_v2),
+                })
+                .execute()
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(10), rename_entered.notified())
+            .await
+            .unwrap();
+        std::fs::create_dir_all(dir.path().join("mixed_pub_race.lance").join("data")).unwrap();
+        rename_release.notify_waiters();
+
+        // Pause Writer A AFTER `pre_commit_check` listed empty `_versions/`.
+        tokio::time::timeout(Duration::from_secs(10), pub_entered.notified())
+            .await
+            .unwrap();
+
+        // While Writer A is paused in `Publishing`, Writer B commits v1 using V1 naming!
+        let target_uri = dir.path().join("mixed_pub_race.lance");
+        let wp_v1 = WriteParams {
+            enable_v2_manifest_paths: false,
+            ..Default::default()
+        };
+        let winner_batch = int_batch(vec![7, 8, 9]);
+        let winner_schema = winner_batch.schema();
+        NativeTable::create(
+            target_uri.to_str().unwrap(),
+            "mixed_pub_race",
+            vec![],
+            arrow_array::RecordBatchIterator::new(vec![Ok(winner_batch)], winner_schema),
+            None,
+            Some(wp_v1),
+            None,
+            None,
+            HashSet::new(),
+        )
+        .await
+        .unwrap();
+
+        // Release Writer A -> atomic `_versions` rename MUST fail with TableAlreadyExists
+        // instead of writing a conflicting V2 manifest next to V1 `1.manifest`!
+        pub_release.notify_waiters();
+        let err = replay_task.await.unwrap().unwrap_err();
+        assert!(
+            matches!(err, Error::TableAlreadyExists { .. }),
+            "expected TableAlreadyExists, got {err:?}"
+        );
+
+        // Verify `_versions/` has EXACTLY ONE `.manifest` file (no mixed V1+V2 corruption)
+        // and the winner's table opens cleanly with exact rows `[7, 8, 9]`.
+        let manifest_files: Vec<_> = std::fs::read_dir(target_uri.join("_versions"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".manifest"))
+            .collect();
+        assert_eq!(
+            manifest_files.len(),
+            1,
+            "expected exactly 1 manifest in _versions, found {:?}",
+            manifest_files
+        );
+        let winner = db.open_table("mixed_pub_race").execute().await.unwrap();
+        assert_eq!(read_ids(&winner).await, vec![7, 8, 9]);
+        assert_eq!(count_staging_dirs(dir.path()), 0);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_staged_create_handles_percent_encoded_file_uri_bare_relative_and_missing_parent()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        // (a) Percent-encoded `file://` URI with `#` in parent directory name (`run#a`).
+        let hash_parent = dir.path().join("run#a");
+        std::fs::create_dir_all(&hash_parent).unwrap();
+        let hash_target = hash_parent.join("t.lance");
+        let encoded_uri = url::Url::from_file_path(&hash_target).unwrap().to_string();
+        assert!(
+            encoded_uri.contains("run%23a"),
+            "expected percent-encoded '#', got {encoded_uri}"
+        );
+
+        let tbl = db
+            .create_table("hash_ok", int_batch(vec![11, 22]))
+            .location(&encoded_uri)
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(read_ids(&tbl).await, vec![11, 22]);
+        assert!(hash_target.exists());
+        // Must NOT have written to a truncated `/.../run` directory!
+        assert!(!dir.path().join("run").exists());
+        assert_eq!(count_staging_dirs(&hash_parent), 0);
+
+        // Mid-stream failure on percent-encoded `file://` URI leaves zero ghost table.
+        let hash_fail_target = hash_parent.join("fail_t.lance");
+        let encoded_fail_uri = url::Url::from_file_path(&hash_fail_target)
+            .unwrap()
+            .to_string();
+        let err = db
+            .database()
+            .create_table(CreateTableRequest {
+                name: "hash_fail".to_string(),
+                namespace_path: vec![],
+                data: Box::new(FailingAfterFirstBatch {
+                    schema: int_schema(),
+                    first: Some(int_batch(vec![1, 2])),
+                }),
+                mode: CreateTableMode::Create,
+                write_options: Default::default(),
+                location: Some(encoded_fail_uri),
+                namespace_client: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("injected second-batch failure"));
+        assert!(!hash_fail_target.exists());
+        assert_eq!(count_staging_dirs(&hash_parent), 0);
+
+        // (b) Explicit location whose parent directory does not yet exist.
+        let missing_parent = dir.path().join("new_parent").join("nested");
+        let missing_target = missing_parent.join("created.lance");
+        let tbl2 = db
+            .create_table("missing_parent_ok", int_batch(vec![33, 44]))
+            .location(missing_target.to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(read_ids(&tbl2).await, vec![33, 44]);
+        assert!(missing_target.exists());
+        assert_eq!(count_staging_dirs(&missing_parent), 0);
+
+        // Mid-stream failure with missing parent leaves zero ghost table and prunes empty parents.
+        let fail_missing_root = dir.path().join("fail_parent_root");
+        let fail_missing_target = fail_missing_root.join("sub").join("ghost.lance");
+        let err = db
+            .database()
+            .create_table(CreateTableRequest {
+                name: "missing_parent_fail".to_string(),
+                namespace_path: vec![],
+                data: Box::new(FailingAfterFirstBatch {
+                    schema: int_schema(),
+                    first: Some(int_batch(vec![1])),
+                }),
+                mode: CreateTableMode::Create,
+                write_options: Default::default(),
+                location: Some(fail_missing_target.to_str().unwrap().to_string()),
+                namespace_client: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("injected second-batch failure"));
+        assert!(!fail_missing_target.exists());
+        assert!(!fail_missing_root.exists());
+
+        // (c) Bare relative explicit location `"bare_rel_tbl.lance"` (`.parent()` == `""`).
+        let rel_dir = tempfile::tempdir().unwrap();
+        let prev_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(rel_dir.path()).unwrap();
+        let rel_res = db
+            .database()
+            .create_table(CreateTableRequest {
+                name: "bare_rel_fail".to_string(),
+                namespace_path: vec![],
+                data: Box::new(FailingAfterFirstBatch {
+                    schema: int_schema(),
+                    first: Some(int_batch(vec![1])),
+                }),
+                mode: CreateTableMode::Create,
+                write_options: Default::default(),
+                location: Some("bare_rel_tbl.lance".to_string()),
+                namespace_client: None,
+            })
+            .await;
+        std::env::set_current_dir(&prev_cwd).unwrap();
+        assert!(rel_res.is_err());
+        assert!(!rel_dir.path().join("bare_rel_tbl.lance").exists());
+        assert_eq!(count_staging_dirs(rel_dir.path()), 0);
+    }
+
+    #[tokio::test]
+    async fn test_blob_v2_replay_chunk_slicing_bounds_payload_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let blob_field = Field::new("payload", DataType::LargeBinary, true).with_metadata(
+            HashMap::from([(BLOB_META_KEY.to_string(), "true".to_string())]),
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            blob_field,
+        ]));
+        let num_rows = 16usize;
+        let payload = vec![0x5Au8; 32 * 1024];
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..num_rows as i32)),
+                Arc::new(LargeBinaryArray::from(vec![
+                    Some(payload.as_slice());
+                    num_rows
+                ])),
+            ],
+        )
+        .unwrap();
+
+        let wp = WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        };
+        let table = db
+            .create_table("blob_v2_chunk_probe", batch)
+            .write_options(WriteOptions {
+                lance_write_params: Some(wp),
+            })
+            .execute()
+            .await
+            .unwrap();
+
+        let ds = table.as_native().unwrap().dataset.get().await.unwrap();
+        let lance_schema = ds.schema();
+        assert!(
+            lance_schema.fields_pre_order().any(|f| f.is_blob_v2()),
+            "expected real V2_2 Blob V2 field in dataset schema"
+        );
+        let mut scanner = ds.scan();
+        scanner.with_row_address();
+        let batches: Vec<RecordBatch> = scanner
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let desc_batch = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
+        assert_eq!(desc_batch.num_rows(), num_rows);
+
+        // Under a 64 KiB cap, 16 rows of 32 KiB blobs must split into 8 chunks of 2 rows each.
+        let mut offset = 0;
+        let mut chunks = Vec::new();
+        while offset < num_rows {
+            let take = next_blob_v2_replay_chunk_rows(
+                &desc_batch,
+                &lance_schema.fields,
+                offset,
+                64 * 1024,
+            );
+            chunks.push(take);
+            offset += take;
+        }
+        assert_eq!(chunks, vec![2, 2, 2, 2, 2, 2, 2, 2]);
+
+        // Even when a single row (32 KiB) exceeds a 16 KiB cap, chunker must advance by 1 row.
+        assert_eq!(
+            next_blob_v2_replay_chunk_rows(&desc_batch, &lance_schema.fields, 0, 16 * 1024),
+            1
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_staged_create_with_namespace_client_does_not_call_describe_table() {
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Debug, Default)]
+        struct FailingDescribeNamespace {
+            describe_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl LanceNamespace for FailingDescribeNamespace {
+            fn namespace_id(&self) -> String {
+                "failing-describe".to_string()
+            }
+
+            async fn describe_table(
+                &self,
+                _request: lance_namespace::models::DescribeTableRequest,
+            ) -> lance_core::Result<lance_namespace::models::DescribeTableResponse> {
+                self.describe_calls.fetch_add(1, Ordering::SeqCst);
+                Err(lance_core::Error::io(
+                    "describe_table must not be called during staged create reopen",
+                ))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let ns = Arc::new(FailingDescribeNamespace::default());
+
+        // (a) Fast-path atomic rename with `namespace_client` attached.
+        let tbl = db
+            .database()
+            .create_table(CreateTableRequest {
+                name: "ns_rename_tbl".to_string(),
+                namespace_path: vec![],
+                data: Box::new(int_batch(vec![1, 2, 3])),
+                mode: CreateTableMode::Create,
+                write_options: Default::default(),
+                location: None,
+                namespace_client: Some(ns.clone()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(ns.describe_calls.load(Ordering::SeqCst), 0);
+        let opened = db.open_table("ns_rename_tbl").execute().await.unwrap();
+        assert_eq!(read_ids(&opened).await, vec![1, 2, 3]);
+        drop(tbl);
+
+        // (b) Collision replay path with `namespace_client` attached.
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let _h = test_hooks::arm_before_rename(
+            "ns_replay_tbl",
+            test_hooks::StagePauseHook {
+                entered: entered.clone(),
+                release: release.clone(),
+            },
+        );
+        let db_clone = db.clone();
+        let ns_clone = ns.clone();
+        let task = tokio::spawn(async move {
+            db_clone
+                .database()
+                .create_table(CreateTableRequest {
+                    name: "ns_replay_tbl".to_string(),
+                    namespace_path: vec![],
+                    data: Box::new(int_batch(vec![4, 5])),
+                    mode: CreateTableMode::Create,
+                    write_options: Default::default(),
+                    location: None,
+                    namespace_client: Some(ns_clone),
+                })
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .unwrap();
+        std::fs::create_dir_all(dir.path().join("ns_replay_tbl.lance").join("data")).unwrap();
+        release.notify_waiters();
+        let _ = task.await.unwrap().unwrap();
+        assert_eq!(ns.describe_calls.load(Ordering::SeqCst), 0);
+        let opened2 = db.open_table("ns_replay_tbl").execute().await.unwrap();
+        assert_eq!(read_ids(&opened2).await, vec![4, 5]);
     }
 }
