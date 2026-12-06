@@ -2229,12 +2229,14 @@ enum PublishRenameOutcome {
 
 /// Atomically publishes the private (`0o700`) staging directory via `rename`
 /// first, then restores the default process-umask directory mode (matching
-/// `<dst>/_versions`) on the published destination directory.
+/// `<src>/_versions`) via an open directory descriptor (`fchmod`) held from
+/// before `rename`.
 ///
 /// Keeping `set_permissions` strictly AFTER `rename` guarantees that an
 /// unpublished `.lancedb_staging_*` directory NEVER has broadened permissions
-/// even if interrupted or on rename conflict, while still propagating any
-/// post-publish permission error instead of silently returning `Ok` with `0o700`.
+/// even if interrupted or on rename conflict, while operating on the pre-opened
+/// `File` handle guarantees a concurrent `drop_table` + recreate at `dst` can
+/// never have its permissions altered by a stale path lookup.
 #[cfg(unix)]
 fn publish_staging_dir_with_permissions<F>(
     src: &Path,
@@ -2242,17 +2244,22 @@ fn publish_staging_dir_with_permissions<F>(
     mut set_perms: F,
 ) -> PublishRenameOutcome
 where
-    F: FnMut(&Path, std::fs::Permissions) -> std::io::Result<()>,
+    F: FnMut(&std::fs::File, std::fs::Permissions) -> std::io::Result<()>,
 {
-    let src_perms = std::fs::metadata(src).ok().map(|m| m.permissions());
+    let dir_fd = match std::fs::File::open(src) {
+        Ok(f) => f,
+        Err(e) => return PublishRenameOutcome::RenameFailed(e),
+    };
+    let src_perms = dir_fd.metadata().ok().map(|m| m.permissions());
+    let ver_perms = std::fs::metadata(src.join("_versions")).map(|m| m.permissions());
     match std::fs::rename(src, dst) {
         Ok(()) => {
-            let ver_perms = match std::fs::metadata(dst.join("_versions")) {
-                Ok(m) => m.permissions(),
+            let ver_perms = match ver_perms {
+                Ok(p) => p,
                 Err(e) => return PublishRenameOutcome::PublishedWithPermissionError(e),
             };
             if src_perms.as_ref() != Some(&ver_perms)
-                && let Err(e) = set_perms(dst, ver_perms)
+                && let Err(e) = set_perms(&dir_fd, ver_perms)
             {
                 return PublishRenameOutcome::PublishedWithPermissionError(e);
             }
@@ -2399,8 +2406,8 @@ async fn run_staged_worker(
     let rename_outcome = tokio::task::spawn_blocking(move || {
         #[cfg(unix)]
         {
-            publish_staging_dir_with_permissions(&src, &dst, |path, perms| {
-                std::fs::set_permissions(path, perms)
+            publish_staging_dir_with_permissions(&src, &dst, |dir_fd, perms| {
+                dir_fd.set_permissions(perms)
             })
         }
         #[cfg(not(unix))]
@@ -5100,7 +5107,7 @@ mod tests {
 
         let temp = tempfile::tempdir().unwrap();
 
-        // Case 1: Happy path applies permissions strictly after `rename` on `dst`.
+        // Case 1: Happy path applies permissions strictly after `rename` via `fchmod`.
         let src1 = temp.path().join(".lancedb_staging_ok");
         let dst1 = temp.path().join("dst1.lance");
         std::fs::create_dir(&src1).unwrap();
@@ -5109,18 +5116,17 @@ mod tests {
         std::fs::create_dir(&ver1).unwrap();
         std::fs::set_permissions(&ver1, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let mut seen_target = None;
-        let outcome1 = publish_staging_dir_with_permissions(&src1, &dst1, |p, perms| {
+        let mut called = false;
+        let outcome1 = publish_staging_dir_with_permissions(&src1, &dst1, |fd, perms| {
             assert!(
                 !src1.exists() && dst1.exists(),
                 "set_permissions must run only after rename publishes dst"
             );
-            assert_eq!(p, dst1.as_path());
-            seen_target = Some(p.to_path_buf());
-            std::fs::set_permissions(p, perms)
+            called = true;
+            fd.set_permissions(perms)
         });
+        assert!(called);
         assert!(matches!(outcome1, PublishRenameOutcome::Published));
-        assert_eq!(seen_target.as_deref(), Some(dst1.as_path()));
         assert_eq!(
             std::fs::metadata(&dst1).unwrap().permissions().mode() & 0o777,
             0o755
@@ -5139,9 +5145,9 @@ mod tests {
         std::fs::write(dst2.join("blocker"), b"x").unwrap();
 
         let mut calls = 0usize;
-        let outcome2 = publish_staging_dir_with_permissions(&src2, &dst2, |p, perms| {
+        let outcome2 = publish_staging_dir_with_permissions(&src2, &dst2, |fd, perms| {
             calls += 1;
-            std::fs::set_permissions(p, perms)
+            fd.set_permissions(perms)
         });
         assert_eq!(calls, 0);
         assert!(matches!(outcome2, PublishRenameOutcome::RenameFailed(_)));
@@ -5159,7 +5165,7 @@ mod tests {
         std::fs::create_dir(&ver3).unwrap();
         std::fs::set_permissions(&ver3, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let outcome3 = publish_staging_dir_with_permissions(&src3, &dst3, |_p, _perms| {
+        let outcome3 = publish_staging_dir_with_permissions(&src3, &dst3, |_fd, _perms| {
             Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "injected post-rename chmod failure",
@@ -5170,5 +5176,36 @@ mod tests {
             PublishRenameOutcome::PublishedWithPermissionError(_)
         ));
         assert!(!src3.exists() && dst3.exists());
+
+        // Case 4: Concurrent drop + recreate at `dst` between `rename` and `fchmod`
+        // must ONLY update the originally published directory inode and NEVER relax
+        // permissions on the newly created replacement directory at `dst`.
+        let src4 = temp.path().join(".lancedb_staging_replaced");
+        let dst4 = temp.path().join("dst4.lance");
+        let moved_old = temp.path().join("dst4_old_inode.lance");
+        std::fs::create_dir(&src4).unwrap();
+        std::fs::set_permissions(&src4, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let ver4 = src4.join("_versions");
+        std::fs::create_dir(&ver4).unwrap();
+        std::fs::set_permissions(&ver4, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let outcome4 = publish_staging_dir_with_permissions(&src4, &dst4, |fd, perms| {
+            // Simulate concurrent drop + recreate of a private `0o700` table at `dst4`.
+            std::fs::rename(&dst4, &moved_old).unwrap();
+            std::fs::create_dir(&dst4).unwrap();
+            std::fs::set_permissions(&dst4, std::fs::Permissions::from_mode(0o700)).unwrap();
+            fd.set_permissions(perms)
+        });
+        assert!(matches!(outcome4, PublishRenameOutcome::Published));
+        assert_eq!(
+            std::fs::metadata(&dst4).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "replacement table at dst4 must keep its own 0o700 permissions"
+        );
+        assert_eq!(
+            std::fs::metadata(&moved_old).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "fchmod must target only the originally published inode"
+        );
     }
 }
