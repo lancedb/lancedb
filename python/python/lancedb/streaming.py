@@ -203,7 +203,10 @@ def _generation_for_version(table, version: int) -> Optional[str]:
             if entry.get("version") == version:
                 ts = entry.get("timestamp")
                 if ts is not None:
-                    return f"ts:{version}:{ts.isoformat()}"
+                    # list_versions() exposes naive local datetimes; convert to
+                    # UTC epoch microseconds so generation is timezone-agnostic.
+                    utc_us = int(round(ts.timestamp() * 1_000_000))
+                    return f"ts:{version}:{utc_us}"
                 break
     except Exception:
         return None
@@ -3257,7 +3260,12 @@ class StreamingDataset(IterableDataset):
         }
 
     def _validate_checkpoint_provenance(
-        self, state: dict, source: str, *, allow_compaction: bool
+        self,
+        state: dict,
+        source: str,
+        *,
+        allow_compaction: bool,
+        require_identity: bool = True,
     ) -> int:
         """Validate schema version and provenance fields without mutating self."""
         checkpoint_version = _parse_checkpoint_version(state, source)
@@ -3299,7 +3307,7 @@ class StreamingDataset(IterableDataset):
             saved_val = state[key]
             cur_val = ours[key]
             if key == "table_uri_fingerprint":
-                if saved_val is None or cur_val is None:
+                if require_identity and (saved_val is None or cur_val is None):
                     raise ValueError(
                         "table_uri_fingerprint is unavailable; cannot verify "
                         "dataset backend identity on resume"
@@ -3334,7 +3342,7 @@ class StreamingDataset(IterableDataset):
                     if compaction_advanced
                     else cur_val
                 )
-                if saved_val is None or expected_gen is None:
+                if require_identity and (saved_val is None or expected_gen is None):
                     raise ValueError(
                         "table_generation is unavailable; cannot verify "
                         "dataset generation on resume"
@@ -3451,7 +3459,10 @@ class StreamingDataset(IterableDataset):
     def _commit_worker_state(self, state: dict, *, require_uniform: bool) -> None:
         """Merge one trainer-consumed worker batch into parent state."""
         self._validate_checkpoint_provenance(
-            state, "worker checkpoint", allow_compaction=False
+            state,
+            "worker checkpoint",
+            allow_compaction=False,
+            require_identity=False,
         )
         packed = "pack_buffers" in state
         if packed != (self._pack_sequences is not None):

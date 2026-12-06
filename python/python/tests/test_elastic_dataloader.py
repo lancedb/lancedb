@@ -6205,3 +6205,68 @@ def test_checkpoint_provenance_catalog_oauth_keeps_endpoint_identity():
         target = StreamingDataset(table_b, num_splits=1, shuffle=False)
         with pytest.raises(ValueError, match="table_uri_fingerprint mismatch"):
             target.load_state_dict(checkpoint)
+
+
+def test_streaming_dataloader_yields_when_version_listing_is_unavailable():
+    """Active StreamingDataLoader commits progress even when version listing fails."""
+    server = MockPermutationServer(name="items", num_rows=8)
+    with mock_remote_table(server) as table:
+        dataset = StreamingDataset(table, num_splits=1, shuffle=False)
+        assert dataset.state_dict()["table_generation"] is None
+
+        loader = StreamingDataLoader(dataset, batch_size=2, num_workers=0)
+        it = iter(loader)
+        first = next(it)
+        assert first["id"].tolist() == [0, 1]
+        checkpoint = dataset.state_dict()
+        assert checkpoint["samples_consumed_per_split"] == [2]
+
+        # External checkpoint restoration remains strict when generation is unavailable.
+        fresh = StreamingDataset(table, num_splits=1, shuffle=False)
+        with pytest.raises(ValueError, match="table_generation is unavailable"):
+            fresh.load_state_dict(checkpoint)
+
+
+def test_checkpoint_provenance_generation_is_timezone_independent(monkeypatch):
+    """Timestamp-based table_generation matches across process time zones."""
+    import os
+    import time
+
+    if not hasattr(time, "tzset"):
+        pytest.skip("time.tzset is unavailable on this platform")
+
+    class _VersionServer(MockPermutationServer):
+        def __call__(self, request):
+            if request.path == f"/v1/table/{self.name}/version/list/":
+                self._read_body(request)
+                return self._json(
+                    request,
+                    {"versions": [{"version": 1, "timestamp_millis": 1770000000000}]},
+                )
+            return super().__call__(request)
+
+    prev_tz = os.environ.get("TZ")
+    try:
+        server = _VersionServer(name="items", num_rows=8)
+        with mock_remote_table(server) as table:
+            monkeypatch.setenv("TZ", "UTC")
+            time.tzset()
+            source = StreamingDataset(table, num_splits=1, shuffle=False)
+            it = iter(source)
+            assert [next(it)["id"] for _ in range(2)] == [0, 1]
+            checkpoint = source.state_dict()
+            it.close()
+            assert checkpoint["table_generation"] == "ts:1:1770000000000000"
+
+            monkeypatch.setenv("TZ", "Asia/Shanghai")
+            time.tzset()
+            target = StreamingDataset(table, num_splits=1, shuffle=False)
+            assert target.state_dict()["table_generation"] == "ts:1:1770000000000000"
+            target.load_state_dict(checkpoint)
+            assert [row["id"] for row in target] == list(range(2, 8))
+    finally:
+        if prev_tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = prev_tz
+        time.tzset()
