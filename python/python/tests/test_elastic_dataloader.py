@@ -5408,3 +5408,524 @@ def test_split_strategy_serialization_keeps_persisted_snapshot(tmp_path):
     unpinned_state = unpinned_ds.__getstate__()
     assert "_perm_table_state" not in unpinned_state
     assert "_perm_table" in unpinned_state
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint provenance and versioning tests (issue #4018)
+# ---------------------------------------------------------------------------
+
+
+def test_checkpoint_provenance_schema_fields_and_exact_resume(tmp_path):
+    """v2 checkpoints record complete provenance and resume the exact sequence."""
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "items",
+        pa.table({"id": list(range(24)), "val": [i * 10 for i in range(24)]}),
+    )
+
+    ds = StreamingDataset(
+        table,
+        num_splits=4,
+        shuffle=True,
+        shuffle_seed=17,
+        epoch=2,
+        shuffle_clump_size=2,
+        filter="id >= 4",
+        columns=["id", "val"],
+        policy_fingerprint="mel-v2:accum=4",
+    )
+    it = iter(ds)
+    seen = [next(it)["id"] for _ in range(8)]
+    checkpoint = ds.state_dict()
+    expected_remaining = [row["id"] for row in it]
+    it.close()
+
+    assert checkpoint["checkpoint_version"] == streaming.CHECKPOINT_VERSION
+    assert checkpoint["table_id"] == table.id
+    assert checkpoint["table_version"] == table.version
+    assert checkpoint["table_branch"] is None
+    assert checkpoint["filter"] == "id >= 4"
+    assert checkpoint["columns"] == ["id", "val"]
+    assert isinstance(checkpoint["output_schema_fingerprint"], str)
+    assert len(checkpoint["output_schema_fingerprint"]) == 64
+    assert checkpoint["shuffle"] is True
+    assert checkpoint["shuffle_seed"] == 17
+    assert checkpoint["epoch"] == 2
+    assert checkpoint["shuffle_clump_size"] == 2
+    assert checkpoint["num_splits"] == 4
+    assert checkpoint["plan_mode"] == "default"
+    assert checkpoint["on_transform_error"] == "raise"
+    assert checkpoint["policy_fingerprint"] == "mel-v2:accum=4"
+
+    resumed = StreamingDataset(
+        table,
+        num_splits=4,
+        shuffle=True,
+        shuffle_seed=17,
+        epoch=2,
+        shuffle_clump_size=2,
+        filter="id >= 4",
+        columns=["id", "val"],
+        policy_fingerprint="mel-v2:accum=4",
+    )
+    resumed.load_state_dict(checkpoint)
+    actual_remaining = [row["id"] for row in resumed]
+    assert actual_remaining == expected_remaining
+    assert sorted(seen + actual_remaining) == list(range(4, 24))
+
+
+def test_checkpoint_provenance_rejects_table_identity_version_and_branch_mismatches(
+    tmp_path,
+):
+    """load_state_dict rejects checkpoints from another table, version, or branch."""
+    db = lancedb.connect(tmp_path)
+    data = pa.table({"id": list(range(16))})
+    table_a = db.create_table("table_a", data)
+    table_b = db.create_table("table_b", data)
+
+    ds_a = StreamingDataset(table_a, num_splits=2, shuffle_seed=5)
+    it = iter(ds_a)
+    for _ in range(2):
+        next(it)
+    checkpoint_v1 = ds_a.state_dict()
+    it.close()
+
+    # Different table identity with identical schema and rows.
+    ds_b = StreamingDataset(table_b, num_splits=2, shuffle_seed=5)
+    with pytest.raises(ValueError, match="table_id mismatch"):
+        ds_b.load_state_dict(checkpoint_v1)
+
+    # Mutating the table via add() bumps version -> rejected.
+    table_a.add(pa.table({"id": list(range(16, 20))}))
+    ds_v2 = StreamingDataset(table_a, num_splits=2, shuffle_seed=5)
+    with pytest.raises(ValueError, match="table_version mismatch"):
+        ds_v2.load_state_dict(checkpoint_v1)
+
+    # Save at v2, then check out older v1 -> rejected.
+    checkpoint_v2 = ds_v2.state_dict()
+    table_a_v1 = db.open_table("table_a")
+    table_a_v1.checkout(1)
+    ds_back_v1 = StreamingDataset(table_a_v1, num_splits=2, shuffle_seed=5)
+    with pytest.raises(ValueError, match="table_version mismatch"):
+        ds_back_v1.load_state_dict(checkpoint_v2)
+
+    # Mutating the table via delete() bumps version -> rejected.
+    table_a.delete("id >= 18")
+    ds_v3 = StreamingDataset(table_a, num_splits=2, shuffle_seed=5)
+    with pytest.raises(ValueError, match="table_version mismatch"):
+        ds_v3.load_state_dict(checkpoint_v2)
+
+    # Different branch -> rejected.
+    table_a.branches.create("exp", from_version=table_a.version)
+    table_a_branch = db.open_table("table_a", branch="exp")
+    ds_branch = StreamingDataset(table_a_branch, num_splits=2, shuffle_seed=5)
+    with pytest.raises(ValueError, match="table_branch mismatch"):
+        ds_branch.load_state_dict(ds_v3.state_dict())
+
+
+def test_checkpoint_provenance_rejects_filter_columns_and_schema_mismatches(tmp_path):
+    """load_state_dict rejects filter, projection, SQL, and schema changes."""
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "items",
+        pa.table({"id": list(range(16)), "val": [i * 2 for i in range(16)]}),
+    )
+
+    ds_base = StreamingDataset(
+        table, num_splits=2, shuffle_seed=3, filter="id >= 2", columns=["id", "val"]
+    )
+    cp_base = ds_base.state_dict()
+
+    # Filter mismatch (None vs predicate, and different predicate).
+    ds_no_filter = StreamingDataset(
+        table, num_splits=2, shuffle_seed=3, columns=["id", "val"]
+    )
+    with pytest.raises(ValueError, match="filter mismatch"):
+        ds_no_filter.load_state_dict(cp_base)
+
+    ds_other_filter = StreamingDataset(
+        table, num_splits=2, shuffle_seed=3, filter="id >= 4", columns=["id", "val"]
+    )
+    with pytest.raises(ValueError, match="filter mismatch"):
+        ds_other_filter.load_state_dict(cp_base)
+
+    # Column subset and column order mismatch.
+    ds_subset = StreamingDataset(
+        table, num_splits=2, shuffle_seed=3, filter="id >= 2", columns=["id"]
+    )
+    with pytest.raises(ValueError, match="columns mismatch"):
+        ds_subset.load_state_dict(cp_base)
+
+    ds_reordered = StreamingDataset(
+        table, num_splits=2, shuffle_seed=3, filter="id >= 2", columns=["val", "id"]
+    )
+    with pytest.raises(ValueError, match="columns mismatch"):
+        ds_reordered.load_state_dict(cp_base)
+
+    # SQL projection expression mismatch.
+    ds_sql_a = StreamingDataset(
+        table, num_splits=2, shuffle_seed=3, columns={"id": "id", "x": "val + 1"}
+    )
+    ds_sql_b = StreamingDataset(
+        table, num_splits=2, shuffle_seed=3, columns={"id": "id", "x": "val + 2"}
+    )
+    with pytest.raises(ValueError, match="columns mismatch"):
+        ds_sql_b.load_state_dict(ds_sql_a.state_dict())
+
+    # Same table name, version, and column list, but different column dtype ->
+    # output_schema_fingerprint mismatch.
+    db_other = lancedb.connect(tmp_path / "other_db")
+    table_float = db_other.create_table(
+        "items",
+        pa.table({"id": list(range(16)), "val": [float(i) for i in range(16)]}),
+    )
+    ds_float = StreamingDataset(
+        table_float,
+        num_splits=2,
+        shuffle_seed=3,
+        filter="id >= 2",
+        columns=["id", "val"],
+    )
+    with pytest.raises(ValueError, match="output_schema_fingerprint mismatch"):
+        ds_float.load_state_dict(cp_base)
+
+
+def test_checkpoint_provenance_rejects_epoch_shuffle_clump_and_error_policy_mismatches(
+    tmp_path,
+):
+    """load_state_dict rejects epoch, shuffle, clump size, and error-policy changes."""
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("items", pa.table({"id": list(range(24))}))
+
+    ds = StreamingDataset(
+        table,
+        num_splits=2,
+        shuffle=True,
+        shuffle_seed=11,
+        epoch=0,
+        shuffle_clump_size=4,
+        on_transform_error="raise",
+    )
+    checkpoint = ds.state_dict()
+
+    # Epoch mismatch in row mode.
+    ds_epoch = StreamingDataset(
+        table,
+        num_splits=2,
+        shuffle=True,
+        shuffle_seed=11,
+        epoch=1,
+        shuffle_clump_size=4,
+    )
+    with pytest.raises(ValueError, match="epoch mismatch"):
+        ds_epoch.load_state_dict(checkpoint)
+
+    # Shuffle mode mismatch in 1-phase row mode.
+    ds_noshuffle = StreamingDataset(
+        table,
+        num_splits=2,
+        shuffle=False,
+        shuffle_seed=11,
+        epoch=0,
+        shuffle_clump_size=4,
+    )
+    with pytest.raises(ValueError, match="shuffle mismatch"):
+        ds_noshuffle.load_state_dict(checkpoint)
+
+    # Clump size mismatch.
+    ds_clump = StreamingDataset(
+        table,
+        num_splits=2,
+        shuffle=True,
+        shuffle_seed=11,
+        epoch=0,
+        shuffle_clump_size=8,
+    )
+    with pytest.raises(ValueError, match="shuffle_clump_size mismatch"):
+        ds_clump.load_state_dict(checkpoint)
+
+    # on_transform_error mismatch.
+    ds_skip = StreamingDataset(
+        table,
+        num_splits=2,
+        shuffle=True,
+        shuffle_seed=11,
+        epoch=0,
+        shuffle_clump_size=4,
+        on_transform_error="skip",
+    )
+    with pytest.raises(ValueError, match="on_transform_error mismatch"):
+        ds_skip.load_state_dict(checkpoint)
+
+
+def test_checkpoint_provenance_policy_fingerprint_and_plan_mode_mismatches(tmp_path):
+    """policy_fingerprint and plan_mode are validated on construction and resume."""
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("items", pa.table({"id": list(range(16))}))
+
+    with pytest.raises(TypeError, match="policy_fingerprint must be a str"):
+        StreamingDataset(table, num_splits=2, policy_fingerprint=123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="policy_fingerprint must be a non-empty"):
+        StreamingDataset(table, num_splits=2, policy_fingerprint="")
+
+    ds_a = StreamingDataset(
+        table,
+        num_splits=2,
+        shuffle_seed=9,
+        policy_fingerprint="transform=v1:accum=4:workers=2:world=2",
+    )
+    cp_a = ds_a.state_dict()
+
+    # Mismatched policy_fingerprint (e.g., changed worker/topology/accumulation policy).
+    ds_b = StreamingDataset(
+        table,
+        num_splits=2,
+        shuffle_seed=9,
+        policy_fingerprint="transform=v1:accum=8:workers=4:world=4",
+    )
+    with pytest.raises(ValueError, match="policy_fingerprint mismatch"):
+        ds_b.load_state_dict(cp_a)
+
+    ds_none = StreamingDataset(table, num_splits=2, shuffle_seed=9)
+    with pytest.raises(ValueError, match="policy_fingerprint mismatch"):
+        ds_none.load_state_dict(cp_a)
+
+    # plan_mode mismatch between default and split_strategy.
+    ds_strat = StreamingDataset(
+        table,
+        num_splits=2,
+        shuffle_seed=9,
+        split_strategy=lambda b: b.split_sequential(fixed=2),
+    )
+    cp_strat = ds_strat.state_dict()
+    assert cp_strat["plan_mode"] == "split_strategy"
+    with pytest.raises(ValueError, match="permutation mismatch"):
+        ds_none.load_state_dict(cp_strat)
+
+    tampered = dict(ds_none.state_dict(), plan_mode="split_strategy")
+    with pytest.raises(ValueError, match="plan_mode mismatch"):
+        ds_none.load_state_dict(tampered)
+
+
+def test_checkpoint_provenance_worker_commit_and_topology_mismatches(tmp_path):
+    """_commit_worker_state enforces provenance and rejects mismatched snapshots."""
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("items", pa.table({"id": list(range(16))}))
+
+    ds = StreamingDataset(
+        table,
+        num_splits=4,
+        shuffle_seed=7,
+        filter="id >= 0",
+        policy_fingerprint="workers=2:world=2",
+    )
+    before = ds.state_dict()
+    valid_worker_state = dict(before)
+    valid_worker_state["samples_consumed_per_split"] = [1, 1, 0, 0]
+    valid_worker_state["positions_consumed_per_split"] = [1, 1, 0, 0]
+
+    for field, bad_value in (
+        ("table_version", before["table_version"] + 1),
+        ("filter", "id >= 4"),
+        ("policy_fingerprint", "workers=4:world=2"),
+        ("num_splits", 2),
+    ):
+        bad_state = dict(valid_worker_state, **{field: bad_value})
+        with pytest.raises(ValueError, match=f"{field} mismatch"):
+            ds._commit_worker_state(bad_state, require_uniform=True)
+        # Failed worker commit must not mutate parent state.
+        assert ds.state_dict() == before
+
+
+def test_checkpoint_version_validation_and_legacy_v1_backward_compatibility(tmp_path):
+    """Legacy v1 checkpoints resume; unknown versions and incomplete v2 dicts fail."""
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("items", pa.table({"id": list(range(16))}))
+
+    ds = StreamingDataset(table, num_splits=2, shuffle=False, shuffle_seed=0, epoch=0)
+    it = iter(ds)
+    seen = [next(it)["id"] for _ in range(4)]
+    v2_cp = ds.state_dict()
+    expected_remaining = [row["id"] for row in it]
+    it.close()
+
+    # Legacy v1 checkpoint (no checkpoint_version, no v2 provenance keys).
+    legacy_v1 = {
+        "shuffle_seed": 0,
+        "num_splits": 2,
+        "epoch": 0,
+        "samples_consumed_per_split": list(v2_cp["samples_consumed_per_split"]),
+        "positions_consumed_per_split": list(v2_cp["positions_consumed_per_split"]),
+    }
+    resumed_v1 = StreamingDataset(
+        table, num_splits=2, shuffle=False, shuffle_seed=0, epoch=0
+    )
+    resumed_v1.load_state_dict(legacy_v1)
+    assert [row["id"] for row in resumed_v1] == expected_remaining
+    assert len(seen) == 4
+
+    # Explicit checkpoint_version=1 is also accepted.
+    explicit_v1 = dict(legacy_v1, checkpoint_version=1)
+    resumed_explicit_v1 = StreamingDataset(
+        table, num_splits=2, shuffle=False, shuffle_seed=0, epoch=0
+    )
+    resumed_explicit_v1.load_state_dict(explicit_v1)
+    assert [row["id"] for row in resumed_explicit_v1] == expected_remaining
+
+    # Legacy v1 checkpoint with mismatched epoch still fails.
+    ds_epoch1 = StreamingDataset(
+        table, num_splits=2, shuffle=False, shuffle_seed=0, epoch=1
+    )
+    with pytest.raises(ValueError, match="epoch mismatch"):
+        ds_epoch1.load_state_dict(legacy_v1)
+
+    # Unsupported checkpoint versions fail clearly.
+    for bad_ver in (0, 99, "2", True):
+        with pytest.raises(ValueError, match="Unsupported checkpoint_version"):
+            resumed_v1.load_state_dict(dict(v2_cp, checkpoint_version=bad_ver))
+
+    # v2 checkpoint missing a required provenance field fails clearly.
+    corrupt_v2 = dict(v2_cp)
+    del corrupt_v2["output_schema_fingerprint"]
+    with pytest.raises(ValueError, match="missing required provenance field"):
+        resumed_v1.load_state_dict(corrupt_v2)
+
+
+def test_load_state_dict_is_atomic_on_validation_failure(tmp_path):
+    """A rejected load_state_dict leaves the dataset's existing cursor intact."""
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "items",
+        pa.table(
+            {
+                "id": list(range(16)),
+                "tokens": [[i, i + 1, i + 2] for i in range(16)],
+            }
+        ),
+    )
+
+    ds = StreamingDataset(table, num_splits=2, shuffle=False, shuffle_seed=0)
+    it = iter(ds)
+    for _ in range(4):
+        next(it)
+    it.close()
+    ds._consumer_checkpoint_requires_uniform = True
+    snapshot_before = ds.state_dict()
+
+    bad_cp = dict(snapshot_before, filter="id > 0")
+    with pytest.raises(ValueError, match="filter mismatch"):
+        ds.load_state_dict(bad_cp)
+    assert ds.state_dict() == snapshot_before
+    assert ds._consumer_checkpoint_requires_uniform is True
+
+    bad_len_cp = dict(snapshot_before, samples_consumed_per_split=[1])
+    with pytest.raises(ValueError, match="one entry per split"):
+        ds.load_state_dict(bad_len_cp)
+    assert ds.state_dict() == snapshot_before
+    assert ds._consumer_checkpoint_requires_uniform is True
+
+    # Packed mode atomicity on mismatch.
+    packed = StreamingDataset(
+        table,
+        num_splits=2,
+        shuffle=False,
+        columns=["tokens"],
+        pack_sequences=4,
+        eos_id=99,
+        pad_id=0,
+        blocks_per_epoch=4,
+    )
+    pit = iter(packed)
+    for _ in range(2):
+        next(pit)
+    pit.close()
+    packed._consumer_checkpoint_requires_uniform = True
+    packed_before = packed.state_dict()
+    with pytest.raises(ValueError, match="pad_id mismatch"):
+        packed.load_state_dict(dict(packed_before, pad_id=7))
+    assert packed.state_dict() == packed_before
+    assert packed._consumer_checkpoint_requires_uniform is True
+
+
+def test_merge_state_dicts_enforces_provenance_order_independently(tmp_path):
+    """merge_state_dicts rejects mismatched provenance regardless of input order."""
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("items", pa.table({"id": list(range(24))}))
+
+    r0 = StreamingDataset(
+        table,
+        num_splits=4,
+        shuffle=True,
+        shuffle_seed=13,
+        rank=0,
+        world_size=2,
+        policy_fingerprint="policy-v1",
+    )
+    r1 = StreamingDataset(
+        table,
+        num_splits=4,
+        shuffle=True,
+        shuffle_seed=13,
+        rank=1,
+        world_size=2,
+        policy_fingerprint="policy-v1",
+    )
+    it0, it1 = iter(r0), iter(r1)
+    for _ in range(2):
+        next(it0)
+        next(it1)
+    s0, s1 = r0.state_dict(), r1.state_dict()
+    it0.close()
+    it1.close()
+
+    # Valid merge preserves provenance and resumes cleanly on a new topology.
+    merged = StreamingDataset.merge_state_dicts([s0, s1])
+    assert merged["checkpoint_version"] == streaming.CHECKPOINT_VERSION
+    assert merged["table_id"] == table.id
+    assert merged["table_version"] == table.version
+    assert merged["policy_fingerprint"] == "policy-v1"
+
+    resumed_single = StreamingDataset(
+        table,
+        num_splits=4,
+        shuffle=True,
+        shuffle_seed=13,
+        rank=0,
+        world_size=1,
+        policy_fingerprint="policy-v1",
+    )
+    resumed_single.load_state_dict(merged)
+    assert len(list(resumed_single)) == 20
+
+    # Mismatched provenance fields are rejected regardless of input order.
+    for key, bad_val in (
+        ("table_id", "other_table"),
+        ("table_version", s0["table_version"] + 1),
+        ("table_branch", "other_branch"),
+        ("filter", "id >= 2"),
+        ("columns", ["id"]),
+        ("output_schema_fingerprint", "0" * 64),
+        ("shuffle", False),
+        ("shuffle_clump_size", 4),
+        ("plan_mode", "split_strategy"),
+        ("on_transform_error", "skip"),
+        ("policy_fingerprint", "policy-v2"),
+    ):
+        other = dict(s1, **{key: bad_val})
+        with pytest.raises(ValueError, match=f"{key} mismatch across"):
+            StreamingDataset.merge_state_dicts([s0, other])
+        with pytest.raises(ValueError, match=f"{key} mismatch across"):
+            StreamingDataset.merge_state_dicts([other, s0])
+
+    # Mixing v1 and v2 checkpoints is rejected regardless of order.
+    legacy_v1 = {
+        "shuffle_seed": 13,
+        "num_splits": 4,
+        "epoch": 0,
+        "samples_consumed_per_split": [1, 1, 1, 1],
+        "positions_consumed_per_split": [1, 1, 1, 1],
+    }
+    with pytest.raises(ValueError, match="checkpoint_version mismatch"):
+        StreamingDataset.merge_state_dicts([s0, legacy_v1])
+    with pytest.raises(ValueError, match="checkpoint_version mismatch"):
+        StreamingDataset.merge_state_dicts([legacy_v1, s0])
