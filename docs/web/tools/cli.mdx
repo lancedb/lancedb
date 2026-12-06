@@ -149,9 +149,13 @@ lancedb profile create production \
 ```
 </CodeGroup>
 
-The SQL endpoint executes statements. The HTTP endpoint supports shell commands
-that inspect table and index metadata. Replace both example URLs with the
+SQL commands and scripts require only the Flight SQL endpoint. The HTTP endpoint
+supports shell commands that inspect table and index metadata. Replace both example URLs with the
 endpoints for your deployment; they may use different hosts or ports.
+
+If the deployment requires an Azure storage account, set
+`--azure-storage-account-name ACCOUNT` on the profile or the `sql` command.
+The CLI forwards the account name on the Flight SQL connection.
 
 For API-key authentication, set the credential in your environment:
 
