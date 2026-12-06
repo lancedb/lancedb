@@ -1086,13 +1086,16 @@ impl Database for ListingDatabase {
                 &self.uri,
                 &self.base_path,
                 &self.object_store,
+                &self.session,
                 self.store_wrapper.is_some(),
                 self.query_string.is_some(),
                 &request.name,
                 request.location.as_deref(),
                 &table_uri,
                 &write_params,
-            )? {
+            )
+            .await?
+        {
             let create_only = !matches!(request.mode, CreateTableMode::Overwrite);
             super::listing_staging::execute_staged_local_create(
                 target,

@@ -1649,19 +1649,18 @@ fn convert_sort_keys(
     converter.convert_columns(&cols).map_err(Error::from)
 }
 
-/// Sorts accumulated in-memory batches into byte-bounded, compacted sorted
-/// sub-batches (`<= chunk_budget` bytes, `<= 8192` rows) so neither in-memory
-/// emission nor spilled IPC runs ever produce oversized batches.
-fn sort_run_into_byte_bounded_batches(
+/// Concatenates accumulated in-memory batches into one run and computes its
+/// deterministic sorted row permutation without materializing any compacted
+/// output copies up front.
+fn sort_run_indices(
     mut batches: Vec<RecordBatch>,
     sort_schema: &SchemaRef,
     sort_col_idx: usize,
     seq_col_idx: Option<usize>,
     converter: &RowConverter,
-    chunk_budget: usize,
-) -> Result<Vec<RecordBatch>> {
+) -> Result<Option<(RecordBatch, Vec<u32>)>> {
     if batches.is_empty() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let merged = if batches.len() == 1 {
         batches.pop().unwrap()
@@ -1671,15 +1670,15 @@ fn sort_run_into_byte_bounded_batches(
         batches.clear();
         m
     };
-    if merged.num_rows() == 0 {
-        return Ok(Vec::new());
+    let num_rows = merged.num_rows();
+    if num_rows == 0 {
+        return Ok(None);
     }
-    if merged.num_rows() == 1 {
-        return Ok(vec![merged]);
+    if num_rows == 1 {
+        return Ok(Some((merged, vec![0])));
     }
 
     let rows = convert_sort_keys(converter, &merged, sort_col_idx, seq_col_idx)?;
-    let num_rows = merged.num_rows();
     let mut indices: Vec<u32> = (0..num_rows as u32).collect();
     // `sort_unstable_by` uses O(1) auxiliary space (zero heap scratch) while
     // `.then_with(|| a.cmp(&b))` guarantees deterministic stable order.
@@ -1689,55 +1688,81 @@ fn sort_run_into_byte_bounded_batches(
             .then_with(|| a.cmp(&b))
     });
     drop(rows);
+    Ok(Some((merged, indices)))
+}
 
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    while start < num_rows {
-        let mut states: Vec<ColumnEstimateState> = merged
-            .schema()
-            .fields()
-            .iter()
-            .map(|f| ColumnEstimateState::for_type(f.data_type()))
-            .collect();
-        let mut acc_bytes = 0usize;
-        let mut end = start;
-        while end < num_rows && (end - start) < 8192 {
-            let orig_row = indices[end] as usize;
-            let mut row_bytes = 0usize;
-            for (col, st) in merged.columns().iter().zip(states.iter_mut()) {
-                row_bytes =
-                    row_bytes.saturating_add(estimate_array_row_bytes(col.as_ref(), orig_row, st));
-            }
-            if end > start && acc_bytes.saturating_add(row_bytes) > chunk_budget {
-                break;
-            }
-            acc_bytes = acc_bytes.saturating_add(row_bytes);
-            end += 1;
-            if acc_bytes >= chunk_budget {
-                break;
-            }
+/// Materializes the next byte-bounded sorted chunk (`<= chunk_budget` bytes,
+/// `<= 8192` rows) starting at `start` in `indices`.
+///
+/// - When `compact_for_spill` is `true` (streaming directly to an IPC spill file),
+///   sub-chunks are compacted one at a time and dropped immediately after writing
+///   so IPC messages stay self-contained without retaining multiple compacted copies.
+/// - When `compact_for_spill` is `false` (streaming an already-admitted in-memory
+///   run), `take_record_batch` shares `Arc<Buffer>` references for view payloads
+///   instead of duplicating shared buffers across output chunks.
+fn take_next_sorted_chunk(
+    merged: &RecordBatch,
+    indices: &[u32],
+    start: usize,
+    chunk_budget: usize,
+    max_chunk_rows: usize,
+    compact_for_spill: bool,
+) -> Result<(RecordBatch, usize)> {
+    let num_rows = indices.len();
+    let mut states: Vec<ColumnEstimateState> = merged
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| ColumnEstimateState::for_type(f.data_type()))
+        .collect();
+    let mut acc_bytes = 0usize;
+    let mut end = start;
+    while end < num_rows && (end - start) < max_chunk_rows {
+        let orig_row = indices[end] as usize;
+        let mut row_bytes = 0usize;
+        for (col, st) in merged.columns().iter().zip(states.iter_mut()) {
+            row_bytes =
+                row_bytes.saturating_add(estimate_array_row_bytes(col.as_ref(), orig_row, st));
         }
+        if end > start && acc_bytes.saturating_add(row_bytes) > chunk_budget {
+            break;
+        }
+        acc_bytes = acc_bytes.saturating_add(row_bytes);
+        end += 1;
+        if acc_bytes >= chunk_budget {
+            break;
+        }
+    }
+
+    let chunk = if start == 0 && end == num_rows && num_rows == 1 {
+        merged.clone()
+    } else {
         let idx_arr = UInt32Array::from(indices[start..end].to_vec());
-        let taken = arrow_select::take::take_record_batch(&merged, &idx_arr)?;
-        let sub_batch = if start > 0 || end < num_rows {
+        let taken = arrow_select::take::take_record_batch(merged, &idx_arr)?;
+        if compact_for_spill && (start > 0 || end < num_rows) {
             compact_batch_sliced(&taken)?
         } else {
             taken
-        };
-        out.push(sub_batch);
-        start = end;
-    }
-
-    Ok(out)
+        }
+    };
+    Ok((chunk, end))
 }
 
-fn write_ipc_run(
+/// Sorts an in-memory run and streams each byte-bounded, compacted chunk
+/// directly to an Arrow IPC spill file one chunk at a time, dropping each chunk
+/// immediately after writing so peak RAM never grows with the number of chunks.
+#[allow(clippy::too_many_arguments)]
+fn write_sorted_run_to_ipc(
     path: PathBuf,
+    batches: Vec<RecordBatch>,
     schema: &SchemaRef,
     sort_col_idx: usize,
-    has_seq: bool,
-    batches: Vec<RecordBatch>,
+    seq_col_idx: Option<usize>,
+    converter: &RowConverter,
+    chunk_budget: usize,
+    max_chunk_rows: usize,
 ) -> Result<SpilledIpcRun> {
+    let has_seq = seq_col_idx.is_some();
     let file = File::create(&path).map_err(|e| Error::Other {
         message: format!(
             "Failed to create external sort spill file {:?}: {}",
@@ -1748,18 +1773,35 @@ fn write_ipc_run(
     let mut writer = StreamWriter::try_new(BufWriter::new(file), schema)?;
     let mut max_merge_batch_bytes = 1usize;
     let mut max_raw_batch_bytes = 1usize;
-    for batch in batches {
-        if batch.num_rows() == 0 {
-            continue;
+
+    if let Some((merged, indices)) =
+        sort_run_indices(batches, schema, sort_col_idx, seq_col_idx, converter)?
+    {
+        let num_rows = indices.len();
+        let mut start = 0usize;
+        while start < num_rows {
+            let (batch, next_start) = take_next_sorted_chunk(
+                &merged,
+                &indices,
+                start,
+                chunk_budget,
+                max_chunk_rows,
+                true,
+            )?;
+            start = next_start;
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            max_raw_batch_bytes = max_raw_batch_bytes.max(batch.get_array_memory_size());
+            max_merge_batch_bytes = max_merge_batch_bytes.max(estimate_merge_batch_footprint(
+                &batch,
+                sort_col_idx,
+                has_seq,
+            ));
+            writer.write(&batch)?;
         }
-        max_raw_batch_bytes = max_raw_batch_bytes.max(batch.get_array_memory_size());
-        max_merge_batch_bytes = max_merge_batch_bytes.max(estimate_merge_batch_footprint(
-            &batch,
-            sort_col_idx,
-            has_seq,
-        ));
-        writer.write(&batch)?;
     }
+
     writer.finish()?;
     writer
         .into_inner()
@@ -1878,6 +1920,7 @@ struct KWayMergeState {
     out_schema: SchemaRef,
     strip_tie: bool,
     chunk_budget: usize,
+    max_chunk_rows: usize,
     _spill_dir: Option<Arc<TempDir>>,
 }
 
@@ -1891,6 +1934,7 @@ impl KWayMergeState {
         seq_col_idx: Option<usize>,
         strip_tie: bool,
         chunk_budget: usize,
+        max_chunk_rows: usize,
         spill_dir: Option<Arc<TempDir>>,
     ) -> Result<Self> {
         let converter = build_row_converter(sort_schema, sort_col_idx, seq_col_idx)?;
@@ -1918,6 +1962,7 @@ impl KWayMergeState {
             out_schema,
             strip_tie,
             chunk_budget,
+            max_chunk_rows,
             _spill_dir: spill_dir,
         };
         for run_idx in 0..n {
@@ -1989,7 +2034,7 @@ impl KWayMergeState {
         while let Some(&top_run) = self.heap.first() {
             let row_bytes = self.active[top_run].as_ref().unwrap().current_row_bytes();
             if !pending.is_empty()
-                && (pending.len() >= 8192
+                && (pending.len() >= self.max_chunk_rows
                     || pending_bytes.saturating_add(row_bytes) > self.chunk_budget)
             {
                 break;
@@ -2247,15 +2292,16 @@ pub(super) async fn sort_by_column_chunked(
                 let schema_clone = sort_schema.clone();
                 let spilled = tokio::task::spawn_blocking(move || -> Result<SpilledIpcRun> {
                     let conv = build_row_converter(&schema_clone, sort_col_idx, seq_col_idx)?;
-                    let sorted = sort_run_into_byte_bounded_batches(
+                    write_sorted_run_to_ipc(
+                        run_path,
                         to_spill,
                         &schema_clone,
                         sort_col_idx,
                         seq_col_idx,
                         &conv,
                         chunk_budget,
-                    )?;
-                    write_ipc_run(run_path, &schema_clone, sort_col_idx, has_seq, sorted)
+                        max_chunk_rows,
+                    )
                 })
                 .await
                 .map_err(|e| Error::Runtime {
@@ -2272,6 +2318,8 @@ pub(super) async fn sort_by_column_chunked(
     }
 
     // Phase 2: Fast in-memory finish when zero spill files were created.
+    // Stream chunks lazily from `(merged, sorted_indices)` without duplicating
+    // shared view buffers across output chunks or retaining all output chunks in RAM.
     if spilled_runs.is_empty() {
         if run_batches.is_empty() {
             return Ok(Box::pin(SimpleRecordBatchStream::new(
@@ -2283,35 +2331,59 @@ pub(super) async fn sort_by_column_chunked(
         let out_schema = original_schema.clone();
         let schema_clone = sort_schema.clone();
         let strip_tie = has_seq;
-        let sorted = tokio::task::spawn_blocking(move || -> Result<Vec<RecordBatch>> {
-            let conv = build_row_converter(&schema_clone, sort_col_idx, seq_col_idx)?;
-            let batches = sort_run_into_byte_bounded_batches(
-                run_batches,
-                &schema_clone,
-                sort_col_idx,
-                seq_col_idx,
-                &conv,
-                chunk_budget,
-            )?;
-            if strip_tie {
-                batches
-                    .into_iter()
-                    .map(|b| {
-                        RecordBatch::try_new(out_schema.clone(), b.columns()[..num_orig].to_vec())
-                            .map_err(Error::from)
-                    })
-                    .collect()
-            } else {
-                Ok(batches)
+        let sorted_run =
+            tokio::task::spawn_blocking(move || -> Result<Option<(RecordBatch, Vec<u32>)>> {
+                let conv = build_row_converter(&schema_clone, sort_col_idx, seq_col_idx)?;
+                sort_run_indices(run_batches, &schema_clone, sort_col_idx, seq_col_idx, &conv)
+            })
+            .await
+            .map_err(|e| Error::Runtime {
+                message: format!("In-memory sort task failed: {e}"),
+            })??;
+
+        let Some((merged, indices)) = sorted_run else {
+            return Ok(Box::pin(SimpleRecordBatchStream::new(
+                futures::stream::empty(),
+                original_schema,
+            )));
+        };
+
+        let stream = futures::stream::unfold(Some((merged, indices, 0usize)), move |state| {
+            let out_schema = out_schema.clone();
+            async move {
+                let (merged, indices, cursor) = state?;
+                if cursor >= indices.len() {
+                    return None;
+                }
+                match take_next_sorted_chunk(
+                    &merged,
+                    &indices,
+                    cursor,
+                    chunk_budget,
+                    max_chunk_rows,
+                    false,
+                ) {
+                    Ok((chunk, next_cursor)) => {
+                        let yielded = if strip_tie {
+                            RecordBatch::try_new(out_schema, chunk.columns()[..num_orig].to_vec())
+                                .map_err(Error::from)
+                        } else {
+                            Ok(chunk)
+                        };
+                        let next_state = if next_cursor < indices.len() {
+                            Some((merged, indices, next_cursor))
+                        } else {
+                            None
+                        };
+                        Some((yielded, next_state))
+                    }
+                    Err(err) => Some((Err(err), None)),
+                }
             }
-        })
-        .await
-        .map_err(|e| Error::Runtime {
-            message: format!("In-memory sort task failed: {e}"),
-        })??;
+        });
 
         return Ok(Box::pin(SimpleRecordBatchStream::new(
-            futures::stream::iter(sorted.into_iter().map(Ok)),
+            stream,
             original_schema,
         )));
     }
@@ -2326,15 +2398,16 @@ pub(super) async fn sort_by_column_chunked(
         let schema_clone = sort_schema.clone();
         let spilled = tokio::task::spawn_blocking(move || -> Result<SpilledIpcRun> {
             let conv = build_row_converter(&schema_clone, sort_col_idx, seq_col_idx)?;
-            let sorted = sort_run_into_byte_bounded_batches(
+            write_sorted_run_to_ipc(
+                run_path,
                 to_spill,
                 &schema_clone,
                 sort_col_idx,
                 seq_col_idx,
                 &conv,
                 chunk_budget,
-            )?;
-            write_ipc_run(run_path, &schema_clone, sort_col_idx, has_seq, sorted)
+                max_chunk_rows,
+            )
         })
         .await
         .map_err(|e| Error::Runtime {
@@ -2378,6 +2451,7 @@ pub(super) async fn sort_by_column_chunked(
                     seq_col_idx,
                     false,
                     chunk_budget,
+                    max_chunk_rows,
                     None,
                 )?;
                 let file = File::create(&out_path).map_err(|e| Error::Other {
@@ -2460,6 +2534,7 @@ pub(super) async fn sort_by_column_chunked(
             seq_col_idx,
             strip_tie,
             chunk_budget,
+            max_chunk_rows,
             Some(dir),
         )
     })
@@ -3735,5 +3810,218 @@ mod tests {
             .collect();
         assert_eq!(ids, vec![3, 8]);
         assert_eq!(count_entries_in_dir(spill_dir.path()), 0);
+    }
+
+    #[tokio::test]
+    async fn test_fallback_sort_shared_binary_view_does_not_multiply_buffers_in_memory_or_spill() {
+        // Reproduces Gatekeeper #1: 3 groups x 32 rows sharing 3 x 120 KiB `BinaryView`
+        // buffers under a 1 MiB budget.
+        // 1) In-memory streaming return must share the 3 underlying `Arc<Buffer>`s
+        //    rather than materializing 96 distinct compacted copies (~11.8 MiB).
+        // 2) Streaming spill (`write_sorted_run_to_ipc`) writes and immediately drops
+        //    one compacted chunk at a time so each IPC chunk stays bounded.
+        let budget = 1024 * 1024;
+        let chunk_budget = budget / 8;
+        let rows_per_group = 32usize;
+        let payload_len = 120 * 1024usize;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new("hash_key", DataType::BinaryView, false),
+        ]));
+
+        let build_input = || -> Vec<RecordBatch> {
+            let mut input = Vec::new();
+            for group in 0..3usize {
+                let payload = vec![group as u8; payload_len];
+                let prefix = u32::from_le_bytes(payload[..4].try_into().unwrap());
+                let view = (payload_len as u128) | ((prefix as u128) << 32);
+                let values = BinaryViewArray::try_new(
+                    ScalarBuffer::from(vec![view; rows_per_group]),
+                    vec![Buffer::from(payload)],
+                    None,
+                )
+                .unwrap();
+                input.push(
+                    RecordBatch::try_new(
+                        schema.clone(),
+                        vec![
+                            Arc::new(UInt64Array::from_iter_values(
+                                (0..rows_per_group).map(|row| (row * 3 + group) as u64),
+                            )),
+                            Arc::new(values),
+                        ],
+                    )
+                    .unwrap(),
+                );
+            }
+            input
+        };
+
+        // Case 1: In-memory `sort_by_column_chunked` shares the 3 physical buffers.
+        let input = build_input();
+        let spill_dir = tempfile::tempdir().unwrap();
+        let stream: SendableRecordBatchStream = Box::pin(SimpleRecordBatchStream::new(
+            futures::stream::iter(input.into_iter().map(Ok)),
+            schema.clone(),
+        ));
+        let output: Vec<RecordBatch> = sort_by_column_chunked(
+            stream,
+            ROW_ID,
+            TemporaryDirectory::Specific(spill_dir.path().to_path_buf()),
+            budget,
+            false,
+        )
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+
+        let ids: Vec<u64> = output
+            .iter()
+            .flat_map(|b| b[ROW_ID].as_primitive::<UInt64Type>().values().to_vec())
+            .collect();
+        assert_eq!(ids, (0..(rows_per_group * 3) as u64).collect::<Vec<_>>());
+        let distinct_buffers: std::collections::HashMap<usize, usize> = output
+            .iter()
+            .flat_map(|b| {
+                b.column(1)
+                    .as_byte_view::<arrow_array::types::BinaryViewType>()
+                    .data_buffers()
+                    .iter()
+                    .map(|buf| (buf.as_ptr() as usize, buf.capacity()))
+            })
+            .collect();
+        assert_eq!(
+            distinct_buffers.len(),
+            3,
+            "in-memory sorted chunks must share the 3 input buffers instead of duplicating per chunk"
+        );
+        let distinct_bytes: usize = distinct_buffers.values().sum();
+        assert!(
+            distinct_bytes <= budget,
+            "distinct physical buffer bytes ({distinct_bytes}) exceeded budget ({budget})"
+        );
+        assert_eq!(count_entries_in_dir(spill_dir.path()), 0);
+
+        // Case 2: Streaming spill writes one compacted chunk at a time to disk.
+        let spill_file_dir = tempfile::tempdir().unwrap();
+        let run_path = spill_file_dir.path().join("run_0.ipc");
+        let converter = build_row_converter(&schema, 0, None).unwrap();
+        let spilled = write_sorted_run_to_ipc(
+            run_path.clone(),
+            build_input(),
+            &schema,
+            0,
+            None,
+            &converter,
+            chunk_budget,
+            8192,
+        )
+        .unwrap();
+        assert!(
+            spilled.max_raw_batch_bytes <= chunk_budget + 8192,
+            "spilled IPC chunk exceeded chunk budget: {}",
+            spilled.max_raw_batch_bytes
+        );
+        let reader =
+            StreamReader::try_new(BufReader::new(File::open(&run_path).unwrap()), None).unwrap();
+        let mut spilled_ids = Vec::new();
+        for batch in reader {
+            let b = batch.unwrap();
+            spilled_ids.extend_from_slice(b[ROW_ID].as_primitive::<UInt64Type>().values());
+        }
+        assert_eq!(
+            spilled_ids,
+            (0..(rows_per_group * 3) as u64).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fallback_sort_spilled_stream_supports_clumped_external_shuffle() {
+        // Reproduces Gatekeeper #2: spilled `sort_by_column_chunked` emits nonfinal
+        // batches whose lengths are not multiples of `clump_size`, which must feed
+        // directly into `Shuffler` with `clump_size = 16` without alignment failure
+        // while keeping every 16-row clump strictly contiguous.
+        use crate::dataloader::permutation::shuffle::{Shuffler, ShufflerConfig};
+
+        let total_rows = 100_005usize;
+        let clump_size = 16u64;
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            ROW_ID,
+            DataType::UInt64,
+            false,
+        )]));
+        let ids: Vec<u64> = (0..total_rows as u64)
+            .step_by(2)
+            .chain((1..total_rows as u64).step_by(2))
+            .collect();
+        let batches: Vec<Result<RecordBatch>> = ids
+            .chunks(8192)
+            .map(|values| {
+                Ok(RecordBatch::try_new(
+                    schema.clone(),
+                    vec![Arc::new(UInt64Array::from(values.to_vec()))],
+                )
+                .unwrap())
+            })
+            .collect();
+        let stream: SendableRecordBatchStream = Box::pin(SimpleRecordBatchStream::new(
+            futures::stream::iter(batches),
+            schema,
+        ));
+        let sort_dir = tempfile::tempdir().unwrap();
+        let sorted = sort_by_column_chunked(
+            stream,
+            ROW_ID,
+            TemporaryDirectory::Specific(sort_dir.path().to_path_buf()),
+            512 * 1024, // Force external spill and unaligned merge batches
+            false,
+        )
+        .await
+        .unwrap();
+
+        let shuffle_dir = tempfile::tempdir().unwrap();
+        let shuffler = Shuffler::new(ShufflerConfig {
+            seed: Some(42),
+            max_rows_per_file: 40_000, // Force multi-file external disk shuffle
+            temp_dir: TemporaryDirectory::Specific(shuffle_dir.path().to_path_buf()),
+            clump_size: Some(clump_size),
+        });
+        let shuffled: Vec<RecordBatch> = shuffler
+            .shuffle(sorted, total_rows as u64)
+            .await
+            .expect("canonicalized row IDs must support clumped shuffling")
+            .try_collect()
+            .await
+            .unwrap();
+
+        let out_ids: Vec<u64> = shuffled
+            .iter()
+            .flat_map(|b| b[ROW_ID].as_primitive::<UInt64Type>().values().to_vec())
+            .collect();
+        assert_eq!(out_ids.len(), total_rows);
+
+        // Verify every full clump is contiguous and aligned to `clump_size`,
+        // and the final runt clump (100_000 % 16 == 0 here) or partial clump matches.
+        let mut seen = vec![false; total_rows];
+        let mut idx = 0usize;
+        while idx < out_ids.len() {
+            let first = out_ids[idx];
+            assert_eq!(
+                first % clump_size,
+                0,
+                "clump started at unaligned row id {first}"
+            );
+            let len = (clump_size as usize).min(total_rows - first as usize);
+            for offset in 0..len {
+                let id = out_ids[idx + offset];
+                assert_eq!(id, first + offset as u64);
+                assert!(!seen[id as usize], "duplicate row id {id}");
+                seen[id as usize] = true;
+            }
+            idx += len;
+        }
+        assert!(seen.into_iter().all(|v| v));
     }
 }

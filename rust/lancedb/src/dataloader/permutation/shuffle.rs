@@ -188,28 +188,58 @@ impl Shuffler {
         }
 
         let mut num_rows_seen = 0;
+        let mut pending_tail: Option<RecordBatch> = None;
 
-        // Randomly distribute clumps to files
-        while let Some(batch) = data.try_next().await? {
+        // Randomly distribute clumps to files, carrying any partial clump (< clump_size
+        // rows) across consecutive batch boundaries so streams with byte-bounded or
+        // uneven batch sizes preserve exact clump alignment.
+        while let Some(mut batch) = data.try_next().await? {
+            if batch.num_rows() == 0 {
+                continue;
+            }
             num_rows_seen += batch.num_rows() as u64;
-            let is_last = num_rows_seen == num_rows;
             if num_rows_seen > num_rows {
                 return Err(Error::Runtime {
                     message: format!("Expected {} rows but saw {} rows", num_rows, num_rows_seen),
                 });
             }
-            // This is kind of an annoying limitation but if we allow runt clumps from batches then
-            // clumps will get unaligned and we will mess up the clumps when we do the in-memory
-            // shuffle step.  If this is a problem we can probably figure out a better way to do this.
-            if !is_last && !(batch.num_rows() as u64).is_multiple_of(clump_size) {
-                return Err(Error::Runtime {
-                    message: format!(
-                        "Expected batch size ({}) to be divisible by clump size ({})",
-                        batch.num_rows(),
-                        clump_size
-                    ),
-                });
+
+            if clump_size > 1 {
+                let clump_usize = usize::try_from(clump_size).unwrap_or(usize::MAX);
+                if let Some(tail) = pending_tail.take() {
+                    let need = clump_usize - tail.num_rows();
+                    if batch.num_rows() < need {
+                        pending_tail = Some(arrow::compute::concat_batches(
+                            &arrow_schema,
+                            &[tail, batch],
+                        )?);
+                        continue;
+                    }
+                    let head = batch.slice(0, need);
+                    let completed_clump =
+                        arrow::compute::concat_batches(&arrow_schema, &[tail, head])?;
+                    let file_index = rng.random_range(0..num_files);
+                    file_writers[file_index as usize]
+                        .write_batch(&completed_clump)
+                        .await?;
+                    let remaining = batch.num_rows() - need;
+                    if remaining == 0 {
+                        continue;
+                    }
+                    batch = batch.slice(need, remaining);
+                }
+
+                let rem = (batch.num_rows() as u64) % clump_size;
+                if rem > 0 {
+                    let aligned_rows = batch.num_rows() - rem as usize;
+                    pending_tail = Some(batch.slice(aligned_rows, rem as usize));
+                    if aligned_rows == 0 {
+                        continue;
+                    }
+                    batch = batch.slice(0, aligned_rows);
+                }
             }
+
             let num_clumps = (batch.num_rows() as u64).div_ceil(clump_size);
             let mut batch_offsets_for_files =
                 vec![Vec::<u64>::with_capacity(batch.num_rows()); num_files as usize];
@@ -229,6 +259,11 @@ impl Shuffler {
                 let partition = arrow::compute::take_record_batch(&batch, &indices)?;
                 file_writers[file_index].write_batch(&partition).await?;
             }
+        }
+
+        if let Some(tail) = pending_tail.take() {
+            let file_index = rng.random_range(0..num_files);
+            file_writers[file_index as usize].write_batch(&tail).await?;
         }
 
         // Finish writing files

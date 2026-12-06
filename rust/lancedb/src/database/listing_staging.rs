@@ -44,7 +44,7 @@ use lance_namespace::LanceNamespace;
 use lance_table::format::{IndexMetadata, Manifest, Transaction};
 use lance_table::io::commit::{
     CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme, ManifestWriter,
-    PredecessorIdentity, commit_handler_from_url, write_version_hint,
+    PredecessorIdentity, commit_handler_from_url_and_store, write_version_hint,
 };
 use object_store::ObjectStore as OSObjectStore;
 use object_store::ObjectStoreExt;
@@ -288,6 +288,7 @@ pub struct StageableLocalTarget {
     pub parent_dir: PathBuf,
     pub final_table_uri: String,
     scheme: Option<String>,
+    resolved_store: Arc<ObjectStore>,
 }
 
 impl StageableLocalTarget {
@@ -403,16 +404,17 @@ fn scheme_from_db_uri(db_uri: &str) -> Option<String> {
 /// Checks whether a root-namespace `ListingDatabase::create_table` request is
 /// eligible for isolated hidden staging directory + atomic `rename` publish.
 ///
-/// Covers both managed named tables (`request.location.is_none()`) and plain
-/// local explicit `location` tables (`request.location.is_some()`), returning
-/// `Ok(None)` whenever the target directory already exists (e.g. existing table
-/// for `Overwrite`/`ExistOk`/`Create`, or pre-existing orphan stub) or when
-/// custom stores / commit handlers / multi-base params are configured.
+/// Resolves the target store through the request's session store registry
+/// before touching the local filesystem so disabled file providers fail cleanly
+/// with zero filesystem mutations and custom `file` providers (e.g. in-memory
+/// overrides reporting `has_direct_local_paths() == false`) keep ownership of
+/// their own storage mapping.
 #[allow(clippy::too_many_arguments)]
-pub fn resolve_stageable_local_target(
+pub async fn resolve_stageable_local_target(
     db_uri: &str,
     db_base_path: &ObjectPath,
-    db_object_store: &ObjectStore,
+    db_object_store: &Arc<ObjectStore>,
+    db_session: &Arc<lance::session::Session>,
     has_store_wrapper: bool,
     has_query_string: bool,
     table_name: &str,
@@ -442,19 +444,46 @@ pub fn resolve_stageable_local_target(
         return Ok(None);
     }
 
-    let (scheme, raw_final_dir) = if let Some(loc) = explicit_location {
+    let effective_session = write_params.session.as_ref().unwrap_or(db_session);
+
+    let (scheme, raw_final_dir, resolved_store) = if let Some(loc) = explicit_location {
         let Some((scheme, path)) = parse_plain_local_uri(loc) else {
             return Ok(None);
         };
-        (scheme, path)
+        let store_params = write_params.store_params.clone().unwrap_or_default();
+        let (store, _) = ObjectStore::from_uri_and_params(
+            effective_session.store_registry(),
+            loc,
+            &store_params,
+        )
+        .await?;
+        if !store.has_direct_local_paths() {
+            return Ok(None);
+        }
+        (scheme, path, store)
     } else {
         if !db_object_store.has_direct_local_paths() {
             return Ok(None);
         }
+        let store = if write_params.session.is_some() || write_params.store_params.is_some() {
+            let store_params = write_params.store_params.clone().unwrap_or_default();
+            let (s, _) = ObjectStore::from_uri_and_params(
+                effective_session.store_registry(),
+                final_table_uri,
+                &store_params,
+            )
+            .await?;
+            if !s.has_direct_local_paths() {
+                return Ok(None);
+            }
+            s
+        } else {
+            db_object_store.clone()
+        };
         let dir_name = format!("{table_name}.{LANCE_FILE_EXTENSION}");
         let full_path = db_base_path.clone().join(dir_name);
         let local_path = PathBuf::from(lance_io::local::to_local_path(&full_path));
-        (scheme_from_db_uri(db_uri), local_path)
+        (scheme_from_db_uri(db_uri), local_path, store)
     };
 
     // Resolve relative paths (including bare names like `"t.lance"` whose `.parent()`
@@ -500,6 +529,7 @@ pub fn resolve_stageable_local_target(
         parent_dir,
         final_table_uri: final_table_uri.to_string(),
         scheme,
+        resolved_store,
     }))
 }
 
@@ -1367,9 +1397,21 @@ pub async fn maybe_attach_atomic_initial_version_commit_handler(
     {
         return Ok(());
     }
+    let registry = params
+        .session
+        .as_ref()
+        .map(|s| s.store_registry())
+        .unwrap_or_else(|| Arc::new(lance_io::object_store::ObjectStoreRegistry::default()));
+    let store_params = params.store_params.clone().unwrap_or_default();
+    let (resolved_store, _) =
+        ObjectStore::from_uri_and_params(registry, uri, &store_params).await?;
+    if !resolved_store.has_direct_local_paths() {
+        return Ok(());
+    }
     let local_fsync = parse_local_fsync(params)?;
     let strict_create_only = matches!(params.mode, WriteMode::Create);
-    let inner = commit_handler_from_url(uri, &params.store_params).await?;
+    let inner =
+        commit_handler_from_url_and_store(uri, &params.store_params, &resolved_store).await?;
     params.commit_handler = Some(Arc::new(AtomicInitialVersionCommitHandler {
         inner,
         strict_create_only,
@@ -2322,9 +2364,12 @@ async fn run_staged_worker(
             let replay_stream =
                 build_staged_replay_stream(&staging_uri, read_params.clone(), cancel_rx).await?;
 
-            let inner_handler =
-                commit_handler_from_url(&target.final_table_uri, &write_params.store_params)
-                    .await?;
+            let inner_handler = commit_handler_from_url_and_store(
+                &target.final_table_uri,
+                &write_params.store_params,
+                &target.resolved_store,
+            )
+            .await?;
             let replay_handler: Arc<dyn CommitHandler> = Arc::new(ReplayCommitHandler {
                 inner: inner_handler,
                 create_only,
@@ -4466,5 +4511,107 @@ mod tests {
         let ds = final_tbl.as_native().unwrap().dataset.get().await.unwrap();
         let v1 = ds.checkout_version(1).await.unwrap();
         assert_eq!(v1.count_rows(None).await.unwrap(), 3);
+    }
+
+    #[test]
+    fn test_explicit_location_disabled_file_provider_creates_no_directories() {
+        // Reproduces Gatekeeper #3a: when the session's store registry disables all
+        // file providers, `create_table().location(...)` must fail at provider
+        // resolution before touching the local filesystem (even if polled once and
+        // immediately cancelled).
+        use lance_io::object_store::ObjectStoreRegistry;
+
+        let temp = tempfile::tempdir().unwrap();
+        let forbidden_parent = temp.path().join("forbidden").join("nested");
+        let target = forbidden_parent.join("t.lance");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let registry = Arc::new(
+                ObjectStoreRegistry::default()
+                    .without_providers(["file", "file-object-store", "file+uring", "file+direct"])
+                    .unwrap(),
+            );
+            let session = Arc::new(lance::session::Session::new(16, 16, registry));
+            let db = connect("memory:///gate_no_file")
+                .session(session)
+                .execute()
+                .await
+                .unwrap();
+            let mut future = Box::pin(
+                db.create_table("t", int_batch(vec![1]))
+                    .location(target.to_str().unwrap())
+                    .execute(),
+            );
+            let _outcome = futures::poll!(future.as_mut());
+            drop(future);
+        });
+        drop(runtime);
+        assert!(
+            !forbidden_parent.exists(),
+            "a registry with every file provider disabled created {}",
+            forbidden_parent.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_explicit_location_respects_custom_file_provider() {
+        // Reproduces Gatekeeper #3b: a custom `file` provider backed by an in-memory
+        // store (`has_direct_local_paths() == false`) must keep ownership of its
+        // mapping without local filesystem staging or rename.
+        use lance_io::object_store::{ObjectStoreParams, ObjectStoreProvider, ObjectStoreRegistry};
+        use object_store::memory::InMemory;
+        use url::Url;
+
+        #[derive(Debug)]
+        struct PersistentMemoryFileProvider(Arc<InMemory>);
+
+        #[async_trait]
+        impl ObjectStoreProvider for PersistentMemoryFileProvider {
+            async fn new_store(
+                &self,
+                url: Url,
+                _params: &ObjectStoreParams,
+            ) -> lance_core::Result<ObjectStore> {
+                Ok(ObjectStore::new(
+                    self.0.clone(),
+                    url,
+                    None,
+                    None,
+                    false,
+                    true,
+                    16,
+                    3,
+                    None,
+                ))
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("provided.lance");
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        registry.insert(
+            "file",
+            Arc::new(PersistentMemoryFileProvider(Arc::new(InMemory::new()))),
+        );
+        let session = Arc::new(lance::session::Session::new(16, 16, registry));
+        let db = connect("memory:///gate_custom_file")
+            .session(session)
+            .execute()
+            .await
+            .unwrap();
+        let table = db
+            .create_table("provided", int_batch(vec![1]))
+            .location(target.to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(table.count_rows(None).await.unwrap(), 1);
+        assert!(
+            !target.exists(),
+            "custom file provider must own its filesystem mapping"
+        );
     }
 }
