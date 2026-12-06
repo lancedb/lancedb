@@ -6270,3 +6270,313 @@ def test_checkpoint_provenance_generation_is_timezone_independent(monkeypatch):
         else:
             os.environ["TZ"] = prev_tz
         time.tzset()
+
+
+# ---------------------------------------------------------------------------
+# Per-worker and per-rank data-ready latency metrics tests (issue #4019)
+# ---------------------------------------------------------------------------
+
+
+def test_latency_metrics_single_process_records_all_stages_and_excludes_setup(tmp_path):
+    """Direct iteration records fetch, transform, queue, and consumer wait."""
+    import time
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("items", pa.table({"id": list(range(16))}))
+
+    def slow_transform(batch: pa.RecordBatch):
+        time.sleep(0.005)
+        return batch.to_pylist()
+
+    ds = StreamingDataset(
+        table,
+        num_splits=2,
+        shuffle=False,
+        rank=1,
+        world_size=2,
+        read_batch_size=4,
+        transform=slow_transform,
+    )
+    # Construction/setup must not emit steady-state observations.
+    assert ds.latency_observations == ()
+    assert ds.worker_queue_depths == {}
+
+    it = iter(ds)
+    first = next(it)
+    assert first["id"] is not None
+    # Simulate trainer compute between steps; consumer_wait_ms must exclude it.
+    time.sleep(0.03)
+    second = next(it)
+    assert second["id"] is not None
+    remaining = list(it)
+    assert len(remaining) == 6
+
+    obs = ds.latency_observations
+    assert len(obs) == 8
+    assert [o.step for o in obs] == list(range(8))
+    assert all(o.rank == 1 and o.worker_id == 0 for o in obs)
+    assert all(o.batch_size == 1 for o in obs)
+    assert all(o.fetch_ms >= 0.0 for o in obs)
+    assert all(o.transform_ms >= 3.0 for o in obs)
+    assert all(o.queue_wait_ms >= 0.0 for o in obs)
+    assert all(o.consumer_wait_ms >= 0.0 for o in obs)
+    # Step 1's consumer_wait_ms must not absorb the 30ms trainer sleep.
+    assert obs[1].consumer_wait_ms < 25.0
+    assert 0 in ds.worker_queue_depths
+    assert set(ds.worker_queue_depths[0]) == {
+        "raw_queue_depth",
+        "prefetch_queue_depth",
+    }
+
+
+def test_latency_metrics_multiworker_reaches_parent_process(tmp_path):
+    """Multi-worker StreamingDataLoader delivers per-worker metrics to the parent."""
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("items", pa.table({"id": list(range(32))}))
+
+    callback_obs: list[streaming.BatchLatencyObservation] = []
+    ds = StreamingDataset(
+        table,
+        num_splits=4,
+        shuffle=False,
+        rank=0,
+        world_size=1,
+        read_batch_size=4,
+        metrics_callback=callback_obs.append,
+    )
+    loader = StreamingDataLoader(
+        ds,
+        batch_size=4,
+        num_workers=2,
+        multiprocessing_context="spawn",
+    )
+    batches = list(loader)
+    assert len(batches) == 8
+
+    obs = ds.latency_observations
+    assert len(obs) == 8
+    assert callback_obs == list(obs)
+    assert [o.step for o in obs] == list(range(8))
+    assert all(o.rank == 0 and o.batch_size == 4 for o in obs)
+    # Both workers must be represented in observations and worker_queue_depths.
+    worker_ids = {o.worker_id for o in obs}
+    assert worker_ids == {0, 1}
+    assert set(ds.worker_queue_depths) == {0, 1}
+
+    summary = ds.latency_summary(warmup=2)
+    assert summary.count == 6
+    assert summary.warmup_skipped == 2
+    assert set(summary.by_worker) == {0, 1}
+    assert set(summary.by_rank) == {0}
+    assert summary.overall.consumer_wait_ms.count == 6
+
+
+def test_latency_metrics_bounded_history_callback_and_reset(tmp_path):
+    """Ring buffer bounds memory, callback fires at size 0, and reset clears."""
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("items", pa.table({"id": list(range(12))}))
+
+    with pytest.raises(ValueError, match="metrics_history_size"):
+        StreamingDataset(table, num_splits=1, metrics_history_size=-1)
+    with pytest.raises(ValueError, match="metrics_history_size"):
+        StreamingDataset(table, num_splits=1, metrics_history_size=True)
+    with pytest.raises(TypeError, match="metrics_callback"):
+        StreamingDataset(table, num_splits=1, metrics_callback="not_callable")  # type: ignore[arg-type]
+
+    seen_by_cb: list[streaming.BatchLatencyObservation] = []
+    ds_bounded = StreamingDataset(
+        table,
+        num_splits=1,
+        shuffle=False,
+        metrics_history_size=4,
+        metrics_callback=seen_by_cb.append,
+    )
+    assert len(list(ds_bounded)) == 12
+    assert len(seen_by_cb) == 12
+    assert len(ds_bounded.latency_observations) == 4
+    assert [o.step for o in ds_bounded.latency_observations] == [8, 9, 10, 11]
+
+    ds_bounded.reset_latency_metrics()
+    assert ds_bounded.latency_observations == ()
+    assert ds_bounded.worker_queue_depths == {}
+    assert ds_bounded.latency_summary().count == 0
+
+    # History size 0 disables retention while still firing metrics_callback.
+    zero_cb: list[streaming.BatchLatencyObservation] = []
+    ds_zero = StreamingDataset(
+        table,
+        num_splits=1,
+        shuffle=False,
+        metrics_history_size=0,
+        metrics_callback=zero_cb.append,
+    )
+    assert len(list(ds_zero)) == 12
+    assert ds_zero.latency_observations == ()
+    assert len(zero_cb) == 12
+
+
+def test_summarize_latency_observations_percentiles_and_warmup():
+    """summarize_latency_observations computes post-warmup p50/p95/p99 per scope."""
+    obs = [
+        streaming.BatchLatencyObservation(
+            rank=rank,
+            worker_id=step % 2,
+            step=step,
+            fetch_ms=float(step + 1),
+            transform_ms=float((step + 1) * 2),
+            queue_wait_ms=0.5,
+            consumer_wait_ms=float((rank + 1) * (step + 1)),
+            raw_queue_depth=step,
+            prefetch_queue_depth=step + 2,
+            batch_size=4,
+        )
+        for rank in (0, 1)
+        for step in range(5)
+    ]
+
+    with pytest.raises(ValueError, match="warmup"):
+        streaming.summarize_latency_observations(obs, warmup=-1)
+    with pytest.raises(ValueError, match="warmup"):
+        streaming.summarize_latency_observations(obs, warmup=True)
+
+    summary = streaming.summarize_latency_observations(obs, warmup=2)
+    # 5 steps per rank, warmup=2 skips 2 per rank -> 4 skipped, 6 kept.
+    assert summary.warmup_skipped == 4
+    assert summary.count == 6
+    assert set(summary.by_rank) == {0, 1}
+    assert set(summary.by_worker) == {0, 1}
+    # Rank 0 kept steps 2, 3, 4 -> consumer_wait_ms = [3.0, 4.0, 5.0]
+    r0 = summary.by_rank[0]
+    assert r0.count == 3
+    assert r0.consumer_wait_ms.p50_ms == pytest.approx(4.0)
+    assert r0.consumer_wait_ms.max_ms == pytest.approx(5.0)
+    assert r0.max_raw_queue_depth == 4
+    assert r0.max_prefetch_queue_depth == 6
+    # Rank 1 kept steps 2, 3, 4 -> consumer_wait_ms = [6.0, 8.0, 10.0]
+    r1 = summary.by_rank[1]
+    assert r1.consumer_wait_ms.p50_ms == pytest.approx(8.0)
+    assert r1.consumer_wait_ms.p99_ms == pytest.approx(
+        float(np.percentile([6.0, 8.0, 10.0], 99.0))
+    )
+
+    # Empty or fully-warmed-up input returns zeroed summary cleanly.
+    empty_summary = streaming.summarize_latency_observations(obs, warmup=10)
+    assert empty_summary.count == 0
+    assert empty_summary.warmup_skipped == 10
+    assert empty_summary.overall.consumer_wait_ms.p99_ms == 0.0
+    assert empty_summary.by_rank == {}
+    assert empty_summary.by_worker == {}
+
+
+def test_latency_metrics_two_phase_and_packed_modes(tmp_path):
+    """Latency observations work in 2-phase (block_size) and pack_sequences modes."""
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "items",
+        pa.table(
+            {
+                "id": list(range(24)),
+                "tokens": [[i, i + 1, i + 2] for i in range(24)],
+            }
+        ),
+    )
+
+    two_phase = StreamingDataset(
+        table, num_splits=2, shuffle=True, shuffle_seed=7, block_size=4
+    )
+    assert len(list(two_phase)) == 24
+    tp_summary = two_phase.latency_summary(warmup=4)
+    assert tp_summary.count == 20
+    assert tp_summary.warmup_skipped == 4
+
+    packed = StreamingDataset(
+        table,
+        num_splits=2,
+        shuffle=False,
+        columns=["tokens"],
+        pack_sequences=4,
+        eos_id=99,
+        pad_id=0,
+        blocks_per_epoch=6,
+    )
+    assert len(list(packed)) == 6
+    pk_summary = packed.latency_summary(warmup=1)
+    assert pk_summary.count == 5
+    assert pk_summary.warmup_skipped == 1
+
+
+def test_latency_metrics_eight_rank_straggler_benchmark_consumer(tmp_path):
+    """8-rank benchmark consumer reports slowest-rank data-ready distribution."""
+    import time
+
+    db = lancedb.connect(tmp_path)
+    num_ranks = 8
+    num_splits = 16
+    rows_per_split = 8
+    table = db.create_table(
+        "bench_items",
+        pa.table({"id": list(range(num_splits * rows_per_split))}),
+    )
+
+    straggler_rank = 5
+
+    def make_transform(rank: int):
+        if rank == straggler_rank:
+
+            def slow_tx(batch: pa.RecordBatch):
+                time.sleep(0.012)
+                return batch.to_pylist()
+
+            return slow_tx
+        return None
+
+    datasets = [
+        StreamingDataset(
+            table,
+            num_splits=num_splits,
+            shuffle=False,
+            rank=rank,
+            world_size=num_ranks,
+            read_batch_size=2,
+            io_queue_depth=1,
+            transform_parallelism=1,
+            transform_queue_depth=1,
+            transform=make_transform(rank),
+        )
+        for rank in range(num_ranks)
+    ]
+    loaders = [StreamingDataLoader(ds, batch_size=2, num_workers=0) for ds in datasets]
+    iters = [iter(loader) for loader in loaders]
+
+    steps = 0
+    while True:
+        step_batches = []
+        for it in iters:
+            nxt = next(it, None)
+            if nxt is not None:
+                step_batches.append(nxt)
+        if not step_batches:
+            break
+        assert len(step_batches) == num_ranks
+        steps += 1
+
+    assert steps == rows_per_split
+
+    all_observations = [obs for ds in datasets for obs in ds.latency_observations]
+    summary = streaming.summarize_latency_observations(all_observations, warmup=2)
+    assert set(summary.by_rank) == set(range(num_ranks))
+    assert summary.warmup_skipped == 2 * num_ranks
+    assert summary.count == (steps - 2) * num_ranks
+
+    slowest_rank, slowest_stats = max(
+        summary.by_rank.items(),
+        key=lambda item: item[1].consumer_wait_ms.p95_ms,
+    )
+    fastest_p95 = min(
+        stats.consumer_wait_ms.p95_ms
+        for r, stats in summary.by_rank.items()
+        if r != straggler_rank
+    )
+    assert slowest_rank == straggler_rank
+    assert slowest_stats.transform_ms.p50_ms >= 8.0
+    assert slowest_stats.consumer_wait_ms.p95_ms > fastest_p95
