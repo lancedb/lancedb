@@ -2222,15 +2222,19 @@ fn cleanup_empty_created_parents(created_parents: &[PathBuf]) {
 
 enum PublishRenameOutcome {
     Published,
-    RenameFailed(std::io::Error),
     #[cfg(unix)]
-    PermissionError(std::io::Error),
+    PublishedWithPermissionError(std::io::Error),
+    RenameFailed(std::io::Error),
 }
 
-/// Restores the default process-umask directory mode (matching `<src>/_versions`)
-/// before atomic `rename`, failing without publishing if permission setup fails
-/// and aborting replay if restoring private permissions after a rename conflict
-/// fails.
+/// Atomically publishes the private (`0o700`) staging directory via `rename`
+/// first, then restores the default process-umask directory mode (matching
+/// `<dst>/_versions`) on the published destination directory.
+///
+/// Keeping `set_permissions` strictly AFTER `rename` guarantees that an
+/// unpublished `.lancedb_staging_*` directory NEVER has broadened permissions
+/// even if interrupted or on rename conflict, while still propagating any
+/// post-publish permission error instead of silently returning `Ok` with `0o700`.
 #[cfg(unix)]
 fn publish_staging_dir_with_permissions<F>(
     src: &Path,
@@ -2240,26 +2244,21 @@ fn publish_staging_dir_with_permissions<F>(
 where
     F: FnMut(&Path, std::fs::Permissions) -> std::io::Result<()>,
 {
-    let src_perms = match std::fs::metadata(src) {
-        Ok(m) => m.permissions(),
-        Err(e) => return PublishRenameOutcome::PermissionError(e),
-    };
-    let ver_perms = match std::fs::metadata(src.join("_versions")) {
-        Ok(m) => m.permissions(),
-        Err(e) => return PublishRenameOutcome::PermissionError(e),
-    };
-    let changed_perms = src_perms != ver_perms;
-    if changed_perms && let Err(e) = set_perms(src, ver_perms) {
-        return PublishRenameOutcome::PermissionError(e);
-    }
+    let src_perms = std::fs::metadata(src).ok().map(|m| m.permissions());
     match std::fs::rename(src, dst) {
-        Ok(()) => PublishRenameOutcome::Published,
-        Err(rename_err) => {
-            if changed_perms && let Err(e) = set_perms(src, src_perms) {
-                return PublishRenameOutcome::PermissionError(e);
+        Ok(()) => {
+            let ver_perms = match std::fs::metadata(dst.join("_versions")) {
+                Ok(m) => m.permissions(),
+                Err(e) => return PublishRenameOutcome::PublishedWithPermissionError(e),
+            };
+            if src_perms.as_ref() != Some(&ver_perms)
+                && let Err(e) = set_perms(dst, ver_perms)
+            {
+                return PublishRenameOutcome::PublishedWithPermissionError(e);
             }
-            PublishRenameOutcome::RenameFailed(rename_err)
+            PublishRenameOutcome::Published
         }
+        Err(rename_err) => PublishRenameOutcome::RenameFailed(rename_err),
     }
 }
 
@@ -2473,17 +2472,17 @@ async fn run_staged_worker(
             })
         }
         #[cfg(unix)]
-        PublishRenameOutcome::PermissionError(err) => {
-            // Do not publish or enter replay if permission setup or rollback fails;
-            // `staging_dir` drops and cleans up the staging directory.
-            Err(Error::Other {
+        PublishRenameOutcome::PublishedWithPermissionError(err) => {
+            // `rename` already published the table at `target.final_dir`; disarm
+            // `StagingDirGuard` immediately and report the post-publish permission
+            // error rather than silently returning `Ok` with `0o700`.
+            staging_dir.disarm();
+            Err(Error::Runtime {
                 message: format!(
-                    "Failed to update permissions while publishing staged table '{}' to '{}': {}",
-                    table_name,
-                    target.final_dir.display(),
-                    err
+                    "Table '{}' was published at '{}' and is now visible, but restoring \
+                     default directory permissions failed: {}",
+                    table_name, target.final_table_uri, err
                 ),
-                source: Some(err.into()),
             })
         }
         PublishRenameOutcome::RenameFailed(rename_err) => {
@@ -5087,18 +5086,22 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_publish_staging_dir_permission_errors_abort_publish_and_replay() {
-        // Reproduces Gate 2 catch:
-        // 1) Pre-rename `set_permissions` error must abort before `rename` runs so
-        //    no `0o700` directory is ever published.
-        // 2) Post-collision rollback `set_permissions` error must return
-        //    `PermissionError` instead of falling through into replay.
+    fn test_publish_staging_dir_keeps_staging_private_until_rename_and_propagates_post_publish_chmod_error()
+     {
+        // Verifies the Unix staging privacy contract:
+        // 1) Happy path: `set_permissions` is called ONLY AFTER `rename` succeeds
+        //    (targeting `dst`, while `src` no longer exists), so the staging name
+        //    never has broadened permissions.
+        // 2) Rename collision: `set_permissions` is NEVER called and `src` stays
+        //    strictly `0o700`.
+        // 3) Post-rename `set_permissions` failure returns
+        //    `PublishedWithPermissionError` rather than silently succeeding with `0o700`.
         use std::os::unix::fs::PermissionsExt;
 
         let temp = tempfile::tempdir().unwrap();
 
-        // Case 1: Pre-rename `set_permissions` failure aborts before rename.
-        let src1 = temp.path().join(".lancedb_staging_err1");
+        // Case 1: Happy path applies permissions strictly after `rename` on `dst`.
+        let src1 = temp.path().join(".lancedb_staging_ok");
         let dst1 = temp.path().join("dst1.lance");
         std::fs::create_dir(&src1).unwrap();
         std::fs::set_permissions(&src1, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -5106,23 +5109,26 @@ mod tests {
         std::fs::create_dir(&ver1).unwrap();
         std::fs::set_permissions(&ver1, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let outcome1 = publish_staging_dir_with_permissions(&src1, &dst1, |_p, _perms| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "injected pre-rename chmod failure",
-            ))
+        let mut seen_target = None;
+        let outcome1 = publish_staging_dir_with_permissions(&src1, &dst1, |p, perms| {
+            assert!(
+                !src1.exists() && dst1.exists(),
+                "set_permissions must run only after rename publishes dst"
+            );
+            assert_eq!(p, dst1.as_path());
+            seen_target = Some(p.to_path_buf());
+            std::fs::set_permissions(p, perms)
         });
-        assert!(matches!(outcome1, PublishRenameOutcome::PermissionError(_)));
-        assert!(!dst1.exists(), "rename must not run after chmod failure");
-        assert!(src1.exists());
+        assert!(matches!(outcome1, PublishRenameOutcome::Published));
+        assert_eq!(seen_target.as_deref(), Some(dst1.as_path()));
         assert_eq!(
-            std::fs::metadata(&src1).unwrap().permissions().mode() & 0o777,
-            0o700
+            std::fs::metadata(&dst1).unwrap().permissions().mode() & 0o777,
+            0o755
         );
 
-        // Case 2: `rename` fails on non-empty destination collision, and restoring
-        // `0o700` fails -> must return `PermissionError` (not `RenameFailed`).
-        let src2 = temp.path().join(".lancedb_staging_err2");
+        // Case 2: `rename` fails on non-empty destination collision -> `set_permissions`
+        // is never invoked and `src2` remains strictly `0o700`.
+        let src2 = temp.path().join(".lancedb_staging_conflict");
         let dst2 = temp.path().join("dst2.lance");
         std::fs::create_dir(&src2).unwrap();
         std::fs::set_permissions(&src2, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -5135,16 +5141,34 @@ mod tests {
         let mut calls = 0usize;
         let outcome2 = publish_staging_dir_with_permissions(&src2, &dst2, |p, perms| {
             calls += 1;
-            if calls == 1 {
-                std::fs::set_permissions(p, perms)
-            } else {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "injected rollback chmod failure",
-                ))
-            }
+            std::fs::set_permissions(p, perms)
         });
-        assert_eq!(calls, 2);
-        assert!(matches!(outcome2, PublishRenameOutcome::PermissionError(_)));
+        assert_eq!(calls, 0);
+        assert!(matches!(outcome2, PublishRenameOutcome::RenameFailed(_)));
+        assert_eq!(
+            std::fs::metadata(&src2).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        // Case 3: Post-rename `set_permissions` failure is explicitly propagated.
+        let src3 = temp.path().join(".lancedb_staging_err");
+        let dst3 = temp.path().join("dst3.lance");
+        std::fs::create_dir(&src3).unwrap();
+        std::fs::set_permissions(&src3, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let ver3 = src3.join("_versions");
+        std::fs::create_dir(&ver3).unwrap();
+        std::fs::set_permissions(&ver3, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let outcome3 = publish_staging_dir_with_permissions(&src3, &dst3, |_p, _perms| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected post-rename chmod failure",
+            ))
+        });
+        assert!(matches!(
+            outcome3,
+            PublishRenameOutcome::PublishedWithPermissionError(_)
+        ));
+        assert!(!src3.exists() && dst3.exists());
     }
 }
