@@ -815,8 +815,8 @@ fn v1_conflict_error(strict_create_only: bool, base_path_str: String) -> CommitE
 #[allow(clippy::too_many_arguments)]
 async fn commit_initial_version_atomic_versions(
     final_dir: &Path,
-    extra_created_parents: &[PathBuf],
-    extra_first_existing: Option<&Path>,
+    #[cfg_attr(not(unix), allow(unused_variables))] extra_created_parents: &[PathBuf],
+    #[cfg_attr(not(unix), allow(unused_variables))] extra_first_existing: Option<&Path>,
     strict_create_only: bool,
     local_fsync: bool,
     manifest: &mut Manifest,
@@ -858,7 +858,9 @@ async fn commit_initial_version_atomic_versions(
 
     let final_dir = final_dir.to_path_buf();
     let final_versions_dir = final_dir.join("_versions");
+    #[cfg(unix)]
     let extra_created = extra_created_parents.to_vec();
+    #[cfg(unix)]
     let extra_first = extra_first_existing.map(Path::to_path_buf);
     let base_path_str = base_path.to_string();
 
@@ -2075,8 +2077,8 @@ fn dirs_to_fsync_chain(
     for dir in created_dirs {
         push_unique(dir);
     }
-    if let Some(anc) = first_existing {
-        push_unique(anc);
+    if let Some(ancestor) = first_existing {
+        push_unique(ancestor);
     }
     out
 }

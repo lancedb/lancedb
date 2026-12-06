@@ -291,24 +291,15 @@ impl SpillFileCache {
         }
 
         let file = self.open_files.get_mut(&bucket_idx).unwrap();
-        // Write packed little-endian u64 bytes directly without extra BufWriter RAM.
-        #[cfg(target_endian = "little")]
-        {
-            let bytes = unsafe {
-                std::slice::from_raw_parts(rows.as_ptr() as *const u8, std::mem::size_of_val(rows))
-            };
-            file.write_all(bytes).map_err(|e| Error::Other {
-                message: format!("Failed to write permutation spill file {:?}: {}", path, e),
-                source: Some(e.into()),
-            })?;
-        }
-        #[cfg(not(target_endian = "little"))]
-        {
-            let mut buf = Vec::with_capacity(std::mem::size_of_val(rows));
-            for &v in rows {
-                buf.extend_from_slice(&v.to_le_bytes());
+        // Write packed little-endian u64 bytes via a fixed 8 KiB stack buffer
+        // (zero heap allocation, zero unsafe, endian-independent).
+        let mut buf = [0u8; 8192];
+        for chunk in rows.chunks(1024) {
+            let byte_len = std::mem::size_of_val(chunk);
+            for (dst, &v) in buf[..byte_len].as_chunks_mut::<8>().0.iter_mut().zip(chunk) {
+                *dst = v.to_le_bytes();
             }
-            file.write_all(&buf).map_err(|e| Error::Other {
+            file.write_all(&buf[..byte_len]).map_err(|e| Error::Other {
                 message: format!("Failed to write permutation spill file {:?}: {}", path, e),
                 source: Some(e.into()),
             })?;
@@ -989,8 +980,7 @@ fn compact_null_buffer(nulls: Option<&NullBuffer>) -> Option<NullBuffer> {
     let exact_bytes = len.div_ceil(8);
     let exact_buf = Buffer::from(&bool_buf.inner().as_slice()[..exact_bytes]);
     let compact_bool = arrow_buffer::BooleanBuffer::new(exact_buf, 0, len);
-    // SAFETY: bit values and length are copied verbatim from `nulls`, so `null_count` matches.
-    Some(unsafe { NullBuffer::new_unchecked(compact_bool, null_count) })
+    Some(NullBuffer::new(compact_bool))
 }
 
 /// Compacts a sliced `Utf8View` / `BinaryView` array without calling Arrow's
@@ -1058,10 +1048,11 @@ fn compact_byte_view_array<T: ByteViewType>(array: &GenericByteViewArray<T>) -> 
     out_views.shrink_to_fit();
     let views_buf = ScalarBuffer::from(out_views);
 
-    // SAFETY: Every inline view is copied verbatim from a valid source array, every
-    // non-inline view points to an exact byte-identical copy in `final_buffers`,
-    // and `nulls` preserves the source validity bitmap.
-    Arc::new(unsafe { GenericByteViewArray::<T>::new_unchecked(views_buf, final_buffers, nulls) })
+    Arc::new(GenericByteViewArray::<T>::new(
+        views_buf,
+        final_buffers,
+        nulls,
+    ))
 }
 
 fn compact_dictionary_typed<K: ArrowDictionaryKeyType>(
