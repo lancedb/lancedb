@@ -16,11 +16,13 @@ batch reads from a `Permutation` and the row fetches in block shuffle mode.
 The query node can handle row fetches itself if executor routing is unavailable
 for that read.
 
-With the default scan policy, the query node handles setup scans such as
-collecting row IDs for a new permutation, evaluating a `filter` during that
-scan, and collecting live row offsets for filtered block shuffle. These scans
-can read object storage even when the executors' cache is warm. With a
-different scan policy, eligible scans can also run on executors.
+With the default scan policy, ordinary setup scans run on the query node.
+This includes collecting row IDs for a new permutation and collecting live
+row offsets for filtered block shuffle. Eligible index-backed filters can
+route either of these setup reads to executors under the default policy.
+Scans that run on the query node can read object storage even when the
+executors' cache is warm. A different scan policy can route more eligible
+scans to executors.
 
 The diagram shows the path for a row fetch routed to an executor with a data
 page cache.
