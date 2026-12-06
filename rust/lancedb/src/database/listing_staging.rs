@@ -2346,11 +2346,32 @@ async fn run_staged_worker(
 
     let src = staging_dir.path().to_path_buf();
     let dst = target.final_dir.clone();
-    let rename_res = tokio::task::spawn_blocking(move || std::fs::rename(&src, &dst))
-        .await
-        .map_err(|e| Error::Runtime {
-            message: format!("Failed to join rename task: {e}"),
-        })?;
+    let rename_res = tokio::task::spawn_blocking(move || {
+        // Keep the staging directory private (`0o700`) while writing, then restore
+        // the default process-umask directory mode (matching Lance's own `_versions`
+        // subdirectory) right before atomic publication so the published table
+        // directory preserves the exact permissions of a direct create.
+        #[cfg(unix)]
+        let prev_perms = {
+            let prev = std::fs::metadata(&src).ok().map(|m| m.permissions());
+            if let Ok(ver_meta) = std::fs::metadata(src.join("_versions")) {
+                let _ = std::fs::set_permissions(&src, ver_meta.permissions());
+            }
+            prev
+        };
+        let res = std::fs::rename(&src, &dst);
+        #[cfg(unix)]
+        if res.is_err()
+            && let Some(prev) = prev_perms
+        {
+            let _ = std::fs::set_permissions(&src, prev);
+        }
+        res
+    })
+    .await
+    .map_err(|e| Error::Runtime {
+        message: format!("Failed to join rename task: {e}"),
+    })?;
 
     match rename_res {
         Ok(()) => {
@@ -4827,15 +4848,18 @@ mod tests {
     async fn test_provider_rejecting_hidden_staging_sibling_falls_back_to_direct_create() {
         // Reproduces Gate 2 catch: a custom `file` provider that accepts `.lance`
         // table targets (`has_direct_local_paths() == true`) but rejects hidden
-        // `.lancedb_staging_*` siblings must NOT fail `create_table`; staging
-        // resolution must gracefully fall back to direct create before consuming
-        // input or creating any staging directory.
+        // `.lancedb_staging_*` siblings (in `extract_path`, which runs on every
+        // `ObjectStore::from_uri_and_params` call even on registry cache hits)
+        // must NOT fail `create_table`; staging resolution must see the exact UUID
+        // staging path, fall back to direct create, and bypass the rename hook.
         use lance_io::object_store::{ObjectStoreParams, ObjectStoreProvider, ObjectStoreRegistry};
+        use std::sync::Mutex;
         use url::Url;
 
         #[derive(Debug)]
         struct RejectHiddenStagingProvider {
             inner: Arc<dyn ObjectStoreProvider>,
+            rejected_staging_paths: Arc<Mutex<Vec<String>>>,
         }
 
         #[async_trait]
@@ -4846,6 +4870,10 @@ mod tests {
                 params: &ObjectStoreParams,
             ) -> lance_core::Result<ObjectStore> {
                 if url.path().contains(".lancedb_staging_") {
+                    self.rejected_staging_paths
+                        .lock()
+                        .unwrap()
+                        .push(url.path().to_string());
                     return Err(lance_core::Error::invalid_input(
                         "hidden staging paths are disallowed by provider".to_string(),
                     ));
@@ -4854,17 +4882,28 @@ mod tests {
             }
 
             fn extract_path(&self, url: &Url) -> lance_core::Result<ObjectPath> {
+                if url.path().contains(".lancedb_staging_") {
+                    self.rejected_staging_paths
+                        .lock()
+                        .unwrap()
+                        .push(url.path().to_string());
+                    return Err(lance_core::Error::invalid_input(
+                        "hidden staging paths are disallowed by provider".to_string(),
+                    ));
+                }
                 self.inner.extract_path(url)
             }
         }
 
         let temp = tempfile::tempdir().unwrap();
+        let rejected_staging_paths = Arc::new(Mutex::new(Vec::new()));
         let registry = Arc::new(ObjectStoreRegistry::default());
         let default_file_provider = registry.get_provider("file").unwrap();
         registry.insert(
             "file",
             Arc::new(RejectHiddenStagingProvider {
                 inner: default_file_provider,
+                rejected_staging_paths: rejected_staging_paths.clone(),
             }),
         );
         let session = Arc::new(lance::session::Session::new(16, 16, registry));
@@ -4874,13 +4913,120 @@ mod tests {
             .await
             .unwrap();
 
-        let tbl = db
-            .create_table("direct_only_tbl", int_batch(vec![1, 2, 3]))
-            .execute()
-            .await
-            .unwrap();
+        // Arm a before-rename hook that would block forever if staging were entered.
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let _h = test_hooks::arm_before_rename(
+            "direct_only_tbl",
+            test_hooks::StagePauseHook {
+                entered: entered.clone(),
+                release: release.clone(),
+            },
+        );
+
+        let tbl = tokio::time::timeout(
+            Duration::from_secs(10),
+            db.create_table("direct_only_tbl", int_batch(vec![1, 2, 3]))
+                .execute(),
+        )
+        .await
+        .expect("provider rejecting hidden staging sibling must bypass staging rename")
+        .unwrap();
         assert_eq!(read_ids(&tbl).await, vec![1, 2, 3]);
         assert!(temp.path().join("direct_only_tbl.lance").exists());
         assert_eq!(count_staging_dirs(temp.path()), 0);
+
+        let seen = rejected_staging_paths.lock().unwrap();
+        assert!(
+            seen.iter().any(|p| {
+                p.trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .and_then(|name| name.strip_prefix(".lancedb_staging_"))
+                    .is_some_and(|hex| {
+                        hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+            }),
+            "expected provider to receive and reject the real UUID staging path, saw: {:?}",
+            *seen
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_staged_create_private_while_staging_and_default_umask_mode_after_publish() {
+        // Reproduces Gate 2 catch: staging directory must stay private (`0o700`)
+        // while writing, and the published `<name>.lance` directory must have the
+        // exact same umask-derived mode (e.g. `0o755` under `umask 0022`) as a
+        // direct non-staged create.
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let db = connect(temp.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        // Reference directory created directly with default process umask.
+        let direct_ref = temp.path().join("direct_ref_mode.lance");
+        std::fs::create_dir(&direct_ref).unwrap();
+        let expected_mode = std::fs::metadata(&direct_ref).unwrap().permissions().mode() & 0o777;
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let _h = test_hooks::arm_before_rename(
+            "staged_mode_tbl",
+            test_hooks::StagePauseHook {
+                entered: entered.clone(),
+                release: release.clone(),
+            },
+        );
+
+        let db_clone = db.clone();
+        let create_task = tokio::spawn(async move {
+            db_clone
+                .create_table("staged_mode_tbl", int_batch(vec![1, 2, 3]))
+                .execute()
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .unwrap();
+
+        // While paused before rename, the staging dir must remain private (0o700).
+        let staging_dir = std::fs::read_dir(temp.path())
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(".lancedb_staging_"))
+            })
+            .expect("expected active staging directory while paused before rename");
+        let staging_mode = std::fs::metadata(&staging_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            staging_mode, 0o700,
+            "staging dir should stay private (0o700) before publish, got {staging_mode:o}"
+        );
+
+        release.notify_waiters();
+        let tbl = create_task.await.unwrap().unwrap();
+        assert_eq!(read_ids(&tbl).await, vec![1, 2, 3]);
+
+        let published_dir = temp.path().join("staged_mode_tbl.lance");
+        let published_mode = std::fs::metadata(&published_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            published_mode, expected_mode,
+            "published table dir mode ({published_mode:o}) must match direct create mode ({expected_mode:o})"
+        );
     }
 }
