@@ -60,7 +60,7 @@ use crate::table::NativeTable;
 
 #[cfg(test)]
 pub mod test_hooks {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::{LazyLock, Mutex};
     use tokio::sync::Notify;
 
@@ -79,6 +79,8 @@ pub mod test_hooks {
     static BEFORE_ATOMIC_V1_COMMIT_HOOKS: LazyLock<
         Mutex<HashMap<std::path::PathBuf, StagePauseHook>>,
     > = LazyLock::new(|| Mutex::new(HashMap::new()));
+    static INJECT_POST_VERSIONS_RENAME_FSYNC_ERR: LazyLock<Mutex<HashSet<std::path::PathBuf>>> =
+        LazyLock::new(|| Mutex::new(HashSet::new()));
     static WORKER_DONE_NOTIFIES: LazyLock<Mutex<HashMap<String, std::sync::Arc<Notify>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -89,6 +91,19 @@ pub mod test_hooks {
     impl Drop for PathHookGuard {
         fn drop(&mut self) {
             BEFORE_ATOMIC_V1_COMMIT_HOOKS
+                .lock()
+                .unwrap()
+                .remove(&self.target_dir);
+        }
+    }
+
+    pub struct FsyncErrHookGuard {
+        target_dir: std::path::PathBuf,
+    }
+
+    impl Drop for FsyncErrHookGuard {
+        fn drop(&mut self) {
+            INJECT_POST_VERSIONS_RENAME_FSYNC_ERR
                 .lock()
                 .unwrap()
                 .remove(&self.target_dir);
@@ -175,6 +190,16 @@ pub mod test_hooks {
         }
     }
 
+    pub fn arm_post_versions_rename_fsync_error(target_dir: &std::path::Path) -> FsyncErrHookGuard {
+        INJECT_POST_VERSIONS_RENAME_FSYNC_ERR
+            .lock()
+            .unwrap()
+            .insert(target_dir.to_path_buf());
+        FsyncErrHookGuard {
+            target_dir: target_dir.to_path_buf(),
+        }
+    }
+
     pub(super) async fn pause_before_rename(table_name: &str) {
         let hook = BEFORE_RENAME_HOOKS.lock().unwrap().remove(table_name);
         if let Some(hook) = hook {
@@ -214,6 +239,13 @@ pub mod test_hooks {
             hook.entered.notify_waiters();
             hook.release.notified().await;
         }
+    }
+
+    pub(super) fn take_post_versions_rename_fsync_error(target_dir: &std::path::Path) -> bool {
+        INJECT_POST_VERSIONS_RENAME_FSYNC_ERR
+            .lock()
+            .unwrap()
+            .remove(target_dir)
     }
 
     pub(super) fn notify_worker_done(table_name: &str) {
@@ -280,7 +312,13 @@ fn parse_plain_local_uri(uri: &str) -> Option<(Option<String>, PathBuf)> {
         return None;
     }
     match url::Url::parse(uri) {
-        Ok(url) if url.scheme().len() == 1 && cfg!(windows) => Some((None, PathBuf::from(uri))),
+        Ok(url) if url.scheme().len() == 1 && cfg!(windows) => {
+            let resolved = lance_io::object_store::uri_to_url(uri)
+                .ok()?
+                .to_file_path()
+                .ok()?;
+            Some((None, resolved.components().collect()))
+        }
         Ok(url) => {
             let scheme = url.scheme();
             if !supported_local_scheme(scheme) {
@@ -297,7 +335,7 @@ fn parse_plain_local_uri(uri: &str) -> Option<(Option<String>, PathBuf)> {
             let mut file_url = url.clone();
             let _ = file_url.set_scheme("file");
             let local_path = file_url.to_file_path().ok()?;
-            Some((Some(scheme.to_string()), local_path))
+            Some((Some(scheme.to_string()), local_path.components().collect()))
         }
         Err(_) => {
             // Plain filesystem path (no URI scheme). Reject anything that looks like
@@ -305,7 +343,15 @@ fn parse_plain_local_uri(uri: &str) -> Option<(Option<String>, PathBuf)> {
             if uri.contains("://") {
                 return None;
             }
-            Some((None, PathBuf::from(uri)))
+            // Delegate plain-path resolution (including `~/` tilde expansion and
+            // relative path normalization) to Lance's own `uri_to_url` so staging
+            // and subsequent `NativeTable::open_with_params` always resolve to the
+            // exact same directory.
+            let resolved = lance_io::object_store::uri_to_url(uri)
+                .ok()?
+                .to_file_path()
+                .ok()?;
+            Some((None, resolved.components().collect()))
         }
     }
 }
@@ -605,20 +651,64 @@ fn wrap_stream_with_cancel(
 /// gigabytes in a single `LargeBinaryBuilder`.
 const MAX_BLOB_V2_REPLAY_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
+fn is_committed_manifest_filename(name: &str) -> bool {
+    if name.starts_with('.') {
+        return false;
+    }
+    name.strip_suffix(".manifest")
+        .is_some_and(|stem| !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn has_committed_manifest_in_dir(versions_dir: &Path) -> std::io::Result<bool> {
+    for entry in std::fs::read_dir(versions_dir)? {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str()
+            && is_committed_manifest_filename(name)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+struct LockFileGuard {
+    path: PathBuf,
+}
+
+impl Drop for LockFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn v1_conflict_error(strict_create_only: bool, base_path_str: String) -> CommitError {
+    if strict_create_only {
+        CommitError::OtherError(lance::Error::dataset_already_exists(base_path_str))
+    } else {
+        CommitError::CommitConflict
+    }
+}
+
 /// Atomically publishes initial version 1 by staging the single manifest inside
 /// a hidden temporary directory within `final_dir` and renaming it onto
 /// `<final_dir>/_versions`.
 ///
-/// Because POSIX/Windows `rename(dir, non_empty_dir)` atomically fails with
-/// `ENOTEMPTY`/`EEXIST` regardless of whether a concurrent winner wrote a V1
-/// (`1.manifest`) or V2 (`18446744073709551614.manifest`) filename, two writers
-/// with different manifest naming schemes can NEVER produce a mixed `_versions`
-/// directory regardless of publish order.
+/// - Because POSIX/Windows `rename(dir, non_empty_dir)` atomically fails with
+///   `ENOTEMPTY`/`EEXIST` regardless of whether a concurrent winner wrote a V1
+///   (`1.manifest`) or V2 (`18446744073709551614.manifest`) filename, two writers
+///   with different manifest naming schemes can NEVER produce a mixed `_versions`
+///   directory regardless of publish order or write mode (`Create` vs `Overwrite`).
+/// - If `_versions` already exists only because of a stray non-manifest temp file
+///   left by an interrupted prior write (zero committed `*.manifest` files), an
+///   atomic `O_CREAT|O_EXCL` `.lancedb_v1.lock` inside `_versions` serializes
+///   initial manifest publication without misclassifying the orphan file as an
+///   existing table.
 #[allow(clippy::too_many_arguments)]
 async fn commit_initial_version_atomic_versions(
     final_dir: &Path,
     extra_created_parents: &[PathBuf],
     extra_first_existing: Option<&Path>,
+    strict_create_only: bool,
     local_fsync: bool,
     manifest: &mut Manifest,
     indices: Option<Vec<IndexMetadata>>,
@@ -692,6 +782,12 @@ async fn commit_initial_version_atomic_versions(
                 let _ = temp_ver.keep();
                 #[cfg(unix)]
                 if local_fsync {
+                    #[cfg(test)]
+                    if test_hooks::take_post_versions_rename_fsync_error(&final_dir) {
+                        return Err(CommitError::OtherError(lance::Error::io(
+                            "injected post-_versions-rename fsync EIO".to_string(),
+                        )));
+                    }
                     let mut all_created = created_chain.created_dirs;
                     all_created.extend(extra_created);
                     let first_existing = extra_first
@@ -704,19 +800,119 @@ async fn commit_initial_version_atomic_versions(
                 Ok(())
             }
             Err(rename_err) => {
-                drop(temp_ver);
-                cleanup_empty_created_parents(&created_chain.created_dirs);
-                if final_versions_dir.try_exists().unwrap_or(false) {
-                    Err(CommitError::OtherError(
-                        lance::Error::dataset_already_exists(base_path_str),
-                    ))
-                } else {
-                    Err(CommitError::OtherError(lance::Error::io(format!(
+                if !final_versions_dir.is_dir() {
+                    drop(temp_ver);
+                    cleanup_empty_created_parents(&created_chain.created_dirs);
+                    return Err(CommitError::OtherError(lance::Error::io(format!(
                         "Failed to publish initial _versions directory '{}': {}",
                         final_versions_dir.display(),
                         rename_err
-                    ))))
+                    ))));
                 }
+
+                // Check whether `_versions` actually holds a committed manifest or only
+                // stray `.tmp` artifacts left by an interrupted prior write.
+                if has_committed_manifest_in_dir(&final_versions_dir)
+                    .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?
+                {
+                    drop(temp_ver);
+                    cleanup_empty_created_parents(&created_chain.created_dirs);
+                    return Err(v1_conflict_error(strict_create_only, base_path_str));
+                }
+
+                // `_versions` exists with stray non-manifest entries and zero committed
+                // manifests: serialize version-1 publication via an atomic O_CREAT|O_EXCL
+                // lock file inside `_versions` so concurrent V1/V2 writers still arbitrate
+                // cleanly while recovering from orphan `.tmp` artifacts.
+                let lock_path = final_versions_dir.join(".lancedb_v1.lock");
+                let _lock_guard = {
+                    let mut acquired = None;
+                    for _ in 0..100 {
+                        match std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&lock_path)
+                        {
+                            Ok(_) => {
+                                acquired = Some(LockFileGuard {
+                                    path: lock_path.clone(),
+                                });
+                                break;
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                                if has_committed_manifest_in_dir(&final_versions_dir).map_err(
+                                    |err| {
+                                        CommitError::OtherError(lance::Error::io(err.to_string()))
+                                    },
+                                )? {
+                                    drop(temp_ver);
+                                    cleanup_empty_created_parents(&created_chain.created_dirs);
+                                    return Err(v1_conflict_error(
+                                        strict_create_only,
+                                        base_path_str,
+                                    ));
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                            Err(e) => {
+                                drop(temp_ver);
+                                cleanup_empty_created_parents(&created_chain.created_dirs);
+                                return Err(CommitError::OtherError(lance::Error::io(format!(
+                                    "Failed to acquire initial version lock '{}': {}",
+                                    lock_path.display(),
+                                    e
+                                ))));
+                            }
+                        }
+                    }
+                    match acquired {
+                        Some(guard) => guard,
+                        None => {
+                            drop(temp_ver);
+                            cleanup_empty_created_parents(&created_chain.created_dirs);
+                            return Err(v1_conflict_error(strict_create_only, base_path_str));
+                        }
+                    }
+                };
+
+                if has_committed_manifest_in_dir(&final_versions_dir)
+                    .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?
+                {
+                    drop(temp_ver);
+                    cleanup_empty_created_parents(&created_chain.created_dirs);
+                    return Err(v1_conflict_error(strict_create_only, base_path_str));
+                }
+
+                let final_manifest_path = final_versions_dir.join(&manifest_filename);
+                std::fs::rename(&staged_manifest, &final_manifest_path).map_err(|e| {
+                    CommitError::OtherError(lance::Error::io(format!(
+                        "Failed to move initial manifest into '{}': {}",
+                        final_manifest_path.display(),
+                        e
+                    )))
+                })?;
+                drop(_lock_guard);
+                drop(temp_ver);
+
+                #[cfg(unix)]
+                if local_fsync {
+                    #[cfg(test)]
+                    if test_hooks::take_post_versions_rename_fsync_error(&final_dir) {
+                        return Err(CommitError::OtherError(lance::Error::io(
+                            "injected post-_versions-rename fsync EIO".to_string(),
+                        )));
+                    }
+                    let mut all_created = vec![final_versions_dir];
+                    all_created.extend(created_chain.created_dirs);
+                    all_created.extend(extra_created);
+                    let first_existing = extra_first
+                        .as_deref()
+                        .or(created_chain.first_existing.as_deref());
+                    let sync_dirs = dirs_to_fsync_chain(&final_dir, &all_created, first_existing);
+                    fsync_dir_chain(&sync_dirs)
+                        .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?;
+                }
+                Ok(())
             }
         }
     })
@@ -740,18 +936,20 @@ async fn commit_initial_version_atomic_versions(
     })
 }
 
-/// Commit handler wrapper for plain-local `WriteMode::Create` operations.
+/// Commit handler wrapper for plain-local dataset creation (`Create`, `Overwrite`,
+/// or `Append` onto a target that may not yet have version 1).
 ///
-/// For `manifest.version == 1`, publishes `_versions` atomically via directory
-/// `rename` so concurrent local writers using different manifest naming schemes
-/// (V1 `1.manifest` vs V2 `18446744073709551614.manifest`) can never both
-/// succeed and produce a mixed `_versions` directory in either publish order.
-/// For `manifest.version > 1`, delegates directly to `self.inner` so subsequent
-/// `add()` / `overwrite()` commits on the returned `NativeTable` behave identically.
+/// For `manifest.version == 1`, resolves the target directory dynamically from
+/// `base_path` (so branches created later from version 1 publish to their own
+/// branch directory rather than the main table directory) and publishes `_versions`
+/// atomically via directory `rename` so concurrent local writers using different
+/// manifest naming schemes (V1 `1.manifest` vs V2 `18446744073709551614.manifest`)
+/// can never produce a mixed `_versions` directory in any publish order.
+/// For `manifest.version > 1`, delegates directly to `self.inner`.
 #[derive(Debug)]
 struct AtomicInitialVersionCommitHandler {
     inner: Arc<dyn CommitHandler>,
-    final_dir: PathBuf,
+    strict_create_only: bool,
     local_fsync: bool,
 }
 
@@ -767,8 +965,9 @@ impl AtomicInitialVersionCommitHandler {
         if let Some(existing) = manifests.next().await {
             match existing {
                 Ok(_) => {
-                    return Err(CommitError::OtherError(
-                        lance::Error::dataset_already_exists(base_path.to_string()),
+                    return Err(v1_conflict_error(
+                        self.strict_create_only,
+                        base_path.to_string(),
                     ));
                 }
                 Err(e) if !e.is_not_found() => return Err(CommitError::OtherError(e)),
@@ -786,7 +985,7 @@ impl CommitHandler for AtomicInitialVersionCommitHandler {
     }
 
     fn propagate_commit_error_after_success(&self) -> bool {
-        self.inner.propagate_commit_error_after_success()
+        self.local_fsync || self.inner.propagate_commit_error_after_success()
     }
 
     async fn resolve_latest_location(
@@ -873,16 +1072,18 @@ impl CommitHandler for AtomicInitialVersionCommitHandler {
         naming_scheme: ManifestNamingScheme,
         transaction: Option<Transaction>,
     ) -> std::result::Result<ManifestLocation, CommitError> {
-        if manifest.version == 1 {
+        if manifest.version == 1 && object_store.has_direct_local_paths() {
+            let target_dir = PathBuf::from(lance_io::local::to_local_path(base_path));
             #[cfg(test)]
-            test_hooks::pause_before_atomic_v1_commit(&self.final_dir).await;
+            test_hooks::pause_before_atomic_v1_commit(&target_dir).await;
 
             self.check_no_existing_manifest(base_path, object_store)
                 .await?;
             return commit_initial_version_atomic_versions(
-                &self.final_dir,
+                &target_dir,
                 &[],
                 None,
+                self.strict_create_only,
                 self.local_fsync,
                 manifest,
                 indices,
@@ -919,16 +1120,18 @@ impl CommitHandler for AtomicInitialVersionCommitHandler {
         transaction_uuid: &str,
         read_version: u64,
     ) -> std::result::Result<ManifestLocation, CommitError> {
-        if manifest.version == 1 {
+        if manifest.version == 1 && object_store.has_direct_local_paths() {
+            let target_dir = PathBuf::from(lance_io::local::to_local_path(base_path));
             #[cfg(test)]
-            test_hooks::pause_before_atomic_v1_commit(&self.final_dir).await;
+            test_hooks::pause_before_atomic_v1_commit(&target_dir).await;
 
             self.check_no_existing_manifest(base_path, object_store)
                 .await?;
             return commit_initial_version_atomic_versions(
-                &self.final_dir,
+                &target_dir,
                 &[],
                 None,
+                self.strict_create_only,
                 self.local_fsync,
                 manifest,
                 indices,
@@ -997,13 +1200,14 @@ impl CommitHandler for AtomicInitialVersionCommitHandler {
 }
 
 /// Attaches [`AtomicInitialVersionCommitHandler`] to `params` when `uri` is a
-/// plain local path using `WriteMode::Create` with no custom commit handler,
-/// object store wrapper, or multi-base params.
+/// plain local path with no custom commit handler, object store wrapper, or
+/// multi-base params (covering `Create`, `Overwrite`, and `Append` whenever a
+/// local write may publish logical version 1).
 pub async fn maybe_attach_atomic_initial_version_commit_handler(
     uri: &str,
     params: &mut WriteParams,
 ) -> Result<()> {
-    if !matches!(params.mode, WriteMode::Create) || params.commit_handler.is_some() {
+    if params.commit_handler.is_some() {
         return Ok(());
     }
     #[allow(deprecated)]
@@ -1021,21 +1225,8 @@ pub async fn maybe_attach_atomic_initial_version_commit_handler(
     {
         return Ok(());
     }
-    let Some((_, raw_final_dir)) = parse_plain_local_uri(uri) else {
+    let Some((_, final_dir)) = parse_plain_local_uri(uri) else {
         return Ok(());
-    };
-    let final_dir = if raw_final_dir.is_relative() {
-        let cwd = std::env::current_dir().map_err(|e| Error::Other {
-            message: format!(
-                "Failed to resolve current working directory for '{}': {}",
-                raw_final_dir.display(),
-                e
-            ),
-            source: Some(e.into()),
-        })?;
-        cwd.join(raw_final_dir)
-    } else {
-        raw_final_dir
     };
     if final_dir.file_name().is_none()
         || final_dir.parent().is_none_or(|p| p.as_os_str().is_empty())
@@ -1043,10 +1234,11 @@ pub async fn maybe_attach_atomic_initial_version_commit_handler(
         return Ok(());
     }
     let local_fsync = parse_local_fsync(params)?;
+    let strict_create_only = matches!(params.mode, WriteMode::Create);
     let inner = commit_handler_from_url(uri, &params.store_params).await?;
     params.commit_handler = Some(Arc::new(AtomicInitialVersionCommitHandler {
         inner,
-        final_dir,
+        strict_create_only,
         local_fsync,
     }));
     Ok(())
@@ -1119,7 +1311,7 @@ impl ReplayCommitHandler {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn commit_create_only_atomic_versions(
+    async fn commit_initial_version(
         &self,
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
@@ -1133,6 +1325,7 @@ impl ReplayCommitHandler {
             &self.final_dir,
             &self.created_parents,
             self.first_existing_parent.as_deref(),
+            self.create_only,
             self.local_fsync,
             manifest,
             indices,
@@ -1172,7 +1365,7 @@ impl CommitHandler for ReplayCommitHandler {
     }
 
     fn propagate_commit_error_after_success(&self) -> bool {
-        self.inner.propagate_commit_error_after_success()
+        self.local_fsync || self.inner.propagate_commit_error_after_success()
     }
 
     async fn resolve_latest_location(
@@ -1261,8 +1454,8 @@ impl CommitHandler for ReplayCommitHandler {
     ) -> std::result::Result<ManifestLocation, CommitError> {
         self.pre_commit_check(manifest, base_path, object_store)
             .await?;
-        let res = if self.create_only {
-            self.commit_create_only_atomic_versions(
+        let res = if self.create_only || manifest.version == 1 {
+            self.commit_initial_version(
                 manifest,
                 indices,
                 base_path,
@@ -1302,8 +1495,8 @@ impl CommitHandler for ReplayCommitHandler {
     ) -> std::result::Result<ManifestLocation, CommitError> {
         self.pre_commit_check(manifest, base_path, object_store)
             .await?;
-        let res = if self.create_only {
-            self.commit_create_only_atomic_versions(
+        let res = if self.create_only || manifest.version == 1 {
+            self.commit_initial_version(
                 manifest,
                 indices,
                 base_path,
@@ -1468,29 +1661,6 @@ fn estimate_blob_v2_row_payload_bytes(
             let values = list_arr.values();
             let mut total = 0usize;
             for idx in start..end {
-                total = total.saturating_add(estimate_blob_v2_row_payload_bytes(
-                    values.as_ref(),
-                    child_field,
-                    idx,
-                ));
-            }
-            total
-        }
-        DataType::FixedSizeList(_, size) => {
-            let Some(fsl_arr) = array.as_fixed_size_list_opt() else {
-                return 0;
-            };
-            if fsl_arr.is_null(row) {
-                return 0;
-            }
-            let Some(child_field) = field.children.first() else {
-                return 0;
-            };
-            let step = size as usize;
-            let start = (fsl_arr.offset() + row) * step;
-            let values = fsl_arr.values();
-            let mut total = 0usize;
-            for idx in start..start + step {
                 total = total.saturating_add(estimate_blob_v2_row_payload_bytes(
                     values.as_ref(),
                     child_field,
@@ -3732,5 +3902,248 @@ mod tests {
                 vec![(row as u8).wrapping_mul(5).wrapping_add(4); 16 * 1024].as_slice()
             );
         }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_concurrent_v1_overwrite_and_v2_create_never_mix_manifest_naming() {
+        // V1 Overwrite onto an uncommitted directory pauses right before publishing
+        // logical version 1. While paused, V2 Create wins `_versions/` with a V2
+        // manifest. When V1 Overwrite resumes, it receives `CommitConflict` and
+        // rebases onto V2 version 2 rather than writing `1.manifest` beside V2!
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let target_dir = dir.path().join("overwrite_vs_create.lance");
+
+        let rename_entered = Arc::new(Notify::new());
+        let rename_release = Arc::new(Notify::new());
+        let _h_rename = test_hooks::arm_before_rename(
+            "overwrite_vs_create",
+            test_hooks::StagePauseHook {
+                entered: rename_entered.clone(),
+                release: rename_release.clone(),
+            },
+        );
+
+        let v1_entered = Arc::new(Notify::new());
+        let v1_release = Arc::new(Notify::new());
+        let _h_v1 = test_hooks::arm_before_atomic_v1_commit(
+            &target_dir,
+            test_hooks::StagePauseHook {
+                entered: v1_entered.clone(),
+                release: v1_release.clone(),
+            },
+        );
+
+        // Writer A: V2 Create pauses right before rename.
+        let db_a = db.clone();
+        let writer_a = tokio::spawn(async move {
+            let wp_v2 = WriteParams {
+                enable_v2_manifest_paths: true,
+                ..Default::default()
+            };
+            db_a.create_table("overwrite_vs_create", int_batch(vec![10, 20]))
+                .write_options(WriteOptions {
+                    lance_write_params: Some(wp_v2),
+                })
+                .execute()
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), rename_entered.notified())
+            .await
+            .unwrap();
+
+        // Writer B: direct V1 Overwrite writes fragments and pauses right before v1 commit.
+        let target_uri_str = target_dir.to_str().unwrap().to_string();
+        let writer_b = tokio::spawn(async move {
+            let wp_v1 = WriteParams {
+                mode: WriteMode::Overwrite,
+                enable_v2_manifest_paths: false,
+                ..Default::default()
+            };
+            let batch = int_batch(vec![99, 100]);
+            let schema = batch.schema();
+            NativeTable::create(
+                &target_uri_str,
+                "overwrite_vs_create",
+                vec![],
+                arrow_array::RecordBatchIterator::new(vec![Ok(batch)], schema),
+                None,
+                Some(wp_v1),
+                None,
+                None,
+                HashSet::new(),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), v1_entered.notified())
+            .await
+            .unwrap();
+
+        // Release Writer A (V2 Create) -> wins v1 in `_versions/`.
+        rename_release.notify_waiters();
+        let _tbl_a = writer_a.await.unwrap().unwrap();
+
+        // Release Writer B (V1 Overwrite, which Lance converted into initial create
+        // because no manifest existed at `validate_write`) -> MUST NOT write `1.manifest`
+        // alongside the V2 manifest; Lance maps the v1 conflict to `TableAlreadyExists`.
+        v1_release.notify_waiters();
+        let err = writer_b.await.unwrap().unwrap_err();
+        assert!(
+            matches!(err, Error::TableAlreadyExists { .. }),
+            "expected TableAlreadyExists from losing V1 Overwrite initial-create, got {err:?}"
+        );
+
+        let manifest_files: Vec<_> = std::fs::read_dir(target_dir.join("_versions"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".manifest"))
+            .collect();
+        assert_eq!(
+            manifest_files.len(),
+            1,
+            "expected exactly 1 manifest in _versions (no mixed V1+V2), found {:?}",
+            manifest_files
+        );
+        assert!(
+            !target_dir.join("_versions").join("1.manifest").exists(),
+            "V1 1.manifest must not coexist with V2 manifests"
+        );
+        let opened = db
+            .open_table("overwrite_vs_create")
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(read_ids(&opened).await, vec![10, 20]);
+
+        // Subsequent Overwrite onto the committed V2 table commits v2 cleanly.
+        let overwritten = db
+            .create_table("overwrite_vs_create", int_batch(vec![99, 100]))
+            .mode(CreateTableMode::Overwrite)
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(read_ids(&overwritten).await, vec![99, 100]);
+        assert!(!target_dir.join("_versions").join("1.manifest").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn test_local_fsync_post_versions_rename_error_is_not_swallowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let target_dir = dir.path().join("fsync_eio.lance");
+        // Pre-create empty directory so `create_table` takes the direct `NativeTable::create`
+        // path with `AtomicInitialVersionCommitHandler` (`local_fsync = true`).
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let _h = test_hooks::arm_post_versions_rename_fsync_error(&target_dir);
+
+        let wp = WriteParams {
+            store_params: Some(ObjectStoreParams {
+                storage_options_accessor: Some(Arc::new(
+                    StorageOptionsAccessor::with_static_options(HashMap::from([(
+                        "local_fsync".to_string(),
+                        "true".to_string(),
+                    )])),
+                )),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let err = db
+            .create_table("fsync_eio", int_batch(vec![1, 2]))
+            .write_options(WriteOptions {
+                lance_write_params: Some(wp),
+            })
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("injected post-_versions-rename fsync EIO"),
+            "expected post-rename fsync error to propagate, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_direct_create_on_preexisting_empty_dir_supports_create_branch_v1() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        // Pre-create empty `my_table.lance` so `create_table` uses `NativeTable::create`
+        // directly (attaching `AtomicInitialVersionCommitHandler`).
+        std::fs::create_dir_all(dir.path().join("my_table.lance")).unwrap();
+
+        let table = db
+            .create_table("my_table", int_batch(vec![1, 2, 3]))
+            .execute()
+            .await
+            .unwrap();
+        let ds = table.as_native().unwrap().dataset.get().await.unwrap();
+        let mut ds_clone = (*ds).clone();
+        let branch = ds_clone.create_branch("exp", 1, None).await.unwrap();
+        assert_eq!(branch.count_rows(None).await.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_interrupted_tmp_file_in_versions_does_not_block_create() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let versions_dir = dir.path().join("orphan_tmp.lance").join("_versions");
+        std::fs::create_dir_all(&versions_dir).unwrap();
+        std::fs::write(versions_dir.join(".tmp-interrupted-manifest"), b"partial").unwrap();
+
+        let table = db
+            .create_table("orphan_tmp", int_batch(vec![7, 8, 9]))
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(read_ids(&table).await, vec![7, 8, 9]);
+        assert!(!versions_dir.join(".lancedb_v1.lock").exists());
+        let reopened = db.open_table("orphan_tmp").execute().await.unwrap();
+        assert_eq!(read_ids(&reopened).await, vec![7, 8, 9]);
+    }
+
+    #[tokio::test]
+    async fn test_explicit_tilde_location_publishes_and_reopens_under_home_dir() {
+        let Some(home_dir) = std::env::home_dir() else {
+            return;
+        };
+        let home_tmp = tempfile::Builder::new()
+            .prefix(".lancedb_tilde_test_")
+            .tempdir_in(&home_dir)
+            .unwrap();
+        let tmp_name = home_tmp.path().file_name().unwrap().to_str().unwrap();
+        let tilde_loc = format!("~/{tmp_name}/nested/t.lance");
+
+        let db_dir = tempfile::tempdir().unwrap();
+        let db = connect(db_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let tbl = db
+            .create_table("tilde_tbl", int_batch(vec![42, 43]))
+            .location(&tilde_loc)
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(read_ids(&tbl).await, vec![42, 43]);
+        assert!(home_tmp.path().join("nested").join("t.lance").exists());
+        assert!(
+            !std::env::current_dir().unwrap().join("~").exists(),
+            "tilde path must expand to home_dir, not literal cwd/~"
+        );
     }
 }

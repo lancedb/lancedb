@@ -1577,7 +1577,51 @@ fn unique_tie_breaker_column_name(schema: &Schema) -> String {
 #[derive(Debug, Clone)]
 struct SpilledIpcRun {
     path: PathBuf,
-    max_batch_bytes: usize,
+    max_merge_batch_bytes: usize,
+}
+
+/// Estimates simultaneous peak memory (bytes) needed to concatenate, encode sort
+/// keys via `RowConverter`, sort `u32` indices, and emit byte-bounded output
+/// batches for an in-memory run of `num_rows` rows, `total_bytes` total Arrow
+/// array bytes, and `key_bytes` sort-key column bytes.
+///
+/// Accounts for:
+/// - `merged` + output/concat headroom (`2 * total_bytes`),
+/// - `RowConverter` key encoding (`1.5 * key_bytes` + `16 B/row` for `usize`
+///   offsets + null/alignment overhead, or `24 B/row` with an 8-byte FIFO seq),
+/// - `indices: Vec<u32>` + per-row sizing (`8 B/row`).
+fn estimate_run_sort_peak_bytes(
+    total_bytes: usize,
+    key_bytes: usize,
+    num_rows: usize,
+    has_seq: bool,
+) -> usize {
+    let row_conv_per_row = if has_seq { 24usize } else { 16usize };
+    let row_conv_bytes = key_bytes
+        .saturating_add(key_bytes / 2)
+        .saturating_add(num_rows.saturating_mul(row_conv_per_row));
+    total_bytes
+        .saturating_mul(2)
+        .saturating_add(row_conv_bytes)
+        .saturating_add(num_rows.saturating_mul(8))
+}
+
+/// Estimates live memory held by one active spilled IPC batch inside
+/// `KWayMergeState` (`batch` + `RowConverter` keys + `row_sizes: Vec<u32>`).
+fn estimate_merge_batch_footprint(
+    batch: &RecordBatch,
+    sort_col_idx: usize,
+    has_seq: bool,
+) -> usize {
+    let total_bytes = batch.get_array_memory_size();
+    let key_bytes = batch.column(sort_col_idx).get_array_memory_size();
+    let num_rows = batch.num_rows();
+    let row_conv_per_row = if has_seq { 24usize } else { 16usize };
+    total_bytes
+        .saturating_add(key_bytes)
+        .saturating_add(key_bytes / 2)
+        .saturating_add(num_rows.saturating_mul(row_conv_per_row + 4))
+        .max(1)
 }
 
 fn build_row_converter(
@@ -1630,7 +1674,10 @@ fn sort_run_into_byte_bounded_batches(
     let merged = if batches.len() == 1 {
         batches.pop().unwrap()
     } else {
-        arrow::compute::concat_batches(sort_schema, &batches)?
+        let m = arrow::compute::concat_batches(sort_schema, &batches)?;
+        // Free input chunks immediately before `RowConverter` allocates encoded keys.
+        batches.clear();
+        m
     };
     if merged.num_rows() == 0 {
         return Ok(Vec::new());
@@ -1639,7 +1686,13 @@ fn sort_run_into_byte_bounded_batches(
     let rows = convert_sort_keys(converter, &merged, sort_col_idx, seq_col_idx)?;
     let num_rows = merged.num_rows();
     let mut indices: Vec<u32> = (0..num_rows as u32).collect();
-    indices.sort_by(|&a, &b| rows.row(a as usize).cmp(&rows.row(b as usize)));
+    // `sort_unstable_by` uses O(1) auxiliary space (zero heap scratch) while
+    // `.then_with(|| a.cmp(&b))` guarantees deterministic stable order.
+    indices.sort_unstable_by(|&a, &b| {
+        rows.row(a as usize)
+            .cmp(&rows.row(b as usize))
+            .then_with(|| a.cmp(&b))
+    });
     drop(rows);
 
     let mut out = Vec::new();
@@ -1686,6 +1739,8 @@ fn sort_run_into_byte_bounded_batches(
 fn write_ipc_run(
     path: PathBuf,
     schema: &SchemaRef,
+    sort_col_idx: usize,
+    has_seq: bool,
     batches: Vec<RecordBatch>,
 ) -> Result<SpilledIpcRun> {
     let file = File::create(&path).map_err(|e| Error::Other {
@@ -1696,12 +1751,16 @@ fn write_ipc_run(
         source: Some(e.into()),
     })?;
     let mut writer = StreamWriter::try_new(BufWriter::new(file), schema)?;
-    let mut max_batch_bytes = 1usize;
+    let mut max_merge_batch_bytes = 1usize;
     for batch in batches {
         if batch.num_rows() == 0 {
             continue;
         }
-        max_batch_bytes = max_batch_bytes.max(batch.get_array_memory_size());
+        max_merge_batch_bytes = max_merge_batch_bytes.max(estimate_merge_batch_footprint(
+            &batch,
+            sort_col_idx,
+            has_seq,
+        ));
         writer.write(&batch)?;
     }
     writer.finish()?;
@@ -1718,7 +1777,7 @@ fn write_ipc_run(
         })?;
     Ok(SpilledIpcRun {
         path,
-        max_batch_bytes,
+        max_merge_batch_bytes,
     })
 }
 
@@ -1979,17 +2038,18 @@ fn choose_merge_fan_in(runs: &VecDeque<SpilledIpcRun>, merge_budget: usize) -> u
         if k >= MAX_OPEN_SPILL_FDS {
             break;
         }
-        if k >= 2 && bytes.saturating_add(run.max_batch_bytes) > merge_budget {
+        if k >= 2 && bytes.saturating_add(run.max_merge_batch_bytes) > merge_budget {
             break;
         }
-        bytes = bytes.saturating_add(run.max_batch_bytes);
+        bytes = bytes.saturating_add(run.max_merge_batch_bytes);
         k += 1;
     }
     k
 }
 
 /// General bounded-memory external merge sorter with lazy pre-budgeted
-/// deduplicating compaction of oversized input batches, multi-pass fan-in-
+/// deduplicating compaction of oversized input batches, peak-memory-accounted
+/// run admission (`batches` + `RowConverter` + `indices`), multi-pass fan-in-
 /// bounded Arrow IPC spilling, and optional collision-free monotonic FIFO
 /// tie-breaking.
 pub(super) async fn sort_by_column_chunked(
@@ -2003,7 +2063,6 @@ pub(super) async fn sort_by_column_chunked(
     let sort_col_idx = original_schema.index_of(column)?;
 
     let chunk_budget = (memory_limit / 8).clamp(1, MAX_CHUNK_BUDGET_BYTES);
-    let run_budget = (memory_limit / 2).max(chunk_budget);
 
     let tie_col_name =
         stable_fifo.then(|| unique_tie_breaker_column_name(original_schema.as_ref()));
@@ -2021,19 +2080,23 @@ pub(super) async fn sort_by_column_chunked(
     } else {
         (original_schema.clone(), None)
     };
+    let has_seq = seq_col_idx.is_some();
 
     // Validate sort key type up front.
     let _ = build_row_converter(&sort_schema, sort_col_idx, seq_col_idx)?;
 
     let mut run_batches: Vec<RecordBatch> = Vec::new();
     let mut run_bytes = 0usize;
+    let mut run_key_bytes = 0usize;
+    let mut run_rows = 0usize;
     let mut next_seq = 0u64;
     let mut spill_dir: Option<Arc<TempDir>> = None;
     let mut spilled_runs: VecDeque<SpilledIpcRun> = VecDeque::new();
     let mut next_run_id = 0usize;
 
     // Phase 1: Ingest stream lazily into compacted byte-bounded chunks, sorting
-    // and spilling runs to disk whenever accumulated bytes exceed `run_budget`.
+    // and spilling runs to disk whenever estimated peak sort footprint (including
+    // `RowConverter` keys and `u32` sort indices) would exceed `memory_limit`.
     while let Some(batch) = data.try_next().await? {
         if batch.num_rows() == 0 {
             continue;
@@ -2050,7 +2113,7 @@ pub(super) async fn sort_by_column_chunked(
                 compacted
             };
 
-            let tagged = if seq_col_idx.is_some() {
+            let tagged = if has_seq {
                 let n = chunk.num_rows();
                 let start = next_seq;
                 next_seq = next_seq.saturating_add(n as u64);
@@ -2064,7 +2127,15 @@ pub(super) async fn sort_by_column_chunked(
             };
 
             let chunk_bytes = tagged.get_array_memory_size();
-            if !run_batches.is_empty() && run_bytes.saturating_add(chunk_bytes) > run_budget {
+            let chunk_key_bytes = tagged.column(sort_col_idx).get_array_memory_size();
+            let chunk_rows = tagged.num_rows();
+            let projected_peak = estimate_run_sort_peak_bytes(
+                run_bytes.saturating_add(chunk_bytes),
+                run_key_bytes.saturating_add(chunk_key_bytes),
+                run_rows.saturating_add(chunk_rows),
+                has_seq,
+            );
+            if !run_batches.is_empty() && projected_peak > memory_limit {
                 if matches!(temp_dir, TemporaryDirectory::None) {
                     return Err(resources_exhausted_error(
                         column,
@@ -2083,6 +2154,8 @@ pub(super) async fn sort_by_column_chunked(
                 };
                 let to_spill = std::mem::take(&mut run_batches);
                 run_bytes = 0;
+                run_key_bytes = 0;
+                run_rows = 0;
                 let run_path = dir.path().join(format!("run_{next_run_id}.ipc"));
                 next_run_id += 1;
                 let schema_clone = sort_schema.clone();
@@ -2096,7 +2169,7 @@ pub(super) async fn sort_by_column_chunked(
                         &conv,
                         chunk_budget,
                     )?;
-                    write_ipc_run(run_path, &schema_clone, sorted)
+                    write_ipc_run(run_path, &schema_clone, sort_col_idx, has_seq, sorted)
                 })
                 .await
                 .map_err(|e| Error::Runtime {
@@ -2106,6 +2179,8 @@ pub(super) async fn sort_by_column_chunked(
             }
 
             run_bytes = run_bytes.saturating_add(chunk_bytes);
+            run_key_bytes = run_key_bytes.saturating_add(chunk_key_bytes);
+            run_rows = run_rows.saturating_add(chunk_rows);
             run_batches.push(tagged);
         }
     }
@@ -2121,7 +2196,7 @@ pub(super) async fn sort_by_column_chunked(
         let num_orig = original_schema.fields().len();
         let out_schema = original_schema.clone();
         let schema_clone = sort_schema.clone();
-        let strip_tie = seq_col_idx.is_some();
+        let strip_tie = has_seq;
         let sorted = tokio::task::spawn_blocking(move || -> Result<Vec<RecordBatch>> {
             let conv = build_row_converter(&schema_clone, sort_col_idx, seq_col_idx)?;
             let batches = sort_run_into_byte_bounded_batches(
@@ -2173,7 +2248,7 @@ pub(super) async fn sort_by_column_chunked(
                 &conv,
                 chunk_budget,
             )?;
-            write_ipc_run(run_path, &schema_clone, sorted)
+            write_ipc_run(run_path, &schema_clone, sort_col_idx, has_seq, sorted)
         })
         .await
         .map_err(|e| Error::Runtime {
@@ -2193,66 +2268,69 @@ pub(super) async fn sort_by_column_chunked(
         let out_path = dir.path().join(format!("run_{next_run_id}.ipc"));
         next_run_id += 1;
         let schema_clone = sort_schema.clone();
-        let merged_run = tokio::task::spawn_blocking(move || -> Result<SpilledIpcRun> {
-            let mut merger = KWayMergeState::open(
-                &batch_runs,
-                &schema_clone,
-                schema_clone.clone(),
-                sort_col_idx,
-                seq_col_idx,
-                false,
-                chunk_budget,
-                None,
-            )?;
-            let file = File::create(&out_path).map_err(|e| Error::Other {
-                message: format!(
-                    "Failed to create intermediate merge file {:?}: {}",
-                    out_path, e
-                ),
-                source: Some(e.into()),
-            })?;
-            let mut writer = StreamWriter::try_new(BufWriter::new(file), &schema_clone)?;
-            let mut max_batch_bytes = 1usize;
-            while let Some(batch) = merger.next_batch()? {
-                let compact = if batch.get_array_memory_size() > chunk_budget {
-                    compact_batch_sliced(&batch)?
-                } else {
-                    batch
-                };
-                max_batch_bytes = max_batch_bytes.max(compact.get_array_memory_size());
-                writer.write(&compact)?;
-            }
-            writer.finish()?;
-            writer
-                .into_inner()
-                .map_err(|e| Error::Other {
+        let merged_run =
+            tokio::task::spawn_blocking(move || -> Result<SpilledIpcRun> {
+                let mut merger = KWayMergeState::open(
+                    &batch_runs,
+                    &schema_clone,
+                    schema_clone.clone(),
+                    sort_col_idx,
+                    seq_col_idx,
+                    false,
+                    chunk_budget,
+                    None,
+                )?;
+                let file = File::create(&out_path).map_err(|e| Error::Other {
                     message: format!(
-                        "Failed to flush intermediate merge file {:?}: {}",
-                        out_path, e
-                    ),
-                    source: Some(e.into()),
-                })?
-                .flush()
-                .map_err(|e| Error::Other {
-                    message: format!(
-                        "Failed to flush intermediate merge file {:?}: {}",
+                        "Failed to create intermediate merge file {:?}: {}",
                         out_path, e
                     ),
                     source: Some(e.into()),
                 })?;
-            drop(merger);
-            for old in batch_runs {
-                let _ = std::fs::remove_file(old.path);
-            }
-            Ok(SpilledIpcRun {
-                path: out_path,
-                max_batch_bytes,
+                let mut writer = StreamWriter::try_new(BufWriter::new(file), &schema_clone)?;
+                let mut max_merge_batch_bytes = 1usize;
+                while let Some(batch) = merger.next_batch()? {
+                    let compact = if batch.get_array_memory_size() > chunk_budget {
+                        compact_batch_sliced(&batch)?
+                    } else {
+                        batch
+                    };
+                    max_merge_batch_bytes = max_merge_batch_bytes.max(
+                        estimate_merge_batch_footprint(&compact, sort_col_idx, has_seq),
+                    );
+                    writer.write(&compact)?;
+                }
+                writer.finish()?;
+                writer
+                    .into_inner()
+                    .map_err(|e| Error::Other {
+                        message: format!(
+                            "Failed to flush intermediate merge file {:?}: {}",
+                            out_path, e
+                        ),
+                        source: Some(e.into()),
+                    })?
+                    .flush()
+                    .map_err(|e| Error::Other {
+                        message: format!(
+                            "Failed to flush intermediate merge file {:?}: {}",
+                            out_path, e
+                        ),
+                        source: Some(e.into()),
+                    })?;
+                drop(merger);
+                for old in batch_runs {
+                    let _ = std::fs::remove_file(old.path);
+                }
+                Ok(SpilledIpcRun {
+                    path: out_path,
+                    max_merge_batch_bytes,
+                })
             })
-        })
-        .await
-        .map_err(|e| Error::Runtime {
-            message: format!("External sort intermediate merge task failed: {e}"),
-        })??;
+            .await
+            .map_err(|e| Error::Runtime {
+                message: format!("External sort intermediate merge task failed: {e}"),
+            })??;
         spilled_runs.push_back(merged_run);
     }
 
@@ -3248,5 +3326,90 @@ mod tests {
                 .contains("LANCEDB_PERM_BUILDER_MEMORY_LIMIT"),
             "expected LANCEDB_PERM_BUILDER_MEMORY_LIMIT hint, got {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_fallback_sort_run_admission_bounds_peak_for_primitive_rowid_under_12mib() {
+        // 753,664 UInt64 `_rowid` values (5.75 MiB raw): without accounting for
+        // `RowConverter` + `u32` indices, a single run would allocate ~20.84 MiB
+        // under a 12 MiB limit. Verify run admission rejects a single 753,664-row
+        // run under 12 MiB, forces spilling on `TemporaryDirectory::None`, and
+        // sorts all 753,664 rows accurately to EOF with 0 leaked temp files.
+        let n = 753_664usize;
+        let budget = 12 * 1024 * 1024;
+        assert!(
+            estimate_run_sort_peak_bytes(n * 8, n * 8, n, false) > budget,
+            "753,664 UInt64 rows must exceed 12 MiB peak sort estimate and trigger spill"
+        );
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            ROW_ID,
+            DataType::UInt64,
+            false,
+        )]));
+        let batch_rows = 65_536usize;
+        let mut batches = Vec::new();
+        let mut remaining = n;
+        let mut cur = n as u64;
+        while remaining > 0 {
+            let take = remaining.min(batch_rows);
+            let vals: Vec<u64> = (cur - take as u64..cur).rev().collect();
+            cur -= take as u64;
+            remaining -= take;
+            batches.push(
+                RecordBatch::try_new(schema.clone(), vec![Arc::new(UInt64Array::from(vals))])
+                    .unwrap(),
+            );
+        }
+
+        // Verify `TemporaryDirectory::None` rejects spilling under 12 MiB.
+        let no_spill_stream: SendableRecordBatchStream = Box::pin(SimpleRecordBatchStream::new(
+            futures::stream::iter(batches.clone().into_iter().map(Ok)),
+            schema.clone(),
+        ));
+        let Err(err) = sort_by_column_chunked(
+            no_spill_stream,
+            ROW_ID,
+            TemporaryDirectory::None,
+            budget,
+            false,
+        )
+        .await
+        else {
+            panic!("expected ResourcesExhausted when 753,664 UInt64 rows cannot spill under 12 MiB")
+        };
+        assert!(
+            err.to_string()
+                .contains("LANCEDB_PERM_BUILDER_MEMORY_LIMIT")
+        );
+
+        // Verify spilled external merge produces exact 0..753,664 and leaks 0 files.
+        let spill_dir = tempfile::tempdir().unwrap();
+        let stream: SendableRecordBatchStream = Box::pin(SimpleRecordBatchStream::new(
+            futures::stream::iter(batches.into_iter().map(Ok)),
+            schema,
+        ));
+        let sorted: Vec<RecordBatch> = sort_by_column_chunked(
+            stream,
+            ROW_ID,
+            TemporaryDirectory::Specific(spill_dir.path().to_path_buf()),
+            budget,
+            false,
+        )
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+
+        let mut expected = 0u64;
+        for b in &sorted {
+            for &v in b[ROW_ID].as_primitive::<UInt64Type>().values() {
+                assert_eq!(v, expected);
+                expected += 1;
+            }
+        }
+        assert_eq!(expected, n as u64);
+        assert_eq!(count_entries_in_dir(spill_dir.path()), 0);
     }
 }
