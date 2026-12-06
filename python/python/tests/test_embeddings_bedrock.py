@@ -264,6 +264,8 @@ def test_bedrock_image_rejects_credential_settings(tmp_path, mocker, field, valu
     metadata[key] = json.dumps(entries).encode()
     schema = schema.with_metadata(metadata)
     lancedb.connect(tmp_path).create_table("photos", schema=schema)
+    # Approve the function so restoring reaches its own settings validation.
+    mocker.patch.object(registry, "_allowed_functions", {"bedrock-image"})
     reopened = lancedb.connect(tmp_path).open_table("photos")
     with pytest.raises(ValidationError, match=field):
         reopened.search("sunset", query_type="vector").limit(1).to_list()

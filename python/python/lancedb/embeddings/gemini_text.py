@@ -20,7 +20,7 @@ EMBEDDING_BATCH_SIZE = 100
 FULL_EMBEDDING_DIMS = 3072
 
 
-@register("gemini-text")
+@register("gemini-text", safe_to_restore=True)
 class GeminiText(TextEmbeddingFunction):
     """
     An embedding function that uses Google's Gemini API. Requires GOOGLE_API_KEY to
