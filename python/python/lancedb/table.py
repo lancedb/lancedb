@@ -53,7 +53,7 @@ from ._blob import (
     validate_blob_mode,
 )
 from .types import BlobMode
-from lancedb.arrow import AsyncRecordBatchReader
+from lancedb.arrow import AsyncRecordBatchReader, to_arrow
 from lancedb.sql import QueryParameters, to_parameter_batch
 from lancedb.background_loop import LOOP, embedding_executor
 from lancedb.prewarm import PrewarmDataPlan, PrewarmDataResult
@@ -566,7 +566,7 @@ def _blob_input_to_arrow(data: Any, schema: Optional[pa.Schema]) -> Optional[pa.
             return None
         values = {name: [row.get(name) for row in data] for name in names}
         rows = [{**row, **{name: None for name in names}} for row in data]
-        table = pa.Table.from_pylist(rows)
+        table = to_arrow(rows)
     elif _check_for_pandas(data) and isinstance(data, pd.DataFrame):
         names = {
             field.name
@@ -599,7 +599,9 @@ def _blob_input_to_arrow(data: Any, schema: Optional[pa.Schema]) -> Optional[pa.
             else field.type
         )
         storage_values = [_blob_value_to_storage(value) for value in values[field.name]]
-        missing_range_fields = {"position", "size"} - set(storage_type.names)
+        missing_range_fields = {"position", "size"} - {
+            child.name for child in storage_type
+        }
         # Arrow silently ignores dictionary keys absent from the storage type.
         if missing_range_fields and any(
             value is not None
@@ -736,7 +738,7 @@ def _rows_to_arrow(data: Any, schema: Optional[pa.Schema]) -> Optional[pa.Table]
         return table
     if table is None:
         table = (
-            pa.Table.from_pylist(data)
+            to_arrow(data)
             if is_rows
             else pa.Table.from_pandas(
                 data, preserve_index=False
@@ -788,9 +790,7 @@ def _into_pyarrow_reader(
         else:
             data = _serialize_json_values(data, schema)
             table = _rows_to_arrow(data, schema)
-            return (
-                table if table is not None else pa.Table.from_pylist(data)
-            ).to_reader()
+            return (table if table is not None else to_arrow(data)).to_reader()
     elif _check_for_pandas(data) and isinstance(data, pd.DataFrame):
         table = _rows_to_arrow(data, schema)
         if table is None:
@@ -946,8 +946,8 @@ def _sanitize_data(
         if it already exists. Otherwise it might be a user-requested schema.
     allow_subschema : bool, default False
         If True, the input table is allowed to omit columns from the target schema.
-        The target schema will be filtered to only include columns that are present
-        in the input table before casting.
+        The cast keeps the input projection and nullability. The write checks
+        the resulting rows against the table schema.
     overwrite_schema : Optional[pa.Schema], default None
         For an overwrite, use existing fixed-size vector fields as a fallback
         for parent nullability. Infer the replacement types and dimensions from
@@ -1006,18 +1006,24 @@ def _cast_to_target_schema(
         # Fast path when the schemas are already the same
         return reader
 
-    fields = _align_field_types(list(iter(reader.schema)), list(iter(target_schema)))
+    fields = _align_field_types(
+        list(reader.schema), list(target_schema), allow_subschema
+    )
     reordered_schema = pa.schema(fields, metadata=target_schema.metadata)
     if not allow_subschema and len(reordered_schema) != len(target_schema):
         raise ValueError(
             "Input table has different number of columns than target schema"
         )
 
-    if allow_subschema and len(reordered_schema) != len(target_schema):
-        fields = _infer_subschema(
-            list(iter(reader.schema)), list(iter(reordered_schema))
+    # Arrow casts also check child slots hidden by null parents. Cast nested
+    # values with relaxed fields and validate the slots the parent exposes.
+    cast_schema = reordered_schema
+    if not allow_subschema:
+        cast_schema = pa.schema(
+            [field.with_type(_nullable_children(field.type)) for field in fields],
+            metadata=reordered_schema.metadata,
         )
-        reordered_schema = pa.schema(fields, metadata=target_schema.metadata)
+    restore_nullability = not cast_schema.equals(reordered_schema)
 
     json_string_views = [
         (index, field)
@@ -1033,16 +1039,117 @@ def _cast_to_target_schema(
             for index, field in json_string_views:
                 column = _cast_json_string_view(batch.column(index))
                 batch = batch.set_column(index, field, column)
+            if not allow_subschema:
+                for index, field in enumerate(cast_schema):
+                    column = batch.column(index)
+                    padded = _pad_struct_children(column, field.type)
+                    if padded is not column:
+                        batch = batch.set_column(
+                            index,
+                            batch.schema.field(index).with_type(padded.type),
+                            padded,
+                        )
             # Table but not RecordBatch has cast.
-            cast_batches = (
-                pa.Table.from_batches([batch]).cast(reordered_schema).to_batches()
-            )
+            cast_batches = pa.Table.from_batches([batch]).cast(cast_schema).to_batches()
             if cast_batches:
-                yield pa.RecordBatch.from_arrays(
-                    cast_batches[0].columns, schema=reordered_schema
-                )
+                cast_batch = cast_batches[0]
+                if restore_nullability:
+                    for column, field in zip(cast_batch.columns, reordered_schema):
+                        _validate_reachable_nulls(column, field)
+                    # Both schemas share the same layout. The Arrow C interface
+                    # restores the field flags without recasting or copying data.
+                    _, array_capsule = cast_batch.__arrow_c_array__()
+                    cast_batch = pa.RecordBatch._import_from_c_capsule(
+                        reordered_schema.__arrow_c_schema__(), array_capsule
+                    )
+                yield cast_batch
 
     return pa.RecordBatchReader.from_batches(reordered_schema, gen())
+
+
+def _nullable_children(dtype: pa.DataType) -> pa.DataType:
+    def relax(field: pa.Field) -> pa.Field:
+        return field.with_type(_nullable_children(field.type)).with_nullable(True)
+
+    if pa.types.is_struct(dtype):
+        return pa.struct([relax(child) for child in dtype])
+    if _is_list_like(dtype):
+        return _list_with_value_field(dtype, relax(dtype.value_field))
+    if pa.types.is_map(dtype):
+        return pa.map_(
+            dtype.key_field, relax(dtype.item_field), keys_sorted=dtype.keys_sorted
+        )
+    return dtype
+
+
+def _pad_struct_children(array: pa.Array, target: pa.DataType) -> pa.Array:
+    """Supply missing struct children so PyArrow 16 can cast the array."""
+    source = array.type
+    if source == target:
+        return array
+    if pa.types.is_struct(source) and pa.types.is_struct(target):
+        # Alignment keeps existing children in order and appends missing ones.
+        columns = [
+            _pad_struct_children(array.field(index), target[index].type)
+            for index in range(source.num_fields)
+        ]
+        fields = [
+            field.with_type(column.type) for field, column in zip(source, columns)
+        ]
+        for field in list(target)[source.num_fields :]:
+            columns.append(pa.nulls(len(array), type=field.type))
+            fields.append(field)
+        if pa.struct(fields) == source:
+            return array
+        return pa.StructArray.from_arrays(
+            columns, fields=fields, mask=array.is_null() if array.null_count else None
+        )
+
+    if _is_list_like(source) and _is_list_like(target):
+        values = array.values
+        padded = _pad_struct_children(values, target.value_type)
+        if padded is values:
+            return array
+        value_field = source.value_field.with_type(padded.type)
+        dtype = _list_with_value_field(source, value_field)
+    elif pa.types.is_map(source) and pa.types.is_map(target):
+        values = array.values
+        padded = _pad_struct_children(values, target.field(0).type)
+        if padded is values:
+            return array
+        dtype = pa.map_(padded.type[0], padded.type[1], keys_sorted=source.keys_sorted)
+    else:
+        return array
+
+    # These layouts can share the original validity and offset buffers, even
+    # for a slice whose child values extend outside the visible rows.
+    return pa.Array.from_buffers(
+        dtype,
+        len(array),
+        array.buffers()[: source.num_buffers],
+        null_count=array.null_count,
+        offset=array.offset,
+        children=[padded],
+    )
+
+
+def _validate_reachable_nulls(array: pa.Array, field: pa.Field) -> None:
+    if not field.nullable and array.null_count:
+        raise ValueError(f"Field '{field.name}' is non-nullable but has null values")
+    if array.type == field.type:
+        return
+
+    if pa.types.is_struct(field.type):
+        present = array.filter(array.is_valid()) if array.null_count else array
+        for index, child in enumerate(field.type):
+            _validate_reachable_nulls(present.field(index), child)
+    elif _is_list_like(field.type):
+        _validate_reachable_nulls(array.flatten(), field.type.value_field)
+    elif pa.types.is_map(field.type):
+        entries = array.cast(
+            pa.list_(pa.struct([array.type.key_field, array.type.item_field]))
+        ).flatten()
+        _validate_reachable_nulls(entries.field(1), field.type.item_field)
 
 
 _PRIMARY_KEY_METADATA_KEYS = (
@@ -1425,23 +1532,34 @@ def _serialize_json_values(data: Any, target_schema: Optional[pa.Schema]) -> Any
 def _align_field_types(
     fields: List[pa.Field],
     target_fields: List[pa.Field],
+    allow_subschema: bool,
 ) -> List[pa.Field]:
-    """
-    Apply the data types from the target_fields to the fields.
-    """
+    """Apply the target types to the supplied fields in input order."""
     new_fields = []
     for field in fields:
         target_field = next((f for f in target_fields if f.name == field.name), None)
         if target_field is None:
             raise ValueError(f"Field '{field.name}' not found in target schema")
-        new_fields.append(_align_field(field, target_field))
+        new_fields.append(_align_field(field, target_field, allow_subschema))
     return new_fields
 
 
-def _align_container_child(child: pa.Field, target_child: pa.Field) -> pa.Field:
+def _align_container_child(
+    child: pa.Field, target_child: pa.Field, allow_subschema: bool
+) -> pa.Field:
     # A list has one child, a map one key and one item, so an inferred child name
     # ("item") aligns positionally and adopts the table's; pa.Table.cast renames it.
-    return _align_field(child, target_child).with_name(target_child.name)
+    return _align_field(child, target_child, allow_subschema).with_name(
+        target_child.name
+    )
+
+
+def _list_with_value_field(dtype: pa.DataType, field: pa.Field) -> pa.DataType:
+    if pa.types.is_fixed_size_list(dtype):
+        return pa.list_(field, dtype.list_size)
+    if pa.types.is_large_list(dtype):
+        return pa.large_list(field)
+    return pa.list_(field)
 
 
 def _arrow_json_storage_type(input_type: pa.DataType) -> Optional[pa.DataType]:
@@ -1464,7 +1582,10 @@ def _cast_json_string_view(column: pa.Array) -> pa.Array:
         return pa.array(column.to_pylist(), type=pa.string())
 
 
-def _align_field(field: pa.Field, target_field: pa.Field) -> pa.Field:
+def _align_field(
+    field: pa.Field, target_field: pa.Field, allow_subschema: bool
+) -> pa.Field:
+    nullable = field.nullable if allow_subschema else target_field.nullable
     if is_blob_v2_field(target_field):
         source_type = field.type
         if pa.types.is_struct(source_type):
@@ -1500,14 +1621,14 @@ def _align_field(field: pa.Field, target_field: pa.Field) -> pa.Field:
             # Keep the source layout until Rust can fill missing range fields or
             # validate every batch before dropping all-null range fields. Arrow
             # casting here would reject differing layouts before that validation.
-            return field.with_metadata(target_field.metadata)
+            return field.with_nullable(nullable).with_metadata(target_field.metadata)
     # LanceDB exposes stored JSON columns as lance.json (JSONB-backed LargeBinary), but
     # casting the input to that storage type here merely relabels the raw JSON bytes as
     # JSONB. Lance must see arrow.json so it can perform the JSONB encoding.
     if _field_extension_name(target_field) == "lance.json":
         input_extension = _field_extension_name(field)
         if input_extension == "arrow.json":
-            return field
+            return field.with_nullable(nullable)
         # Plain JSON text, which is what pyarrow infers for a column of `str`, only
         # needs the arrow.json label.
         json_storage = _arrow_json_storage_type(field.type)
@@ -1520,7 +1641,7 @@ def _align_field(field: pa.Field, target_field: pa.Field) -> pa.Field:
             # that pyarrow records for a ``pa.json_()`` column.
             metadata = dict(target_field.metadata or {})
             metadata[b"ARROW:extension:name"] = b"arrow.json"
-            return pa.field(field.name, json_storage, field.nullable, metadata)
+            return pa.field(field.name, json_storage, nullable, metadata)
         if input_extension != "lance.json" and not pa.types.is_null(field.type):
             raise ValueError(
                 f"Column '{field.name}' requires JSON text or an explicit JSON type, "
@@ -1528,52 +1649,34 @@ def _align_field(field: pa.Field, target_field: pa.Field) -> pa.Field:
             )
     if pa.types.is_struct(target_field.type):
         if pa.types.is_struct(field.type):
-            new_type = pa.struct(
-                _align_field_types(
-                    list(field.type),
-                    list(target_field.type),
+            children = _align_field_types(
+                list(field.type), list(target_field.type), allow_subschema
+            )
+            if not allow_subschema:
+                # Keep omitted children in the schema so a present parent
+                # still has to provide its required fields.
+                names = {child.name for child in children}
+                children.extend(
+                    child for child in target_field.type if child.name not in names
                 )
-            )
+            new_type = pa.struct(children)
         else:
             new_type = target_field.type
-    elif pa.types.is_list(target_field.type):
-        if _is_list_like(field.type):
-            new_type = pa.list_(
-                _align_container_child(
-                    field.type.value_field, target_field.type.value_field
-                )
-            )
-        else:
-            new_type = target_field.type
-    elif pa.types.is_large_list(target_field.type):
-        if _is_list_like(field.type):
-            new_type = pa.large_list(
-                _align_container_child(
-                    field.type.value_field, target_field.type.value_field
-                )
-            )
-        else:
-            new_type = target_field.type
-    elif pa.types.is_fixed_size_list(target_field.type):
-        if _is_list_like(field.type):
-            new_type = pa.list_(
-                _align_container_child(
-                    field.type.value_field, target_field.type.value_field
-                ),
-                target_field.type.list_size,
-            )
-        else:
-            new_type = target_field.type
+    elif _is_list_like(target_field.type) and _is_list_like(field.type):
+        child = _align_container_child(
+            field.type.value_field, target_field.type.value_field, allow_subschema
+        )
+        new_type = _list_with_value_field(target_field.type, child)
     elif pa.types.is_map(target_field.type):
         if pa.types.is_map(field.type):
             # A map has exactly one key and one item field, so like a list's child they
             # align positionally and adopt the table's names.
             new_type = pa.map_(
                 _align_container_child(
-                    field.type.key_field, target_field.type.key_field
+                    field.type.key_field, target_field.type.key_field, allow_subschema
                 ),
                 _align_container_child(
-                    field.type.item_field, target_field.type.item_field
+                    field.type.item_field, target_field.type.item_field, allow_subschema
                 ),
                 keys_sorted=target_field.type.keys_sorted,
             )
@@ -1581,47 +1684,7 @@ def _align_field(field: pa.Field, target_field: pa.Field) -> pa.Field:
             new_type = target_field.type
     else:
         new_type = target_field.type
-    return pa.field(field.name, new_type, field.nullable, target_field.metadata)
-
-
-def _infer_subschema(
-    schema: List[pa.Field],
-    reference_fields: List[pa.Field],
-) -> List[pa.Field]:
-    """
-    Transform the list of fields so the types match the reference_fields.
-
-    The order of the fields is preserved.
-
-    ``schema`` may have fewer fields than `reference_fields`, but it may not have
-    more fields.
-
-    """
-    fields = []
-    lookup = {f.name: f for f in reference_fields}
-    for field in schema:
-        reference = lookup.get(field.name)
-        if reference is None:
-            raise ValueError("Unexpected field in schema: {}".format(field))
-
-        if pa.types.is_struct(reference.type):
-            new_type = pa.struct(
-                _infer_subschema(
-                    field.type.fields,
-                    reference.type.fields,
-                )
-            )
-            new_field = pa.field(
-                field.name,
-                new_type,
-                reference.nullable,
-            )
-        else:
-            new_field = reference
-
-        fields.append(new_field)
-
-    return fields
+    return pa.field(field.name, new_type, nullable, target_field.metadata)
 
 
 def sanitize_create_table(
