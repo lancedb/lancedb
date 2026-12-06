@@ -307,12 +307,15 @@ fn supported_local_scheme(scheme: &str) -> bool {
     matches!(scheme, "file" | "file+uring" | "file+direct")
 }
 
-fn parse_plain_local_uri(uri: &str) -> Option<(Option<String>, PathBuf)> {
-    if uri.contains('?') {
+fn parse_plain_local_uri_inner(uri: &str, allow_query: bool) -> Option<(Option<String>, PathBuf)> {
+    if !allow_query && uri.contains('?') {
         return None;
     }
     match url::Url::parse(uri) {
         Ok(url) if url.scheme().len() == 1 && cfg!(windows) => {
+            if uri.contains('?') {
+                return None;
+            }
             let resolved = lance_io::object_store::uri_to_url(uri)
                 .ok()?
                 .to_file_path()
@@ -334,13 +337,15 @@ fn parse_plain_local_uri(uri: &str) -> Option<(Option<String>, PathBuf)> {
             // Decode percent-encoded file path if any; avoid raw `url.path()` if invalid.
             let mut file_url = url.clone();
             let _ = file_url.set_scheme("file");
+            file_url.set_query(None);
+            file_url.set_fragment(None);
             let local_path = file_url.to_file_path().ok()?;
             Some((Some(scheme.to_string()), local_path.components().collect()))
         }
         Err(_) => {
             // Plain filesystem path (no URI scheme). Reject anything that looks like
             // an unknown URI scheme (`foo://`).
-            if uri.contains("://") {
+            if uri.contains("://") || uri.contains('?') {
                 return None;
             }
             // Delegate plain-path resolution (including `~/` tilde expansion and
@@ -354,6 +359,10 @@ fn parse_plain_local_uri(uri: &str) -> Option<(Option<String>, PathBuf)> {
             Some((None, resolved.components().collect()))
         }
     }
+}
+
+fn parse_plain_local_uri(uri: &str) -> Option<(Option<String>, PathBuf)> {
+    parse_plain_local_uri_inner(uri, false)
 }
 
 fn scheme_from_db_uri(db_uri: &str) -> Option<String> {
@@ -659,6 +668,17 @@ fn is_committed_manifest_filename(name: &str) -> bool {
         .is_some_and(|stem| !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Detects an in-flight `object_store::local` `PutMode::Create` staging file
+/// for a manifest (e.g. `1.manifest#1` or `18446744073709551614.manifest#1`).
+fn is_object_store_manifest_staging_filename(name: &str) -> bool {
+    let Some((base, suffix)) = name.rsplit_once('#') else {
+        return false;
+    };
+    !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+        && is_committed_manifest_filename(base)
+}
+
 fn has_committed_manifest_in_dir(versions_dir: &Path) -> std::io::Result<bool> {
     for entry in std::fs::read_dir(versions_dir)? {
         let entry = entry?;
@@ -669,6 +689,62 @@ fn has_committed_manifest_in_dir(versions_dir: &Path) -> std::io::Result<bool> {
         }
     }
     Ok(false)
+}
+
+fn has_other_committed_manifest_in_dir(
+    versions_dir: &Path,
+    own_manifest_filename: &str,
+) -> std::io::Result<bool> {
+    for entry in std::fs::read_dir(versions_dir)? {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str()
+            && name != own_manifest_filename
+            && is_committed_manifest_filename(name)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn has_in_flight_manifest_staging_file(versions_dir: &Path) -> std::io::Result<bool> {
+    for entry in std::fs::read_dir(versions_dir)? {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str()
+            && is_object_store_manifest_staging_filename(name)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Publishes `staged_manifest` to `final_manifest_path` without ever overwriting
+/// an existing file (using atomic `hard_link`, falling back to `O_CREAT|O_EXCL`
+/// write on filesystems without hard-link support).
+fn publish_manifest_create_only(
+    staged_manifest: &Path,
+    final_manifest_path: &Path,
+    manifest_bytes: &[u8],
+    local_fsync: bool,
+) -> std::io::Result<()> {
+    match std::fs::hard_link(staged_manifest, final_manifest_path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(final_manifest_path)?;
+            f.write_all(manifest_bytes)?;
+            if local_fsync {
+                f.sync_all()?;
+            }
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(unix)]
@@ -867,14 +943,60 @@ async fn commit_initial_version_atomic_versions(
                     return Err(v1_conflict_error(strict_create_only, base_path_str));
                 }
 
+                // If an external default Lance `ConditionalPutCommitHandler` is actively
+                // staging `<ver>.manifest#<n>`, give it a brief window to finish its
+                // rename/link before deciding whether it is an abandoned temp file.
+                for _ in 0..20 {
+                    if !has_in_flight_manifest_staging_file(&final_versions_dir)
+                        .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?
+                    {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    if has_committed_manifest_in_dir(&final_versions_dir)
+                        .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?
+                    {
+                        drop(lock_file);
+                        drop(temp_ver);
+                        cleanup_empty_created_parents(&created_chain.created_dirs);
+                        return Err(v1_conflict_error(strict_create_only, base_path_str));
+                    }
+                }
+
                 let final_manifest_path = final_versions_dir.join(&manifest_filename);
-                std::fs::rename(&staged_manifest, &final_manifest_path).map_err(|e| {
-                    CommitError::OtherError(lance::Error::io(format!(
-                        "Failed to move initial manifest into '{}': {}",
+                // Atomically link (never overwrite an existing manifest on Unix).
+                if let Err(link_err) = publish_manifest_create_only(
+                    &staged_manifest,
+                    &final_manifest_path,
+                    &manifest_bytes,
+                    local_fsync,
+                ) {
+                    drop(lock_file);
+                    drop(temp_ver);
+                    cleanup_empty_created_parents(&created_chain.created_dirs);
+                    if link_err.kind() == std::io::ErrorKind::AlreadyExists {
+                        return Err(v1_conflict_error(strict_create_only, base_path_str));
+                    }
+                    return Err(CommitError::OtherError(lance::Error::io(format!(
+                        "Failed to publish initial manifest into '{}': {}",
                         final_manifest_path.display(),
-                        e
-                    )))
-                })?;
+                        link_err
+                    ))));
+                }
+
+                // Verify no external writer using the opposite manifest naming scheme
+                // committed concurrently between our pre-check and `hard_link`; if one
+                // did, roll back our manifest immediately so mixed V1+V2 never persists.
+                if has_other_committed_manifest_in_dir(&final_versions_dir, &manifest_filename)
+                    .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?
+                {
+                    let _ = std::fs::remove_file(&final_manifest_path);
+                    drop(lock_file);
+                    drop(temp_ver);
+                    cleanup_empty_created_parents(&created_chain.created_dirs);
+                    return Err(v1_conflict_error(strict_create_only, base_path_str));
+                }
+
                 // Unlink after the manifest is published so any waiter waking on the
                 // old inode or opening a fresh inode sees the committed manifest.
                 let _ = std::fs::remove_file(&lock_path);
@@ -1212,7 +1334,7 @@ pub async fn maybe_attach_atomic_initial_version_commit_handler(
     {
         return Ok(());
     }
-    let Some((_, final_dir)) = parse_plain_local_uri(uri) else {
+    let Some((_, final_dir)) = parse_plain_local_uri_inner(uri, true) else {
         return Ok(());
     };
     if final_dir.file_name().is_none()
@@ -4146,6 +4268,124 @@ mod tests {
         assert!(
             !std::env::current_dir().unwrap().join("~").exists(),
             "tilde path must expand to home_dir, not literal cwd/~"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_recovery_publish_never_overwrites_default_lance_manifest_or_mixes_schemes() {
+        // (a) Verify `publish_manifest_create_only` atomically rejects AlreadyExists
+        // and never replaces an already-committed `1.manifest` (unlike Unix `rename`).
+        let dir = tempfile::tempdir().unwrap();
+        let versions_dir = dir.path().join("same_scheme.lance").join("_versions");
+        std::fs::create_dir_all(&versions_dir).unwrap();
+        let winner_path = versions_dir.join("1.manifest");
+        std::fs::write(&winner_path, b"winner-v1-bytes").unwrap();
+        let staged_path = dir.path().join("loser_staged.manifest");
+        std::fs::write(&staged_path, b"loser-v1-bytes").unwrap();
+
+        let err =
+            publish_manifest_create_only(&staged_path, &winner_path, b"loser-v1-bytes", false)
+                .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&winner_path).unwrap(), b"winner-v1-bytes");
+
+        // (b) Verify concurrent default Lance `ConditionalPutCommitHandler` writer
+        // (V1 naming) vs LanceDB V2 create on a directory containing an orphan
+        // `_versions/1.manifest#1` temp file: only ONE manifest survives, table
+        // remains readable, and query-string local file URIs also attach the
+        // atomic initial-version handler.
+        let target_dir = dir.path().join("cross_default_lance.lance");
+        let cross_versions = target_dir.join("_versions");
+        std::fs::create_dir_all(&cross_versions).unwrap();
+        std::fs::write(cross_versions.join("1.manifest#1"), b"in-flight").unwrap();
+
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let target_uri = target_dir.to_str().unwrap().to_string();
+
+        // Pause LanceDB V2 create right before v1 commit while default Lance V1 writer commits.
+        let v2_entered = Arc::new(Notify::new());
+        let v2_release = Arc::new(Notify::new());
+        let _h = test_hooks::arm_before_atomic_v1_commit(
+            &target_dir,
+            test_hooks::StagePauseHook {
+                entered: v2_entered.clone(),
+                release: v2_release.clone(),
+            },
+        );
+
+        let db_v2 = db.clone();
+        let v2_task = tokio::spawn(async move {
+            let wp_v2 = WriteParams {
+                enable_v2_manifest_paths: true,
+                ..Default::default()
+            };
+            db_v2
+                .create_table("cross_default_lance", int_batch(vec![100, 200]))
+                .write_options(WriteOptions {
+                    lance_write_params: Some(wp_v2),
+                })
+                .execute()
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), v2_entered.notified())
+            .await
+            .unwrap();
+
+        // Default Lance writer using `ConditionalPutCommitHandler` directly (V1 naming).
+        let default_batch = int_batch(vec![1, 2, 3]);
+        let default_schema = default_batch.schema();
+        let default_reader =
+            arrow_array::RecordBatchIterator::new(vec![Ok(default_batch)], default_schema);
+        let default_wp = WriteParams {
+            enable_v2_manifest_paths: false,
+            ..Default::default()
+        };
+        lance::Dataset::write(default_reader, &target_uri, Some(default_wp))
+            .await
+            .unwrap();
+
+        v2_release.notify_waiters();
+        let v2_err = v2_task.await.unwrap().unwrap_err();
+        assert!(
+            matches!(v2_err, Error::TableAlreadyExists { .. }),
+            "expected TableAlreadyExists after default Lance writer won v1, got {v2_err:?}"
+        );
+
+        let committed: Vec<_> = std::fs::read_dir(&cross_versions)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(is_committed_manifest_filename)
+            })
+            .collect();
+        assert_eq!(
+            committed.len(),
+            1,
+            "expected exactly 1 committed manifest (no mixed V1+V2), found {:?}",
+            committed
+        );
+        let opened = db
+            .open_table("cross_default_lance")
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(read_ids(&opened).await, vec![1, 2, 3]);
+
+        // (c) Verify query-string local `file://` URI attaches `AtomicInitialVersionCommitHandler`.
+        let q_target = dir.path().join("with_query.lance");
+        let q_uri = format!("{}?ignored=1", url::Url::from_file_path(&q_target).unwrap());
+        let mut q_params = WriteParams::default();
+        maybe_attach_atomic_initial_version_commit_handler(&q_uri, &mut q_params)
+            .await
+            .unwrap();
+        assert!(
+            q_params.commit_handler.is_some(),
+            "query-string local file:// URI must attach AtomicInitialVersionCommitHandler"
         );
     }
 }

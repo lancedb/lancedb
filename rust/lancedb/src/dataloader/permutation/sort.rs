@@ -1578,6 +1578,7 @@ fn unique_tie_breaker_column_name(schema: &Schema) -> String {
 struct SpilledIpcRun {
     path: PathBuf,
     max_merge_batch_bytes: usize,
+    max_raw_batch_bytes: usize,
 }
 
 /// Estimates simultaneous peak memory (bytes) needed to concatenate, encode sort
@@ -1682,6 +1683,9 @@ fn sort_run_into_byte_bounded_batches(
     if merged.num_rows() == 0 {
         return Ok(Vec::new());
     }
+    if merged.num_rows() == 1 {
+        return Ok(vec![merged]);
+    }
 
     let rows = convert_sort_keys(converter, &merged, sort_col_idx, seq_col_idx)?;
     let num_rows = merged.num_rows();
@@ -1752,10 +1756,12 @@ fn write_ipc_run(
     })?;
     let mut writer = StreamWriter::try_new(BufWriter::new(file), schema)?;
     let mut max_merge_batch_bytes = 1usize;
+    let mut max_raw_batch_bytes = 1usize;
     for batch in batches {
         if batch.num_rows() == 0 {
             continue;
         }
+        max_raw_batch_bytes = max_raw_batch_bytes.max(batch.get_array_memory_size());
         max_merge_batch_bytes = max_merge_batch_bytes.max(estimate_merge_batch_footprint(
             &batch,
             sort_col_idx,
@@ -1778,6 +1784,7 @@ fn write_ipc_run(
     Ok(SpilledIpcRun {
         path,
         max_merge_batch_bytes,
+        max_raw_batch_bytes,
     })
 }
 
@@ -2031,20 +2038,45 @@ impl KWayMergeState {
     }
 }
 
-fn choose_merge_fan_in(runs: &VecDeque<SpilledIpcRun>, merge_budget: usize) -> usize {
+/// Selects how many front runs (`>= 2` whenever `runs.len() >= 2`) can be
+/// merged simultaneously while keeping `sum(active_run_footprints) + output_batch`
+/// within `memory_limit`. Returns `ResourcesExhausted` if even the minimum
+/// 2-way merge would exceed `memory_limit`.
+fn choose_merge_fan_in(
+    runs: &VecDeque<SpilledIpcRun>,
+    memory_limit: usize,
+    chunk_budget: usize,
+    column: &str,
+) -> Result<usize> {
+    if runs.len() <= 1 {
+        return Ok(runs.len());
+    }
     let mut k = 0usize;
-    let mut bytes = 0usize;
+    let mut active_bytes = 0usize;
+    let mut max_out_bytes = chunk_budget;
     for run in runs {
         if k >= MAX_OPEN_SPILL_FDS {
             break;
         }
-        if k >= 2 && bytes.saturating_add(run.max_merge_batch_bytes) > merge_budget {
+        let next_active = active_bytes.saturating_add(run.max_merge_batch_bytes);
+        let next_out = max_out_bytes.max(run.max_raw_batch_bytes);
+        let projected_total = next_active.saturating_add(next_out);
+        if projected_total > memory_limit {
+            if k < 2 {
+                return Err(resources_exhausted_error(
+                    column,
+                    format!(
+                        "Minimum 2-way external merge requires ~{projected_total} bytes, exceeding memory limit ({memory_limit} bytes)"
+                    ),
+                ));
+            }
             break;
         }
-        bytes = bytes.saturating_add(run.max_merge_batch_bytes);
+        active_bytes = next_active;
+        max_out_bytes = next_out;
         k += 1;
     }
-    k
+    Ok(k)
 }
 
 /// General bounded-memory external merge sorter with lazy pre-budgeted
@@ -2066,7 +2098,7 @@ pub(super) async fn sort_by_column_chunked(
     // Bound per-chunk row count as well as raw bytes so 1-bit/1-byte columns
     // (e.g. Boolean/Int8) cannot admit a single chunk whose `RowConverter` +
     // `u32` sort-index allocation exceeds `memory_limit`.
-    let max_chunk_rows = (memory_limit / 64).clamp(1, 8192);
+    let max_chunk_rows = (memory_limit / 128).clamp(1, 8192);
 
     let tie_col_name =
         stable_fifo.then(|| unique_tie_breaker_column_name(original_schema.as_ref()));
@@ -2144,6 +2176,19 @@ pub(super) async fn sort_by_column_chunked(
             let chunk_bytes = tagged.get_array_memory_size();
             let chunk_key_bytes = tagged.column(sort_col_idx).get_array_memory_size();
             let chunk_rows = tagged.num_rows();
+            // Enforce peak-memory admission on the single chunk itself (including
+            // when `run_batches` is empty) so an oversized single row (e.g. 768 KiB
+            // payload under a 1 MiB budget) cannot bypass `memory_limit`.
+            let single_chunk_peak =
+                estimate_run_sort_peak_bytes(chunk_bytes, chunk_key_bytes, chunk_rows, has_seq);
+            if single_chunk_peak > memory_limit {
+                return Err(resources_exhausted_error(
+                    column,
+                    format!(
+                        "Single chunk ({chunk_bytes} bytes, {chunk_rows} rows) requires ~{single_chunk_peak} bytes to sort, exceeding memory limit ({memory_limit} bytes)"
+                    ),
+                ));
+            }
             let projected_peak = estimate_run_sort_peak_bytes(
                 run_bytes.saturating_add(chunk_bytes),
                 run_key_bytes.saturating_add(chunk_key_bytes),
@@ -2273,10 +2318,12 @@ pub(super) async fn sort_by_column_chunked(
     }
 
     // Multi-pass fan-in reduction whenever open runs would exceed `MAX_OPEN_SPILL_FDS`
-    // or `memory_limit / 2`.
-    let merge_budget = (memory_limit / 2).max(1);
-    while spilled_runs.len() > choose_merge_fan_in(&spilled_runs, merge_budget) {
-        let fan_in = choose_merge_fan_in(&spilled_runs, merge_budget);
+    // or `memory_limit` (including active run footprints + output batch headroom).
+    loop {
+        let fan_in = choose_merge_fan_in(&spilled_runs, memory_limit, chunk_budget, column)?;
+        if spilled_runs.len() <= fan_in {
+            break;
+        }
         let batch_runs: Vec<SpilledIpcRun> = (0..fan_in)
             .filter_map(|_| spilled_runs.pop_front())
             .collect();
@@ -2304,12 +2351,14 @@ pub(super) async fn sort_by_column_chunked(
                 })?;
                 let mut writer = StreamWriter::try_new(BufWriter::new(file), &schema_clone)?;
                 let mut max_merge_batch_bytes = 1usize;
+                let mut max_raw_batch_bytes = 1usize;
                 while let Some(batch) = merger.next_batch()? {
                     let compact = if batch.get_array_memory_size() > chunk_budget {
                         compact_batch_sliced(&batch)?
                     } else {
                         batch
                     };
+                    max_raw_batch_bytes = max_raw_batch_bytes.max(compact.get_array_memory_size());
                     max_merge_batch_bytes = max_merge_batch_bytes.max(
                         estimate_merge_batch_footprint(&compact, sort_col_idx, has_seq),
                     );
@@ -2340,6 +2389,7 @@ pub(super) async fn sort_by_column_chunked(
                 Ok(SpilledIpcRun {
                     path: out_path,
                     max_merge_batch_bytes,
+                    max_raw_batch_bytes,
                 })
             })
             .await
@@ -3425,6 +3475,112 @@ mod tests {
             }
         }
         assert_eq!(expected, n as u64);
+        assert_eq!(count_entries_in_dir(spill_dir.path()), 0);
+    }
+
+    #[tokio::test]
+    async fn test_fallback_sort_rejects_oversized_first_chunk_and_unbounded_two_way_merge() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new("payload", DataType::LargeBinary, false),
+        ]));
+        let budget = 1024 * 1024; // 1 MiB
+
+        // (a) Single 768 KiB Binary row on an empty run exceeds 1 MiB once sort/take
+        // headroom is accounted for -> rejected immediately with ResourcesExhausted.
+        let big_payload = vec![0xABu8; 768 * 1024];
+        let big_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt64Array::from(vec![1u64])),
+                Arc::new(LargeBinaryArray::from(vec![big_payload.as_slice()])),
+            ],
+        )
+        .unwrap();
+        let spill_dir = tempfile::tempdir().unwrap();
+        let stream_a: SendableRecordBatchStream = Box::pin(SimpleRecordBatchStream::new(
+            futures::stream::once(std::future::ready(Ok(big_batch))),
+            schema.clone(),
+        ));
+        let Err(err_a) = sort_by_column_chunked(
+            stream_a,
+            ROW_ID,
+            TemporaryDirectory::Specific(spill_dir.path().to_path_buf()),
+            budget,
+            false,
+        )
+        .await
+        else {
+            panic!("expected ResourcesExhausted for 768 KiB first chunk under 1 MiB budget")
+        };
+        assert!(
+            err_a
+                .to_string()
+                .contains("LANCEDB_PERM_BUILDER_MEMORY_LIMIT"),
+            "expected LANCEDB_PERM_BUILDER_MEMORY_LIMIT hint, got {err_a}"
+        );
+        assert_eq!(count_entries_in_dir(spill_dir.path()), 0);
+
+        // (b) Two 400 KiB rows: each single row fits in an in-memory run (`2*400 = 800 KiB <= 1 MiB`)
+        // and spills to 2 runs, but the minimum 2-way merge needs `400 + 400 + 400 = 1.2 MiB > 1 MiB`
+        // -> rejected cleanly with ResourcesExhausted and 0 leaked temp files.
+        let med_payload = vec![0xCDu8; 400 * 1024];
+        let med_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt64Array::from(vec![2u64, 1u64])),
+                Arc::new(LargeBinaryArray::from(vec![
+                    med_payload.as_slice(),
+                    med_payload.as_slice(),
+                ])),
+            ],
+        )
+        .unwrap();
+        let stream_b: SendableRecordBatchStream = Box::pin(SimpleRecordBatchStream::new(
+            futures::stream::once(std::future::ready(Ok(med_batch.clone()))),
+            schema.clone(),
+        ));
+        let Err(err_b) = sort_by_column_chunked(
+            stream_b,
+            ROW_ID,
+            TemporaryDirectory::Specific(spill_dir.path().to_path_buf()),
+            budget,
+            false,
+        )
+        .await
+        else {
+            panic!("expected ResourcesExhausted when minimum 2-way merge exceeds 1 MiB")
+        };
+        assert!(
+            err_b
+                .to_string()
+                .contains("LANCEDB_PERM_BUILDER_MEMORY_LIMIT"),
+            "expected LANCEDB_PERM_BUILDER_MEMORY_LIMIT hint, got {err_b}"
+        );
+        assert_eq!(count_entries_in_dir(spill_dir.path()), 0);
+
+        // (c) Same two 400 KiB rows succeed cleanly under a 2 MiB budget.
+        let stream_c: SendableRecordBatchStream = Box::pin(SimpleRecordBatchStream::new(
+            futures::stream::once(std::future::ready(Ok(med_batch))),
+            schema,
+        ));
+        let sorted: Vec<RecordBatch> = sort_by_column_chunked(
+            stream_c,
+            ROW_ID,
+            TemporaryDirectory::Specific(spill_dir.path().to_path_buf()),
+            2 * 1024 * 1024,
+            false,
+        )
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+        let ids: Vec<u64> = sorted
+            .iter()
+            .flat_map(|b| b[ROW_ID].as_primitive::<UInt64Type>().values().to_vec())
+            .collect();
+        assert_eq!(ids, vec![1, 2]);
         assert_eq!(count_entries_in_dir(spill_dir.path()), 0);
     }
 }
