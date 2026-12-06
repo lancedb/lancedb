@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
+import * as path from "node:path";
 import * as vm from "node:vm";
 
 import { type ApacheArrow, arrow15, arrowVersions } from "./arrow_versions";
@@ -139,6 +141,20 @@ it("preserves field metadata from a provided schema", async function () {
   const roundTripped = currentTableFromIPC(await fromTableToBuffer(table));
   expect(roundTripped.schema.fields[0].metadata).toEqual(jsonMetadata);
 });
+
+it("merges 200k leading nulls in linear time", () => {
+  const child = path.join(__dirname, "fixtures/infer_schema_child.js");
+  const result = spawnSync(
+    process.execPath,
+    [child, path.join(__dirname, ".."), "200000"],
+    { timeout: 30_000, encoding: "utf8" },
+  );
+  expect(result.signal).toBeNull();
+  expect(result.status).toBe(0);
+  const { ms, type } = JSON.parse(result.stdout);
+  expect(type).toBe("Float64");
+  expect(ms).toBeLessThan(2_000);
+}, 60_000);
 
 describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
   const {
@@ -1360,6 +1376,172 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       expect(firstRow.metadata.startLine).toBe(10);
       expect(firstRow.metadata.endLine).toBe(20);
       expect(firstRow.metadata.text).toBe("function test() { return true; }");
+    });
+
+    it("names the offending index for an unsupported object in a list", () => {
+      const binaryListSchema = new Schema([
+        new Field(
+          "images",
+          new List(new Field("item", new Binary(), true)),
+          true,
+        ),
+      ]);
+      expect(() =>
+        makeArrowTable(
+          [
+            {
+              images: [Buffer.from("a"), Buffer.from("b"), new Blob(["x"])],
+            },
+          ],
+          { schema: binaryListSchema },
+        ),
+      ).toThrow(/field images\[2\] at row 0/);
+
+      const floatListSchema = new Schema([
+        new Field(
+          "images",
+          new List(new Field("item", new Float64(), true)),
+          true,
+        ),
+      ]);
+      const longList: unknown[] = Array.from({ length: 1600 }, (_, i) => i);
+      longList[1599] = new Blob(["x"]);
+      expect(() =>
+        makeArrowTable([{ images: longList }], { schema: floatListSchema }),
+      ).toThrow(/field images\[1599\] at row 0/);
+    });
+
+    it("accepts a 1536-d number array with a provided schema", () => {
+      const schema = new Schema([
+        new Field(
+          "vector",
+          new FixedSizeList(1536, new Field("item", new Float32(), true)),
+          true,
+        ),
+      ]);
+      const vector = Array.from({ length: 1536 }, (_, i) => i * 0.5);
+      const table = makeArrowTable([{ vector }], { schema });
+
+      expect(table.numRows).toBe(1);
+      const actual = table.getChild("vector")?.get(0);
+      expect(actual).toHaveLength(1536);
+      expect(Array.from(actual)).toEqual(Array.from(Float32Array.from(vector)));
+    });
+
+    it("infers Float64 after leading nulls without a schema", () => {
+      const table = makeArrowTable([
+        { v: null },
+        { v: null },
+        { v: null },
+        { v: 1.5 },
+      ]);
+      const column = table.getChild("v");
+      expect(column?.type.toString()).toEqual(new Float64().toString());
+      expect(column?.nullCount).toBe(3);
+      expect(column?.get(3)).toBe(1.5);
+    });
+
+    it("reports List[0] when a null row is followed by an empty list and a conflicting type", () => {
+      expect(() =>
+        makeArrowTable([{ items: null }, { items: [] }, { items: 1 }]),
+      ).toThrow(
+        "Failed to infer schema for data. Previously inferred type List[0] but found Float64 for field items at row 2. Consider providing an explicit schema.",
+      );
+    });
+
+    it("infers homogeneous lists and rejects mixed primitive arrays", () => {
+      const embeddingTable = makeArrowTable([
+        { embedding: Array.from({ length: 1536 }, (_, i) => i) },
+      ]);
+      const embeddingType = embeddingTable.getChild("embedding")?.type;
+      expect(DataType.isFixedSizeList(embeddingType)).toBe(true);
+      expect(embeddingType.listSize).toBe(1536);
+      expect(embeddingType.children[0].type.toString()).toEqual(
+        new Float32().toString(),
+      );
+
+      const tagsTable = makeArrowTable([{ tags: ["a", "b"] }]);
+      const tagsType = tagsTable.getChild("tags")?.type;
+      expect(DataType.isList(tagsType)).toBe(true);
+      expect(tagsType.children[0].type.toString()).toEqual(
+        new Utf8().toString(),
+      );
+
+      expect(() => makeArrowTable([{ mixed: [1, "a"] }])).toThrow(
+        "Failed to infer data type for field mixed at row 0. Consider providing an explicit schema.",
+      );
+    });
+
+    it("rejects mixed typed-array and plain-array list elements without a schema", () => {
+      expect(() =>
+        makeArrowTable([{ items: [Float32Array.of(1, 2), [3, 4]] }]),
+      ).toThrow(
+        "Failed to infer data type for field items at row 0. Consider providing an explicit schema.",
+      );
+      expect(() =>
+        makeArrowTable([{ items: [[1, 2], Float32Array.of(3, 4)] }]),
+      ).toThrow(
+        "Failed to infer data type for field items at row 0. Consider providing an explicit schema.",
+      );
+    });
+
+    it("preserves dictionary ID spacing when dictionaryEncodeStrings is enabled", async () => {
+      const table = makeArrowTable([{ tags: ["a", "b"], status: "ok" }], {
+        dictionaryEncodeStrings: true,
+      });
+      const tagsType = table.getChild("tags")?.type;
+      const statusType = table.getChild("status")?.type;
+      expect(DataType.isList(tagsType)).toBe(true);
+      expect(DataType.isDictionary(tagsType.children[0].type)).toBe(true);
+      expect(DataType.isDictionary(statusType)).toBe(true);
+      expect(statusType.id - tagsType.children[0].type.id).toBe(2);
+
+      const buf = await fromTableToBuffer(table);
+      const actual = tableFromIPC(buf);
+      expect(actual.getChild("tags")?.get(0)?.toJSON()).toEqual(["a", "b"]);
+      expect(actual.getChild("status")?.get(0)).toBe("ok");
+    });
+
+    it("follows an Array subclass's entries() and iterator during validation", () => {
+      class One extends Array<unknown> {
+        *entries(): IterableIterator<[number, unknown]> {
+          yield [0, this[0]];
+        }
+
+        *[Symbol.iterator](): IterableIterator<unknown> {
+          yield this[0];
+        }
+      }
+
+      const schema = new Schema([
+        new Field(
+          "ts",
+          new List(new Field("item", new TimestampMillisecond(), true)),
+          true,
+        ),
+      ]);
+      const ts = new One(new Date(0), new URL("https://example.com"));
+      const table = makeArrowTable([{ ts }], { schema });
+      const values = [...table.getChild("ts")!.get(0)].map((v) => Number(v));
+      expect(values).toEqual([0]);
+    });
+
+    it("rejects a revoked callable proxy element during validation", () => {
+      const { proxy, revoke } = Proxy.revocable(() => 0, {});
+      revoke();
+      const schema = new Schema([
+        new Field(
+          "vector",
+          new FixedSizeList(2, new Field("item", new Float32(), true)),
+          true,
+        ),
+      ]);
+      expect(() =>
+        makeArrowTable([{ vector: [1, 2, proxy] }], { schema }),
+      ).toThrow(TypeError);
+      expect(() =>
+        makeArrowTable([{ vector: [1, 2, proxy] }], { schema }),
+      ).toThrow("Cannot perform 'IsArray' on a proxy that has been revoked");
     });
   });
 
