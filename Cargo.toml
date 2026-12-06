@@ -34,7 +34,7 @@ lance-testing = { "version" = "=16.0.0-beta.10", "tag" = "v16.0.0-beta.10", "git
 lance-datafusion = { "version" = "=16.0.0-beta.10", "tag" = "v16.0.0-beta.10", "git" = "https://github.com/lance-format/lance.git" }
 lance-encoding = { "version" = "=16.0.0-beta.10", "tag" = "v16.0.0-beta.10", "git" = "https://github.com/lance-format/lance.git" }
 lance-arrow = { "version" = "=16.0.0-beta.10", "tag" = "v16.0.0-beta.10", "git" = "https://github.com/lance-format/lance.git" }
-lancedb = { path = "rust/lancedb", version = "=0.43.0-beta.3", default-features = false }
+lancedb = { path = "rust/lancedb", version = "=0.43.0-beta.4", default-features = false }
 ahash = "0.8"
 anyhow = "1"
 # Note that this one does not include pyarrow
