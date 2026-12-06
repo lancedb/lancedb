@@ -3,7 +3,8 @@
 
 from abc import ABC, abstractmethod
 import copy
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
+import threading
 from typing import List, Optional, Tuple, Union
 
 from lancedb.util import add_note
@@ -269,17 +270,31 @@ class EmbeddingFunction(BaseModel, ABC):
             for start, stop in bounds:
                 results.extend(embed_slice(start, stop))
             return results
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(embed_slice, start, stop) for start, stop in bounds]
+        failed = threading.Event()
+
+        def run(start: int, stop: int) -> Optional[list]:
+            if failed.is_set():
+                # A slice already failed, so the call will raise: send nothing more.
+                return None
             try:
-                for future in futures:
-                    results.extend(future.result())
+                return embed_slice(start, stop)
             except BaseException:
-                # Slices that have not started should not run after a failure.
+                failed.set()
+                raise
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(run, start, stop) for start, stop in bounds]
+            try:
+                wait(futures)
+            except BaseException:
+                failed.set()
                 for future in futures:
                     future.cancel()
                 raise
-        return results
+        for future in futures:
+            if future.exception() is not None:
+                future.result()  # raises the first failure in input order
+        return [embedding for future in futures for embedding in future.result()]
 
     def sanitize_input(self, texts: TEXT) -> Union[List[str], np.ndarray]:
         """

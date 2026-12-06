@@ -188,6 +188,38 @@ def test_failure_cancels_slices_that_have_not_started():
     assert len(calls) < 10
 
 
+def test_failure_stops_queued_slices_while_an_earlier_slice_is_still_running():
+    failed = threading.Event()
+
+    def embed(texts):
+        if texts[0] == "t0":
+            assert failed.wait(5)  # still running when the second slice fails
+            time.sleep(0.1)
+        elif texts[0] == "t1":
+            failed.set()
+            raise StatusError(400)
+
+    func, calls, _ = make_function(embed, batch_size=1, max_concurrency=2)
+    with pytest.raises(StatusError):
+        func.compute_source_embeddings_with_retry(
+            pa.array([f"t{i}" for i in range(20)])
+        )
+    assert [c[0] for c in calls] == ["t0", "t1"]
+
+
+def test_first_failure_in_input_order_is_raised():
+    def embed(texts):
+        raise StatusError(400 + int(texts[0][1:]))
+
+    func, _, _ = make_function(embed, batch_size=1, max_concurrency=1)
+    with pytest.raises(StatusError) as sequential:
+        func.compute_source_embeddings_with_retry(pa.array(["t1", "t2"]))
+    func, _, _ = make_function(embed, batch_size=1, max_concurrency=2)
+    with pytest.raises(StatusError) as concurrent:
+        func.compute_source_embeddings_with_retry(pa.array(["t1", "t2"]))
+    assert sequential.value.status_code == concurrent.value.status_code == 401
+
+
 def test_wrong_number_of_embeddings_is_an_error():
     class Short(TextEmbeddingFunction):
         def ndims(self):
