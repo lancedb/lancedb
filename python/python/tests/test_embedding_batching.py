@@ -9,7 +9,6 @@ from unittest.mock import MagicMock, patch
 
 import lancedb
 import numpy as np
-import pandas as pd
 import pyarrow as pa
 import pytest
 from lancedb.embeddings import utils
@@ -373,7 +372,7 @@ def test_add_embeds_in_slices_and_keeps_rows_aligned(tmp_path):
     db = lancedb.connect(tmp_path)
     table = db.create_table("docs", schema=Doc)
     table.add(
-        pd.DataFrame({"id": range(450), "text": [f"row-{i}" for i in range(450)]})
+        pa.table({"id": list(range(450)), "text": [f"row-{i}" for i in range(450)]})
     )
 
     assert sorted(BatchingRecorder.sizes) == [50, 100, 100, 100, 100]
