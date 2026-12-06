@@ -1311,6 +1311,15 @@ mod tests {
         fixed_size_list_of(struct_of(vec![("q", i32s(&[0]))])).data_type().clone(),
         "2.7"
     )]
+    // A non-nullable child takes the cast that restores nullability afterwards.
+    #[case::non_nullable_struct_field_in_list(
+        list_of(struct_of(vec![("q", f64s(&[2.7]))])),
+        DataType::new_list(
+            DataType::Struct(vec![Field::new("q", DataType::Int32, false)].into()),
+            true
+        ),
+        "2.7"
+    )]
     #[case::map_value(map_of(f64s(&[2.7])), map_of(i32s(&[0])).data_type().clone(), "2.7")]
     #[case::dictionary(dictionary_of(vec![0], f64s(&[2.7])), DataType::Int32, "2.7")]
     // A null row's child values are checked too, as Arrow's cast checks them for overflow.
