@@ -29,8 +29,10 @@ import threading
 import time
 import warnings
 from collections import deque
+from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
+from dataclasses import dataclass
 from multiprocessing import RawArray, get_all_start_methods, get_context
 from typing import Any, Callable, cast, Iterator, Literal, NamedTuple, Optional, Union
 from urllib.parse import urlsplit
@@ -68,6 +70,7 @@ _SIGMA_SPLIT_PRIME = 3000017
 
 DEFAULT_READ_BATCH_SIZE = 64
 DEFAULT_PREFETCH_BATCHES = 4
+DEFAULT_METRICS_HISTORY_SIZE = 1024
 # 8 blocks of the recommended block_size=512 give max_shuffle_distance 4,096,
 # which matched 1-phase validation loss in GPT-2 pretraining; S3 throughput
 # was flat across window sizes.
@@ -863,14 +866,178 @@ class _BlockSlice(NamedTuple):
     stop: int
 
 
+@dataclass(frozen=True, slots=True)
+class BatchLatencyObservation:
+    """Per-emission steady-state latency and queue-occupancy observation.
+
+    All durations are in milliseconds. Because Stage 1 (I/O fetch), Stage 2
+    (transform), and DataLoader prefetch run concurrently across threads and
+    worker processes, ``fetch_ms``, ``transform_ms``, ``queue_wait_ms``, and
+    ``consumer_wait_ms`` can overlap and their sum may exceed wall-clock step
+    time. Setup time (dataset construction / plan building) is excluded.
+    """
+
+    rank: int
+    worker_id: int
+    step: int
+    fetch_ms: float
+    transform_ms: float
+    queue_wait_ms: float
+    consumer_wait_ms: float
+    raw_queue_depth: int
+    prefetch_queue_depth: int
+    batch_size: int
+
+
+@dataclass(frozen=True, slots=True)
+class LatencyDistribution:
+    """Percentile summary (in milliseconds) for a single latency metric."""
+
+    count: int
+    mean_ms: float
+    p50_ms: float
+    p95_ms: float
+    p99_ms: float
+    max_ms: float
+
+
+@dataclass(frozen=True, slots=True)
+class StageLatencySummary:
+    """Latency distributions and peak queue depths for one scope."""
+
+    count: int
+    fetch_ms: LatencyDistribution
+    transform_ms: LatencyDistribution
+    queue_wait_ms: LatencyDistribution
+    consumer_wait_ms: LatencyDistribution
+    max_raw_queue_depth: int
+    max_prefetch_queue_depth: int
+
+
+@dataclass(frozen=True, slots=True)
+class LatencySummary:
+    """Post-warmup latency distributions overall, per worker, and per rank."""
+
+    count: int
+    warmup_skipped: int
+    overall: StageLatencySummary
+    by_worker: dict[int, StageLatencySummary]
+    by_rank: dict[int, StageLatencySummary]
+
+
+def _empty_distribution() -> LatencyDistribution:
+    return LatencyDistribution(
+        count=0,
+        mean_ms=0.0,
+        p50_ms=0.0,
+        p95_ms=0.0,
+        p99_ms=0.0,
+        max_ms=0.0,
+    )
+
+
+def _compute_distribution(values: list[float]) -> LatencyDistribution:
+    if not values:
+        return _empty_distribution()
+    arr = np.asarray(values, dtype=np.float64)
+    p50, p95, p99 = np.percentile(arr, [50.0, 95.0, 99.0])
+    return LatencyDistribution(
+        count=len(values),
+        mean_ms=float(np.mean(arr)),
+        p50_ms=float(p50),
+        p95_ms=float(p95),
+        p99_ms=float(p99),
+        max_ms=float(np.max(arr)),
+    )
+
+
+def _summarize_stage_group(
+    observations: list[BatchLatencyObservation],
+) -> StageLatencySummary:
+    if not observations:
+        empty = _empty_distribution()
+        return StageLatencySummary(
+            count=0,
+            fetch_ms=empty,
+            transform_ms=empty,
+            queue_wait_ms=empty,
+            consumer_wait_ms=empty,
+            max_raw_queue_depth=0,
+            max_prefetch_queue_depth=0,
+        )
+    return StageLatencySummary(
+        count=len(observations),
+        fetch_ms=_compute_distribution([o.fetch_ms for o in observations]),
+        transform_ms=_compute_distribution([o.transform_ms for o in observations]),
+        queue_wait_ms=_compute_distribution([o.queue_wait_ms for o in observations]),
+        consumer_wait_ms=_compute_distribution(
+            [o.consumer_wait_ms for o in observations]
+        ),
+        max_raw_queue_depth=max(o.raw_queue_depth for o in observations),
+        max_prefetch_queue_depth=max(o.prefetch_queue_depth for o in observations),
+    )
+
+
+def summarize_latency_observations(
+    observations: Iterable[BatchLatencyObservation],
+    *,
+    warmup: int = 0,
+) -> LatencySummary:
+    """Compute post-warmup p50/p95/p99 summaries overall, per worker, and per rank.
+
+    When observations from multiple ranks are supplied, ``warmup`` skips the
+    first ``warmup`` steady-state emissions (ordered by ``step``) on **each**
+    rank independently.
+    """
+    if isinstance(warmup, bool) or not isinstance(warmup, int) or warmup < 0:
+        raise ValueError(f"warmup must be a non-negative integer, got {warmup!r}")
+
+    by_rank_raw: dict[int, list[BatchLatencyObservation]] = {}
+    for obs in observations:
+        by_rank_raw.setdefault(obs.rank, []).append(obs)
+
+    kept: list[BatchLatencyObservation] = []
+    warmup_skipped = 0
+    by_rank_kept: dict[int, list[BatchLatencyObservation]] = {}
+    by_worker_kept: dict[int, list[BatchLatencyObservation]] = {}
+
+    for rank in sorted(by_rank_raw):
+        rank_obs = sorted(by_rank_raw[rank], key=lambda o: o.step)
+        steady = [o for o in rank_obs if o.step >= warmup]
+        warmup_skipped += len(rank_obs) - len(steady)
+        if steady:
+            by_rank_kept[rank] = steady
+            kept.extend(steady)
+            for obs in steady:
+                by_worker_kept.setdefault(obs.worker_id, []).append(obs)
+
+    return LatencySummary(
+        count=len(kept),
+        warmup_skipped=warmup_skipped,
+        overall=_summarize_stage_group(kept),
+        by_worker={
+            wid: _summarize_stage_group(by_worker_kept[wid])
+            for wid in sorted(by_worker_kept)
+        },
+        by_rank={
+            rank: _summarize_stage_group(by_rank_kept[rank])
+            for rank in sorted(by_rank_kept)
+        },
+    )
+
+
 class _WorkerSample(NamedTuple):
     data: Any
     dataset: "StreamingDataset"
+    # (worker_id, fetch_ms, transform_ms, queue_wait_ms, raw_q, prefetch_q)
+    metrics: Optional[tuple[int, float, float, float, int, int]] = None
 
 
 class _WorkerBatch(NamedTuple):
     data: Any
     state: dict
+    # (worker_id, fetch_ms, transform_ms, queue_wait_ms, raw_q, prefetch_q, batch_size)
+    metrics: Optional[tuple[int, float, float, float, int, int, int]] = None
 
 
 class _ConsumerIteratorLease(NamedTuple):
@@ -888,18 +1055,43 @@ class _CheckpointCollate:
         try:
             if isinstance(samples, list):
                 if not samples:
-                    return _WorkerBatch(self._collate_fn(samples), {})
+                    return _WorkerBatch(self._collate_fn(samples), {}, None)
                 worker_samples = samples
                 data = self._collate_fn([sample.data for sample in worker_samples])
                 dataset = worker_samples[-1].dataset
+                sample_metrics = [
+                    sample.metrics
+                    for sample in worker_samples
+                    if sample.metrics is not None
+                ]
+                if sample_metrics:
+                    last = sample_metrics[-1]
+                    batch_metrics: Optional[
+                        tuple[int, float, float, float, int, int, int]
+                    ] = (
+                        last[0],
+                        max(m[1] for m in sample_metrics),
+                        max(m[2] for m in sample_metrics),
+                        max(m[3] for m in sample_metrics),
+                        last[4],
+                        last[5],
+                        len(worker_samples),
+                    )
+                else:
+                    batch_metrics = None
             else:
                 data = self._collate_fn(samples.data)
                 dataset = samples.dataset
+                if samples.metrics is not None:
+                    m = samples.metrics
+                    batch_metrics = (m[0], m[1], m[2], m[3], m[4], m[5], 1)
+                else:
+                    batch_metrics = None
         except StopIteration as exc:
             raise RuntimeError(
                 "collate_fn raised StopIteration before returning a batch"
             ) from exc
-        return _WorkerBatch(data, dataset._checkpoint_snapshot())
+        return _WorkerBatch(data, dataset._checkpoint_snapshot(), batch_metrics)
 
 
 class _StreamingDatasetAdapter(IterableDataset):
@@ -911,7 +1103,7 @@ class _StreamingDatasetAdapter(IterableDataset):
 
     def __iter__(self):
         for sample in self.dataset._iter(consumer_checkpoint_transport=True):
-            yield _WorkerSample(sample, self.dataset)
+            yield _WorkerSample(sample, self.dataset, self.dataset._last_sample_metrics)
 
     def __getattr__(self, name):
         dataset = self.__dict__.get("dataset")
@@ -942,6 +1134,7 @@ class _ConsumerCommitIterator:
     def __next__(self):
         if self._terminal:
             raise StopIteration
+        t_wait_start = time.perf_counter()
         try:
             batch = next(self._iterator)
         except StopIteration:
@@ -953,6 +1146,7 @@ class _ConsumerCommitIterator:
                 f"a DataLoader batch failed before it was returned: {exc}"
             )
             raise
+        consumer_wait_ms = (time.perf_counter() - t_wait_start) * 1000.0
         try:
             if not isinstance(batch, _WorkerBatch):
                 raise RuntimeError(
@@ -961,12 +1155,32 @@ class _ConsumerCommitIterator:
             self._dataset._commit_worker_state(
                 batch.state, require_uniform=self._require_uniform
             )
-            return batch.data
         except BaseException as exc:
             self._dataset._invalidate_checkpoint(
                 f"a DataLoader batch failed before it was returned: {exc}"
             )
             raise
+        if batch.metrics is not None:
+            (
+                worker_id,
+                fetch_ms,
+                transform_ms,
+                queue_wait_ms,
+                raw_q,
+                prefetch_q,
+                batch_size,
+            ) = batch.metrics
+            self._dataset._record_latency_observation(
+                worker_id=worker_id,
+                fetch_ms=fetch_ms,
+                transform_ms=transform_ms,
+                queue_wait_ms=queue_wait_ms,
+                consumer_wait_ms=consumer_wait_ms,
+                raw_queue_depth=raw_q,
+                prefetch_queue_depth=prefetch_q,
+                batch_size=batch_size,
+            )
+        return batch.data
 
     def _release(self) -> None:
         if self.__dict__.get("_released", True):
@@ -1314,6 +1528,19 @@ class StreamingDataset(IterableDataset):
         application-level settings that ``StreamingDataset`` cannot derive
         itself, such as transform versions, duration boundaries, tail/padding
         policy, gradient accumulation steps, or strict worker/topology pinning.
+    metrics_history_size:
+        Maximum number of steady-state :class:`BatchLatencyObservation` records
+        retained in the parent process's bounded ring buffer (default ``1024``).
+        Set to ``0`` to disable retaining raw history (``metrics_callback``
+        still fires if configured).
+    metrics_callback:
+        Optional callable invoked in the consumer/parent process with each
+        :class:`BatchLatencyObservation` as batches are emitted.  Not pickled
+        into DataLoader worker processes, so closures and non-picklable sinks
+        work with ``StreamingDataLoader(..., num_workers > 0)``.  If the
+        callback raises, checkpointing is invalidated for this dataset
+        instance; recover by loading the last valid checkpoint into a fresh
+        dataset.
     """
 
     def __init__(
@@ -1352,6 +1579,8 @@ class StreamingDataset(IterableDataset):
         connection_factory: Optional[Callable[[str], Any]] = None,
         worker_info_override=None,
         policy_fingerprint: Optional[str] = None,
+        metrics_history_size: int = DEFAULT_METRICS_HISTORY_SIZE,
+        metrics_callback: Optional[Callable[[BatchLatencyObservation], None]] = None,
         # Deprecated; use io_queue_depth instead.
         prefetch_batches: Optional[int] = None,
     ):
@@ -1554,6 +1783,20 @@ class StreamingDataset(IterableDataset):
                 )
             if not policy_fingerprint:
                 raise ValueError("policy_fingerprint must be a non-empty string")
+        if (
+            isinstance(metrics_history_size, bool)
+            or not isinstance(metrics_history_size, int)
+            or metrics_history_size < 0
+        ):
+            raise ValueError(
+                "metrics_history_size must be a non-negative integer, "
+                f"got {metrics_history_size!r}"
+            )
+        if metrics_callback is not None and not callable(metrics_callback):
+            raise TypeError(
+                "metrics_callback must be callable or None, "
+                f"got {type(metrics_callback).__name__}"
+            )
 
         self._table = table
         self._num_splits = num_splits
@@ -1581,6 +1824,16 @@ class StreamingDataset(IterableDataset):
         self._connection_factory = connection_factory
         self._worker_info_override = worker_info_override
         self._policy_fingerprint = policy_fingerprint
+        self._metrics_history_size = metrics_history_size
+        self._metrics_callback = metrics_callback
+        self._latency_observations: deque[BatchLatencyObservation] = deque(
+            maxlen=metrics_history_size
+        )
+        self._latency_step: int = 0
+        self._worker_queue_depths: dict[int, tuple[int, int]] = {}
+        self._last_sample_metrics: Optional[
+            tuple[int, float, float, float, int, int]
+        ] = None
         self._table_id: str = getattr(table, "id", table.name)
         self._checkpoint_columns = _normalize_checkpoint_columns(self._columns)
         self._checkpoint_on_transform_error: str = (
@@ -2307,6 +2560,14 @@ class StreamingDataset(IterableDataset):
         my_splits = self._resolve_my_splits()
         if not my_splits:
             return
+        active_worker_info = (
+            self._worker_info_override
+            if self._worker_info_override is not None
+            else get_worker_info()
+        )
+        current_worker_id = (
+            active_worker_info.id if active_worker_info is not None else 0
+        )
 
         if self._block_size is None:
             # 1-phase: set identity transform on each Permutation so
@@ -2441,9 +2702,10 @@ class StreamingDataset(IterableDataset):
         def _io_call(perm, indices):
             t0 = time.perf_counter()
             batch = perm.__getitems__(indices)
+            fetch_dt = time.perf_counter() - t0
             self._bytes_loaded += batch.nbytes
-            self._fetch_time += time.perf_counter() - t0
-            return batch
+            self._fetch_time += fetch_dt
+            return batch, fetch_dt * 1000.0
 
         def _submit_io(i: int) -> None:
             remaining = split_sizes[i] - fetch_head[i]
@@ -2476,7 +2738,8 @@ class StreamingDataset(IterableDataset):
             """Move completed I/O futures into raw_batches non-blockingly."""
             while io_pending[i] and io_pending[i][0][1].done():
                 abs_start, fut = io_pending[i].popleft()
-                raw_batches[i].append((abs_start, fut.result()))
+                batch, fetch_ms = fut.result()
+                raw_batches[i].append((abs_start, batch, fetch_ms))
 
         # ── Stage 2 helpers ───────────────────────────────────────────────────
 
@@ -2550,12 +2813,14 @@ class StreamingDataset(IterableDataset):
             _check_row_count(rows, batch.num_rows)
             return [(abs_start + j, row) for j, row in enumerate(rows)]
 
-        def _tx_call_guarded(abs_start, batch):
+        def _tx_call_guarded(abs_start, batch, fetch_ms):
             try:
                 t0 = time.perf_counter()
                 result = _transform_batch(abs_start, batch)
-                self._transform_time += time.perf_counter() - t0
-                return result
+                tx_dt = time.perf_counter() - t0
+                self._transform_time += tx_dt
+                ready_ts = time.perf_counter()
+                return result, fetch_ms, tx_dt * 1000.0, ready_ts
             finally:
                 tx_semaphore.release()
 
@@ -2574,13 +2839,18 @@ class StreamingDataset(IterableDataset):
                         break
                 if not tx_semaphore.acquire(blocking=False):
                     break
-                abs_start, batch = raw_batches[i].popleft()
-                tx_pending[i].append(tx_pool.submit(_tx_call_guarded, abs_start, batch))
+                abs_start, batch, fetch_ms = raw_batches[i].popleft()
+                tx_pending[i].append(
+                    tx_pool.submit(_tx_call_guarded, abs_start, batch, fetch_ms)
+                )
 
         def _drain_tx(i: int) -> None:
             """Move completed transform futures into cooked non-blockingly."""
             while tx_pending[i] and tx_pending[i][0].done():
-                cooked[i].extend(tx_pending[i].popleft().result())
+                rows, fetch_ms, tx_ms, ready_ts = tx_pending[i].popleft().result()
+                cooked[i].extend(
+                    (abs_pos, row, fetch_ms, tx_ms, ready_ts) for abs_pos, row in rows
+                )
 
         # ── Combined advance ──────────────────────────────────────────────────
 
@@ -2597,34 +2867,45 @@ class StreamingDataset(IterableDataset):
             while not cooked[i]:
                 if tx_pending[i]:
                     # Wait for the oldest in-flight transform.
-                    cooked[i].extend(tx_pending[i].popleft().result())
+                    rows, fetch_ms, tx_ms, ready_ts = tx_pending[i].popleft().result()
+                    cooked[i].extend(
+                        (abs_pos, row, fetch_ms, tx_ms, ready_ts)
+                        for abs_pos, row in rows
+                    )
                     _advance(i)
                 elif raw_batches[i]:
                     # Acquire a transform slot (may block briefly if all
                     # transform_workers are busy with other splits).
                     tx_semaphore.acquire()
-                    abs_start, batch = raw_batches[i].popleft()
+                    abs_start, batch, fetch_ms = raw_batches[i].popleft()
                     tx_pending[i].append(
-                        tx_pool.submit(_tx_call_guarded, abs_start, batch)
+                        tx_pool.submit(_tx_call_guarded, abs_start, batch, fetch_ms)
                     )
                 elif io_pending[i]:
                     # Block on the oldest in-flight I/O fetch.
                     abs_start, fut = io_pending[i].popleft()
-                    raw_batches[i].append((abs_start, fut.result()))
+                    batch, fetch_ms = fut.result()
+                    raw_batches[i].append((abs_start, batch, fetch_ms))
                     _advance(i)
                 else:
                     break  # split exhausted
+
+        def _current_queue_depths() -> tuple[int, int]:
+            raw_q = sum(batch.num_rows for q in raw_batches for _, batch, _ in q)
+            cooked_q = sum(len(q) for q in cooked)
+            return raw_q, cooked_q
 
         def _update_stats(*, idle: bool = False) -> None:
             """Refresh pipeline statistics visible to the parent process."""
             ws = self._worker_stats
             ws[0] = sum(split_sizes[j] - fetch_head[j] for j in range(n))
-            ws[1] = (
-                0
-                if idle
-                else sum(batch.num_rows for q in raw_batches for _, batch in q)
-            )
-            ws[2] = 0 if idle else sum(len(q) for q in cooked)
+            if idle:
+                ws[1] = 0
+                ws[2] = 0
+            else:
+                raw_q, cooked_q = _current_queue_depths()
+                ws[1] = raw_q
+                ws[2] = cooked_q
             ws[3] = sum(local_consumed)
             ws[4] = self._bytes_loaded
             ws[5] = int(self._fetch_time * 1_000_000)
@@ -2647,20 +2928,31 @@ class StreamingDataset(IterableDataset):
         def _pack_buffer(i: int) -> dict[str, list[int]]:
             return pack_buffers.setdefault(my_splits[i], {"tokens": [], "starts": []})
 
-        def _fill_block(i: int) -> None:
+        def _fill_block(i: int) -> tuple[float, float, float]:
             """Fill split i's buffer to one block or exhaust the split."""
             buf = _pack_buffer(i)
+            max_fetch_ms = 0.0
+            max_tx_ms = 0.0
+            max_queue_wait_ms = 0.0
             while len(buf["tokens"]) < pack_len:
                 _ensure_cooked(i)
                 if not cooked[i]:
-                    return
+                    return max_fetch_ms, max_tx_ms, max_queue_wait_ms
                 buf["starts"].append(len(buf["tokens"]))
-                pos, tokens = cooked[i].popleft()
+                pos, tokens, fetch_ms, tx_ms, ready_ts = cooked[i].popleft()
+                q_wait_ms = max(0.0, (time.perf_counter() - ready_ts) * 1000.0)
+                if fetch_ms > max_fetch_ms:
+                    max_fetch_ms = fetch_ms
+                if tx_ms > max_tx_ms:
+                    max_tx_ms = tx_ms
+                if q_wait_ms > max_queue_wait_ms:
+                    max_queue_wait_ms = q_wait_ms
                 buf["tokens"].extend(tokens)
                 buf["tokens"].append(eos_id)
                 pack_consumed[my_splits[i]] = pos + 1
                 local_consumed[i] += 1
                 _advance(i)
+            return max_fetch_ms, max_tx_ms, max_queue_wait_ms
 
         def _emit_block(i: int) -> dict[str, Any]:
             buf = _pack_buffer(i)
@@ -2706,7 +2998,10 @@ class StreamingDataset(IterableDataset):
                         _fill_io(i)
 
                     def _yield_row(i: int):
-                        pos, row = cooked[i].popleft()
+                        pos, row, fetch_ms, tx_ms, ready_ts = cooked[i].popleft()
+                        queue_wait_ms = max(
+                            0.0, (time.perf_counter() - ready_ts) * 1000.0
+                        )
                         # Surface any completed prefetched failure before the
                         # current row becomes durable checkpoint progress.
                         _advance(i)
@@ -2717,7 +3012,38 @@ class StreamingDataset(IterableDataset):
                             initial_samples[i] + local_consumed[i]
                         )
                         self._resume_positions[split_idx] = pos_consumed[i]
-                        return row
+                        return row, fetch_ms, tx_ms, queue_wait_ms
+
+                    def _emit_sample_metrics(
+                        fetch_ms: float,
+                        tx_ms: float,
+                        queue_wait_ms: float,
+                        t_consumer_start: float,
+                    ) -> None:
+                        raw_q, cooked_q = _current_queue_depths()
+                        if consumer_checkpoint_transport:
+                            self._last_sample_metrics = (
+                                current_worker_id,
+                                fetch_ms,
+                                tx_ms,
+                                queue_wait_ms,
+                                raw_q,
+                                cooked_q,
+                            )
+                        else:
+                            consumer_wait_ms = max(
+                                0.0, (time.perf_counter() - t_consumer_start) * 1000.0
+                            )
+                            self._record_latency_observation(
+                                worker_id=current_worker_id,
+                                fetch_ms=fetch_ms,
+                                transform_ms=tx_ms,
+                                queue_wait_ms=queue_wait_ms,
+                                consumer_wait_ms=consumer_wait_ms,
+                                raw_queue_depth=raw_q,
+                                prefetch_queue_depth=cooked_q,
+                                batch_size=1,
+                            )
 
                     def _update_progress_stats() -> None:
                         if not real_worker:
@@ -2725,6 +3051,8 @@ class StreamingDataset(IterableDataset):
                                 initial_samples[j] + local_consumed[j] for j in range(n)
                             )
                         _update_stats()
+
+                    t_consumer_start = time.perf_counter()
 
                     if self._pack_sequences is not None:
                         first_count = pack_blocks_emitted[my_splits[0]]
@@ -2742,8 +3070,7 @@ class StreamingDataset(IterableDataset):
                         while pack_blocks_emitted[my_splits[0]] < blocks_per_split:
                             # Each logical split gets one block per cycle. Exhausted
                             # splits are padded through the fixed global budget.
-                            for i in range(n):
-                                _fill_block(i)
+                            block_timings = [_fill_block(i) for i in range(n)]
 
                             for i in range(n):
                                 tokens = _pack_buffer(i)["tokens"]
@@ -2757,7 +3084,12 @@ class StreamingDataset(IterableDataset):
                                 _commit_pack_state()
                                 if i == n - 1:
                                     _update_stats()
+                                b_fetch, b_tx, b_qwait = block_timings[i]
+                                _emit_sample_metrics(
+                                    b_fetch, b_tx, b_qwait, t_consumer_start
+                                )
                                 yield block
+                                t_consumer_start = time.perf_counter()
                         return
 
                     # A checkpoint taken between round-robin split turns has
@@ -2777,11 +3109,15 @@ class StreamingDataset(IterableDataset):
                             _ensure_cooked(i)
                             if not cooked[i]:
                                 return
-                            row = _yield_row(i)
+                            row, fetch_ms, tx_ms, queue_wait_ms = _yield_row(i)
                             if consumed + 1 < catch_up_to:
                                 heapq.heappush(pending, (consumed + 1, my_splits[i], i))
                             _update_progress_stats()
+                            _emit_sample_metrics(
+                                fetch_ms, tx_ms, queue_wait_ms, t_consumer_start
+                            )
                             yield row
+                            t_consumer_start = time.perf_counter()
 
                     while True:
                         # A cycle only runs if every split can still produce a
@@ -2803,7 +3139,7 @@ class StreamingDataset(IterableDataset):
                             break
 
                         for i in range(n):
-                            row = _yield_row(i)
+                            row, fetch_ms, tx_ms, queue_wait_ms = _yield_row(i)
 
                             # After the last split in each cycle: update the
                             # global offset and refresh the shared-memory stats
@@ -2812,7 +3148,11 @@ class StreamingDataset(IterableDataset):
                             if i == n - 1:
                                 _update_progress_stats()
 
+                            _emit_sample_metrics(
+                                fetch_ms, tx_ms, queue_wait_ms, t_consumer_start
+                            )
                             yield row
+                            t_consumer_start = time.perf_counter()
                 finally:
                     # Final stats flush: the per-cycle write above never runs
                     # when iteration ends mid-cycle (e.g. a split whose rows
@@ -2879,7 +3219,9 @@ class StreamingDataset(IterableDataset):
         batches.  Returns 0 when not iterating.
         """
         if self._raw_batches_ref is not None:
-            return sum(batch.num_rows for q in self._raw_batches_ref for _, batch in q)
+            return sum(
+                batch.num_rows for q in self._raw_batches_ref for _, batch, _ in q
+            )
         return int(self._worker_stats[1])
 
     @property
@@ -2921,6 +3263,89 @@ class StreamingDataset(IterableDataset):
         if self._raw_batches_ref is not None:
             return self._rows_skipped
         return int(self._worker_stats[7])
+
+    def _record_latency_observation(
+        self,
+        *,
+        worker_id: int,
+        fetch_ms: float,
+        transform_ms: float,
+        queue_wait_ms: float,
+        consumer_wait_ms: float,
+        raw_queue_depth: int,
+        prefetch_queue_depth: int,
+        batch_size: int,
+    ) -> None:
+        obs = BatchLatencyObservation(
+            rank=self._rank,
+            worker_id=worker_id,
+            step=self._latency_step,
+            fetch_ms=fetch_ms,
+            transform_ms=transform_ms,
+            queue_wait_ms=queue_wait_ms,
+            consumer_wait_ms=consumer_wait_ms,
+            raw_queue_depth=raw_queue_depth,
+            prefetch_queue_depth=prefetch_queue_depth,
+            batch_size=batch_size,
+        )
+        self._latency_step += 1
+        self._worker_queue_depths[worker_id] = (raw_queue_depth, prefetch_queue_depth)
+        if self._metrics_history_size > 0:
+            self._latency_observations.append(obs)
+        if self._metrics_callback is not None:
+            try:
+                self._metrics_callback(obs)
+            except StopIteration as exc:
+                err = RuntimeError(
+                    "metrics_callback raised StopIteration before batch delivery"
+                )
+                self._invalidate_checkpoint(str(err))
+                raise err from exc
+            except BaseException as exc:
+                self._invalidate_checkpoint(
+                    f"metrics_callback failed before batch delivery: {exc}"
+                )
+                raise
+
+    @property
+    def latency_observations(self) -> tuple[BatchLatencyObservation, ...]:
+        """Bounded snapshot of steady-state per-emission latency observations.
+
+        Retains up to ``metrics_history_size`` most recent observations in the
+        parent process (including observations piggybacked from DataLoader
+        workers when iterating through :class:`StreamingDataLoader`).
+        """
+        return tuple(self._latency_observations)
+
+    @property
+    def worker_queue_depths(self) -> dict[int, dict[str, int]]:
+        """Latest reported raw and prefetch queue depths keyed by worker ID.
+
+        Unlike :attr:`raw_queue_depth` and :attr:`prefetch_queue_depth` (which
+        share one aggregate slot across workers), this reports each worker's
+        most recently observed queue occupancy independently.
+        """
+        return {
+            wid: {
+                "raw_queue_depth": raw_q,
+                "prefetch_queue_depth": cooked_q,
+            }
+            for wid, (raw_q, cooked_q) in sorted(self._worker_queue_depths.items())
+        }
+
+    def latency_summary(self, *, warmup: int = 0) -> LatencySummary:
+        """Compute post-warmup p50/p95/p99 latency summaries for this dataset.
+
+        Skips the first ``warmup`` steady-state emissions before computing
+        per-stage distributions overall, per worker, and for this rank.
+        """
+        return summarize_latency_observations(self._latency_observations, warmup=warmup)
+
+    def reset_latency_metrics(self) -> None:
+        """Clear retained observations, step counter, and worker queue depths."""
+        self._latency_observations.clear()
+        self._latency_step = 0
+        self._worker_queue_depths.clear()
 
     @property
     def rows_filled(self) -> int:
@@ -2999,6 +3424,12 @@ class StreamingDataset(IterableDataset):
         ):
             state[key] = None
         state["_consumer_iterator_lock"] = None
+        # Parent-only observability state: drop callback and retained history so
+        # worker pickles stay tiny and non-picklable callbacks work with spawn.
+        state["_metrics_callback"] = None
+        state["_latency_observations"] = None
+        state["_worker_queue_depths"] = {}
+        state["_last_sample_metrics"] = None
         # Rebuilt in __setstate__.  Spawn/forkserver workers receive this
         # pickle through a pipe; once it outgrows the 64 KiB pipe buffer,
         # each Popen blocks until its child has imported torch and read it,
@@ -3033,6 +3464,15 @@ class StreamingDataset(IterableDataset):
         self._plan_base_version = getattr(self, "_plan_base_version", None)
         self._plan_base_branch = getattr(self, "_plan_base_branch", None)
         self._consumer_iterator_lock = threading.Lock()
+        self._metrics_callback = getattr(self, "_metrics_callback", None)
+        self._metrics_history_size = getattr(
+            self, "_metrics_history_size", DEFAULT_METRICS_HISTORY_SIZE
+        )
+        if getattr(self, "_latency_observations", None) is None:
+            self._latency_observations = deque(maxlen=self._metrics_history_size)
+        self._latency_step = getattr(self, "_latency_step", 0)
+        self._worker_queue_depths = getattr(self, "_worker_queue_depths", {})
+        self._last_sample_metrics = None
         if "_block_perm" in state:
             self._block_perm = self._shuffled_block_order()
         base_is_memory = False

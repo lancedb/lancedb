@@ -144,10 +144,6 @@ impl ResultFormatter {
         batches: &[RecordBatch],
         writer: &mut W,
     ) -> Result<()> {
-        if batches.is_empty() {
-            return Ok(());
-        }
-
         match self.output_format {
             OutputFormat::Table => self.format_batches_as_table(batches, writer),
             OutputFormat::Csv => self.format_batches_as_csv(batches, writer),
@@ -162,14 +158,18 @@ impl ResultFormatter {
         batches: &[RecordBatch],
         writer: &mut W,
     ) -> Result<()> {
-        let schema = batches[0].schema();
+        let Some(first) = batches.first() else {
+            writeln!(writer, "(0 rows)")?;
+            return Ok(());
+        };
+        let schema = first.schema();
         let column_names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
 
         // Check if this is an EXPLAIN query (has plan_type and plan columns)
         let is_explain =
             column_names.len() == 2 && column_names[0] == "plan_type" && column_names[1] == "plan";
 
-        if is_explain {
+        if is_explain && batches.iter().any(|batch| batch.num_rows() > 0) {
             return self.format_explain_results(batches, writer);
         }
 
@@ -190,7 +190,9 @@ impl ResultFormatter {
             }
         }
 
-        TableWriter::print_table(writer, &column_names, &rows, self.terminal_width)?;
+        if !column_names.is_empty() || !rows.is_empty() {
+            TableWriter::print_table(writer, &column_names, &rows, self.terminal_width)?;
+        }
         writeln!(
             writer,
             "({} row{})",
@@ -293,7 +295,13 @@ impl ResultFormatter {
         batches: &[RecordBatch],
         writer: &mut W,
     ) -> Result<()> {
-        let schema = batches[0].schema();
+        let Some(first) = batches.first() else {
+            return Ok(());
+        };
+        let schema = first.schema();
+        if schema.fields().is_empty() && batches.iter().all(|batch| batch.num_rows() == 0) {
+            return Ok(());
+        }
 
         for (index, field) in schema.fields().iter().enumerate() {
             if index > 0 {
@@ -375,10 +383,6 @@ impl ResultFormatter {
         batches: &[RecordBatch],
         writer: &mut W,
     ) -> Result<()> {
-        if batches.is_empty() {
-            writeln!(writer, "[]")?;
-            return Ok(());
-        }
         // Arrow's bytes go out as written. Re-reading them through
         // `serde_json::Value` to pretty-print would round every decimal the
         // writer emitted exactly.
@@ -401,7 +405,7 @@ impl ResultFormatter {
         batches: &[RecordBatch],
         writer: &mut W,
     ) -> Result<()> {
-        if batches.is_empty() {
+        if batches.iter().all(|batch| batch.num_rows() == 0) {
             return Ok(());
         }
         let mut json = Vec::new();
@@ -970,6 +974,9 @@ pub fn mark_no_truncate(result: SqlResult, columns: &[&str]) -> SqlResult {
 
 /// Rebuild `batch` with the named fields marked, leaving its data untouched.
 fn mark_batch_columns(batch: RecordBatch, columns: &[&str]) -> RecordBatch {
+    if batch.num_columns() == 0 {
+        return batch;
+    }
     let schema = batch.schema();
     let fields: Vec<Field> = schema
         .fields()
@@ -2078,6 +2085,69 @@ mod tests {
             )),
             "FLOAT[128]"
         );
+    }
+
+    #[test]
+    fn test_empty_query_without_fields() {
+        let no_fields = RecordBatch::new_empty(Arc::new(Schema::empty()));
+        let cases: [&[RecordBatch]; 2] = [&[], std::slice::from_ref(&no_fields)];
+        for batches in cases {
+            for (format, expected) in [
+                (OutputFormat::Table, "(0 rows)\n"),
+                (OutputFormat::Csv, ""),
+                (OutputFormat::Json, "[]\n"),
+                (OutputFormat::Ndjson, ""),
+            ] {
+                let mut output = Vec::new();
+                ResultFormatter::new(format)
+                    .format_record_batches(batches, &mut output)
+                    .unwrap();
+                assert_eq!(output, expected.as_bytes(), "{format:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_empty_query_displays_headers_on_a_narrow_terminal() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("plan_type", DataType::Utf8, false),
+            Field::new("plan", DataType::Utf8, false),
+        ]));
+        let result = QueryResult::SqlResult(SqlResult::Query(vec![RecordBatch::new_empty(schema)]));
+        let output = ResultFormatter::new(OutputFormat::Table)
+            .with_terminal_width(8)
+            .format(&result)
+            .unwrap();
+        assert_eq!(output, " plan_type | plan\n-----------+------\n(0 rows)\n");
+    }
+
+    #[test]
+    fn test_empty_query_propagates_writer_errors_when_writing_output() {
+        struct ClosedWriter;
+
+        impl Write for ClosedWriter {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let batches = [create_test_batch().slice(0, 0)];
+        for format in [OutputFormat::Table, OutputFormat::Csv, OutputFormat::Json] {
+            let error = ResultFormatter::new(format)
+                .format_record_batches(&batches, &mut ClosedWriter)
+                .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::BrokenPipe
+            );
+        }
+        ResultFormatter::new(OutputFormat::Ndjson)
+            .format_record_batches(&batches, &mut ClosedWriter)
+            .unwrap();
     }
 
     #[test]
