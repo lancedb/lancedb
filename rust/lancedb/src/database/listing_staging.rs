@@ -76,8 +76,24 @@ pub mod test_hooks {
     static BEFORE_REPLAY_COMMIT_HOOKS: HookMap = LazyLock::new(|| Mutex::new(HashMap::new()));
     static AFTER_REPLAY_COMMIT_ENTERED_HOOKS: HookMap =
         LazyLock::new(|| Mutex::new(HashMap::new()));
+    static BEFORE_ATOMIC_V1_COMMIT_HOOKS: LazyLock<
+        Mutex<HashMap<std::path::PathBuf, StagePauseHook>>,
+    > = LazyLock::new(|| Mutex::new(HashMap::new()));
     static WORKER_DONE_NOTIFIES: LazyLock<Mutex<HashMap<String, std::sync::Arc<Notify>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    pub struct PathHookGuard {
+        target_dir: std::path::PathBuf,
+    }
+
+    impl Drop for PathHookGuard {
+        fn drop(&mut self) {
+            BEFORE_ATOMIC_V1_COMMIT_HOOKS
+                .lock()
+                .unwrap()
+                .remove(&self.target_dir);
+        }
+    }
 
     pub struct HookGuard {
         slot: &'static HookMap,
@@ -146,6 +162,19 @@ pub mod test_hooks {
         }
     }
 
+    pub fn arm_before_atomic_v1_commit(
+        target_dir: &std::path::Path,
+        hook: StagePauseHook,
+    ) -> PathHookGuard {
+        BEFORE_ATOMIC_V1_COMMIT_HOOKS
+            .lock()
+            .unwrap()
+            .insert(target_dir.to_path_buf(), hook);
+        PathHookGuard {
+            target_dir: target_dir.to_path_buf(),
+        }
+    }
+
     pub(super) async fn pause_before_rename(table_name: &str) {
         let hook = BEFORE_RENAME_HOOKS.lock().unwrap().remove(table_name);
         if let Some(hook) = hook {
@@ -170,6 +199,17 @@ pub mod test_hooks {
             .lock()
             .unwrap()
             .remove(table_name);
+        if let Some(hook) = hook {
+            hook.entered.notify_waiters();
+            hook.release.notified().await;
+        }
+    }
+
+    pub(super) async fn pause_before_atomic_v1_commit(target_dir: &std::path::Path) {
+        let hook = BEFORE_ATOMIC_V1_COMMIT_HOOKS
+            .lock()
+            .unwrap()
+            .remove(target_dir);
         if let Some(hook) = hook {
             hook.entered.notify_waiters();
             hook.release.notified().await;
@@ -565,6 +605,453 @@ fn wrap_stream_with_cancel(
 /// gigabytes in a single `LargeBinaryBuilder`.
 const MAX_BLOB_V2_REPLAY_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
+/// Atomically publishes initial version 1 by staging the single manifest inside
+/// a hidden temporary directory within `final_dir` and renaming it onto
+/// `<final_dir>/_versions`.
+///
+/// Because POSIX/Windows `rename(dir, non_empty_dir)` atomically fails with
+/// `ENOTEMPTY`/`EEXIST` regardless of whether a concurrent winner wrote a V1
+/// (`1.manifest`) or V2 (`18446744073709551614.manifest`) filename, two writers
+/// with different manifest naming schemes can NEVER produce a mixed `_versions`
+/// directory regardless of publish order.
+#[allow(clippy::too_many_arguments)]
+async fn commit_initial_version_atomic_versions(
+    final_dir: &Path,
+    extra_created_parents: &[PathBuf],
+    extra_first_existing: Option<&Path>,
+    local_fsync: bool,
+    manifest: &mut Manifest,
+    indices: Option<Vec<IndexMetadata>>,
+    base_path: &ObjectPath,
+    object_store: &ObjectStore,
+    manifest_writer: ManifestWriter,
+    naming_scheme: ManifestNamingScheme,
+    transaction: Option<Transaction>,
+) -> std::result::Result<ManifestLocation, CommitError> {
+    let path = naming_scheme.manifest_path(base_path, manifest.version);
+    let manifest_filename = path
+        .filename()
+        .ok_or_else(|| {
+            CommitError::OtherError(lance::Error::io(format!(
+                "Invalid manifest path without filename: {path}"
+            )))
+        })?
+        .to_string();
+
+    let memory_store = ObjectStore::memory();
+    let dummy_path = ObjectPath::from("dummy");
+    manifest_writer(&memory_store, manifest, indices, &dummy_path, transaction).await?;
+    let manifest_bytes = memory_store.read_one_all(&dummy_path).await?;
+    let size = manifest_bytes.len() as u64;
+
+    let final_dir = final_dir.to_path_buf();
+    let final_versions_dir = final_dir.join("_versions");
+    let extra_created = extra_created_parents.to_vec();
+    let extra_first = extra_first_existing.map(Path::to_path_buf);
+    let base_path_str = base_path.to_string();
+
+    tokio::task::spawn_blocking(move || -> std::result::Result<(), CommitError> {
+        let created_chain = ensure_dir_all_tracking_ancestors(&final_dir)
+            .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?;
+
+        let temp_ver = tempfile::Builder::new()
+            .prefix(".lancedb_ver_")
+            .tempdir_in(&final_dir)
+            .map_err(|e| {
+                cleanup_empty_created_parents(&created_chain.created_dirs);
+                CommitError::OtherError(lance::Error::io(e.to_string()))
+            })?;
+        let staged_manifest = temp_ver.path().join(&manifest_filename);
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&staged_manifest)
+                .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?;
+            f.write_all(&manifest_bytes)
+                .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?;
+            if local_fsync {
+                f.sync_all()
+                    .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?;
+            }
+        }
+        #[cfg(unix)]
+        if local_fsync {
+            std::fs::File::open(temp_ver.path())
+                .and_then(|d| d.sync_all())
+                .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?;
+        }
+
+        // On Windows, `std::fs::rename` fails if the destination directory exists even
+        // when empty; `remove_dir` atomically removes ONLY an empty `_versions` dir.
+        #[cfg(windows)]
+        if final_versions_dir.is_dir() {
+            let _ = std::fs::remove_dir(&final_versions_dir);
+        }
+
+        match std::fs::rename(temp_ver.path(), &final_versions_dir) {
+            Ok(()) => {
+                let _ = temp_ver.keep();
+                #[cfg(unix)]
+                if local_fsync {
+                    let mut all_created = created_chain.created_dirs;
+                    all_created.extend(extra_created);
+                    let first_existing = extra_first
+                        .as_deref()
+                        .or(created_chain.first_existing.as_deref());
+                    let sync_dirs = dirs_to_fsync_chain(&final_dir, &all_created, first_existing);
+                    fsync_dir_chain(&sync_dirs)
+                        .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?;
+                }
+                Ok(())
+            }
+            Err(rename_err) => {
+                drop(temp_ver);
+                cleanup_empty_created_parents(&created_chain.created_dirs);
+                if final_versions_dir.try_exists().unwrap_or(false) {
+                    Err(CommitError::OtherError(
+                        lance::Error::dataset_already_exists(base_path_str),
+                    ))
+                } else {
+                    Err(CommitError::OtherError(lance::Error::io(format!(
+                        "Failed to publish initial _versions directory '{}': {}",
+                        final_versions_dir.display(),
+                        rename_err
+                    ))))
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))??;
+
+    write_version_hint(object_store, base_path, manifest.version).await;
+    let published = object_store
+        .inner
+        .head(&path)
+        .await
+        .map_err(|e| CommitError::OtherError(e.into()))?;
+    Ok(ManifestLocation {
+        version: manifest.version,
+        path,
+        size: Some(size),
+        naming_scheme,
+        e_tag: published.e_tag,
+        identity: None,
+        last_modified: None,
+    })
+}
+
+/// Commit handler wrapper for plain-local `WriteMode::Create` operations.
+///
+/// For `manifest.version == 1`, publishes `_versions` atomically via directory
+/// `rename` so concurrent local writers using different manifest naming schemes
+/// (V1 `1.manifest` vs V2 `18446744073709551614.manifest`) can never both
+/// succeed and produce a mixed `_versions` directory in either publish order.
+/// For `manifest.version > 1`, delegates directly to `self.inner` so subsequent
+/// `add()` / `overwrite()` commits on the returned `NativeTable` behave identically.
+#[derive(Debug)]
+struct AtomicInitialVersionCommitHandler {
+    inner: Arc<dyn CommitHandler>,
+    final_dir: PathBuf,
+    local_fsync: bool,
+}
+
+impl AtomicInitialVersionCommitHandler {
+    async fn check_no_existing_manifest(
+        &self,
+        base_path: &ObjectPath,
+        object_store: &ObjectStore,
+    ) -> std::result::Result<(), CommitError> {
+        let mut manifests = self
+            .inner
+            .list_manifest_locations(base_path, object_store, false);
+        if let Some(existing) = manifests.next().await {
+            match existing {
+                Ok(_) => {
+                    return Err(CommitError::OtherError(
+                        lance::Error::dataset_already_exists(base_path.to_string()),
+                    ));
+                }
+                Err(e) if !e.is_not_found() => return Err(CommitError::OtherError(e)),
+                Err(_) => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl CommitHandler for AtomicInitialVersionCommitHandler {
+    fn is_version_not_found_definitive(&self) -> bool {
+        self.inner.is_version_not_found_definitive()
+    }
+
+    fn propagate_commit_error_after_success(&self) -> bool {
+        self.inner.propagate_commit_error_after_success()
+    }
+
+    async fn resolve_latest_location(
+        &self,
+        base_path: &ObjectPath,
+        object_store: &ObjectStore,
+    ) -> lance_core::Result<ManifestLocation> {
+        self.inner
+            .resolve_latest_location(base_path, object_store)
+            .await
+    }
+
+    async fn resolve_version_location(
+        &self,
+        base_path: &ObjectPath,
+        version: u64,
+        object_store: &dyn OSObjectStore,
+    ) -> lance_core::Result<ManifestLocation> {
+        self.inner
+            .resolve_version_location(base_path, version, object_store)
+            .await
+    }
+
+    async fn version_exists(
+        &self,
+        base_path: &ObjectPath,
+        version: u64,
+        object_store: &dyn OSObjectStore,
+        naming_scheme: ManifestNamingScheme,
+    ) -> lance_core::Result<bool> {
+        self.inner
+            .version_exists(base_path, version, object_store, naming_scheme)
+            .await
+    }
+
+    async fn is_manifest_path_authoritative(
+        &self,
+        base_path: &ObjectPath,
+        version: u64,
+        path: &ObjectPath,
+        object_store: &dyn OSObjectStore,
+    ) -> lance_core::Result<bool> {
+        self.inner
+            .is_manifest_path_authoritative(base_path, version, path, object_store)
+            .await
+    }
+
+    fn list_detached_manifest_locations<'a>(
+        &self,
+        base_path: &ObjectPath,
+        object_store: &'a ObjectStore,
+    ) -> BoxStream<'a, lance_core::Result<ManifestLocation>> {
+        self.inner
+            .list_detached_manifest_locations(base_path, object_store)
+    }
+
+    fn list_manifest_locations<'a>(
+        &self,
+        base_path: &ObjectPath,
+        object_store: &'a ObjectStore,
+        sorted_descending: bool,
+    ) -> BoxStream<'a, lance_core::Result<ManifestLocation>> {
+        self.inner
+            .list_manifest_locations(base_path, object_store, sorted_descending)
+    }
+
+    fn list_manifest_locations_since<'a>(
+        &self,
+        base_path: &ObjectPath,
+        object_store: &'a ObjectStore,
+        since_version: u64,
+    ) -> BoxStream<'a, lance_core::Result<ManifestLocation>> {
+        self.inner
+            .list_manifest_locations_since(base_path, object_store, since_version)
+    }
+
+    async fn commit(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &ObjectPath,
+        object_store: &ObjectStore,
+        manifest_writer: ManifestWriter,
+        naming_scheme: ManifestNamingScheme,
+        transaction: Option<Transaction>,
+    ) -> std::result::Result<ManifestLocation, CommitError> {
+        if manifest.version == 1 {
+            #[cfg(test)]
+            test_hooks::pause_before_atomic_v1_commit(&self.final_dir).await;
+
+            self.check_no_existing_manifest(base_path, object_store)
+                .await?;
+            return commit_initial_version_atomic_versions(
+                &self.final_dir,
+                &[],
+                None,
+                self.local_fsync,
+                manifest,
+                indices,
+                base_path,
+                object_store,
+                manifest_writer,
+                naming_scheme,
+                transaction,
+            )
+            .await;
+        }
+        self.inner
+            .commit(
+                manifest,
+                indices,
+                base_path,
+                object_store,
+                manifest_writer,
+                naming_scheme,
+                transaction,
+            )
+            .await
+    }
+
+    async fn commit_with_transaction_id(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &ObjectPath,
+        object_store: &ObjectStore,
+        manifest_writer: ManifestWriter,
+        naming_scheme: ManifestNamingScheme,
+        transaction: Option<Transaction>,
+        transaction_uuid: &str,
+        read_version: u64,
+    ) -> std::result::Result<ManifestLocation, CommitError> {
+        if manifest.version == 1 {
+            #[cfg(test)]
+            test_hooks::pause_before_atomic_v1_commit(&self.final_dir).await;
+
+            self.check_no_existing_manifest(base_path, object_store)
+                .await?;
+            return commit_initial_version_atomic_versions(
+                &self.final_dir,
+                &[],
+                None,
+                self.local_fsync,
+                manifest,
+                indices,
+                base_path,
+                object_store,
+                manifest_writer,
+                naming_scheme,
+                transaction,
+            )
+            .await;
+        }
+        self.inner
+            .commit_with_transaction_id(
+                manifest,
+                indices,
+                base_path,
+                object_store,
+                manifest_writer,
+                naming_scheme,
+                transaction,
+                transaction_uuid,
+                read_version,
+            )
+            .await
+    }
+
+    fn supports_predecessor_condition(&self) -> bool {
+        self.inner.supports_predecessor_condition()
+    }
+
+    async fn resolve_latest_identity(
+        &self,
+        base_path: &ObjectPath,
+        object_store: &ObjectStore,
+    ) -> lance_core::Result<Option<PredecessorIdentity>> {
+        self.inner
+            .resolve_latest_identity(base_path, object_store)
+            .await
+    }
+
+    async fn resolve_identity(
+        &self,
+        base_path: &ObjectPath,
+        object_store: &ObjectStore,
+        version: u64,
+    ) -> lance_core::Result<Option<PredecessorIdentity>> {
+        self.inner
+            .resolve_identity(base_path, object_store, version)
+            .await
+    }
+
+    async fn forget_version(
+        &self,
+        base_path: &ObjectPath,
+        version: u64,
+        identity: &str,
+    ) -> lance_core::Result<()> {
+        self.inner
+            .forget_version(base_path, version, identity)
+            .await
+    }
+
+    async fn delete(&self, base_path: &ObjectPath) -> lance_core::Result<()> {
+        self.inner.delete(base_path).await
+    }
+}
+
+/// Attaches [`AtomicInitialVersionCommitHandler`] to `params` when `uri` is a
+/// plain local path using `WriteMode::Create` with no custom commit handler,
+/// object store wrapper, or multi-base params.
+pub async fn maybe_attach_atomic_initial_version_commit_handler(
+    uri: &str,
+    params: &mut WriteParams,
+) -> Result<()> {
+    if !matches!(params.mode, WriteMode::Create) || params.commit_handler.is_some() {
+        return Ok(());
+    }
+    #[allow(deprecated)]
+    if params
+        .store_params
+        .as_ref()
+        .is_some_and(|p| p.object_store.is_some() || p.object_store_wrapper.is_some())
+    {
+        return Ok(());
+    }
+    if params.initial_bases.is_some()
+        || params.target_bases.is_some()
+        || params.target_base_names_or_paths.is_some()
+        || params.target_all_bases.unwrap_or(false)
+    {
+        return Ok(());
+    }
+    let Some((_, raw_final_dir)) = parse_plain_local_uri(uri) else {
+        return Ok(());
+    };
+    let final_dir = if raw_final_dir.is_relative() {
+        let cwd = std::env::current_dir().map_err(|e| Error::Other {
+            message: format!(
+                "Failed to resolve current working directory for '{}': {}",
+                raw_final_dir.display(),
+                e
+            ),
+            source: Some(e.into()),
+        })?;
+        cwd.join(raw_final_dir)
+    } else {
+        raw_final_dir
+    };
+    if final_dir.file_name().is_none()
+        || final_dir.parent().is_none_or(|p| p.as_os_str().is_empty())
+    {
+        return Ok(());
+    }
+    let local_fsync = parse_local_fsync(params)?;
+    let inner = commit_handler_from_url(uri, &params.store_params).await?;
+    params.commit_handler = Some(Arc::new(AtomicInitialVersionCommitHandler {
+        inner,
+        final_dir,
+        local_fsync,
+    }));
+    Ok(())
+}
+
 /// Commit handler wrapper used exclusively during conflict replay onto
 /// `final_table_uri`.
 ///
@@ -579,7 +1066,8 @@ struct ReplayCommitHandler {
     inner: Arc<dyn CommitHandler>,
     create_only: bool,
     final_dir: PathBuf,
-    parent_dir: PathBuf,
+    created_parents: Vec<PathBuf>,
+    first_existing_parent: Option<PathBuf>,
     local_fsync: bool,
     gate: Arc<PublishGate>,
     #[cfg(test)]
@@ -630,14 +1118,6 @@ impl ReplayCommitHandler {
         Ok(())
     }
 
-    /// Atomically publishes initial version 1 by staging the single manifest inside
-    /// a hidden sibling directory and renaming it onto `<final_dir>/_versions`.
-    ///
-    /// Because POSIX/Windows `rename(dir, non_empty_dir)` atomically fails with
-    /// `ENOTEMPTY`/`EEXIST` regardless of whether a concurrent winner wrote a V1
-    /// (`1.manifest`) or V2 (`18446744073709551614.manifest`) filename, two writers
-    /// with different manifest naming schemes can NEVER produce a mixed `_versions`
-    /// directory.
     #[allow(clippy::too_many_arguments)]
     async fn commit_create_only_atomic_versions(
         &self,
@@ -649,105 +1129,20 @@ impl ReplayCommitHandler {
         naming_scheme: ManifestNamingScheme,
         transaction: Option<Transaction>,
     ) -> std::result::Result<ManifestLocation, CommitError> {
-        let path = naming_scheme.manifest_path(base_path, manifest.version);
-        let manifest_filename = path
-            .filename()
-            .ok_or_else(|| {
-                CommitError::OtherError(lance::Error::io(format!(
-                    "Invalid manifest path without filename: {path}"
-                )))
-            })?
-            .to_string();
-
-        let memory_store = ObjectStore::memory();
-        let dummy_path = ObjectPath::from("dummy");
-        manifest_writer(&memory_store, manifest, indices, &dummy_path, transaction).await?;
-        let manifest_bytes = memory_store.read_one_all(&dummy_path).await?;
-        let size = manifest_bytes.len() as u64;
-
-        let parent_dir = self.parent_dir.clone();
-        let final_dir = self.final_dir.clone();
-        let final_versions_dir = final_dir.join("_versions");
-        let local_fsync = self.local_fsync;
-        let base_path_str = base_path.to_string();
-
-        tokio::task::spawn_blocking(move || -> std::result::Result<(), CommitError> {
-            let temp_ver = tempfile::Builder::new()
-                .prefix(".lancedb_ver_")
-                .tempdir_in(&parent_dir)
-                .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?;
-            let staged_manifest = temp_ver.path().join(&manifest_filename);
-            {
-                use std::io::Write;
-                let mut f = std::fs::File::create(&staged_manifest)
-                    .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?;
-                f.write_all(&manifest_bytes)
-                    .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?;
-                if local_fsync {
-                    f.sync_all()
-                        .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?;
-                }
-            }
-            #[cfg(unix)]
-            if local_fsync {
-                std::fs::File::open(temp_ver.path())
-                    .and_then(|d| d.sync_all())
-                    .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?;
-            }
-
-            // On Windows, `std::fs::rename` fails if the destination directory exists even
-            // when empty; `remove_dir` atomically removes ONLY an empty `_versions` dir.
-            #[cfg(windows)]
-            if final_versions_dir.is_dir() {
-                let _ = std::fs::remove_dir(&final_versions_dir);
-            }
-
-            match std::fs::rename(temp_ver.path(), &final_versions_dir) {
-                Ok(()) => {
-                    let _ = temp_ver.keep();
-                    #[cfg(unix)]
-                    if local_fsync {
-                        std::fs::File::open(&final_dir)
-                            .and_then(|d| d.sync_all())
-                            .map_err(|e| {
-                                CommitError::OtherError(lance::Error::io(e.to_string()))
-                            })?;
-                    }
-                    Ok(())
-                }
-                Err(rename_err) => {
-                    if final_versions_dir.try_exists().unwrap_or(false) {
-                        Err(CommitError::OtherError(
-                            lance::Error::dataset_already_exists(base_path_str),
-                        ))
-                    } else {
-                        Err(CommitError::OtherError(lance::Error::io(format!(
-                            "Failed to publish initial _versions directory '{}': {}",
-                            final_versions_dir.display(),
-                            rename_err
-                        ))))
-                    }
-                }
-            }
-        })
-        .await
-        .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))??;
-
-        write_version_hint(object_store, base_path, manifest.version).await;
-        let published = object_store
-            .inner
-            .head(&path)
-            .await
-            .map_err(|e| CommitError::OtherError(e.into()))?;
-        Ok(ManifestLocation {
-            version: manifest.version,
-            path,
-            size: Some(size),
+        commit_initial_version_atomic_versions(
+            &self.final_dir,
+            &self.created_parents,
+            self.first_existing_parent.as_deref(),
+            self.local_fsync,
+            manifest,
+            indices,
+            base_path,
+            object_store,
+            manifest_writer,
             naming_scheme,
-            e_tag: published.e_tag,
-            identity: None,
-            last_modified: None,
-        })
+            transaction,
+        )
+        .await
     }
 
     fn handle_commit_result(
@@ -989,6 +1384,10 @@ fn effective_read_params(
     read_params
 }
 
+fn field_contains_blob_v2(field: &lance_core::datatypes::Field) -> bool {
+    field.is_blob_v2() || field.children.iter().any(field_contains_blob_v2)
+}
+
 fn estimate_blob_v2_row_payload_bytes(
     array: &dyn Array,
     field: &lance_core::datatypes::Field,
@@ -1009,26 +1408,99 @@ fn estimate_blob_v2_row_payload_bytes(
         }
         return 0;
     }
-    if matches!(field.data_type(), DataType::Struct(_)) {
-        let Some(struct_arr) = array.as_struct_opt() else {
-            return 0;
-        };
-        if struct_arr.is_null(row) {
-            return 0;
+    match field.data_type() {
+        DataType::Struct(_) => {
+            let Some(struct_arr) = array.as_struct_opt() else {
+                return 0;
+            };
+            if struct_arr.is_null(row) {
+                return 0;
+            }
+            let mut total = 0usize;
+            for child_field in &field.children {
+                if let Some(child_arr) = struct_arr.column_by_name(&child_field.name) {
+                    total = total.saturating_add(estimate_blob_v2_row_payload_bytes(
+                        child_arr.as_ref(),
+                        child_field,
+                        row,
+                    ));
+                }
+            }
+            total
         }
-        let mut total = 0usize;
-        for child_field in &field.children {
-            if let Some(child_arr) = struct_arr.column_by_name(&child_field.name) {
+        DataType::List(_) => {
+            let Some(list_arr) = array.as_list_opt::<i32>() else {
+                return 0;
+            };
+            if list_arr.is_null(row) {
+                return 0;
+            }
+            let Some(child_field) = field.children.first() else {
+                return 0;
+            };
+            let offsets = list_arr.value_offsets();
+            let start = offsets[row] as usize;
+            let end = offsets[row + 1] as usize;
+            let values = list_arr.values();
+            let mut total = 0usize;
+            for idx in start..end {
                 total = total.saturating_add(estimate_blob_v2_row_payload_bytes(
-                    child_arr.as_ref(),
+                    values.as_ref(),
                     child_field,
-                    row,
+                    idx,
                 ));
             }
+            total
         }
-        return total;
+        DataType::LargeList(_) => {
+            let Some(list_arr) = array.as_list_opt::<i64>() else {
+                return 0;
+            };
+            if list_arr.is_null(row) {
+                return 0;
+            }
+            let Some(child_field) = field.children.first() else {
+                return 0;
+            };
+            let offsets = list_arr.value_offsets();
+            let start = offsets[row] as usize;
+            let end = offsets[row + 1] as usize;
+            let values = list_arr.values();
+            let mut total = 0usize;
+            for idx in start..end {
+                total = total.saturating_add(estimate_blob_v2_row_payload_bytes(
+                    values.as_ref(),
+                    child_field,
+                    idx,
+                ));
+            }
+            total
+        }
+        DataType::FixedSizeList(_, size) => {
+            let Some(fsl_arr) = array.as_fixed_size_list_opt() else {
+                return 0;
+            };
+            if fsl_arr.is_null(row) {
+                return 0;
+            }
+            let Some(child_field) = field.children.first() else {
+                return 0;
+            };
+            let step = size as usize;
+            let start = (fsl_arr.offset() + row) * step;
+            let values = fsl_arr.values();
+            let mut total = 0usize;
+            for idx in start..start + step {
+                total = total.saturating_add(estimate_blob_v2_row_payload_bytes(
+                    values.as_ref(),
+                    child_field,
+                    idx,
+                ));
+            }
+            total
+        }
+        _ => 0,
     }
-    0
 }
 
 /// Computes the next sub-batch row count starting at `offset` whose summed Blob V2
@@ -1047,8 +1519,7 @@ pub fn next_blob_v2_replay_chunk_rows(
     let blob_cols: Vec<(usize, &lance_core::datatypes::Field)> = lance_fields
         .iter()
         .filter_map(|f| {
-            let has_v2 = f.is_blob_v2() || f.children.iter().any(|c| c.is_blob_v2());
-            if !has_v2 && !matches!(f.data_type(), DataType::Struct(_)) {
+            if !field_contains_blob_v2(f) {
                 return None;
             }
             batch.schema().index_of(&f.name).ok().map(|idx| (idx, f))
@@ -1236,39 +1707,84 @@ async fn build_staged_replay_stream(
     }
 }
 
-/// Ensures `parent_dir` exists before creating a sibling staging directory,
-/// returning the list of newly created ancestor directories (deepest first) so
-/// empty created parents can be pruned on failure.
-fn ensure_parent_dir_for_staging(parent_dir: &Path) -> Result<Vec<PathBuf>> {
-    if parent_dir.try_exists().map_err(|e| Error::Other {
-        message: format!(
-            "Failed to inspect parent directory '{}': {}",
-            parent_dir.display(),
-            e
-        ),
+#[derive(Debug, Clone)]
+struct CreatedParentChain {
+    /// Newly created directories in deepest-first order (for cleanup on failure
+    /// and bottom-up `fsync` on success).
+    created_dirs: Vec<PathBuf>,
+    /// The deepest ancestor that already existed before `create_dir_all`.
+    first_existing: Option<PathBuf>,
+}
+
+/// Ensures `dir` exists, returning both the newly created directory chain
+/// (deepest first) and the first pre-existing ancestor so:
+/// - empty created directories can be pruned on failure; and
+/// - Unix `local_fsync=true` can fsync every newly created component all the
+///   way up to and including `first_existing` (matching `lance-io`'s
+///   `create_dir_all_durable`).
+fn ensure_dir_all_tracking_ancestors(dir: &Path) -> Result<CreatedParentChain> {
+    if dir.try_exists().map_err(|e| Error::Other {
+        message: format!("Failed to inspect directory '{}': {}", dir.display(), e),
         source: Some(e.into()),
     })? {
-        return Ok(Vec::new());
+        return Ok(CreatedParentChain {
+            created_dirs: Vec::new(),
+            first_existing: Some(dir.to_path_buf()),
+        });
     }
 
     let mut missing = Vec::new();
-    let mut cur = Some(parent_dir);
+    let mut first_existing = None;
+    let mut cur = Some(dir);
     while let Some(path) = cur {
         if path.try_exists().unwrap_or(false) {
+            first_existing = Some(path.to_path_buf());
             break;
         }
         missing.push(path.to_path_buf());
         cur = path.parent();
     }
-    std::fs::create_dir_all(parent_dir).map_err(|e| Error::Other {
-        message: format!(
-            "Failed to create parent directory '{}': {}",
-            parent_dir.display(),
-            e
-        ),
+    std::fs::create_dir_all(dir).map_err(|e| Error::Other {
+        message: format!("Failed to create directory '{}': {}", dir.display(), e),
         source: Some(e.into()),
     })?;
-    Ok(missing)
+    Ok(CreatedParentChain {
+        created_dirs: missing,
+        first_existing,
+    })
+}
+
+/// Builds the deduplicated bottom-up list of directories to `fsync` on Unix
+/// after publishing inside `published_dir` so all newly created ancestors and
+/// the first pre-existing ancestor are durable on disk.
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+fn dirs_to_fsync_chain(
+    published_dir: &Path,
+    created_dirs: &[PathBuf],
+    first_existing: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut push_unique = |p: &Path| {
+        if !out.iter().any(|existing: &PathBuf| existing.as_path() == p) {
+            out.push(p.to_path_buf());
+        }
+    };
+    push_unique(published_dir);
+    for dir in created_dirs {
+        push_unique(dir);
+    }
+    if let Some(anc) = first_existing {
+        push_unique(anc);
+    }
+    out
+}
+
+#[cfg(unix)]
+fn fsync_dir_chain(dirs: &[PathBuf]) -> std::io::Result<()> {
+    for dir in dirs {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 fn cleanup_empty_created_parents(created_parents: &[PathBuf]) {
@@ -1293,7 +1809,7 @@ pub async fn execute_staged_local_create(
     namespace_client: Option<Arc<dyn LanceNamespace>>,
 ) -> Result<NativeTable> {
     let local_fsync = parse_local_fsync(&write_params)?;
-    let created_parents = ensure_parent_dir_for_staging(&target.parent_dir)?;
+    let parent_chain = ensure_dir_all_tracking_ancestors(&target.parent_dir)?;
 
     let staging_dir: TempDir = match tempfile::Builder::new()
         .prefix(".lancedb_staging_")
@@ -1301,7 +1817,7 @@ pub async fn execute_staged_local_create(
     {
         Ok(dir) => dir,
         Err(e) => {
-            cleanup_empty_created_parents(&created_parents);
+            cleanup_empty_created_parents(&parent_chain.created_dirs);
             return Err(Error::Other {
                 message: format!(
                     "Failed to create staging directory in '{}': {}",
@@ -1316,7 +1832,7 @@ pub async fn execute_staged_local_create(
         Ok(uri) => uri,
         Err(err) => {
             drop(staging_dir);
-            cleanup_empty_created_parents(&created_parents);
+            cleanup_empty_created_parents(&parent_chain.created_dirs);
             return Err(err);
         }
     };
@@ -1337,10 +1853,12 @@ pub async fn execute_staged_local_create(
     let worker = tokio::spawn(async move {
         #[cfg(test)]
         let notify_table_name = table_name.clone();
+        let created_for_cleanup = parent_chain.created_dirs.clone();
         let result = run_staged_worker(
             staging_dir,
             staging_uri,
             target,
+            parent_chain,
             table_name,
             cancellable_data,
             create_only,
@@ -1354,7 +1872,7 @@ pub async fn execute_staged_local_create(
         )
         .await;
         if result.is_err() {
-            cleanup_empty_created_parents(&created_parents);
+            cleanup_empty_created_parents(&created_for_cleanup);
         }
         #[cfg(test)]
         test_hooks::notify_worker_done(&notify_table_name);
@@ -1373,6 +1891,7 @@ async fn run_staged_worker(
     staging_dir: TempDir,
     staging_uri: String,
     target: StageableLocalTarget,
+    parent_chain: CreatedParentChain,
     table_name: String,
     cancellable_data: CancellableScannable,
     create_only: bool,
@@ -1426,18 +1945,20 @@ async fn run_staged_worker(
 
             #[cfg(unix)]
             if local_fsync {
-                let parent = target.parent_dir.clone();
-                let sync_res = tokio::task::spawn_blocking(move || {
-                    std::fs::File::open(&parent).and_then(|dir| dir.sync_all())
-                })
-                .await
-                .map_err(|e| Error::Runtime {
-                    message: format!(
-                        "Table '{}' was published at '{}' and is now visible, but joining \
-                         parent directory fsync task failed: {}",
-                        table_name, target.final_table_uri, e
-                    ),
-                })?;
+                let sync_dirs = dirs_to_fsync_chain(
+                    &target.parent_dir,
+                    &parent_chain.created_dirs,
+                    parent_chain.first_existing.as_deref(),
+                );
+                let sync_res = tokio::task::spawn_blocking(move || fsync_dir_chain(&sync_dirs))
+                    .await
+                    .map_err(|e| Error::Runtime {
+                        message: format!(
+                            "Table '{}' was published at '{}' and is now visible, but joining \
+                             parent directory fsync task failed: {}",
+                            table_name, target.final_table_uri, e
+                        ),
+                    })?;
                 if let Err(err) = sync_res {
                     return Err(Error::Runtime {
                         message: format!(
@@ -1504,7 +2025,8 @@ async fn run_staged_worker(
                 inner: inner_handler,
                 create_only,
                 final_dir: target.final_dir.clone(),
-                parent_dir: target.parent_dir.clone(),
+                created_parents: parent_chain.created_dirs.clone(),
+                first_existing_parent: parent_chain.first_existing.clone(),
                 local_fsync,
                 gate: gate.clone(),
                 #[cfg(test)]
@@ -1536,6 +2058,25 @@ async fn run_staged_worker(
             // and reopen with the normal commit handler (`managed_versioning = Some(false)`)
             // so subsequent `add()` / writes commit v2+ cleanly without calling `describe_table`.
             drop(replay_table);
+
+            #[cfg(unix)]
+            if local_fsync && !create_only && !parent_chain.created_dirs.is_empty() {
+                let sync_dirs = dirs_to_fsync_chain(
+                    &target.parent_dir,
+                    &parent_chain.created_dirs,
+                    parent_chain.first_existing.as_deref(),
+                );
+                tokio::task::spawn_blocking(move || fsync_dir_chain(&sync_dirs))
+                    .await
+                    .map_err(|e| Error::Runtime {
+                        message: format!("Joining overwrite parent fsync task failed: {e}"),
+                    })?
+                    .map_err(|e| Error::Runtime {
+                        message: format!(
+                            "Parent directory durability (local_fsync) failed after overwrite replay: {e}"
+                        ),
+                    })?;
+            }
 
             let reopened = NativeTable::open_with_params(
                 &target.final_table_uri,
@@ -2763,5 +3304,433 @@ mod tests {
         assert_eq!(ns.describe_calls.load(Ordering::SeqCst), 0);
         let opened2 = db.open_table("ns_replay_tbl").execute().await.unwrap();
         assert_eq!(read_ids(&opened2).await, vec![4, 5]);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_reverse_order_v1_writer_paused_while_v2_replay_wins_leaves_single_manifest() {
+        // Reverse publish order of `test_concurrent_v1_and_v2_manifest_publish_cannot_mix_naming_schemes`:
+        // 1. Writer A (V2 naming, staged) pauses right before `rename`.
+        // 2. Writer B (V1 naming, direct `NativeTable::create`) writes fragments into
+        //    `<final_dir>/data/` and pauses right before publishing version 1.
+        // 3. Writer A resumes, hits rename collision on Writer B's uncommitted `<final_dir>`,
+        //    enters replay, and atomically publishes V2 `_versions/`.
+        // 4. Writer B resumes and MUST fail with `TableAlreadyExists` without writing
+        //    `1.manifest` alongside the V2 manifest.
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let target_dir = dir.path().join("rev_mixed_race.lance");
+
+        let rename_entered = Arc::new(Notify::new());
+        let rename_release = Arc::new(Notify::new());
+        let _h_rename = test_hooks::arm_before_rename(
+            "rev_mixed_race",
+            test_hooks::StagePauseHook {
+                entered: rename_entered.clone(),
+                release: rename_release.clone(),
+            },
+        );
+
+        let v1_entered = Arc::new(Notify::new());
+        let v1_release = Arc::new(Notify::new());
+        let _h_v1 = test_hooks::arm_before_atomic_v1_commit(
+            &target_dir,
+            test_hooks::StagePauseHook {
+                entered: v1_entered.clone(),
+                release: v1_release.clone(),
+            },
+        );
+
+        let db_a = db.clone();
+        let writer_a = tokio::spawn(async move {
+            let wp_v2 = WriteParams {
+                enable_v2_manifest_paths: true,
+                ..Default::default()
+            };
+            db_a.create_table("rev_mixed_race", int_batch(vec![10, 20, 30]))
+                .write_options(WriteOptions {
+                    lance_write_params: Some(wp_v2),
+                })
+                .execute()
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(10), rename_entered.notified())
+            .await
+            .unwrap();
+
+        let target_uri_str = target_dir.to_str().unwrap().to_string();
+        let writer_b = tokio::spawn(async move {
+            let wp_v1 = WriteParams {
+                enable_v2_manifest_paths: false,
+                ..Default::default()
+            };
+            let batch = int_batch(vec![1, 2, 3]);
+            let schema = batch.schema();
+            NativeTable::create(
+                &target_uri_str,
+                "rev_mixed_race",
+                vec![],
+                arrow_array::RecordBatchIterator::new(vec![Ok(batch)], schema),
+                None,
+                Some(wp_v1),
+                None,
+                None,
+                HashSet::new(),
+            )
+            .await
+        });
+
+        // Writer B has passed `validate_write`, written fragments into `<final_dir>/data`,
+        // and paused right before version 1 publication.
+        tokio::time::timeout(Duration::from_secs(10), v1_entered.notified())
+            .await
+            .unwrap();
+        assert!(target_dir.exists());
+
+        // Release Writer A (V2) -> hits collision, replays, and wins `_versions/`.
+        rename_release.notify_waiters();
+        let winner_table = writer_a.await.unwrap().unwrap();
+        assert_eq!(read_ids(&winner_table).await, vec![10, 20, 30]);
+
+        // Release Writer B (V1) -> MUST fail with TableAlreadyExists without writing `1.manifest`.
+        v1_release.notify_waiters();
+        let err = writer_b.await.unwrap().unwrap_err();
+        assert!(
+            matches!(err, Error::TableAlreadyExists { .. }),
+            "expected TableAlreadyExists from V1 loser, got {err:?}"
+        );
+
+        let manifest_files: Vec<_> = std::fs::read_dir(target_dir.join("_versions"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".manifest"))
+            .collect();
+        assert_eq!(
+            manifest_files.len(),
+            1,
+            "expected exactly 1 manifest in _versions (no mixed V1+V2), found {:?}",
+            manifest_files
+        );
+        assert!(
+            !target_dir.join("_versions").join("1.manifest").exists(),
+            "V1 1.manifest must not exist beside V2 manifest"
+        );
+
+        // Winner table opens cleanly and supports subsequent v2 writes.
+        let reopened = db.open_table("rev_mixed_race").execute().await.unwrap();
+        assert_eq!(read_ids(&reopened).await, vec![10, 20, 30]);
+        reopened.add(int_batch(vec![40])).execute().await.unwrap();
+        assert_eq!(read_ids(&reopened).await, vec![10, 20, 30, 40]);
+        assert_eq!(count_staging_dirs(dir.path()), 0);
+    }
+
+    #[tokio::test]
+    async fn test_local_fsync_missing_nested_parents_syncs_full_ancestor_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing");
+        std::fs::create_dir_all(&existing).unwrap();
+        let new_dir = existing.join("new");
+        let nested_dir = new_dir.join("nested");
+
+        let chain = ensure_dir_all_tracking_ancestors(&nested_dir).unwrap();
+        assert_eq!(
+            chain.created_dirs,
+            vec![nested_dir.clone(), new_dir.clone()]
+        );
+        assert_eq!(chain.first_existing.as_deref(), Some(existing.as_path()));
+
+        let sync_dirs = dirs_to_fsync_chain(
+            &nested_dir,
+            &chain.created_dirs,
+            chain.first_existing.as_deref(),
+        );
+        assert_eq!(
+            sync_dirs,
+            vec![nested_dir.clone(), new_dir.clone(), existing.clone()],
+            "must fsync every newly created directory up to and including first_existing"
+        );
+
+        let target_dir = nested_dir.join("t.lance");
+        let replay_sync_dirs = dirs_to_fsync_chain(
+            &target_dir,
+            &chain.created_dirs,
+            chain.first_existing.as_deref(),
+        );
+        assert_eq!(
+            replay_sync_dirs,
+            vec![target_dir, nested_dir, new_dir, existing]
+        );
+
+        // End-to-end staged create with `LOCAL_FSYNC = " TRUE "` onto uncreated nested parents.
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let e2e_target = dir
+            .path()
+            .join("existing")
+            .join("fresh_a")
+            .join("fresh_b")
+            .join("durable.lance");
+        let wp = WriteParams {
+            store_params: Some(ObjectStoreParams {
+                storage_options_accessor: Some(Arc::new(
+                    StorageOptionsAccessor::with_static_options(HashMap::from([(
+                        "LOCAL_FSYNC".to_string(),
+                        " TRUE ".to_string(),
+                    )])),
+                )),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let tbl = db
+            .create_table("durable_nested", int_batch(vec![101, 202]))
+            .location(e2e_target.to_str().unwrap())
+            .write_options(WriteOptions {
+                lance_write_params: Some(wp),
+            })
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(read_ids(&tbl).await, vec![101, 202]);
+        assert!(e2e_target.exists());
+        assert_eq!(count_staging_dirs(e2e_target.parent().unwrap()), 0);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_nested_list_and_large_list_blob_v2_replay_chunking_and_end_to_end_replay() {
+        use arrow_array::builder::{LargeBinaryBuilder, LargeListBuilder, ListBuilder};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let list_item = Arc::new(
+            Field::new("item", DataType::LargeBinary, true).with_metadata(HashMap::from([(
+                BLOB_META_KEY.to_string(),
+                "true".to_string(),
+            )])),
+        );
+        let large_list_item = Arc::new(
+            Field::new("item", DataType::LargeBinary, true).with_metadata(HashMap::from([(
+                BLOB_META_KEY.to_string(),
+                "true".to_string(),
+            )])),
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("list_blobs", DataType::List(list_item.clone()), true),
+            Field::new(
+                "large_list_blobs",
+                DataType::LargeList(large_list_item.clone()),
+                true,
+            ),
+        ]));
+
+        // 8 rows: each row has 2 x 16 KiB blobs in `list_blobs` (32 KiB)
+        // and 2 x 16 KiB blobs in `large_list_blobs` (32 KiB) => 64 KiB/row.
+        let num_rows = 8usize;
+        let mut list_builder =
+            ListBuilder::new(LargeBinaryBuilder::new()).with_field(list_item.clone());
+        let mut large_list_builder =
+            LargeListBuilder::new(LargeBinaryBuilder::new()).with_field(large_list_item.clone());
+        for row in 0..num_rows {
+            let b1 = vec![(row as u8).wrapping_mul(3).wrapping_add(1); 16 * 1024];
+            let b2 = vec![(row as u8).wrapping_mul(3).wrapping_add(2); 16 * 1024];
+            list_builder.values().append_value(&b1);
+            list_builder.values().append_value(&b2);
+            list_builder.append(true);
+
+            let lb1 = vec![(row as u8).wrapping_mul(5).wrapping_add(3); 16 * 1024];
+            let lb2 = vec![(row as u8).wrapping_mul(5).wrapping_add(4); 16 * 1024];
+            large_list_builder.values().append_value(&lb1);
+            large_list_builder.values().append_value(&lb2);
+            large_list_builder.append(true);
+        }
+
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..num_rows as i32)),
+                Arc::new(list_builder.finish()),
+                Arc::new(large_list_builder.finish()),
+            ],
+        )
+        .unwrap();
+
+        let wp = WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        };
+
+        // 1. Force collision replay so staged `List<BlobV2>` + `LargeList<BlobV2>` goes
+        // through `build_staged_replay_stream` + `next_blob_v2_replay_chunk_rows`, and
+        // `staging_dir` is deleted afterward.
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let _hook = test_hooks::arm_before_rename(
+            "nested_list_blob_v2",
+            test_hooks::StagePauseHook {
+                entered: entered.clone(),
+                release: release.clone(),
+            },
+        );
+        let db_clone = db.clone();
+        let batch_clone = batch.clone();
+        let wp_clone = wp.clone();
+        let task = tokio::spawn(async move {
+            db_clone
+                .create_table("nested_list_blob_v2", batch_clone)
+                .write_options(WriteOptions {
+                    lance_write_params: Some(wp_clone),
+                })
+                .execute()
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .unwrap();
+        std::fs::create_dir_all(dir.path().join("nested_list_blob_v2.lance").join("data")).unwrap();
+        release.notify_waiters();
+
+        let replayed = task.await.unwrap().unwrap();
+        assert_eq!(count_staging_dirs(dir.path()), 0);
+
+        // 2. Verify `next_blob_v2_replay_chunk_rows` accurately bounds nested list payloads.
+        let ds = replayed.as_native().unwrap().dataset.get().await.unwrap();
+        let lance_schema = ds.schema();
+        assert!(
+            lance_schema
+                .fields
+                .iter()
+                .filter(|f| field_contains_blob_v2(f))
+                .count()
+                == 2,
+            "expected both List<BlobV2> and LargeList<BlobV2> to be detected"
+        );
+        let mut scanner = ds.scan();
+        scanner.with_row_address();
+        let desc_batches: Vec<RecordBatch> = scanner
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let desc_batch =
+            arrow::compute::concat_batches(&desc_batches[0].schema(), &desc_batches).unwrap();
+        assert_eq!(desc_batch.num_rows(), num_rows);
+
+        // 64 KiB/row under 128 KiB budget => 4 chunks of 2 rows each.
+        let mut offset = 0;
+        let mut chunks_128k = Vec::new();
+        while offset < num_rows {
+            let take = next_blob_v2_replay_chunk_rows(
+                &desc_batch,
+                &lance_schema.fields,
+                offset,
+                128 * 1024,
+            );
+            chunks_128k.push(take);
+            offset += take;
+        }
+        assert_eq!(chunks_128k, vec![2, 2, 2, 2]);
+
+        // Under 64 KiB budget => 8 chunks of 1 row each.
+        let mut offset = 0;
+        let mut chunks_64k = Vec::new();
+        while offset < num_rows {
+            let take = next_blob_v2_replay_chunk_rows(
+                &desc_batch,
+                &lance_schema.fields,
+                offset,
+                64 * 1024,
+            );
+            chunks_64k.push(take);
+            offset += take;
+        }
+        assert_eq!(chunks_64k, vec![1; 8]);
+
+        // 3. Reopen and materialize the replayed `List<BlobV2>` and `LargeList<BlobV2>`
+        // payloads AFTER `staging_dir` has been deleted, proving independent ownership.
+        let reopened = db
+            .open_table("nested_list_blob_v2")
+            .execute()
+            .await
+            .unwrap();
+        let reopened_ds = reopened.as_native().unwrap().dataset.get().await.unwrap();
+        let mut read_scanner = reopened_ds.scan();
+        read_scanner.with_row_address();
+        let raw_batches: Vec<RecordBatch> = read_scanner
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let raw_merged =
+            arrow::compute::concat_batches(&raw_batches[0].schema(), &raw_batches).unwrap();
+        let verify_rewrite = BlobV2BatchRewritePlan::try_new(
+            reopened_ds.schema(),
+            raw_merged.schema().as_ref(),
+            false,
+            false,
+        )
+        .unwrap();
+        let materialized = verify_rewrite
+            .transform_batch(&reopened_ds, raw_merged)
+            .await
+            .unwrap();
+        assert_eq!(materialized.num_rows(), num_rows);
+        let list_col = materialized
+            .column_by_name("list_blobs")
+            .unwrap()
+            .as_list::<i32>();
+        let large_list_col = materialized
+            .column_by_name("large_list_blobs")
+            .unwrap()
+            .as_list::<i64>();
+        for row in 0..num_rows {
+            let l_vals = list_col.value(row);
+            let l_bin = l_vals
+                .as_struct()
+                .column_by_name("data")
+                .unwrap()
+                .as_binary::<i64>();
+            assert_eq!(l_bin.len(), 2);
+            assert_eq!(
+                l_bin.value(0),
+                vec![(row as u8).wrapping_mul(3).wrapping_add(1); 16 * 1024].as_slice()
+            );
+            assert_eq!(
+                l_bin.value(1),
+                vec![(row as u8).wrapping_mul(3).wrapping_add(2); 16 * 1024].as_slice()
+            );
+
+            let ll_vals = large_list_col.value(row);
+            let ll_bin = ll_vals
+                .as_struct()
+                .column_by_name("data")
+                .unwrap()
+                .as_binary::<i64>();
+            assert_eq!(ll_bin.len(), 2);
+            assert_eq!(
+                ll_bin.value(0),
+                vec![(row as u8).wrapping_mul(5).wrapping_add(3); 16 * 1024].as_slice()
+            );
+            assert_eq!(
+                ll_bin.value(1),
+                vec![(row as u8).wrapping_mul(5).wrapping_add(4); 16 * 1024].as_slice()
+            );
+        }
     }
 }

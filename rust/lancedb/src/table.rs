@@ -4322,10 +4322,17 @@ impl NativeTable {
             ..Default::default()
         });
         // patch the params if we have a write store wrapper
-        let params = match write_store_wrapper.clone() {
+        let mut params = match write_store_wrapper.clone() {
             Some(wrapper) => params.patch_with_store_wrapper(wrapper)?,
             None => params,
         };
+        if write_store_wrapper.is_none() {
+            crate::database::listing_staging::maybe_attach_atomic_initial_version_commit_handler(
+                uri,
+                &mut params,
+            )
+            .await?;
+        }
 
         let insert_builder = InsertBuilder::new(uri).with_params(&params);
         let dataset = insert_builder
@@ -4476,10 +4483,17 @@ impl NativeTable {
         store_params.storage_options_accessor = Some(accessor);
 
         // Patch the params if we have a write store wrapper
-        let params = match write_store_wrapper.clone() {
+        let mut params = match write_store_wrapper.clone() {
             Some(wrapper) => params.patch_with_store_wrapper(wrapper)?,
             None => params,
         };
+        if write_store_wrapper.is_none() {
+            crate::database::listing_staging::maybe_attach_atomic_initial_version_commit_handler(
+                uri,
+                &mut params,
+            )
+            .await?;
+        }
 
         let insert_builder = InsertBuilder::new(uri).with_params(&params);
         let dataset = insert_builder
