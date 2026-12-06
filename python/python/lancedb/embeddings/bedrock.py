@@ -163,6 +163,23 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
 
         return self.generate_embeddings(texts, **kwargs)
 
+    # Retry each Bedrock request rather than the whole call, so a transient
+    # failure doesn't resend the texts before it. The retry sees the boto3 error
+    # before it is wrapped, so permanent errors (HTTP 4xx) are raised at once.
+    def compute_source_embeddings_with_retry(
+        self, texts: TEXT, *args, **kwargs
+    ) -> List[List[float]]:
+        return self.compute_source_embeddings(
+            texts, *args, max_retries=self.max_retries, **kwargs
+        )
+
+    def compute_query_embeddings_with_retry(
+        self, query: str, *args, **kwargs
+    ) -> List[List[float]]:
+        return self.compute_source_embeddings(
+            query, input_type=self.query_input_type, max_retries=self.max_retries
+        )
+
     def generate_embeddings(
         self, texts: Union[List[str], np.ndarray], *args, **kwargs
     ) -> List[List[float]]:
@@ -189,7 +206,9 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
             results.append(response)
         return results
 
-    def _generate_embedding(self, text: str, *args, **kwargs) -> List[float]:
+    def _generate_embedding(
+        self, text: str, *args, max_retries: int = 0, **kwargs
+    ) -> List[float]:
         """
         Get the embeddings for the given texts
 
@@ -215,7 +234,7 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
         body = json.dumps(input_body)
 
         try:
-            response_body = self._invoke_model(body)
+            response_body = self._invoke_model(body, max_retries=max_retries)
             if provider == "cohere":
                 return response_body.get("embeddings")[0]
             else:
