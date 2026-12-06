@@ -1,16 +1,57 @@
 ---
 title: "Observability"
 sidebarTitle: "Observability"
-description: "Pipeline counters for diagnosing StreamingDataset bottlenecks."
+description: "Setup timings and pipeline counters for diagnosing StreamingDataset bottlenecks."
 icon: gauge
 availability:
   embedded: available
   enterprise: available
 ---
 
-Optimizing data loader performance can be tricky, as runtime bottlenecks are often difficult to locate across various stages of the I/O and CPU pipelines. To help distinguish bottlenecks, [`StreamingDataset`](/training/data-loading) exposes several pipeline counters: `raw_queue_depth` shows the number of loaded rows waiting to be transformed,
-and `prefetch_queue_depth` is the number of transformed rows ready to be consumed. `unscanned_rows` and
-`consumed_rows` show how far the current iterator has progressed.
+Use [`StreamingDataset`](/training/data-loading) setup timings to diagnose slow
+construction and pipeline counters to diagnose stalls during iteration.
+
+## Setup timing {#setup-timing}
+
+`setup_time` reports the total elapsed seconds spent preparing the initial row
+or block permutation. It covers the measured stages as well as work such as
+resolving the table snapshot and writing the row permutation table.
+
+`setup_timings` is a dictionary of elapsed seconds by stage.
+
+- `filter_and_read` covers counting eligible rows and reading row IDs or offsets.
+  It includes any filter and split expressions evaluated by the scan.
+- `shuffle` covers shuffling rows or blocks, including I/O when the shuffle spills
+  to disk. It is zero when setup performs no shuffle.
+- `split` covers assigning rows to splits and ordering the permutation by split
+  ID. With `block_size`, the initial permutation orders blocks, so `split` is zero.
+
+When you pass an existing `permutation_table`, `setup_time` includes pinning and
+validating the supplied plan. All three stage timings are zero because the
+permutation is already built. A `split_strategy` that builds and persists a
+plan during construction reports the build stages as usual.
+
+Construction records both measurements before estimating the packing budget for
+`blocks_per_epoch="auto"`. DataLoader workers receive the recorded values.
+
+```py Python icon=Python
+import lancedb
+from lancedb.streaming import StreamingDataset
+
+db = lancedb.connect("memory:///")
+table = db.create_table("samples", [{"id": i} for i in range(8)])
+dataset = StreamingDataset(table, filter="id >= 4", num_splits=2, shuffle_seed=42)
+
+print(f"Setup: {dataset.setup_time:.3f} s")
+for stage, seconds in dataset.setup_timings.items():
+    print(f"{stage}: {seconds:.3f} s")
+```
+
+## Iteration counters {#iteration-counters}
+
+`raw_queue_depth` shows how many loaded rows are waiting to be transformed, and
+`prefetch_queue_depth` shows how many transformed rows are ready to be consumed.
+`unscanned_rows` and `consumed_rows` show how far the current iterator has progressed.
 
 If the `prefetch_queue_depth` is consistently zero but the `raw_queue_depth` is not, then you likely have a CPU
 transformation bottleneck. You should investigate GIL bottlenecks or look for ways to optimize your transformation.

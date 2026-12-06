@@ -1244,6 +1244,8 @@ def test_block_size_pickle_does_not_grow_with_block_count(
 
     restored = StreamingDataset.__new__(StreamingDataset)
     restored.__setstate__(pickle.loads(pickled_state(many_blocks)))
+    assert restored.setup_time == many_blocks.setup_time
+    assert restored.setup_timings == many_blocks.setup_timings
     assert restored._block_perm == many_blocks._block_perm
     assert restored._block_perm != sorted(restored._block_perm)
     if filter is not None:
@@ -4675,6 +4677,58 @@ def test_default_checkpoint_resumes_after_compaction(lance_table):
 
 
 # ---------------------------------------------------------------------------
+# Setup time reporting tests (issue #3692)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("filter", [None, "id < 60"])
+@pytest.mark.parametrize("block_size", [None, 4])
+@pytest.mark.parametrize("shuffle", [False, True])
+def test_setup_timings(lance_table, filter, block_size, shuffle):
+    ds = StreamingDataset(
+        lance_table,
+        num_splits=NUM_SPLITS,
+        shuffle_seed=SHUFFLE_SEED,
+        filter=filter,
+        block_size=block_size,
+        shuffle=shuffle,
+    )
+    timings = ds.setup_timings
+    assert set(timings) == {"filter_and_read", "shuffle", "split"}
+    assert timings["filter_and_read"] > 0
+    if shuffle:
+        assert timings["shuffle"] > 0
+    else:
+        assert timings["shuffle"] == 0
+    if block_size is None:
+        assert timings["split"] > 0
+    else:
+        assert timings["split"] == 0
+    assert isinstance(ds.setup_time, float)
+    assert ds.setup_time >= sum(timings.values())
+
+
+def test_setup_timing_empty_filter_result(lance_table):
+    """Construction raises ValueError when filter matches fewer rows than splits."""
+    with pytest.raises(ValueError, match="only 0 rows are available"):
+        StreamingDataset(
+            lance_table,
+            num_splits=NUM_SPLITS,
+            shuffle_seed=SHUFFLE_SEED,
+            filter="id < 0",
+        )
+
+
+def test_setup_time_survives_pickle(lance_table):
+    """setup_time must be preserved across DataLoader worker serialization."""
+    ds = StreamingDataset(lance_table, num_splits=NUM_SPLITS, shuffle_seed=SHUFFLE_SEED)
+    restored = StreamingDataset.__new__(StreamingDataset)
+    restored.__setstate__(ds.__getstate__())
+    assert restored.setup_time == ds.setup_time
+    assert restored.setup_timings == ds.setup_timings
+
+
+# ---------------------------------------------------------------------------
 # Persisted / prebuilt permutation_table reuse
 # ---------------------------------------------------------------------------
 
@@ -4731,6 +4785,12 @@ def test_persisted_plan_matches_internal_build_single_and_multi_rank(tmp_path):
         ds_explicit = StreamingDataset(
             base, permutation_table=plan_handle, num_splits=4
         )
+        assert ds_explicit.setup_time > 0
+        assert ds_explicit.setup_timings == {
+            "filter_and_read": 0.0,
+            "shuffle": 0.0,
+            "split": 0.0,
+        }
         assert [row["id"] for row in ds_explicit] == expected_single
 
     # Omitting num_splits infers the split count from the plan.
@@ -5377,6 +5437,17 @@ def test_split_strategy_serialization_keeps_persisted_snapshot(tmp_path):
             b.filter("id < 8").split_sequential(fixed=2).persist(db, "plan")
         ),
     )
+    timings = ds.setup_timings
+    assert timings["filter_and_read"] > 0
+    assert timings["shuffle"] == 0.0
+    assert timings["split"] > 0
+    assert ds.setup_time >= sum(timings.values())
+
+    iterator = iter(ds)
+    try:
+        consumed = [next(iterator)["id"] for _ in range(2)]
+    finally:
+        iterator.close()
     checkpoint = ds.state_dict()
     saved = ds.__getstate__()
     assert "_perm_table" not in saved
@@ -5393,8 +5464,10 @@ def test_split_strategy_serialization_keeps_persisted_snapshot(tmp_path):
 
     worker = StreamingDataset.__new__(StreamingDataset)
     worker.__setstate__(saved)
+    assert worker.setup_time == ds.setup_time
+    assert worker.setup_timings == timings
     worker.load_state_dict(checkpoint)
-    assert sorted(row["id"] for row in worker) == list(range(8))
+    assert consumed + [row["id"] for row in worker] == [0, 4, 1, 5, 2, 6, 3, 7]
 
     # A plan without a captured snapshot version falls back to inline Arrow.
     unpinned_ds = StreamingDataset(
