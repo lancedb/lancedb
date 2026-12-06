@@ -6,6 +6,11 @@ const http = require("node:http");
 const path = require("node:path");
 const swc = require("@swc/core");
 const arrow = require("apache-arrow");
+// Arrow 19-20 throw "Record batch compression not implemented" inside
+// Message.header() for LZ4_FRAME-compressed RecordBatch metadata. Use the
+// Arrow 21 test alias only to inspect compressed upload headers, while
+// makeBaselineTable continues to use the `apache-arrow` runtime under test.
+const arrowIpc = require("apache-arrow-21");
 
 // Load LanceDB TypeScript sources directly so the child always exercises the
 // live working tree without depending on a prior `tsc` build.
@@ -30,13 +35,13 @@ const NUM_ROWS = 600;
 const UPLOAD_ID = "21889f67-0b51-47a4-973e-c051957ac650";
 
 function countRowsInIpcStream(body) {
-  const reader = new arrow.MessageReader(body);
+  const reader = new arrowIpc.MessageReader(body);
   let rows = 0;
   for (;;) {
     const step = reader.next();
     if (step.done) break;
     const message = step.value;
-    if (message.headerType === arrow.MessageHeader.RecordBatch) {
+    if (message.headerType === arrowIpc.MessageHeader.RecordBatch) {
       rows += Number(message.header().length);
     }
     // MessageReader.next() reads only metadata; advance past each body without
