@@ -273,9 +273,14 @@ class SchemaInferrer {
     path: string[],
   ): DataType | undefined {
     let itemType: DataType | undefined;
+    let primitiveKind: PrimitiveKind | undefined;
     const deferredItems: unknown[] = [];
 
     for (const value of values) {
+      const kind = typeof value;
+      if (primitiveKind !== undefined && kind === primitiveKind) {
+        continue;
+      }
       const candidate = this.inferType(value, path);
       if (candidate === undefined) {
         if (!isDeferredValue(value)) {
@@ -284,6 +289,12 @@ class SchemaInferrer {
         deferredItems.push(value);
       } else if (itemType === undefined) {
         itemType = candidate;
+        primitiveKind = isShortcutKind(
+          kind,
+          this.options.dictionaryEncodeStrings,
+        )
+          ? kind
+          : undefined;
       } else if (!inferredTypesEqual(itemType, candidate)) {
         return undefined;
       }
@@ -300,41 +311,61 @@ class SchemaInferrer {
   }
 }
 
+type PrimitiveKind = "number" | "bigint" | "string" | "boolean";
+
+// Strings are excluded when dictionaryEncodeStrings is set: each inferType call
+// then constructs a Dictionary, which advances Arrow's module-wide dictionary-ID
+// counter, and those IDs are written into IPC. Skipping the calls would shift
+// every later dictionary ID.
+function isShortcutKind(
+  kind: string,
+  dictionaryEncodeStrings: boolean,
+): kind is PrimitiveKind {
+  return (
+    kind === "number" ||
+    kind === "bigint" ||
+    kind === "boolean" ||
+    (kind === "string" && !dictionaryEncodeStrings)
+  );
+}
+
 /** Nulls and empty/all-null lists that do not determine a type by themselves. */
 class DeferredTypeEvidence {
   private constructor(
-    private readonly values: Array<{ value: unknown; row: number }>,
+    private readonly row: number,
+    private readonly lists: unknown[],
   ) {}
 
   static from(value: unknown, row: number): DeferredTypeEvidence | undefined {
-    return isDeferredValue(value)
-      ? new DeferredTypeEvidence([{ value, row }])
-      : undefined;
+    if (!isDeferredValue(value)) {
+      return undefined;
+    }
+    return new DeferredTypeEvidence(row, value == null ? [] : [value]);
   }
 
   isOnlyNulls(): boolean {
-    return this.values.every(({ value }) => value == null);
+    return this.lists.length === 0;
   }
 
   matches(type: DataType): boolean {
-    return this.values.every(({ value }) =>
-      deferredValueMatchesType(value, type),
-    );
+    return this.lists.every((value) => deferredValueMatchesType(value, type));
   }
 
+  /** Appends `other` into this evidence; each instance is owned by one FieldTree slot. */
   merge(other: DeferredTypeEvidence): DeferredTypeEvidence {
-    return new DeferredTypeEvidence([...this.values, ...other.values]);
+    for (const value of other.lists) {
+      this.lists.push(value);
+    }
+    return this;
   }
 
   describe(): string {
-    const list = this.values.find(({ value }) => Array.isArray(value));
-    return list === undefined
-      ? "null"
-      : `List[${(list.value as unknown[]).length}]`;
+    const list = this.lists[0];
+    return list === undefined ? "null" : `List[${(list as unknown[]).length}]`;
   }
 
   firstRow(): number {
-    return this.values[0].row;
+    return this.row;
   }
 }
 
@@ -491,6 +522,14 @@ function isUnsupportedObject(value: unknown): boolean {
   );
 }
 
+/**
+ * Primitives and null only. Functions (including revoked callable proxies,
+ * whose `typeof` is `"function"`) keep the recursive check so `Array.isArray`
+ * still throws for revoked proxies.
+ */
+const isPrimitive = (value: unknown): boolean =>
+  value === null || (typeof value !== "object" && typeof value !== "function");
+
 function assertSupportedValue(
   value: unknown,
   field: string,
@@ -498,10 +537,16 @@ function assertSupportedValue(
 ): void {
   if (Array.isArray(value)) {
     for (const [index, item] of value.entries()) {
+      if (typeof index === "number" && isPrimitive(item)) {
+        continue;
+      }
       assertSupportedValue(item, `${field}[${index}]`, row);
     }
   } else if (isRecord(value)) {
     for (const [name, child] of Object.entries(value)) {
+      if (isPrimitive(child)) {
+        continue;
+      }
       assertSupportedValue(child, `${field}.${name}`, row);
     }
   } else if (isUnsupportedObject(value)) {

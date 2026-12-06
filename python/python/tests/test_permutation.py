@@ -1307,6 +1307,27 @@ def test_select_columns(some_permutation: Permutation):
         some_permutation.select_columns([])
 
 
+def test_sql_projection_on_permutation(mem_db):
+    table = mem_db.create_table(
+        "sales", pa.table({"price": [7, 3, None], "quantity": [2, 4, 1]})
+    )
+    perm = Permutation.identity(table)
+    projected = perm.select_columns({"total": "price * quantity", "units": "quantity"})
+
+    assert projected.schema == pa.schema([("total", pa.int64()), ("units", pa.int64())])
+    assert [row for batch in projected.iter(2) for row in batch] == [
+        {"total": 14, "units": 2},
+        {"total": 12, "units": 4},
+        {"total": None, "units": 1},
+    ]
+    assert projected.select_columns(["total"]).__getitems__([2, 0, 0]) == [
+        {"total": None},
+        {"total": 14},
+        {"total": 14},
+    ]
+    assert perm.column_names == ["price", "quantity"]
+
+
 def test_iter_basic(some_permutation: Permutation):
     """Test basic iteration with custom batch size."""
     batch_size = 100

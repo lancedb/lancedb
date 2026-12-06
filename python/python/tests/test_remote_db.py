@@ -44,8 +44,10 @@ from lancedb.functions import FunctionApplication, function
 from lancedb.query import (
     AsyncQuery,
     ColumnOrdering,
+    FullTextSearchQuery,
     LanceVectorQueryBuilder,
     MatchQuery,
+    Query,
 )
 from lancedb.index import BTree
 from lancedb.remote import ClientConfig
@@ -3609,6 +3611,47 @@ def test_remote_create_rtree_index():
     ]
 
 
+def test_remote_create_bloom_filter_index():
+    from lancedb.index import BloomFilter
+
+    received_requests = []
+
+    def handler(request):
+        request.send_response(200)
+        request.send_header("Content-Type", "application/json")
+        request.end_headers()
+        if request.path == "/v1/table/test/describe/":
+            fields = [{"name": "user_id", "type": {"type": "int64"}, "nullable": False}]
+            request.wfile.write(
+                json.dumps({"version": 1, "schema": {"fields": fields}}).encode()
+            )
+        elif request.path == "/v1/table/test/create_index/":
+            received_requests.append(read_json_body(request))
+            request.wfile.write(b"{}")
+        else:
+            raise AssertionError(f"Unexpected request: {request.path}")
+
+    with mock_lancedb_connection(handler) as db:
+        table = db.open_table("test")
+        table.create_index("user_id", config=BloomFilter())
+        table.create_index(
+            "user_id",
+            config=BloomFilter(number_of_items=4096, probability=0.01),
+            name="user_id_bloom",
+        )
+
+    assert received_requests == [
+        {"column": "user_id", "index_type": "BLOOM_FILTER"},
+        {
+            "column": "user_id",
+            "index_type": "BLOOM_FILTER",
+            "name": "user_id_bloom",
+            "number_of_items": 4096,
+            "probability": 0.01,
+        },
+    ]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True])
 async def test_remote_scalar_plugin_nests_params(use_async):
@@ -4416,8 +4459,7 @@ def test_reset_table_overrides_sync_remote_table():
         assert table.reset_table_overrides() == {}
 
 
-@contextlib.contextmanager
-def query_test_table(
+def query_test_handler(
     query_handler,
     *,
     server_version=Version("0.1.0"),
@@ -4479,7 +4521,12 @@ def query_test_table(
             request.send_response(404)
             request.end_headers()
 
-    with mock_lancedb_connection(handler) as db:
+    return handler
+
+
+@contextlib.contextmanager
+def query_test_table(query_handler, **options):
+    with mock_lancedb_connection(query_test_handler(query_handler, **options)) as db:
         assert repr(db) == "RemoteConnect(name=dev)"
         table = db.open_table("test")
         assert repr(table) == "RemoteTable(dev.test)"
@@ -4581,9 +4628,11 @@ def test_query_sync_rejects_ambiguous_vector_column(mem_db):
         assert str(remote_error.value) == str(local_error.value)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_api", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("vector_columns", [{}, {"v1": 4, "v2": 8}])
 @pytest.mark.parametrize("query_type", ["auto", "fts"])
-def test_query_sync_fts_without_embeddings(vector_columns, query_type):
+async def test_query_fts_without_embeddings(vector_columns, query_type, async_api):
     seen = []
 
     def handler(body):
@@ -4593,8 +4642,17 @@ def test_query_sync_fts_without_embeddings(vector_columns, query_type):
         assert "vector_column" not in body
         return pa.table({"id": [1]})
 
-    with query_test_table(handler, vector_columns=vector_columns) as table:
-        assert table.search("hello", query_type=query_type).to_list() == [{"id": 1}]
+    if async_api:
+        request_handler = query_test_handler(handler, vector_columns=vector_columns)
+        # This server only implements describe and query. Automatic FTS should
+        # run even when the index listing endpoint is unavailable.
+        async with mock_lancedb_connection_async(request_handler) as db:
+            table = await db.open_table("test")
+            builder = await table.search("hello", query_type=query_type)
+            assert await builder.to_list() == [{"id": 1}]
+    else:
+        with query_test_table(handler, vector_columns=vector_columns) as table:
+            assert table.search("hello", query_type=query_type).to_list() == [{"id": 1}]
     assert len(seen) == 1
 
 
@@ -5015,6 +5073,28 @@ def test_query_sync_ambiguous_vector_columns(query_type):
         with pytest.raises(ValueError, match=r"Candidates: \['v1', 'v2'\]"):
             table.search("puppy", query_type=query_type).to_list()
     assert queries == []
+
+
+@pytest.mark.asyncio
+async def test_query_async_auto_string_rejects_ambiguous_literal_vector_columns():
+    config = EmbeddingFunctionConfig(
+        source_column="text",
+        vector_column="vec-1",
+        function=MockTextEmbeddingFunction.create(),
+    )
+
+    def unexpected_query(body):
+        pytest.fail("An ambiguous search should not send a query")
+
+    handler = query_test_handler(
+        unexpected_query,
+        vector_columns={"vec-1": 10, "vec-2": 10},
+        embedding_functions=[config],
+    )
+    async with mock_lancedb_connection_async(handler) as db:
+        table = await db.open_table("test")
+        with pytest.raises(ValueError, match="more than one vector column"):
+            await table.search("puppy")
 
 
 @pytest.mark.parametrize("vector_column, dim", [("v1", 3), ("v2", 4)])
@@ -5532,8 +5612,46 @@ async def test_async_hybrid_zero_limit_sends_no_query(offset):
     assert query_ks == []
 
 
-@pytest.mark.parametrize("use_kwarg", [True, False])
-def test_query_sync_hybrid_fast_search(use_kwarg):
+@pytest.mark.parametrize("query_type", ["scan", "vector", "fts"])
+@pytest.mark.parametrize("fast_search", [None, True, False])
+def test_query_sync_fast_search(query_type, fast_search):
+    bodies = []
+
+    def handler(body):
+        bodies.append(body)
+        return pa.table({"text": ["puppy"]})
+
+    options = {} if fast_search is None else {"fast_search": fast_search}
+    with query_test_table(handler) as table:
+        if query_type == "scan":
+            query = table.search(**options).where("text = 'puppy'")
+        elif query_type == "fts":
+            query = table.search("puppy", query_type="fts", **options)
+        else:
+            query = table.search([1, 2, 3], **options)
+            if fast_search is False:
+                query = query.bypass_vector_index()
+        assert query.limit(1).to_list() == [{"text": "puppy"}]
+
+    (body,) = bodies
+    if fast_search is None:
+        assert "fast_search" not in body
+    else:
+        assert body["fast_search"] is fast_search
+    if query_type == "vector" and fast_search is False:
+        assert body["bypass_vector_index"] is True
+
+
+@pytest.mark.parametrize(
+    "options,use_method,expected",
+    [
+        ({}, False, None),
+        ({"fast_search": True}, False, True),
+        ({"fast_search": False}, False, False),
+        ({}, True, True),
+    ],
+)
+def test_query_sync_hybrid_fast_search(options, use_method, expected):
     bodies = []
 
     def handler(body):
@@ -5543,14 +5661,70 @@ def test_query_sync_hybrid_fast_search(use_kwarg):
         return pa.table({"_rowid": [1], "_distance": [0.1]})
 
     with query_test_table(handler) as table:
-        if use_kwarg:
-            query = table.search(query_type="hybrid", fast_search=True)
-        else:
-            query = table.search(query_type="hybrid").fast_search()
+        query = table.search(query_type="hybrid", **options)
+        if use_method:
+            query = query.fast_search()
         query.vector([1, 2, 3]).text("puppy").to_list()
 
     assert len(bodies) == 2
-    assert all(body.get("fast_search") is True for body in bodies)
+    for body in bodies:
+        if expected is None:
+            assert "fast_search" not in body
+        else:
+            assert body["fast_search"] is expected
+
+
+@pytest.mark.asyncio
+async def test_query_async_hybrid_fast_search_roundtrip():
+    requests = []
+
+    def query_handler(body):
+        requests.append(("query", body))
+        score = "_score" if "full_text_query" in body else "_distance"
+        return pa.table({"_rowid": pa.array([1], type=pa.uint64()), score: [0.1]})
+
+    default_handler = query_test_handler(query_handler)
+
+    def handler(request):
+        operation = request.path.rstrip("/").split("/")[-1]
+        if operation == "explain_plan":
+            requests.append((operation, read_json_body(request)["query"]))
+            send_json(request, "plan")
+        elif operation == "analyze_plan":
+            requests.append((operation, read_json_body(request)))
+            send_json(request, "plan")
+        else:
+            default_handler(request)
+
+    async with mock_lancedb_connection_async(handler) as db:
+        table = await db.open_table("test")
+        query = table._sync_query_to_async(
+            Query(
+                vector=[1, 2, 3],
+                full_text_query=FullTextSearchQuery(query="puppy"),
+                fast_search=False,
+                bypass_vector_index=True,
+            )
+        )
+        request = query.to_query_object()
+        assert request.fast_search is False
+        assert request.bypass_vector_index is True
+        rebuilt = table._sync_query_to_async(request)
+        assert (await rebuilt.to_arrow()).num_rows == 1
+        assert await rebuilt.explain_plan()
+        assert await rebuilt.analyze_plan()
+
+    assert len(requests) == 6
+    for operation in ("query", "explain_plan", "analyze_plan"):
+        bodies = [body for kind, body in requests if kind == operation]
+        assert len(bodies) == 2
+        assert {"full_text_query" in body for body in bodies} == {False, True}
+        for body in bodies:
+            assert body["fast_search"] is False
+            if "full_text_query" in body:
+                assert "bypass_vector_index" not in body
+            else:
+                assert body["bypass_vector_index"] is True
 
 
 def test_create_client():
@@ -9704,3 +9878,70 @@ async def test_function_profile_capture_wait_and_retained_export(
     else:
         async with mock_lancedb_connection_async(handler) as db:
             await exercise(db)
+
+
+@pytest.mark.parametrize(
+    "query_vec,expected_wire",
+    [
+        pytest.param(
+            np.array([1.0, 2.0, 3.0], dtype=np.float32), [1.0, 2.0, 3.0], id="1d-f32"
+        ),
+        pytest.param(
+            pa.array([1.0, 2.0, 3.0], type=pa.float32()), [1.0, 2.0, 3.0], id="1d-pa"
+        ),
+        pytest.param(np.array([1, 2, 3], dtype=np.uint8), [1.0, 2.0, 3.0], id="1d-u8"),
+        pytest.param(
+            np.array([[1.0, 2.0, 3.0]], dtype=np.float32), [1.0, 2.0, 3.0], id="2d-1xD"
+        ),
+        pytest.param(
+            np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=np.float32),
+            [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]],
+            id="2d-batch",
+        ),
+        pytest.param(
+            pa.array(
+                [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], type=pa.list_(pa.float32(), 3)
+            ),
+            [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]],
+            id="fsl-batch",
+        ),
+    ],
+)
+def test_remote_sync_vector_dispatch_wire_payload(query_vec, expected_wire):
+    seen_vectors = []
+
+    def query_handler(body):
+        seen_vectors.append(body["vector"])
+        return pa.table({"text": ["ok"]})
+
+    with query_test_table(query_handler, server_version=Version("0.2.0")) as table:
+        result = table.search(query_vec).limit(1).to_arrow()
+        assert result["text"].to_pylist() == ["ok"]
+
+    assert seen_vectors == [expected_wire]
+
+
+@pytest.mark.parametrize(
+    "bad_vec",
+    [
+        pytest.param([1.0, float("nan"), 3.0], id="nan"),
+        pytest.param([1.0, float("inf"), 3.0], id="inf"),
+        pytest.param([1.0, None, 3.0], id="null-1d"),
+        pytest.param([[1.0, None, 3.0], [4.0, 5.0, 6.0]], id="null-2d"),
+        pytest.param(["1.0", "bad", "3.0"], id="bad-str-1d"),
+        pytest.param([["1.0", "bad", "3.0"], ["4.0", "5.0", "6.0"]], id="bad-str-2d"),
+    ],
+)
+def test_remote_sync_vector_rejects_invalid_before_http(bad_vec):
+    query_calls = 0
+
+    def query_handler(body):
+        nonlocal query_calls
+        query_calls += 1
+        return pa.table({"text": ["unexpected"]})
+
+    with query_test_table(query_handler, server_version=Version("0.2.0")) as table:
+        with pytest.raises(ValueError):
+            table.search(bad_vec).limit(1).to_arrow()
+
+    assert query_calls == 0

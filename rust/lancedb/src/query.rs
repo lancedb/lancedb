@@ -55,6 +55,7 @@ use crate::{
     table::AnyQuery,
 };
 
+pub mod fast_search;
 mod hybrid;
 mod metadata;
 #[doc(hidden)]
@@ -658,7 +659,7 @@ impl<T: HasQuery> QueryBase for T {
     }
 
     fn fast_search(mut self) -> Self {
-        self.mut_query().fast_search = true;
+        self.mut_query().set_fast_search(true);
         self
     }
 
@@ -1016,6 +1017,10 @@ pub struct QueryRequest {
     /// By default, this is false.
     pub fast_search: bool,
 
+    // A public fast_search value of false also represents the legacy default.
+    // Track when the caller explicitly wants to override an Enterprise default.
+    pub(crate) fast_search_explicitly_disabled: bool,
+
     /// If set to true, the query will return the `_rowid` meta column.
     ///
     /// By default, this is false.
@@ -1093,6 +1098,7 @@ impl Default for QueryRequest {
             full_text_search: None,
             select: Select::All,
             fast_search: false,
+            fast_search_explicitly_disabled: false,
             with_row_id: false,
             with_row_address: false,
             prefilter: true,
@@ -1108,6 +1114,23 @@ impl Default for QueryRequest {
 }
 
 impl QueryRequest {
+    /// Set the fast-search option for SDK bindings.
+    #[doc(hidden)]
+    pub fn set_fast_search(&mut self, enabled: bool) {
+        self.fast_search = enabled;
+        self.fast_search_explicitly_disabled = !enabled;
+    }
+
+    /// Get the explicit fast-search option for SDK bindings and REST requests.
+    #[doc(hidden)]
+    pub fn fast_search_override(&self) -> Option<bool> {
+        if self.fast_search {
+            Some(true)
+        } else {
+            self.fast_search_explicitly_disabled.then_some(false)
+        }
+    }
+
     pub(crate) fn has_take(&self) -> bool {
         self.take_offsets.is_some() || self.take_row_ids.is_some()
     }
@@ -4431,6 +4454,27 @@ mod tests {
                 .to_string()
                 .contains("No vector column found to match with the query vector dimension: 3")
         );
+    }
+
+    #[test]
+    fn test_fast_search_override_respects_public_field() {
+        let mut request = QueryRequest::default();
+        assert_eq!(request.fast_search_override(), None);
+
+        request.fast_search = true;
+        assert_eq!(request.fast_search_override(), Some(true));
+        request.fast_search = false;
+        assert_eq!(request.fast_search_override(), None);
+
+        request.set_fast_search(false);
+        assert!(!request.fast_search);
+        assert_eq!(request.fast_search_override(), Some(false));
+        request.fast_search = true;
+        assert_eq!(request.fast_search_override(), Some(true));
+
+        request.set_fast_search(true);
+        request.fast_search = false;
+        assert_eq!(request.fast_search_override(), None);
     }
 
     #[tokio::test]

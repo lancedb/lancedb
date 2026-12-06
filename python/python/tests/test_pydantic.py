@@ -9,6 +9,8 @@ from typing import Dict, List, Literal, Optional, Tuple
 import pyarrow as pa
 import pydantic
 import pytest
+import collections.abc
+from typing import Mapping, Sequence
 from lancedb.conftest import MockTextEmbeddingFunction
 from lancedb.pydantic import (
     LanceModel,
@@ -1703,6 +1705,80 @@ def test_literal_of_str_enum_with_none_round_trip(mem_db):
     assert tbl.search().to_pydantic(TestModel) == rows
 
 
+def test_abstract_sequence_and_mapping_types():
+    class TestModel(LanceModel):
+        values: Sequence[int]
+        names: collections.abc.Sequence[str]
+        rows: Sequence[Sequence[float]]
+        optional_values: Optional[Sequence[int]]
+        nullable_items: Sequence[Optional[int]]
+        scores: Mapping[str, float]
+        counts: Optional[collections.abc.Mapping[str, Optional[int]]]
+
+    class Concrete(LanceModel):
+        values: List[int]
+        names: List[str]
+        rows: List[List[float]]
+        optional_values: Optional[List[int]]
+        nullable_items: List[Optional[int]]
+        scores: Dict[str, float]
+        counts: Optional[Dict[str, Optional[int]]]
+
+    assert pydantic_to_schema(TestModel) == pydantic_to_schema(Concrete)
+
+
+def test_abstract_sequence_and_mapping_round_trip(mem_db):
+    class TestModel(LanceModel):
+        values: Sequence[int]
+        scores: Mapping[str, float]
+        vector: Vector(2)
+
+    rows = [
+        TestModel(values=[1, 2], scores={"a": 1.5}, vector=[1.0, 2.0]),
+        TestModel(values=[], scores={}, vector=[3.0, 4.0]),
+    ]
+    tbl = mem_db.create_table("test", schema=TestModel)
+    tbl.add(rows)
+
+    assert tbl.search().to_pydantic(TestModel) == rows
+
+
+@pytest.mark.parametrize("annotation", [Sequence, Mapping])
+def test_bare_abstract_collection_raises_type_error(annotation):
+    class TestModel(LanceModel):
+        value: annotation
+
+    with pytest.raises(TypeError, match="Specify the"):
+        pydantic_to_schema(TestModel)
+
+
+@pytest.mark.parametrize("annotation", [Sequence[float], Optional[Sequence[float]]])
+def test_embedding_sequence(annotation):
+    embedding = MockTextEmbeddingFunction.create()
+
+    class Row(LanceModel):
+        text: str = embedding.SourceField()
+        vector: annotation = embedding.VectorField()
+
+    field = pydantic_to_schema(Row).field("vector")
+    assert field.type == pa.list_(pa.float32(), embedding.ndims())
+    assert field.nullable
+    assert Row.parse_embedding_functions()[0].vector_column == "vector"
+
+
+def test_embedding_sequence_round_trip(mem_db):
+    embedding = MockTextEmbeddingFunction.create()
+
+    class Row(LanceModel):
+        text: str = embedding.SourceField()
+        vector: Sequence[float] = embedding.VectorField()
+
+    tbl = mem_db.create_table("test", schema=Row)
+    tbl.add([{"text": "hello"}])
+
+    assert len(tbl.to_arrow().column("vector")[0]) == embedding.ndims()
+
+
 def test_literal_time_and_timedelta_round_trip(mem_db):
     class TestModel(LanceModel):
         status: Literal["todo", "done"]
@@ -1723,6 +1799,137 @@ def test_literal_time_and_timedelta_round_trip(mem_db):
             duration=timedelta(days=1, microseconds=5),
             vector=[3.0, 4.0],
         ),
+    ]
+    tbl = mem_db.create_table("test", schema=TestModel)
+    tbl.add(rows)
+
+    assert tbl.search().to_pydantic(TestModel) == rows
+
+
+def test_aware_and_naive_datetime_types():
+    class TestModel(pydantic.BaseModel):
+        aware: pydantic.AwareDatetime
+        aware_with_tz: pydantic.AwareDatetime = Field(
+            json_schema_extra={"tz": "Asia/Shanghai"}
+        )
+        aware_list: List[pydantic.AwareDatetime]
+        opt_aware: Optional[pydantic.AwareDatetime] = None
+        naive: pydantic.NaiveDatetime
+        naive_list: List[pydantic.NaiveDatetime]
+        opt_naive: Optional[pydantic.NaiveDatetime] = Field(
+            default=None, json_schema_extra={"tz": None}
+        )
+
+    schema = pydantic_to_schema(TestModel)
+
+    assert schema.field("aware").type == pa.timestamp("us", tz="UTC")
+    assert schema.field("aware_with_tz").type == pa.timestamp("us", tz="Asia/Shanghai")
+    assert schema.field("aware_list").type == pa.list_(pa.timestamp("us", tz="UTC"))
+    assert schema.field("opt_aware").type == pa.timestamp("us", tz="UTC")
+    assert schema.field("opt_aware").nullable
+    assert schema.field("naive").type == pa.timestamp("us")
+    assert schema.field("naive_list").type == pa.list_(pa.timestamp("us"))
+    assert schema.field("opt_naive").type == pa.timestamp("us")
+    assert schema.field("opt_naive").nullable
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        pydantic.NaiveDatetime,
+        Optional[pydantic.NaiveDatetime],
+        List[pydantic.NaiveDatetime],
+    ],
+    ids=["field", "optional", "list"],
+)
+def test_naive_datetime_rejects_timezone_extra(annotation):
+    model = pydantic.create_model(
+        "TestModel",
+        timestamp=(annotation, Field(json_schema_extra={"tz": "Asia/Shanghai"})),
+    )
+
+    with pytest.raises(ValueError, match="NaiveDatetime.*'tz'.*json_schema_extra"):
+        pydantic_to_schema(model)
+
+
+@pytest.mark.parametrize(
+    ("storage_timezone", "expected_offset"),
+    [(None, timedelta(0)), ("Asia/Shanghai", timedelta(hours=8))],
+    ids=["utc-default", "timezone-override"],
+)
+def test_aware_and_naive_datetime_round_trip(mem_db, storage_timezone, expected_offset):
+    class TestModel(LanceModel):
+        aware: pydantic.AwareDatetime = Field(
+            json_schema_extra={"tz": storage_timezone}
+        )
+        naive: pydantic.NaiveDatetime
+        vector: Vector(2)
+
+    rows = [
+        TestModel(
+            aware=datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc),
+            naive=datetime(2026, 1, 2, 3, 4, 5),
+            vector=[1.0, 2.0],
+        ),
+        TestModel(
+            aware=datetime(
+                2026, 6, 7, 8, 9, 10, 11, tzinfo=timezone(timedelta(hours=6))
+            ),
+            naive=datetime(2026, 6, 7, 8, 9, 10, 11),
+            vector=[3.0, 4.0],
+        ),
+    ]
+    tbl = mem_db.create_table("test", schema=TestModel)
+    tbl.add(rows)
+
+    result = tbl.search().to_pydantic(TestModel)
+    assert result == rows  # Aware datetime equality compares instants.
+    assert all(row.aware.utcoffset() == expected_offset for row in result)
+
+
+def test_past_and_future_date_types():
+    class TestModel(pydantic.BaseModel):
+        past_date: pydantic.PastDate
+        future_date: pydantic.FutureDate
+        opt_past_date: Optional[pydantic.PastDate] = None
+        future_date_list: List[pydantic.FutureDate]
+        past_dt: pydantic.PastDatetime
+        future_dt: pydantic.FutureDatetime
+        past_dt_with_tz: pydantic.PastDatetime = Field(json_schema_extra={"tz": "UTC"})
+        opt_future_dt: Optional[pydantic.FutureDatetime] = None
+        past_dt_list: List[pydantic.PastDatetime]
+
+    schema = pydantic_to_schema(TestModel)
+
+    assert schema.field("past_date").type == pa.date32()
+    assert schema.field("future_date").type == pa.date32()
+    assert schema.field("opt_past_date").type == pa.date32()
+    assert schema.field("opt_past_date").nullable
+    assert schema.field("future_date_list").type == pa.list_(pa.date32())
+    assert schema.field("past_dt").type == pa.timestamp("us")
+    assert schema.field("future_dt").type == pa.timestamp("us")
+    assert schema.field("past_dt_with_tz").type == pa.timestamp("us", tz="UTC")
+    assert schema.field("opt_future_dt").type == pa.timestamp("us")
+    assert schema.field("opt_future_dt").nullable
+    assert schema.field("past_dt_list").type == pa.list_(pa.timestamp("us"))
+
+
+def test_past_and_future_date_round_trip(mem_db):
+    class TestModel(LanceModel):
+        past_date: pydantic.PastDate
+        future_date: pydantic.FutureDate
+        past_dt: pydantic.PastDatetime
+        future_dt: pydantic.FutureDatetime
+        vector: Vector(2)
+
+    rows = [
+        TestModel(
+            past_date=date(2020, 1, 2),
+            future_date=date(2999, 1, 2),
+            past_dt=datetime(2020, 1, 2, 3, 4, 5),
+            future_dt=datetime(2999, 1, 2, 3, 4, 5),
+            vector=[1.0, 2.0],
+        )
     ]
     tbl = mem_db.create_table("test", schema=TestModel)
     tbl.add(rows)

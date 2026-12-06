@@ -547,9 +547,10 @@ impl NativeStagedWrite {
             .await?
             .filter(|commit| commit.uuid == uuid)
             .ok_or_else(|| invalid("cannot verify published files for staged write cleanup"))?;
-        let fragments = match committed.operation {
-            Operation::Append { fragments } | Operation::Overwrite { fragments, .. } => fragments,
-            _ => return Err(invalid("staged write published an unexpected operation")),
+        let (Operation::Append { fragments } | Operation::Overwrite { fragments, .. }) =
+            committed.operation
+        else {
+            return Err(invalid("staged write published an unexpected operation"));
         };
         Ok(fragments
             .into_iter()

@@ -21,6 +21,7 @@ use lancedb::index::scalar::{
 };
 use lancedb::query::AnalyzePlanDistributedMetrics;
 use lancedb::query::ExecutableQuery;
+use lancedb::query::HasQuery;
 use lancedb::query::Query as LanceDbQuery;
 use lancedb::query::QueryBase;
 use lancedb::query::QueryExecutionOptions;
@@ -178,8 +179,10 @@ impl Query {
     }
 
     #[napi]
-    pub fn fast_search(&mut self) {
-        self.inner = self.inner.clone().fast_search();
+    pub fn fast_search(&mut self, enabled: Option<bool>) {
+        self.inner
+            .mut_query()
+            .set_fast_search(enabled.unwrap_or(true));
     }
 
     #[napi]
@@ -423,8 +426,10 @@ impl VectorQuery {
     }
 
     #[napi]
-    pub fn fast_search(&mut self) {
-        self.inner = self.inner.clone().fast_search();
+    pub fn fast_search(&mut self, enabled: Option<bool>) {
+        self.inner
+            .mut_query()
+            .set_fast_search(enabled.unwrap_or(true));
     }
 
     #[napi]

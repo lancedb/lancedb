@@ -962,13 +962,22 @@ export class StandardQueryBase<
   }
 
   /**
-   * Skip searching un-indexed data. This can make search faster, but will miss
-   * any data that is not yet indexed.
+   * Control whether this query skips unindexed data. Skipping it can make
+   * search faster at the cost of missing rows that have not been indexed yet.
    *
-   * Use {@link Table#optimize} to index all un-indexed data.
+   * Without a call to this method, Enterprise uses the deployment default
+   * and Embedded allows searching unindexed data. Use {@link Table#optimize}
+   * to index unindexed data.
+   *
+   * @param enabled - Pass `false` to allow searching unindexed data.
+   * Defaults to `true` when called without an argument.
+   * @example
+   * ```ts
+   * const results = await table.vectorSearch(vector).fastSearch(false).toArray();
+   * ```
    */
-  fastSearch(): this {
-    this.doCall((inner: NativeQueryType) => inner.fastSearch());
+  fastSearch(enabled?: boolean): this {
+    this.doCall((inner) => inner.fastSearch(enabled));
     return this;
   }
 

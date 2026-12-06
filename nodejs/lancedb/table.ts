@@ -352,6 +352,24 @@ export interface OptimizeOptions {
   deleteUnverified: boolean;
 }
 
+/** Settings for index maintenance on LanceDB Embedded. */
+export interface OptimizeIndicesOptions {
+  /** Number of recent segments to merge, from 0 to 4294967295. Zero requests a new delta segment. Omit to let Lance select how to merge segments. */
+  numIndicesToMerge?: number;
+  /** Allow IVF partition rebalancing with an explicit merge count. Defaults to false. */
+  enablePartitionRebalancing?: boolean;
+  /** Names of the indices to update. Omit to update all indices. */
+  indexNames?: string[];
+  /** Retrain vector indices on the current data. Defaults to false. */
+  retrain?: boolean;
+  /** Positive safe-integer row limit for packing fragments into build tasks. Unbounded by default. */
+  maxRowsPerTask?: number;
+  /** Positive safe-integer row limit for packing output segments. Unbounded by default. */
+  maxRowsPerSegment?: number;
+  /** Positive safe-integer physical row budget for merging at least two complete vector index segments, starting with the newest. Unset by default. */
+  maxRowsToConsolidate?: number;
+}
+
 export interface Version {
   version: number;
   timestamp: Date;
@@ -585,7 +603,12 @@ export abstract class Table {
   }
 
   /**
-   * Update existing records in the Table
+   * Update existing records in the table.
+   *
+   * Direct column values also accept signed 64-bit `bigint` and
+   * `Float32Array` with finite elements. For example, pass the result of
+   * `toArray()` on an Arrow Float32 vector.
+   *
    * @param opts.values The values to update. The keys are the column names and the values
    * are the values to set.
    * @returns {Promise<UpdateResult>} A promise that resolves to an object containing
@@ -597,7 +620,9 @@ export abstract class Table {
    */
   abstract update(
     opts: {
-      values: Map<string, IntoSql> | Record<string, IntoSql>;
+      values:
+        | Map<string, IntoSql | bigint | Float32Array>
+        | Record<string, IntoSql | bigint | Float32Array>;
     } & Partial<UpdateOptions>,
   ): Promise<UpdateResult>;
   /**
@@ -1743,18 +1768,28 @@ export abstract class Table {
    * {@link Table.waitForIndex} to wait until an index is ready.
    */
   abstract listIndices(): Promise<IndexConfig[]>;
+
+  /**
+   * Run index maintenance on a LanceDB Embedded table.
+   *
+   * The returned promise rejects if the backend does not support explicit index maintenance.
+   *
+   * @example
+   * await table.optimizeIndices({ indexNames: ["id_idx"] });
+   */
+  async optimizeIndices(_options?: OptimizeIndicesOptions): Promise<void> {
+    throw new Error("optimizeIndices is not supported on this table type");
+  }
+
   /**
    * Tokenize a full-text search query using the tokenizer configured on an FTS index.
    *
    * Specify exactly one of `column` or `indexName`.
    *
-   * Model-backed tokenizers such as `jieba/*` and `lindera/*` are rebuilt in
-   * the client process from index metadata. In LanceDB Enterprise, this means the
-   * same tokenizer model files must also exist locally (under
-   * `LANCE_LANGUAGE_MODEL_HOME`) and must match the files the server uses. A
-   * mismatch cannot be detected: the returned tokens may differ from what the
-   * server's index produces. If the model files are missing, an error naming
-   * the tokenizer is raised.
+   * Tokenization runs on the client. Supported Jieba and Lindera dictionaries
+   * are downloaded on first use and reused offline. For an Enterprise index,
+   * the client dictionary must match the server's dictionary. To use a
+   * preinstalled dictionary, set `LANCE_LANGUAGE_MODEL_HOME`.
    */
   abstract tokenize(
     query: string,
@@ -1784,7 +1819,11 @@ export abstract class Table {
    */
   abstract indexStats(name: string): Promise<IndexStatistics | undefined>;
 
-  /** Returns table and fragment statistics
+  /** Returns table and fragment statistics.
+   *
+   * In LanceDB Enterprise, statistics for a checked-out version require
+   * server support for versioned table statistics. Older servers return
+   * statistics for the latest version of the selected branch.
    *
    * @returns {TableStatistics} The table and fragment statistics
    *
@@ -1869,7 +1908,7 @@ export class LocalTable extends Table {
       throw new Error("retries must be an integer between 0 and 255");
     }
     const mode = options?.mode ?? "append";
-    const buffer = await addDataToBuffer(data, mode, () => this.schema());
+    const buffer = await addDataToBuffer(data, mode, () => this.inner.schema());
     // Wrap the user callback so a thrown error doesn't surface as an
     // unhandled exception (the callback fires from a napi threadsafe
     // function — exceptions there crash the process).
@@ -1912,7 +1951,9 @@ export class LocalTable extends Table {
     optsOrUpdates:
       | (Map<string, string> | Record<string, string>)
       | ({
-          values: Map<string, IntoSql> | Record<string, IntoSql>;
+          values:
+            | Map<string, IntoSql | bigint | Float32Array>
+            | Record<string, IntoSql | bigint | Float32Array>;
         } & Partial<UpdateOptions>)
       | ({
           valuesSql: Map<string, string> | Record<string, string>;
@@ -2560,6 +2601,18 @@ export class LocalTable extends Table {
     );
   }
 
+  async optimizeIndices(options?: OptimizeIndicesOptions): Promise<void> {
+    await this.inner.optimizeIndices(
+      options?.numIndicesToMerge,
+      options?.enablePartitionRebalancing,
+      options?.indexNames,
+      options?.retrain,
+      options?.maxRowsPerTask,
+      options?.maxRowsPerSegment,
+      options?.maxRowsToConsolidate,
+    );
+  }
+
   async listIndices(): Promise<IndexConfig[]> {
     return await this.inner.listIndices();
   }
@@ -2605,7 +2658,11 @@ export class LocalTable extends Table {
 
   mergeInsert(on: string | string[]): MergeInsertBuilder {
     on = Array.isArray(on) ? on : [on];
-    return new MergeInsertBuilder(this.inner.mergeInsert(on), this.schema());
+    return new MergeInsertBuilder(
+      this.inner.mergeInsert(on),
+      undefined,
+      this.inner.schema(),
+    );
   }
 
   /**
@@ -2771,13 +2828,13 @@ export interface CreateBranchOptions {
 async function addDataToBuffer(
   data: Data,
   mode: AddDataOptions["mode"],
-  inputSchema: () => Promise<Schema>,
+  inputSchemaBytes: () => Promise<Buffer>,
 ): Promise<Buffer> {
-  const schema =
-    mode === "overwrite" && isArrowTable(data)
-      ? sanitizeSchema(data.schema)
-      : await inputSchema();
-  return fromDataToBuffer(data, undefined, schema);
+  if (mode === "overwrite" && isArrowTable(data)) {
+    return fromDataToBuffer(data, undefined, sanitizeSchema(data.schema));
+  }
+  const schema = tableFromIPC(await inputSchemaBytes()).schema;
+  return fromDataToBuffer(data, undefined, schema, { schemaTrusted: true });
 }
 
 /**
@@ -2810,9 +2867,9 @@ export class StagedWrite {
    * nested field metadata are supported.
    */
   async add(data: Data, options?: { idempotencyKey?: string }): Promise<void> {
-    const buffer = await addDataToBuffer(data, this.#inner.mode, async () => {
-      return tableFromIPC(await this.#inner.inputSchema()).schema;
-    });
+    const buffer = await addDataToBuffer(data, this.#inner.mode, () =>
+      this.#inner.inputSchema(),
+    );
     await this.#inner.add(buffer, options?.idempotencyKey);
   }
 
