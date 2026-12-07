@@ -121,19 +121,17 @@ to its own `./lancedb-quickstart` folder, so it never touches your tables:
 
 ```python
 import lancedb
-import numpy as np
 import torch
 from lancedb.streaming import StreamingDataset
 
-# Example rows: a caption, the image size and an embedding for each image
+# A few images: a caption, the image size and an embedding for each
 data = [
-    {
-        "caption": f"photo {i}" if i % 10 else None,
-        "width": 128 * (i % 4 + 1),
-        "height": 256,
-        "vector": np.random.rand(64),
-    }
-    for i in range(1000)
+    {"caption": "cat on a sofa",        "width": 1024, "height": 768,  "vector": [0.9, 0.1, 0.0, 0.2]},
+    {"caption": "cat in a window",      "width": 800,  "height": 600,  "vector": [0.8, 0.2, 0.1, 0.1]},
+    {"caption": "dog at the beach",     "width": 1280, "height": 720,  "vector": [0.1, 0.9, 0.2, 0.0]},
+    {"caption": "portrait of a dog",    "width": 600,  "height": 900,  "vector": [0.2, 0.8, 0.1, 0.1]},
+    {"caption": None,                   "width": 1024, "height": 768,  "vector": [0.5, 0.5, 0.5, 0.5]},
+    {"caption": "city street at night", "width": 1920, "height": 1080, "vector": [0.0, 0.1, 0.9, 0.8]},
 ]
 
 db = lancedb.connect("./lancedb-quickstart")    # or s3://bucket/path
@@ -142,11 +140,11 @@ tbl = db.create_table("images", data)
 # Transform: add a feature column without rewriting the table
 tbl.add_columns({"aspect_ratio": "CAST(width AS FLOAT) / height"})
 
-# Search: find images similar to photo 1, filtered on the new feature
-query_embedding = data[1]["vector"]
-hits = tbl.search(query_embedding).where("aspect_ratio >= 1").limit(10).to_pandas()
+# Search: find images like the cat on a sofa, landscape only (using the new feature)
+query_embedding = data[0]["vector"]
+hits = tbl.search(query_embedding).where("aspect_ratio >= 1").limit(2).to_pandas()
 
-# Curate: drop low-quality rows
+# Curate: drop portrait images and rows with no caption
 tbl.delete("aspect_ratio < 1 OR caption IS NULL")
 
 # Train: pin this version, then stream shuffled batches into PyTorch
