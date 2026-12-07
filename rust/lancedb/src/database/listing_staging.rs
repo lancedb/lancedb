@@ -366,10 +366,11 @@ fn open_dir_anchor(path: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
 /// is true or process-umask default when false) and automatically removed on
 /// drop unless disarmed after atomic publication.
 ///
-/// On Unix, cleanup and publication are bound to the exact
-/// `(parent_fd, dir_name, dir_fd, (dev, ino))` created by this guard so a
-/// replacement directory or symlink swapped into a shared parent directory can
-/// never be published, deleted, or traversed.
+/// On Unix, cleanup is bound to the exact `(parent_fd, dir_name, dir_fd, (dev, ino))`
+/// created by this guard so a replacement directory or symlink swapped into a
+/// shared parent directory is never deleted or traversed on drop. Publication
+/// verifies `(dev, ino)` before calling `renameat` (the strongest check POSIX
+/// `renameat` supports without an inode-keyed rename syscall).
 struct StagingDirGuard {
     path: PathBuf,
     #[cfg(unix)]
@@ -1334,12 +1335,14 @@ impl VerifiedVersionsDir {
     }
 }
 
-fn v1_conflict_error(strict_create_only: bool, base_path_str: String) -> CommitError {
-    if strict_create_only {
-        CommitError::OtherError(lance::Error::dataset_already_exists(base_path_str))
-    } else {
-        CommitError::CommitConflict
-    }
+fn v1_conflict_error(_strict_create_only: bool, base_path_str: String) -> CommitError {
+    // Always return structured `DatasetAlreadyExists` for version-1 creation
+    // conflicts (both `Create` and initial-create `Overwrite`). In Lance
+    // v16.0.0-beta.11+, `CommitError::CommitConflict` during cross-scheme V1/V2
+    // initial creation is converted by `verify_commit_outcome` into an opaque
+    // string-backed `CommitStatusUnknownError`, whereas returning
+    // `DatasetAlreadyExists` preserves the definitive local conflict error.
+    CommitError::OtherError(lance::Error::dataset_already_exists(base_path_str))
 }
 
 /// Atomically publishes initial version 1 by staging the single manifest inside
