@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import math
 import sys
 from abc import ABC, abstractmethod
@@ -56,6 +57,7 @@ from .rerankers.base import Reranker
 from .rerankers.rrf import RRFReranker
 from .rerankers.util import check_reranker_result
 from .schema import (
+    _is_json_field,
     blob_column_paths,
     is_blob_like_field,
     schema_has_blob_field,
@@ -105,6 +107,63 @@ if TYPE_CHECKING:
     from .table import AsyncTable, Table
 
 T = TypeVar("T", bound="LanceModel")
+
+
+def _parse_json_value(value: Any, field: pa.Field) -> Any:
+    if value is None:
+        return None
+
+    if _is_json_field(field):
+        if not isinstance(value, str):
+            return value
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return value
+
+    if pa.types.is_struct(field.type) and isinstance(value, dict):
+        child_fields = {child.name: child for child in field.type}
+        return {
+            name: _parse_json_value(child_value, child_fields[name])
+            if name in child_fields
+            else child_value
+            for name, child_value in value.items()
+        }
+
+    if (
+        pa.types.is_list(field.type)
+        or pa.types.is_large_list(field.type)
+        or pa.types.is_fixed_size_list(field.type)
+    ) and isinstance(value, list):
+        return [_parse_json_value(item, field.type.value_field) for item in value]
+
+    if pa.types.is_map(field.type) and isinstance(value, list):
+        entries = []
+        for entry in value:
+            if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                return value
+            key, item = entry
+            entries.append(
+                (
+                    _parse_json_value(key, field.type.key_field),
+                    _parse_json_value(item, field.type.item_field),
+                )
+            )
+        return entries
+
+    return value
+
+
+def _to_pylist(table: pa.Table, parse_json: bool) -> List[dict]:
+    rows = table.to_pylist()
+    if not parse_json:
+        return rows
+
+    fields = list(table.schema)
+    return [
+        {field.name: _parse_json_value(row[field.name], field) for field in fields}
+        for row in rows
+    ]
 
 
 def _top_level_alias_key(alias: Any) -> str | None:
@@ -2502,6 +2561,7 @@ class LanceQueryBuilder(ABC):
         *,
         timeout: Optional[timedelta] = None,
         blob_mode: BlobMode = "lazy",
+        parse_json: bool = False,
     ) -> List[dict]:
         """
         Execute the query and return the results as a list of dictionaries.
@@ -2517,9 +2577,27 @@ class LanceQueryBuilder(ABC):
             If None, wait indefinitely.
         blob_mode: str, default "lazy"
             Passed through to :meth:`to_arrow`.
+        parse_json: bool
+            If True, parse values in JSON columns into native Python objects.
+            Defaults to False, returning JSON values as strings.
+
+        Examples
+        --------
+        >>> import lancedb
+        >>> import pyarrow as pa
+        >>> metadata = {b"ARROW:extension:name": b"arrow.json"}
+        >>> field = pa.field("metadata", pa.string(), metadata=metadata)
+        >>> db = lancedb.connect("memory://")
+        >>> table = db.create_table(
+        ...     "json_to_list", [{"metadata": '{"source":"api"}'}],
+        ...     schema=pa.schema([field]),
+        ... )
+        >>> query = table.search()
+        >>> assert query.to_list() == [{"metadata": '{"source":"api"}'}]
+        >>> assert query.to_list(parse_json=True) == [{"metadata": {"source": "api"}}]
         """
         validate_blob_mode(blob_mode)
-        return self._to_arrow_in_mode(timeout, blob_mode).to_pylist()
+        return _to_pylist(self._to_arrow_in_mode(timeout, blob_mode), parse_json)
 
     def _uses_builtin_to_arrow(self) -> bool:
         return (
@@ -3922,17 +4000,27 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         self._bypass_vector_index = True
         return self
 
-    def fast_search(self) -> LanceVectorQueryBuilder:
+    def fast_search(self, enabled: bool = True) -> LanceVectorQueryBuilder:
         """
-        Skip a flat search of unindexed data. This will improve
-        search performance but search results will not include unindexed data.
+        Control whether this query skips unindexed data.
+
+        Skipping unindexed data (``True``) can improve search performance, but
+        results will not include rows that have not been indexed yet. Pass
+        ``False`` to include unindexed rows when an Enterprise deployment
+        enables fast search by default.
+
+        Parameters
+        ----------
+        enabled : bool, default True
+            ``True`` searches only indexed data. ``False`` includes unindexed
+            rows.
 
         Returns
         -------
         LanceVectorQueryBuilder
             The LanceVectorQueryBuilder object.
         """
-        self._fast_search = True
+        self._fast_search = enabled
         return self
 
 
@@ -4050,17 +4138,27 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             f"got {type(query).__name__}"
         )
 
-    def fast_search(self) -> LanceFtsQueryBuilder:
+    def fast_search(self, enabled: bool = True) -> LanceFtsQueryBuilder:
         """
-        Skip a flat search of unindexed data. This will improve
-        search performance but search results will not include unindexed data.
+        Control whether this query skips unindexed data.
+
+        Skipping unindexed data (``True``) can improve search performance, but
+        results will not include rows that have not been indexed yet. Pass
+        ``False`` to include unindexed rows when an Enterprise deployment
+        enables fast search by default.
+
+        Parameters
+        ----------
+        enabled : bool, default True
+            ``True`` searches only indexed data. ``False`` includes unindexed
+            rows.
 
         Returns
         -------
         LanceFtsQueryBuilder
             The LanceFtsQueryBuilder object.
         """
-        self._fast_search = True
+        self._fast_search = enabled
         return self
 
     def to_query_object(self) -> Query:
@@ -4165,6 +4263,29 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
 
 class LanceEmptyQueryBuilder(LanceQueryBuilder):
     _fast_search: Optional[bool] = None
+
+    def fast_search(self, enabled: bool = True) -> Self:
+        """
+        Control whether this query skips unindexed data.
+
+        Skipping unindexed data (``True``) can improve search performance, but
+        results will not include rows that have not been indexed yet. Pass
+        ``False`` to include unindexed rows when an Enterprise deployment
+        enables fast search by default.
+
+        Parameters
+        ----------
+        enabled : bool, default True
+            ``True`` searches only indexed data. ``False`` includes unindexed
+            rows.
+
+        Returns
+        -------
+        LanceEmptyQueryBuilder
+            The LanceEmptyQueryBuilder object.
+        """
+        self._fast_search = enabled
+        return self
 
     def limit(self, limit: Union[int, None]) -> Self:
         """Set the maximum rows for a plain scan. Zero returns no rows.
@@ -5037,18 +5158,28 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         self._bypass_vector_index = True
         return self
 
-    def fast_search(self) -> LanceHybridQueryBuilder:
+    def fast_search(self, enabled: bool = True) -> LanceHybridQueryBuilder:
         """
-        Skip a flat search of unindexed data in both the vector and the full
-        text search. This will improve search performance but search results
-        will not include unindexed data.
+        Control whether this query skips unindexed data in both the vector and
+        the full text search.
+
+        Skipping unindexed data (``True``) can improve search performance, but
+        results will not include rows that have not been indexed yet. Pass
+        ``False`` to include unindexed rows when an Enterprise deployment
+        enables fast search by default.
+
+        Parameters
+        ----------
+        enabled : bool, default True
+            ``True`` searches only indexed data. ``False`` includes unindexed
+            rows.
 
         Returns
         -------
         LanceHybridQueryBuilder
             The LanceHybridQueryBuilder object.
         """
-        self._fast_search = True
+        self._fast_search = enabled
         return self
 
     def explain_plan(self, verbose: Optional[bool] = False) -> str:
@@ -5864,6 +5995,7 @@ class AsyncQueryBase(object):
         timeout: Optional[timedelta] = None,
         *,
         blob_mode: BlobMode = "lazy",
+        parse_json: bool = False,
     ) -> List[dict]:
         """
         Execute the query and return the results as a list of dictionaries.
@@ -5880,8 +6012,32 @@ class AsyncQueryBase(object):
             complete within the specified time, an error will be raised.
         blob_mode: str, default "lazy"
             Passed through to :meth:`to_arrow`.
+        parse_json: bool
+            If True, parse values in JSON columns into native Python objects.
+            Defaults to False, returning JSON values as strings.
+
+        Examples
+        --------
+        >>> import asyncio
+        >>> import lancedb
+        >>> import pyarrow as pa
+        >>> async def example():
+        ...     metadata = {b"ARROW:extension:name": b"arrow.json"}
+        ...     field = pa.field("metadata", pa.string(), metadata=metadata)
+        ...     db = await lancedb.connect_async("memory://")
+        ...     table = await db.create_table(
+        ...         "json_to_list", [{"metadata": '{"source":"api"}'}],
+        ...         schema=pa.schema([field]),
+        ...     )
+        ...     query = table.query()
+        ...     assert await query.to_list() == [{"metadata": '{"source":"api"}'}]
+        ...     parsed = await query.to_list(parse_json=True)
+        ...     assert parsed == [{"metadata": {"source": "api"}}]
+        >>> asyncio.run(example())
         """
-        return (await self.to_arrow(timeout=timeout, blob_mode=blob_mode)).to_pylist()
+        return _to_pylist(
+            await self.to_arrow(timeout=timeout, blob_mode=blob_mode), parse_json
+        )
 
     async def to_pandas(
         self,
@@ -6302,18 +6458,25 @@ class AsyncStandardQuery(AsyncQueryBase):
             self._inner.order_by([o.model_dump() for o in normalized])
         return self
 
-    def fast_search(self) -> Self:
+    def fast_search(self, enabled: bool = True) -> Self:
         """
-        Skip searching un-indexed data.
+        Control whether this query skips unindexed data.
 
-        This can make queries faster, but will miss any data that has not been
-        indexed.
+        Skipping unindexed data (``True``) can make queries faster, but will miss
+        any data that has not been indexed. Pass ``False`` to include unindexed
+        rows when an Enterprise deployment enables fast search by default.
 
         !!! tip
             You can add new data into an existing index by calling
             [AsyncTable.optimize][lancedb.table.AsyncTable.optimize].
+
+        Parameters
+        ----------
+        enabled : bool, default True
+            ``True`` searches only indexed data. ``False`` includes unindexed
+            rows.
         """
-        self._inner.fast_search()
+        self._inner.fast_search(enabled)
         return self
 
     def use_rte(self, enable: bool) -> Self:
@@ -7863,6 +8026,7 @@ class BaseQueryBuilder(object):
         timeout: Optional[timedelta] = None,
         *,
         blob_mode: BlobMode = "lazy",
+        parse_json: bool = False,
     ) -> List[dict]:
         """
         Execute the query and return the results as a list of dictionaries.
@@ -7879,8 +8043,28 @@ class BaseQueryBuilder(object):
             complete within the specified time, an error will be raised.
         blob_mode: str, default "lazy"
             Passed through to :meth:`to_arrow`.
+        parse_json: bool
+            If True, parse values in JSON columns into native Python objects.
+            Defaults to False, returning JSON values as strings.
+
+        Examples
+        --------
+        >>> import lancedb
+        >>> import pyarrow as pa
+        >>> metadata = {b"ARROW:extension:name": b"arrow.json"}
+        >>> field = pa.field("metadata", pa.string(), metadata=metadata)
+        >>> db = lancedb.connect("memory://")
+        >>> table = db.create_table(
+        ...     "json_to_list", [{"metadata": '{"source":"api"}'}],
+        ...     schema=pa.schema([field]),
+        ... )
+        >>> query = table.take_offsets([0])
+        >>> assert query.to_list() == [{"metadata": '{"source":"api"}'}]
+        >>> assert query.to_list(parse_json=True) == [{"metadata": {"source": "api"}}]
         """
-        return LOOP.run(self._inner.to_list(timeout, blob_mode=blob_mode))
+        return LOOP.run(
+            self._inner.to_list(timeout, blob_mode=blob_mode, parse_json=parse_json)
+        )
 
     def to_pandas(
         self,

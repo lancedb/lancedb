@@ -136,6 +136,8 @@ from .util import (
 )
 from .index import lang_mapping
 from .schema import (
+    _field_extension_name,
+    _is_json_field,
     _restore_blob_extensions,
     blob_v2_column_paths,
     is_blob_v2_field,
@@ -1305,24 +1307,6 @@ def _is_binary_like(data_type: pa.DataType) -> bool:
         or pa.types.is_large_binary(data_type)
         or pa.types.is_binary_view(data_type)
     )
-
-
-def _field_extension_name(field: pa.Field) -> Optional[str]:
-    extension_name = getattr(field.type, "extension_name", None)
-    if extension_name is not None:
-        return extension_name
-
-    metadata = field.metadata or {}
-    extension_name = metadata.get(b"ARROW:extension:name") or metadata.get(
-        "ARROW:extension:name"
-    )
-    if isinstance(extension_name, bytes):
-        return extension_name.decode()
-    return extension_name
-
-
-def _is_json_field(field: pa.Field) -> bool:
-    return _field_extension_name(field) in ("arrow.json", "lance.json")
 
 
 @dataclass(frozen=True)
@@ -3083,6 +3067,13 @@ class Table(ABC):
               vector column has an embedding function. Otherwise, it uses the
               embedding function for the inferred or specified vector column,
               when available.
+
+        fast_search: bool, optional
+            Skip a flat search of unindexed data. This may improve
+            search performance but search results will not include unindexed data.
+
+            Pass ``False`` to include unindexed data. The default, ``None``,
+            uses the server's fast search setting on Enterprise.
 
         operator: "AND" or "OR", optional
             Combine terms in a string full-text query; the default is OR.
@@ -5242,6 +5233,11 @@ class LanceTable(Table):
 
         branch = self.current_branch()
         version = None if branch is not None else self.version
+        # Pass caller options and let Lance resolve and refresh namespace credentials.
+        storage_options = self._conn.storage_options
+        if self._storage_options:
+            storage_options = {**(storage_options or {}), **self._storage_options}
+
         namespace_client = self._namespace_client
         if namespace_client is None:
             conn_uri = getattr(self._conn, "uri", "")
@@ -5253,7 +5249,7 @@ class LanceTable(Table):
             table_id = self._namespace_path + [self.name]
             ds = lance.dataset(
                 version=version,
-                storage_options=self._conn.storage_options,
+                storage_options=storage_options,
                 namespace_client=namespace_client,
                 table_id=table_id,
                 **kwargs,
@@ -5262,7 +5258,7 @@ class LanceTable(Table):
             ds = lance.dataset(
                 self._dataset_path,
                 version=version,
-                storage_options=self._conn.storage_options,
+                storage_options=storage_options,
                 **kwargs,
             )
         if branch is not None:
@@ -6580,6 +6576,13 @@ class LanceTable(Table):
             The column(s) to search in for full-text search.
             If None then the search is performed on all indexed columns.
             For now, only one column can be searched at a time.
+
+        fast_search: bool, optional
+            Skip a flat search of unindexed data. This may improve
+            search performance but search results will not include unindexed data.
+
+            Pass ``False`` to include unindexed data. The default, ``None``,
+            uses the server's fast search setting on Enterprise.
 
         operator: "AND" or "OR", optional
             Combine terms in a string full-text query; the default is OR.
@@ -9132,6 +9135,7 @@ class AsyncTable:
         query_type: QueryType = "auto",
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
         *,
         operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> AsyncQuery: ...
@@ -9144,6 +9148,7 @@ class AsyncTable:
         query_type: Literal["auto"] = ...,
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
         *,
         operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> Union[AsyncHybridQuery, AsyncFTSQuery, AsyncVectorQuery]: ...
@@ -9156,6 +9161,7 @@ class AsyncTable:
         query_type: Literal["hybrid"] = ...,
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
         *,
         operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> AsyncHybridQuery: ...
@@ -9168,6 +9174,7 @@ class AsyncTable:
         query_type: Literal["auto"] = ...,
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
         *,
         operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> AsyncVectorQuery: ...
@@ -9180,6 +9187,7 @@ class AsyncTable:
         query_type: Literal["fts"] = ...,
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
         *,
         operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> AsyncFTSQuery: ...
@@ -9192,6 +9200,7 @@ class AsyncTable:
         query_type: Literal["vector"] = ...,
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
         *,
         operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> AsyncVectorQuery: ...
@@ -9205,6 +9214,7 @@ class AsyncTable:
         query_type: QueryType = "auto",
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
         *,
         operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> Union[AsyncQuery, AsyncHybridQuery, AsyncFTSQuery, AsyncVectorQuery]:
@@ -9259,6 +9269,13 @@ class AsyncTable:
               when available. If an FTS index exists on the embedding source
               column, it uses hybrid search.
 
+        fast_search: bool, optional
+            Skip a flat search of unindexed data. This may improve
+            search performance but search results will not include unindexed data.
+
+            Pass ``False`` to include unindexed data. The default, ``None``,
+            uses the server's fast search setting on Enterprise.
+
         operator: "AND" or "OR", optional
             Combine terms in a string full-text query; the default is OR.
             Use ``query_type="fts"`` when the table also has embeddings.
@@ -9274,7 +9291,10 @@ class AsyncTable:
             if not isinstance(query, str) or query_type not in ("auto", "fts"):
                 raise ValueError("operator requires a string full-text query")
         if query is None:
-            return self.query()
+            builder = self.query()
+            if fast_search is not None:
+                builder = builder.fast_search(fast_search)
+            return builder
 
         async def get_embedding_func(
             vector_column_name: Optional[str],
@@ -9371,16 +9391,24 @@ class AsyncTable:
             builder = self.query().nearest_to(vector_query)
             if vector_column_name:
                 builder = builder.column(vector_column_name)
+            if fast_search is not None:
+                builder = builder.fast_search(fast_search)
             return builder
         elif query_type == "fts":
-            return self.query().nearest_to_text(
+            builder = self.query().nearest_to_text(
                 query, columns=fts_columns, operator=operator
             )
+            if fast_search is not None:
+                builder = builder.fast_search(fast_search)
+            return builder
         elif query_type == "hybrid":
             builder = self.query().nearest_to(vector_query)
             if vector_column_name:
                 builder = builder.column(vector_column_name)
-            return builder.nearest_to_text(query, columns=fts_columns)
+            builder = builder.nearest_to_text(query, columns=fts_columns)
+            if fast_search is not None:
+                builder = builder.fast_search(fast_search)
+            return builder
         else:
             raise ValueError(f"Unknown query type: '{query_type}'")
 
@@ -9450,10 +9478,8 @@ class AsyncTable:
             async_query = async_query.select(columns)
         if query.filter is not None:
             async_query = async_query.where(query.filter)
-        if query.fast_search is False:
-            async_query._inner._disable_fast_search()
-        elif query.fast_search:
-            async_query = async_query.fast_search()
+        if query.fast_search is not None:
+            async_query = async_query.fast_search(query.fast_search)
         if query.use_rte is not None:
             async_query = async_query.use_rte(query.use_rte)
         if query.with_row_id:
