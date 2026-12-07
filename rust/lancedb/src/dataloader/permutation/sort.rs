@@ -256,6 +256,7 @@ impl SplitBucket {
 struct SpillFileCache {
     open_files: HashMap<usize, File>,
     lru_order: VecDeque<usize>,
+    created_buckets: std::collections::HashSet<usize>,
 }
 
 impl SpillFileCache {
@@ -263,6 +264,7 @@ impl SpillFileCache {
         Self {
             open_files: HashMap::new(),
             lru_order: VecDeque::new(),
+            created_buckets: std::collections::HashSet::new(),
         }
     }
 
@@ -278,14 +280,24 @@ impl SpillFileCache {
                     }
                 }
             }
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .map_err(|e| Error::Other {
-                    message: format!("Failed to open permutation spill file {:?}: {}", path, e),
-                    source: Some(e.into()),
-                })?;
+            let is_new = !self.created_buckets.contains(&bucket_idx);
+            let mut opts = OpenOptions::new();
+            opts.append(true);
+            if is_new {
+                opts.create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+            }
+            let file = opts.open(path).map_err(|e| Error::Other {
+                message: format!("Failed to open permutation spill file {:?}: {}", path, e),
+                source: Some(e.into()),
+            })?;
+            if is_new {
+                self.created_buckets.insert(bucket_idx);
+            }
             self.open_files.insert(bucket_idx, file);
             self.lru_order.push_back(bucket_idx);
         }
@@ -1763,7 +1775,14 @@ fn write_sorted_run_to_ipc(
     max_chunk_rows: usize,
 ) -> Result<SpilledIpcRun> {
     let has_seq = seq_col_idx.is_some();
-    let file = File::create(&path).map_err(|e| Error::Other {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&path).map_err(|e| Error::Other {
         message: format!(
             "Failed to create external sort spill file {:?}: {}",
             path, e
@@ -4023,5 +4042,98 @@ mod tests {
             idx += len;
         }
         assert!(seen.into_iter().all(|v| v));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_spill_files_use_exclusive_0600_creation_unix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let spill_dir = TemporaryDirectory::OsDefault.create_temp_dir().unwrap();
+        assert_eq!(
+            std::fs::metadata(spill_dir.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        // Split bucket spill file: first write creates exclusively with 0o600,
+        // subsequent write after eviction appends cleanly, and a pre-existing
+        // file at a fresh bucket path is rejected by `create_new`.
+        let mut cache = SpillFileCache::new();
+        let split_path = spill_dir.path().join("split_0.bin");
+        cache.write_u64_slice(0, &split_path, &[1, 2, 3]).unwrap();
+        assert_eq!(
+            std::fs::metadata(&split_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        cache.close_all().unwrap();
+        cache.write_u64_slice(0, &split_path, &[4, 5]).unwrap();
+        cache.close_all().unwrap();
+        assert_eq!(
+            std::fs::metadata(&split_path).unwrap().len(),
+            5 * std::mem::size_of::<u64>() as u64
+        );
+
+        let pre_existing = spill_dir.path().join("split_1.bin");
+        std::fs::write(&pre_existing, b"keep").unwrap();
+        let err = cache
+            .write_u64_slice(1, &pre_existing, &[99])
+            .expect_err("fresh split spill file must not append to pre-existing path");
+        assert!(err.to_string().contains("Failed to open permutation spill"));
+        assert_eq!(std::fs::read(&pre_existing).unwrap(), b"keep");
+
+        // IPC run spill file: creates exclusively with 0o600 and refuses to
+        // truncate a pre-existing file.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::UInt64, false),
+            Field::new(ROW_ID, DataType::UInt64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt64Array::from(vec![3u64, 1, 2])),
+                Arc::new(UInt64Array::from(vec![10u64, 20, 30])),
+            ],
+        )
+        .unwrap();
+        let converter = RowConverter::new(vec![SortField::new(DataType::UInt64)]).unwrap();
+        let ipc_path = spill_dir.path().join("run_0.ipc");
+        write_sorted_run_to_ipc(
+            ipc_path.clone(),
+            vec![batch.clone()],
+            &schema,
+            0,
+            None,
+            &converter,
+            64 * 1024,
+            1024,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(&ipc_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let pre_existing_ipc = spill_dir.path().join("run_1.ipc");
+        std::fs::write(&pre_existing_ipc, b"preserve").unwrap();
+        let err = write_sorted_run_to_ipc(
+            pre_existing_ipc.clone(),
+            vec![batch],
+            &schema,
+            0,
+            None,
+            &converter,
+            64 * 1024,
+            1024,
+        )
+        .expect_err("IPC spill file must not truncate a pre-existing file");
+        assert!(
+            err.to_string()
+                .contains("Failed to create external sort spill")
+        );
+        assert_eq!(std::fs::read(&pre_existing_ipc).unwrap(), b"preserve");
     }
 }

@@ -291,26 +291,135 @@ pub struct StageableLocalTarget {
     resolved_store: Arc<ObjectStore>,
 }
 
+#[cfg(unix)]
+fn stat_identity(st: &rustix::fs::Stat) -> (u64, u64) {
+    #[allow(clippy::unnecessary_cast)]
+    (st.st_dev as u64, st.st_ino as u64)
+}
+
+#[cfg(unix)]
+fn remove_dir_contents_at(dir_fd: std::os::fd::BorrowedFd<'_>) {
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat, unlinkat};
+    use std::os::fd::AsFd;
+
+    let Ok(mut dir) = Dir::read_from(dir_fd) else {
+        return;
+    };
+    let mut names = Vec::new();
+    while let Some(entry) = dir.read() {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let bytes = entry.file_name().to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        names.push(entry.file_name().to_owned());
+    }
+    drop(dir);
+
+    for name in names {
+        let Ok(st) = statat(dir_fd, name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW) else {
+            continue;
+        };
+        if FileType::from_raw_mode(st.st_mode) == FileType::Directory {
+            if let Ok(child_fd) = openat(
+                dir_fd,
+                name.as_c_str(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                remove_dir_contents_at(child_fd.as_fd());
+            }
+            let _ = unlinkat(dir_fd, name.as_c_str(), AtFlags::REMOVEDIR);
+        } else {
+            let _ = unlinkat(dir_fd, name.as_c_str(), AtFlags::empty());
+        }
+    }
+}
+
 /// Exclusive staging directory created with `0o700` permissions on Unix and
 /// automatically removed on drop unless disarmed after atomic publication.
+///
+/// On Unix, cleanup is bound to the exact `(parent_fd, dir_name, dir_fd, (dev, ino))`
+/// created by this guard so a replacement directory or symlink swapped into a
+/// shared parent directory can never be deleted or traversed on drop.
 struct StagingDirGuard {
     path: PathBuf,
+    #[cfg(unix)]
+    parent_fd: std::os::fd::OwnedFd,
+    #[cfg(unix)]
+    dir_name: std::ffi::OsString,
+    #[cfg(unix)]
+    dir_fd: std::os::fd::OwnedFd,
+    #[cfg(unix)]
+    dir_identity: (u64, u64),
     disarmed: bool,
 }
 
 impl StagingDirGuard {
     fn create_exclusive(path: PathBuf) -> std::io::Result<Self> {
-        let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
+            use rustix::fs::{AtFlags, CWD, Mode, OFlags, fstat, mkdirat, openat, unlinkat};
+            let parent = match path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            let dir_name = path
+                .file_name()
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("Staging path '{}' has no directory name", path.display()),
+                    )
+                })?
+                .to_os_string();
+            let parent_fd = openat(
+                CWD,
+                parent,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(std::io::Error::from)?;
+            mkdirat(&parent_fd, &dir_name, Mode::RWXU).map_err(std::io::Error::from)?;
+            let dir_fd = match openat(
+                &parent_fd,
+                &dir_name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    let _ = unlinkat(&parent_fd, &dir_name, AtFlags::REMOVEDIR);
+                    return Err(std::io::Error::from(e));
+                }
+            };
+            let st = match fstat(&dir_fd) {
+                Ok(st) => st,
+                Err(e) => {
+                    let _ = unlinkat(&parent_fd, &dir_name, AtFlags::REMOVEDIR);
+                    return Err(std::io::Error::from(e));
+                }
+            };
+            Ok(Self {
+                path,
+                parent_fd,
+                dir_name,
+                dir_fd,
+                dir_identity: stat_identity(&st),
+                disarmed: false,
+            })
         }
-        builder.create(&path)?;
-        Ok(Self {
-            path,
-            disarmed: false,
-        })
+        #[cfg(not(unix))]
+        {
+            let builder = std::fs::DirBuilder::new();
+            builder.create(&path)?;
+            Ok(Self {
+                path,
+                disarmed: false,
+            })
+        }
     }
 
     fn path(&self) -> &Path {
@@ -324,8 +433,36 @@ impl StagingDirGuard {
 
 impl Drop for StagingDirGuard {
     fn drop(&mut self) {
-        if !self.disarmed {
-            let _ = std::fs::remove_dir_all(&self.path);
+        if self.disarmed {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, FileType, statat, unlinkat};
+            use std::os::fd::AsFd;
+            let Ok(st) = statat(&self.parent_fd, &self.dir_name, AtFlags::SYMLINK_NOFOLLOW) else {
+                return;
+            };
+            if FileType::from_raw_mode(st.st_mode) != FileType::Directory
+                || stat_identity(&st) != self.dir_identity
+            {
+                return;
+            }
+            remove_dir_contents_at(self.dir_fd.as_fd());
+            if let Ok(st_after) = statat(&self.parent_fd, &self.dir_name, AtFlags::SYMLINK_NOFOLLOW)
+                && FileType::from_raw_mode(st_after.st_mode) == FileType::Directory
+                && stat_identity(&st_after) == self.dir_identity
+            {
+                let _ = unlinkat(&self.parent_fd, &self.dir_name, AtFlags::REMOVEDIR);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if let Ok(meta) = std::fs::symlink_metadata(&self.path)
+                && meta.file_type().is_dir()
+            {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
         }
     }
 }
@@ -815,87 +952,273 @@ fn is_object_store_manifest_staging_filename(name: &str) -> bool {
         && is_committed_manifest_filename(base)
 }
 
-fn has_committed_manifest_in_dir(versions_dir: &Path) -> std::io::Result<bool> {
-    for entry in std::fs::read_dir(versions_dir)? {
-        let entry = entry?;
-        if let Some(name) = entry.file_name().to_str()
-            && is_committed_manifest_filename(name)
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
+const INITIAL_VERSION_LOCK_FILENAME: &str = ".lancedb_v1.lock";
 
-/// Returns `true` only if the opposite naming scheme's version-1 manifest
-/// (`1.manifest` when publishing V2, or `18446744073709551614.manifest` when
-/// publishing V1) is present in `versions_dir`.
+/// Handle to a verified `<final_dir>/_versions` directory used during initial
+/// manifest recovery.
 ///
-/// Checking strictly the opposite scheme's version-1 filename ensures a
-/// legitimate concurrent `append` that advances the newly created table to
-/// version 2+ (`2.manifest` or `18446744073709551613.manifest`) is never
-/// misclassified as a conflicting initial creation.
-fn has_conflicting_v1_manifest_in_dir(
-    versions_dir: &Path,
-    opposite_v1_filename: &str,
-) -> std::io::Result<bool> {
-    versions_dir.join(opposite_v1_filename).try_exists()
+/// On Unix, `_versions` is opened with `O_DIRECTORY | O_NOFOLLOW` relative to
+/// `final_dir` and EVERY subsequent recovery operation (directory listing,
+/// `.lancedb_v1.lock` creation/locking/inode verification, `linkat`, `unlinkat`,
+/// and `fsync`) executes strictly against that directory file descriptor so a
+/// symlink at `_versions` or `.lancedb_v1.lock` can never redirect publication
+/// outside the table directory.
+struct VerifiedVersionsDir {
+    #[cfg(unix)]
+    dir_fd: std::os::fd::OwnedFd,
+    #[cfg(not(unix))]
+    path: PathBuf,
 }
 
-fn has_in_flight_manifest_staging_file(versions_dir: &Path) -> std::io::Result<bool> {
-    for entry in std::fs::read_dir(versions_dir)? {
-        let entry = entry?;
-        if let Some(name) = entry.file_name().to_str()
-            && is_object_store_manifest_staging_filename(name)
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Atomically publishes `staged_manifest` to `final_manifest_path` via
-/// `std::fs::hard_link` without ever overwriting an existing manifest or
-/// exposing a zero-byte file before contents are written.
-fn publish_manifest_create_only(
-    staged_manifest: &Path,
-    final_manifest_path: &Path,
-) -> std::io::Result<()> {
-    std::fs::hard_link(staged_manifest, final_manifest_path)
-}
-
-#[cfg(unix)]
-fn file_matches_path_inode(file: &std::fs::File, path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(f_meta) = file.metadata() else {
-        return false;
-    };
-    let Ok(p_meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    f_meta.dev() == p_meta.dev() && f_meta.ino() == p_meta.ino()
-}
-
-/// Acquires an OS-managed exclusive advisory lock on `lock_path`.
-///
-/// Unlike `O_CREAT|O_EXCL` sentinel files, kernel file locks (`flock` /
-/// `LockFileEx`) are automatically released if the holding process terminates
-/// abnormally, so a leftover `.lancedb_v1.lock` file on disk never blocks
-/// subsequent recovery or table creation.
-fn acquire_initial_version_lock(lock_path: &Path) -> std::io::Result<std::fs::File> {
-    loop {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(lock_path)?;
-        file.lock()?;
+impl VerifiedVersionsDir {
+    fn open(final_dir: &Path) -> std::io::Result<Self> {
         #[cfg(unix)]
-        if !file_matches_path_inode(&file, lock_path) {
-            continue;
+        {
+            use rustix::fs::{CWD, Mode, OFlags, openat};
+            let final_dir_fd = openat(
+                CWD,
+                final_dir,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(std::io::Error::from)?;
+            let dir_fd = openat(
+                &final_dir_fd,
+                "_versions",
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(std::io::Error::from)?;
+            Ok(Self { dir_fd })
         }
-        return Ok(file);
+        #[cfg(not(unix))]
+        {
+            let path = final_dir.join("_versions");
+            let meta = std::fs::symlink_metadata(&path)?;
+            if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "Refusing to publish into non-directory or symlink _versions entry '{}'",
+                        path.display()
+                    ),
+                ));
+            }
+            Ok(Self { path })
+        }
+    }
+
+    fn has_committed_manifest(&self) -> std::io::Result<bool> {
+        #[cfg(unix)]
+        {
+            let mut dir = rustix::fs::Dir::read_from(&self.dir_fd).map_err(std::io::Error::from)?;
+            while let Some(entry) = dir.read() {
+                let entry = entry.map_err(std::io::Error::from)?;
+                if let Ok(name) = entry.file_name().to_str()
+                    && is_committed_manifest_filename(name)
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        #[cfg(not(unix))]
+        {
+            for entry in std::fs::read_dir(&self.path)? {
+                let entry = entry?;
+                if let Some(name) = entry.file_name().to_str()
+                    && is_committed_manifest_filename(name)
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+    }
+
+    /// Returns `true` only if the opposite naming scheme's version-1 manifest
+    /// (`1.manifest` when publishing V2, or `18446744073709551614.manifest` when
+    /// publishing V1) is present in `_versions`.
+    ///
+    /// Checking strictly the opposite scheme's version-1 filename ensures a
+    /// legitimate concurrent `append` that advances the newly created table to
+    /// version 2+ (`2.manifest` or `18446744073709551613.manifest`) is never
+    /// misclassified as a conflicting initial creation.
+    fn has_conflicting_v1_manifest(&self, opposite_v1_filename: &str) -> std::io::Result<bool> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, statat};
+            use rustix::io::Errno;
+            match statat(
+                &self.dir_fd,
+                opposite_v1_filename,
+                AtFlags::SYMLINK_NOFOLLOW,
+            ) {
+                Ok(_) => Ok(true),
+                Err(Errno::NOENT) => Ok(false),
+                Err(e) => Err(std::io::Error::from(e)),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            self.path.join(opposite_v1_filename).try_exists()
+        }
+    }
+
+    fn has_in_flight_manifest_staging_file(&self) -> std::io::Result<bool> {
+        #[cfg(unix)]
+        {
+            let mut dir = rustix::fs::Dir::read_from(&self.dir_fd).map_err(std::io::Error::from)?;
+            while let Some(entry) = dir.read() {
+                let entry = entry.map_err(std::io::Error::from)?;
+                if let Ok(name) = entry.file_name().to_str()
+                    && is_object_store_manifest_staging_filename(name)
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        #[cfg(not(unix))]
+        {
+            for entry in std::fs::read_dir(&self.path)? {
+                let entry = entry?;
+                if let Some(name) = entry.file_name().to_str()
+                    && is_object_store_manifest_staging_filename(name)
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+    }
+
+    /// Acquires an OS-managed exclusive advisory lock on `.lancedb_v1.lock`
+    /// inside this verified `_versions` directory without following symlinks.
+    ///
+    /// Unlike `O_CREAT|O_EXCL` sentinel files, kernel file locks (`flock` /
+    /// `LockFileEx`) are automatically released if the holding process terminates
+    /// abnormally, so a leftover `.lancedb_v1.lock` file on disk never blocks
+    /// subsequent recovery or table creation.
+    fn acquire_lock(&self) -> std::io::Result<std::fs::File> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, openat, statat};
+            use rustix::io::Errno;
+            loop {
+                let fd = openat(
+                    &self.dir_fd,
+                    INITIAL_VERSION_LOCK_FILENAME,
+                    OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::RUSR | Mode::WUSR,
+                )
+                .map_err(std::io::Error::from)?;
+                let file = std::fs::File::from(fd);
+                let f_st = fstat(&file).map_err(std::io::Error::from)?;
+                if FileType::from_raw_mode(f_st.st_mode) != FileType::RegularFile {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Refusing to lock non-regular initial version lock entry",
+                    ));
+                }
+                file.lock()?;
+                match statat(
+                    &self.dir_fd,
+                    INITIAL_VERSION_LOCK_FILENAME,
+                    AtFlags::SYMLINK_NOFOLLOW,
+                ) {
+                    Ok(p_st) => {
+                        if FileType::from_raw_mode(p_st.st_mode) != FileType::RegularFile {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "Initial version lock entry is not a regular file",
+                            ));
+                        }
+                        if stat_identity(&f_st) == stat_identity(&p_st) {
+                            return Ok(file);
+                        }
+                    }
+                    Err(Errno::NOENT) => {}
+                    Err(e) => return Err(std::io::Error::from(e)),
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let lock_path = self.path.join(INITIAL_VERSION_LOCK_FILENAME);
+            if let Ok(meta) = std::fs::symlink_metadata(&lock_path)
+                && (!meta.file_type().is_file() || meta.file_type().is_symlink())
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "Refusing to lock non-regular or symlink initial version lock '{}'",
+                        lock_path.display()
+                    ),
+                ));
+            }
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&lock_path)?;
+            file.lock()?;
+            Ok(file)
+        }
+    }
+
+    /// Atomically publishes `manifest_filename` from `temp_ver_dir` into this
+    /// verified `_versions` handle via `linkat` / `hard_link` without ever
+    /// overwriting an existing manifest or exposing a zero-byte file.
+    fn publish_manifest_create_only(
+        &self,
+        temp_ver_dir: &Path,
+        manifest_filename: &str,
+    ) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, CWD, Mode, OFlags, linkat, openat};
+            let temp_ver_fd = openat(
+                CWD,
+                temp_ver_dir,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(std::io::Error::from)?;
+            linkat(
+                &temp_ver_fd,
+                manifest_filename,
+                &self.dir_fd,
+                manifest_filename,
+                AtFlags::empty(),
+            )
+            .map_err(std::io::Error::from)
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::hard_link(
+                temp_ver_dir.join(manifest_filename),
+                self.path.join(manifest_filename),
+            )
+        }
+    }
+
+    fn remove_file(&self, name: &str) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            rustix::fs::unlinkat(&self.dir_fd, name, rustix::fs::AtFlags::empty())
+                .map_err(std::io::Error::from)
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::remove_file(self.path.join(name))
+        }
+    }
+
+    #[cfg(unix)]
+    fn fsync(&self) -> std::io::Result<()> {
+        rustix::fs::fsync(&self.dir_fd).map_err(std::io::Error::from)
     }
 }
 
@@ -987,7 +1310,10 @@ async fn commit_initial_version_atomic_versions(
         let staged_manifest = temp_ver.path().join(&manifest_filename);
         {
             use std::io::Write;
-            let mut f = std::fs::File::create(&staged_manifest)
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&staged_manifest)
                 .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?;
             f.write_all(&manifest_bytes)
                 .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?;
@@ -1004,9 +1330,13 @@ async fn commit_initial_version_atomic_versions(
         }
 
         // On Windows, `std::fs::rename` fails if the destination directory exists even
-        // when empty; `remove_dir` atomically removes ONLY an empty `_versions` dir.
+        // when empty; `remove_dir` atomically removes ONLY an empty `_versions` dir
+        // (never follow symlinks).
         #[cfg(windows)]
-        if final_versions_dir.is_dir() {
+        if let Ok(meta) = std::fs::symlink_metadata(&final_versions_dir)
+            && meta.file_type().is_dir()
+            && !meta.file_type().is_symlink()
+        {
             let _ = std::fs::remove_dir(&final_versions_dir);
         }
 
@@ -1021,7 +1351,7 @@ async fn commit_initial_version_atomic_versions(
                             "injected post-_versions-rename fsync EIO".to_string(),
                         )));
                     }
-                    let mut all_created = created_chain.created_dirs;
+                    let mut all_created = created_chain.created_paths();
                     all_created.extend(extra_created);
                     let first_existing = extra_first
                         .as_deref()
@@ -1033,19 +1363,24 @@ async fn commit_initial_version_atomic_versions(
                 Ok(())
             }
             Err(rename_err) => {
-                if !final_versions_dir.is_dir() {
-                    drop(temp_ver);
-                    cleanup_empty_created_parents(&created_chain.created_dirs);
-                    return Err(CommitError::OtherError(lance::Error::io(format!(
-                        "Failed to publish initial _versions directory '{}': {}",
-                        final_versions_dir.display(),
-                        rename_err
-                    ))));
-                }
+                let verified_versions = match VerifiedVersionsDir::open(&final_dir) {
+                    Ok(v) => v,
+                    Err(open_err) => {
+                        drop(temp_ver);
+                        cleanup_empty_created_parents(&created_chain.created_dirs);
+                        return Err(CommitError::OtherError(lance::Error::io(format!(
+                            "Failed to publish initial _versions directory '{}': {} (open _versions: {})",
+                            final_versions_dir.display(),
+                            rename_err,
+                            open_err
+                        ))));
+                    }
+                };
 
                 // Check whether `_versions` actually holds a committed manifest or only
                 // stray `.tmp` artifacts left by an interrupted prior write.
-                if has_committed_manifest_in_dir(&final_versions_dir)
+                if verified_versions
+                    .has_committed_manifest()
                     .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?
                 {
                     drop(temp_ver);
@@ -1055,18 +1390,22 @@ async fn commit_initial_version_atomic_versions(
 
                 // `_versions` exists with stray non-manifest entries and zero committed
                 // manifests: serialize version-1 publication via an OS kernel exclusive
-                // file lock (automatically released by the kernel on crash, so a stale
-                // `.lancedb_v1.lock` file left by a killed process never blocks retries).
-                let lock_path = final_versions_dir.join(".lancedb_v1.lock");
-                let lock_file = acquire_initial_version_lock(&lock_path).map_err(|e| {
-                    CommitError::OtherError(lance::Error::io(format!(
-                        "Failed to acquire initial version lock '{}': {}",
-                        lock_path.display(),
-                        e
-                    )))
-                })?;
+                // file lock bound to `verified_versions` without following symlinks.
+                let lock_file = match verified_versions.acquire_lock() {
+                    Ok(f) => f,
+                    Err(e) => {
+                        drop(temp_ver);
+                        cleanup_empty_created_parents(&created_chain.created_dirs);
+                        return Err(CommitError::OtherError(lance::Error::io(format!(
+                            "Failed to acquire initial version lock in '{}': {}",
+                            final_versions_dir.display(),
+                            e
+                        ))));
+                    }
+                };
 
-                if has_committed_manifest_in_dir(&final_versions_dir)
+                if verified_versions
+                    .has_committed_manifest()
                     .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?
                 {
                     drop(lock_file);
@@ -1079,13 +1418,15 @@ async fn commit_initial_version_atomic_versions(
                 // staging `<ver>.manifest#<n>`, give it a brief window to finish its
                 // rename/link before deciding whether it is an abandoned temp file.
                 for _ in 0..20 {
-                    if !has_in_flight_manifest_staging_file(&final_versions_dir)
+                    if !verified_versions
+                        .has_in_flight_manifest_staging_file()
                         .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?
                     {
                         break;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(5));
-                    if has_committed_manifest_in_dir(&final_versions_dir)
+                    if verified_versions
+                        .has_committed_manifest()
                         .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?
                     {
                         drop(lock_file);
@@ -1095,11 +1436,10 @@ async fn commit_initial_version_atomic_versions(
                     }
                 }
 
-                let final_manifest_path = final_versions_dir.join(&manifest_filename);
                 // Atomically link (never overwrite an existing manifest or expose a
-                // zero-byte partial file).
-                if let Err(link_err) =
-                    publish_manifest_create_only(&staged_manifest, &final_manifest_path)
+                // zero-byte partial file) directly into the verified `_versions` handle.
+                if let Err(link_err) = verified_versions
+                    .publish_manifest_create_only(temp_ver.path(), &manifest_filename)
                 {
                     drop(lock_file);
                     drop(temp_ver);
@@ -1108,8 +1448,9 @@ async fn commit_initial_version_atomic_versions(
                         return Err(v1_conflict_error(strict_create_only, base_path_str));
                     }
                     return Err(CommitError::OtherError(lance::Error::io(format!(
-                        "Failed to publish initial manifest into '{}': {}",
-                        final_manifest_path.display(),
+                        "Failed to publish initial manifest '{}' into '{}': {}",
+                        manifest_filename,
+                        final_versions_dir.display(),
                         link_err
                     ))));
                 }
@@ -1121,10 +1462,11 @@ async fn commit_initial_version_atomic_versions(
                 // published a conflicting version-1 manifest concurrently between our
                 // pre-check and `hard_link`. Strictly ignore version 2+ manifests
                 // created by a legitimate concurrent `append` after v1 became visible.
-                if has_conflicting_v1_manifest_in_dir(&final_versions_dir, &opposite_v1_filename)
+                if verified_versions
+                    .has_conflicting_v1_manifest(&opposite_v1_filename)
                     .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?
                 {
-                    let _ = std::fs::remove_file(&final_manifest_path);
+                    let _ = verified_versions.remove_file(&manifest_filename);
                     drop(lock_file);
                     drop(temp_ver);
                     cleanup_empty_created_parents(&created_chain.created_dirs);
@@ -1133,7 +1475,7 @@ async fn commit_initial_version_atomic_versions(
 
                 // Unlink after the manifest is published so any waiter waking on the
                 // old inode or opening a fresh inode sees the committed manifest.
-                let _ = std::fs::remove_file(&lock_path);
+                let _ = verified_versions.remove_file(INITIAL_VERSION_LOCK_FILENAME);
                 drop(lock_file);
                 drop(temp_ver);
 
@@ -1145,8 +1487,10 @@ async fn commit_initial_version_atomic_versions(
                             "injected post-_versions-rename fsync EIO".to_string(),
                         )));
                     }
-                    let mut all_created = vec![final_versions_dir];
-                    all_created.extend(created_chain.created_dirs);
+                    verified_versions
+                        .fsync()
+                        .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?;
+                    let mut all_created = created_chain.created_paths();
                     all_created.extend(extra_created);
                     let first_existing = extra_first
                         .as_deref()
@@ -2133,17 +2477,36 @@ async fn build_staged_replay_stream(
 }
 
 #[derive(Debug, Clone)]
+struct CreatedDir {
+    path: PathBuf,
+    #[cfg(unix)]
+    identity: Option<(u64, u64)>,
+}
+
+#[derive(Debug, Clone)]
 struct CreatedParentChain {
-    /// Newly created directories in deepest-first order (for cleanup on failure
-    /// and bottom-up `fsync` on success).
-    created_dirs: Vec<PathBuf>,
-    /// The deepest ancestor that already existed before `create_dir_all`.
+    /// Newly created directories actually created by THIS call, in deepest-first
+    /// order (for identity-verified cleanup on failure and bottom-up `fsync` on
+    /// success).
+    created_dirs: Vec<CreatedDir>,
+    /// The deepest ancestor that already existed before this call created its
+    /// first new directory.
     first_existing: Option<PathBuf>,
 }
 
-/// Ensures `dir` exists, returning both the newly created directory chain
-/// (deepest first) and the first pre-existing ancestor so:
-/// - empty created directories can be pruned on failure; and
+impl CreatedParentChain {
+    #[cfg_attr(not(any(unix, test)), allow(dead_code))]
+    fn created_paths(&self) -> Vec<PathBuf> {
+        self.created_dirs.iter().map(|d| d.path.clone()).collect()
+    }
+}
+
+/// Ensures `dir` exists by creating missing ancestors one level at a time,
+/// recording ONLY directories actually created by this call (plus their Unix
+/// `(dev, ino)` identity) and the deepest pre-existing ancestor so:
+/// - a concurrent writer's directory created between discovery and `create_dir`
+///   is never attributed to this call or deleted on failure;
+/// - failure cleanup verifies directory identity before removing empty dirs;
 /// - Unix `local_fsync=true` can fsync every newly created component all the
 ///   way up to and including `first_existing` (matching `lance-io`'s
 ///   `create_dir_all_durable`).
@@ -2152,29 +2515,113 @@ fn ensure_dir_all_tracking_ancestors(dir: &Path) -> Result<CreatedParentChain> {
         message: format!("Failed to inspect directory '{}': {}", dir.display(), e),
         source: Some(e.into()),
     })? {
+        let meta = std::fs::metadata(dir).map_err(|e| Error::Other {
+            message: format!("Failed to inspect directory '{}': {}", dir.display(), e),
+            source: Some(e.into()),
+        })?;
+        if !meta.is_dir() {
+            return Err(Error::Other {
+                message: format!(
+                    "Path '{}' already exists and is not a directory",
+                    dir.display()
+                ),
+                source: None,
+            });
+        }
         return Ok(CreatedParentChain {
             created_dirs: Vec::new(),
             first_existing: Some(dir.to_path_buf()),
         });
     }
 
-    let mut missing = Vec::new();
+    let mut to_create = Vec::new();
     let mut first_existing = None;
     let mut cur = Some(dir);
     while let Some(path) = cur {
-        if path.try_exists().unwrap_or(false) {
-            first_existing = Some(path.to_path_buf());
+        if path.as_os_str().is_empty() {
             break;
         }
-        missing.push(path.to_path_buf());
-        cur = path.parent();
+        match path.try_exists() {
+            Ok(true) => {
+                first_existing = Some(path.to_path_buf());
+                break;
+            }
+            Ok(false) => {
+                to_create.push(path.to_path_buf());
+                cur = path.parent();
+            }
+            Err(e) => {
+                return Err(Error::Other {
+                    message: format!("Failed to inspect directory '{}': {}", path.display(), e),
+                    source: Some(e.into()),
+                });
+            }
+        }
     }
-    std::fs::create_dir_all(dir).map_err(|e| Error::Other {
-        message: format!("Failed to create directory '{}': {}", dir.display(), e),
-        source: Some(e.into()),
-    })?;
+
+    let mut created_shallow_to_deep: Vec<CreatedDir> = Vec::new();
+    for ancestor in to_create.into_iter().rev() {
+        match std::fs::create_dir(&ancestor) {
+            Ok(()) => {
+                #[cfg(unix)]
+                let identity = {
+                    use std::os::unix::fs::MetadataExt;
+                    std::fs::symlink_metadata(&ancestor)
+                        .ok()
+                        .filter(|m| m.file_type().is_dir())
+                        .map(|m| (m.dev(), m.ino()))
+                };
+                created_shallow_to_deep.push(CreatedDir {
+                    path: ancestor,
+                    #[cfg(unix)]
+                    identity,
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = std::fs::metadata(&ancestor).map_err(|meta_err| {
+                    let mut rollback = created_shallow_to_deep.clone();
+                    rollback.reverse();
+                    cleanup_empty_created_parents(&rollback);
+                    Error::Other {
+                        message: format!(
+                            "Failed to inspect existing directory '{}': {}",
+                            ancestor.display(),
+                            meta_err
+                        ),
+                        source: Some(meta_err.into()),
+                    }
+                })?;
+                if !meta.is_dir() {
+                    let mut rollback = created_shallow_to_deep;
+                    rollback.reverse();
+                    cleanup_empty_created_parents(&rollback);
+                    return Err(Error::Other {
+                        message: format!(
+                            "Failed to create directory '{}': existing path is not a directory",
+                            ancestor.display()
+                        ),
+                        source: Some(e.into()),
+                    });
+                }
+                if created_shallow_to_deep.is_empty() {
+                    first_existing = Some(ancestor);
+                }
+            }
+            Err(e) => {
+                let mut rollback = created_shallow_to_deep;
+                rollback.reverse();
+                cleanup_empty_created_parents(&rollback);
+                return Err(Error::Other {
+                    message: format!("Failed to create directory '{}': {}", ancestor.display(), e),
+                    source: Some(e.into()),
+                });
+            }
+        }
+    }
+
+    created_shallow_to_deep.reverse();
     Ok(CreatedParentChain {
-        created_dirs: missing,
+        created_dirs: created_shallow_to_deep,
         first_existing,
     })
 }
@@ -2212,11 +2659,50 @@ fn fsync_dir_chain(dirs: &[PathBuf]) -> std::io::Result<()> {
     Ok(())
 }
 
-fn cleanup_empty_created_parents(created_parents: &[PathBuf]) {
-    for dir in created_parents {
-        // `remove_dir` removes ONLY empty directories and safely fails if another
-        // concurrent writer created files/tables inside the parent directory.
-        let _ = std::fs::remove_dir(dir);
+fn cleanup_empty_created_parents(created_parents: &[CreatedDir]) {
+    for entry in created_parents {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, openat, statat, unlinkat};
+            let Some(expected_identity) = entry.identity else {
+                continue;
+            };
+            let parent = match entry.path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            let Some(name) = entry.path.file_name() else {
+                continue;
+            };
+            let Ok(parent_fd) = openat(
+                CWD,
+                parent,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) else {
+                continue;
+            };
+            let Ok(st) = statat(&parent_fd, name, AtFlags::SYMLINK_NOFOLLOW) else {
+                continue;
+            };
+            if FileType::from_raw_mode(st.st_mode) != FileType::Directory
+                || stat_identity(&st) != expected_identity
+            {
+                continue;
+            }
+            // `unlinkat(..., REMOVEDIR)` removes ONLY empty directories and safely
+            // fails if another concurrent writer created files/tables inside.
+            let _ = unlinkat(&parent_fd, name, AtFlags::REMOVEDIR);
+        }
+        #[cfg(not(unix))]
+        {
+            if let Ok(meta) = std::fs::symlink_metadata(&entry.path)
+                && meta.file_type().is_dir()
+                && !meta.file_type().is_symlink()
+            {
+                let _ = std::fs::remove_dir(&entry.path);
+            }
+        }
     }
 }
 
@@ -2235,7 +2721,8 @@ enum PublishRenameOutcome {
 /// Keeping `set_permissions` strictly AFTER `rename` guarantees that an
 /// unpublished `.lancedb_staging_*` directory NEVER has broadened permissions
 /// even if interrupted or on rename conflict, while operating on the pre-opened
-/// `File` handle guarantees a concurrent `drop_table` + recreate at `dst` can
+/// `O_DIRECTORY | O_NOFOLLOW` handle guarantees neither `src` nor `_versions`
+/// symlinks are followed and a concurrent `drop_table` + recreate at `dst` can
 /// never have its permissions altered by a stale path lookup.
 #[cfg(unix)]
 fn publish_staging_dir_with_permissions<F>(
@@ -2246,19 +2733,40 @@ fn publish_staging_dir_with_permissions<F>(
 where
     F: FnMut(&std::fs::File, std::fs::Permissions) -> std::io::Result<()>,
 {
-    let dir_fd = match std::fs::File::open(src) {
-        Ok(f) => f,
-        Err(e) => return PublishRenameOutcome::RenameFailed(e),
+    use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, openat, statat};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir_fd = match openat(
+        CWD,
+        src,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(e) => return PublishRenameOutcome::RenameFailed(std::io::Error::from(e)),
     };
     let src_perms = dir_fd.metadata().ok().map(|m| m.permissions());
-    let ver_perms = std::fs::metadata(src.join("_versions")).map(|m| m.permissions());
+    let ver_perms = statat(&dir_fd, "_versions", AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(std::io::Error::from)
+        .and_then(|st| {
+            if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Refusing to read permissions from non-directory _versions entry",
+                ));
+            }
+            #[allow(clippy::unnecessary_cast)]
+            Ok(std::fs::Permissions::from_mode(
+                (st.st_mode as u32) & 0o7777,
+            ))
+        });
     match std::fs::rename(src, dst) {
         Ok(()) => {
             let ver_perms = match ver_perms {
                 Ok(p) => p,
                 Err(e) => return PublishRenameOutcome::PublishedWithPermissionError(e),
             };
-            if src_perms.as_ref() != Some(&ver_perms)
+            if src_perms.as_ref().map(|p| p.mode() & 0o7777) != Some(ver_perms.mode() & 0o7777)
                 && let Err(e) = set_perms(&dir_fd, ver_perms)
             {
                 return PublishRenameOutcome::PublishedWithPermissionError(e);
@@ -2429,9 +2937,10 @@ async fn run_staged_worker(
 
             #[cfg(unix)]
             if local_fsync {
+                let created_paths = parent_chain.created_paths();
                 let sync_dirs = dirs_to_fsync_chain(
                     &target.parent_dir,
-                    &parent_chain.created_dirs,
+                    &created_paths,
                     parent_chain.first_existing.as_deref(),
                 );
                 let sync_res = tokio::task::spawn_blocking(move || fsync_dir_chain(&sync_dirs))
@@ -2526,7 +3035,7 @@ async fn run_staged_worker(
                 inner: inner_handler,
                 create_only,
                 final_dir: target.final_dir.clone(),
-                created_parents: parent_chain.created_dirs.clone(),
+                created_parents: parent_chain.created_paths(),
                 first_existing_parent: parent_chain.first_existing.clone(),
                 local_fsync,
                 gate: gate.clone(),
@@ -2562,9 +3071,10 @@ async fn run_staged_worker(
 
             #[cfg(unix)]
             if local_fsync && !create_only && !parent_chain.created_dirs.is_empty() {
+                let created_paths = parent_chain.created_paths();
                 let sync_dirs = dirs_to_fsync_chain(
                     &target.parent_dir,
-                    &parent_chain.created_dirs,
+                    &created_paths,
                     parent_chain.first_existing.as_deref(),
                 );
                 tokio::task::spawn_blocking(move || fsync_dir_chain(&sync_dirs))
@@ -3938,17 +4448,12 @@ mod tests {
         let nested_dir = new_dir.join("nested");
 
         let chain = ensure_dir_all_tracking_ancestors(&nested_dir).unwrap();
-        assert_eq!(
-            chain.created_dirs,
-            vec![nested_dir.clone(), new_dir.clone()]
-        );
+        let created_paths = chain.created_paths();
+        assert_eq!(created_paths, vec![nested_dir.clone(), new_dir.clone()]);
         assert_eq!(chain.first_existing.as_deref(), Some(existing.as_path()));
 
-        let sync_dirs = dirs_to_fsync_chain(
-            &nested_dir,
-            &chain.created_dirs,
-            chain.first_existing.as_deref(),
-        );
+        let sync_dirs =
+            dirs_to_fsync_chain(&nested_dir, &created_paths, chain.first_existing.as_deref());
         assert_eq!(
             sync_dirs,
             vec![nested_dir.clone(), new_dir.clone(), existing.clone()],
@@ -3956,11 +4461,8 @@ mod tests {
         );
 
         let target_dir = nested_dir.join("t.lance");
-        let replay_sync_dirs = dirs_to_fsync_chain(
-            &target_dir,
-            &chain.created_dirs,
-            chain.first_existing.as_deref(),
-        );
+        let replay_sync_dirs =
+            dirs_to_fsync_chain(&target_dir, &created_paths, chain.first_existing.as_deref());
         assert_eq!(
             replay_sync_dirs,
             vec![target_dir, nested_dir, new_dir, existing]
@@ -4498,14 +5000,19 @@ mod tests {
         // (a) Verify `publish_manifest_create_only` atomically rejects AlreadyExists
         // and never replaces an already-committed `1.manifest` (unlike Unix `rename`).
         let dir = tempfile::tempdir().unwrap();
-        let versions_dir = dir.path().join("same_scheme.lance").join("_versions");
+        let same_scheme_table = dir.path().join("same_scheme.lance");
+        let versions_dir = same_scheme_table.join("_versions");
         std::fs::create_dir_all(&versions_dir).unwrap();
         let winner_path = versions_dir.join("1.manifest");
         std::fs::write(&winner_path, b"winner-v1-bytes").unwrap();
-        let staged_path = dir.path().join("loser_staged.manifest");
-        std::fs::write(&staged_path, b"loser-v1-bytes").unwrap();
+        let staged_dir = dir.path().join("loser_stage");
+        std::fs::create_dir(&staged_dir).unwrap();
+        std::fs::write(staged_dir.join("1.manifest"), b"loser-v1-bytes").unwrap();
 
-        let err = publish_manifest_create_only(&staged_path, &winner_path).unwrap_err();
+        let verified = VerifiedVersionsDir::open(&same_scheme_table).unwrap();
+        let err = verified
+            .publish_manifest_create_only(&staged_dir, "1.manifest")
+            .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&winner_path).unwrap(), b"winner-v1-bytes");
 
@@ -5206,6 +5713,167 @@ mod tests {
             std::fs::metadata(&moved_old).unwrap().permissions().mode() & 0o777,
             0o755,
             "fchmod must target only the originally published inode"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_initial_version_recovery_rejects_versions_and_lockfile_symlinks_unix() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_root = dir.path().join("db");
+        std::fs::create_dir(&db_root).unwrap();
+        let db = connect(db_root.to_str().unwrap()).execute().await.unwrap();
+
+        // Case 1: Pre-existing empty table directory whose `_versions` is a
+        // symlink to an outside directory must NEVER publish a manifest or lock
+        // file outside the table directory.
+        let outside_dir = dir.path().join("outside_versions_target");
+        std::fs::create_dir(&outside_dir).unwrap();
+        let sym_versions_table = db_root.join("sym_versions.lance");
+        std::fs::create_dir(&sym_versions_table).unwrap();
+        symlink(&outside_dir, sym_versions_table.join("_versions")).unwrap();
+
+        let err = db
+            .create_table("sym_versions", int_batch(vec![1, 2, 3]))
+            .execute()
+            .await
+            .expect_err("recovery must reject a symlinked _versions directory");
+        let _ = err;
+        assert_eq!(
+            std::fs::read_dir(&outside_dir).unwrap().count(),
+            0,
+            "symlinked _versions target must remain completely untouched"
+        );
+
+        // Case 2: Pre-existing empty table directory with a real `_versions`
+        // directory containing a stray temp file and a symlinked `.lancedb_v1.lock`
+        // must refuse to follow the lockfile symlink or publish a manifest.
+        let outside_lock_target = dir.path().join("outside_lock_target.txt");
+        std::fs::write(&outside_lock_target, b"untouched").unwrap();
+        let sym_lock_table = db_root.join("sym_lock.lance");
+        let sym_lock_versions = sym_lock_table.join("_versions");
+        std::fs::create_dir_all(&sym_lock_versions).unwrap();
+        std::fs::write(sym_lock_versions.join("orphan.tmp"), b"stray").unwrap();
+        symlink(
+            &outside_lock_target,
+            sym_lock_versions.join(INITIAL_VERSION_LOCK_FILENAME),
+        )
+        .unwrap();
+
+        let err = db
+            .create_table("sym_lock", int_batch(vec![4, 5, 6]))
+            .execute()
+            .await
+            .expect_err("recovery must reject a symlinked .lancedb_v1.lock");
+        let _ = err;
+        assert_eq!(
+            std::fs::read(&outside_lock_target).unwrap(),
+            b"untouched",
+            "symlinked lock target must not be modified"
+        );
+        let manifest_count = std::fs::read_dir(&sym_lock_versions)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(is_committed_manifest_filename)
+            })
+            .count();
+        assert_eq!(
+            manifest_count, 0,
+            "no manifest may be published when lock acquisition rejects a symlink"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_staging_guard_and_parent_cleanup_verify_dir_identity_unix() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+
+        // Case 1: Normal drop removes the owned staging directory and its nested contents.
+        let owned = temp.path().join(".lancedb_staging_owned");
+        {
+            let guard = StagingDirGuard::create_exclusive(owned.clone()).unwrap();
+            std::fs::create_dir(guard.path().join("sub")).unwrap();
+            std::fs::write(guard.path().join("sub").join("file.bin"), b"data").unwrap();
+        }
+        assert!(
+            !owned.exists(),
+            "normal StagingDirGuard drop must remove owned staging directory"
+        );
+
+        // Case 2: If another process swaps the staging path in a shared parent
+        // directory with a different directory, drop must NOT delete the replacement.
+        let swapped = temp.path().join(".lancedb_staging_swapped");
+        let moved_aside = temp.path().join(".moved_aside");
+        {
+            let guard = StagingDirGuard::create_exclusive(swapped.clone()).unwrap();
+            std::fs::write(guard.path().join("ours.txt"), b"ours").unwrap();
+            std::fs::rename(&swapped, &moved_aside).unwrap();
+            std::fs::create_dir(&swapped).unwrap();
+            std::fs::write(swapped.join("other_owner.txt"), b"keep").unwrap();
+        }
+        assert_eq!(
+            std::fs::read(swapped.join("other_owner.txt")).unwrap(),
+            b"keep",
+            "StagingDirGuard::drop must never delete a replacement directory at the same path"
+        );
+        assert_eq!(
+            std::fs::read(moved_aside.join("ours.txt")).unwrap(),
+            b"ours",
+            "StagingDirGuard::drop must not delete contents after the entry was moved away"
+        );
+
+        // Case 3: If another process replaces the staging path with a symlink to
+        // an outside directory, drop must leave both the target and symlink untouched.
+        let sym_staging = temp.path().join(".lancedb_staging_symlinked");
+        let outside = temp.path().join("outside_secret");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"secret").unwrap();
+        {
+            let _guard = StagingDirGuard::create_exclusive(sym_staging.clone()).unwrap();
+            std::fs::remove_dir(&sym_staging).unwrap();
+            symlink(&outside, &sym_staging).unwrap();
+        }
+        assert!(
+            std::fs::symlink_metadata(&sym_staging)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read(outside.join("secret.txt")).unwrap(),
+            b"secret"
+        );
+
+        // Case 4: `cleanup_empty_created_parents` verifies `(dev, ino)` identity
+        // and refuses to delete a directory replaced by another writer.
+        let parent_a = temp.path().join("a");
+        let parent_b = parent_a.join("b");
+        let moved_b = temp.path().join("moved_b");
+        let chain = ensure_dir_all_tracking_ancestors(&parent_b).unwrap();
+        assert_eq!(
+            chain.created_paths(),
+            vec![parent_b.clone(), parent_a.clone()]
+        );
+        // Move `parent_b` aside rather than deleting it immediately so the
+        // filesystem keeps the original inode allocated and assigns a distinct
+        // inode to the newly created replacement directory.
+        std::fs::rename(&parent_b, &moved_b).unwrap();
+        std::fs::create_dir(&parent_b).unwrap();
+        cleanup_empty_created_parents(&chain.created_dirs);
+        assert!(
+            parent_b.is_dir(),
+            "replacement directory with a new inode must not be removed by parent cleanup"
+        );
+        assert!(
+            parent_a.is_dir(),
+            "non-empty ancestor holding replacement child must also remain intact"
         );
     }
 }

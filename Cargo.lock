@@ -6260,6 +6260,7 @@ dependencies = [
  "reqwest 0.13.5",
  "roaring",
  "rstest",
+ "rustix 1.1.4",
  "semver",
  "serde",
  "serde_arrow",
