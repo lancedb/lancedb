@@ -87,6 +87,8 @@ pub mod test_hooks {
         LazyLock::new(|| Mutex::new(HashSet::new()));
     static INJECT_POST_PUBLISH_HEAD_ERR: LazyLock<Mutex<HashSet<std::path::PathBuf>>> =
         LazyLock::new(|| Mutex::new(HashSet::new()));
+    static INJECT_RECOVERY_CONFLICT_CHECK_ERR: LazyLock<Mutex<HashSet<std::path::PathBuf>>> =
+        LazyLock::new(|| Mutex::new(HashSet::new()));
     static WORKER_DONE_NOTIFIES: LazyLock<Mutex<HashMap<String, std::sync::Arc<Notify>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -134,6 +136,19 @@ pub mod test_hooks {
     impl Drop for PostPublishHeadErrHookGuard {
         fn drop(&mut self) {
             INJECT_POST_PUBLISH_HEAD_ERR
+                .lock()
+                .unwrap()
+                .remove(&self.target_dir);
+        }
+    }
+
+    pub struct RecoveryConflictCheckErrHookGuard {
+        target_dir: std::path::PathBuf,
+    }
+
+    impl Drop for RecoveryConflictCheckErrHookGuard {
+        fn drop(&mut self) {
+            INJECT_RECOVERY_CONFLICT_CHECK_ERR
                 .lock()
                 .unwrap()
                 .remove(&self.target_dir);
@@ -269,6 +284,18 @@ pub mod test_hooks {
         }
     }
 
+    pub fn arm_recovery_conflict_check_error(
+        target_dir: &std::path::Path,
+    ) -> RecoveryConflictCheckErrHookGuard {
+        INJECT_RECOVERY_CONFLICT_CHECK_ERR
+            .lock()
+            .unwrap()
+            .insert(target_dir.to_path_buf());
+        RecoveryConflictCheckErrHookGuard {
+            target_dir: target_dir.to_path_buf(),
+        }
+    }
+
     pub(super) async fn pause_before_rename(table_name: &str) {
         let hook = BEFORE_RENAME_HOOKS.lock().unwrap().remove(table_name);
         if let Some(hook) = hook {
@@ -340,6 +367,13 @@ pub mod test_hooks {
 
     pub(super) fn take_post_publish_head_error(target_dir: &std::path::Path) -> bool {
         INJECT_POST_PUBLISH_HEAD_ERR
+            .lock()
+            .unwrap()
+            .remove(target_dir)
+    }
+
+    pub(super) fn take_recovery_conflict_check_error(target_dir: &std::path::Path) -> bool {
+        INJECT_RECOVERY_CONFLICT_CHECK_ERR
             .lock()
             .unwrap()
             .remove(target_dir)
@@ -1681,10 +1715,42 @@ async fn commit_initial_version_atomic_versions(
                 // published a conflicting version-1 manifest concurrently between our
                 // pre-check and `hard_link`. Strictly ignore version 2+ manifests
                 // created by a legitimate concurrent `append` after v1 became visible.
-                if verified_versions
-                    .has_conflicting_v1_manifest(&opposite_v1_filename)
-                    .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?
-                {
+                let conflict_check_res = {
+                    #[cfg(test)]
+                    {
+                        if test_hooks::take_recovery_conflict_check_error(&final_dir) {
+                            Err(std::io::Error::other(
+                                "injected recovery conflict check EIO",
+                            ))
+                        } else {
+                            verified_versions.has_conflicting_v1_manifest(&opposite_v1_filename)
+                        }
+                    }
+                    #[cfg(not(test))]
+                    {
+                        verified_versions.has_conflicting_v1_manifest(&opposite_v1_filename)
+                    }
+                };
+                let has_conflict = match conflict_check_res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        // Our manifest is already hard-linked, but we could not
+                        // verify whether an opposite-scheme v1 manifest exists:
+                        // force Lance to propagate this error rather than turning
+                        // our readable manifest into `Ok(Table)`.
+                        rollback_unlink_failed.store(true, std::sync::atomic::Ordering::Release);
+                        drop(lock_file);
+                        drop(temp_ver);
+                        cleanup_empty_created_parents(&created_chain.created_dirs);
+                        return Err(CommitError::OtherError(lance::Error::io(format!(
+                            "Failed to verify conflicting v1 manifest in '{}' after publishing '{}': {}",
+                            final_versions_dir.display(),
+                            manifest_filename,
+                            e
+                        ))));
+                    }
+                };
+                if has_conflict {
                     let remove_res = {
                         #[cfg(test)]
                         {
@@ -6480,5 +6546,54 @@ mod tests {
             .await
             .expect("transient post-publish head EIO must recover to Ok when local_fsync is false");
         assert_eq!(read_ids(&table).await, vec![11, 22, 33]);
+    }
+
+    #[tokio::test]
+    async fn test_recovery_conflict_check_eio_is_not_swallowed_as_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let target_dir = dir.path().join("conflict_check_eio.lance");
+        let versions_dir = target_dir.join("_versions");
+        std::fs::create_dir_all(&versions_dir).unwrap();
+        std::fs::write(versions_dir.join("stray.tmp"), b"orphan").unwrap();
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let hook = test_hooks::StagePauseHook {
+            entered: entered.clone(),
+            release: release.clone(),
+        };
+        let _pause_guard = test_hooks::arm_after_recovery_hard_link(&target_dir, hook);
+        let _check_err_guard = test_hooks::arm_recovery_conflict_check_error(&target_dir);
+
+        let db_clone = db.clone();
+        let v2_task = tokio::spawn(async move {
+            db_clone
+                .create_table("conflict_check_eio", int_batch(vec![1, 2]))
+                .execute()
+                .await
+        });
+
+        entered.notified().await;
+        // Concurrent V1 manifest exists on disk, and checking for it returns EIO.
+        std::fs::write(versions_dir.join("1.manifest"), b"conflicting-v1").unwrap();
+        release.notify_one();
+
+        let err = v2_task
+            .await
+            .unwrap()
+            .expect_err("conflict check EIO after hard_link must NOT be swallowed as Ok(Table)");
+        assert!(
+            !matches!(err, Error::TableAlreadyExists { .. }),
+            "conflict check EIO must surface as an error, not TableAlreadyExists: {err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains("injected recovery conflict check EIO"),
+            "expected conflict check EIO details, got {err}"
+        );
     }
 }
