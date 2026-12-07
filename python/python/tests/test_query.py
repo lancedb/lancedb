@@ -2735,8 +2735,8 @@ async def test_ordered_results_async(table_async, fts):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("query_type", ["plain", "fts", "vector"])
-@pytest.mark.parametrize("fast_search", [False, True])
+@pytest.mark.parametrize("query_type", ["plain", "fts", "vector", "hybrid"])
+@pytest.mark.parametrize("fast_search", [None, False, True])
 @pytest.mark.parametrize("postfilter", [False, True])
 async def test_query_serialization_async_search_options(
     table_async: AsyncTable, query_type, fast_search, postfilter
@@ -2746,13 +2746,15 @@ async def test_query_serialization_async_search_options(
         query = query.nearest_to_text(MatchQuery("dog", "text"))
     elif query_type == "vector":
         query = query.nearest_to([1.0, 2.0])
-    if fast_search:
-        query = query.fast_search()
+    elif query_type == "hybrid":
+        query = query.nearest_to([1.0, 2.0]).nearest_to_text(MatchQuery("dog", "text"))
+    if fast_search is not None:
+        query = query.fast_search(fast_search)
     if postfilter:
         query = query.postfilter()
 
     serialized = query.to_query_object()
-    assert serialized.fast_search is (True if fast_search else None)
+    assert serialized.fast_search is fast_search
     default_postfilter = False if query_type == "vector" else None
     assert serialized.postfilter is (True if postfilter else default_postfilter)
 
