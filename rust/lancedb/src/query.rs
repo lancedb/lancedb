@@ -2154,8 +2154,20 @@ impl VectorQuery {
             offset.min(results.num_rows())
         };
         let len = (results.num_rows() - start).min(limit);
-        if start > 0 || results.num_rows() > len {
-            results = results.slice(start, len);
+        if len == 0 {
+            // Construct a fresh empty batch with the exact schema & metadata
+            // so discarded rerank window buffers are released immediately.
+            results = RecordBatch::new_empty(results.schema());
+        } else if start > 0 || results.num_rows() > len {
+            if results.num_columns() == 0 {
+                results = results.slice(start, len);
+            } else {
+                // Materialize only the returned page rows into fresh buffers so
+                // deep pagination does not pin the entire `offset + limit`
+                // rerank window in memory.
+                let indices = UInt64Array::from_iter_values((start as u64)..((start + len) as u64));
+                results = arrow_select::take::take_record_batch(&results, &indices)?;
+            }
         }
 
         // WAL-PK-FUSION: without the fallback, keep only the `None` arm.
@@ -4993,6 +5005,122 @@ mod tests {
                 .schema()
                 .column_with_name("_relevance_score")
                 .is_some()
+        );
+
+        // Deep-pagination memory footprint regression: slicing a small page from
+        // a wide-vector rerank window must not retain the discarded rows' backing
+        // buffers (nor may an EOF empty page retain the window).
+        let dim = 768usize;
+        let wide_rows = 128usize;
+        let wide_schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("text", DataType::Utf8, false),
+            ArrowField::new(
+                "vector",
+                DataType::FixedSizeList(
+                    Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                    dim as i32,
+                ),
+                true,
+            ),
+        ]));
+        let wide_batch = RecordBatch::try_new(
+            wide_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..wide_rows as i32)),
+                Arc::new(StringArray::from(vec!["alpha beta"; wide_rows])),
+                Arc::new(
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                        (0..wide_rows).map(|r| {
+                            Some(
+                                (0..dim)
+                                    .map(|c| Some(if c == 0 { r as f32 } else { 0.0 }))
+                                    .collect::<Vec<_>>(),
+                            )
+                        }),
+                        dim as i32,
+                    ),
+                ),
+            ],
+        )
+        .unwrap();
+        let wide_table = conn
+            .create_table(
+                "hybrid_offset_memory_test",
+                RecordBatchIterator::new(vec![Ok(wide_batch)], wide_schema),
+            )
+            .execute()
+            .await
+            .unwrap();
+        wide_table
+            .create_index(&["text"], Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let query_vec = vec![0.0_f32; dim];
+        let full_window = wide_table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(query_vec.as_slice())
+            .unwrap()
+            .limit(124)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let full_window_bytes: usize = full_window
+            .iter()
+            .map(RecordBatch::get_array_memory_size)
+            .sum();
+
+        let deep_page = wide_table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(query_vec.as_slice())
+            .unwrap()
+            .limit(4)
+            .offset(120)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(deep_page.iter().map(|b| b.num_rows()).sum::<usize>(), 4);
+        let deep_page_bytes: usize = deep_page
+            .iter()
+            .map(RecordBatch::get_array_memory_size)
+            .sum();
+        assert!(
+            deep_page_bytes * 4 < full_window_bytes,
+            "deep page ({deep_page_bytes} B) must not retain full window ({full_window_bytes} B)"
+        );
+
+        let eof_wide = wide_table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(query_vec.as_slice())
+            .unwrap()
+            .limit(4)
+            .offset(500)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(eof_wide.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
+        assert!(eof_wide[0].schema().column_with_name("vector").is_some());
+        let eof_wide_bytes: usize = eof_wide
+            .iter()
+            .map(RecordBatch::get_array_memory_size)
+            .sum();
+        assert!(
+            eof_wide_bytes < 4096,
+            "EOF empty page ({eof_wide_bytes} B) must not retain rerank window buffers"
         );
 
         // Documented growing-window caveat: across DIFFERENT candidate windows

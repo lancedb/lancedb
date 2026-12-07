@@ -2066,3 +2066,54 @@ def test_sort_by_relevance_score_without_rowid():
     )
     sorted_tbl = Reranker._sort_by_relevance_score(tbl)
     assert sorted_tbl["text"].to_pylist() == ["high", "mid", "low"]
+
+
+def test_chained_rerankers_with_duplicate_relevance_score(mocker):
+    from types import SimpleNamespace
+
+    from lancedb.rerankers import (
+        CohereReranker,
+        LinearCombinationReranker,
+        RRFReranker,
+    )
+
+    vec_tbl = pa.table(
+        {
+            "text": ["doc a", "doc b", "doc c"],
+            "_rowid": pa.array([30, 10, 20], pa.uint64()),
+            "_distance": pa.array([0.1, 0.2, 0.3], pa.float32()),
+        }
+    )
+    stage1 = RRFReranker(return_score="all").rerank_vector("q", vec_tbl)
+    assert "_relevance_score" in stage1.column_names
+
+    # Chaining Cohere(return_score="all") onto RRFReranker(return_score="all")
+    # appends a second `_relevance_score`; sorting must use the new stage's score
+    # and break ties by `_rowid` ascending without PyArrow duplicate-name errors.
+    cohere = CohereReranker(api_key="test", top_n=3, return_score="all")
+    cohere_client = mocker.Mock()
+    cohere_client.rerank.return_value = SimpleNamespace(
+        results=[
+            SimpleNamespace(index=0, relevance_score=0.5),
+            SimpleNamespace(index=1, relevance_score=0.5),
+            SimpleNamespace(index=2, relevance_score=0.9),
+        ]
+    )
+    cohere.__dict__["_client"] = cohere_client
+    stage2 = cohere.rerank_vector("q", stage1)
+    # Row 20 has highest stage-2 score (0.9); rows 30 & 10 tie at 0.5 -> [10, 30].
+    assert stage2["_rowid"].to_pylist() == [20, 10, 30]
+    assert stage2.column_names.count("_relevance_score") == 2
+
+    # Empty-leg LinearCombinationReranker with a pre-existing `_relevance_score`.
+    empty_fts = pa.table(
+        {
+            "text": pa.array([], pa.string()),
+            "_rowid": pa.array([], pa.uint64()),
+            "_score": pa.array([], pa.float32()),
+        }
+    )
+    lc = LinearCombinationReranker(weight=0.5, return_score="all")
+    lc_out = lc.rerank_hybrid("q", stage1, empty_fts)
+    assert lc_out.num_rows == 3
+    assert lc_out.column_names.count("_relevance_score") == 2
