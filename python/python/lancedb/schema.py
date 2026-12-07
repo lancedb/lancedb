@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
-"""Schema helpers for Lance blob columns."""
+"""Schema helpers for Lance column types."""
 
 import ctypes
 import importlib
@@ -126,6 +126,21 @@ class _FallbackBlobType(pa.ExtensionType):
 
 def _metadata_value(metadata: dict, key: str):
     return metadata.get(key.encode()) or metadata.get(key)
+
+
+def _field_extension_name(field: pa.Field) -> Optional[str]:
+    extension_name = getattr(field.type, "extension_name", None)
+    if extension_name is not None:
+        return extension_name
+
+    extension_name = _metadata_value(field.metadata or {}, _ARROW_EXT_NAME_KEY)
+    if isinstance(extension_name, bytes):
+        return extension_name.decode()
+    return extension_name
+
+
+def _is_json_field(field: pa.Field) -> bool:
+    return _field_extension_name(field) in ("arrow.json", "lance.json")
 
 
 def _metadata_marks_blob_v2(metadata: dict) -> bool:

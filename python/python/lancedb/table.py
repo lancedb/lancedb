@@ -136,6 +136,8 @@ from .util import (
 )
 from .index import lang_mapping
 from .schema import (
+    _field_extension_name,
+    _is_json_field,
     _restore_blob_extensions,
     blob_v2_column_paths,
     is_blob_v2_field,
@@ -1305,24 +1307,6 @@ def _is_binary_like(data_type: pa.DataType) -> bool:
         or pa.types.is_large_binary(data_type)
         or pa.types.is_binary_view(data_type)
     )
-
-
-def _field_extension_name(field: pa.Field) -> Optional[str]:
-    extension_name = getattr(field.type, "extension_name", None)
-    if extension_name is not None:
-        return extension_name
-
-    metadata = field.metadata or {}
-    extension_name = metadata.get(b"ARROW:extension:name") or metadata.get(
-        "ARROW:extension:name"
-    )
-    if isinstance(extension_name, bytes):
-        return extension_name.decode()
-    return extension_name
-
-
-def _is_json_field(field: pa.Field) -> bool:
-    return _field_extension_name(field) in ("arrow.json", "lance.json")
 
 
 @dataclass(frozen=True)
