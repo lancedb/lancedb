@@ -381,7 +381,7 @@ function isMapEntry(value: unknown): value is [unknown, unknown] {
 function containsJsonField(field: Field): boolean {
   return (
     isJsonField(field) ||
-    (field.type.children?.some((child) => containsJsonField(child)) ?? false)
+    (field.type.children?.some(containsJsonField) ?? false)
   );
 }
 
