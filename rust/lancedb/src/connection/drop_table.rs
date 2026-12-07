@@ -1,20 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-use std::future::{Future, IntoFuture};
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use futures::future::BoxFuture;
 
 use crate::Result;
 use crate::database::Database;
 
 /// Configure dropping a table with [`super::Connection::drop_table`].
 ///
-/// The builder implements [`IntoFuture`], so `connection.drop_table("t", &[]).await`
-/// behaves as it always has. Where a [`Future`] is required, as with `join!` or
-/// `tokio::spawn`, call [`IntoFuture::into_future`] or [`DropTableBuilder::execute`].
-#[must_use = "the table is dropped only once this is awaited"]
+/// The builder is itself a [`Future`], so `connection.drop_table("t", &[]).await`
+/// behaves as it always has, and the builder can be passed anywhere a future is
+/// expected.
+#[must_use = "futures do nothing unless you `.await` or poll them"]
 pub struct DropTableBuilder {
+    request: Option<DropTableRequest>,
+    in_flight: Option<BoxFuture<'static, Result<()>>>,
+}
+
+struct DropTableRequest {
     database: Arc<dyn Database>,
     name: String,
     namespace_path: Vec<String>,
@@ -28,10 +36,13 @@ impl DropTableBuilder {
         namespace_path: Vec<String>,
     ) -> Self {
         Self {
-            database,
-            name,
-            namespace_path,
-            ignore_missing: false,
+            request: Some(DropTableRequest {
+                database,
+                name,
+                namespace_path,
+                ignore_missing: false,
+            }),
+            in_flight: None,
         }
     }
 
@@ -45,12 +56,20 @@ impl DropTableBuilder {
     /// cleaning up may succeed. Near the end of the cleanup it reports the table
     /// missing instead, even while the cleanup job still reports running.
     pub fn ignore_missing(mut self, ignore_missing: bool) -> Self {
-        self.ignore_missing = ignore_missing;
+        if let Some(request) = self.request.as_mut() {
+            request.ignore_missing = ignore_missing;
+        }
         self
     }
 
     /// Drop the table.
     pub async fn execute(self) -> Result<()> {
+        self.await
+    }
+}
+
+impl DropTableRequest {
+    async fn execute(self) -> Result<()> {
         if self.ignore_missing {
             self.database
                 .drop_table_if_exists(&self.name, &self.namespace_path)
@@ -63,25 +82,30 @@ impl DropTableBuilder {
     }
 }
 
-impl IntoFuture for DropTableBuilder {
+impl Future for DropTableBuilder {
     type Output = Result<()>;
-    type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send>>;
 
-    fn into_future(self) -> Self::IntoFuture {
-        Box::pin(self.execute())
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = &mut *self;
+        let in_flight = this.in_flight.get_or_insert_with(|| {
+            let request = this
+                .request
+                .take()
+                .expect("DropTableBuilder polled after completion");
+            Box::pin(request.execute())
+        });
+        in_flight.as_mut().poll(cx)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::future::IntoFuture;
-
     use crate::connect;
 
-    /// The builder converts into a future that works where a `Future` is required, not
-    /// only with `.await`.
+    /// The builder is a plain future, so it works where a `Future` is required, not only
+    /// with `.await`.
     #[tokio::test]
-    async fn drop_table_converts_into_a_future() {
+    async fn drop_table_is_a_future() {
         let tmp_dir = tempfile::tempdir().unwrap();
         let conn = connect(tmp_dir.path().to_str().unwrap())
             .execute()
@@ -89,21 +113,15 @@ mod tests {
             .unwrap();
 
         let (missing, ignored) = futures::join!(
-            conn.drop_table("missing", &[]).into_future(),
-            conn.drop_table("missing", &[])
-                .ignore_missing(true)
-                .into_future(),
+            conn.drop_table("missing", &[]),
+            conn.drop_table("missing", &[]).ignore_missing(true),
         );
         assert!(matches!(missing, Err(crate::Error::TableNotFound { .. })));
         ignored.unwrap();
 
-        tokio::spawn(
-            conn.drop_table("missing", &[])
-                .ignore_missing(true)
-                .into_future(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        tokio::spawn(conn.drop_table("missing", &[]).ignore_missing(true))
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
