@@ -127,12 +127,19 @@ import numpy as np
 import torch
 from lancedb.streaming import StreamingDataset
 
-db = lancedb.connect(tempfile.mkdtemp())    # or a folder, or s3://bucket/path
-tbl = db.create_table("images", [
-    {"caption": f"photo {i}" if i % 10 else None, "width": 128 * (i % 4 + 1), "height": 256,
-     "vector": np.random.rand(64)}
+# Example rows: a caption, the image size and an embedding for each image
+data = [
+    {
+        "caption": f"photo {i}" if i % 10 else None,
+        "width": 128 * (i % 4 + 1),
+        "height": 256,
+        "vector": np.random.rand(64),
+    }
     for i in range(1000)
-])
+]
+
+db = lancedb.connect(tempfile.mkdtemp())    # or a folder, or s3://bucket/path
+tbl = db.create_table("images", data)
 
 # Transform: add a feature column without rewriting the table
 tbl.add_columns({"aspect_ratio": "CAST(width AS FLOAT) / height"})
