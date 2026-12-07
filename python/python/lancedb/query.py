@@ -6363,15 +6363,15 @@ class AsyncStandardQuery(AsyncQueryBase):
         any data that has not been indexed. Pass ``False`` to include unindexed
         rows when an Enterprise deployment enables fast search by default.
 
+        !!! tip
+            You can add new data into an existing index by calling
+            [AsyncTable.optimize][lancedb.table.AsyncTable.optimize].
+
         Parameters
         ----------
         enabled : bool, default True
             ``True`` searches only indexed data. ``False`` includes unindexed
             rows.
-
-        !!! tip
-            You can add new data into an existing index by calling
-            [AsyncTable.optimize][lancedb.table.AsyncTable.optimize].
         """
         self._inner.fast_search(enabled)
         return self
