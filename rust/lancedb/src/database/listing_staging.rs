@@ -346,8 +346,7 @@ fn default_unix_dir_mode() -> rustix::fs::Mode {
 
 #[cfg(unix)]
 fn default_unix_file_mode() -> rustix::fs::Mode {
-    use rustix::fs::Mode;
-    Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP | Mode::ROTH | Mode::WOTH
+    rustix::fs::Mode::from_raw_mode(0o666)
 }
 
 /// Opens an existing directory as an anchor for `*at` operations without
@@ -382,6 +381,12 @@ struct StagingDirGuard {
     #[cfg(unix)]
     dir_identity: (u64, u64),
     disarmed: bool,
+}
+
+enum GuardedRenameError {
+    #[cfg(unix)]
+    IdentityChanged(std::io::Error),
+    RenameFailed(std::io::Error),
 }
 
 impl StagingDirGuard {
@@ -518,27 +523,27 @@ impl StagingDirGuard {
         }
     }
 
-    fn rename_to(&self, dst: &Path) -> std::io::Result<()> {
+    fn rename_to(&self, dst: &Path) -> std::result::Result<(), GuardedRenameError> {
         #[cfg(unix)]
         {
             if !self.current_entry_matches_identity() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
+                return Err(GuardedRenameError::IdentityChanged(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
                     format!(
                         "Staging directory '{}' identity changed before rename",
                         self.path.display()
                     ),
-                ));
+                )));
             }
             if let Some(ref pfd) = self.parent_fd
                 && self.path.parent() == dst.parent()
                 && let Some(dst_name) = dst.file_name()
             {
                 return rustix::fs::renameat(pfd, &self.dir_name, pfd, dst_name)
-                    .map_err(std::io::Error::from);
+                    .map_err(|e| GuardedRenameError::RenameFailed(std::io::Error::from(e)));
             }
         }
-        std::fs::rename(&self.path, dst)
+        std::fs::rename(&self.path, dst).map_err(GuardedRenameError::RenameFailed)
     }
 
     fn disarm(&mut self) {
@@ -1421,7 +1426,7 @@ async fn commit_initial_version_atomic_versions(
                 let fd = openat(
                     temp_ver.dir_fd(),
                     &manifest_filename,
-                    OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+                    OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
                     default_unix_file_mode(),
                 )
                 .map_err(|e| {
@@ -1486,7 +1491,17 @@ async fn commit_initial_version_atomic_versions(
                 }
                 Ok(())
             }
-            Err(rename_err) => {
+            #[cfg(unix)]
+            Err(GuardedRenameError::IdentityChanged(err)) => {
+                drop(temp_ver);
+                cleanup_empty_created_parents(&created_chain.created_dirs);
+                Err(CommitError::OtherError(lance::Error::io(format!(
+                    "Refused to publish temporary _versions directory into '{}': {}",
+                    final_versions_dir.display(),
+                    err
+                ))))
+            }
+            Err(GuardedRenameError::RenameFailed(rename_err)) => {
                 let verified_versions = match VerifiedVersionsDir::open(&final_dir) {
                     Ok(v) => v,
                     Err(open_err) => {
@@ -2660,9 +2675,12 @@ fn ensure_dir_all_tracking_ancestors(dir: &Path) -> Result<CreatedParentChain> {
         });
     }
 
-    let mut to_create = Vec::new();
+    // `dir` was already observed missing above; start scanning at `dir.parent()`
+    // so a concurrent writer creating `dir` right after the first `try_exists()`
+    // cannot advance `first_existing` to `dir` and skip fsyncing `dir.parent()`.
+    let mut to_create = vec![dir.to_path_buf()];
     let mut first_existing = None;
-    let mut cur = Some(dir);
+    let mut cur = dir.parent();
     while let Some(path) = cur {
         if path.as_os_str().is_empty() {
             break;
@@ -2877,7 +2895,7 @@ fn publish_staging_dir_with_permissions<R, F>(
     mut set_perms: F,
 ) -> PublishRenameOutcome
 where
-    R: FnOnce() -> std::io::Result<()>,
+    R: FnOnce() -> std::result::Result<(), GuardedRenameError>,
     F: FnMut(&std::fs::File, std::fs::Permissions) -> std::io::Result<()>,
 {
     use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, fstat, openat, statat};
@@ -2931,7 +2949,10 @@ where
             }
             PublishRenameOutcome::Published
         }
-        Err(rename_err) => PublishRenameOutcome::RenameFailed(rename_err),
+        Err(GuardedRenameError::IdentityChanged(err)) => PublishRenameOutcome::PrePublishError(err),
+        Err(GuardedRenameError::RenameFailed(rename_err)) => {
+            PublishRenameOutcome::RenameFailed(rename_err)
+        }
     }
 }
 
@@ -5797,7 +5818,7 @@ mod tests {
         let outcome1 = publish_staging_dir_with_permissions(
             &src1,
             None,
-            || std::fs::rename(&src1, &dst1),
+            || std::fs::rename(&src1, &dst1).map_err(GuardedRenameError::RenameFailed),
             |fd, perms| {
                 assert!(
                     !src1.exists() && dst1.exists(),
@@ -5830,7 +5851,7 @@ mod tests {
         let outcome2 = publish_staging_dir_with_permissions(
             &src2,
             None,
-            || std::fs::rename(&src2, &dst2),
+            || std::fs::rename(&src2, &dst2).map_err(GuardedRenameError::RenameFailed),
             |fd, perms| {
                 calls += 1;
                 fd.set_permissions(perms)
@@ -5855,7 +5876,7 @@ mod tests {
         let outcome3 = publish_staging_dir_with_permissions(
             &src3,
             None,
-            || std::fs::rename(&src3, &dst3),
+            || std::fs::rename(&src3, &dst3).map_err(GuardedRenameError::RenameFailed),
             |_fd, _perms| {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
@@ -5884,7 +5905,7 @@ mod tests {
         let outcome4 = publish_staging_dir_with_permissions(
             &src4,
             None,
-            || std::fs::rename(&src4, &dst4),
+            || std::fs::rename(&src4, &dst4).map_err(GuardedRenameError::RenameFailed),
             |fd, perms| {
                 // Simulate concurrent drop + recreate of a private `0o700` table at `dst4`.
                 std::fs::rename(&dst4, &moved_old).unwrap();
@@ -5906,7 +5927,9 @@ mod tests {
         );
 
         // Case 5: Invalid/symlink `_versions` and mismatched staging identity
-        // must fail BEFORE `rename` so `dst` is never published.
+        // (both before `rename_fn` and inside `StagingDirGuard::rename_to`)
+        // must return `PrePublishError` (never `RenameFailed` / conflict replay)
+        // and never publish `dst`.
         let src5 = temp.path().join(".lancedb_staging_bad_ver");
         let dst5 = temp.path().join("dst5.lance");
         let outside_ver = temp.path().join("outside_ver");
@@ -5916,7 +5939,7 @@ mod tests {
         let outcome5 = publish_staging_dir_with_permissions(
             &src5,
             None,
-            || std::fs::rename(&src5, &dst5),
+            || std::fs::rename(&src5, &dst5).map_err(GuardedRenameError::RenameFailed),
             |fd, perms| fd.set_permissions(perms),
         );
         assert!(matches!(outcome5, PublishRenameOutcome::PrePublishError(_)));
@@ -5931,7 +5954,7 @@ mod tests {
         let outcome6 = publish_staging_dir_with_permissions(
             &src6,
             Some((0, 0)),
-            || std::fs::rename(&src6, &dst6),
+            || std::fs::rename(&src6, &dst6).map_err(GuardedRenameError::RenameFailed),
             |fd, perms| fd.set_permissions(perms),
         );
         assert!(matches!(outcome6, PublishRenameOutcome::PrePublishError(_)));
@@ -5939,6 +5962,30 @@ mod tests {
             !dst6.exists(),
             "staging identity mismatch must reject BEFORE rename"
         );
+
+        // Case 6: Staging directory swapped BETWEEN the first identity check and
+        // `StagingDirGuard::rename_to`'s second check must classify as
+        // `PrePublishError` (never `RenameFailed`, so conflict replay cannot run).
+        let src7 = temp.path().join(".lancedb_staging_swapped_mid_publish");
+        let moved_src7 = temp.path().join(".lancedb_staging_swapped_aside");
+        let dst7 = temp.path().join("dst7.lance");
+        let guard7 = StagingDirGuard::create_exclusive(src7.clone()).unwrap();
+        std::fs::create_dir(src7.join("_versions")).unwrap();
+        let outcome7 = publish_staging_dir_with_permissions(
+            &src7,
+            Some(guard7.dir_identity()),
+            || {
+                std::fs::rename(&src7, &moved_src7).unwrap();
+                std::fs::create_dir(&src7).unwrap();
+                guard7.rename_to(&dst7)
+            },
+            |fd, perms| fd.set_permissions(perms),
+        );
+        assert!(
+            matches!(outcome7, PublishRenameOutcome::PrePublishError(_)),
+            "second-check identity mismatch must return PrePublishError, never RenameFailed"
+        );
+        assert!(!dst7.exists());
     }
 
     #[cfg(unix)]
