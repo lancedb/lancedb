@@ -1942,45 +1942,6 @@ mod tests {
         );
     }
 
-    /// On an object store, a drop that ignores a missing table skips the listing that only
-    /// detects one, leaving the listing that finds the objects to delete.
-    #[tokio::test]
-    async fn test_drop_table_ignore_missing_skips_existence_listing() {
-        let uri = format!("memory:///drop-ignore-missing-{}", uuid::Uuid::new_v4());
-        let conn = crate::connect(&uri).execute().await.unwrap();
-        let db = conn
-            .database()
-            .as_any()
-            .downcast_ref::<ListingDatabase>()
-            .unwrap();
-        create_tables(db, &["checked", "unchecked"]).await;
-        let lists = || {
-            db.object_store
-                .io_tracker()
-                .incremental_stats()
-                .requests
-                .iter()
-                .filter(|request| request.method == "list")
-                .count()
-        };
-
-        lists();
-        conn.drop_table("checked", &[]).await.unwrap();
-        let checked = lists();
-        conn.drop_table("unchecked", &[])
-            .ignore_missing(true)
-            .await
-            .unwrap();
-        let unchecked = lists();
-        // Compared rather than counted: how many listings deleting the objects takes is up
-        // to the object store.
-        assert_eq!(unchecked + 1, checked, "{checked} vs {unchecked}");
-        conn.drop_table("unchecked", &[])
-            .ignore_missing(true)
-            .await
-            .unwrap();
-    }
-
     #[tokio::test]
     async fn listing_ignores_empty_table_name() {
         let (tempdir, db) = setup_database().await;

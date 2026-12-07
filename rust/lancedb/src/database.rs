@@ -939,10 +939,6 @@ pub trait Database:
     /// Drop a table in the database
     async fn drop_table(&self, name: &str, namespace_path: &[String]) -> Result<()>;
     /// Drop a table, succeeding when it does not exist.
-    ///
-    /// The default calls [`Self::drop_table`] and treats
-    /// [`Error::TableNotFound`](crate::Error::TableNotFound) as success. A backend that
-    /// does extra work only to detect a missing table can override this to skip it.
     async fn drop_table_if_exists(&self, name: &str, namespace_path: &[String]) -> Result<()> {
         match self.drop_table(name, namespace_path).await {
             Err(crate::Error::TableNotFound { .. }) => Ok(()),

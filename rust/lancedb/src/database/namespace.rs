@@ -249,16 +249,15 @@ impl std::fmt::Display for LanceNamespaceDatabase {
     }
 }
 
-fn is_unsupported(error: &lance::Error) -> bool {
-    matches!(error, lance::Error::NotSupported { .. })
-        || matches!(
-            crate::table::find_namespace_error(error).map(NamespaceError::code),
-            Some(ErrorCode::Unsupported)
-        )
+fn is_namespace_not_found(error: &lance::Error) -> bool {
+    matches!(
+        crate::table::find_namespace_error(error).map(NamespaceError::code),
+        Some(ErrorCode::NamespaceNotFound)
+    )
 }
 
-/// A failed namespace lookup never reads as a missing table, even from a server that gives
-/// a missing namespace the table-not-found code.
+/// LanceDB has no missing-namespace error, so a missing namespace is reported as a runtime
+/// error, never as a missing table.
 fn namespace_lookup_error(error: lance::Error) -> Error {
     match error {
         lance::Error::Namespace { source, .. } => Error::Runtime {
@@ -658,8 +657,8 @@ impl Database for LanceNamespaceDatabase {
             .await
             .map_err(|e| map_namespace_lance_error(e, name))
         {
-            // Some backends, such as the manifest-backed directory namespace, report a table in
-            // a missing namespace as a missing table, which `ignore_missing` would hide.
+            // Lance's Embedded directory backend can report a missing parent namespace
+            // as TableNotFound. Check the parent before allowing ignore_missing to suppress it.
             Err(error @ Error::TableNotFound { .. }) if !namespace_path.is_empty() => {
                 match self
                     .namespace
@@ -669,8 +668,11 @@ impl Database for LanceNamespaceDatabase {
                     })
                     .await
                 {
-                    Err(lookup) if !is_unsupported(&lookup) => Err(namespace_lookup_error(lookup)),
-                    // A backend that cannot describe namespaces cannot tell the two apart.
+                    Err(lookup) if is_namespace_not_found(&lookup) => {
+                        Err(namespace_lookup_error(lookup))
+                    }
+                    // Only a lookup that finds no namespace explains the missing table. A backend
+                    // that cannot describe namespaces, a denied lookup or a failed one does not.
                     _ => Err(error),
                 }
             }
@@ -2100,8 +2102,73 @@ mod tests {
         db.drop_table_if_exists("t", &["ns".into()]).await.unwrap();
     }
 
+    /// Drops through another namespace but denies every namespace lookup.
+    #[derive(Debug)]
+    struct DeniesNamespaceLookups {
+        inner: Arc<dyn LanceNamespace>,
+    }
+
+    #[async_trait]
+    impl LanceNamespace for DeniesNamespaceLookups {
+        fn namespace_id(&self) -> String {
+            self.inner.namespace_id()
+        }
+
+        async fn drop_table(
+            &self,
+            request: DropTableRequest,
+        ) -> lance_core::Result<lance_namespace::models::DropTableResponse> {
+            self.inner.drop_table(request).await
+        }
+
+        async fn describe_namespace(
+            &self,
+            _request: DescribeNamespaceRequest,
+        ) -> lance_core::Result<DescribeNamespaceResponse> {
+            Err(NamespaceError::PermissionDenied {
+                message: "no describe grant".into(),
+            }
+            .into())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_drop_missing_table_with_a_denied_namespace_lookup_is_table_not_found() {
+        let tmp_dir = tempdir().unwrap();
+        let properties = HashMap::from([(
+            "root".to_string(),
+            tmp_dir.path().to_str().unwrap().to_string(),
+        )]);
+        let conn = connect_namespace("dir", properties)
+            .execute()
+            .await
+            .unwrap();
+        conn.create_namespace(CreateNamespaceRequest {
+            id: Some(vec!["ns".into()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let db = LanceNamespaceDatabase::from_namespace_client(
+            Arc::new(DeniesNamespaceLookups {
+                inner: conn.database().namespace_client().await.unwrap(),
+            }),
+            "dir".into(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            None,
+            HashSet::new(),
+        );
+
+        let error = db.drop_table("t", &["ns".into()]).await.unwrap_err();
+        assert!(matches!(error, Error::TableNotFound { .. }), "{error:?}");
+        db.drop_table_if_exists("t", &["ns".into()]).await.unwrap();
+    }
+
     /// Lists one more table than the namespace holds, as if another caller had dropped it
-    /// after the listing was read.
+    /// after the listing was read. Its name sorts before every real table, so the drop that
+    /// finds it missing comes first.
     #[derive(Debug)]
     struct ListsAVanishedTable {
         inner: Arc<dyn LanceNamespace>,
@@ -2118,7 +2185,7 @@ mod tests {
             request: ListTablesRequest,
         ) -> lance_core::Result<ListTablesResponse> {
             let mut response = self.inner.list_tables(request).await?;
-            response.tables.push("vanished".into());
+            response.tables.push("0_vanished".into());
             Ok(response)
         }
 
@@ -2166,6 +2233,8 @@ mod tests {
             .unwrap();
     }
 
+    /// A table dropped by another caller after the listing was read does not stop the
+    /// tables after it from being dropped.
     #[tokio::test]
     async fn test_drop_all_tables_skips_a_table_dropped_since_listing() {
         let tmp_dir = tempdir().unwrap();

@@ -445,8 +445,8 @@ async fn version_count(ddb: &aws_sdk_dynamodb::Client, commit_table: &str) -> i3
         .count()
 }
 
-/// Dropping a table whose objects were already removed reports it missing, and still clears
-/// its DynamoDB versions, which would otherwise shadow a table recreated at the same path.
+/// Removing the S3 objects directly leaves the DynamoDB version records. A later drop
+/// reports the missing table and clears those records so the path can be reused.
 #[tokio::test]
 async fn test_drop_dynamodb_table_with_removed_objects() {
     let bucket = S3Bucket::new("test-dynamodb-removed").await;
