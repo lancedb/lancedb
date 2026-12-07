@@ -137,7 +137,6 @@ data = [
 ]
 
 db = lancedb.connect("./lancedb-quickstart")    # or s3://bucket/path
-db.drop_table("images", ignore_missing=True)    # start fresh on every run
 tbl = db.create_table("images", data)
 
 # Transform: add a feature column without rewriting the table
