@@ -707,10 +707,13 @@ def test_add_casts_only_visible_multivectors(mem_db: DBConnection, start):
     batch = pa.record_batch([pa.array([1, 2, 3]), vectors], names=["id", "vector"])
     table.add(batch.slice(start, 2 - start))
 
-    assert table.to_arrow().sort_by("id").to_pylist() == [
-        {"id": 1, "vector": [[10.0, 11.0]]},
-        {"id": 2, "vector": [[20.0, 21.0], [22.0, 23.0]]},
-    ][start:]
+    assert (
+        table.to_arrow().sort_by("id").to_pylist()
+        == [
+            {"id": 1, "vector": [[10.0, 11.0]]},
+            {"id": 2, "vector": [[20.0, 21.0], [22.0, 23.0]]},
+        ][start:]
+    )
 
 
 def test_add_rejects_wrong_sliced_vector_length_atomically(mem_db: DBConnection):
