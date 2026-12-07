@@ -338,16 +338,43 @@ fn remove_dir_contents_at(dir_fd: std::os::fd::BorrowedFd<'_>) {
     }
 }
 
-/// Exclusive staging directory created with `0o700` permissions on Unix and
-/// automatically removed on drop unless disarmed after atomic publication.
+#[cfg(unix)]
+fn default_unix_dir_mode() -> rustix::fs::Mode {
+    use rustix::fs::Mode;
+    Mode::RWXU | Mode::RWXG | Mode::RWXO
+}
+
+#[cfg(unix)]
+fn default_unix_file_mode() -> rustix::fs::Mode {
+    use rustix::fs::Mode;
+    Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP | Mode::ROTH | Mode::WOTH
+}
+
+/// Opens an existing directory as an anchor for `*at` operations without
+/// requiring read (`r`) permission when the OS supports `O_PATH`
+/// (Linux/FreeBSD).
+#[cfg(unix)]
+fn open_dir_anchor(path: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{CWD, Mode, OFlags, openat};
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    openat(CWD, path, flags, Mode::empty()).map_err(std::io::Error::from)
+}
+
+/// Exclusive staging directory created on Unix (either `0o700` when `private`
+/// is true or process-umask default when false) and automatically removed on
+/// drop unless disarmed after atomic publication.
 ///
-/// On Unix, cleanup is bound to the exact `(parent_fd, dir_name, dir_fd, (dev, ino))`
-/// created by this guard so a replacement directory or symlink swapped into a
-/// shared parent directory can never be deleted or traversed on drop.
+/// On Unix, cleanup and publication are bound to the exact
+/// `(parent_fd, dir_name, dir_fd, (dev, ino))` created by this guard so a
+/// replacement directory or symlink swapped into a shared parent directory can
+/// never be published, deleted, or traversed.
 struct StagingDirGuard {
     path: PathBuf,
     #[cfg(unix)]
-    parent_fd: std::os::fd::OwnedFd,
+    parent_fd: Option<std::os::fd::OwnedFd>,
     #[cfg(unix)]
     dir_name: std::ffi::OsString,
     #[cfg(unix)]
@@ -359,6 +386,10 @@ struct StagingDirGuard {
 
 impl StagingDirGuard {
     fn create_exclusive(path: PathBuf) -> std::io::Result<Self> {
+        Self::create_exclusive_with_mode(path, true)
+    }
+
+    fn create_exclusive_with_mode(path: PathBuf, private: bool) -> std::io::Result<Self> {
         #[cfg(unix)]
         {
             use rustix::fs::{AtFlags, CWD, Mode, OFlags, fstat, mkdirat, openat, unlinkat};
@@ -375,30 +406,59 @@ impl StagingDirGuard {
                     )
                 })?
                 .to_os_string();
-            let parent_fd = openat(
-                CWD,
-                parent,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(std::io::Error::from)?;
-            mkdirat(&parent_fd, &dir_name, Mode::RWXU).map_err(std::io::Error::from)?;
-            let dir_fd = match openat(
-                &parent_fd,
-                &dir_name,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            ) {
-                Ok(fd) => fd,
-                Err(e) => {
-                    let _ = unlinkat(&parent_fd, &dir_name, AtFlags::REMOVEDIR);
-                    return Err(std::io::Error::from(e));
+            let mode = if private {
+                Mode::RWXU
+            } else {
+                default_unix_dir_mode()
+            };
+            let parent_fd = match open_dir_anchor(parent) {
+                Ok(fd) => Some(fd),
+                // Non-O_PATH Unixes (e.g. macOS) reject `O_RDONLY` on a
+                // write+search-only (`0o300`) parent directory; allow creating
+                // the staging dir directly and still bind `dir_fd` + identity.
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => None,
+                Err(e) => return Err(e),
+            };
+            let dir_fd = if let Some(ref pfd) = parent_fd {
+                mkdirat(pfd, &dir_name, mode).map_err(std::io::Error::from)?;
+                match openat(
+                    pfd,
+                    &dir_name,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ) {
+                    Ok(fd) => fd,
+                    Err(e) => {
+                        let _ = unlinkat(pfd, &dir_name, AtFlags::REMOVEDIR);
+                        return Err(std::io::Error::from(e));
+                    }
+                }
+            } else {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = std::fs::DirBuilder::new();
+                builder.mode(if private { 0o700 } else { 0o777 });
+                builder.create(&path)?;
+                match openat(
+                    CWD,
+                    &path,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ) {
+                    Ok(fd) => fd,
+                    Err(e) => {
+                        let _ = std::fs::remove_dir(&path);
+                        return Err(std::io::Error::from(e));
+                    }
                 }
             };
             let st = match fstat(&dir_fd) {
                 Ok(st) => st,
                 Err(e) => {
-                    let _ = unlinkat(&parent_fd, &dir_name, AtFlags::REMOVEDIR);
+                    if let Some(ref pfd) = parent_fd {
+                        let _ = unlinkat(pfd, &dir_name, AtFlags::REMOVEDIR);
+                    } else {
+                        let _ = std::fs::remove_dir(&path);
+                    }
                     return Err(std::io::Error::from(e));
                 }
             };
@@ -413,6 +473,7 @@ impl StagingDirGuard {
         }
         #[cfg(not(unix))]
         {
+            let _ = private;
             let builder = std::fs::DirBuilder::new();
             builder.create(&path)?;
             Ok(Self {
@@ -424,6 +485,60 @@ impl StagingDirGuard {
 
     fn path(&self) -> &Path {
         &self.path
+    }
+
+    #[cfg(unix)]
+    fn dir_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        use std::os::fd::AsFd;
+        self.dir_fd.as_fd()
+    }
+
+    #[cfg(unix)]
+    fn dir_identity(&self) -> (u64, u64) {
+        self.dir_identity
+    }
+
+    #[cfg(unix)]
+    fn current_entry_matches_identity(&self) -> bool {
+        use rustix::fs::{AtFlags, FileType, statat};
+        if let Some(ref pfd) = self.parent_fd {
+            match statat(pfd, &self.dir_name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => {
+                    FileType::from_raw_mode(st.st_mode) == FileType::Directory
+                        && stat_identity(&st) == self.dir_identity
+                }
+                Err(_) => false,
+            }
+        } else {
+            use std::os::unix::fs::MetadataExt;
+            match std::fs::symlink_metadata(&self.path) {
+                Ok(m) => m.file_type().is_dir() && (m.dev(), m.ino()) == self.dir_identity,
+                Err(_) => false,
+            }
+        }
+    }
+
+    fn rename_to(&self, dst: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            if !self.current_entry_matches_identity() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!(
+                        "Staging directory '{}' identity changed before rename",
+                        self.path.display()
+                    ),
+                ));
+            }
+            if let Some(ref pfd) = self.parent_fd
+                && self.path.parent() == dst.parent()
+                && let Some(dst_name) = dst.file_name()
+            {
+                return rustix::fs::renameat(pfd, &self.dir_name, pfd, dst_name)
+                    .map_err(std::io::Error::from);
+            }
+        }
+        std::fs::rename(&self.path, dst)
     }
 
     fn disarm(&mut self) {
@@ -438,22 +553,18 @@ impl Drop for StagingDirGuard {
         }
         #[cfg(unix)]
         {
-            use rustix::fs::{AtFlags, FileType, statat, unlinkat};
+            use rustix::fs::{AtFlags, unlinkat};
             use std::os::fd::AsFd;
-            let Ok(st) = statat(&self.parent_fd, &self.dir_name, AtFlags::SYMLINK_NOFOLLOW) else {
-                return;
-            };
-            if FileType::from_raw_mode(st.st_mode) != FileType::Directory
-                || stat_identity(&st) != self.dir_identity
-            {
+            if !self.current_entry_matches_identity() {
                 return;
             }
             remove_dir_contents_at(self.dir_fd.as_fd());
-            if let Ok(st_after) = statat(&self.parent_fd, &self.dir_name, AtFlags::SYMLINK_NOFOLLOW)
-                && FileType::from_raw_mode(st_after.st_mode) == FileType::Directory
-                && stat_identity(&st_after) == self.dir_identity
-            {
-                let _ = unlinkat(&self.parent_fd, &self.dir_name, AtFlags::REMOVEDIR);
+            if self.current_entry_matches_identity() {
+                if let Some(ref pfd) = self.parent_fd {
+                    let _ = unlinkat(pfd, &self.dir_name, AtFlags::REMOVEDIR);
+                } else {
+                    let _ = std::fs::remove_dir(&self.path);
+                }
             }
         }
         #[cfg(not(unix))]
@@ -975,20 +1086,23 @@ impl VerifiedVersionsDir {
         #[cfg(unix)]
         {
             use rustix::fs::{CWD, Mode, OFlags, openat};
-            let final_dir_fd = openat(
-                CWD,
-                final_dir,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(std::io::Error::from)?;
-            let dir_fd = openat(
-                &final_dir_fd,
-                "_versions",
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(std::io::Error::from)?;
+            let dir_fd = match open_dir_anchor(final_dir) {
+                Ok(final_dir_fd) => openat(
+                    &final_dir_fd,
+                    "_versions",
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(std::io::Error::from)?,
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => openat(
+                    CWD,
+                    final_dir.join("_versions"),
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(std::io::Error::from)?,
+                Err(e) => return Err(e),
+            };
             Ok(Self { dir_fd })
         }
         #[cfg(not(unix))]
@@ -1103,14 +1217,14 @@ impl VerifiedVersionsDir {
     fn acquire_lock(&self) -> std::io::Result<std::fs::File> {
         #[cfg(unix)]
         {
-            use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, openat, statat};
+            use rustix::fs::{AtFlags, FileType, OFlags, fstat, openat, statat};
             use rustix::io::Errno;
             loop {
                 let fd = openat(
                     &self.dir_fd,
                     INITIAL_VERSION_LOCK_FILENAME,
                     OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                    Mode::RUSR | Mode::WUSR,
+                    default_unix_file_mode(),
                 )
                 .map_err(std::io::Error::from)?;
                 let file = std::fs::File::from(fd);
@@ -1168,37 +1282,30 @@ impl VerifiedVersionsDir {
         }
     }
 
-    /// Atomically publishes `manifest_filename` from `temp_ver_dir` into this
-    /// verified `_versions` handle via `linkat` / `hard_link` without ever
-    /// overwriting an existing manifest or exposing a zero-byte file.
+    /// Atomically publishes `manifest_filename` from a verified `temp_ver`
+    /// directory guard into this verified `_versions` handle via `linkat` /
+    /// `hard_link` without ever overwriting an existing manifest or re-looking
+    /// up either directory by path on Unix.
     fn publish_manifest_create_only(
         &self,
-        temp_ver_dir: &Path,
+        temp_ver: &StagingDirGuard,
         manifest_filename: &str,
     ) -> std::io::Result<()> {
         #[cfg(unix)]
         {
-            use rustix::fs::{AtFlags, CWD, Mode, OFlags, linkat, openat};
-            let temp_ver_fd = openat(
-                CWD,
-                temp_ver_dir,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(std::io::Error::from)?;
-            linkat(
-                &temp_ver_fd,
+            rustix::fs::linkat(
+                temp_ver.dir_fd(),
                 manifest_filename,
                 &self.dir_fd,
                 manifest_filename,
-                AtFlags::empty(),
+                rustix::fs::AtFlags::empty(),
             )
             .map_err(std::io::Error::from)
         }
         #[cfg(not(unix))]
         {
             std::fs::hard_link(
-                temp_ver_dir.join(manifest_filename),
+                temp_ver.path().join(manifest_filename),
                 self.path.join(manifest_filename),
             )
         }
@@ -1300,21 +1407,37 @@ async fn commit_initial_version_atomic_versions(
         let created_chain = ensure_dir_all_tracking_ancestors(&final_dir)
             .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?;
 
-        let temp_ver = tempfile::Builder::new()
-            .prefix(".lancedb_ver_")
-            .tempdir_in(&final_dir)
+        let temp_ver_path = final_dir.join(format!(".lancedb_ver_{}", uuid::Uuid::new_v4().simple()));
+        let mut temp_ver = StagingDirGuard::create_exclusive_with_mode(temp_ver_path, false)
             .map_err(|e| {
                 cleanup_empty_created_parents(&created_chain.created_dirs);
                 CommitError::OtherError(lance::Error::io(e.to_string()))
             })?;
-        let staged_manifest = temp_ver.path().join(&manifest_filename);
         {
             use std::io::Write;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&staged_manifest)
-                .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?;
+            #[cfg(unix)]
+            let mut f = {
+                use rustix::fs::{OFlags, openat};
+                let fd = openat(
+                    temp_ver.dir_fd(),
+                    &manifest_filename,
+                    OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+                    default_unix_file_mode(),
+                )
+                .map_err(|e| {
+                    CommitError::OtherError(lance::Error::io(std::io::Error::from(e).to_string()))
+                })?;
+                std::fs::File::from(fd)
+            };
+            #[cfg(not(unix))]
+            let mut f = {
+                let staged_manifest = temp_ver.path().join(&manifest_filename);
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&staged_manifest)
+                    .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?
+            };
             f.write_all(&manifest_bytes)
                 .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?;
             if local_fsync {
@@ -1324,9 +1447,10 @@ async fn commit_initial_version_atomic_versions(
         }
         #[cfg(unix)]
         if local_fsync {
-            std::fs::File::open(temp_ver.path())
-                .and_then(|d| d.sync_all())
-                .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?;
+            rustix::fs::fsync(temp_ver.dir_fd())
+                .map_err(|e| {
+                    CommitError::OtherError(lance::Error::io(std::io::Error::from(e).to_string()))
+                })?;
         }
 
         // On Windows, `std::fs::rename` fails if the destination directory exists even
@@ -1340,9 +1464,9 @@ async fn commit_initial_version_atomic_versions(
             let _ = std::fs::remove_dir(&final_versions_dir);
         }
 
-        match std::fs::rename(temp_ver.path(), &final_versions_dir) {
+        match temp_ver.rename_to(&final_versions_dir) {
             Ok(()) => {
-                let _ = temp_ver.keep();
+                temp_ver.disarm();
                 #[cfg(unix)]
                 if local_fsync {
                     #[cfg(test)]
@@ -1351,7 +1475,7 @@ async fn commit_initial_version_atomic_versions(
                             "injected post-_versions-rename fsync EIO".to_string(),
                         )));
                     }
-                    let mut all_created = created_chain.created_paths();
+                    let mut all_created = created_chain.fsync_dirs;
                     all_created.extend(extra_created);
                     let first_existing = extra_first
                         .as_deref()
@@ -1437,9 +1561,9 @@ async fn commit_initial_version_atomic_versions(
                 }
 
                 // Atomically link (never overwrite an existing manifest or expose a
-                // zero-byte partial file) directly into the verified `_versions` handle.
+                // zero-byte partial file) directly from `temp_ver` into the verified `_versions` handle.
                 if let Err(link_err) = verified_versions
-                    .publish_manifest_create_only(temp_ver.path(), &manifest_filename)
+                    .publish_manifest_create_only(&temp_ver, &manifest_filename)
                 {
                     drop(lock_file);
                     drop(temp_ver);
@@ -1490,7 +1614,7 @@ async fn commit_initial_version_atomic_versions(
                     verified_versions
                         .fsync()
                         .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?;
-                    let mut all_created = created_chain.created_paths();
+                    let mut all_created = created_chain.fsync_dirs;
                     all_created.extend(extra_created);
                     let first_existing = extra_first
                         .as_deref()
@@ -2485,31 +2609,32 @@ struct CreatedDir {
 
 #[derive(Debug, Clone)]
 struct CreatedParentChain {
-    /// Newly created directories actually created by THIS call, in deepest-first
-    /// order (for identity-verified cleanup on failure and bottom-up `fsync` on
-    /// success).
+    /// Directories actually created by THIS call (deepest-first), used strictly
+    /// for identity-verified cleanup on failure so a concurrent writer's
+    /// ancestor is never deleted.
     created_dirs: Vec<CreatedDir>,
-    /// The deepest ancestor that already existed before this call created its
-    /// first new directory.
+    /// All directories observed missing before creation began (deepest-first),
+    /// including any ancestor created concurrently by another writer
+    /// (`AlreadyExists`), so `local_fsync=true` always syncs the full chain up
+    /// to the original pre-existing ancestor.
+    fsync_dirs: Vec<PathBuf>,
+    /// The deepest ancestor that already existed BEFORE this call's creation
+    /// loop began (never advanced past a concurrent `AlreadyExists` directory).
     first_existing: Option<PathBuf>,
 }
 
 impl CreatedParentChain {
-    #[cfg_attr(not(any(unix, test)), allow(dead_code))]
+    #[cfg(test)]
     fn created_paths(&self) -> Vec<PathBuf> {
         self.created_dirs.iter().map(|d| d.path.clone()).collect()
     }
 }
 
 /// Ensures `dir` exists by creating missing ancestors one level at a time,
-/// recording ONLY directories actually created by this call (plus their Unix
-/// `(dev, ino)` identity) and the deepest pre-existing ancestor so:
-/// - a concurrent writer's directory created between discovery and `create_dir`
-///   is never attributed to this call or deleted on failure;
-/// - failure cleanup verifies directory identity before removing empty dirs;
-/// - Unix `local_fsync=true` can fsync every newly created component all the
-///   way up to and including `first_existing` (matching `lance-io`'s
-///   `create_dir_all_durable`).
+/// separating cleanup ownership (`created_dirs`, only directories created by
+/// this call with their Unix `(dev, ino)` identity) from durability scope
+/// (`fsync_dirs` + original `first_existing`, covering any concurrent
+/// `AlreadyExists` ancestor whose parent may not have been `fsync`ed yet).
 fn ensure_dir_all_tracking_ancestors(dir: &Path) -> Result<CreatedParentChain> {
     if dir.try_exists().map_err(|e| Error::Other {
         message: format!("Failed to inspect directory '{}': {}", dir.display(), e),
@@ -2530,6 +2655,7 @@ fn ensure_dir_all_tracking_ancestors(dir: &Path) -> Result<CreatedParentChain> {
         }
         return Ok(CreatedParentChain {
             created_dirs: Vec::new(),
+            fsync_dirs: Vec::new(),
             first_existing: Some(dir.to_path_buf()),
         });
     }
@@ -2559,6 +2685,16 @@ fn ensure_dir_all_tracking_ancestors(dir: &Path) -> Result<CreatedParentChain> {
         }
     }
 
+    create_missing_ancestors_step_by_step(to_create, first_existing)
+}
+
+fn create_missing_ancestors_step_by_step(
+    to_create: Vec<PathBuf>,
+    first_existing: Option<PathBuf>,
+) -> Result<CreatedParentChain> {
+    // Preserve the full missing chain (deepest-first) for `local_fsync=true`
+    // durability even if another writer races and triggers `AlreadyExists`.
+    let fsync_dirs = to_create.clone();
     let mut created_shallow_to_deep: Vec<CreatedDir> = Vec::new();
     for ancestor in to_create.into_iter().rev() {
         match std::fs::create_dir(&ancestor) {
@@ -2603,9 +2739,10 @@ fn ensure_dir_all_tracking_ancestors(dir: &Path) -> Result<CreatedParentChain> {
                         source: Some(e.into()),
                     });
                 }
-                if created_shallow_to_deep.is_empty() {
-                    first_existing = Some(ancestor);
-                }
+                // Intentionally leave `ancestor` out of `created_shallow_to_deep`
+                // so failure cleanup never deletes another writer's directory,
+                // while keeping `first_existing` at the original pre-existing
+                // ancestor so `local_fsync=true` still fsyncs `ancestor`'s parent.
             }
             Err(e) => {
                 let mut rollback = created_shallow_to_deep;
@@ -2622,6 +2759,7 @@ fn ensure_dir_all_tracking_ancestors(dir: &Path) -> Result<CreatedParentChain> {
     created_shallow_to_deep.reverse();
     Ok(CreatedParentChain {
         created_dirs: created_shallow_to_deep,
+        fsync_dirs,
         first_existing,
     })
 }
@@ -2663,7 +2801,7 @@ fn cleanup_empty_created_parents(created_parents: &[CreatedDir]) {
     for entry in created_parents {
         #[cfg(unix)]
         {
-            use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, openat, statat, unlinkat};
+            use rustix::fs::{AtFlags, FileType, statat, unlinkat};
             let Some(expected_identity) = entry.identity else {
                 continue;
             };
@@ -2674,25 +2812,31 @@ fn cleanup_empty_created_parents(created_parents: &[CreatedDir]) {
             let Some(name) = entry.path.file_name() else {
                 continue;
             };
-            let Ok(parent_fd) = openat(
-                CWD,
-                parent,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
-            ) else {
-                continue;
-            };
-            let Ok(st) = statat(&parent_fd, name, AtFlags::SYMLINK_NOFOLLOW) else {
-                continue;
-            };
-            if FileType::from_raw_mode(st.st_mode) != FileType::Directory
-                || stat_identity(&st) != expected_identity
-            {
-                continue;
+            match open_dir_anchor(parent) {
+                Ok(parent_fd) => {
+                    let Ok(st) = statat(&parent_fd, name, AtFlags::SYMLINK_NOFOLLOW) else {
+                        continue;
+                    };
+                    if FileType::from_raw_mode(st.st_mode) != FileType::Directory
+                        || stat_identity(&st) != expected_identity
+                    {
+                        continue;
+                    }
+                    // `unlinkat(..., REMOVEDIR)` removes ONLY empty directories
+                    // and safely fails if another concurrent writer created entries inside.
+                    let _ = unlinkat(&parent_fd, name, AtFlags::REMOVEDIR);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    use std::os::unix::fs::MetadataExt;
+                    if let Ok(meta) = std::fs::symlink_metadata(&entry.path)
+                        && meta.file_type().is_dir()
+                        && (meta.dev(), meta.ino()) == expected_identity
+                    {
+                        let _ = std::fs::remove_dir(&entry.path);
+                    }
+                }
+                Err(_) => continue,
             }
-            // `unlinkat(..., REMOVEDIR)` removes ONLY empty directories and safely
-            // fails if another concurrent writer created files/tables inside.
-            let _ = unlinkat(&parent_fd, name, AtFlags::REMOVEDIR);
         }
         #[cfg(not(unix))]
         {
@@ -2710,6 +2854,8 @@ enum PublishRenameOutcome {
     Published,
     #[cfg(unix)]
     PublishedWithPermissionError(std::io::Error),
+    #[cfg(unix)]
+    PrePublishError(std::io::Error),
     RenameFailed(std::io::Error),
 }
 
@@ -2718,22 +2864,23 @@ enum PublishRenameOutcome {
 /// `<src>/_versions`) via an open directory descriptor (`fchmod`) held from
 /// before `rename`.
 ///
-/// Keeping `set_permissions` strictly AFTER `rename` guarantees that an
-/// unpublished `.lancedb_staging_*` directory NEVER has broadened permissions
-/// even if interrupted or on rename conflict, while operating on the pre-opened
-/// `O_DIRECTORY | O_NOFOLLOW` handle guarantees neither `src` nor `_versions`
-/// symlinks are followed and a concurrent `drop_table` + recreate at `dst` can
-/// never have its permissions altered by a stale path lookup.
+/// Validates both `expected_identity` (when provided) and `_versions` (via
+/// `statat(..., SYMLINK_NOFOLLOW)`) strictly BEFORE `rename` so an invalid or
+/// replaced staging directory can never be published, while keeping
+/// `set_permissions` strictly AFTER `rename` so an unpublished `.lancedb_staging_*`
+/// directory never has broadened permissions.
 #[cfg(unix)]
-fn publish_staging_dir_with_permissions<F>(
+fn publish_staging_dir_with_permissions<R, F>(
     src: &Path,
-    dst: &Path,
+    expected_identity: Option<(u64, u64)>,
+    rename_fn: R,
     mut set_perms: F,
 ) -> PublishRenameOutcome
 where
+    R: FnOnce() -> std::io::Result<()>,
     F: FnMut(&std::fs::File, std::fs::Permissions) -> std::io::Result<()>,
 {
-    use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, openat, statat};
+    use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, fstat, openat, statat};
     use std::os::unix::fs::PermissionsExt;
 
     let dir_fd = match openat(
@@ -2743,10 +2890,22 @@ where
         Mode::empty(),
     ) {
         Ok(fd) => std::fs::File::from(fd),
-        Err(e) => return PublishRenameOutcome::RenameFailed(std::io::Error::from(e)),
+        Err(e) => return PublishRenameOutcome::PrePublishError(std::io::Error::from(e)),
     };
+    if let Some(expected) = expected_identity {
+        match fstat(&dir_fd) {
+            Ok(st) if stat_identity(&st) == expected => {}
+            Ok(_) => {
+                return PublishRenameOutcome::PrePublishError(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Staging directory identity changed before publication",
+                ));
+            }
+            Err(e) => return PublishRenameOutcome::PrePublishError(std::io::Error::from(e)),
+        }
+    }
     let src_perms = dir_fd.metadata().ok().map(|m| m.permissions());
-    let ver_perms = statat(&dir_fd, "_versions", AtFlags::SYMLINK_NOFOLLOW)
+    let ver_perms = match statat(&dir_fd, "_versions", AtFlags::SYMLINK_NOFOLLOW)
         .map_err(std::io::Error::from)
         .and_then(|st| {
             if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
@@ -2759,13 +2918,12 @@ where
             Ok(std::fs::Permissions::from_mode(
                 (st.st_mode as u32) & 0o7777,
             ))
-        });
-    match std::fs::rename(src, dst) {
+        }) {
+        Ok(p) => p,
+        Err(e) => return PublishRenameOutcome::PrePublishError(e),
+    };
+    match rename_fn() {
         Ok(()) => {
-            let ver_perms = match ver_perms {
-                Ok(p) => p,
-                Err(e) => return PublishRenameOutcome::PublishedWithPermissionError(e),
-            };
             if src_perms.as_ref().map(|p| p.mode() & 0o7777) != Some(ver_perms.mode() & 0o7777)
                 && let Err(e) = set_perms(&dir_fd, ver_perms)
             {
@@ -2868,7 +3026,7 @@ pub async fn execute_staged_local_create(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_staged_worker(
-    mut staging_dir: StagingDirGuard,
+    staging_dir: StagingDirGuard,
     staging_uri: String,
     target: StageableLocalTarget,
     parent_chain: CreatedParentChain,
@@ -2909,19 +3067,22 @@ async fn run_staged_worker(
         return Err(cancelled_error());
     }
 
-    let src = staging_dir.path().to_path_buf();
     let dst = target.final_dir.clone();
-    let rename_outcome = tokio::task::spawn_blocking(move || {
+    let (mut staging_dir, rename_outcome) = tokio::task::spawn_blocking(move || {
         #[cfg(unix)]
-        {
-            publish_staging_dir_with_permissions(&src, &dst, |dir_fd, perms| {
-                dir_fd.set_permissions(perms)
-            })
-        }
+        let outcome = {
+            let src = staging_dir.path().to_path_buf();
+            let expected_identity = Some(staging_dir.dir_identity());
+            publish_staging_dir_with_permissions(
+                &src,
+                expected_identity,
+                || staging_dir.rename_to(&dst),
+                |dir_fd, perms| dir_fd.set_permissions(perms),
+            )
+        };
         #[cfg(not(unix))]
-        {
-            publish_staging_dir(&src, &dst)
-        }
+        let outcome = publish_staging_dir(staging_dir.path(), &dst);
+        (staging_dir, outcome)
     })
     .await
     .map_err(|e| Error::Runtime {
@@ -2937,10 +3098,9 @@ async fn run_staged_worker(
 
             #[cfg(unix)]
             if local_fsync {
-                let created_paths = parent_chain.created_paths();
                 let sync_dirs = dirs_to_fsync_chain(
                     &target.parent_dir,
-                    &created_paths,
+                    &parent_chain.fsync_dirs,
                     parent_chain.first_existing.as_deref(),
                 );
                 let sync_res = tokio::task::spawn_blocking(move || fsync_dir_chain(&sync_dirs))
@@ -3001,6 +3161,16 @@ async fn run_staged_worker(
                 ),
             })
         }
+        #[cfg(unix)]
+        PublishRenameOutcome::PrePublishError(err) => Err(Error::Other {
+            message: format!(
+                "Refused to publish staged table '{}' to '{}': {}",
+                table_name,
+                target.final_dir.display(),
+                err
+            ),
+            source: Some(err.into()),
+        }),
         PublishRenameOutcome::RenameFailed(rename_err) => {
             // If `<final_dir>` does not exist, this is a genuine I/O failure.
             if !target.final_dir.try_exists().unwrap_or(false) {
@@ -3035,7 +3205,7 @@ async fn run_staged_worker(
                 inner: inner_handler,
                 create_only,
                 final_dir: target.final_dir.clone(),
-                created_parents: parent_chain.created_paths(),
+                created_parents: parent_chain.fsync_dirs.clone(),
                 first_existing_parent: parent_chain.first_existing.clone(),
                 local_fsync,
                 gate: gate.clone(),
@@ -3070,11 +3240,10 @@ async fn run_staged_worker(
             drop(replay_table);
 
             #[cfg(unix)]
-            if local_fsync && !create_only && !parent_chain.created_dirs.is_empty() {
-                let created_paths = parent_chain.created_paths();
+            if local_fsync && !create_only && !parent_chain.fsync_dirs.is_empty() {
                 let sync_dirs = dirs_to_fsync_chain(
                     &target.parent_dir,
-                    &created_paths,
+                    &parent_chain.fsync_dirs,
                     parent_chain.first_existing.as_deref(),
                 );
                 tokio::task::spawn_blocking(move || fsync_dir_chain(&sync_dirs))
@@ -5006,12 +5175,13 @@ mod tests {
         let winner_path = versions_dir.join("1.manifest");
         std::fs::write(&winner_path, b"winner-v1-bytes").unwrap();
         let staged_dir = dir.path().join("loser_stage");
-        std::fs::create_dir(&staged_dir).unwrap();
-        std::fs::write(staged_dir.join("1.manifest"), b"loser-v1-bytes").unwrap();
+        let staged_guard =
+            StagingDirGuard::create_exclusive_with_mode(staged_dir.clone(), false).unwrap();
+        std::fs::write(staged_guard.path().join("1.manifest"), b"loser-v1-bytes").unwrap();
 
         let verified = VerifiedVersionsDir::open(&same_scheme_table).unwrap();
         let err = verified
-            .publish_manifest_create_only(&staged_dir, "1.manifest")
+            .publish_manifest_create_only(&staged_guard, "1.manifest")
             .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&winner_path).unwrap(), b"winner-v1-bytes");
@@ -5624,14 +5794,19 @@ mod tests {
         std::fs::set_permissions(&ver1, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let mut called = false;
-        let outcome1 = publish_staging_dir_with_permissions(&src1, &dst1, |fd, perms| {
-            assert!(
-                !src1.exists() && dst1.exists(),
-                "set_permissions must run only after rename publishes dst"
-            );
-            called = true;
-            fd.set_permissions(perms)
-        });
+        let outcome1 = publish_staging_dir_with_permissions(
+            &src1,
+            None,
+            || std::fs::rename(&src1, &dst1),
+            |fd, perms| {
+                assert!(
+                    !src1.exists() && dst1.exists(),
+                    "set_permissions must run only after rename publishes dst"
+                );
+                called = true;
+                fd.set_permissions(perms)
+            },
+        );
         assert!(called);
         assert!(matches!(outcome1, PublishRenameOutcome::Published));
         assert_eq!(
@@ -5652,10 +5827,15 @@ mod tests {
         std::fs::write(dst2.join("blocker"), b"x").unwrap();
 
         let mut calls = 0usize;
-        let outcome2 = publish_staging_dir_with_permissions(&src2, &dst2, |fd, perms| {
-            calls += 1;
-            fd.set_permissions(perms)
-        });
+        let outcome2 = publish_staging_dir_with_permissions(
+            &src2,
+            None,
+            || std::fs::rename(&src2, &dst2),
+            |fd, perms| {
+                calls += 1;
+                fd.set_permissions(perms)
+            },
+        );
         assert_eq!(calls, 0);
         assert!(matches!(outcome2, PublishRenameOutcome::RenameFailed(_)));
         assert_eq!(
@@ -5672,12 +5852,17 @@ mod tests {
         std::fs::create_dir(&ver3).unwrap();
         std::fs::set_permissions(&ver3, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let outcome3 = publish_staging_dir_with_permissions(&src3, &dst3, |_fd, _perms| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "injected post-rename chmod failure",
-            ))
-        });
+        let outcome3 = publish_staging_dir_with_permissions(
+            &src3,
+            None,
+            || std::fs::rename(&src3, &dst3),
+            |_fd, _perms| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected post-rename chmod failure",
+                ))
+            },
+        );
         assert!(matches!(
             outcome3,
             PublishRenameOutcome::PublishedWithPermissionError(_)
@@ -5696,13 +5881,18 @@ mod tests {
         std::fs::create_dir(&ver4).unwrap();
         std::fs::set_permissions(&ver4, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let outcome4 = publish_staging_dir_with_permissions(&src4, &dst4, |fd, perms| {
-            // Simulate concurrent drop + recreate of a private `0o700` table at `dst4`.
-            std::fs::rename(&dst4, &moved_old).unwrap();
-            std::fs::create_dir(&dst4).unwrap();
-            std::fs::set_permissions(&dst4, std::fs::Permissions::from_mode(0o700)).unwrap();
-            fd.set_permissions(perms)
-        });
+        let outcome4 = publish_staging_dir_with_permissions(
+            &src4,
+            None,
+            || std::fs::rename(&src4, &dst4),
+            |fd, perms| {
+                // Simulate concurrent drop + recreate of a private `0o700` table at `dst4`.
+                std::fs::rename(&dst4, &moved_old).unwrap();
+                std::fs::create_dir(&dst4).unwrap();
+                std::fs::set_permissions(&dst4, std::fs::Permissions::from_mode(0o700)).unwrap();
+                fd.set_permissions(perms)
+            },
+        );
         assert!(matches!(outcome4, PublishRenameOutcome::Published));
         assert_eq!(
             std::fs::metadata(&dst4).unwrap().permissions().mode() & 0o777,
@@ -5713,6 +5903,41 @@ mod tests {
             std::fs::metadata(&moved_old).unwrap().permissions().mode() & 0o777,
             0o755,
             "fchmod must target only the originally published inode"
+        );
+
+        // Case 5: Invalid/symlink `_versions` and mismatched staging identity
+        // must fail BEFORE `rename` so `dst` is never published.
+        let src5 = temp.path().join(".lancedb_staging_bad_ver");
+        let dst5 = temp.path().join("dst5.lance");
+        let outside_ver = temp.path().join("outside_ver");
+        std::fs::create_dir(&src5).unwrap();
+        std::fs::create_dir(&outside_ver).unwrap();
+        std::os::unix::fs::symlink(&outside_ver, src5.join("_versions")).unwrap();
+        let outcome5 = publish_staging_dir_with_permissions(
+            &src5,
+            None,
+            || std::fs::rename(&src5, &dst5),
+            |fd, perms| fd.set_permissions(perms),
+        );
+        assert!(matches!(outcome5, PublishRenameOutcome::PrePublishError(_)));
+        assert!(
+            !dst5.exists(),
+            "invalid symlink _versions must reject BEFORE rename"
+        );
+
+        let src6 = temp.path().join(".lancedb_staging_wrong_id");
+        let dst6 = temp.path().join("dst6.lance");
+        std::fs::create_dir_all(src6.join("_versions")).unwrap();
+        let outcome6 = publish_staging_dir_with_permissions(
+            &src6,
+            Some((0, 0)),
+            || std::fs::rename(&src6, &dst6),
+            |fd, perms| fd.set_permissions(perms),
+        );
+        assert!(matches!(outcome6, PublishRenameOutcome::PrePublishError(_)));
+        assert!(
+            !dst6.exists(),
+            "staging identity mismatch must reject BEFORE rename"
         );
     }
 
@@ -5874,6 +6099,75 @@ mod tests {
         assert!(
             parent_a.is_dir(),
             "non-empty ancestor holding replacement child must also remain intact"
+        );
+
+        // Case 5: Write+search-only (`0o300`) parent directory remains compatible
+        // with `StagingDirGuard`, `VerifiedVersionsDir`, and `cleanup_empty_created_parents`.
+        use std::os::unix::fs::PermissionsExt;
+        let wx_parent = temp.path().join("wx_only_parent");
+        std::fs::create_dir(&wx_parent).unwrap();
+        let wx_versions_table = wx_parent.join("t.lance");
+        std::fs::create_dir_all(wx_versions_table.join("_versions")).unwrap();
+        std::fs::set_permissions(&wx_parent, std::fs::Permissions::from_mode(0o300)).unwrap();
+        std::fs::set_permissions(&wx_versions_table, std::fs::Permissions::from_mode(0o300))
+            .unwrap();
+        let wx_res = (|| -> std::io::Result<()> {
+            let guard = StagingDirGuard::create_exclusive(wx_parent.join(".lancedb_staging_wx"))?;
+            drop(guard);
+            let verified = VerifiedVersionsDir::open(&wx_versions_table)?;
+            let lock = verified.acquire_lock()?;
+            // Verify lock file respects process umask (`0o666 & !umask`) rather than forced `0o600`.
+            let probe = temp.path().join("umask_probe.txt");
+            let _ = std::fs::File::create(&probe)?;
+            let expected_mode = std::fs::metadata(&probe)?.permissions().mode() & 0o777;
+            let lock_mode = lock.metadata()?.permissions().mode() & 0o777;
+            assert_eq!(lock_mode, expected_mode);
+            drop(lock);
+            let _ = verified.remove_file(INITIAL_VERSION_LOCK_FILENAME);
+            Ok(())
+        })();
+        // Restore readable permissions so tempdir cleanup succeeds even on assertion failure.
+        let _ =
+            std::fs::set_permissions(&wx_versions_table, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::set_permissions(&wx_parent, std::fs::Permissions::from_mode(0o700));
+        wx_res.unwrap();
+
+        // Case 6: Concurrent `AlreadyExists` on an intermediate ancestor leaves
+        // it out of failure cleanup (`created_dirs`) while preserving BOTH it
+        // (`fsync_dirs`) and the original `first_existing` for `local_fsync=true`.
+        let root_existing = temp.path().join("concurrent_root");
+        std::fs::create_dir(&root_existing).unwrap();
+        let raced_a = root_existing.join("raced_a");
+        let leaf_b = raced_a.join("leaf_b");
+        std::fs::create_dir(&raced_a).unwrap();
+        let raced_chain = create_missing_ancestors_step_by_step(
+            vec![leaf_b.clone(), raced_a.clone()],
+            Some(root_existing.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            raced_chain.created_paths(),
+            vec![leaf_b.clone()],
+            "concurrent writer's raced_a must not be owned by this call's failure cleanup"
+        );
+        assert_eq!(
+            raced_chain.fsync_dirs,
+            vec![leaf_b.clone(), raced_a.clone()],
+            "fsync_dirs must retain raced_a so local_fsync=true persists its directory entry"
+        );
+        assert_eq!(
+            raced_chain.first_existing.as_deref(),
+            Some(root_existing.as_path()),
+            "first_existing must stay at root_existing so raced_a's parent is fsynced"
+        );
+        cleanup_empty_created_parents(&raced_chain.created_dirs);
+        assert!(
+            !leaf_b.exists(),
+            "leaf_b created by this call must be cleaned up"
+        );
+        assert!(
+            raced_a.is_dir(),
+            "raced_a created by the concurrent writer must survive failure cleanup"
         );
     }
 }

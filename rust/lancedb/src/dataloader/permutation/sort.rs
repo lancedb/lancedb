@@ -1760,6 +1760,22 @@ fn take_next_sorted_chunk(
     Ok((chunk, end))
 }
 
+/// Creates a fresh private spill file exclusively (`O_CREAT | O_EXCL`, `0o600`
+/// on Unix) so spill writers never truncate or follow a pre-existing file/symlink.
+fn create_private_spill_file(path: &std::path::Path, context: &str) -> Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path).map_err(|e| Error::Other {
+        message: format!("Failed to create {context} {:?}: {e}", path),
+        source: Some(e.into()),
+    })
+}
+
 /// Sorts an in-memory run and streams each byte-bounded, compacted chunk
 /// directly to an Arrow IPC spill file one chunk at a time, dropping each chunk
 /// immediately after writing so peak RAM never grows with the number of chunks.
@@ -1775,20 +1791,7 @@ fn write_sorted_run_to_ipc(
     max_chunk_rows: usize,
 ) -> Result<SpilledIpcRun> {
     let has_seq = seq_col_idx.is_some();
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let file = opts.open(&path).map_err(|e| Error::Other {
-        message: format!(
-            "Failed to create external sort spill file {:?}: {}",
-            path, e
-        ),
-        source: Some(e.into()),
-    })?;
+    let file = create_private_spill_file(&path, "external sort spill file")?;
     let mut writer = StreamWriter::try_new(BufWriter::new(file), schema)?;
     let mut max_merge_batch_bytes = 1usize;
     let mut max_raw_batch_bytes = 1usize;
@@ -2473,13 +2476,7 @@ pub(super) async fn sort_by_column_chunked(
                     max_chunk_rows,
                     None,
                 )?;
-                let file = File::create(&out_path).map_err(|e| Error::Other {
-                    message: format!(
-                        "Failed to create intermediate merge file {:?}: {}",
-                        out_path, e
-                    ),
-                    source: Some(e.into()),
-                })?;
+                let file = create_private_spill_file(&out_path, "intermediate merge file")?;
                 let mut writer = StreamWriter::try_new(BufWriter::new(file), &schema_clone)?;
                 let mut max_merge_batch_bytes = 1usize;
                 let mut max_raw_batch_bytes = 1usize;
@@ -4135,5 +4132,22 @@ mod tests {
                 .contains("Failed to create external sort spill")
         );
         assert_eq!(std::fs::read(&pre_existing_ipc).unwrap(), b"preserve");
+
+        // Intermediate merge helper: creates exclusively with 0o600 and refuses
+        // to truncate a pre-existing file.
+        let merge_path = spill_dir.path().join("run_2.ipc");
+        let _merge_file = create_private_spill_file(&merge_path, "intermediate merge file")
+            .expect("fresh intermediate merge file must succeed");
+        assert_eq!(
+            std::fs::metadata(&merge_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let merge_err = create_private_spill_file(&merge_path, "intermediate merge file")
+            .expect_err("intermediate merge file must refuse pre-existing path");
+        assert!(
+            merge_err
+                .to_string()
+                .contains("Failed to create intermediate merge file")
+        );
     }
 }
