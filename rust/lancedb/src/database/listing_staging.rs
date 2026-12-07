@@ -85,6 +85,8 @@ pub mod test_hooks {
         LazyLock::new(|| Mutex::new(HashSet::new()));
     static INJECT_RECOVERY_ROLLBACK_UNLINK_ERR: LazyLock<Mutex<HashSet<std::path::PathBuf>>> =
         LazyLock::new(|| Mutex::new(HashSet::new()));
+    static INJECT_POST_PUBLISH_HEAD_ERR: LazyLock<Mutex<HashSet<std::path::PathBuf>>> =
+        LazyLock::new(|| Mutex::new(HashSet::new()));
     static WORKER_DONE_NOTIFIES: LazyLock<Mutex<HashMap<String, std::sync::Arc<Notify>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -119,6 +121,19 @@ pub mod test_hooks {
     impl Drop for RollbackUnlinkErrHookGuard {
         fn drop(&mut self) {
             INJECT_RECOVERY_ROLLBACK_UNLINK_ERR
+                .lock()
+                .unwrap()
+                .remove(&self.target_dir);
+        }
+    }
+
+    pub struct PostPublishHeadErrHookGuard {
+        target_dir: std::path::PathBuf,
+    }
+
+    impl Drop for PostPublishHeadErrHookGuard {
+        fn drop(&mut self) {
+            INJECT_POST_PUBLISH_HEAD_ERR
                 .lock()
                 .unwrap()
                 .remove(&self.target_dir);
@@ -242,6 +257,18 @@ pub mod test_hooks {
         }
     }
 
+    pub fn arm_post_publish_head_error(
+        target_dir: &std::path::Path,
+    ) -> PostPublishHeadErrHookGuard {
+        INJECT_POST_PUBLISH_HEAD_ERR
+            .lock()
+            .unwrap()
+            .insert(target_dir.to_path_buf());
+        PostPublishHeadErrHookGuard {
+            target_dir: target_dir.to_path_buf(),
+        }
+    }
+
     pub(super) async fn pause_before_rename(table_name: &str) {
         let hook = BEFORE_RENAME_HOOKS.lock().unwrap().remove(table_name);
         if let Some(hook) = hook {
@@ -289,8 +316,11 @@ pub mod test_hooks {
             .unwrap()
             .remove(target_dir);
         if let Some(hook) = hook {
+            let notified = hook.release.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             hook.entered.notify_waiters();
-            tokio::runtime::Handle::current().block_on(hook.release.notified());
+            tokio::runtime::Handle::current().block_on(notified);
         }
     }
 
@@ -303,6 +333,13 @@ pub mod test_hooks {
 
     pub(super) fn take_recovery_rollback_unlink_error(target_dir: &std::path::Path) -> bool {
         INJECT_RECOVERY_ROLLBACK_UNLINK_ERR
+            .lock()
+            .unwrap()
+            .remove(target_dir)
+    }
+
+    pub(super) fn take_post_publish_head_error(target_dir: &std::path::Path) -> bool {
+        INJECT_POST_PUBLISH_HEAD_ERR
             .lock()
             .unwrap()
             .remove(target_dir)
@@ -1401,6 +1438,7 @@ async fn commit_initial_version_atomic_versions(
     #[cfg_attr(not(unix), allow(unused_variables))] extra_first_existing: Option<&Path>,
     strict_create_only: bool,
     local_fsync: bool,
+    rollback_unlink_failed: &Arc<std::sync::atomic::AtomicBool>,
     manifest: &mut Manifest,
     indices: Option<Vec<IndexMetadata>>,
     base_path: &ObjectPath,
@@ -1409,6 +1447,7 @@ async fn commit_initial_version_atomic_versions(
     naming_scheme: ManifestNamingScheme,
     transaction: Option<Transaction>,
 ) -> std::result::Result<ManifestLocation, CommitError> {
+    rollback_unlink_failed.store(false, std::sync::atomic::Ordering::Release);
     let path = naming_scheme.manifest_path(base_path, manifest.version);
     let manifest_filename = path
         .filename()
@@ -1438,8 +1477,11 @@ async fn commit_initial_version_atomic_versions(
     let manifest_bytes = memory_store.read_one_all(&dummy_path).await?;
     let size = manifest_bytes.len() as u64;
 
+    #[cfg(test)]
+    let final_dir_for_hook = final_dir.to_path_buf();
     let final_dir = final_dir.to_path_buf();
     let final_versions_dir = final_dir.join("_versions");
+    let rollback_unlink_failed = rollback_unlink_failed.clone();
     #[cfg(unix)]
     let extra_created = extra_created_parents.to_vec();
     #[cfg(unix)]
@@ -1668,13 +1710,16 @@ async fn commit_initial_version_atomic_versions(
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                             Err(v1_conflict_error(strict_create_only, base_path_str))
                         }
-                        Err(remove_err) => Err(CommitError::OtherError(lance::Error::io(format!(
-                            "Conflicting initial manifest detected in '{}' and removing our \
-                             staged manifest '{}' failed (both v1 manifests may remain on disk): {}",
-                            final_versions_dir.display(),
-                            manifest_filename,
-                            remove_err
-                        )))),
+                        Err(remove_err) => {
+                            rollback_unlink_failed.store(true, std::sync::atomic::Ordering::Release);
+                            Err(CommitError::OtherError(lance::Error::io(format!(
+                                "Conflicting initial manifest detected in '{}' and removing our \
+                                 staged manifest '{}' failed (both v1 manifests may remain on disk): {}",
+                                final_versions_dir.display(),
+                                manifest_filename,
+                                remove_err
+                            ))))
+                        }
                     };
                 }
 
@@ -1712,6 +1757,12 @@ async fn commit_initial_version_atomic_versions(
     .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))??;
 
     write_version_hint(object_store, base_path, manifest.version).await;
+    #[cfg(test)]
+    if test_hooks::take_post_publish_head_error(&final_dir_for_hook) {
+        return Err(CommitError::OtherError(lance::Error::io(
+            "injected post-publish head EIO".to_string(),
+        )));
+    }
     let published = object_store
         .inner
         .head(&path)
@@ -1743,6 +1794,7 @@ struct AtomicInitialVersionCommitHandler {
     inner: Arc<dyn CommitHandler>,
     strict_create_only: bool,
     local_fsync: bool,
+    rollback_unlink_failed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AtomicInitialVersionCommitHandler {
@@ -1777,11 +1829,15 @@ impl CommitHandler for AtomicInitialVersionCommitHandler {
     }
 
     fn propagate_commit_error_after_success(&self) -> bool {
-        // Always propagate errors returned after our local manifest was linked/renamed
-        // (both `local_fsync` durability failures and failed cross-scheme rollback
-        // unlinks) so Lance never silently turns a failed rollback or unconfirmed
-        // fsync into `Ok` when our manifest is still readable on disk.
-        true
+        // Propagate errors after our manifest is readable on disk ONLY when
+        // durability (`local_fsync`) or cross-scheme rollback unlink failed;
+        // transient post-publish metadata errors (e.g., `head(&path)` EIO)
+        // remain recoverable via Lance's `verify_commit_outcome`.
+        self.local_fsync
+            || self
+                .rollback_unlink_failed
+                .load(std::sync::atomic::Ordering::Acquire)
+            || self.inner.propagate_commit_error_after_success()
     }
 
     async fn resolve_latest_location(
@@ -1881,6 +1937,7 @@ impl CommitHandler for AtomicInitialVersionCommitHandler {
                 None,
                 self.strict_create_only,
                 self.local_fsync,
+                &self.rollback_unlink_failed,
                 manifest,
                 indices,
                 base_path,
@@ -1929,6 +1986,7 @@ impl CommitHandler for AtomicInitialVersionCommitHandler {
                 None,
                 self.strict_create_only,
                 self.local_fsync,
+                &self.rollback_unlink_failed,
                 manifest,
                 indices,
                 base_path,
@@ -2048,6 +2106,7 @@ pub async fn maybe_attach_atomic_initial_version_commit_handler(
         inner,
         strict_create_only,
         local_fsync,
+        rollback_unlink_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     }));
     Ok(())
 }
@@ -2069,6 +2128,7 @@ struct ReplayCommitHandler {
     created_parents: Vec<PathBuf>,
     first_existing_parent: Option<PathBuf>,
     local_fsync: bool,
+    rollback_unlink_failed: Arc<std::sync::atomic::AtomicBool>,
     gate: Arc<PublishGate>,
     #[cfg(test)]
     table_name: String,
@@ -2135,6 +2195,7 @@ impl ReplayCommitHandler {
             self.first_existing_parent.as_deref(),
             self.create_only,
             self.local_fsync,
+            &self.rollback_unlink_failed,
             manifest,
             indices,
             base_path,
@@ -2173,11 +2234,15 @@ impl CommitHandler for ReplayCommitHandler {
     }
 
     fn propagate_commit_error_after_success(&self) -> bool {
-        // Always propagate errors returned after our local manifest was linked/renamed
-        // (both `local_fsync` durability failures and failed cross-scheme rollback
-        // unlinks) so Lance never silently turns a failed rollback or unconfirmed
-        // fsync into `Ok` when our manifest is still readable on disk.
-        true
+        // Propagate errors after our manifest is readable on disk ONLY when
+        // durability (`local_fsync`) or cross-scheme rollback unlink failed;
+        // transient post-publish metadata errors (e.g., `head(&path)` EIO)
+        // remain recoverable via Lance's `verify_commit_outcome`.
+        self.local_fsync
+            || self
+                .rollback_unlink_failed
+                .load(std::sync::atomic::Ordering::Acquire)
+            || self.inner.propagate_commit_error_after_success()
     }
 
     async fn resolve_latest_location(
@@ -3303,6 +3368,7 @@ async fn run_staged_worker(
                 created_parents: parent_chain.fsync_dirs.clone(),
                 first_existing_parent: parent_chain.first_existing.clone(),
                 local_fsync,
+                rollback_unlink_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 gate: gate.clone(),
                 #[cfg(test)]
                 table_name: table_name.clone(),
@@ -6331,7 +6397,7 @@ mod tests {
             .unwrap();
         assert_eq!(read_ids(&winner).await, vec![10, 20, 30]);
 
-        release.notify_waiters();
+        release.notify_one();
         let err = overwrite_task
             .await
             .expect("public Overwrite race must NOT panic on unreachable!()")
@@ -6378,7 +6444,7 @@ mod tests {
         // Inject a conflicting V1 manifest right after V2 hard-linked its manifest,
         // triggering rollback whose unlink is configured to fail.
         std::fs::write(versions_dir.join("1.manifest"), b"conflicting-v1").unwrap();
-        release.notify_waiters();
+        release.notify_one();
 
         let err = v2_task
             .await
@@ -6393,5 +6459,26 @@ mod tests {
                 .contains("injected recovery rollback unlink error"),
             "expected rollback unlink error details, got {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_post_publish_head_eio_recovers_to_ok_when_local_fsync_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let target_dir = dir.path().join("head_eio_recover.lance");
+        // Pre-create an empty directory so `create_table` takes the direct
+        // `AtomicInitialVersionCommitHandler` path with `local_fsync = false`.
+        std::fs::create_dir_all(&target_dir).unwrap();
+
+        let _head_err_guard = test_hooks::arm_post_publish_head_error(&target_dir);
+        let table = db
+            .create_table("head_eio_recover", int_batch(vec![11, 22, 33]))
+            .execute()
+            .await
+            .expect("transient post-publish head EIO must recover to Ok when local_fsync is false");
+        assert_eq!(read_ids(&table).await, vec![11, 22, 33]);
     }
 }
