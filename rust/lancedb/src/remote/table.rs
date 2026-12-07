@@ -21596,6 +21596,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_hybrid_remote_offset_clears_leg_offset_expands_k_and_preserves_snapshot() {
+        const SNAPSHOT_ID: &str =
+            "v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorded = bodies.clone();
         let table = Table::new_with_handler("my_table", move |request| {
@@ -21610,7 +21612,7 @@ mod tests {
             http::Response::builder()
                 .status(200)
                 .header(QUERY_VERSION_HEADER.as_str(), "7")
-                .header(QUERY_SNAPSHOT_HEADER, "snap-abc")
+                .header(QUERY_SNAPSHOT_HEADER, SNAPSHOT_ID)
                 .body(write_ipc_file(&batch))
                 .unwrap()
         });
@@ -21649,7 +21651,7 @@ mod tests {
         );
         assert_eq!(
             paged[0].schema().metadata().get("lancedb:query_snapshot"),
-            Some(&"snap-abc".to_string())
+            Some(&SNAPSHOT_ID.to_string())
         );
 
         // `offset >= num_rows`: empty batch with preserved schema & snapshot metadata.
@@ -21673,7 +21675,7 @@ mod tests {
                 .schema()
                 .metadata()
                 .get("lancedb:query_snapshot"),
-            Some(&"snap-abc".to_string())
+            Some(&SNAPSHOT_ID.to_string())
         );
 
         // Zero-limit baseline preservation on remote request bodies for offset=0 and offset=2.
