@@ -156,17 +156,31 @@ const plan = await table.query().nearestTo([0.5, 0.2]).explainPlan();
 ### fastSearch()
 
 ```ts
-fastSearch(): this
+fastSearch(enabled?): this
 ```
 
-Skip searching un-indexed data. This can make search faster, but will miss
-any data that is not yet indexed.
+Control whether this query skips unindexed data. Skipping it can make
+search faster at the cost of missing rows that have not been indexed yet.
 
-Use [Table#optimize](Table.md#optimize) to index all un-indexed data.
+Without a call to this method, Enterprise uses the deployment default
+and Embedded allows searching unindexed data. Use [Table#optimize](Table.md#optimize)
+to index unindexed data.
+
+#### Parameters
+
+* **enabled?**: `boolean`
+    Pass `false` to allow searching unindexed data.
+    Defaults to `true` when called without an argument.
 
 #### Returns
 
 `this`
+
+#### Example
+
+```ts
+const results = await table.vectorSearch(vector).fastSearch(false).toArray();
+```
 
 #### Inherited from
 
@@ -451,6 +465,49 @@ Empty results retain the query's output schema.
 
 ***
 
+### toResult()
+
+```ts
+toResult(options?): Promise<QueryResult>
+```
+
+Stream one execution and read its metadata after successful exhaustion.
+Tracking is off by default. Set `trackTotalHits` to `true` for an exact count
+before offset and limit, or to a positive integer for a capped count.
+At the cap, `totalHits.relation` is `"gte"`.
+
+Embedded supports counts for unfiltered scans, scans with deterministic scalar
+filters, and row-level full-text searches for a single term or a positive OR
+of terms with supported prefilters. Requesting a count on an Enterprise table
+or an unsupported query, such as vector or hybrid search, throws
+`UnsupportedMetadataError`.
+
+Counting can continue after the last data batch. Consume the iterator to EOF
+or await `result.finish()` before calling `result.metadata()`.
+
+#### Parameters
+
+* **options?**
+
+* **options.trackTotalHits?**: `number` \| `bigint` \| `boolean`
+
+#### Returns
+
+`Promise`&lt;[`QueryResult`](QueryResult.md)&gt;
+
+#### Example
+
+```ts
+const result = await table.query().limit(1).toResult({ trackTotalHits: 100n });
+const hits = (await result.finish()).totalHits;
+```
+
+#### Inherited from
+
+`StandardQueryBase.toResult`
+
+***
+
 ### useRTE()
 
 ```ts
@@ -495,6 +552,10 @@ where(predicate): this
 
 A filter statement to be applied to this query.
 
+Full-text-only queries apply the filter before retrieving matches. Vector
+and hybrid queries also prefilter by default. Call
+[VectorQuery.postfilter](VectorQuery.md#postfilter) to filter their candidates after retrieval.
+
 The filter may be an SQL query string or an expression built with `col`,
 which preserves case-sensitive column names. For example:
 
@@ -523,6 +584,14 @@ on the filter column(s).
 
 Calling this multiple times combines the filters with a logical AND rather
 than replacing the previous filter.
+
+```ts
+const results = await table
+  .search("puppy", "fts")
+  .where("category = 'pet'")
+  .limit(1)
+  .toArray();
+```
 
 #### Inherited from
 

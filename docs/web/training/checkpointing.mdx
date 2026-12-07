@@ -98,6 +98,29 @@ With more than one worker, call `state_dict()` at a complete logical step bounda
 rank has the same consumed-sample count. Calling it mid-step raises `RuntimeError` asking you to consume more batches
 first.
 
+## Checkpoint Provenance and Policy Fingerprints {#checkpoint-provenance}
+
+`state_dict()` records `checkpoint_version` (currently `2`) together with dataset provenance metadata so `load_state_dict()` and `merge_state_dicts()` can reject incompatible resumes instead of applying a cursor to a different training sequence:
+
+- Base-table identity: `table_id`, `table_uri_fingerprint`, `table_generation`, `table_version`, and `table_branch`.
+- Selection and schema: `filter`, `columns`, and `output_schema_fingerprint`.
+- Ordering and plan identity: `num_splits`, `shuffle`, `shuffle_seed`, `epoch`, `shuffle_clump_size`, `plan_mode`, `on_transform_error`, plus plan-specific fields (`perm_fingerprint`, `plan_base_version`, `plan_base_branch`, or `block_size` settings).
+- Optional application policy: `policy_fingerprint`.
+
+Pass `policy_fingerprint` to `StreamingDataset` when you want checkpoints to also enforce application-level settings that LanceDB cannot derive itself (for example transform versions, duration limits, tail/padding policy, gradient accumulation steps, or strict worker/topology pinning):
+
+<CodeGroup>
+```py Python icon=Python
+dataset = StreamingDataset(
+    table,
+    num_splits=48,
+    shuffle_seed=42,
+    epoch=current_epoch,
+    policy_fingerprint="mel-v2:accum=4:workers=4",
+)
+```
+</CodeGroup>
+
 ## Next steps {#next}
 
 <CardGroup cols={2}>

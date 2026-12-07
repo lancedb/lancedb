@@ -4,11 +4,13 @@
 import json
 from datetime import date, datetime, time, timedelta, timezone
 from enum import Enum
-from typing import List, Literal, Optional, Tuple
+from typing import Dict, List, Literal, Optional, Tuple
 
 import pyarrow as pa
 import pydantic
 import pytest
+import collections.abc
+from typing import Mapping, Sequence
 from lancedb.conftest import MockTextEmbeddingFunction
 from lancedb.pydantic import (
     LanceModel,
@@ -220,6 +222,294 @@ def test_homogeneous_tuples_map_to_lists():
 
     assert schema.field("pair").type == pa.list_(pa.int64())
     assert schema.field("many").type == pa.list_(pa.float64())
+
+
+def test_dicts_map_to_maps():
+    class Point(pydantic.BaseModel):
+        x: int
+        y: int
+
+    class TestModel(pydantic.BaseModel):
+        tags: dict[str, str]
+        legacy_tags: Dict[str, str]
+        counts: dict[str, Optional[int]]
+        by_id: dict[int, str]
+        by_day: dict[date, float]
+        lists: Optional[dict[str, List[float]]] = None
+        nested: dict[str, dict[str, int]]
+        points: dict[str, Optional[Point]]
+        vectors: dict[str, Vector(2)]
+
+    schema = pydantic_to_schema(TestModel)
+
+    point = pa.struct(
+        [pa.field("x", pa.int64(), False), pa.field("y", pa.int64(), False)]
+    )
+    assert schema.field("tags").type == pa.map_(pa.utf8(), pa.utf8())
+    assert not schema.field("tags").nullable
+    assert schema.field("legacy_tags").type == pa.map_(pa.utf8(), pa.utf8())
+    assert schema.field("counts").type == pa.map_(pa.utf8(), pa.int64())
+    assert schema.field("by_id").type == pa.map_(pa.int64(), pa.utf8())
+    assert schema.field("by_day").type == pa.map_(pa.date32(), pa.float64())
+    assert schema.field("lists").type == pa.map_(pa.utf8(), pa.list_(pa.float64()))
+    assert schema.field("lists").nullable
+    assert schema.field("nested").type == pa.map_(
+        pa.utf8(), pa.map_(pa.utf8(), pa.int64())
+    )
+    assert schema.field("points").type == pa.map_(pa.utf8(), point)
+    assert schema.field("vectors").type == pa.map_(pa.utf8(), pa.list_(pa.float32(), 2))
+
+
+def test_dict_round_trip(tmp_path):
+    import lancedb
+
+    class Point(pydantic.BaseModel):
+        x: int
+        y: int
+
+    class Row(LanceModel):
+        id: int
+        tags: dict[str, str]
+        counts: Optional[dict[int, Optional[int]]] = None
+        points: dict[str, Optional[Point]] = {}
+
+    rows = [
+        Row(
+            id=1,
+            tags={"a": "x", "b": "y"},
+            counts={1: 1, 2: None},
+            points={"p": Point(x=1, y=2), "q": None},
+        ),
+        Row(id=2, tags={}),
+    ]
+    table = lancedb.connect(tmp_path).create_table("dicts", rows, schema=Row)
+    assert table.schema == Row.to_arrow_schema()
+    assert table.search().to_arrow().to_pylist() == [
+        {
+            "id": 1,
+            "tags": [("a", "x"), ("b", "y")],
+            "counts": [(1, 1), (2, None)],
+            "points": [("p", {"x": 1, "y": 2}), ("q", None)],
+        },
+        {"id": 2, "tags": [], "counts": None, "points": []},
+    ]
+
+
+@pytest.mark.parametrize("bare_dict", [dict, Dict])
+def test_bare_dict_raises_type_error(bare_dict):
+    class TestModel(pydantic.BaseModel):
+        tags: bare_dict
+
+    with pytest.raises(TypeError, match="key and value types"):
+        pydantic_to_schema(TestModel)
+
+
+class _Point(pydantic.BaseModel):
+    x: int
+    y: int
+
+
+class _DictRow(LanceModel):
+    id: int
+    tags: dict[str, str]
+    nested: dict[str, dict[str, int]] = {}
+    points: list[dict[str, _Point]] = []
+
+
+_DICT_ROWS = [
+    _DictRow(
+        id=1,
+        tags={"a": "x"},
+        nested={"n": {"m": 1}},
+        points=[{"p": _Point(x=1, y=2)}],
+    ),
+    _DictRow(id=2, tags={}),
+]
+
+
+def test_dict_to_pydantic_round_trip(mem_db):
+    table = mem_db.create_table("dicts", _DICT_ROWS, schema=_DictRow)
+
+    assert table.search().to_pydantic(_DictRow) == _DICT_ROWS
+
+
+@pytest.mark.asyncio
+async def test_dict_to_pydantic_round_trip_async(mem_db_async):
+    table = await mem_db_async.create_table("dicts", _DICT_ROWS, schema=_DictRow)
+
+    assert await table.query().to_pydantic(_DictRow) == _DICT_ROWS
+
+
+class _DictInputRow(LanceModel):
+    id: int
+    tags: dict[str, str]
+    counts: dict[int, int] = {}
+    point: Optional[_Point] = None
+    labels: Optional[dict[str, list[str]]] = None
+
+
+@pytest.mark.parametrize("input_type", ["rows", "pandas"])
+@pytest.mark.parametrize("operation", ["create", "add"])
+def test_dict_rows_write_to_map_columns(mem_db, operation, input_type):
+    rows = [
+        {
+            "id": 1,
+            "tags": {"a": "x"},
+            "counts": {1: 2},
+            "point": None,
+            "labels": {"l": ["m"]},
+        },
+        {"id": 2, "tags": {}, "counts": {}, "point": None, "labels": None},
+    ]
+    if input_type == "pandas":
+        pd = pytest.importorskip("pandas")
+
+        data = pd.DataFrame(rows)
+    else:
+        data = rows
+    if operation == "create":
+        table = mem_db.create_table("dicts", data, schema=_DictInputRow)
+    else:
+        table = mem_db.create_table("dicts", schema=_DictInputRow)
+        table.add(data)
+
+    # Nullability is not compared: tables created from dict rows are nullable.
+    assert [(field.name, field.type) for field in table.schema] == [
+        (field.name, field.type) for field in _DictInputRow.to_arrow_schema()
+    ]
+    assert sorted(table.search().to_pydantic(_DictInputRow), key=lambda r: r.id) == [
+        _DictInputRow(id=1, tags={"a": "x"}, counts={1: 2}, labels={"l": ["m"]}),
+        _DictInputRow(id=2, tags={}, counts={}),
+    ]
+
+
+_QUANTITIES_SCHEMA = pa.schema(
+    [
+        (
+            "info",
+            pa.struct(
+                [
+                    ("tags", pa.map_(pa.int64(), pa.string())),
+                    ("quantity", pa.int64()),
+                ]
+            ),
+        )
+    ]
+)
+
+
+@pytest.mark.parametrize("input_type", ["rows", "pandas"])
+@pytest.mark.parametrize(
+    "info",
+    [{"tags": None, "quantity": 2.7}, {"tags": {1.5: "a", 1.8: "b"}, "quantity": 1}],
+    ids=["sibling", "key"],
+)
+def test_fractional_values_next_to_maps_are_rejected(mem_db, input_type, info):
+    rows = [{"info": info}]
+    if input_type == "pandas":
+        pd = pytest.importorskip("pandas")
+
+        data = pd.DataFrame(rows)
+    else:
+        data = rows
+    with pytest.raises((RuntimeError, pa.ArrowInvalid), match="truncated"):
+        mem_db.create_table("quantities", data, schema=_QUANTITIES_SCHEMA)
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+@pytest.mark.parametrize("input_type", ["rows", "pandas"])
+def test_json_next_to_maps_is_encoded(tmp_path, input_type):
+    import lancedb
+
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            (
+                "info",
+                pa.struct(
+                    [
+                        ("tags", pa.map_(pa.string(), pa.string())),
+                        ("value", pa.json_()),
+                    ]
+                ),
+            ),
+        ]
+    )
+    table = lancedb.connect(tmp_path).create_table(
+        "json_maps",
+        schema=schema,
+        storage_options={"new_table_data_storage_version": "2.2"},
+    )
+    rows = [{"id": 1, "info": {"tags": None, "value": '{"x": 1}'}}]
+    if input_type == "pandas":
+        pd = pytest.importorskip("pandas")
+
+        table.add(pd.DataFrame(rows))
+    else:
+        table.add(rows)
+
+    result = table.search().where("json_extract(info.value, '$.x') = '1'").to_arrow()
+    assert result["id"].to_pylist() == [1]
+
+
+class _TimeKeyRow(LanceModel):
+    id: int
+    values: dict[time, str] = {}
+    nested: dict[str, dict[time, str]] = {}
+
+
+@pytest.mark.parametrize("input_type", ["rows", "pandas"])
+@pytest.mark.parametrize("operation", ["create", "add"])
+@pytest.mark.parametrize("column", ["values", "nested"])
+def test_timezone_aware_time_dict_keys_in_rows_are_rejected(
+    mem_db, operation, input_type, column
+):
+    keys = {
+        time(12, tzinfo=timezone.utc): "utc",
+        time(12, tzinfo=timezone(timedelta(hours=1))): "plus1",
+    }
+    rows = [
+        {
+            "id": 1,
+            "values": keys if column == "values" else {},
+            "nested": {"n": keys} if column == "nested" else {},
+        }
+    ]
+    if input_type == "pandas":
+        pd = pytest.importorskip("pandas")
+
+        data = pd.DataFrame(rows)
+    else:
+        data = rows
+    with pytest.raises(ValueError, match="timezone-naive"):
+        if operation == "create":
+            mem_db.create_table("times", data, schema=_TimeKeyRow)
+        else:
+            mem_db.create_table("times", schema=_TimeKeyRow).add(data)
+
+
+def test_timezone_aware_time_dict_keys_are_rejected(tmp_path):
+    import lancedb
+
+    class Row(LanceModel):
+        values: dict[time, str]
+
+    row = Row(
+        values={
+            time(12, tzinfo=timezone.utc): "utc",
+            time(12, tzinfo=timezone(timedelta(hours=1))): "plus1",
+        }
+    )
+    with pytest.raises(ValueError, match="timezone-naive"):
+        lancedb.connect(tmp_path).create_table("times", [row], schema=Row)
+
+
+def test_optional_dict_keys_raise_type_error():
+    class TestModel(pydantic.BaseModel):
+        tags: dict[Optional[str], int]
+
+    with pytest.raises(TypeError, match="Map keys cannot be null"):
+        pydantic_to_schema(TestModel)
 
 
 def test_nested_struct_list_optional():
@@ -1415,6 +1705,80 @@ def test_literal_of_str_enum_with_none_round_trip(mem_db):
     assert tbl.search().to_pydantic(TestModel) == rows
 
 
+def test_abstract_sequence_and_mapping_types():
+    class TestModel(LanceModel):
+        values: Sequence[int]
+        names: collections.abc.Sequence[str]
+        rows: Sequence[Sequence[float]]
+        optional_values: Optional[Sequence[int]]
+        nullable_items: Sequence[Optional[int]]
+        scores: Mapping[str, float]
+        counts: Optional[collections.abc.Mapping[str, Optional[int]]]
+
+    class Concrete(LanceModel):
+        values: List[int]
+        names: List[str]
+        rows: List[List[float]]
+        optional_values: Optional[List[int]]
+        nullable_items: List[Optional[int]]
+        scores: Dict[str, float]
+        counts: Optional[Dict[str, Optional[int]]]
+
+    assert pydantic_to_schema(TestModel) == pydantic_to_schema(Concrete)
+
+
+def test_abstract_sequence_and_mapping_round_trip(mem_db):
+    class TestModel(LanceModel):
+        values: Sequence[int]
+        scores: Mapping[str, float]
+        vector: Vector(2)
+
+    rows = [
+        TestModel(values=[1, 2], scores={"a": 1.5}, vector=[1.0, 2.0]),
+        TestModel(values=[], scores={}, vector=[3.0, 4.0]),
+    ]
+    tbl = mem_db.create_table("test", schema=TestModel)
+    tbl.add(rows)
+
+    assert tbl.search().to_pydantic(TestModel) == rows
+
+
+@pytest.mark.parametrize("annotation", [Sequence, Mapping])
+def test_bare_abstract_collection_raises_type_error(annotation):
+    class TestModel(LanceModel):
+        value: annotation
+
+    with pytest.raises(TypeError, match="Specify the"):
+        pydantic_to_schema(TestModel)
+
+
+@pytest.mark.parametrize("annotation", [Sequence[float], Optional[Sequence[float]]])
+def test_embedding_sequence(annotation):
+    embedding = MockTextEmbeddingFunction.create()
+
+    class Row(LanceModel):
+        text: str = embedding.SourceField()
+        vector: annotation = embedding.VectorField()
+
+    field = pydantic_to_schema(Row).field("vector")
+    assert field.type == pa.list_(pa.float32(), embedding.ndims())
+    assert field.nullable
+    assert Row.parse_embedding_functions()[0].vector_column == "vector"
+
+
+def test_embedding_sequence_round_trip(mem_db):
+    embedding = MockTextEmbeddingFunction.create()
+
+    class Row(LanceModel):
+        text: str = embedding.SourceField()
+        vector: Sequence[float] = embedding.VectorField()
+
+    tbl = mem_db.create_table("test", schema=Row)
+    tbl.add([{"text": "hello"}])
+
+    assert len(tbl.to_arrow().column("vector")[0]) == embedding.ndims()
+
+
 def test_literal_time_and_timedelta_round_trip(mem_db):
     class TestModel(LanceModel):
         status: Literal["todo", "done"]
@@ -1435,6 +1799,137 @@ def test_literal_time_and_timedelta_round_trip(mem_db):
             duration=timedelta(days=1, microseconds=5),
             vector=[3.0, 4.0],
         ),
+    ]
+    tbl = mem_db.create_table("test", schema=TestModel)
+    tbl.add(rows)
+
+    assert tbl.search().to_pydantic(TestModel) == rows
+
+
+def test_aware_and_naive_datetime_types():
+    class TestModel(pydantic.BaseModel):
+        aware: pydantic.AwareDatetime
+        aware_with_tz: pydantic.AwareDatetime = Field(
+            json_schema_extra={"tz": "Asia/Shanghai"}
+        )
+        aware_list: List[pydantic.AwareDatetime]
+        opt_aware: Optional[pydantic.AwareDatetime] = None
+        naive: pydantic.NaiveDatetime
+        naive_list: List[pydantic.NaiveDatetime]
+        opt_naive: Optional[pydantic.NaiveDatetime] = Field(
+            default=None, json_schema_extra={"tz": None}
+        )
+
+    schema = pydantic_to_schema(TestModel)
+
+    assert schema.field("aware").type == pa.timestamp("us", tz="UTC")
+    assert schema.field("aware_with_tz").type == pa.timestamp("us", tz="Asia/Shanghai")
+    assert schema.field("aware_list").type == pa.list_(pa.timestamp("us", tz="UTC"))
+    assert schema.field("opt_aware").type == pa.timestamp("us", tz="UTC")
+    assert schema.field("opt_aware").nullable
+    assert schema.field("naive").type == pa.timestamp("us")
+    assert schema.field("naive_list").type == pa.list_(pa.timestamp("us"))
+    assert schema.field("opt_naive").type == pa.timestamp("us")
+    assert schema.field("opt_naive").nullable
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        pydantic.NaiveDatetime,
+        Optional[pydantic.NaiveDatetime],
+        List[pydantic.NaiveDatetime],
+    ],
+    ids=["field", "optional", "list"],
+)
+def test_naive_datetime_rejects_timezone_extra(annotation):
+    model = pydantic.create_model(
+        "TestModel",
+        timestamp=(annotation, Field(json_schema_extra={"tz": "Asia/Shanghai"})),
+    )
+
+    with pytest.raises(ValueError, match="NaiveDatetime.*'tz'.*json_schema_extra"):
+        pydantic_to_schema(model)
+
+
+@pytest.mark.parametrize(
+    ("storage_timezone", "expected_offset"),
+    [(None, timedelta(0)), ("Asia/Shanghai", timedelta(hours=8))],
+    ids=["utc-default", "timezone-override"],
+)
+def test_aware_and_naive_datetime_round_trip(mem_db, storage_timezone, expected_offset):
+    class TestModel(LanceModel):
+        aware: pydantic.AwareDatetime = Field(
+            json_schema_extra={"tz": storage_timezone}
+        )
+        naive: pydantic.NaiveDatetime
+        vector: Vector(2)
+
+    rows = [
+        TestModel(
+            aware=datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc),
+            naive=datetime(2026, 1, 2, 3, 4, 5),
+            vector=[1.0, 2.0],
+        ),
+        TestModel(
+            aware=datetime(
+                2026, 6, 7, 8, 9, 10, 11, tzinfo=timezone(timedelta(hours=6))
+            ),
+            naive=datetime(2026, 6, 7, 8, 9, 10, 11),
+            vector=[3.0, 4.0],
+        ),
+    ]
+    tbl = mem_db.create_table("test", schema=TestModel)
+    tbl.add(rows)
+
+    result = tbl.search().to_pydantic(TestModel)
+    assert result == rows  # Aware datetime equality compares instants.
+    assert all(row.aware.utcoffset() == expected_offset for row in result)
+
+
+def test_past_and_future_date_types():
+    class TestModel(pydantic.BaseModel):
+        past_date: pydantic.PastDate
+        future_date: pydantic.FutureDate
+        opt_past_date: Optional[pydantic.PastDate] = None
+        future_date_list: List[pydantic.FutureDate]
+        past_dt: pydantic.PastDatetime
+        future_dt: pydantic.FutureDatetime
+        past_dt_with_tz: pydantic.PastDatetime = Field(json_schema_extra={"tz": "UTC"})
+        opt_future_dt: Optional[pydantic.FutureDatetime] = None
+        past_dt_list: List[pydantic.PastDatetime]
+
+    schema = pydantic_to_schema(TestModel)
+
+    assert schema.field("past_date").type == pa.date32()
+    assert schema.field("future_date").type == pa.date32()
+    assert schema.field("opt_past_date").type == pa.date32()
+    assert schema.field("opt_past_date").nullable
+    assert schema.field("future_date_list").type == pa.list_(pa.date32())
+    assert schema.field("past_dt").type == pa.timestamp("us")
+    assert schema.field("future_dt").type == pa.timestamp("us")
+    assert schema.field("past_dt_with_tz").type == pa.timestamp("us", tz="UTC")
+    assert schema.field("opt_future_dt").type == pa.timestamp("us")
+    assert schema.field("opt_future_dt").nullable
+    assert schema.field("past_dt_list").type == pa.list_(pa.timestamp("us"))
+
+
+def test_past_and_future_date_round_trip(mem_db):
+    class TestModel(LanceModel):
+        past_date: pydantic.PastDate
+        future_date: pydantic.FutureDate
+        past_dt: pydantic.PastDatetime
+        future_dt: pydantic.FutureDatetime
+        vector: Vector(2)
+
+    rows = [
+        TestModel(
+            past_date=date(2020, 1, 2),
+            future_date=date(2999, 1, 2),
+            past_dt=datetime(2020, 1, 2, 3, 4, 5),
+            future_dt=datetime(2999, 1, 2, 3, 4, 5),
+            vector=[1.0, 2.0],
+        )
     ]
     tbl = mem_db.create_table("test", schema=TestModel)
     tbl.add(rows)

@@ -21,6 +21,7 @@ import {
   TableDelta,
   TableDeltaReader,
   TagContents,
+  UnsupportedMetadataError,
   VectorQuery,
   blob,
   connect,
@@ -54,7 +55,10 @@ import {
   register,
 } from "../lancedb/embedding";
 import { type FtsOptions, Index } from "../lancedb/indices";
-import { experimentalFunctionsEnabled } from "../lancedb/native";
+import {
+  experimentalFunctionsEnabled,
+  tokenize as nativeTokenize,
+} from "../lancedb/native";
 import {
   BooleanQuery,
   Occur,
@@ -1839,10 +1843,24 @@ describe("When creating an index", () => {
     });
   });
 
+  it("should be able to create IVF_SQ", async () => {
+    await tbl.createIndex("vec", {
+      config: Index.ivfSq({
+        numPartitions: 10,
+      }),
+    });
+
+    const indices = await tbl.listIndices();
+    expect(indices).toHaveLength(1);
+    expect(indices[0].indexType).toBe("IvfSq");
+    expect(indices[0].columns).toEqual(["vec"]);
+  });
+
   it.each([
     ["IvfPq", Index.ivfPq({ targetPartitionSize: 100 })],
     ["IvfFlat", Index.ivfFlat({ targetPartitionSize: 100 })],
     ["IvfRq", Index.ivfRq({ targetPartitionSize: 100 })],
+    ["IvfSq", Index.ivfSq({ targetPartitionSize: 100 })],
     ["IvfHnswPq", Index.hnswPq({ targetPartitionSize: 100 })],
     ["IvfHnswSq", Index.hnswSq({ targetPartitionSize: 100 })],
   ])("should create %s with targetPartitionSize", async (indexType, config) => {
@@ -2563,6 +2581,61 @@ describe("automatic search schema consistency", () => {
   afterEach(() => {
     getRegistry().reset();
     tmpDir.removeCallback();
+  });
+
+  it("rejects explicit counts before preparing embeddings and counts automatic FTS", async () => {
+    const db = await connect(tmpDir.name, { readConsistencyInterval: 0 });
+    const table = await db.createTable("docs", [{ text: "dog" }], {
+      schema: embeddingSchema(),
+    });
+    const parse = jest.spyOn(getRegistry(), "parseFunctions");
+    const embed = jest.spyOn(
+      SchemaRefreshEmbedding.prototype,
+      "computeQueryEmbeddings",
+    );
+    try {
+      const auto = table.search("dog").limit(1);
+      const vector = table.search("dog", "vector").limit(1);
+      for (const query of [auto, vector]) {
+        for (const trackTotalHits of [true, 1n]) {
+          await expect(query.toResult({ trackTotalHits })).rejects.toThrow(
+            UnsupportedMetadataError,
+          );
+        }
+      }
+      expect(parse).not.toHaveBeenCalled();
+      expect(embed).not.toHaveBeenCalled();
+      for (const query of [auto, vector]) {
+        const off = await query.toResult({ trackTotalHits: false });
+        expect((await off.next()).value?.numRows).toBe(1);
+        expect(await off.finish()).toEqual({});
+        expect((await query.toArray())[0].text).toBe("dog");
+      }
+      expect(embed).toHaveBeenCalledTimes(2);
+
+      const replacement = await db.createTable(
+        "docs",
+        [{ text: "dog fish" }, { text: "dog dog" }],
+        { mode: "overwrite" },
+      );
+      await replacement.createIndex("text", { config: Index.fts() });
+      const exact = await auto.toResult({ trackTotalHits: true });
+      expect((await exact.next()).value?.numRows).toBe(1);
+      expect((await exact.finish()).totalHits).toEqual({
+        value: 2n,
+        relation: "eq",
+      });
+      const capped = await auto.toResult({ trackTotalHits: 1n });
+      expect((await capped.finish()).totalHits).toEqual({
+        value: 1n,
+        relation: "gte",
+      });
+      expect(embed).toHaveBeenCalledTimes(2);
+    } finally {
+      parse.mockRestore();
+      embed.mockRestore();
+      db.close();
+    }
   });
 
   it("uses the schema refreshed from another connection", async () => {
@@ -6283,6 +6356,12 @@ test("tokenize supports custom stop words", async () => {
   expect(tokens.map((token) => token.text)).toEqual(["the", "data"]);
 });
 
+test("the native tokenizer returns its result asynchronously", async () => {
+  await expect(nativeTokenize("Hello")).resolves.toEqual([
+    { text: "hello", position: 0 },
+  ]);
+});
+
 describe("when calling explainPlan", () => {
   let tmpDir: tmp.DirResult;
   let table: Table;
@@ -7160,6 +7239,55 @@ describe("computed columns", () => {
   });
 });
 
+describe("optimizeIndices", () => {
+  it("updates the selected index and keeps historical versions readable", async () => {
+    const db = await connect("memory://");
+    const table = await db.createTable("indexed", [{ id: 1, category: 10 }]);
+    await table.createIndex("id", { config: Index.btree() });
+    await table.createIndex("category", { config: Index.btree() });
+    const priorVersion = await table.version();
+    await table.add([{ id: 2, category: 20 }]);
+    expect((await table.indexStats("id_idx"))?.numUnindexedRows).toBe(1);
+    const untouchedStats = await table.indexStats("category_idx");
+    expect(untouchedStats?.numUnindexedRows).toBe(1);
+
+    await table.optimizeIndices({
+      indexNames: ["id_idx"],
+      numIndicesToMerge: 0,
+      maxRowsPerTask: 5,
+    });
+
+    expect(await table.indexStats("id_idx")).toMatchObject({
+      numIndexedRows: 2,
+      numUnindexedRows: 0,
+    });
+    expect(await table.indexStats("category_idx")).toEqual(untouchedStats);
+    expect((await table.stats()).fragmentStats.numFragments).toBe(2);
+    await table.checkout(priorVersion);
+    expect(await table.query().toArray()).toMatchObject([
+      { id: 1, category: 10 },
+    ]);
+  });
+
+  it.each([
+    ["numIndicesToMerge", -1],
+    ["numIndicesToMerge", 1.5],
+    ["numIndicesToMerge", 2 ** 32],
+    ["maxRowsPerTask", 0],
+    ["maxRowsPerTask", 1.5],
+    ["maxRowsPerTask", Number.NaN],
+    ["maxRowsPerSegment", Number.POSITIVE_INFINITY],
+    ["maxRowsPerSegment", Number.MAX_SAFE_INTEGER + 1],
+    ["maxRowsToConsolidate", -1],
+  ])("rejects %s = %s before converting the limit", async (option, value) => {
+    const db = await connect("memory://");
+    const table = await db.createTable("invalid_options", [{ id: 1 }]);
+    await expect(table.optimizeIndices({ [option]: value })).rejects.toThrow(
+      new RegExp(`${option} must be a (positive )?safe integer`),
+    );
+  });
+});
+
 describe("durable compaction validation", () => {
   test("rejects local tables and unknown options", async () => {
     const db = await connect(`memory://compaction-job-${Date.now()}`);
@@ -7192,6 +7320,7 @@ describe("Enterprise table overrides", () => {
         | "upgradeColumn"
         | "quarantineFailed"
         | "functionProvenance"
+        | "optimizeIndices"
       > {}
     class LegacyTable extends Table {
       async functionErrors() {
@@ -7200,6 +7329,9 @@ describe("Enterprise table overrides", () => {
     }
 
     const table = new LegacyTable();
+    await expect(table.optimizeIndices()).rejects.toThrow(
+      "optimizeIndices is not supported on this table type",
+    );
     await expect(table.functionErrorRows()).rejects.toThrow(
       "Function row-failure workflow",
     );
@@ -7239,5 +7371,161 @@ describe("Enterprise table overrides", () => {
       db.close();
       tmpDir.removeCallback();
     }
+  });
+});
+
+describe("vector write-path checks", () => {
+  let tmpDir: tmp.DirResult;
+  beforeEach(() => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+  });
+  afterEach(() => {
+    tmpDir.removeCallback();
+  });
+
+  const expectFloat32BitsEqual = (
+    actual: ArrayLike<number>,
+    expected: number[],
+  ) => {
+    const a = Float32Array.from(actual);
+    const e = Float32Array.from(expected);
+    expect(a.length).toBe(e.length);
+    expect(new Uint32Array(a.buffer)).toEqual(new Uint32Array(e.buffer));
+  };
+
+  it("adds rows with a null vector on a nullable vector field and reads valid rows bit-identical", async () => {
+    const db = await connect(tmpDir.name);
+    const schema = new Schema([
+      new Field("id", new Int32(), false),
+      new Field(
+        "vector",
+        new FixedSizeList(4, new Field("item", new Float32(), true)),
+        true,
+      ),
+    ]);
+    const table = await db.createEmptyTable("nullable_vectors", schema);
+    const v1 = [1.5, -0, 1e-45, 3.4e38];
+    const v3 = [-2.25, 0.125, 42.5, 0];
+    await table.add([
+      { id: 1, vector: v1 },
+      { id: 2, vector: null },
+      { id: 3, vector: v3 },
+    ]);
+
+    expect(await table.countRows("vector IS NULL")).toBe(1);
+    const rows = (await table.query().toArray()).sort((a, b) => a.id - b.id);
+    expect(rows).toHaveLength(3);
+    expectFloat32BitsEqual(rows[0].vector, v1);
+    expect(rows[1].vector).toBeNull();
+    expectFloat32BitsEqual(rows[2].vector, v3);
+
+    table.close();
+    db.close();
+  });
+
+  it("adds a null-free 1536-d batch and reads rows back bit-identical", async () => {
+    const db = await connect(tmpDir.name);
+    const dim = 1536;
+    const schema = new Schema([
+      new Field("id", new Int32(), false),
+      new Field(
+        "vector",
+        new FixedSizeList(dim, new Field("item", new Float32(), true)),
+        true,
+      ),
+    ]);
+    const table = await db.createEmptyTable("wide_vectors", schema);
+    const batch = Array.from({ length: 16 }, (_, r) => ({
+      id: r,
+      vector: Array.from(
+        { length: dim },
+        (_, j) => Math.sin(r * 17 + j * 0.1) * 10,
+      ),
+    }));
+    await table.add(batch);
+
+    const rows = (await table.query().toArray()).sort((a, b) => a.id - b.id);
+    expect(rows).toHaveLength(batch.length);
+    for (let i = 0; i < batch.length; i++) {
+      expectFloat32BitsEqual(rows[i].vector, batch[i].vector);
+    }
+
+    table.close();
+    db.close();
+  });
+
+  it("rejects a Float32Array with intrinsic length 1 and own length 2 via Rust NaN validation", async () => {
+    const db = await connect(tmpDir.name);
+    const schema = new Schema([
+      new Field("id", new Int32(), false),
+      new Field(
+        "vector",
+        new FixedSizeList(2, new Field("item", new Float32(), true)),
+        true,
+      ),
+    ]);
+    const table = await db.createEmptyTable("short_typed", schema);
+    const shortRow = new Float32Array([1.5]);
+    Object.defineProperty(shortRow, "length", { value: 2 });
+
+    await expect(table.add([{ id: 1, vector: shortRow }])).rejects.toThrow(
+      /NaN or null/i,
+    );
+
+    table.close();
+    db.close();
+  });
+
+  it("stores dense null elements through createTable and mergeInsert", async () => {
+    const db = await connect(tmpDir.name);
+    const dim = 8;
+    const denseVec = [0.125, -0.5, 1.25, -2.5, -0, 3.75, -0.0625, 42.5];
+    const makeRows = (idOffset: number) => [
+      ...Array.from({ length: 64 }, (_, i) => ({
+        id: idOffset + i,
+        vector: new Array(dim).fill(null) as (number | null)[],
+      })),
+      { id: idOffset + 64, vector: denseVec },
+    ];
+
+    const verifyStored = async (table: Table, idOffset: number) => {
+      const arrowTbl = await table.query().toArrow();
+      const idCol = arrowTbl.getChild("id")!;
+      const vecCol = arrowTbl.getChild("vector")!;
+      const byId = new Map<number, number>();
+      for (let i = 0; i < arrowTbl.numRows; i++) {
+        byId.set(Number(idCol.get(i)), i);
+      }
+      for (let i = 0; i < 64; i++) {
+        const rowIdx = byId.get(idOffset + i)!;
+        const vec = vecCol.get(rowIdx)!;
+        expect(vec.length).toBe(dim);
+        for (let j = 0; j < dim; j++) {
+          expect(vec.get(j)).toBeNull();
+        }
+      }
+      const denseIdx = byId.get(idOffset + 64)!;
+      expectFloat32BitsEqual(vecCol.get(denseIdx)!, denseVec);
+    };
+
+    // 1. Embedded createTable (inferred vector column)
+    const created = await db.createTable("dense_null_create", makeRows(0));
+    expect(await created.countRows()).toBe(65);
+    await verifyStored(created, 0);
+
+    // 2. Embedded mergeInsert into an existing table
+    const merged = await db.createTable("dense_null_merge", [
+      { id: 0, vector: denseVec },
+    ]);
+    await merged
+      .mergeInsert("id")
+      .whenNotMatchedInsertAll()
+      .execute(makeRows(100));
+    expect(await merged.countRows()).toBe(66);
+    await verifyStored(merged, 100);
+
+    created.close();
+    merged.close();
+    db.close();
   });
 });

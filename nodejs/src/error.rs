@@ -75,6 +75,7 @@ fn error_payload(err: &LanceError) -> String {
 
 fn error_code(err: &LanceError) -> &'static str {
     match err {
+        err if err.unsupported_metadata().is_some() => "UnsupportedMetadata",
         LanceError::InvalidTableName { .. } => "InvalidTableName",
         LanceError::InvalidInput { .. } => "InvalidInput",
         LanceError::TableNotFound { .. } => "TableNotFound",

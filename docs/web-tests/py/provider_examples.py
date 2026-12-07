@@ -23,7 +23,7 @@ def embedding_ibm_usage():
     registry = EmbeddingFunctionRegistry.get_instance()
     registry.set_var("watsonx-api-key", "your-api-key")
     watsonx_embed = registry.get("watsonx").create(
-        name="ibm/slate-125m-english-rtrvr",
+        name="ibm/granite-embedding-278m-multilingual",
         api_key="$var:watsonx-api-key",
         project_id="your-project-id",
     )

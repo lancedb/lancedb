@@ -32,12 +32,14 @@ def bedrock_runtime(monkeypatch):
     return runtime
 
 
-def stub_embedding(stub, model_id, response):
+def stub_embedding(stub, model_id, response, truncated=False):
     data = json.dumps(response).encode("utf-8")
+    # A truncated body keeps the full length, so read() raises IncompleteReadError.
+    body = io.BytesIO(data[: len(data) // 2] if truncated else data)
     stub.add_response(
         "invoke_model",
         {
-            "body": StreamingBody(io.BytesIO(data), len(data)),
+            "body": StreamingBody(body, len(data)),
             "contentType": "application/json",
         },
         {
@@ -328,6 +330,35 @@ def test_bedrock_text_cohere_v3(bedrock_runtime, mocker):
         {"texts": ["document"], "input_type": "search_document"},
         {"texts": ["query"], "input_type": "search_query"},
     ]
+
+
+def test_bedrock_text_retries_each_request(bedrock_runtime, mocker):
+    sleep = mocker.patch("lancedb.embeddings.utils.time.sleep")
+    model_id = "amazon.titan-embed-text-v2:0"
+    model = get_registry().get("bedrock-text").create(name=model_id, max_retries=1)
+    invoke = mocker.spy(bedrock_runtime, "invoke_model")
+    with Stubber(bedrock_runtime) as stub:
+        stub_embedding(stub, model_id, {"embedding": [1.0]}, truncated=True)
+        stub_embedding(stub, model_id, {"embedding": [1.0]})
+        stub.add_client_error(
+            "invoke_model",
+            service_error_code="ThrottlingException",
+            http_status_code=429,
+        )
+        stub_embedding(stub, model_id, {"embedding": [2.0]})
+        stub.add_client_error(
+            "invoke_model",
+            service_error_code="ValidationException",
+            http_status_code=400,
+        )
+        assert model.compute_source_embeddings_with_retry(["a", "b"]) == [[1.0], [2.0]]
+        with pytest.raises(ValueError, match="ValidationException"):
+            model.compute_query_embeddings_with_retry("c")
+        stub.assert_no_pending_responses()
+
+    assert sleep.call_count == 2
+    bodies = [json.loads(call.kwargs["body"]) for call in invoke.call_args_list]
+    assert [body["inputText"] for body in bodies] == ["a", "a", "b", "b", "c"]
 
 
 class _EmptyRejectingBedrockClient:

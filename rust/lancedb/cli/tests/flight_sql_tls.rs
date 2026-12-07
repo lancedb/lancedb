@@ -15,12 +15,14 @@ use arrow_array::{Int32Array, RecordBatch};
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
 use arrow_flight::sql::{Any, CommandStatementQuery};
+use arrow_flight::utils::batches_to_flight_data;
 use arrow_flight::{
     Action, ActionType, Criteria, Empty, FlightData, FlightDescriptor, FlightEndpoint, FlightInfo,
     HandshakeRequest, HandshakeResponse, PollInfo, PutResult, SchemaResult, Ticket,
 };
 use arrow_schema::{DataType, Field, Schema};
 use futures::{Stream, TryStreamExt};
+use lancedb_cli::dml_result::{DmlOperation, DmlResult};
 use lancedb_cli::server_config::TlsOptions;
 use lancedb_cli::sql_executor::SdkSqlExecutor as FlightSqlExecutor;
 use lancedb_cli::sql_executor::{SqlQueryExecutor, SqlResult};
@@ -39,6 +41,7 @@ const ANSWER: i32 = 42;
 fn init_crypto_provider() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
+        #[allow(deprecated, reason = "Use the same TLS provider as the CLI")]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }
@@ -50,6 +53,7 @@ type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'stati
 #[derive(Clone, Default)]
 struct StubFlightService {
     queries: Option<Arc<Mutex<Vec<String>>>>,
+    result_frames: Option<Vec<Result<FlightData, Status>>>,
 }
 
 /// The SDK wraps a Flight SQL command in a ticket's field 2.
@@ -100,6 +104,11 @@ impl FlightService for StubFlightService {
                 .unwrap()
                 .unwrap();
             queries.lock().unwrap().push(command.query);
+        }
+        if let Some(frames) = &self.result_frames {
+            return Ok(Response::new(Box::pin(futures::stream::iter(
+                frames.clone(),
+            ))));
         }
         let batch = Self::batch();
         let stream = FlightDataEncoderBuilder::new()
@@ -263,11 +272,20 @@ fn write_pem(dir: &tempfile::TempDir, name: &str, contents: &str) -> String {
 /// Exercise argument parsing, file reading, script execution, and SQL transport.
 /// The stub records SQL without executing it against a database.
 async fn run_sql_cli(args: &[&str], script: Option<&str>) -> (std::process::Output, Vec<String>) {
+    run_sql_cli_with_frames(args, script, None).await
+}
+
+async fn run_sql_cli_with_frames(
+    args: &[&str],
+    script: Option<&str>,
+    result_frames: Option<Vec<Result<FlightData, Status>>>,
+) -> (std::process::Output, Vec<String>) {
     let queries = Arc::new(Mutex::new(Vec::new()));
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let sql_endpoint = format!("http://{}", listener.local_addr().unwrap());
     let service = StubFlightService {
         queries: Some(queries.clone()),
+        result_frames,
     };
     let sql_server = tokio::spawn(async move {
         Server::builder()
@@ -375,6 +393,95 @@ async fn sql_options_work_with_and_without_the_subcommand() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(queries, ["SELECT 'semi;colon'"]);
+    }
+}
+
+#[tokio::test]
+async fn empty_flight_sql_results_match_the_output_format() {
+    let batch = StubFlightService::batch();
+    let schema = batch.schema();
+    for (query, batches, frame_count) in [
+        ("SELECT 42 WHERE 1 = 0", vec![], 1),
+        ("SHOW JOBS", vec![batch.slice(0, 0)], 2),
+    ] {
+        // FlightDataEncoderBuilder skips zero-row batches. Encode the explicit
+        // zero-row batch separately from the schema-only response.
+        let frames = batches_to_flight_data(&schema, batches).unwrap();
+        assert_eq!(frames.len(), frame_count);
+        for (format, expected) in [
+            ("table", " answer\n--------\n(0 rows)\n"),
+            ("csv", "answer\n"),
+            ("json", "[]\n"),
+            ("ndjson", ""),
+        ] {
+            let args = ["sql", "--command", query, "--format", format];
+            let (output, queries) = run_sql_cli_with_frames(
+                &args,
+                None,
+                Some(frames.iter().cloned().map(Ok).collect()),
+            )
+            .await;
+            assert!(output.status.success(), "{args:?}: {:?}", output.stderr);
+            assert_eq!(queries, [query]);
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                expected,
+                "{args:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn nonempty_flight_sql_results_and_dml_keep_their_output() {
+    for (format, expected) in [
+        ("table", " answer\n--------\n     42\n(1 row)\n"),
+        ("csv", "answer\n42\n"),
+        ("json", "[{\"answer\":42}]\n"),
+        ("ndjson", "{\"answer\":42}\n"),
+    ] {
+        let args = ["sql", "--command", "SELECT 42", "--format", format];
+        let (output, _) = run_sql_cli(&args, None).await;
+        assert!(output.status.success(), "{args:?}: {:?}", output.stderr);
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            expected,
+            "{args:?}"
+        );
+    }
+
+    let dml = DmlResult::new("example", DmlOperation::Delete, 0, 4).to_record_batch();
+    let frames = batches_to_flight_data(&dml.schema(), vec![dml]).unwrap();
+    let (output, _) = run_sql_cli_with_frames(
+        &["sql", "--command", "DELETE FROM example WHERE id = 42"],
+        None,
+        Some(frames.into_iter().map(Ok).collect()),
+    )
+    .await;
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(output.stdout, b"DELETE 0 row(s), version 4\n");
+}
+
+#[tokio::test]
+async fn flight_sql_stream_errors_do_not_print_a_result() {
+    let batch = StubFlightService::batch();
+    let schema = batch.schema();
+    for batches in [vec![], vec![batch]] {
+        let mut frames: Vec<_> = batches_to_flight_data(&schema, batches)
+            .unwrap()
+            .into_iter()
+            .map(Ok)
+            .collect();
+        frames.push(Err(Status::internal("Flight result interrupted")));
+        let (output, _) = run_sql_cli_with_frames(
+            &["sql", "--command", "SELECT 42", "--format", "json"],
+            None,
+            Some(frames),
+        )
+        .await;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Flight result interrupted"));
     }
 }
 

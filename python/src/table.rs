@@ -32,7 +32,7 @@ use lancedb::table::{
     AddDataMode, ColumnAlteration, CompactionMode, CompactionOptions, DeltaRef, Duration,
     FieldMetadataUpdate, FtsToken as LanceDbFtsToken, FunctionRefreshPlanningConfig,
     FunctionRefreshPodResources, IndexRemapMode, NewColumnTransform, Ref, RefreshColumnOptions,
-    Table as LanceDbTable, TableDelta as LanceDbTableDelta,
+    StagedWrite as LanceDbStagedWrite, Table as LanceDbTable, TableDelta as LanceDbTableDelta,
 };
 use lancedb::tokenize as lancedb_tokenize;
 use pyo3::{
@@ -1252,7 +1252,7 @@ impl From<lancedb::table::DropColumnsResult> for DropColumnsResult {
     }
 }
 
-/// Lazy blob handle from ``Table.fetch_blob_files``.
+/// Lazy, seekable blob handle.
 #[pyclass(name = "BlobFile")]
 pub struct PyBlobFile {
     inner: Arc<BlobFile>,
@@ -1260,6 +1260,28 @@ pub struct PyBlobFile {
 }
 
 impl PyBlobFile {
+    async fn from_handles(
+        handles: Vec<Option<BlobFile>>,
+        buffer_size: Option<usize>,
+    ) -> PyResult<Vec<Option<Self>>> {
+        if let Some(size) = buffer_size {
+            for file in handles.iter().flatten() {
+                file.set_buffer_size(size)
+                    .await
+                    .map_err(|e| blob_file_error("set_buffer_size", e))?;
+            }
+        }
+        Ok(handles
+            .into_iter()
+            .map(|handle| {
+                handle.map(|file| Self {
+                    inner: Arc::new(file),
+                    closed: AtomicBool::new(false),
+                })
+            })
+            .collect())
+    }
+
     fn ensure_open(&self) -> PyResult<()> {
         if self.closed.load(Ordering::Acquire) {
             Err(PyRuntimeError::new_err("blob file is already closed"))
@@ -1446,6 +1468,7 @@ impl From<LanceDbFtsToken> for FtsToken {
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn tokenize(
+    py: Python<'_>,
     query: String,
     base_tokenizer: String,
     language: String,
@@ -1495,7 +1518,9 @@ pub fn tokenize(
         params = params.remove_stop_words(remove_stop_words);
     }
     let params = code_options.apply(params);
-    let tokens = lancedb_tokenize(&query, &params).infer_error()?;
+    let tokens = py
+        .detach(|| lancedb_tokenize(&query, &params))
+        .infer_error()?;
     Ok(tokens.into_iter().map(FtsToken::from).collect())
 }
 
@@ -1585,6 +1610,23 @@ impl Table {
         datafusion::table_provider(py, self.inner_ref()?, session)
     }
 
+    pub fn begin_write<'py>(self_: PyRef<'py, Self>, mode: &str) -> PyResult<Bound<'py, PyAny>> {
+        let table = self_.inner_ref()?.clone();
+        let mode = parse_add_mode(mode)?;
+        future_into_py(self_.py(), async move {
+            let inner = table.begin_write(mode).await.infer_error()?;
+            Ok(StagedWrite { inner })
+        })
+    }
+
+    pub fn open_write(self_: PyRef<'_, Self>, write_id: String) -> PyResult<Bound<'_, PyAny>> {
+        let table = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let inner = table.open_write(write_id).await.infer_error()?;
+            Ok(StagedWrite { inner })
+        })
+    }
+
     #[pyo3(signature = (data, mode, progress=None, write_parallelism=None, allow_external_blob_outside_bases=false, retries=None))]
     pub fn add<'a>(
         self_: PyRef<'a, Self>,
@@ -1599,13 +1641,7 @@ impl Table {
             .inner_ref()?
             .add(data)
             .allow_external_blob_outside_bases(allow_external_blob_outside_bases);
-        if mode == "append" {
-            op = op.mode(AddDataMode::Append);
-        } else if mode == "overwrite" {
-            op = op.mode(AddDataMode::Overwrite);
-        } else {
-            return Err(PyValueError::new_err(format!("Invalid mode: {}", mode)));
-        }
+        op = op.mode(parse_add_mode(&mode)?);
         if let Some(retries) = retries {
             op = op.retries(retries);
         }
@@ -2336,22 +2372,35 @@ impl Table {
                 .fetch_blob_files(column.as_str(), &row_ids)
                 .await
                 .infer_error()?;
-            if let Some(size) = buffer_size {
-                for file in handles.iter().flatten() {
-                    file.set_buffer_size(size)
-                        .await
-                        .map_err(|e| blob_file_error("set_buffer_size", e))?;
-                }
-            }
-            Ok(handles
-                .into_iter()
-                .map(|handle| {
-                    handle.map(|file| PyBlobFile {
-                        inner: Arc::new(file),
-                        closed: AtomicBool::new(false),
-                    })
+            PyBlobFile::from_handles(handles, buffer_size).await
+        })
+    }
+
+    /// Open lazy blob handles by row offset in the visible table snapshot.
+    #[pyo3(signature = (column, offsets, *, buffer_size=None))]
+    pub fn take_blob_files(
+        self_: PyRef<'_, Self>,
+        column: String,
+        offsets: Vec<i128>,
+        buffer_size: Option<usize>,
+    ) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        let offsets = offsets
+            .into_iter()
+            .map(|offset| {
+                u64::try_from(offset).map_err(|_| {
+                    PyValueError::new_err(format!(
+                        "row offset {offset} must be a non-negative 64-bit integer"
+                    ))
                 })
-                .collect::<Vec<_>>())
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        future_into_py(self_.py(), async move {
+            let handles = inner
+                .take_blob_files(column, &offsets)
+                .await
+                .infer_error()?;
+            PyBlobFile::from_handles(handles, buffer_size).await
         })
     }
 
@@ -2489,6 +2538,42 @@ impl Table {
                     old_versions_removed: prune_stats.old_versions,
                 },
             })
+        })
+    }
+
+    /// Incrementally reindex the table's indices.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        *,
+        num_indices_to_merge=None,
+        enable_partition_rebalancing=false,
+        index_names=None,
+        retrain=false,
+        max_rows_per_task=None,
+        max_rows_per_segment=None,
+        max_rows_to_consolidate=None,
+    ))]
+    pub fn optimize_indices<'py>(
+        self_: PyRef<'py, Self>,
+        num_indices_to_merge: Option<usize>,
+        enable_partition_rebalancing: bool,
+        index_names: Option<Vec<String>>,
+        retrain: bool,
+        max_rows_per_task: Option<u64>,
+        max_rows_per_segment: Option<u64>,
+        max_rows_to_consolidate: Option<u64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        let mut options = lancedb::table::OptimizeOptions::default();
+        options.num_indices_to_merge = num_indices_to_merge;
+        options.enable_partition_rebalancing = enable_partition_rebalancing;
+        options.index_names = index_names;
+        options.retrain = retrain;
+        options.max_rows_per_task = max_rows_per_task;
+        options.max_rows_per_segment = max_rows_per_segment;
+        options.max_rows_to_consolidate = max_rows_to_consolidate;
+        future_into_py(self_.py(), async move {
+            inner.optimize_indices(options).await.infer_error()
         })
     }
 
@@ -3350,6 +3435,66 @@ impl From<LanceVersion> for DeltaRef {
             LanceVersion::Version(version) => Self::Version(version),
             LanceVersion::Tag(tag) => Self::Tag(tag),
         }
+    }
+}
+
+fn parse_add_mode(mode: &str) -> PyResult<AddDataMode> {
+    match mode {
+        "append" => Ok(AddDataMode::Append),
+        "overwrite" => Ok(AddDataMode::Overwrite),
+        _ => Err(PyValueError::new_err(format!("Invalid mode: {mode}"))),
+    }
+}
+
+#[pyclass]
+pub struct StagedWrite {
+    inner: LanceDbStagedWrite,
+}
+
+#[pymethods]
+impl StagedWrite {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+
+    fn mode(&self) -> &str {
+        match self.inner.mode() {
+            AddDataMode::Append => "append",
+            AddDataMode::Overwrite => "overwrite",
+        }
+    }
+
+    fn input_schema(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner.clone();
+        future_into_py(self_.py(), async move {
+            let schema = inner.input_schema().await.infer_error()?;
+            Python::attach(|py| schema.to_pyarrow(py).map(|obj| obj.unbind()))
+        })
+    }
+
+    #[pyo3(signature = (data, idempotency_key=None))]
+    fn add<'py>(
+        self_: PyRef<'py, Self>,
+        data: PyScannable,
+        idempotency_key: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mut add = self_.inner.add(data);
+        if let Some(key) = idempotency_key {
+            add = add.idempotency_key(key);
+        }
+        future_into_py(self_.py(), async move { add.execute().await.infer_error() })
+    }
+
+    fn commit(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner.clone();
+        future_into_py(self_.py(), async move {
+            Ok(AddResult::from(inner.commit().await.infer_error()?))
+        })
+    }
+
+    fn abort(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner.clone();
+        future_into_py(self_.py(), async move { inner.abort().await.infer_error() })
     }
 }
 

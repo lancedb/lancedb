@@ -18,8 +18,9 @@ from test_remote_db import (
 
 
 @contextmanager
-def remote_buffer_table(*, http_requests=None, truncate_first=False):
+def remote_buffer_table(*, http_requests=None, truncate_first=False, by_offset=False):
     payload = bytes(range(256)) * 4096
+    identity = "v1:" + "b" * 64
     requests = []
 
     def handler(request):
@@ -33,7 +34,12 @@ def remote_buffer_table(*, http_requests=None, truncate_first=False):
             data = json.loads(
                 request.rfile.read(int(request.headers["Content-Length"]))
             )
-            assert data["columns"] == ["image"]
+            if by_offset:
+                assert data["columns"] == ["image", "_rowoffset"]
+                assert data["with_row_id"] is True
+                assert "use_rte" not in data
+            else:
+                assert data["columns"] == ["image"]
             table = blob_descriptor_take_table().slice(0, 1)
             images = table["image"].combine_chunks()
             images = pa.StructArray.from_arrays(
@@ -47,6 +53,8 @@ def remote_buffer_table(*, http_requests=None, truncate_first=False):
                 fields=list(images.type),
             )
             table = table.set_column(0, table.schema.field(0), images)
+            if by_offset:
+                table = table.append_column("_rowoffset", pa.array([0], pa.uint64()))
             sink = pa.BufferOutputStream()
             with pa.ipc.new_stream(sink, table.schema) as writer:
                 writer.write_table(table)
@@ -63,6 +71,10 @@ def remote_buffer_table(*, http_requests=None, truncate_first=False):
             request.send_response(206)
             request.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
             request.send_header("Content-Length", str(len(body)))
+            if by_offset:
+                assert request.headers["x-lancedb-query-snapshot"] == identity
+                request.send_header("x-lancedb-query-snapshot", identity)
+                request.send_header("x-lancedb-version", "1")
             request.end_headers()
             request.wfile.write(body)
             return
@@ -71,11 +83,46 @@ def remote_buffer_table(*, http_requests=None, truncate_first=False):
         request.send_header("Content-Length", str(len(body)))
         request.send_header("phalanx-version", "0.5.0")
         request.send_header("x-lancedb-version", "1")
+        if by_offset and path.endswith("/query/"):
+            request.send_header("x-lancedb-query-version", "1")
+            request.send_header("x-lancedb-query-snapshot", identity)
         request.end_headers()
         request.wfile.write(body)
 
     with mock_lancedb_connection(handler, blob_request_concurrency=1) as db:
         yield db.open_table("test"), payload, requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_enterprise_take_blob_files_buffer_size(use_async):
+    http_requests = []
+    with remote_buffer_table(by_offset=True, http_requests=http_requests) as (
+        table,
+        payload,
+        ranges,
+    ):
+        take = table._table.take_blob_files if use_async else table.take_blob_files
+        before = len(http_requests)
+        for offsets, buffer_size, message in [
+            ([0], -1, "buffer_size must be non-negative"),
+            ([0, -1], None, "row offset -1 must be a non-negative"),
+        ]:
+            with pytest.raises(ValueError, match=message):
+                result = take("image", offsets, buffer_size=buffer_size)
+                if use_async:
+                    await result
+        assert len(http_requests) == before
+
+        result = take("image", [0], buffer_size=8)
+        [file] = await result if use_async else result
+        with file:
+            assert ranges == []
+            assert file.read(2) == payload[:2]
+            assert file.read(2) == payload[2:4]
+            assert ranges == [(0, 8)]
+            assert file.read_range(0, 1) == payload[:1]
+            assert ranges[-1] == (0, 1)
 
 
 @pytest.mark.asyncio
