@@ -667,6 +667,31 @@ def test_add(mem_db: DBConnection):
     _add(table, schema)
 
 
+@pytest.mark.parametrize("list_type", [pa.list_, pa.large_list])
+def test_add_preserves_sliced_vector_alignment(mem_db: DBConnection, list_type):
+    vector_type = pa.list_(pa.float32(), 2)
+    schema = pa.schema([pa.field("id", pa.int64()), pa.field("vector", vector_type)])
+    table = mem_db.create_table("vectors", schema=schema)
+    table.add(pa.record_batch([[1], [[10.0, 11.0]]], schema=schema))
+
+    vectors = pa.array(
+        [[10.0, 11.0], [20.0, 21.0], [30.0, 31.0], [40.0, 41.0]],
+        type=list_type(pa.float32()),
+    )
+    batch = pa.record_batch([pa.array([1, 2, 3, 4]), vectors], names=["id", "vector"])
+    sliced = batch.slice(1, 2)
+    assert sliced.column("vector").offsets[0].as_py() == 2
+    table.add(sliced)
+
+    result = table.to_arrow().sort_by("id")
+    assert result.schema.field("vector").type == vector_type
+    assert result.to_pylist() == [
+        {"id": 1, "vector": [10.0, 11.0]},
+        {"id": 2, "vector": [20.0, 21.0]},
+        {"id": 3, "vector": [30.0, 31.0]},
+    ]
+
+
 def test_add_from_iterator_that_queries_table(mem_db: DBConnection):
     source = mem_db.create_table("source", data=pa.table({"id": range(16)}))
     target = mem_db.create_table("target", schema=source.schema)
