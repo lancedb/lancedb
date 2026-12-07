@@ -217,7 +217,7 @@ restarting from nothing. To start over after a failed one-off import
 instead, drop the partial table and rerun the statement.
 
 <Note>
-Importing requires a native database with `database_manifest_enabled`.
+Importing requires a native database with `manifest_enabled`.
 Combining a HuggingFace source with a WAL-backed destination table in one
 CTAS is rejected, since the import cannot publish a base-only read that
 omits the destination's unflushed data.
