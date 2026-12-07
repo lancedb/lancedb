@@ -277,7 +277,7 @@ class Reranker(ABC):
 
     @staticmethod
     def _sort_by_relevance_score(table: pa.Table) -> pa.Table:
-        """Sort results by `_relevance_score` descending, breaking ties by `_rowid` ascending."""
+        """Sort results by `_relevance_score` desc, breaking ties by `_rowid` asc."""
         sort_keys = [("_relevance_score", "descending")]
         if "_rowid" in table.column_names:
             sort_keys.append(("_rowid", "ascending"))

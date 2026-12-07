@@ -1974,7 +1974,7 @@ def test_provider_rerankers_tie_break_by_rowid_ascending(mocker):
         WatsonxReranker,
     )
 
-    # 3 rows with reversed _rowid; provider returns top_n=2 with equal scores in reversed order.
+    # 3 rows with reversed _rowid; provider returns top_n=2 with equal scores.
     tbl = pa.table(
         {
             "_rowid": pa.array([30, 10, 20], pa.uint64()),

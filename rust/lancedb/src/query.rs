@@ -4948,7 +4948,8 @@ mod tests {
             .limit(0)
             .execute()
             .await
-            .expect_err("limit(0) without positive offset must reject k = 0");
+            .err()
+            .expect("limit(0) without positive offset must reject k = 0");
         assert!(
             matches!(&err_zero_no_offset, Error::InvalidInput { message } if message.contains("k must be positive")),
             "unexpected error for limit(0): {err_zero_no_offset:?}"
@@ -4963,7 +4964,8 @@ mod tests {
             .offset(0)
             .execute()
             .await
-            .expect_err("limit(0).offset(0) must reject k = 0");
+            .err()
+            .expect("limit(0).offset(0) must reject k = 0");
         assert!(
             matches!(&err_zero_offset_zero, Error::InvalidInput { message } if message.contains("k must be positive")),
             "unexpected error for limit(0).offset(0): {err_zero_offset_zero:?}"
