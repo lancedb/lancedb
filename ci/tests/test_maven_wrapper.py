@@ -90,20 +90,58 @@ class MavenWrapperTest(unittest.TestCase):
         self.assertEqual(result.stdout.splitlines(), PUBLISH_ARGS)
         self.assertEqual(self.download_log.read_text().splitlines(), ["wget"])
 
+    def stub_installed_maven(self):
+        temp_downloads = self.bin_dir.parent / "temp-downloads"
+        temp_downloads.mkdir()
+        self.env["TMPDIR"] = str(temp_downloads)
+        mvn = self.bin_dir / "mvn"
+        mvn.write_text(
+            '#!/bin/sh\n'
+            'if [ "${MVNW_USERNAME+x}${MVNW_PASSWORD+x}${MVNW_REPOURL+x}${MVNW_VERBOSE+x}" ]; then\n'
+            '  echo "Wrapper-only environment passed to Maven" >&2\n'
+            '  exit 1\n'
+            'fi\n'
+            'for entry in "$TMPDIR"/*; do\n'
+            '  if [ -e "$entry" ]; then\n'
+            '    echo "Wrapper download directory still exists at Maven launch" >&2\n'
+            '    exit 1\n'
+            '  fi\n'
+            'done\n'
+            'printf "%s\\n" "$@"\n'
+        )
+        mvn.chmod(0o755)
+
     def test_falls_back_to_installed_maven_when_download_fails(self):
-        self.wget.write_text('#!/bin/sh\nexit 8\n')
-        self.wget.chmod(0o755)
         curl = self.bin_dir / "curl"
         curl.write_text('#!/bin/sh\nexit 1\n')
         curl.chmod(0o755)
-        mvn = self.bin_dir / "mvn"
-        mvn.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
-        mvn.chmod(0o755)
+        self.stub_installed_maven()
 
         result = self.run_wrapper("exit 8")
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(), PUBLISH_ARGS)
+
+    def test_fallback_clears_wrapper_environment_after_java_download_failure(self):
+        self.stub_installed_maven()
+        java_home = self.bin_dir.parent / "fake-jdk"
+        java_bin = java_home / "bin"
+        java_bin.mkdir(parents=True)
+        for name, exit_code in (("javac", 0), ("java", 1)):
+            stub = java_bin / name
+            stub.write_text(f'#!/bin/sh\nexit {exit_code}\n')
+            stub.chmod(0o755)
+        self.env.update(
+            JAVA_HOME=str(java_home),
+            MVNW_USERNAME="fixture-user",
+            MVNW_PASSWORD="fixture-value",
+        )
+
+        result = self.run_wrapper("exit 8")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), PUBLISH_ARGS)
+        self.assertFalse(self.download_log.exists(), "Expected the Java downloader path")
 
 
 if __name__ == "__main__":

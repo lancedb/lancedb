@@ -191,6 +191,8 @@ esac
 fallback_to_installed_maven() {
   if command -v mvn >/dev/null 2>&1; then
     verbose "Maven distribution download failed, using mvn from PATH"
+    unset MVNW_VERBOSE MVNW_USERNAME MVNW_PASSWORD MVNW_REPOURL || :
+    clean || :
     exec mvn "$@"
   fi
   die "Maven distribution download failed and no mvn was found on PATH"
