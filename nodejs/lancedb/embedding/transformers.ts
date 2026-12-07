@@ -21,7 +21,12 @@ export type XenovaTransformerOptions = {
    * you may need to manually specify this if using a model that doesn't have a 'hidden_size' in the config.
    * */
   ndims?: number;
-  /** Options for the tokenizer */
+  /**
+   * Options for the tokenizer
+   *
+   * Texts longer than the tokenizer's maximum length are truncated unless
+   * `truncation` is set to `false`.
+   */
   tokenizerOptions?: {
     textPair?: string | string[];
     padding?: boolean | "max_length";
@@ -55,6 +60,7 @@ export class TransformersEmbeddingFunction extends EmbeddingFunction<
     const modelName = options?.model ?? "Xenova/all-MiniLM-L6-v2";
     this.#tokenizerOptions = {
       padding: true,
+      truncation: true,
       ...options.tokenizerOptions,
     };
 
