@@ -6,8 +6,8 @@
 //! [Lance format](https://lance.org).
 //!
 //! The key features of LanceDB include:
-//! - Search: vector, full-text and hybrid search with SQL filters, with no servers to manage.
 //! - Transform: add feature columns without rewriting the table.
+//! - Search: vector, full-text and hybrid search with SQL filters, with no servers to manage.
 //! - Curate: filter, sample, merge and delete rows; tag and time-travel versions.
 //! - Train: stream shuffled, split batches with the [`dataloader`] module.
 //! - Store, query and filter vectors, metadata and multimodal data (text, images, videos, point clouds, and more).

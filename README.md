@@ -17,7 +17,7 @@
 
 LanceDB is the multimodal lakehouse for AI, where teams store, search, generate features, and curate the data that trains their models. Built on the open [Lance format](https://lance.org).
 
-Store images, video, audio, text and embeddings next to their metadata, in versioned tables. Run vector, full-text and hybrid search with SQL filters, add feature columns without rewriting the data, and stream shuffled batches into PyTorch, all on the same table.
+Store images, video, audio, text and embeddings next to their metadata, in versioned tables. Add feature columns without rewriting the data, run vector, full-text and hybrid search with SQL filters, and stream shuffled batches into PyTorch, all on the same table.
 
 The core is written in Rust, with SDKs for Python, TypeScript and Rust. [LanceDB Embedded](https://docs.lancedb.com/basics/lancedb-embedded) is open source and runs inside your application, like SQLite, with your data on local disk or in object storage. LanceDB Enterprise adds distributed indexing, search and jobs, SQL, computed columns and near-duplicate detection at production scale. See [Embedded vs Enterprise](https://docs.lancedb.com/basics/embedded-vs-enterprise).
 
@@ -25,7 +25,7 @@ For questions, join us on [Discord](https://discord.gg/zMM32dvNtd). For bugs and
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/src/assets/readme/pipeline-dark.svg">
-  <img alt="Your data (images, video, audio, text, embeddings) flows through four stages: Search, Transform, Curate and Train. All four run on one LanceDB table, stored in the open Lance format on local disk or object storage." src="docs/src/assets/readme/pipeline-light.svg" width="100%">
+  <img alt="Your data (images, video, audio, text, embeddings) flows through four stages: Transform, Search, Curate and Train. All four run on one LanceDB table, stored in the open Lance format on local disk or object storage." src="docs/src/assets/readme/pipeline-light.svg" width="100%">
 </picture>
 
 ## Quickstart
@@ -51,13 +51,13 @@ tbl = db.create_table("images", [
     for i in range(1000)
 ])
 
-# Search: find similar images, filtered with SQL
-hits = tbl.search(np.random.rand(64)).where("width >= 256").limit(10).to_pandas()
-
 # Transform: add a feature column without rewriting the table
 tbl.add_columns({"aspect_ratio": "CAST(width AS FLOAT) / height"})
 
-# Curate: drop low-quality rows, using the new feature
+# Search: find similar images, filtered on the new feature
+hits = tbl.search(np.random.rand(64)).where("aspect_ratio >= 1").limit(10).to_pandas()
+
+# Curate: drop low-quality rows
 tbl.delete("aspect_ratio < 1 OR caption IS NULL")
 
 # Train: pin this version, then stream shuffled batches into PyTorch
@@ -69,8 +69,8 @@ loader = torch.utils.data.DataLoader(StreamingDataset(tbl, shuffle_seed=42), bat
 
 | Stage | What you can do | Docs |
 |---|---|---|
-| **Search** | Vector, full-text and hybrid search with SQL filters, over billions of rows. | [Search →](https://docs.lancedb.com/search/vector-search) |
 | **Transform** | Add feature columns without rewriting the table, even when it holds images, video and embeddings. Backfill and incremental refresh run on LanceDB Enterprise. | [Feature engineering →](https://docs.lancedb.com/feature-engineering) |
+| **Search** | Vector, full-text and hybrid search with SQL filters, over billions of rows. | [Search →](https://docs.lancedb.com/search/vector-search) |
 | **Curate** | Filter, sample, merge and delete rows. Tag and time-travel versions, so every experiment is reproducible. | [Curation →](https://docs.lancedb.com/curation) |
 | **Train** | Stream shuffled, split batches straight into PyTorch with `StreamingDataset` and `Permutation`. | [Training →](https://docs.lancedb.com/training/data-loading) |
 

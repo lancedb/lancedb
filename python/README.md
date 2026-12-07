@@ -2,8 +2,8 @@
 
 LanceDB is the multimodal lakehouse for AI, where teams store, search, generate features, and curate the data that trains their models. Built on the open [Lance format](https://lance.org).
 
-- **Search**: vector, full-text and hybrid search with SQL filters.
 - **Transform**: add feature columns without rewriting the table.
+- **Search**: vector, full-text and hybrid search with SQL filters.
 - **Curate**: filter, sample, merge and delete rows; tag and time-travel versions.
 - **Train**: stream shuffled, split batches into your training loop.
 
@@ -116,7 +116,7 @@ print(results)
 
 ### From search to training
 
-One table through search, feature engineering, curation and training. It runs in a
+One table through feature engineering, search, curation and training. It runs in a
 temporary folder, so it never touches your own tables:
 
 ```python
@@ -134,13 +134,13 @@ tbl = db.create_table("images", [
     for i in range(1000)
 ])
 
-# Search: find similar images, filtered with SQL
-hits = tbl.search(np.random.rand(64)).where("width >= 256").limit(10).to_pandas()
-
 # Transform: add a feature column without rewriting the table
 tbl.add_columns({"aspect_ratio": "CAST(width AS FLOAT) / height"})
 
-# Curate: drop low-quality rows, using the new feature
+# Search: find similar images, filtered on the new feature
+hits = tbl.search(np.random.rand(64)).where("aspect_ratio >= 1").limit(10).to_pandas()
+
+# Curate: drop low-quality rows
 tbl.delete("aspect_ratio < 1 OR caption IS NULL")
 
 # Train: pin this version, then stream shuffled batches into PyTorch

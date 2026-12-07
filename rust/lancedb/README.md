@@ -5,8 +5,8 @@
 
 LanceDB is the multimodal lakehouse for AI, where teams store, search, generate features, and curate the data that trains their models. Built on the open [Lance format](https://lance.org).
 
-- **Search**: vector, full-text and hybrid search with SQL filters.
 - **Transform**: add feature columns without rewriting the table.
+- **Search**: vector, full-text and hybrid search with SQL filters.
 - **Curate**: filter, sample, merge and delete rows; tag and time-travel versions.
 - **Train**: stream shuffled, split batches into your training loop.
 
