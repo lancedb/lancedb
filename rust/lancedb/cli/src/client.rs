@@ -751,6 +751,9 @@ where
         let mut builder = lancedb::connect(&db_uri)
             .region("self-hosted")
             .host_override(&lancedb_uri);
+        if let Some(account) = &conn.azure_storage_account_name {
+            builder = builder.storage_option("azure_storage_account_name", account);
+        }
         if let Authentication::ApiKey(api_key) = &self.authentication {
             builder = builder.api_key(api_key);
         } else {

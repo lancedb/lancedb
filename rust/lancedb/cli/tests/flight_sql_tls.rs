@@ -21,6 +21,7 @@ use arrow_flight::{
     HandshakeRequest, HandshakeResponse, PollInfo, PutResult, SchemaResult, Ticket,
 };
 use arrow_schema::{DataType, Field, Schema};
+use axum::http::{HeaderMap, StatusCode};
 use futures::{Stream, TryStreamExt};
 use lancedb_cli::dml_result::{DmlOperation, DmlResult};
 use lancedb_cli::server_config::TlsOptions;
@@ -35,6 +36,7 @@ use tonic::{Request, Response, Status, Streaming};
 
 /// The single column the stub server returns, asserted by the tests.
 const ANSWER: i32 = 42;
+const PROFILE_AZURE_ACCOUNT: &str = "cli-profile-account";
 
 /// tonic's server-side TLS needs a process-level rustls crypto provider; unlike
 /// the client path it has no built-in fallback.
@@ -101,7 +103,7 @@ impl FlightService for StubFlightService {
                 .metadata()
                 .get("x-azure-storage-account-name")
                 .and_then(|v| v.to_str().ok())
-                != Some("cli-profile-account")
+                != Some(PROFILE_AZURE_ACCOUNT)
             {
                 return Err(Status::invalid_argument(
                     "missing configured Azure storage account",
@@ -307,8 +309,26 @@ async fn run_sql_cli_with_options(
     });
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let http_endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let app =
-        axum::Router::new().fallback(|| async { axum::Json(serde_json::json!({"tables": []})) });
+    let app = axum::Router::new()
+        .route(
+            "/v1/table/widgets/describe/",
+            axum::routing::post(|headers: HeaderMap| async move {
+                if headers
+                    .get("x-azure-storage-account-name")
+                    .and_then(|value| value.to_str().ok())
+                    != Some(PROFILE_AZURE_ACCOUNT)
+                {
+                    return Err((StatusCode::BAD_REQUEST, "missing configured Azure storage account"));
+                }
+                Ok(axum::Json(serde_json::json!({
+                    "version": 1,
+                    "schema": {
+                        "fields": [{"name": "widget_id", "type": {"type": "int32"}, "nullable": false}]
+                    }
+                })))
+            }),
+        )
+        .fallback(|| async { axum::Json(serde_json::json!({"tables": []})) });
     let http_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
     let dir = tempfile::tempdir().unwrap();
@@ -328,7 +348,7 @@ async fn run_sql_cli_with_options(
             }),
             database: Some("test".into()),
             api_key: Some("test-key".into()),
-            azure_storage_account_name: Some("cli-profile-account".into()),
+            azure_storage_account_name: Some(PROFILE_AZURE_ACCOUNT.into()),
             ..Default::default()
         },
     );
@@ -349,6 +369,7 @@ async fn run_sql_cli_with_options(
         .env_remove("LANCEDB_CA_CERT")
         .env_remove("LANCEDB_CLIENT_CERT")
         .env_remove("LANCEDB_CLIENT_KEY")
+        .env_remove("AZURE_STORAGE_ACCOUNT_NAME")
         .output()
         .await
         .unwrap();
@@ -523,6 +544,19 @@ async fn sql_command_and_file_run_with_http_unreachable() {
         let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(rows, serde_json::json!([{"answer": ANSWER}]));
     }
+}
+
+#[tokio::test]
+async fn describe_metacommand_forwards_the_profile_azure_account() {
+    let (output, queries) = run_sql_cli(&["sql", "-c", r"\d widgets"], None).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("widget_id"), "{stdout}");
+    assert!(queries.is_empty());
 }
 
 #[tokio::test]
