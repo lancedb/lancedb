@@ -1,13 +1,11 @@
 # LanceDB Python SDK
 
-LanceDB is the data platform for multimodal AI. Curate, transform, train on and search
-your data, all in one table. It is built on the open [Lance format](https://lance.org) and
-runs from a laptop to petabytes.
+LanceDB is the multimodal lakehouse for AI, where teams store, search, generate features, and curate the data that trains their models. Built on the open [Lance format](https://lance.org).
 
-- **Curate**: filter, sample, merge and delete rows; tag and time-travel versions.
-- **Transform**: add and backfill feature columns without rewriting the table.
-- **Train**: stream shuffled, split batches into your training loop.
 - **Search**: vector, full-text and hybrid search with SQL filters.
+- **Transform**: add feature columns without rewriting the table.
+- **Curate**: filter, sample, merge and delete rows; tag and time-travel versions.
+- **Train**: stream shuffled, split batches into your training loop.
 
 Every Lance dataset is already a LanceDB table:
 
@@ -17,31 +15,6 @@ tbl = db.open_table("frames")   # opens /data/frames.lance
 ```
 
 Docs: https://docs.lancedb.com
-
-```python
-import lancedb
-import torch
-from lancedb.streaming import StreamingDataset
-
-db = lancedb.connect("./data")              # a local folder or s3://bucket/path
-tbl = db.open_table("images")               # opens ./data/images.lance
-
-# Curate: drop low-quality rows
-tbl.delete("width < 256 OR caption IS NULL")
-
-# Transform: add a feature column without rewriting the image bytes
-tbl.add_columns({"aspect_ratio": "CAST(width AS FLOAT) / height"})
-
-# Train: pin this version, then stream shuffled batches into PyTorch
-tbl.tags.create("train-v1", tbl.version)
-loader = torch.utils.data.DataLoader(StreamingDataset(tbl, shuffle_seed=42), batch_size=64)
-
-# Search: find similar images, filtered on the new feature
-hits = tbl.search(query_embedding).where("aspect_ratio > 1.5").limit(10).to_pandas()
-```
-
-If a Lance dataset's folder doesn't end in `.lance`, open it by path:
-`db.open_table("frames", location="s3://bucket/datasets/frames")`.
 
 ## Installation
 
@@ -139,6 +112,49 @@ db = lancedb.connect('<PATH_TO_LANCEDB_DATASET>')
 table = db.open_table('my_table')
 results = table.search([0.1, 0.3]).limit(20).to_list()
 print(results)
+```
+
+### From search to training
+
+One table through search, feature engineering, curation and training. It runs in a
+temporary folder, so it never touches your own tables:
+
+```python
+import tempfile
+
+import lancedb
+import numpy as np
+import torch
+from lancedb.streaming import StreamingDataset
+
+db = lancedb.connect(tempfile.mkdtemp())    # or a folder, or s3://bucket/path
+tbl = db.create_table("images", [
+    {"caption": f"photo {i}" if i % 10 else None, "width": 128 * (i % 4 + 1), "height": 256,
+     "vector": np.random.rand(64)}
+    for i in range(1000)
+])
+
+# Search: find similar images, filtered with SQL
+hits = tbl.search(np.random.rand(64)).where("width >= 256").limit(10).to_pandas()
+
+# Transform: add a feature column without rewriting the table
+tbl.add_columns({"aspect_ratio": "CAST(width AS FLOAT) / height"})
+
+# Curate: drop low-quality rows, using the new feature
+tbl.delete("aspect_ratio < 1 OR caption IS NULL")
+
+# Train: pin this version, then stream shuffled batches into PyTorch
+tbl.tags.create("train-v1", tbl.version)
+loader = torch.utils.data.DataLoader(StreamingDataset(tbl, shuffle_seed=42), batch_size=64)
+```
+
+### Opening an existing Lance dataset
+
+`db.open_table("frames")` opens `<db folder>/frames.lance`. If a Lance dataset's folder
+doesn't end in `.lance`, open it by path:
+
+```python
+db.open_table("frames", location="s3://bucket/datasets/frames")
 ```
 
 ### Development

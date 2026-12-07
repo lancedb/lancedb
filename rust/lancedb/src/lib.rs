@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-//! [LanceDB](https://github.com/lancedb/lancedb) is the data platform for multimodal AI. Curate, transform,
-//! train on and search your data, all in one table. It is built on the open [Lance format](https://lance.org)
-//! and runs from a laptop to petabytes.
+//! [LanceDB](https://github.com/lancedb/lancedb) is the multimodal lakehouse for AI, where teams store,
+//! search, generate features, and curate the data that trains their models. Built on the open
+//! [Lance format](https://lance.org).
 //!
 //! The key features of LanceDB include:
-//! - Curate: filter, sample, merge and delete rows; tag and time-travel versions.
-//! - Transform: add and backfill feature columns without rewriting the table.
-//! - Train: stream shuffled, split batches with the [`dataloader`] module.
 //! - Search: vector, full-text and hybrid search with SQL filters, with no servers to manage.
+//! - Transform: add feature columns without rewriting the table.
+//! - Curate: filter, sample, merge and delete rows; tag and time-travel versions.
+//! - Train: stream shuffled, split batches with the [`dataloader`] module.
 //! - Store, query and filter vectors, metadata and multimodal data (text, images, videos, point clouds, and more).
 //! - Native Rust, Python, Javascript/Typescript support.
 //! - Zero-copy, automatic versioning, manage versions of your data without needing extra infrastructure.

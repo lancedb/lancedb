@@ -1,6 +1,6 @@
 <div align="center">
 
-<a href="https://lancedb.com"><img src="docs/src/assets/readme/banner.svg" alt="LanceDB: the data platform for multimodal AI. Curate, transform, train on and search your data, all in one table." width="100%"></a>
+<a href="https://lancedb.com"><img src="docs/src/assets/readme/banner.svg" alt="LanceDB: the multimodal lakehouse for AI, where teams store, search, generate features, and curate the data that trains their models." width="100%"></a>
 
 [![PyPI](https://img.shields.io/pypi/v/lancedb?label=pypi&color=ff5c2b)](https://pypi.org/project/lancedb/)
 [![npm](https://img.shields.io/npm/v/@lancedb/lancedb?label=npm&color=ff5c2b)](https://www.npmjs.com/package/@lancedb/lancedb)
@@ -15,9 +15,9 @@
 
 </div>
 
-**LanceDB is the data platform for multimodal AI.** Curate, transform, train on and search your data, all in one table. Built on the open [Lance format](https://lance.org), it runs from a laptop to petabytes.
+LanceDB is the multimodal lakehouse for AI, where teams store, search, generate features, and curate the data that trains their models. Built on the open [Lance format](https://lance.org).
 
-Store images, video, audio, text and embeddings next to their metadata, in versioned tables. Add feature columns without rewriting the data, stream shuffled batches into PyTorch, and run vector, full-text and hybrid search with SQL filters, all on the same table.
+Store images, video, audio, text and embeddings next to their metadata, in versioned tables. Run vector, full-text and hybrid search with SQL filters, add feature columns without rewriting the data, and stream shuffled batches into PyTorch, all on the same table.
 
 The core is written in Rust, with SDKs for Python, TypeScript and Rust. [LanceDB Embedded](https://docs.lancedb.com/basics/lancedb-embedded) is open source and runs inside your application, like SQLite, with your data on local disk or in object storage. LanceDB Enterprise adds distributed indexing, search and jobs, SQL, computed columns and near-duplicate detection at production scale. See [Embedded vs Enterprise](https://docs.lancedb.com/basics/embedded-vs-enterprise).
 
@@ -25,7 +25,7 @@ For questions, join us on [Discord](https://discord.gg/zMM32dvNtd). For bugs and
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/src/assets/readme/pipeline-dark.svg">
-  <img alt="Your data (images, video, audio, text, embeddings) flows through four stages: Curate, Transform, Train and Search. All four run on one LanceDB table, stored in the open Lance format on local disk or object storage." src="docs/src/assets/readme/pipeline-light.svg" width="100%">
+  <img alt="Your data (images, video, audio, text, embeddings) flows through four stages: Search, Transform, Curate and Train. All four run on one LanceDB table, stored in the open Lance format on local disk or object storage." src="docs/src/assets/readme/pipeline-light.svg" width="100%">
 </picture>
 
 ## Quickstart
@@ -37,35 +37,42 @@ pip install lancedb
 One table, the whole pipeline:
 
 ```python
+import tempfile
+
 import lancedb
+import numpy as np
 import torch
 from lancedb.streaming import StreamingDataset
 
-db = lancedb.connect("./data")              # a local folder or s3://bucket/path
-tbl = db.create_table("images", data)       # or db.open_table("images")
+db = lancedb.connect(tempfile.mkdtemp())    # or a folder, or s3://bucket/path
+tbl = db.create_table("images", [
+    {"caption": f"photo {i}" if i % 10 else None, "width": 128 * (i % 4 + 1), "height": 256,
+     "vector": np.random.rand(64)}
+    for i in range(1000)
+])
 
-# Curate: drop low-quality rows
-tbl.delete("width < 256 OR caption IS NULL")
+# Search: find similar images, filtered with SQL
+hits = tbl.search(np.random.rand(64)).where("width >= 256").limit(10).to_pandas()
 
-# Transform: add a feature column without rewriting the image bytes
+# Transform: add a feature column without rewriting the table
 tbl.add_columns({"aspect_ratio": "CAST(width AS FLOAT) / height"})
+
+# Curate: drop low-quality rows, using the new feature
+tbl.delete("aspect_ratio < 1 OR caption IS NULL")
 
 # Train: pin this version, then stream shuffled batches into PyTorch
 tbl.tags.create("train-v1", tbl.version)
 loader = torch.utils.data.DataLoader(StreamingDataset(tbl, shuffle_seed=42), batch_size=64)
-
-# Search: find similar images, filtered on the new feature
-hits = tbl.search(query_embedding).where("aspect_ratio > 1.5").limit(10).to_pandas()
 ```
 
 ## What you can do
 
 | Stage | What you can do | Docs |
 |---|---|---|
-| **Curate** | Filter, sample, merge and delete rows. Tag and time-travel versions, so every experiment is reproducible. | [Curation →](https://docs.lancedb.com/curation) |
-| **Transform** | Add and backfill feature columns without rewriting the table, even when it holds images, video and embeddings. | [Feature engineering →](https://docs.lancedb.com/feature-engineering) |
-| **Train** | Stream shuffled, split batches straight into PyTorch with `StreamingDataset` and `Permutation`. | [Training →](https://docs.lancedb.com/training/data-loading) |
 | **Search** | Vector, full-text and hybrid search with SQL filters, over billions of rows. | [Search →](https://docs.lancedb.com/search/vector-search) |
+| **Transform** | Add feature columns without rewriting the table, even when it holds images, video and embeddings. Backfill and incremental refresh run on LanceDB Enterprise. | [Feature engineering →](https://docs.lancedb.com/feature-engineering) |
+| **Curate** | Filter, sample, merge and delete rows. Tag and time-travel versions, so every experiment is reproducible. | [Curation →](https://docs.lancedb.com/curation) |
+| **Train** | Stream shuffled, split batches straight into PyTorch with `StreamingDataset` and `Permutation`. | [Training →](https://docs.lancedb.com/training/data-loading) |
 
 ## Already have a Lance dataset?
 
@@ -80,10 +87,10 @@ tbl = db.open_table("frames")   # opens /data/frames.lance
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/src/assets/readme/lance-vs-lancedb-dark.svg">
-  <img alt="lancedb is the data platform: use it for the pipeline. pylance is the Lance format's own low-level library. Both read and write the same Lance files: /data/clips.lance is lancedb.connect('/data').open_table('clips')." src="docs/src/assets/readme/lance-vs-lancedb-light.svg" width="100%">
+  <img alt="lancedb is the multimodal lakehouse: use it for the pipeline. pylance is the Lance format's own low-level library. Both read and write the same Lance files: /data/clips.lance is lancedb.connect('/data').open_table('clips')." src="docs/src/assets/readme/lance-vs-lancedb-light.svg" width="100%">
 </picture>
 
-[Lance](https://lance.org) is the open, columnar file format. `lancedb` is the data platform built on it: use it to curate, transform, train on and search your data. `pylance` (`import lance`) is the format's own low-level library. Both read and write the same files.
+[Lance](https://lance.org) is the open, columnar file format. `lancedb` is the multimodal lakehouse built on it: use it to search, generate features, curate and train on your data. `pylance` (`import lance`) is the format's own low-level library. Both read and write the same files.
 
 ## Integrations
 

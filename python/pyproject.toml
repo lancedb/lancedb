@@ -12,7 +12,7 @@ dependencies = [
     "tqdm>=4.27.0",
     "lance-namespace>=0.13.0"
 ]
-description = "Multimodal AI data platform: curate, transform, train on and search data in one table, on the open Lance format"
+description = "The multimodal lakehouse for AI. Store, search, curate and train on multimodal data in the open Lance format"
 authors = [{ name = "LanceDB Devs", email = "dev@lancedb.com" }]
 license = { file = "LICENSE" }
 readme = "README.md"
@@ -29,6 +29,7 @@ keywords = [
     "vector-database",
     "feature-engineering",
     "pytorch",
+    "lakehouse",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
