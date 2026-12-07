@@ -111,6 +111,18 @@ export interface IvfPqOptions {
   maxIterations?: number;
 
   /**
+   * The clustering algorithm used to train the IVF centroids and PQ codebooks: "lloyd" or "emeans".
+   *
+   * "emeans" (mini-batch e-means) trains substantially faster than "lloyd" with comparable
+   * recall. It supports only the "l2" and "cosine" distance types and ignores
+   * `maxIterations`. IVF training uses it when more than 256 partitions are trained from a
+   * sample; PQ codebooks use it when trained from scratch on at least 16 rows per code.
+   *
+   * If unset, Lance's default ("lloyd") is used.
+   */
+  kmeansAlgorithm?: "lloyd" | "emeans";
+
+  /**
    * The number of vectors, per partition, to sample when training IVF kmeans.
    *
    * When an IVF PQ index is trained, we need to calculate partitions.  These are groups
@@ -199,6 +211,18 @@ export interface IvfRqOptions {
   maxIterations?: number;
 
   /**
+   * The clustering algorithm used to train the IVF centroids: "lloyd" or "emeans".
+   *
+   * "emeans" (mini-batch e-means) trains substantially faster than "lloyd" with comparable
+   * recall. It supports only the "l2" and "cosine" distance types and ignores
+   * `maxIterations`. IVF training uses it when more than 256 partitions are trained from a
+   * sample.
+   *
+   * If unset, Lance's default ("lloyd") is used.
+   */
+  kmeansAlgorithm?: "lloyd" | "emeans";
+
+  /**
    * The number of vectors, per partition, to sample when training IVF kmeans.
    *
    * When an IVF index is trained, we need to calculate partitions. These are groups
@@ -273,6 +297,18 @@ export interface IvfSqOptions {
    * The default value is 50.
    */
   maxIterations?: number;
+
+  /**
+   * The clustering algorithm used to train the IVF centroids: "lloyd" or "emeans".
+   *
+   * "emeans" (mini-batch e-means) trains substantially faster than "lloyd" with comparable
+   * recall. It supports only the "l2" and "cosine" distance types and ignores
+   * `maxIterations`. IVF training uses it when more than 256 partitions are trained from a
+   * sample.
+   *
+   * If unset, Lance's default ("lloyd") is used.
+   */
+  kmeansAlgorithm?: "lloyd" | "emeans";
 
   /**
    * The number of vectors, per partition, to sample when training IVF kmeans.
@@ -382,6 +418,18 @@ export interface HnswPqOptions {
    *
    */
   maxIterations?: number;
+
+  /**
+   * The clustering algorithm used to train the IVF centroids and PQ codebooks: "lloyd" or "emeans".
+   *
+   * "emeans" (mini-batch e-means) trains substantially faster than "lloyd" with comparable
+   * recall. It supports only the "l2" and "cosine" distance types and ignores
+   * `maxIterations`. IVF training uses it when more than 256 partitions are trained from a
+   * sample; PQ codebooks use it when trained from scratch on at least 16 rows per code.
+   *
+   * If unset, Lance's default ("lloyd") is used.
+   */
+  kmeansAlgorithm?: "lloyd" | "emeans";
 
   /**
    * The rate used to calculate the number of training vectors for kmeans.
@@ -498,6 +546,18 @@ export interface HnswSqOptions {
    *
    */
   maxIterations?: number;
+
+  /**
+   * The clustering algorithm used to train the IVF centroids: "lloyd" or "emeans".
+   *
+   * "emeans" (mini-batch e-means) trains substantially faster than "lloyd" with comparable
+   * recall. It supports only the "l2" and "cosine" distance types and ignores
+   * `maxIterations`. IVF training uses it when more than 256 partitions are trained from a
+   * sample.
+   *
+   * If unset, Lance's default ("lloyd") is used.
+   */
+  kmeansAlgorithm?: "lloyd" | "emeans";
 
   /**
    * The rate used to calculate the number of training vectors for kmeans.
@@ -628,6 +688,18 @@ export interface IvfFlatOptions {
    * The default value is 50.
    */
   maxIterations?: number;
+
+  /**
+   * The clustering algorithm used to train the IVF centroids: "lloyd" or "emeans".
+   *
+   * "emeans" (mini-batch e-means) trains substantially faster than "lloyd" with comparable
+   * recall. It supports only the "l2" and "cosine" distance types and ignores
+   * `maxIterations`. IVF training uses it when more than 256 partitions are trained from a
+   * sample.
+   *
+   * If unset, Lance's default ("lloyd") is used.
+   */
+  kmeansAlgorithm?: "lloyd" | "emeans";
 
   /**
    * The number of vectors, per partition, to sample when training IVF kmeans.
@@ -879,6 +951,7 @@ export class Index {
         options?.maxIterations,
         options?.sampleRate,
         options?.targetPartitionSize,
+        options?.kmeansAlgorithm,
       ),
     );
   }
@@ -908,6 +981,7 @@ export class Index {
         options?.maxIterations,
         options?.sampleRate,
         options?.targetPartitionSize,
+        options?.kmeansAlgorithm,
       ),
     );
   }
@@ -934,6 +1008,7 @@ export class Index {
         options?.maxIterations,
         options?.sampleRate,
         options?.targetPartitionSize,
+        options?.kmeansAlgorithm,
       ),
     );
   }
@@ -962,6 +1037,7 @@ export class Index {
         options?.maxIterations,
         options?.sampleRate,
         options?.targetPartitionSize,
+        options?.kmeansAlgorithm,
       ),
     );
   }
@@ -1226,6 +1302,7 @@ export class Index {
         options?.m,
         options?.efConstruction,
         options?.targetPartitionSize,
+        options?.kmeansAlgorithm,
       ),
     );
   }
@@ -1249,6 +1326,7 @@ export class Index {
         options?.m,
         options?.efConstruction,
         options?.targetPartitionSize,
+        options?.kmeansAlgorithm,
       ),
     );
   }

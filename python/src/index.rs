@@ -4,7 +4,7 @@
 use chrono::{DateTime, Utc};
 use lancedb::index::vector::{
     IvfFlatIndexBuilder, IvfHnswFlatIndexBuilder, IvfHnswPqIndexBuilder, IvfHnswSqIndexBuilder,
-    IvfPqIndexBuilder, IvfRqIndexBuilder, IvfSqIndexBuilder,
+    IvfPqIndexBuilder, IvfRqIndexBuilder, IvfSqIndexBuilder, KMeansAlgorithm,
 };
 use lancedb::index::{
     Index as LanceDbIndex, IndexType,
@@ -24,6 +24,12 @@ use pyo3::{
 };
 
 use crate::util::parse_distance_type;
+
+fn parse_kmeans_algorithm(kmeans_algorithm: &str) -> PyResult<KMeansAlgorithm> {
+    kmeans_algorithm
+        .parse()
+        .map_err(|err: lancedb::Error| PyValueError::new_err(err.to_string()))
+}
 
 pub fn class_name(ob: &'_ Bound<'_, PyAny>) -> PyResult<String> {
     let full_name = ob
@@ -217,6 +223,10 @@ pub fn extract_index_params(source: &Option<Bound<'_, PyAny>>) -> PyResult<Lance
                     ivf_flat_builder =
                         ivf_flat_builder.target_partition_size(target_partition_size);
                 }
+                if let Some(kmeans_algorithm) = params.kmeans_algorithm {
+                    ivf_flat_builder = ivf_flat_builder
+                        .kmeans_algorithm(parse_kmeans_algorithm(&kmeans_algorithm)?);
+                }
                 Ok(LanceDbIndex::IvfFlat(ivf_flat_builder))
             }
             "IvfPq" => {
@@ -236,6 +246,10 @@ pub fn extract_index_params(source: &Option<Bound<'_, PyAny>>) -> PyResult<Lance
                 if let Some(num_sub_vectors) = params.num_sub_vectors {
                     ivf_pq_builder = ivf_pq_builder.num_sub_vectors(num_sub_vectors);
                 }
+                if let Some(kmeans_algorithm) = params.kmeans_algorithm {
+                    ivf_pq_builder =
+                        ivf_pq_builder.kmeans_algorithm(parse_kmeans_algorithm(&kmeans_algorithm)?);
+                }
                 Ok(LanceDbIndex::IvfPq(ivf_pq_builder))
             }
             "IvfSq" => {
@@ -250,6 +264,10 @@ pub fn extract_index_params(source: &Option<Bound<'_, PyAny>>) -> PyResult<Lance
                 }
                 if let Some(target_partition_size) = params.target_partition_size {
                     ivf_sq_builder = ivf_sq_builder.target_partition_size(target_partition_size);
+                }
+                if let Some(kmeans_algorithm) = params.kmeans_algorithm {
+                    ivf_sq_builder =
+                        ivf_sq_builder.kmeans_algorithm(parse_kmeans_algorithm(&kmeans_algorithm)?);
                 }
                 Ok(LanceDbIndex::IvfSq(ivf_sq_builder))
             }
@@ -268,6 +286,10 @@ pub fn extract_index_params(source: &Option<Bound<'_, PyAny>>) -> PyResult<Lance
                 }
                 if let Some(target_partition_size) = params.target_partition_size {
                     ivf_rq_builder = ivf_rq_builder.target_partition_size(target_partition_size);
+                }
+                if let Some(kmeans_algorithm) = params.kmeans_algorithm {
+                    ivf_rq_builder =
+                        ivf_rq_builder.kmeans_algorithm(parse_kmeans_algorithm(&kmeans_algorithm)?);
                 }
                 Ok(LanceDbIndex::IvfRq(ivf_rq_builder))
             }
@@ -290,6 +312,10 @@ pub fn extract_index_params(source: &Option<Bound<'_, PyAny>>) -> PyResult<Lance
                 if let Some(num_sub_vectors) = params.num_sub_vectors {
                     hnsw_pq_builder = hnsw_pq_builder.num_sub_vectors(num_sub_vectors);
                 }
+                if let Some(kmeans_algorithm) = params.kmeans_algorithm {
+                    hnsw_pq_builder = hnsw_pq_builder
+                        .kmeans_algorithm(parse_kmeans_algorithm(&kmeans_algorithm)?);
+                }
                 Ok(LanceDbIndex::IvfHnswPq(hnsw_pq_builder))
             }
             "HnswSq" => {
@@ -306,6 +332,10 @@ pub fn extract_index_params(source: &Option<Bound<'_, PyAny>>) -> PyResult<Lance
                 }
                 if let Some(target_partition_size) = params.target_partition_size {
                     hnsw_sq_builder = hnsw_sq_builder.target_partition_size(target_partition_size);
+                }
+                if let Some(kmeans_algorithm) = params.kmeans_algorithm {
+                    hnsw_sq_builder = hnsw_sq_builder
+                        .kmeans_algorithm(parse_kmeans_algorithm(&kmeans_algorithm)?);
                 }
                 Ok(LanceDbIndex::IvfHnswSq(hnsw_sq_builder))
             }
@@ -324,6 +354,10 @@ pub fn extract_index_params(source: &Option<Bound<'_, PyAny>>) -> PyResult<Lance
                 if let Some(target_partition_size) = params.target_partition_size {
                     hnsw_flat_builder =
                         hnsw_flat_builder.target_partition_size(target_partition_size);
+                }
+                if let Some(kmeans_algorithm) = params.kmeans_algorithm {
+                    hnsw_flat_builder = hnsw_flat_builder
+                        .kmeans_algorithm(parse_kmeans_algorithm(&kmeans_algorithm)?);
                 }
                 Ok(LanceDbIndex::IvfHnswFlat(hnsw_flat_builder))
             }
@@ -387,6 +421,7 @@ struct IvfFlatParams {
     max_iterations: u32,
     sample_rate: u32,
     target_partition_size: Option<u32>,
+    kmeans_algorithm: Option<String>,
 }
 
 #[derive(FromPyObject)]
@@ -398,6 +433,7 @@ struct IvfPqParams {
     max_iterations: u32,
     sample_rate: u32,
     target_partition_size: Option<u32>,
+    kmeans_algorithm: Option<String>,
 }
 
 #[derive(FromPyObject)]
@@ -407,6 +443,7 @@ struct IvfSqParams {
     max_iterations: u32,
     sample_rate: u32,
     target_partition_size: Option<u32>,
+    kmeans_algorithm: Option<String>,
 }
 
 #[derive(FromPyObject)]
@@ -417,6 +454,7 @@ struct IvfRqParams {
     max_iterations: u32,
     sample_rate: u32,
     target_partition_size: Option<u32>,
+    kmeans_algorithm: Option<String>,
 }
 
 #[derive(FromPyObject)]
@@ -430,6 +468,7 @@ struct IvfHnswPqParams {
     m: u32,
     ef_construction: u32,
     target_partition_size: Option<u32>,
+    kmeans_algorithm: Option<String>,
 }
 
 #[derive(FromPyObject)]
@@ -441,6 +480,7 @@ struct IvfHnswSqParams {
     m: u32,
     ef_construction: u32,
     target_partition_size: Option<u32>,
+    kmeans_algorithm: Option<String>,
 }
 
 #[derive(FromPyObject)]
@@ -452,6 +492,7 @@ struct IvfHnswFlatParams {
     m: u32,
     ef_construction: u32,
     target_partition_size: Option<u32>,
+    kmeans_algorithm: Option<String>,
 }
 
 #[pyclass(module = "lancedb._lancedb", get_all)]
