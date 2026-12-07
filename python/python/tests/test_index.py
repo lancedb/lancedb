@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 from datetime import timedelta
-import dataclasses
 import random
 import struct
 from typing import get_args, get_type_hints
@@ -1024,17 +1023,21 @@ async def test_create_vector_index_kmeans_algorithm(
     assert indices[0].index_type == expected_index_type
 
 
-@pytest.mark.parametrize("config_cls", [HnswPq, HnswSq, IvfFlat, IvfSq, IvfPq, IvfRq])
-def test_kmeans_algorithm_keeps_accelerator_position(config_cls):
-    # Positional calls that set accelerator must keep binding it after
-    # kmeans_algorithm was added.
-    fields = [field.name for field in dataclasses.fields(config_cls)]
-    accelerator_position = fields.index("accelerator")
-    defaults = config_cls()
-    args = [getattr(defaults, name) for name in fields[:accelerator_position]]
-    config = config_cls(*args, "cuda")
-    assert config.accelerator == "cuda"
-    assert config.kmeans_algorithm is None
+@pytest.mark.parametrize(
+    "config",
+    [
+        HnswPq("l2", 64, 8, 8, 50, 256, 20, 300, None, "cuda"),
+        HnswSq("l2", 64, 50, 256, 20, 300, None, "cuda"),
+        IvfFlat("l2", 64, 50, 256, None, "cuda"),
+        IvfSq("l2", 64, 50, 256, None, "cuda"),
+        IvfPq("l2", 64, 8, 8, 50, 256, None, "cuda"),
+        IvfRq("l2", 64, 1, 50, 256, None, "cuda"),
+    ],
+)
+def test_kmeans_algorithm_keeps_accelerator_position(config):
+    # Positional calls written before kmeans_algorithm existed must still set
+    # accelerator.
+    assert (config.accelerator, config.kmeans_algorithm) == ("cuda", None)
 
 
 @pytest.mark.asyncio
