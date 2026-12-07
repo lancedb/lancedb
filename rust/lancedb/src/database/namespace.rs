@@ -652,7 +652,8 @@ impl Database for LanceNamespaceDatabase {
             .await?;
 
         for table in tables {
-            self.drop_table(&table, namespace_path).await?;
+            // Another caller may have dropped a listed table since the listing was read.
+            self.drop_table_if_exists(&table, namespace_path).await?;
         }
 
         Ok(())
@@ -2005,6 +2006,70 @@ mod tests {
             Err(other) => panic!("Expected TableAlreadyExists, got: {:?}", other),
             Ok(_) => panic!("Expected create_table to fail, but it succeeded"),
         }
+    }
+
+    /// Lists one more table than the namespace holds, as if another caller had dropped it
+    /// after the listing was read.
+    #[derive(Debug)]
+    struct ListsAVanishedTable {
+        inner: Arc<dyn LanceNamespace>,
+    }
+
+    #[async_trait]
+    impl LanceNamespace for ListsAVanishedTable {
+        fn namespace_id(&self) -> String {
+            self.inner.namespace_id()
+        }
+
+        async fn list_tables(
+            &self,
+            request: ListTablesRequest,
+        ) -> lance_core::Result<ListTablesResponse> {
+            let mut response = self.inner.list_tables(request).await?;
+            response.tables.push("vanished".into());
+            Ok(response)
+        }
+
+        async fn drop_table(
+            &self,
+            request: DropTableRequest,
+        ) -> lance_core::Result<lance_namespace::models::DropTableResponse> {
+            self.inner.drop_table(request).await
+        }
+    }
+
+    #[tokio::test]
+    async fn test_drop_all_tables_skips_a_table_dropped_since_listing() {
+        let tmp_dir = tempdir().unwrap();
+        let properties = HashMap::from([(
+            "root".to_string(),
+            tmp_dir.path().to_str().unwrap().to_string(),
+        )]);
+        let conn = connect_namespace("dir", properties)
+            .execute()
+            .await
+            .unwrap();
+        for name in ["a", "b"] {
+            conn.create_table(name, create_test_data())
+                .execute()
+                .await
+                .unwrap();
+        }
+        let db = LanceNamespaceDatabase::from_namespace_client(
+            Arc::new(ListsAVanishedTable {
+                inner: conn.database().namespace_client().await.unwrap(),
+            }),
+            "dir".into(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            None,
+            HashSet::new(),
+        );
+
+        db.drop_all_tables(&[]).await.unwrap();
+
+        assert!(conn.table_names().execute().await.unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -781,12 +781,12 @@ impl ListingDatabase {
             let full_path = self.base_path.clone().join(dir_name.clone());
 
             let dropped: Result<()> = async {
-                commit_handler.delete(&full_path).await?;
-
                 // Deleting a prefix that holds nothing succeeds on an object store, so
                 // without this a missing table would only be reported on local disk,
-                // where `remove_dir_all` already fails with `NotFound`. A caller that
-                // ignores missing tables has no use for the answer, so skips the listing.
+                // where `remove_dir_all` already fails with `NotFound`. It runs before
+                // anything is deleted, so a missing table, or a listing that fails, leaves
+                // the table as it was. A caller that ignores missing tables has no use for
+                // the answer, so skips the listing.
                 if !ignore_missing
                     && !self.object_store.has_direct_local_paths()
                     && futures::TryStreamExt::try_next(
@@ -800,6 +800,8 @@ impl ListingDatabase {
                         source: format!("no objects found under {full_path}").into(),
                     });
                 }
+
+                commit_handler.delete(&full_path).await?;
 
                 self.object_store
                     .remove_dir_all(full_path.clone())
@@ -1960,12 +1962,15 @@ mod tests {
 
         lists();
         conn.drop_table("checked", &[]).await.unwrap();
-        assert_eq!(lists(), 2);
+        let checked = lists();
         conn.drop_table("unchecked", &[])
             .ignore_missing(true)
             .await
             .unwrap();
-        assert_eq!(lists(), 1);
+        let unchecked = lists();
+        // Compared rather than counted: how many listings deleting the objects takes is up
+        // to the object store.
+        assert_eq!(unchecked + 1, checked, "{checked} vs {unchecked}");
         conn.drop_table("unchecked", &[])
             .ignore_missing(true)
             .await
