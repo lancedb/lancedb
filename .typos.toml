@@ -11,6 +11,10 @@ extend-ignore-re = [
     "permission nstallation",
 ]
 
+[default.extend-identifiers]
+# Plural of the ARM UDOT instruction in vendored lance-linalg documentation.
+UDOTs = "UDOTs"
+
 [default.extend-words]
 # Azure Kubernetes Service, mentioned in rust/lancedb/src/remote/oauth.rs.
 AKS = "AKS"
