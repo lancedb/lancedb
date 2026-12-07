@@ -1,6 +1,6 @@
 [package]
 name = "lance-linalg"
-version = "16.0.0-beta.10"
+version = "16.0.0-beta.11"
 publish = false
 edition = { workspace = true }
 license = { workspace = true }
@@ -13,6 +13,7 @@ categories = { workspace = true }
 [dependencies]
 argminmax = "0.7.1"
 arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
 arrow-schema = { workspace = true }
 half = { workspace = true }
 lance-arrow = { workspace = true }
@@ -22,7 +23,7 @@ rayon = "1.10"
 
 [dev-dependencies]
 approx = "0.5.1"
-arrow-buffer = { workspace = true }
+arrow-data = { workspace = true }
 criterion = { version = "0.8.2", features = ["async", "async_tokio", "html_reports"] }
 lance-testing = { workspace = true }
 proptest = "1.3.1"

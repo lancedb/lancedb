@@ -55,6 +55,7 @@ use crate::{
     table::AnyQuery,
 };
 
+pub mod fast_search;
 mod hybrid;
 mod metadata;
 #[doc(hidden)]

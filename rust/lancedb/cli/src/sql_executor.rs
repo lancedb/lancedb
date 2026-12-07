@@ -94,7 +94,13 @@ impl SqlQueryExecutor for SdkSqlExecutor {
             builder = builder.default_namespace_path(namespace.split('$'));
         }
         let query = builder.execute().await?;
-        let batches: Vec<RecordBatch> = query.reader().await?.try_collect().await?;
+        let reader = query.reader().await?;
+        let schema = reader.schema();
+        let mut batches: Vec<RecordBatch> = reader.try_collect().await?;
+        if batches.is_empty() {
+            // Flight can send a schema without sending any record batches.
+            batches.push(RecordBatch::new_empty(schema));
+        }
         Ok(batches.into())
     }
 

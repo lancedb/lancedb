@@ -18,7 +18,7 @@ import {
 import { PyRerankingCohereUsage } from '/snippets/provider_examples.mdx';
 
 import { PyHybridSearch, TsHybridSearchBody, TsHybridSearchTail } from '/snippets/search_examples.mdx';
-import { RsExampleBody as RsHybridSearchBody, RsExampleTail as RsHybridSearchTail } from '/snippets/search_hybrid_search.mdx';
+import { RsExampleBody, RsExampleTail } from '/snippets/search_hybrid_search.mdx';
 
 Reranking changes the order of records returned by an initial search. It can
 combine several ranked lists or use a model to score each candidate against
@@ -54,7 +54,7 @@ and removes it when finished.
 {TsHybridSearchBody + "\n" + TsHybridSearchTail}
 </CodeBlock>
 <CodeBlock filename="Rust" language="rust" icon="rust">
-{RsHybridSearchBody + "\n" + RsHybridSearchTail}
+{RsExampleBody + "\n" + RsExampleTail}
 </CodeBlock>
 </CodeGroup>
 

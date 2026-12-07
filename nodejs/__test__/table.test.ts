@@ -7268,3 +7268,159 @@ describe("Enterprise table overrides", () => {
     }
   });
 });
+
+describe("vector write-path checks", () => {
+  let tmpDir: tmp.DirResult;
+  beforeEach(() => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+  });
+  afterEach(() => {
+    tmpDir.removeCallback();
+  });
+
+  const expectFloat32BitsEqual = (
+    actual: ArrayLike<number>,
+    expected: number[],
+  ) => {
+    const a = Float32Array.from(actual);
+    const e = Float32Array.from(expected);
+    expect(a.length).toBe(e.length);
+    expect(new Uint32Array(a.buffer)).toEqual(new Uint32Array(e.buffer));
+  };
+
+  it("adds rows with a null vector on a nullable vector field and reads valid rows bit-identical", async () => {
+    const db = await connect(tmpDir.name);
+    const schema = new Schema([
+      new Field("id", new Int32(), false),
+      new Field(
+        "vector",
+        new FixedSizeList(4, new Field("item", new Float32(), true)),
+        true,
+      ),
+    ]);
+    const table = await db.createEmptyTable("nullable_vectors", schema);
+    const v1 = [1.5, -0, 1e-45, 3.4e38];
+    const v3 = [-2.25, 0.125, 42.5, 0];
+    await table.add([
+      { id: 1, vector: v1 },
+      { id: 2, vector: null },
+      { id: 3, vector: v3 },
+    ]);
+
+    expect(await table.countRows("vector IS NULL")).toBe(1);
+    const rows = (await table.query().toArray()).sort((a, b) => a.id - b.id);
+    expect(rows).toHaveLength(3);
+    expectFloat32BitsEqual(rows[0].vector, v1);
+    expect(rows[1].vector).toBeNull();
+    expectFloat32BitsEqual(rows[2].vector, v3);
+
+    table.close();
+    db.close();
+  });
+
+  it("adds a null-free 1536-d batch and reads rows back bit-identical", async () => {
+    const db = await connect(tmpDir.name);
+    const dim = 1536;
+    const schema = new Schema([
+      new Field("id", new Int32(), false),
+      new Field(
+        "vector",
+        new FixedSizeList(dim, new Field("item", new Float32(), true)),
+        true,
+      ),
+    ]);
+    const table = await db.createEmptyTable("wide_vectors", schema);
+    const batch = Array.from({ length: 16 }, (_, r) => ({
+      id: r,
+      vector: Array.from(
+        { length: dim },
+        (_, j) => Math.sin(r * 17 + j * 0.1) * 10,
+      ),
+    }));
+    await table.add(batch);
+
+    const rows = (await table.query().toArray()).sort((a, b) => a.id - b.id);
+    expect(rows).toHaveLength(batch.length);
+    for (let i = 0; i < batch.length; i++) {
+      expectFloat32BitsEqual(rows[i].vector, batch[i].vector);
+    }
+
+    table.close();
+    db.close();
+  });
+
+  it("rejects a Float32Array with intrinsic length 1 and own length 2 via Rust NaN validation", async () => {
+    const db = await connect(tmpDir.name);
+    const schema = new Schema([
+      new Field("id", new Int32(), false),
+      new Field(
+        "vector",
+        new FixedSizeList(2, new Field("item", new Float32(), true)),
+        true,
+      ),
+    ]);
+    const table = await db.createEmptyTable("short_typed", schema);
+    const shortRow = new Float32Array([1.5]);
+    Object.defineProperty(shortRow, "length", { value: 2 });
+
+    await expect(table.add([{ id: 1, vector: shortRow }])).rejects.toThrow(
+      /NaN or null/i,
+    );
+
+    table.close();
+    db.close();
+  });
+
+  it("stores dense null elements through createTable and mergeInsert", async () => {
+    const db = await connect(tmpDir.name);
+    const dim = 8;
+    const denseVec = [0.125, -0.5, 1.25, -2.5, -0, 3.75, -0.0625, 42.5];
+    const makeRows = (idOffset: number) => [
+      ...Array.from({ length: 64 }, (_, i) => ({
+        id: idOffset + i,
+        vector: new Array(dim).fill(null) as (number | null)[],
+      })),
+      { id: idOffset + 64, vector: denseVec },
+    ];
+
+    const verifyStored = async (table: Table, idOffset: number) => {
+      const arrowTbl = await table.query().toArrow();
+      const idCol = arrowTbl.getChild("id")!;
+      const vecCol = arrowTbl.getChild("vector")!;
+      const byId = new Map<number, number>();
+      for (let i = 0; i < arrowTbl.numRows; i++) {
+        byId.set(Number(idCol.get(i)), i);
+      }
+      for (let i = 0; i < 64; i++) {
+        const rowIdx = byId.get(idOffset + i)!;
+        const vec = vecCol.get(rowIdx)!;
+        expect(vec.length).toBe(dim);
+        for (let j = 0; j < dim; j++) {
+          expect(vec.get(j)).toBeNull();
+        }
+      }
+      const denseIdx = byId.get(idOffset + 64)!;
+      expectFloat32BitsEqual(vecCol.get(denseIdx)!, denseVec);
+    };
+
+    // 1. Embedded createTable (inferred vector column)
+    const created = await db.createTable("dense_null_create", makeRows(0));
+    expect(await created.countRows()).toBe(65);
+    await verifyStored(created, 0);
+
+    // 2. Embedded mergeInsert into an existing table
+    const merged = await db.createTable("dense_null_merge", [
+      { id: 0, vector: denseVec },
+    ]);
+    await merged
+      .mergeInsert("id")
+      .whenNotMatchedInsertAll()
+      .execute(makeRows(100));
+    expect(await merged.countRows()).toBe(66);
+    await verifyStored(merged, 100);
+
+    created.close();
+    merged.close();
+    db.close();
+  });
+});

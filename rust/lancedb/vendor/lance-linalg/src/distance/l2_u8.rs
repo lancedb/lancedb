@@ -13,7 +13,7 @@
 //!   1. scalar     — portable reference, also used for tails
 //!   2. avx2       — VPSADBW-style abs diff + VPMADDWD squaring, 32 elements/iter
 //!   3. avx512vnni — same approach with VPDPWSSD accumulation, 64 elements/iter
-//!   4. dotprod    — NEON byte abs diff and dot product, 16 elements/iter
+//!   4. dotprod    — NEON UABD abs diff + UDOT over four accumulators, 64 elements/iter
 //!
 //! ## Algorithm
 //!
@@ -187,16 +187,41 @@ mod arm {
     lance_core::target_kernel! {
         #[target_features("dotprod")]
         #[candidate(pub(super) L2_U8_DOTPROD: L2U8Kernel)]
+        /// NEON path: UABD for |a - b|, then UDOT squares and accumulates.
+        /// 64 elements/iter, then 16 elements/iter.
+        ///
+        /// Four independent accumulators keep consecutive UDOTs from waiting
+        /// on each other. Lanes wrap mod 2^32, matching the scalar kernel.
         pub(super) fn l2_u8_dotprod(a: &[u8], b: &[u8]) -> u32 {
             let len = a.len().min(b.len());
+            let (left, left_rest) = a[..len].as_chunks::<64>();
+            let (right, right_rest) = b[..len].as_chunks::<64>();
             let mut sum = vdupq_n_u32(0);
-            let (left, left_tail) = a[..len].as_chunks::<16>();
-            let (right, right_tail) = b[..len].as_chunks::<16>();
+            // Rows shorter than 64 elements skip folding the unused accumulators.
+            if !left.is_empty() {
+                let mut sums = [vdupq_n_u32(0); 4];
+                for (left, right) in left.iter().zip(right) {
+                    // SAFETY: Each chunk contains 64 bytes and NEON loads can be unaligned.
+                    let (x, y) =
+                        unsafe { (vld1q_u8_x4(left.as_ptr()), vld1q_u8_x4(right.as_ptr())) };
+                    let diff = vabdq_u8(x.0, y.0);
+                    sums[0] = vdotq_u32(sums[0], diff, diff);
+                    let diff = vabdq_u8(x.1, y.1);
+                    sums[1] = vdotq_u32(sums[1], diff, diff);
+                    let diff = vabdq_u8(x.2, y.2);
+                    sums[2] = vdotq_u32(sums[2], diff, diff);
+                    let diff = vabdq_u8(x.3, y.3);
+                    sums[3] = vdotq_u32(sums[3], diff, diff);
+                }
+                sum = vaddq_u32(vaddq_u32(sums[0], sums[1]), vaddq_u32(sums[2], sums[3]));
+            }
+
+            let (left, left_tail) = left_rest.as_chunks::<16>();
+            let (right, right_tail) = right_rest.as_chunks::<16>();
             for (left, right) in left.iter().zip(right) {
                 // SAFETY: Each chunk contains 16 bytes and NEON loads can be unaligned.
-                let diff = vabdq_u8(unsafe { vld1q_u8(left.as_ptr()) }, unsafe {
-                    vld1q_u8(right.as_ptr())
-                });
+                let (x, y) = unsafe { (vld1q_u8(left.as_ptr()), vld1q_u8(right.as_ptr())) };
+                let diff = vabdq_u8(x, y);
                 sum = vdotq_u32(sum, diff, diff);
             }
             vaddvq_u32(sum).wrapping_add(l2_u8_scalar(left_tail, right_tail))
@@ -300,6 +325,32 @@ mod tests {
             for (label, a, b) in pattern.pairs(len) {
                 assert_kernels_match_reference(&a, &b, label);
             }
+        }
+    }
+
+    /// Every length up to 1100 hits each mix of 64-wide, 32-wide, 16-wide and
+    /// scalar tail steps, for every kernel stride.
+    #[test]
+    fn test_l2_u8_kernels_match_reference_for_every_length() {
+        let zeros = vec![0; 1100];
+        let max = vec![u8::MAX; 1100];
+        for len in 0..=1100 {
+            let a = random(len, 2 * len as u32);
+            let b = random(len, 2 * len as u32 + 1);
+            assert_kernels_match_reference(&a, &b, "random");
+            assert_eq!(l2_u8_u64(&a, &b), l2_u8_scalar(&a, &b) as u64);
+            assert_kernels_match_reference(&max[..len], &zeros[..len], "max-0");
+            assert_kernels_match_reference(&zeros[..len], &max[..len], "0-max");
+        }
+    }
+
+    /// Guards against the tests above silently skipping the NEON kernel.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn selects_dotprod_kernel_when_supported() {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            assert!(arm::L2_U8_DOTPROD.kernel().is_some());
+            assert_eq!(L2_U8.selected().name(), arm::L2_U8_DOTPROD.name());
         }
     }
 

@@ -1117,6 +1117,16 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// How a Function result depends on the call inputs and execution context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FunctionResultStability {
+    /// A result may vary across calls with the same inputs and context.
+    PerCall,
+    /// The same inputs and execution context produce the same result.
+    InputAndContext,
+}
+
 /// Stable request envelope for remote immutable Function registration.
 ///
 /// Credential values deliberately have no field here. The only secret-shaped
@@ -1225,6 +1235,25 @@ impl FunctionRegistrationRequest {
     /// Nonempty environment build settings are rejected by this typed API.
     pub fn from_json(json: &str) -> Result<Self> {
         from_json(json)
+    }
+
+    /// Decode a language binding request and its optional stability declaration.
+    #[doc(hidden)]
+    pub fn from_json_with_result_stability(
+        json: &str,
+    ) -> Result<(Self, Option<FunctionResultStability>)> {
+        #[derive(Deserialize)]
+        struct AuthoredRequest {
+            #[serde(flatten)]
+            request: FunctionRegistrationRequest,
+            result_stability: Option<FunctionResultStability>,
+        }
+
+        let AuthoredRequest {
+            request,
+            result_stability,
+        } = from_json(json)?;
+        Ok((request, result_stability))
     }
 
     /// Encode the known client contract with bytewise-sorted JSON keys.

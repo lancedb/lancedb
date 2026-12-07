@@ -3266,6 +3266,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         let schema = schema_from_description(schema)?;
         let snapshot = self.with_branch(self.branch.clone());
         *snapshot.version.write().await = Some(version);
+        snapshot.reset_freshness(None, true);
         *snapshot.location.write().await = location;
         snapshot.schema_cache.seed(schema);
         Ok(Arc::new(snapshot))
@@ -3285,6 +3286,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         let schema = schema_from_description(schema)?;
         let snapshot = self.with_branch(self.branch.clone());
         *snapshot.version.write().await = Some(version);
+        snapshot.reset_freshness(None, true);
         *snapshot.location.write().await = location;
         snapshot.schema_cache.seed(schema);
         Ok(Arc::new(snapshot))
@@ -5476,13 +5478,20 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
     }
 
     async fn stats(&self) -> Result<TableStatistics> {
+        let read_snapshot = self.snapshot_read_state().await;
         let mut request = self
             .client
             .post(&format!("/v1/table/{}/stats/", self.identifier));
-        if let Some(branch) = &self.branch {
+        if let Some(version) = read_snapshot.version {
+            let mut body = serde_json::json!({ "version": version });
+            self.apply_branch_body(&mut body);
+            request = request.json(&body);
+        } else if let Some(branch) = &self.branch {
             request = request.json(&serde_json::json!({ "branch": branch }));
         }
-        let (request_id, response) = self.send(request, true).await?;
+        let (request_id, response) = self
+            .send_with_freshness(request, true, read_snapshot.freshness)
+            .await?;
         let response = self.check_table_response(&request_id, response).await?;
         let body = response.text().await.err_to_http(request_id.clone())?;
 
@@ -6744,22 +6753,21 @@ mod tests {
         }
     }
 
-    #[rstest]
-    #[case::string_view(DataType::Utf8View)]
-    #[case::binary_view(DataType::BinaryView)]
-    #[case::nested_view(DataType::Struct(vec![Field::new("value", DataType::Utf8View, true)].into()))]
     #[tokio::test]
-    async fn test_alter_columns_unsupported_type(#[case] data_type: DataType) {
+    async fn test_alter_columns_rejects_unserializable_type_before_request() {
         let table = Table::new_with_handler("my_table", |_| -> http::Response<String> {
             panic!("an unserializable alteration must not reach the server")
         });
+        let data_type = DataType::ListView(Arc::new(Field::new("item", DataType::Int32, true)));
         let err = table
             .alter_columns(&[ColumnAlteration::new("value".into()).cast_to(data_type)])
             .await
             .unwrap_err();
-        assert!(matches!(err, Error::InvalidInput { .. }), "got {err:?}");
-        assert!(err.to_string().contains("value"));
-        assert!(err.to_string().contains("Unsupported type"));
+        let Error::InvalidInput { message } = err else {
+            panic!("expected an invalid input error, got {err:?}");
+        };
+        assert!(message.contains("Cannot serialize data type for column 'value'"));
+        assert!(message.contains("Unsupported type"));
     }
 
     #[rstest]
@@ -6779,7 +6787,7 @@ mod tests {
                 let body = std::str::from_utf8(body).unwrap();
                 let value: serde_json::Value = serde_json::from_str(body).unwrap();
                 let alterations = value.get("alterations").unwrap().as_array().unwrap();
-                assert!(alterations.len() == 2);
+                assert_eq!(alterations.len(), 3);
 
                 let path = alterations[0]["path"].as_str().unwrap();
                 let data_type = alterations[0]["data_type"]["type"].as_str().unwrap();
@@ -6792,6 +6800,20 @@ mod tests {
                 assert_eq!(path, "x");
                 assert!(nullable);
                 assert_eq!(rename, "y");
+
+                assert_eq!(
+                    alterations[2],
+                    json!({
+                        "path": "payload",
+                        "data_type": {
+                            "type": "struct",
+                            "fields": [
+                                {"name": "text", "type": {"type": "string_view"}, "nullable": true},
+                                {"name": "bytes", "type": {"type": "binary_view"}, "nullable": true},
+                            ],
+                        },
+                    })
+                );
 
                 if old_server {
                     http::Response::builder()
@@ -6809,12 +6831,20 @@ mod tests {
             }
         });
 
+        let payload_type = DataType::Struct(
+            vec![
+                Field::new("text", DataType::Utf8View, true),
+                Field::new("bytes", DataType::BinaryView, true),
+            ]
+            .into(),
+        );
         let result = table
             .alter_columns(&[
                 ColumnAlteration::new("b.c".into()).cast_to(DataType::Int32),
                 ColumnAlteration::new("x".into())
                     .rename("y".into())
                     .set_nullable(true),
+                ColumnAlteration::new("payload".into()).cast_to(payload_type),
             ])
             .await
             .unwrap();
@@ -7309,6 +7339,137 @@ mod tests {
                     && message.contains("Enterprise tables")),
             "unexpected error: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_fast_search_extension_rest_scan() {
+        use crate::query::fast_search::FastSearchExt;
+
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = bodies.clone();
+        let table = Table::new_with_handler("my_table", move |request| {
+            assert_eq!(request.method(), "POST");
+            assert_eq!(request.url().path(), "/v1/table/my_table/query/");
+            seen.lock().unwrap().push(request_body_json(&request));
+            let batch = RecordBatch::try_from_iter([(
+                "id",
+                Arc::new(Int32Array::from(vec![1])) as arrow_array::ArrayRef,
+            )])
+            .unwrap();
+            http::Response::builder()
+                .status(200)
+                .header(CONTENT_TYPE, ARROW_FILE_CONTENT_TYPE)
+                .body(write_ipc_file(&batch))
+                .unwrap()
+        });
+
+        let query = table.query().limit(3);
+        let mut expected = Vec::new();
+        for (query, enabled) in [
+            (query.clone(), None),
+            (query.clone().fast_search(), Some(true)),
+            (query.clone().with_fast_search(true), Some(true)),
+            (query.clone().with_fast_search(false), Some(false)),
+            (
+                query.clone().fast_search().with_fast_search(false),
+                Some(false),
+            ),
+            (query.with_fast_search(false).fast_search(), Some(true)),
+        ] {
+            query
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let mut body = json!({"k": 3, "prefilter": true, "vector": [], "version": null});
+            if let Some(enabled) = enabled {
+                body["fast_search"] = json!(enabled);
+            }
+            expected.push(body);
+        }
+        assert_eq!(*bodies.lock().unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn test_fast_search_extension_rest_hybrid() {
+        use arrow_array::{Float32Array, UInt64Array};
+
+        use crate::query::fast_search::FastSearchExt;
+
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = bodies.clone();
+        let table = Table::new_with_handler("my_table", move |request| {
+            assert_eq!(request.method(), "POST");
+            assert_eq!(request.url().path(), "/v1/table/my_table/query/");
+            let body = request_body_json(&request);
+            let score_column = if body.get("full_text_query").is_some() {
+                "_score"
+            } else {
+                "_distance"
+            };
+            seen.lock().unwrap().push(body);
+            let batch = RecordBatch::try_from_iter([
+                (
+                    "id",
+                    Arc::new(StringArray::from(vec!["a"])) as arrow_array::ArrayRef,
+                ),
+                (
+                    "_rowid",
+                    Arc::new(UInt64Array::from(vec![1])) as arrow_array::ArrayRef,
+                ),
+                (
+                    score_column,
+                    Arc::new(Float32Array::from(vec![1.0])) as arrow_array::ArrayRef,
+                ),
+            ])
+            .unwrap();
+            http::Response::builder()
+                .status(200)
+                .header(CONTENT_TYPE, ARROW_FILE_CONTENT_TYPE)
+                .body(write_ipc_file(&batch))
+                .unwrap()
+        });
+
+        let query = table
+            .query()
+            .limit(3)
+            .with_fast_search(false)
+            .full_text_search(FullTextSearchQuery::new("puppy".to_string()))
+            .nearest_to(vec![1.0, 2.0])
+            .unwrap()
+            .bypass_vector_index();
+        for (query, enabled) in [
+            (query.clone(), false),
+            (query.clone().fast_search().with_fast_search(false), false),
+            (query.with_fast_search(true), true),
+        ] {
+            query
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let mut actual = std::mem::take(&mut *bodies.lock().unwrap());
+            actual.sort_by_key(|body| body.get("full_text_query").is_none());
+            assert_eq!(
+                actual,
+                [
+                    json!({
+                        "k": 3, "prefilter": true, "vector": [], "version": null,
+                        "fast_search": enabled, "with_row_id": true,
+                        "full_text_query": {"columns": [], "query": "puppy"},
+                    }),
+                    json!({
+                        "k": 3, "prefilter": true, "vector": [1.0, 2.0], "version": null,
+                        "fast_search": enabled, "with_row_id": true, "bypass_vector_index": true,
+                        "lower_bound": null, "upper_bound": null, "ef": null, "refine_factor": null,
+                    }),
+                ]
+            );
+        }
     }
 
     #[tokio::test]
@@ -21058,38 +21219,104 @@ mod tests {
         assert!(branch.index_stats("my_index").await.unwrap().is_some());
     }
 
+    #[rstest]
+    #[case(false, false, None)]
+    #[case(true, false, Some(serde_json::json!({"branch": "exp"})))]
+    #[case(false, true, Some(serde_json::json!({"version": 2})))]
+    #[case(true, true, Some(serde_json::json!({"branch": "exp", "version": 2})))]
     #[tokio::test]
-    async fn test_branch_stats_attaches_body_while_main_omits_it() {
+    async fn test_stats_sends_branch_and_checkout_version(
+        #[case] on_branch: bool,
+        #[case] pinned: bool,
+        #[case] expected_body: Option<serde_json::Value>,
+    ) {
         use lance::dataset::refs::Ref;
-        // stats has a bespoke conditional body: a main handle stays a bodyless
-        // POST, while a branch handle attaches {"branch": ...}.
         let stats_body = r#"{"total_bytes":1,"num_rows":3,"num_indices":0,"fragment_stats":{"num_fragments":1,"num_small_fragments":0,"lengths":{"min":3,"max":3,"mean":3,"p25":3,"p50":3,"p75":3,"p99":3}}}"#;
-        let table =
-            Table::new_with_handler("my_table", move |request| match request.url().path() {
+        let table = Table::new_with_handler_and_interval(
+            "my_table",
+            move |request| match request.url().path() {
                 "/v1/table/my_table/branches/create/" => http::Response::builder()
                     .status(200)
-                    .body(stats_body.to_string())
+                    .body("{}".to_string())
+                    .unwrap(),
+                "/v1/table/my_table/describe/" => http::Response::builder()
+                    .status(200)
+                    .body(r#"{"version":2,"schema":{"fields":[]}}"#.to_string())
                     .unwrap(),
                 "/v1/table/my_table/stats/" => {
-                    match request.body() {
-                        // main handle: byte-identical to the pre-branch wire format.
-                        None => {}
-                        // branch handle: branch travels in the body.
-                        Some(_) => assert_eq!(request_body_json(&request)["branch"], "exp"),
-                    }
+                    let body = request.body().map(|_| request_body_json(&request));
+                    assert_eq!(body, expected_body);
+                    assert_eq!(
+                        request.headers().contains_key(MIN_TIMESTAMP_HEADER),
+                        !pinned
+                    );
                     http::Response::builder()
                         .status(200)
                         .body(stats_body.to_string())
                         .unwrap()
                 }
                 path => panic!("unexpected request path: {path}"),
-            });
-        table.stats().await.unwrap();
-        let branch = table
-            .create_branch("exp", Ref::Version(None, None))
-            .await
-            .unwrap();
-        branch.stats().await.unwrap();
+            },
+            Some(Duration::from_secs(30)),
+        );
+        let table = if on_branch {
+            table
+                .create_branch("exp", Ref::Version(None, None))
+                .await
+                .unwrap()
+        } else {
+            table
+        };
+        // Exercise the transition back to an unpinned handle as well.
+        table.checkout(2).await.unwrap();
+        if !pinned {
+            table.checkout_latest().await.unwrap();
+        }
+        assert_eq!(table.stats().await.unwrap().num_rows, 3);
+    }
+
+    #[tokio::test]
+    async fn test_stats_on_snapshot_handles_omits_freshness_headers() {
+        let table = Table::new_with_handler_and_interval(
+            "my_table",
+            move |request| match request.url().path() {
+                "/v1/table/my_table/describe/" => http::Response::builder()
+                    .status(200)
+                    .body(r#"{"version":2,"schema":{"fields":[]}}"#.to_string())
+                    .unwrap(),
+                "/v1/table/my_table/stats/" => {
+                    assert_eq!(
+                        request_body_json(&request),
+                        serde_json::json!({"version": 2})
+                    );
+                    for header in [
+                        MIN_VERSION_HEADER,
+                        MIN_TIMESTAMP_HEADER,
+                        MIN_READ_VERSION_HEADER,
+                    ] {
+                        assert!(
+                            !request.headers().contains_key(&header),
+                            "unexpected {header}"
+                        );
+                    }
+                    http::Response::builder()
+                        .status(200)
+                        .header(VERSION_HEADER, "2")
+                        .body(r#"{"total_bytes":1,"num_rows":3,"num_indices":0,"fragment_stats":{"num_fragments":1,"num_small_fragments":0,"lengths":{"min":3,"max":3,"mean":3,"p25":3,"p50":3,"p75":3,"p99":3}}}"#.to_string())
+                        .unwrap()
+                }
+                path => panic!("unexpected request path: {path}"),
+            },
+            Some(Duration::from_secs(30)),
+        );
+        for snapshot in [
+            table.checkout_current().await.unwrap(),
+            table.query_snapshot().await.unwrap(),
+        ] {
+            for _ in 0..2 {
+                assert_eq!(snapshot.stats().await.unwrap().num_rows, 3);
+            }
+        }
     }
 
     // WAL-PK-FUSION: delete everything from here to the end of `mod tests`.

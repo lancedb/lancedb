@@ -108,6 +108,7 @@ from .functions import (
 from .merge import LanceMergeInsertBuilder
 from .pydantic import LanceModel, _model_value_to_arrow_compatible, model_to_dict
 from .query import (
+    _VECTOR_QUERY_TYPES,
     FullTextOperator,
     AnalyzePlanDistributedMetrics,
     AsyncFTSQuery,
@@ -2634,6 +2635,10 @@ class Table(ABC):
     def stats(self) -> TableStatistics:
         """
         Retrieve table and fragment statistics.
+
+        In LanceDB Enterprise, statistics for a checked-out version require
+        server support for versioned table statistics. Older servers return
+        statistics for the latest version of the selected branch.
         """
         raise NotImplementedError("stats is not supported for this table type")
 
@@ -3068,8 +3073,8 @@ class Table(ABC):
 
             - If "auto" then the query type is inferred from the query;
 
-                - If `query` is a list/np.ndarray then the query type is
-                "vector";
+                - If `query` is a list, tuple, NumPy array, or Arrow array, the
+                query type is "vector";
 
                 - If `query` is a PIL.Image.Image then either do vector search,
                 or raise an error if no corresponding embedding function is found.
@@ -8912,6 +8917,10 @@ class AsyncTable:
     async def stats(self) -> TableStatistics:
         """
         Retrieve table and fragment statistics.
+
+        In LanceDB Enterprise, statistics for a checked-out version require
+        server support for versioned table statistics. Older servers return
+        statistics for the latest version of the selected branch.
         """
         return await self._inner.stats()
 
@@ -9238,8 +9247,8 @@ class AsyncTable:
 
             - If "auto" then the query type is inferred from the query;
 
-                - If `query` is a list/np.ndarray then the query type is
-                "vector";
+                - If `query` is a list, tuple, NumPy array, or Arrow array, the
+                query type is "vector";
 
                 - If `query` is a PIL.Image.Image then either do vector search,
                 or raise an error if no corresponding embedding function is found.
@@ -9266,9 +9275,6 @@ class AsyncTable:
                 raise ValueError("operator requires a string full-text query")
         if query is None:
             return self.query()
-
-        def is_embedding(query):
-            return isinstance(query, (list, np.ndarray, pa.Array, pa.ChunkedArray))
 
         async def get_embedding_func(
             vector_column_name: Optional[str],
@@ -9327,44 +9333,32 @@ class AsyncTable:
             else:
                 return None
 
-        if query_type == "auto":
-            # Infer the query type.
-            if is_embedding(query):
-                vector_query = query
-                query_type = "vector"
-            elif isinstance(query, FullTextQuery):
+        if query_type == "auto" and isinstance(query, FullTextQuery):
+            query_type = "fts"
+        elif query_type == "auto" and isinstance(query, str):
+            vector_column_name, embedding_conf = await get_embedding_func(
+                vector_column_name, query_type, query
+            )
+            if embedding_conf is None:
                 query_type = "fts"
-            elif isinstance(query, str):
-                vector_column_name, embedding_conf = await get_embedding_func(
-                    vector_column_name, query_type, query
-                )
-                if embedding_conf is None:
-                    query_type = "fts"
-                else:
-                    indices = await self.list_indices()
-                    vector_query = await make_embedding(embedding_conf, query)
-                    if any(
-                        i.columns[0] == embedding_conf.source_column
-                        and i.index_type == "FTS"
-                        for i in indices
-                    ):
-                        query_type = "hybrid"
-                    else:
-                        query_type = "vector"
             else:
-                # it's an image or something else embeddable.
-                query_type = "vector"
-        elif query_type == "vector":
-            if is_embedding(query):
-                vector_query = query
-            else:
-                vector_column_name, embedding_conf = await get_embedding_func(
-                    vector_column_name, query_type, query
-                )
+                indices = await self.list_indices()
                 vector_query = await make_embedding(embedding_conf, query)
-        elif query_type == "hybrid":
-            if is_embedding(query):
-                raise ValueError("Hybrid search requires a text query")
+                if any(
+                    i.columns[0] == embedding_conf.source_column
+                    and i.index_type == "FTS"
+                    for i in indices
+                ):
+                    query_type = "hybrid"
+                else:
+                    query_type = "vector"
+        elif query_type in ("auto", "vector", "hybrid"):
+            if query_type == "auto":
+                query_type = "vector"
+            if isinstance(query, _VECTOR_QUERY_TYPES):
+                if query_type == "hybrid":
+                    raise ValueError("Hybrid search requires a text query")
+                vector_query = query
             else:
                 vector_column_name, embedding_conf = await get_embedding_func(
                     vector_column_name, query_type, query

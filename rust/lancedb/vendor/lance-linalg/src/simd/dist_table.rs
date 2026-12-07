@@ -38,6 +38,26 @@ lance_core::dispatch! {
     };
 }
 
+/// [`SumU16Fn`] widening into `u32`s for arbitrarily wide `code_len`.
+type SumU32Fn = unsafe fn(&[u8], &[u8], usize, &mut [MaybeUninit<u32>]);
+
+lance_core::dispatch! {
+    static SUM_U32: Dispatch<SumU32Fn> = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            &[SUM_U32_AVX512, SUM_U32_AVX2, SUM_U32_SCALAR]
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            &[SUM_U32_NEON, SUM_U32_SCALAR]
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            &[SUM_U32_SCALAR]
+        }
+    };
+}
+
 /// [`SumU16Fn`] for the high-accuracy table, which holds `64` bytes per code
 /// byte and sums into `u32`s.
 type SumHaccFn = unsafe fn(&[u8], &[u8], usize, &mut [MaybeUninit<u32>]);
@@ -46,9 +66,13 @@ lance_core::dispatch! {
     static SUM_HACC: Dispatch<SumHaccFn> = {
         #[cfg(target_arch = "x86_64")]
         {
-            &[SUM_HACC_AVX2, SUM_HACC_SCALAR]
+            &[SUM_HACC_AVX512, SUM_HACC_AVX2, SUM_HACC_SCALAR]
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        {
+            &[SUM_HACC_NEON, SUM_HACC_SCALAR]
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             &[SUM_HACC_SCALAR]
         }
@@ -193,7 +217,21 @@ lance_core::target_kernel! {
     ) {
         let n = dists.len();
         assert_row_major_bounds(n, code_len, codes, dist_table, BATCH_SIZE);
-        for i in (0..n).step_by(BATCH_SIZE) {
+        let mut i = 0;
+        while i + 2 * BATCH_SIZE <= n {
+            unsafe {
+                let (ret_a, ret_b) = sum_dist_table_chunk_pair_avx512(
+                    &codes[i * code_len..(i + BATCH_SIZE) * code_len],
+                    &codes[(i + BATCH_SIZE) * code_len..(i + 2 * BATCH_SIZE) * code_len],
+                    dist_table,
+                );
+                let out = dists.as_mut_ptr().add(i) as *mut __m512i;
+                _mm512_storeu_si512(out, ret_a);
+                _mm512_storeu_si512(out.add(1), ret_b);
+            }
+            i += 2 * BATCH_SIZE;
+        }
+        if i < n {
             // The bounds asserted above cover every load of the batch.
             unsafe {
                 sum_dist_table_32bytes_batch_avx512(
@@ -218,8 +256,28 @@ lance_core::target_kernel! {
     ) {
         let n = dists.len();
         assert_row_major_bounds(n, code_len, codes, dist_table, BATCH_SIZE);
-        for i in (0..n).step_by(BATCH_SIZE) {
-            // The bounds asserted above cover every load of the batch.
+        let mut i = 0;
+        while i + 2 * BATCH_SIZE <= n {
+            // The bounds asserted above cover every load and store of both batches.
+            unsafe {
+                let (sums_a, sums_b) = sum_dist_table_chunk_pair_neon(
+                    &codes[i * code_len..(i + BATCH_SIZE) * code_len],
+                    &codes[(i + BATCH_SIZE) * code_len..(i + 2 * BATCH_SIZE) * code_len],
+                    dist_table,
+                );
+                let out_a = dists.as_mut_ptr().add(i).cast::<u16>();
+                for (group, sum) in sums_a.into_iter().enumerate() {
+                    vst1q_u16(out_a.add(group * 8), sum);
+                }
+                let out_b = dists.as_mut_ptr().add(i + BATCH_SIZE).cast::<u16>();
+                for (group, sum) in sums_b.into_iter().enumerate() {
+                    vst1q_u16(out_b.add(group * 8), sum);
+                }
+            }
+            i += 2 * BATCH_SIZE;
+        }
+        if i < n {
+            // The bounds asserted above cover every load and store of the batch.
             unsafe {
                 sum_dist_table_32bytes_batch_neon(
                     &codes[i * code_len..(i + BATCH_SIZE) * code_len],
@@ -308,45 +366,351 @@ pub fn sum_4bit_dist_table_u32_uninit(
     dist_table: &[u8],
     dists: &mut [MaybeUninit<u32>],
 ) {
-    // The chunk kernels check only their own chunk, so the whole input is
-    // checked here for a clear panic.
-    assert_row_major_bounds(n, code_len, codes, dist_table, BATCH_SIZE);
-    let dists = &mut dists[..n];
+    SUM_U32
+        .get()
+        .call(codes, dist_table, code_len, &mut dists[..n]);
+}
 
-    if code_len == 0 {
-        dists.fill(MaybeUninit::new(0));
-        return;
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(SUM_U32_SCALAR: SumU32Fn)]
+    fn sum_u32_scalar(
+        codes: &[u8],
+        dist_table: &[u8],
+        code_len: usize,
+        dists: &mut [MaybeUninit<u32>],
+    ) {
+        let n = dists.len();
+        assert_row_major_bounds(n, code_len, codes, dist_table, BATCH_SIZE);
+        if code_len == 0 {
+            dists.fill(MaybeUninit::new(0));
+            return;
+        }
+        let sum_u16 = SUM_U16.get();
+        for i in (0..n).step_by(BATCH_SIZE) {
+            let batch_codes = &codes[i * code_len..(i + BATCH_SIZE) * code_len];
+            let mut sums = [0u32; BATCH_SIZE];
+            for chunk_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
+                let chunk_end = (chunk_start + SAFE_U16_CODE_LEN).min(code_len);
+                let bytes = chunk_start * BATCH_SIZE..chunk_end * BATCH_SIZE;
+                let mut chunk_dists = [MaybeUninit::<u16>::uninit(); BATCH_SIZE];
+                sum_u16.call(
+                    &batch_codes[bytes.clone()],
+                    &dist_table[bytes],
+                    chunk_end - chunk_start,
+                    &mut chunk_dists,
+                );
+                let chunk_dists = unsafe {
+                    std::slice::from_raw_parts(chunk_dists.as_ptr().cast::<u16>(), BATCH_SIZE)
+                };
+                sums.iter_mut()
+                    .zip(chunk_dists.iter())
+                    .for_each(|(sum, chunk_dist)| *sum += *chunk_dist as u32);
+            }
+            dists[i..i + BATCH_SIZE]
+                .iter_mut()
+                .zip(sums.iter())
+                .for_each(|(dist, sum)| {
+                    dist.write(*sum);
+                });
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+lance_core::target_kernel! {
+    #[target_features("avx2")]
+    #[candidate(SUM_U32_AVX2: SumU32Fn)]
+    fn sum_u32_avx2(
+        codes: &[u8],
+        dist_table: &[u8],
+        code_len: usize,
+        dists: &mut [MaybeUninit<u32>],
+    ) {
+        let n = dists.len();
+        assert_row_major_bounds(n, code_len, codes, dist_table, BATCH_SIZE);
+        if code_len == 0 {
+            dists.fill(MaybeUninit::new(0));
+            return;
+        }
+        for i in (0..n).step_by(BATCH_SIZE) {
+            let batch_codes = &codes[i * code_len..(i + BATCH_SIZE) * code_len];
+            let mut sum0 = _mm256_setzero_si256();
+            let mut sum1 = _mm256_setzero_si256();
+            let mut sum2 = _mm256_setzero_si256();
+            let mut sum3 = _mm256_setzero_si256();
+            for chunk_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
+                let chunk_end = (chunk_start + SAFE_U16_CODE_LEN).min(code_len);
+                let bytes = chunk_start * BATCH_SIZE..chunk_end * BATCH_SIZE;
+                let mut chunk_dists = [MaybeUninit::<u16>::uninit(); BATCH_SIZE];
+                unsafe {
+                    sum_dist_table_32bytes_batch_avx2(
+                        &batch_codes[bytes.clone()],
+                        &dist_table[bytes],
+                        &mut chunk_dists,
+                    );
+                    let ptr = chunk_dists.as_ptr() as *const __m128i;
+                    sum0 = _mm256_add_epi32(sum0, _mm256_cvtepu16_epi32(_mm_loadu_si128(ptr)));
+                    sum1 = _mm256_add_epi32(sum1, _mm256_cvtepu16_epi32(_mm_loadu_si128(ptr.add(1))));
+                    sum2 = _mm256_add_epi32(sum2, _mm256_cvtepu16_epi32(_mm_loadu_si128(ptr.add(2))));
+                    sum3 = _mm256_add_epi32(sum3, _mm256_cvtepu16_epi32(_mm_loadu_si128(ptr.add(3))));
+                }
+            }
+            unsafe {
+                let out = dists.as_mut_ptr().add(i) as *mut __m256i;
+                _mm256_storeu_si256(out, sum0);
+                _mm256_storeu_si256(out.add(1), sum1);
+                _mm256_storeu_si256(out.add(2), sum2);
+                _mm256_storeu_si256(out.add(3), sum3);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+#[inline]
+unsafe fn sum_dist_table_chunk_pair_avx512(
+    codes_a: &[u8],
+    codes_b: &[u8],
+    dist_table: &[u8],
+) -> (__m512i, __m512i) {
+    let low_mask = _mm512_set1_epi8(0x0f);
+    let mut a0 = _mm512_setzero_si512();
+    let mut a1 = _mm512_setzero_si512();
+    let mut a2 = _mm512_setzero_si512();
+    let mut a3 = _mm512_setzero_si512();
+    let mut b0 = _mm512_setzero_si512();
+    let mut b1 = _mm512_setzero_si512();
+    let mut b2 = _mm512_setzero_si512();
+    let mut b3 = _mm512_setzero_si512();
+
+    let len = codes_a.len();
+    let full64 = len & !63;
+    let mut i = 0;
+    while i < full64 {
+        let lut = _mm512_loadu_si512(dist_table.as_ptr().add(i) as *const __m512i);
+        let ca = _mm512_loadu_si512(codes_a.as_ptr().add(i) as *const __m512i);
+        let cb = _mm512_loadu_si512(codes_b.as_ptr().add(i) as *const __m512i);
+
+        let loa = _mm512_and_si512(ca, low_mask);
+        let hia = _mm512_and_si512(_mm512_srli_epi16::<4>(ca), low_mask);
+        let lob = _mm512_and_si512(cb, low_mask);
+        let hib = _mm512_and_si512(_mm512_srli_epi16::<4>(cb), low_mask);
+
+        let r_loa = _mm512_shuffle_epi8(lut, loa);
+        let r_hia = _mm512_shuffle_epi8(lut, hia);
+        let r_lob = _mm512_shuffle_epi8(lut, lob);
+        let r_hib = _mm512_shuffle_epi8(lut, hib);
+
+        a0 = _mm512_add_epi16(a0, r_loa);
+        a1 = _mm512_add_epi16(a1, _mm512_srli_epi16::<8>(r_loa));
+        a2 = _mm512_add_epi16(a2, r_hia);
+        a3 = _mm512_add_epi16(a3, _mm512_srli_epi16::<8>(r_hia));
+
+        b0 = _mm512_add_epi16(b0, r_lob);
+        b1 = _mm512_add_epi16(b1, _mm512_srli_epi16::<8>(r_lob));
+        b2 = _mm512_add_epi16(b2, r_hib);
+        b3 = _mm512_add_epi16(b3, _mm512_srli_epi16::<8>(r_hib));
+
+        i += 64;
+    }
+    if i < len {
+        let load_mask: __mmask64 = (1u64 << (len - i)) - 1;
+        let lut = _mm512_maskz_loadu_epi8(load_mask, dist_table.as_ptr().add(i) as *const i8);
+        let ca = _mm512_maskz_loadu_epi8(load_mask, codes_a.as_ptr().add(i) as *const i8);
+        let cb = _mm512_maskz_loadu_epi8(load_mask, codes_b.as_ptr().add(i) as *const i8);
+
+        let loa = _mm512_and_si512(ca, low_mask);
+        let hia = _mm512_and_si512(_mm512_srli_epi16::<4>(ca), low_mask);
+        let lob = _mm512_and_si512(cb, low_mask);
+        let hib = _mm512_and_si512(_mm512_srli_epi16::<4>(cb), low_mask);
+
+        let r_loa = _mm512_shuffle_epi8(lut, loa);
+        let r_hia = _mm512_shuffle_epi8(lut, hia);
+        let r_lob = _mm512_shuffle_epi8(lut, lob);
+        let r_hib = _mm512_shuffle_epi8(lut, hib);
+
+        a0 = _mm512_add_epi16(a0, r_loa);
+        a1 = _mm512_add_epi16(a1, _mm512_srli_epi16::<8>(r_loa));
+        a2 = _mm512_add_epi16(a2, r_hia);
+        a3 = _mm512_add_epi16(a3, _mm512_srli_epi16::<8>(r_hia));
+
+        b0 = _mm512_add_epi16(b0, r_lob);
+        b1 = _mm512_add_epi16(b1, _mm512_srli_epi16::<8>(r_lob));
+        b2 = _mm512_add_epi16(b2, r_hib);
+        b3 = _mm512_add_epi16(b3, _mm512_srli_epi16::<8>(r_hib));
     }
 
-    let sum_u16 = SUM_U16.get();
-    for i in (0..n).step_by(BATCH_SIZE) {
-        let batch_codes = &codes[i * code_len..(i + BATCH_SIZE) * code_len];
-        let mut sums = [0u32; BATCH_SIZE];
-        for chunk_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
-            let chunk_end = (chunk_start + SAFE_U16_CODE_LEN).min(code_len);
-            // Bytes are grouped by sub-vector, so one range slices both arrays.
-            let bytes = chunk_start * BATCH_SIZE..chunk_end * BATCH_SIZE;
-            let mut chunk_dists = [MaybeUninit::<u16>::uninit(); BATCH_SIZE];
-            sum_u16.call(
-                &batch_codes[bytes.clone()],
-                &dist_table[bytes],
-                chunk_end - chunk_start,
-                &mut chunk_dists,
-            );
-            // The dispatched kernel initialized every chunk output slot.
-            let chunk_dists = unsafe {
-                std::slice::from_raw_parts(chunk_dists.as_ptr().cast::<u16>(), BATCH_SIZE)
-            };
-            sums.iter_mut()
-                .zip(chunk_dists.iter())
-                .for_each(|(sum, chunk_dist)| *sum += *chunk_dist as u32);
+    let fold = |x0: __m512i, x1: __m512i, x2: __m512i, x3: __m512i| -> __m512i {
+        let x0 = _mm512_sub_epi16(x0, _mm512_slli_epi16::<8>(x1));
+        let x2 = _mm512_sub_epi16(x2, _mm512_slli_epi16::<8>(x3));
+        let r1 = _mm512_add_epi16(
+            _mm512_mask_blend_epi64(0xF0, x0, x1),
+            _mm512_shuffle_i64x2::<0x4E>(x0, x1),
+        );
+        let r2 = _mm512_add_epi16(
+            _mm512_mask_blend_epi64(0xF0, x2, x3),
+            _mm512_shuffle_i64x2::<0x4E>(x2, x3),
+        );
+        _mm512_add_epi16(
+            _mm512_shuffle_i64x2::<0x88>(r1, r2),
+            _mm512_shuffle_i64x2::<0xDD>(r1, r2),
+        )
+    };
+    (fold(a0, a1, a2, a3), fold(b0, b1, b2, b3))
+}
+
+#[cfg(target_arch = "x86_64")]
+lance_core::target_kernel! {
+    #[target_features("avx512f", "avx512bw")]
+    #[candidate(SUM_U32_AVX512: SumU32Fn)]
+    fn sum_u32_avx512(
+        codes: &[u8],
+        dist_table: &[u8],
+        code_len: usize,
+        dists: &mut [MaybeUninit<u32>],
+    ) {
+        let n = dists.len();
+        assert_row_major_bounds(n, code_len, codes, dist_table, BATCH_SIZE);
+        if code_len == 0 {
+            dists.fill(MaybeUninit::new(0));
+            return;
         }
-        dists[i..i + BATCH_SIZE]
-            .iter_mut()
-            .zip(sums.iter())
-            .for_each(|(dist, sum)| {
-                dist.write(*sum);
-            });
+        let mut i = 0;
+        while i + 2 * BATCH_SIZE <= n {
+            let batch_a = &codes[i * code_len..(i + BATCH_SIZE) * code_len];
+            let batch_b = &codes[(i + BATCH_SIZE) * code_len..(i + 2 * BATCH_SIZE) * code_len];
+            let mut sum_a_lo = _mm512_setzero_si512();
+            let mut sum_a_hi = _mm512_setzero_si512();
+            let mut sum_b_lo = _mm512_setzero_si512();
+            let mut sum_b_hi = _mm512_setzero_si512();
+            for chunk_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
+                let chunk_end = (chunk_start + SAFE_U16_CODE_LEN).min(code_len);
+                let bytes = chunk_start * BATCH_SIZE..chunk_end * BATCH_SIZE;
+                let (ret_a, ret_b) = unsafe {
+                    sum_dist_table_chunk_pair_avx512(
+                        &batch_a[bytes.clone()],
+                        &batch_b[bytes.clone()],
+                        &dist_table[bytes],
+                    )
+                };
+                sum_a_lo = _mm512_add_epi32(
+                    sum_a_lo,
+                    _mm512_cvtepu16_epi32(_mm512_castsi512_si256(ret_a)),
+                );
+                sum_a_hi = _mm512_add_epi32(
+                    sum_a_hi,
+                    _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64::<1>(ret_a)),
+                );
+                sum_b_lo = _mm512_add_epi32(
+                    sum_b_lo,
+                    _mm512_cvtepu16_epi32(_mm512_castsi512_si256(ret_b)),
+                );
+                sum_b_hi = _mm512_add_epi32(
+                    sum_b_hi,
+                    _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64::<1>(ret_b)),
+                );
+            }
+            unsafe {
+                let out = dists.as_mut_ptr().add(i) as *mut __m512i;
+                _mm512_storeu_si512(out, sum_a_lo);
+                _mm512_storeu_si512(out.add(1), sum_a_hi);
+                _mm512_storeu_si512(out.add(2), sum_b_lo);
+                _mm512_storeu_si512(out.add(3), sum_b_hi);
+            }
+            i += 2 * BATCH_SIZE;
+        }
+        if i < n {
+            let batch_codes = &codes[i * code_len..(i + BATCH_SIZE) * code_len];
+            let mut sum_lo = _mm512_setzero_si512();
+            let mut sum_hi = _mm512_setzero_si512();
+            for chunk_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
+                let chunk_end = (chunk_start + SAFE_U16_CODE_LEN).min(code_len);
+                let bytes = chunk_start * BATCH_SIZE..chunk_end * BATCH_SIZE;
+                let ret = unsafe {
+                    sum_dist_table_chunk_avx512(&batch_codes[bytes.clone()], &dist_table[bytes])
+                };
+                let lo = _mm512_cvtepu16_epi32(_mm512_castsi512_si256(ret));
+                let hi = _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64::<1>(ret));
+                sum_lo = _mm512_add_epi32(sum_lo, lo);
+                sum_hi = _mm512_add_epi32(sum_hi, hi);
+            }
+            unsafe {
+                let out = dists.as_mut_ptr().add(i) as *mut __m512i;
+                _mm512_storeu_si512(out, sum_lo);
+                _mm512_storeu_si512(out.add(1), sum_hi);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+lance_core::target_kernel! {
+    #[target_features("neon")]
+    #[candidate(SUM_U32_NEON: SumU32Fn)]
+    fn sum_u32_neon(
+        codes: &[u8],
+        dist_table: &[u8],
+        code_len: usize,
+        dists: &mut [MaybeUninit<u32>],
+    ) {
+        let n = dists.len();
+        assert_row_major_bounds(n, code_len, codes, dist_table, BATCH_SIZE);
+        if code_len == 0 {
+            dists.fill(MaybeUninit::new(0));
+            return;
+        }
+        let mut i = 0;
+        while i + 2 * BATCH_SIZE <= n {
+            let batch_a = &codes[i * code_len..(i + BATCH_SIZE) * code_len];
+            let batch_b = &codes[(i + BATCH_SIZE) * code_len..(i + 2 * BATCH_SIZE) * code_len];
+            for chunk_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
+                let chunk_end = (chunk_start + SAFE_U16_CODE_LEN).min(code_len);
+                let bytes = chunk_start * BATCH_SIZE..chunk_end * BATCH_SIZE;
+                // The bounds asserted above cover every load and store of both batches.
+                unsafe {
+                    let (chunk_a, chunk_b) = sum_dist_table_chunk_pair_neon(
+                        &batch_a[bytes.clone()],
+                        &batch_b[bytes.clone()],
+                        &dist_table[bytes],
+                    );
+                    if chunk_start == 0 {
+                        write_u16_chunk_as_u32_neon::<false>(chunk_a, &mut dists[i..i + BATCH_SIZE]);
+                        write_u16_chunk_as_u32_neon::<false>(
+                            chunk_b,
+                            &mut dists[i + BATCH_SIZE..i + 2 * BATCH_SIZE],
+                        );
+                    } else {
+                        write_u16_chunk_as_u32_neon::<true>(chunk_a, &mut dists[i..i + BATCH_SIZE]);
+                        write_u16_chunk_as_u32_neon::<true>(
+                            chunk_b,
+                            &mut dists[i + BATCH_SIZE..i + 2 * BATCH_SIZE],
+                        );
+                    }
+                }
+            }
+            i += 2 * BATCH_SIZE;
+        }
+        if i < n {
+            let batch_codes = &codes[i * code_len..(i + BATCH_SIZE) * code_len];
+            for chunk_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
+                let chunk_end = (chunk_start + SAFE_U16_CODE_LEN).min(code_len);
+                let bytes = chunk_start * BATCH_SIZE..chunk_end * BATCH_SIZE;
+                // The bounds asserted above cover every load and store of the batch.
+                unsafe {
+                    let chunk = sum_dist_table_chunk_neon(
+                        &batch_codes[bytes.clone()],
+                        &dist_table[bytes],
+                    );
+                    if chunk_start == 0 {
+                        write_u16_chunk_as_u32_neon::<false>(chunk, &mut dists[i..i + BATCH_SIZE]);
+                    } else {
+                        write_u16_chunk_as_u32_neon::<true>(chunk, &mut dists[i..i + BATCH_SIZE]);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -531,6 +895,126 @@ pub fn sum_4bit_dist_table_u16_scalar(
 
 #[cfg(target_arch = "x86_64")]
 lance_core::target_kernel! {
+    #[target_features("avx512f", "avx512bw")]
+    #[candidate(SUM_HACC_AVX512: SumHaccFn)]
+    fn sum_hacc_avx512(
+        codes: &[u8],
+        hacc_dist_table: &[u8],
+        code_len: usize,
+        dists: &mut [MaybeUninit<u32>],
+    ) {
+        let n = dists.len();
+        assert_row_major_bounds(n, code_len, codes, hacc_dist_table, 64);
+        if code_len == 0 {
+            dists.fill(MaybeUninit::new(0));
+            return;
+        }
+        let low_mask = _mm512_set1_epi8(0x0f);
+        for i in (0..n).step_by(BATCH_SIZE) {
+            let batch_codes = &codes[i * code_len..(i + BATCH_SIZE) * code_len];
+            let mut sum_lo = _mm512_setzero_si512();
+            let mut sum_hi = _mm512_setzero_si512();
+            for code_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
+                let code_end = (code_start + SAFE_U16_CODE_LEN).min(code_len);
+                let mut low_accu0 = _mm512_setzero_si512();
+                let mut low_accu1 = _mm512_setzero_si512();
+                let mut low_accu2 = _mm512_setzero_si512();
+                let mut low_accu3 = _mm512_setzero_si512();
+                let mut high_accu0 = _mm512_setzero_si512();
+                let mut high_accu1 = _mm512_setzero_si512();
+                let mut high_accu2 = _mm512_setzero_si512();
+                let mut high_accu3 = _mm512_setzero_si512();
+
+                let mut c_idx = code_start;
+                while c_idx + 2 <= code_end {
+                    unsafe {
+                        let c = _mm512_loadu_si512(batch_codes.as_ptr().add(c_idx * 32) as *const __m512i);
+                        let lo = _mm512_and_si512(c, low_mask);
+                        let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(c), low_mask);
+                        // Table for c_idx has [lo0(32B), hi0(32B)]; c_idx+1 has [lo1(32B), hi1(32B)].
+                        let t0 = _mm512_loadu_si512(hacc_dist_table.as_ptr().add(c_idx * 64) as *const __m512i);
+                        let t1 = _mm512_loadu_si512(hacc_dist_table.as_ptr().add((c_idx + 1) * 64) as *const __m512i);
+                        let lut_low = _mm512_inserti64x4::<1>(t0, _mm512_castsi512_si256(t1));
+                        let lut_high = _mm512_inserti64x4::<0>(t1, _mm512_extracti64x4_epi64::<1>(t0));
+
+                        let r_lo_low = _mm512_shuffle_epi8(lut_low, lo);
+                        let r_hi_low = _mm512_shuffle_epi8(lut_low, hi);
+                        low_accu0 = _mm512_add_epi16(low_accu0, r_lo_low);
+                        low_accu1 = _mm512_add_epi16(low_accu1, _mm512_srli_epi16::<8>(r_lo_low));
+                        low_accu2 = _mm512_add_epi16(low_accu2, r_hi_low);
+                        low_accu3 = _mm512_add_epi16(low_accu3, _mm512_srli_epi16::<8>(r_hi_low));
+
+                        let r_lo_high = _mm512_shuffle_epi8(lut_high, lo);
+                        let r_hi_high = _mm512_shuffle_epi8(lut_high, hi);
+                        high_accu0 = _mm512_add_epi16(high_accu0, r_lo_high);
+                        high_accu1 = _mm512_add_epi16(high_accu1, _mm512_srli_epi16::<8>(r_lo_high));
+                        high_accu2 = _mm512_add_epi16(high_accu2, r_hi_high);
+                        high_accu3 = _mm512_add_epi16(high_accu3, _mm512_srli_epi16::<8>(r_hi_high));
+                    }
+                    c_idx += 2;
+                }
+                if c_idx < code_end {
+                    unsafe {
+                        let mask32: __mmask64 = 0x0000_0000_FFFF_FFFF;
+                        let c = _mm512_maskz_loadu_epi8(mask32, batch_codes.as_ptr().add(c_idx * 32) as *const i8);
+                        let lo = _mm512_and_si512(c, low_mask);
+                        let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(c), low_mask);
+                        let lut_low = _mm512_maskz_loadu_epi8(mask32, hacc_dist_table.as_ptr().add(c_idx * 64) as *const i8);
+                        let lut_high = _mm512_maskz_loadu_epi8(mask32, hacc_dist_table.as_ptr().add(c_idx * 64 + 32) as *const i8);
+
+                        let r_lo_low = _mm512_shuffle_epi8(lut_low, lo);
+                        let r_hi_low = _mm512_shuffle_epi8(lut_low, hi);
+                        low_accu0 = _mm512_add_epi16(low_accu0, r_lo_low);
+                        low_accu1 = _mm512_add_epi16(low_accu1, _mm512_srli_epi16::<8>(r_lo_low));
+                        low_accu2 = _mm512_add_epi16(low_accu2, r_hi_low);
+                        low_accu3 = _mm512_add_epi16(low_accu3, _mm512_srli_epi16::<8>(r_hi_low));
+
+                        let r_lo_high = _mm512_shuffle_epi8(lut_high, lo);
+                        let r_hi_high = _mm512_shuffle_epi8(lut_high, hi);
+                        high_accu0 = _mm512_add_epi16(high_accu0, r_lo_high);
+                        high_accu1 = _mm512_add_epi16(high_accu1, _mm512_srli_epi16::<8>(r_lo_high));
+                        high_accu2 = _mm512_add_epi16(high_accu2, r_hi_high);
+                        high_accu3 = _mm512_add_epi16(high_accu3, _mm512_srli_epi16::<8>(r_hi_high));
+                    }
+                }
+
+                let fold = |a0: __m512i, a1: __m512i, a2: __m512i, a3: __m512i| -> __m512i {
+                    let a0 = _mm512_sub_epi16(a0, _mm512_slli_epi16::<8>(a1));
+                    let a2 = _mm512_sub_epi16(a2, _mm512_slli_epi16::<8>(a3));
+                    let r1 = _mm512_add_epi16(
+                        _mm512_mask_blend_epi64(0xF0, a0, a1),
+                        _mm512_shuffle_i64x2::<0x4E>(a0, a1),
+                    );
+                    let r2 = _mm512_add_epi16(
+                        _mm512_mask_blend_epi64(0xF0, a2, a3),
+                        _mm512_shuffle_i64x2::<0x4E>(a2, a3),
+                    );
+                    _mm512_add_epi16(
+                        _mm512_shuffle_i64x2::<0x88>(r1, r2),
+                        _mm512_shuffle_i64x2::<0xDD>(r1, r2),
+                    )
+                };
+                let low_u16 = fold(low_accu0, low_accu1, low_accu2, low_accu3);
+                let high_u16 = fold(high_accu0, high_accu1, high_accu2, high_accu3);
+
+                let low_lo = _mm512_cvtepu16_epi32(_mm512_castsi512_si256(low_u16));
+                let low_hi = _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64::<1>(low_u16));
+                let high_lo = _mm512_slli_epi32::<8>(_mm512_cvtepu16_epi32(_mm512_castsi512_si256(high_u16)));
+                let high_hi = _mm512_slli_epi32::<8>(_mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64::<1>(high_u16)));
+                sum_lo = _mm512_add_epi32(sum_lo, _mm512_add_epi32(low_lo, high_lo));
+                sum_hi = _mm512_add_epi32(sum_hi, _mm512_add_epi32(low_hi, high_hi));
+            }
+            unsafe {
+                let out = dists.as_mut_ptr().add(i) as *mut __m512i;
+                _mm512_storeu_si512(out, sum_lo);
+                _mm512_storeu_si512(out.add(1), sum_hi);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+lance_core::target_kernel! {
     #[target_features("avx2")]
     #[candidate(SUM_HACC_AVX2: SumHaccFn)]
     fn sum_hacc_avx2(
@@ -678,6 +1162,79 @@ unsafe fn sum_hacc_dist_table_32bytes_batch_avx2(
     _mm256_storeu_si256(dists.as_mut_ptr().add(24) as *mut __m256i, res3);
 }
 
+#[cfg(target_arch = "aarch64")]
+lance_core::target_kernel! {
+    #[target_features("neon")]
+    #[candidate(SUM_HACC_NEON: SumHaccFn)]
+    fn sum_hacc_neon(
+        codes: &[u8],
+        hacc_dist_table: &[u8],
+        code_len: usize,
+        dists: &mut [MaybeUninit<u32>],
+    ) {
+        let n = dists.len();
+        assert_row_major_bounds(n, code_len, codes, hacc_dist_table, 64);
+        if code_len == 0 {
+            dists.fill(MaybeUninit::new(0));
+            return;
+        }
+        let mut i = 0;
+        while i + 2 * BATCH_SIZE <= n {
+            let batch_a = &codes[i * code_len..(i + BATCH_SIZE) * code_len];
+            let batch_b = &codes[(i + BATCH_SIZE) * code_len..(i + 2 * BATCH_SIZE) * code_len];
+            for chunk_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
+                let chunk_end = (chunk_start + SAFE_U16_CODE_LEN).min(code_len);
+                let code_range = chunk_start * BATCH_SIZE..chunk_end * BATCH_SIZE;
+                let table_range = chunk_start * 64..chunk_end * 64;
+                // The bounds asserted above cover every load and store of both batches.
+                unsafe {
+                    let ((low_a, high_a), (low_b, high_b)) = sum_hacc_chunk_pair_neon(
+                        &batch_a[code_range.clone()],
+                        &batch_b[code_range],
+                        &hacc_dist_table[table_range],
+                    );
+                    if chunk_start == 0 {
+                        write_hacc_chunk_neon::<false>(low_a, high_a, &mut dists[i..i + BATCH_SIZE]);
+                        write_hacc_chunk_neon::<false>(
+                            low_b,
+                            high_b,
+                            &mut dists[i + BATCH_SIZE..i + 2 * BATCH_SIZE],
+                        );
+                    } else {
+                        write_hacc_chunk_neon::<true>(low_a, high_a, &mut dists[i..i + BATCH_SIZE]);
+                        write_hacc_chunk_neon::<true>(
+                            low_b,
+                            high_b,
+                            &mut dists[i + BATCH_SIZE..i + 2 * BATCH_SIZE],
+                        );
+                    }
+                }
+            }
+            i += 2 * BATCH_SIZE;
+        }
+        if i < n {
+            let batch_codes = &codes[i * code_len..(i + BATCH_SIZE) * code_len];
+            for chunk_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
+                let chunk_end = (chunk_start + SAFE_U16_CODE_LEN).min(code_len);
+                let code_range = chunk_start * BATCH_SIZE..chunk_end * BATCH_SIZE;
+                let table_range = chunk_start * 64..chunk_end * 64;
+                // The bounds asserted above cover every load and store of the batch.
+                unsafe {
+                    let (low, high) = sum_hacc_chunk_neon(
+                        &batch_codes[code_range],
+                        &hacc_dist_table[table_range],
+                    );
+                    if chunk_start == 0 {
+                        write_hacc_chunk_neon::<false>(low, high, &mut dists[i..i + BATCH_SIZE]);
+                    } else {
+                        write_hacc_chunk_neon::<true>(low, high, &mut dists[i..i + BATCH_SIZE]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// # Safety
 ///
 /// The host must support `avx2`. `codes.len()` must be a multiple of 32,
@@ -766,44 +1323,70 @@ unsafe fn sum_dist_table_32bytes_batch_avx2(
 /// # Safety
 ///
 /// The host must support `avx512f` and `avx512bw`. `codes.len()` must be a
-/// multiple of 32, `dist_table.len() >= codes.len()` and `dists.len() >= 32`.
+/// multiple of 32 and `dist_table.len() >= codes.len()`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw")]
 #[inline]
-unsafe fn sum_dist_table_32bytes_batch_avx512(
-    codes: &[u8],
-    dist_table: &[u8],
-    dists: &mut [MaybeUninit<u16>],
-) {
+unsafe fn sum_dist_table_chunk_avx512(codes: &[u8], dist_table: &[u8]) -> __m512i {
     let low_mask = _mm512_set1_epi8(0x0f);
     let mut accu0 = _mm512_setzero_si512();
     let mut accu1 = _mm512_setzero_si512();
     let mut accu2 = _mm512_setzero_si512();
     let mut accu3 = _mm512_setzero_si512();
 
-    for i in (0..codes.len()).step_by(64) {
-        let remaining = codes.len() - i;
-        let (c, lut_vec) = if remaining >= 64 {
-            (
-                _mm512_loadu_si512(codes.as_ptr().add(i) as *const __m512i),
-                _mm512_loadu_si512(dist_table.as_ptr().add(i) as *const __m512i),
-            )
-        } else {
-            // Only an odd `code_len` reaches here, leaving exactly 32 bytes,
-            // so the shift cannot overflow.
-            let load_mask: __mmask64 = (1 << remaining) - 1;
-            (
-                _mm512_maskz_loadu_epi8(load_mask, codes.as_ptr().add(i) as *const i8),
-                _mm512_maskz_loadu_epi8(load_mask, dist_table.as_ptr().add(i) as *const i8),
-            )
-        };
+    let len = codes.len();
+    let full128 = len & !127;
+    let mut i = 0;
+    while i < full128 {
+        let c0 = _mm512_loadu_si512(codes.as_ptr().add(i) as *const __m512i);
+        let lut0 = _mm512_loadu_si512(dist_table.as_ptr().add(i) as *const __m512i);
+        let c1 = _mm512_loadu_si512(codes.as_ptr().add(i + 64) as *const __m512i);
+        let lut1 = _mm512_loadu_si512(dist_table.as_ptr().add(i + 64) as *const __m512i);
 
+        let lo0 = _mm512_and_si512(c0, low_mask);
+        let hi0 = _mm512_and_si512(_mm512_srli_epi16::<4>(c0), low_mask);
+        let lo1 = _mm512_and_si512(c1, low_mask);
+        let hi1 = _mm512_and_si512(_mm512_srli_epi16::<4>(c1), low_mask);
+
+        let res_lo0 = _mm512_shuffle_epi8(lut0, lo0);
+        let res_hi0 = _mm512_shuffle_epi8(lut0, hi0);
+        let res_lo1 = _mm512_shuffle_epi8(lut1, lo1);
+        let res_hi1 = _mm512_shuffle_epi8(lut1, hi1);
+
+        accu0 = _mm512_add_epi16(accu0, res_lo0);
+        accu1 = _mm512_add_epi16(accu1, _mm512_srli_epi16::<8>(res_lo0));
+        accu2 = _mm512_add_epi16(accu2, res_hi0);
+        accu3 = _mm512_add_epi16(accu3, _mm512_srli_epi16::<8>(res_hi0));
+
+        accu0 = _mm512_add_epi16(accu0, res_lo1);
+        accu1 = _mm512_add_epi16(accu1, _mm512_srli_epi16::<8>(res_lo1));
+        accu2 = _mm512_add_epi16(accu2, res_hi1);
+        accu3 = _mm512_add_epi16(accu3, _mm512_srli_epi16::<8>(res_hi1));
+
+        i += 128;
+    }
+    if i + 64 <= len {
+        let c = _mm512_loadu_si512(codes.as_ptr().add(i) as *const __m512i);
+        let lut_vec = _mm512_loadu_si512(dist_table.as_ptr().add(i) as *const __m512i);
         let lo = _mm512_and_si512(c, low_mask);
         let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(c), low_mask);
-
         let res_lo = _mm512_shuffle_epi8(lut_vec, lo);
         let res_hi = _mm512_shuffle_epi8(lut_vec, hi);
-
+        accu0 = _mm512_add_epi16(accu0, res_lo);
+        accu1 = _mm512_add_epi16(accu1, _mm512_srli_epi16::<8>(res_lo));
+        accu2 = _mm512_add_epi16(accu2, res_hi);
+        accu3 = _mm512_add_epi16(accu3, _mm512_srli_epi16::<8>(res_hi));
+        i += 64;
+    }
+    if i < len {
+        // Only an odd `code_len` reaches here, leaving 32 bytes.
+        let load_mask: __mmask64 = (1u64 << (len - i)) - 1;
+        let c = _mm512_maskz_loadu_epi8(load_mask, codes.as_ptr().add(i) as *const i8);
+        let lut_vec = _mm512_maskz_loadu_epi8(load_mask, dist_table.as_ptr().add(i) as *const i8);
+        let lo = _mm512_and_si512(c, low_mask);
+        let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(c), low_mask);
+        let res_lo = _mm512_shuffle_epi8(lut_vec, lo);
+        let res_hi = _mm512_shuffle_epi8(lut_vec, hi);
         accu0 = _mm512_add_epi16(accu0, res_lo);
         accu1 = _mm512_add_epi16(accu1, _mm512_srli_epi16::<8>(res_lo));
         accu2 = _mm512_add_epi16(accu2, res_hi);
@@ -825,86 +1408,483 @@ unsafe fn sum_dist_table_32bytes_batch_avx512(
         _mm512_mask_blend_epi64(0xF0, accu2, accu3),
         _mm512_shuffle_i64x2::<0x4E>(accu2, accu3),
     );
-    let ret = _mm512_add_epi16(
+    _mm512_add_epi16(
         _mm512_shuffle_i64x2::<0x88>(ret1, ret2),
         _mm512_shuffle_i64x2::<0xDD>(ret1, ret2),
-    );
+    )
+}
+
+/// # Safety
+///
+/// The host must support `avx512f` and `avx512bw`. `codes.len()` must be a
+/// multiple of 32, `dist_table.len() >= codes.len()` and `dists.len() >= 32`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+#[inline]
+unsafe fn sum_dist_table_32bytes_batch_avx512(
+    codes: &[u8],
+    dist_table: &[u8],
+    dists: &mut [MaybeUninit<u16>],
+) {
+    let ret = sum_dist_table_chunk_avx512(codes, dist_table);
     _mm512_storeu_si512(dists.as_mut_ptr() as *mut __m512i, ret);
 }
 
+/// Sums one 32-vector batch of 4-bit codes into four `uint16x8_t` vectors in
+/// natural vector order (`[0..8, 8..16, 16..24, 24..32]`).
+///
+/// Within each 32-byte block, bytes `0..16` and `16..32` share `PERM0`, so
+/// widening paired lookup results (`vaddl_u8` / `vaddl_high_u8`) accumulates
+/// directly into four `u16` vectors without odd-byte bleed, and `vuzp1q_u16` /
+/// `vuzp2q_u16` undoes `PERM0` once after the loop.
+///
+/// # Safety
+///
+/// `codes.len()` must be a multiple of `BATCH_SIZE` (`32`) and
+/// `dist_table.len() >= codes.len()`.
 #[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn sum_dist_table_chunk_neon(codes: &[u8], dist_table: &[u8]) -> [uint16x8_t; 4] {
+    let low_mask = vdupq_n_u8(0x0f);
+    let mut low_first = vdupq_n_u16(0);
+    let mut low_second = vdupq_n_u16(0);
+    let mut high_first = vdupq_n_u16(0);
+    let mut high_second = vdupq_n_u16(0);
+
+    let codes_ptr = codes.as_ptr();
+    let table_ptr = dist_table.as_ptr();
+    for i in (0..codes.len()).step_by(BATCH_SIZE) {
+        let left_codes = vld1q_u8(codes_ptr.add(i));
+        let right_codes = vld1q_u8(codes_ptr.add(i + 16));
+        let left_table = vld1q_u8(table_ptr.add(i));
+        let right_table = vld1q_u8(table_ptr.add(i + 16));
+
+        let left_low = vqtbl1q_u8(left_table, vandq_u8(left_codes, low_mask));
+        let right_low = vqtbl1q_u8(right_table, vandq_u8(right_codes, low_mask));
+        low_first = vaddq_u16(
+            low_first,
+            vaddl_u8(vget_low_u8(left_low), vget_low_u8(right_low)),
+        );
+        low_second = vaddq_u16(low_second, vaddl_high_u8(left_low, right_low));
+
+        let left_high = vqtbl1q_u8(left_table, vshrq_n_u8::<4>(left_codes));
+        let right_high = vqtbl1q_u8(right_table, vshrq_n_u8::<4>(right_codes));
+        high_first = vaddq_u16(
+            high_first,
+            vaddl_u8(vget_low_u8(left_high), vget_low_u8(right_high)),
+        );
+        high_second = vaddq_u16(high_second, vaddl_high_u8(left_high, right_high));
+    }
+
+    [
+        vuzp1q_u16(low_first, low_second),
+        vuzp2q_u16(low_first, low_second),
+        vuzp1q_u16(high_first, high_second),
+        vuzp2q_u16(high_first, high_second),
+    ]
+}
+
+/// As [`sum_dist_table_chunk_neon`], processing two 32-vector batches together
+/// so each 32-byte LUT block is loaded once per 64 vectors.
+///
+/// # Safety
+///
+/// `codes_a.len() == codes_b.len()`, must be a multiple of `BATCH_SIZE` (`32`),
+/// and `dist_table.len() >= codes_a.len()`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn sum_dist_table_chunk_pair_neon(
+    codes_a: &[u8],
+    codes_b: &[u8],
+    dist_table: &[u8],
+) -> ([uint16x8_t; 4], [uint16x8_t; 4]) {
+    let low_mask = vdupq_n_u8(0x0f);
+    let mut a_low_first = vdupq_n_u16(0);
+    let mut a_low_second = vdupq_n_u16(0);
+    let mut a_high_first = vdupq_n_u16(0);
+    let mut a_high_second = vdupq_n_u16(0);
+    let mut b_low_first = vdupq_n_u16(0);
+    let mut b_low_second = vdupq_n_u16(0);
+    let mut b_high_first = vdupq_n_u16(0);
+    let mut b_high_second = vdupq_n_u16(0);
+
+    let a_ptr = codes_a.as_ptr();
+    let b_ptr = codes_b.as_ptr();
+    let table_ptr = dist_table.as_ptr();
+    for i in (0..codes_a.len()).step_by(BATCH_SIZE) {
+        let left_table = vld1q_u8(table_ptr.add(i));
+        let right_table = vld1q_u8(table_ptr.add(i + 16));
+
+        let a_left = vld1q_u8(a_ptr.add(i));
+        let a_right = vld1q_u8(a_ptr.add(i + 16));
+        let a_ll = vqtbl1q_u8(left_table, vandq_u8(a_left, low_mask));
+        let a_rl = vqtbl1q_u8(right_table, vandq_u8(a_right, low_mask));
+        a_low_first = vaddq_u16(a_low_first, vaddl_u8(vget_low_u8(a_ll), vget_low_u8(a_rl)));
+        a_low_second = vaddq_u16(a_low_second, vaddl_high_u8(a_ll, a_rl));
+        let a_lh = vqtbl1q_u8(left_table, vshrq_n_u8::<4>(a_left));
+        let a_rh = vqtbl1q_u8(right_table, vshrq_n_u8::<4>(a_right));
+        a_high_first = vaddq_u16(a_high_first, vaddl_u8(vget_low_u8(a_lh), vget_low_u8(a_rh)));
+        a_high_second = vaddq_u16(a_high_second, vaddl_high_u8(a_lh, a_rh));
+
+        let b_left = vld1q_u8(b_ptr.add(i));
+        let b_right = vld1q_u8(b_ptr.add(i + 16));
+        let b_ll = vqtbl1q_u8(left_table, vandq_u8(b_left, low_mask));
+        let b_rl = vqtbl1q_u8(right_table, vandq_u8(b_right, low_mask));
+        b_low_first = vaddq_u16(b_low_first, vaddl_u8(vget_low_u8(b_ll), vget_low_u8(b_rl)));
+        b_low_second = vaddq_u16(b_low_second, vaddl_high_u8(b_ll, b_rl));
+        let b_lh = vqtbl1q_u8(left_table, vshrq_n_u8::<4>(b_left));
+        let b_rh = vqtbl1q_u8(right_table, vshrq_n_u8::<4>(b_right));
+        b_high_first = vaddq_u16(b_high_first, vaddl_u8(vget_low_u8(b_lh), vget_low_u8(b_rh)));
+        b_high_second = vaddq_u16(b_high_second, vaddl_high_u8(b_lh, b_rh));
+    }
+
+    (
+        [
+            vuzp1q_u16(a_low_first, a_low_second),
+            vuzp2q_u16(a_low_first, a_low_second),
+            vuzp1q_u16(a_high_first, a_high_second),
+            vuzp2q_u16(a_high_first, a_high_second),
+        ],
+        [
+            vuzp1q_u16(b_low_first, b_low_second),
+            vuzp2q_u16(b_low_first, b_low_second),
+            vuzp1q_u16(b_high_first, b_high_second),
+            vuzp2q_u16(b_high_first, b_high_second),
+        ],
+    )
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
 #[inline]
 unsafe fn sum_dist_table_32bytes_batch_neon(
     codes: &[u8],
     dist_table: &[u8],
     dists: &mut [MaybeUninit<u16>],
 ) {
-    let low_mask = vdupq_n_u8(0x0f);
+    let sums = sum_dist_table_chunk_neon(codes, dist_table);
+    let out = dists.as_mut_ptr().cast::<u16>();
+    for (group, sum) in sums.into_iter().enumerate() {
+        vst1q_u16(out.add(group * 8), sum);
+    }
+}
 
-    // 8 accumulators: 4 per 128-bit "lane" (lo = bytes 0..16, hi = bytes 16..32 of each block)
-    let mut accu0_lo = vdupq_n_u16(0);
-    let mut accu1_lo = vdupq_n_u16(0);
-    let mut accu2_lo = vdupq_n_u16(0);
-    let mut accu3_lo = vdupq_n_u16(0);
-    let mut accu0_hi = vdupq_n_u16(0);
-    let mut accu1_hi = vdupq_n_u16(0);
-    let mut accu2_hi = vdupq_n_u16(0);
-    let mut accu3_hi = vdupq_n_u16(0);
+/// Widens one batch's `u16` chunk sums into `u32`, either initializing `dists`
+/// (`ACCUMULATE == false`) or adding into already-initialized `dists`
+/// (`ACCUMULATE == true`).
+///
+/// # Safety
+///
+/// `dists.len() >= BATCH_SIZE`. When `ACCUMULATE` is `true`, the first
+/// `BATCH_SIZE` elements of `dists` must already be initialized.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn write_u16_chunk_as_u32_neon<const ACCUMULATE: bool>(
+    chunk: [uint16x8_t; 4],
+    dists: &mut [MaybeUninit<u32>],
+) {
+    let out = dists.as_mut_ptr().cast::<u32>();
+    for (group, sums) in chunk.into_iter().enumerate() {
+        let base = group * 8;
+        let lo = vmovl_u16(vget_low_u16(sums));
+        let hi = vmovl_high_u16(sums);
+        if ACCUMULATE {
+            let prev_lo = vld1q_u32(out.add(base));
+            let prev_hi = vld1q_u32(out.add(base + 4));
+            vst1q_u32(out.add(base), vaddq_u32(prev_lo, lo));
+            vst1q_u32(out.add(base + 4), vaddq_u32(prev_hi, hi));
+        } else {
+            vst1q_u32(out.add(base), lo);
+            vst1q_u32(out.add(base + 4), hi);
+        }
+    }
+}
+
+/// Sums one `<= SAFE_U16_CODE_LEN` chunk of a single 32-vector batch against a
+/// high-accuracy 4-bit distance table (`64` bytes per code byte), returning
+/// `(low_byte_sums, high_byte_sums)` in natural vector order.
+///
+/// # Safety
+///
+/// `codes.len()` must be a multiple of `BATCH_SIZE` (`32`), at most
+/// `SAFE_U16_CODE_LEN * BATCH_SIZE`, and `hacc_dist_table.len() >= codes.len() * 2`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn sum_hacc_chunk_neon(
+    codes: &[u8],
+    hacc_dist_table: &[u8],
+) -> ([uint16x8_t; 4], [uint16x8_t; 4]) {
+    let low_mask = vdupq_n_u8(0x0f);
+    let mut low0_first = vdupq_n_u16(0);
+    let mut low0_second = vdupq_n_u16(0);
+    let mut low1_first = vdupq_n_u16(0);
+    let mut low1_second = vdupq_n_u16(0);
+    let mut high0_first = vdupq_n_u16(0);
+    let mut high0_second = vdupq_n_u16(0);
+    let mut high1_first = vdupq_n_u16(0);
+    let mut high1_second = vdupq_n_u16(0);
 
     let codes_ptr = codes.as_ptr();
-    let dt_ptr = dist_table.as_ptr();
+    let table_ptr = hacc_dist_table.as_ptr();
+    for code_offset in (0..codes.len()).step_by(BATCH_SIZE) {
+        let table_offset = code_offset * 2;
+        let left_codes = vld1q_u8(codes_ptr.add(code_offset));
+        let right_codes = vld1q_u8(codes_ptr.add(code_offset + 16));
 
-    for i in (0..codes.len()).step_by(32) {
-        // Process lo lane: bytes [i..i+16]
-        let c_lo = vld1q_u8(codes_ptr.add(i));
-        let lut_lo = vld1q_u8(dt_ptr.add(i));
+        let left_lo = vandq_u8(left_codes, low_mask);
+        let right_lo = vandq_u8(right_codes, low_mask);
+        let left_hi = vshrq_n_u8::<4>(left_codes);
+        let right_hi = vshrq_n_u8::<4>(right_codes);
 
-        let lo_lo = vandq_u8(c_lo, low_mask);
-        let hi_lo = vshrq_n_u8::<4>(c_lo);
+        let current_low = vld1q_u8(table_ptr.add(table_offset));
+        let next_low = vld1q_u8(table_ptr.add(table_offset + 16));
 
-        let res_lo_lo = vqtbl1q_u8(lut_lo, lo_lo);
-        let res_hi_lo = vqtbl1q_u8(lut_lo, hi_lo);
+        let ll_lo = vqtbl1q_u8(current_low, left_lo);
+        let rl_lo = vqtbl1q_u8(next_low, right_lo);
+        low0_first = vaddq_u16(low0_first, vaddl_u8(vget_low_u8(ll_lo), vget_low_u8(rl_lo)));
+        low0_second = vaddq_u16(low0_second, vaddl_high_u8(ll_lo, rl_lo));
 
-        accu0_lo = vaddq_u16(accu0_lo, vreinterpretq_u16_u8(res_lo_lo));
-        accu1_lo = vaddq_u16(accu1_lo, vshrq_n_u16::<8>(vreinterpretq_u16_u8(res_lo_lo)));
-        accu2_lo = vaddq_u16(accu2_lo, vreinterpretq_u16_u8(res_hi_lo));
-        accu3_lo = vaddq_u16(accu3_lo, vshrq_n_u16::<8>(vreinterpretq_u16_u8(res_hi_lo)));
+        let ll_hi = vqtbl1q_u8(current_low, left_hi);
+        let rl_hi = vqtbl1q_u8(next_low, right_hi);
+        low1_first = vaddq_u16(low1_first, vaddl_u8(vget_low_u8(ll_hi), vget_low_u8(rl_hi)));
+        low1_second = vaddq_u16(low1_second, vaddl_high_u8(ll_hi, rl_hi));
 
-        // Process hi lane: bytes [i+16..i+32]
-        let c_hi = vld1q_u8(codes_ptr.add(i + 16));
-        let lut_hi = vld1q_u8(dt_ptr.add(i + 16));
+        let current_high = vld1q_u8(table_ptr.add(table_offset + 32));
+        let next_high = vld1q_u8(table_ptr.add(table_offset + 48));
 
-        let lo_hi = vandq_u8(c_hi, low_mask);
-        let hi_hi = vshrq_n_u8::<4>(c_hi);
+        let lh_lo = vqtbl1q_u8(current_high, left_lo);
+        let rh_lo = vqtbl1q_u8(next_high, right_lo);
+        high0_first = vaddq_u16(
+            high0_first,
+            vaddl_u8(vget_low_u8(lh_lo), vget_low_u8(rh_lo)),
+        );
+        high0_second = vaddq_u16(high0_second, vaddl_high_u8(lh_lo, rh_lo));
 
-        let res_lo_hi = vqtbl1q_u8(lut_hi, lo_hi);
-        let res_hi_hi = vqtbl1q_u8(lut_hi, hi_hi);
-
-        accu0_hi = vaddq_u16(accu0_hi, vreinterpretq_u16_u8(res_lo_hi));
-        accu1_hi = vaddq_u16(accu1_hi, vshrq_n_u16::<8>(vreinterpretq_u16_u8(res_lo_hi)));
-        accu2_hi = vaddq_u16(accu2_hi, vreinterpretq_u16_u8(res_hi_hi));
-        accu3_hi = vaddq_u16(accu3_hi, vshrq_n_u16::<8>(vreinterpretq_u16_u8(res_hi_hi)));
+        let lh_hi = vqtbl1q_u8(current_high, left_hi);
+        let rh_hi = vqtbl1q_u8(next_high, right_hi);
+        high1_first = vaddq_u16(
+            high1_first,
+            vaddl_u8(vget_low_u8(lh_hi), vget_low_u8(rh_hi)),
+        );
+        high1_second = vaddq_u16(high1_second, vaddl_high_u8(lh_hi, rh_hi));
     }
 
-    // Merge: clean even bytes by subtracting the odd-byte bleed
-    accu0_lo = vsubq_u16(accu0_lo, vshlq_n_u16::<8>(accu1_lo));
-    accu0_hi = vsubq_u16(accu0_hi, vshlq_n_u16::<8>(accu1_hi));
+    (
+        [
+            vuzp1q_u16(low0_first, low0_second),
+            vuzp2q_u16(low0_first, low0_second),
+            vuzp1q_u16(low1_first, low1_second),
+            vuzp2q_u16(low1_first, low1_second),
+        ],
+        [
+            vuzp1q_u16(high0_first, high0_second),
+            vuzp2q_u16(high0_first, high0_second),
+            vuzp1q_u16(high1_first, high1_second),
+            vuzp2q_u16(high1_first, high1_second),
+        ],
+    )
+}
 
-    // Cross-lane merge: add lo and hi lane accumulators
-    // This is the NEON equivalent of AVX2's permute2f128 + blend + add
-    let dis0_even = vaddq_u16(accu0_lo, accu0_hi);
-    let dis0_odd = vaddq_u16(accu1_lo, accu1_hi);
-    vst1q_u16(dists.as_mut_ptr().cast::<u16>(), dis0_even);
-    vst1q_u16(dists.as_mut_ptr().add(8).cast::<u16>(), dis0_odd);
+/// As [`sum_hacc_chunk_neon`], processing two 32-vector batches together so
+/// each 64-byte high-accuracy LUT block is loaded once per 64 vectors.
+///
+/// # Safety
+///
+/// `codes_a.len() == codes_b.len()`, must be a multiple of `BATCH_SIZE` (`32`),
+/// at most `SAFE_U16_CODE_LEN * BATCH_SIZE`, and
+/// `hacc_dist_table.len() >= codes_a.len() * 2`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+#[allow(clippy::type_complexity)]
+unsafe fn sum_hacc_chunk_pair_neon(
+    codes_a: &[u8],
+    codes_b: &[u8],
+    hacc_dist_table: &[u8],
+) -> (
+    ([uint16x8_t; 4], [uint16x8_t; 4]),
+    ([uint16x8_t; 4], [uint16x8_t; 4]),
+) {
+    let low_mask = vdupq_n_u8(0x0f);
+    let mut a_low0_first = vdupq_n_u16(0);
+    let mut a_low0_second = vdupq_n_u16(0);
+    let mut a_low1_first = vdupq_n_u16(0);
+    let mut a_low1_second = vdupq_n_u16(0);
+    let mut a_high0_first = vdupq_n_u16(0);
+    let mut a_high0_second = vdupq_n_u16(0);
+    let mut a_high1_first = vdupq_n_u16(0);
+    let mut a_high1_second = vdupq_n_u16(0);
 
-    // Same for hi-nibble accumulators (vectors 16..31)
-    accu2_lo = vsubq_u16(accu2_lo, vshlq_n_u16::<8>(accu3_lo));
-    accu2_hi = vsubq_u16(accu2_hi, vshlq_n_u16::<8>(accu3_hi));
+    let mut b_low0_first = vdupq_n_u16(0);
+    let mut b_low0_second = vdupq_n_u16(0);
+    let mut b_low1_first = vdupq_n_u16(0);
+    let mut b_low1_second = vdupq_n_u16(0);
+    let mut b_high0_first = vdupq_n_u16(0);
+    let mut b_high0_second = vdupq_n_u16(0);
+    let mut b_high1_first = vdupq_n_u16(0);
+    let mut b_high1_second = vdupq_n_u16(0);
 
-    let dis1_even = vaddq_u16(accu2_lo, accu2_hi);
-    let dis1_odd = vaddq_u16(accu3_lo, accu3_hi);
-    vst1q_u16(dists.as_mut_ptr().add(16).cast::<u16>(), dis1_even);
-    vst1q_u16(dists.as_mut_ptr().add(24).cast::<u16>(), dis1_odd);
+    let a_ptr = codes_a.as_ptr();
+    let b_ptr = codes_b.as_ptr();
+    let table_ptr = hacc_dist_table.as_ptr();
+    for code_offset in (0..codes_a.len()).step_by(BATCH_SIZE) {
+        let table_offset = code_offset * 2;
+        let current_low = vld1q_u8(table_ptr.add(table_offset));
+        let next_low = vld1q_u8(table_ptr.add(table_offset + 16));
+        let current_high = vld1q_u8(table_ptr.add(table_offset + 32));
+        let next_high = vld1q_u8(table_ptr.add(table_offset + 48));
+
+        // Batch A
+        let a_left = vld1q_u8(a_ptr.add(code_offset));
+        let a_right = vld1q_u8(a_ptr.add(code_offset + 16));
+        let a_left_lo = vandq_u8(a_left, low_mask);
+        let a_right_lo = vandq_u8(a_right, low_mask);
+        let a_left_hi = vshrq_n_u8::<4>(a_left);
+        let a_right_hi = vshrq_n_u8::<4>(a_right);
+
+        let a_ll_lo = vqtbl1q_u8(current_low, a_left_lo);
+        let a_rl_lo = vqtbl1q_u8(next_low, a_right_lo);
+        a_low0_first = vaddq_u16(
+            a_low0_first,
+            vaddl_u8(vget_low_u8(a_ll_lo), vget_low_u8(a_rl_lo)),
+        );
+        a_low0_second = vaddq_u16(a_low0_second, vaddl_high_u8(a_ll_lo, a_rl_lo));
+
+        let a_ll_hi = vqtbl1q_u8(current_low, a_left_hi);
+        let a_rl_hi = vqtbl1q_u8(next_low, a_right_hi);
+        a_low1_first = vaddq_u16(
+            a_low1_first,
+            vaddl_u8(vget_low_u8(a_ll_hi), vget_low_u8(a_rl_hi)),
+        );
+        a_low1_second = vaddq_u16(a_low1_second, vaddl_high_u8(a_ll_hi, a_rl_hi));
+
+        let a_lh_lo = vqtbl1q_u8(current_high, a_left_lo);
+        let a_rh_lo = vqtbl1q_u8(next_high, a_right_lo);
+        a_high0_first = vaddq_u16(
+            a_high0_first,
+            vaddl_u8(vget_low_u8(a_lh_lo), vget_low_u8(a_rh_lo)),
+        );
+        a_high0_second = vaddq_u16(a_high0_second, vaddl_high_u8(a_lh_lo, a_rh_lo));
+
+        let a_lh_hi = vqtbl1q_u8(current_high, a_left_hi);
+        let a_rh_hi = vqtbl1q_u8(next_high, a_right_hi);
+        a_high1_first = vaddq_u16(
+            a_high1_first,
+            vaddl_u8(vget_low_u8(a_lh_hi), vget_low_u8(a_rh_hi)),
+        );
+        a_high1_second = vaddq_u16(a_high1_second, vaddl_high_u8(a_lh_hi, a_rh_hi));
+
+        // Batch B
+        let b_left = vld1q_u8(b_ptr.add(code_offset));
+        let b_right = vld1q_u8(b_ptr.add(code_offset + 16));
+        let b_left_lo = vandq_u8(b_left, low_mask);
+        let b_right_lo = vandq_u8(b_right, low_mask);
+        let b_left_hi = vshrq_n_u8::<4>(b_left);
+        let b_right_hi = vshrq_n_u8::<4>(b_right);
+
+        let b_ll_lo = vqtbl1q_u8(current_low, b_left_lo);
+        let b_rl_lo = vqtbl1q_u8(next_low, b_right_lo);
+        b_low0_first = vaddq_u16(
+            b_low0_first,
+            vaddl_u8(vget_low_u8(b_ll_lo), vget_low_u8(b_rl_lo)),
+        );
+        b_low0_second = vaddq_u16(b_low0_second, vaddl_high_u8(b_ll_lo, b_rl_lo));
+
+        let b_ll_hi = vqtbl1q_u8(current_low, b_left_hi);
+        let b_rl_hi = vqtbl1q_u8(next_low, b_right_hi);
+        b_low1_first = vaddq_u16(
+            b_low1_first,
+            vaddl_u8(vget_low_u8(b_ll_hi), vget_low_u8(b_rl_hi)),
+        );
+        b_low1_second = vaddq_u16(b_low1_second, vaddl_high_u8(b_ll_hi, b_rl_hi));
+
+        let b_lh_lo = vqtbl1q_u8(current_high, b_left_lo);
+        let b_rh_lo = vqtbl1q_u8(next_high, b_right_lo);
+        b_high0_first = vaddq_u16(
+            b_high0_first,
+            vaddl_u8(vget_low_u8(b_lh_lo), vget_low_u8(b_rh_lo)),
+        );
+        b_high0_second = vaddq_u16(b_high0_second, vaddl_high_u8(b_lh_lo, b_rh_lo));
+
+        let b_lh_hi = vqtbl1q_u8(current_high, b_left_hi);
+        let b_rh_hi = vqtbl1q_u8(next_high, b_right_hi);
+        b_high1_first = vaddq_u16(
+            b_high1_first,
+            vaddl_u8(vget_low_u8(b_lh_hi), vget_low_u8(b_rh_hi)),
+        );
+        b_high1_second = vaddq_u16(b_high1_second, vaddl_high_u8(b_lh_hi, b_rh_hi));
+    }
+
+    (
+        (
+            [
+                vuzp1q_u16(a_low0_first, a_low0_second),
+                vuzp2q_u16(a_low0_first, a_low0_second),
+                vuzp1q_u16(a_low1_first, a_low1_second),
+                vuzp2q_u16(a_low1_first, a_low1_second),
+            ],
+            [
+                vuzp1q_u16(a_high0_first, a_high0_second),
+                vuzp2q_u16(a_high0_first, a_high0_second),
+                vuzp1q_u16(a_high1_first, a_high1_second),
+                vuzp2q_u16(a_high1_first, a_high1_second),
+            ],
+        ),
+        (
+            [
+                vuzp1q_u16(b_low0_first, b_low0_second),
+                vuzp2q_u16(b_low0_first, b_low0_second),
+                vuzp1q_u16(b_low1_first, b_low1_second),
+                vuzp2q_u16(b_low1_first, b_low1_second),
+            ],
+            [
+                vuzp1q_u16(b_high0_first, b_high0_second),
+                vuzp2q_u16(b_high0_first, b_high0_second),
+                vuzp1q_u16(b_high1_first, b_high1_second),
+                vuzp2q_u16(b_high1_first, b_high1_second),
+            ],
+        ),
+    )
+}
+
+/// Widens one batch's `(low_u16, high_u16)` chunk sums into `u32`
+/// (`low + (high << 8)`), either initializing `dists` (`ACCUMULATE == false`)
+/// or adding into already-initialized `dists` (`ACCUMULATE == true`).
+///
+/// # Safety
+///
+/// `dists.len() >= BATCH_SIZE`. When `ACCUMULATE` is `true`, the first
+/// `BATCH_SIZE` elements of `dists` must already be initialized.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn write_hacc_chunk_neon<const ACCUMULATE: bool>(
+    low: [uint16x8_t; 4],
+    high: [uint16x8_t; 4],
+    dists: &mut [MaybeUninit<u32>],
+) {
+    let out = dists.as_mut_ptr().cast::<u32>();
+    for (group, (l, h)) in low.into_iter().zip(high).enumerate() {
+        let base = group * 8;
+        let lo = vaddq_u32(
+            vmovl_u16(vget_low_u16(l)),
+            vshll_n_u16::<8>(vget_low_u16(h)),
+        );
+        let hi = vaddq_u32(vmovl_high_u16(l), vshll_high_n_u16::<8>(h));
+        if ACCUMULATE {
+            let prev_lo = vld1q_u32(out.add(base));
+            let prev_hi = vld1q_u32(out.add(base + 4));
+            vst1q_u32(out.add(base), vaddq_u32(prev_lo, lo));
+            vst1q_u32(out.add(base + 4), vaddq_u32(prev_hi, hi));
+        } else {
+            vst1q_u32(out.add(base), lo);
+            vst1q_u32(out.add(base + 4), hi);
+        }
+    }
 }
 
 /// Sum a quantized 4-bit PQ distance table over column-major codes.
@@ -2739,14 +3719,19 @@ mod tests {
     }
 
     /// Every hacc candidate, and the dispatched entry point, sums a full-range
-    /// `u16` table exactly, across [`SAFE_U16_CODE_LEN`] chunk boundaries.
+    /// `u16` table exactly across [`SAFE_U16_CODE_LEN`] chunk boundaries,
+    /// paired/odd batch counts, real `MaybeUninit::uninit()` output, and
+    /// leaves trailing canary slots untouched.
     #[rstest::rstest]
     fn test_sum_4bit_hacc_dist_table_candidates_match_u16_reference(
-        #[values(0, 1, 3, 16, 191, 192, 1024)] code_len: usize,
+        #[values(0, 1, 2, 3, 13, 16, 127, 128, 129, 191, 192, 256, 512, 1024)] code_len: usize,
+        #[values(0, 1, 2, 3, 5)] num_batches: usize,
     ) {
         use rand::{Rng, SeedableRng};
-        let mut rng = rand::rngs::StdRng::seed_from_u64(101 + code_len as u64);
-        let n = BATCH_SIZE * 4;
+        const CANARY: u32 = 0xDEAD_BEEF;
+        let mut rng =
+            rand::rngs::StdRng::seed_from_u64(101 + (code_len as u64) * 31 + num_batches as u64);
+        let n = BATCH_SIZE * num_batches;
         let codes: Vec<u8> = (0..n * code_len).map(|_| rng.random::<u8>()).collect();
         let dist_table: Vec<u16> = (0..BATCH_SIZE * code_len)
             .map(|_| rng.random::<u16>())
@@ -2761,34 +3746,88 @@ mod tests {
             let Some(kernel) = candidate.kernel() else {
                 continue;
             };
-            let mut actual = vec![MaybeUninit::new(u32::MAX); n];
-            kernel.call(&codes, &hacc_dist_table, code_len, &mut actual);
-            let actual = actual
+            let mut buf = Vec::<MaybeUninit<u32>>::with_capacity(n + BATCH_SIZE);
+            buf.resize_with(n, MaybeUninit::uninit);
+            buf.resize(n + BATCH_SIZE, MaybeUninit::new(CANARY));
+            kernel.call(&codes, &hacc_dist_table, code_len, &mut buf[..n]);
+            let actual = buf[..n]
                 .iter()
                 .map(|dist| unsafe { dist.assume_init() })
                 .collect::<Vec<_>>();
             assert_eq!(
                 actual,
                 expected,
-                "{} at code_len {code_len}",
+                "{} at code_len {code_len}, num_batches {num_batches}",
+                candidate.name()
+            );
+            assert!(
+                buf[n..]
+                    .iter()
+                    .all(|slot| unsafe { slot.assume_init() } == CANARY),
+                "{} clobbered trailing canary at code_len {code_len}, num_batches {num_batches}",
                 candidate.name()
             );
         }
-        let mut actual = vec![u32::MAX; n];
-        sum_4bit_hacc_dist_table(n, code_len, &codes, &hacc_dist_table, &mut actual);
-        assert_eq!(actual, expected, "entry point at code_len {code_len}");
+        let mut actual = vec![CANARY; n + BATCH_SIZE];
+        sum_4bit_hacc_dist_table(n, code_len, &codes, &hacc_dist_table, &mut actual[..n]);
+        assert_eq!(
+            actual[..n],
+            expected,
+            "entry point at code_len {code_len}, num_batches {num_batches}"
+        );
+        assert!(actual[n..].iter().all(|&slot| slot == CANARY));
+    }
+
+    /// Every hacc candidate stays exact under full `u16::MAX` LUT saturation
+    /// across `SAFE_U16_CODE_LEN` chunk boundaries and overwrites poisoned output.
+    #[rstest::rstest]
+    fn test_sum_4bit_hacc_dist_table_saturation(
+        #[values(0, 1, 128, 129, 192, 512)] code_len: usize,
+        #[values(1, 2, 3)] num_batches: usize,
+    ) {
+        const CANARY: u32 = 0xDEAD_BEEF;
+        let n = BATCH_SIZE * num_batches;
+        let codes = vec![0xA5u8; n * code_len];
+        let dist_table = vec![u16::MAX; BATCH_SIZE * code_len];
+        let mut hacc_dist_table = Vec::new();
+        transfer_4bit_dist_table_u16(&dist_table, &mut hacc_dist_table);
+        let expected = 2u32 * (code_len as u32) * (u16::MAX as u32);
+
+        for candidate in SUM_HACC.candidates() {
+            let Some(kernel) = candidate.kernel() else {
+                continue;
+            };
+            let mut buf = vec![MaybeUninit::new(CANARY); n + BATCH_SIZE];
+            kernel.call(&codes, &hacc_dist_table, code_len, &mut buf[..n]);
+            for (idx, slot) in buf[..n].iter().enumerate() {
+                assert_eq!(
+                    unsafe { slot.assume_init() },
+                    expected,
+                    "{} saturation mismatch at row {idx}, code_len {code_len}",
+                    candidate.name()
+                );
+            }
+            assert!(
+                buf[n..]
+                    .iter()
+                    .all(|slot| unsafe { slot.assume_init() } == CANARY),
+                "{} clobbered trailing canary",
+                candidate.name()
+            );
+        }
     }
 
     /// Every candidate, and the dispatched entry point, matches scalar within
     /// the `u16` contract: a full-range table up to [`SAFE_U16_CODE_LEN`], and
     /// past it a table capped so no sum overflows, as the ex-code FastScan LUT
-    /// does. Three batches check that rows do not bleed across batch boundaries.
+    /// does. Multiple batch counts check paired and odd batches plus canary safety.
     #[rstest::rstest]
     fn test_sum_4bit_dist_table_candidates_match_scalar(
         #[values(0, 1, 2, 3, 16, 95, 96, 128, 191, 192, 1024, 8192)] code_len: usize,
-        #[values(1, 3)] num_batches: usize,
+        #[values(0, 1, 2, 3)] num_batches: usize,
     ) {
         use rand::{Rng, SeedableRng};
+        const CANARY: u16 = 0xBEEF;
         let mut rng = rand::rngs::StdRng::seed_from_u64((code_len * 100 + num_batches) as u64);
         let n = BATCH_SIZE * num_batches;
         let max_entry = (u16::MAX as usize / (2 * code_len).max(1)).min(u8::MAX as usize) as u8;
@@ -2804,22 +3843,32 @@ mod tests {
             let Some(kernel) = candidate.kernel() else {
                 continue;
             };
-            let mut actual = vec![MaybeUninit::new(u16::MAX); n];
-            kernel.call(&codes, &dist_table, code_len, &mut actual);
-            let actual = actual
+            let mut buf = Vec::<MaybeUninit<u16>>::with_capacity(n + BATCH_SIZE);
+            buf.resize_with(n, MaybeUninit::uninit);
+            buf.resize(n + BATCH_SIZE, MaybeUninit::new(CANARY));
+            kernel.call(&codes, &dist_table, code_len, &mut buf[..n]);
+            let actual = buf[..n]
                 .iter()
                 .map(|dist| unsafe { dist.assume_init() })
                 .collect::<Vec<_>>();
             assert_eq!(
                 actual,
                 expected,
-                "{} at code_len {code_len}",
+                "{} at code_len {code_len}, num_batches {num_batches}",
+                candidate.name()
+            );
+            assert!(
+                buf[n..]
+                    .iter()
+                    .all(|slot| unsafe { slot.assume_init() } == CANARY),
+                "{} clobbered trailing canary at code_len {code_len}",
                 candidate.name()
             );
         }
-        let mut actual = vec![u16::MAX; n];
-        sum_4bit_dist_table(n, code_len, &codes, &dist_table, &mut actual);
-        assert_eq!(actual, expected, "entry point at code_len {code_len}");
+        let mut actual = vec![CANARY; n + BATCH_SIZE];
+        sum_4bit_dist_table(n, code_len, &codes, &dist_table, &mut actual[..n]);
+        assert_eq!(actual[..n], expected, "entry point at code_len {code_len}");
+        assert!(actual[n..].iter().all(|&slot| slot == CANARY));
     }
 
     /// Exact reference: the `u16`-table scalar kernel already sums into `u32`.
@@ -2839,6 +3888,62 @@ mod tests {
     fn test_safe_u16_code_len_is_the_overflow_bound() {
         assert!(2 * SAFE_U16_CODE_LEN * u8::MAX as usize <= u16::MAX as usize);
         assert!(2 * (SAFE_U16_CODE_LEN + 1) * u8::MAX as usize > u16::MAX as usize);
+    }
+
+    /// Every `SUM_U32` candidate matches the exact reference across chunk
+    /// boundaries, paired/odd batch counts, real `MaybeUninit::uninit()`, and
+    /// preserves trailing canary slots.
+    #[rstest::rstest]
+    fn test_sum_4bit_dist_table_u32_candidates_match_reference(
+        #[values(0, 1, 2, 3, 16, 127, 128, 129, 191, 192, 300, 512, 1024)] code_len: usize,
+        #[values(0, 1, 2, 3, 5)] num_batches: usize,
+    ) {
+        use rand::{Rng, SeedableRng};
+        const CANARY: u32 = 0xDEAD_BEEF;
+        let mut rng =
+            rand::rngs::StdRng::seed_from_u64(7157 + (code_len as u64) * 17 + num_batches as u64);
+        let n = BATCH_SIZE * num_batches;
+        let codes: Vec<u8> = (0..n * code_len).map(|_| rng.random::<u8>()).collect();
+        let dist_table: Vec<u8> = (0..BATCH_SIZE * code_len)
+            .map(|_| rng.random::<u8>())
+            .collect();
+
+        let expected = reference_u32_sums(n, code_len, &codes, &dist_table);
+
+        for candidate in SUM_U32.candidates() {
+            let Some(kernel) = candidate.kernel() else {
+                continue;
+            };
+            let mut buf = Vec::<MaybeUninit<u32>>::with_capacity(n + BATCH_SIZE);
+            buf.resize_with(n, MaybeUninit::uninit);
+            buf.resize(n + BATCH_SIZE, MaybeUninit::new(CANARY));
+            kernel.call(&codes, &dist_table, code_len, &mut buf[..n]);
+            let actual = buf[..n]
+                .iter()
+                .map(|dist| unsafe { dist.assume_init() })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                actual,
+                expected,
+                "{} at code_len {code_len}, num_batches {num_batches}",
+                candidate.name()
+            );
+            assert!(
+                buf[n..]
+                    .iter()
+                    .all(|slot| unsafe { slot.assume_init() } == CANARY),
+                "{} clobbered trailing canary at code_len {code_len}",
+                candidate.name()
+            );
+        }
+        let mut actual = vec![CANARY; n + BATCH_SIZE];
+        sum_4bit_dist_table_u32(n, code_len, &codes, &dist_table, &mut actual[..n]);
+        assert_eq!(
+            actual[..n],
+            expected,
+            "u32 entry point mismatch at code_len {code_len}, num_batches {num_batches}"
+        );
+        assert!(actual[n..].iter().all(|&slot| slot == CANARY));
     }
 
     #[test]
@@ -3023,11 +4128,12 @@ mod tests {
     }
 
     /// Every row-major candidate rejects inputs its SIMD loads would overrun,
-    /// including an `n * code_len` that wraps to zero.
+    /// including an `n * code_len` that wraps to zero and `n == 0` with a short table.
     #[rstest::rstest]
     #[case::n_not_a_batch_multiple(33, 1, 33, 1, "is not a multiple of")]
     #[case::short_codes(32, 2, 63, 2, "codes has")]
     #[case::short_dist_table(32, 2, 64, 1, "dist_table has")]
+    #[case::zero_n_short_dist_table(0, 2, 0, 1, "dist_table has")]
     #[case::wrapping_codes_product(32, usize::MAX / 32 + 1, 0, 0, "codes has")]
     fn test_row_major_candidates_check_bounds(
         #[case] n: usize,
@@ -3043,6 +4149,18 @@ mod tests {
                 continue;
             };
             let mut dists = vec![MaybeUninit::<u16>::uninit(); n];
+            let message = panic_message(|| kernel.call(&codes, &table, code_len, &mut dists));
+            assert!(
+                message.contains(expected),
+                "{}: {message}",
+                candidate.name()
+            );
+        }
+        for candidate in SUM_U32.candidates() {
+            let Some(kernel) = candidate.kernel() else {
+                continue;
+            };
+            let mut dists = vec![MaybeUninit::<u32>::uninit(); n];
             let message = panic_message(|| kernel.call(&codes, &table, code_len, &mut dists));
             assert!(
                 message.contains(expected),
@@ -3209,6 +4327,8 @@ mod tests {
     fn test_every_entry_point_has_a_simd_candidate() {
         let firsts = [
             SUM_U16.candidates()[0].features(),
+            SUM_U32.candidates()[0].features(),
+            SUM_HACC.candidates()[0].features(),
             SUM_TRANSPOSED.candidates()[0].features(),
             FILTER_TRANSPOSED.candidates()[0].features(),
             SUM_F32_TRANSPOSED.candidates()[0].features(),
@@ -3218,7 +4338,6 @@ mod tests {
         }
         #[cfg(target_arch = "x86_64")]
         {
-            assert!(!SUM_HACC.candidates()[0].features().is_empty());
             assert!(!SUM_F32_ROWS.candidates()[0].features().is_empty());
         }
     }
