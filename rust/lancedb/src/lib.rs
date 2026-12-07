@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 //! [LanceDB](https://github.com/lancedb/lancedb) is the multimodal lakehouse for AI, where teams store,
-//! search, generate features, and curate the data that trains their models. Built on the open
+//! generate features, search, and curate the data that trains their models. Built on the open
 //! [Lance format](https://lance.org).
 //!
 //! The key features of LanceDB include:

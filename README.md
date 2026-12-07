@@ -1,6 +1,6 @@
 <div align="center">
 
-<a href="https://lancedb.com"><img src="docs/src/assets/readme/banner.svg" alt="LanceDB: the multimodal lakehouse for AI, where teams store, search, generate features, and curate the data that trains their models." width="100%"></a>
+<a href="https://lancedb.com"><img src="docs/src/assets/readme/banner.svg" alt="LanceDB: the multimodal lakehouse for AI, where teams store, generate features, search, and curate the data that trains their models." width="100%"></a>
 
 [![PyPI](https://img.shields.io/pypi/v/lancedb?label=pypi&color=ff5c2b)](https://pypi.org/project/lancedb/)
 [![npm](https://img.shields.io/npm/v/@lancedb/lancedb?label=npm&color=ff5c2b)](https://www.npmjs.com/package/@lancedb/lancedb)
@@ -15,7 +15,7 @@
 
 </div>
 
-LanceDB is the multimodal lakehouse for AI, where teams store, search, generate features, and curate the data that trains their models. Built on the open [Lance format](https://lance.org).
+LanceDB is the multimodal lakehouse for AI, where teams store, generate features, search, and curate the data that trains their models. Built on the open [Lance format](https://lance.org).
 
 Store images, video, audio, text and embeddings next to their metadata, in versioned tables. Add feature columns without rewriting the data, run vector, full-text and hybrid search with SQL filters, and stream shuffled batches into PyTorch, all on the same table.
 
@@ -90,7 +90,7 @@ tbl = db.open_table("frames")   # opens /data/frames.lance
   <img alt="lancedb is the multimodal lakehouse: use it for the pipeline. pylance is the Lance format's own low-level library. Both read and write the same Lance files: /data/clips.lance is lancedb.connect('/data').open_table('clips')." src="docs/src/assets/readme/lance-vs-lancedb-light.svg" width="100%">
 </picture>
 
-[Lance](https://lance.org) is the open, columnar file format. `lancedb` is the multimodal lakehouse built on it: use it to search, generate features, curate and train on your data. `pylance` (`import lance`) is the format's own low-level library. Both read and write the same files.
+[Lance](https://lance.org) is the open, columnar file format. `lancedb` is the multimodal lakehouse built on it: use it to generate features, search, curate and train on your data. `pylance` (`import lance`) is the format's own low-level library. Both read and write the same files.
 
 ## Integrations
 

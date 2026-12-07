@@ -3,7 +3,7 @@
 <a href="https://crates.io/crates/lancedb">![img](https://img.shields.io/crates/v/lancedb)</a>
 <a href="https://docs.rs/lancedb/latest/lancedb/">![Docs.rs](https://img.shields.io/docsrs/lancedb)</a>
 
-LanceDB is the multimodal lakehouse for AI, where teams store, search, generate features, and curate the data that trains their models. Built on the open [Lance format](https://lance.org).
+LanceDB is the multimodal lakehouse for AI, where teams store, generate features, search, and curate the data that trains their models. Built on the open [Lance format](https://lance.org).
 
 - **Transform**: add feature columns without rewriting the table.
 - **Search**: vector, full-text and hybrid search with SQL filters.
