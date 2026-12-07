@@ -346,15 +346,7 @@ export interface QueryExecutionOptions {
   parseJson?: boolean;
 }
 
-type JsonFieldLike = {
-  name: string;
-  metadata?: Map<string, string>;
-  type: {
-    children?: JsonFieldLike[];
-  };
-};
-
-function isJsonField(field: JsonFieldLike): boolean {
+function isJsonField(field: Field): boolean {
   const extensionName = field.metadata?.get("ARROW:extension:name");
   return extensionName === "arrow.json" || extensionName === "lance.json";
 }
@@ -386,14 +378,14 @@ function isMapEntry(value: unknown): value is [unknown, unknown] {
   return Array.isArray(value) && value.length === 2;
 }
 
-function containsJsonField(field: JsonFieldLike): boolean {
+function containsJsonField(field: Field): boolean {
   return (
     isJsonField(field) ||
     (field.type.children?.some((child) => containsJsonField(child)) ?? false)
   );
 }
 
-function parseJsonValue(value: unknown, field: JsonFieldLike): unknown {
+function parseJsonValue(value: unknown, field: Field): unknown {
   if (value === null || value === undefined) {
     return value;
   }
@@ -416,8 +408,9 @@ function parseJsonValue(value: unknown, field: JsonFieldLike): unknown {
     }
   }
 
-  if (DataType.isMap(field.type as DataType)) {
-    const entriesField = field.type.children?.[0];
+  const type = field.type;
+  if (DataType.isMap(type)) {
+    const entriesField = type.children?.[0];
     const entryFields = entriesField?.type.children;
     if (entryFields?.length !== 2) {
       return value;
@@ -454,31 +447,26 @@ function parseJsonValue(value: unknown, field: JsonFieldLike): unknown {
     return value;
   }
 
-  if (
-    (DataType.isList(field.type as DataType) ||
-      DataType.isLargeList(field.type as DataType) ||
-      DataType.isFixedSizeList(field.type as DataType)) &&
-    isArrowVector(value) &&
-    field.type.children?.length === 1
-  ) {
-    const childField = field.type.children[0];
-    return Array.from(value, (item) => parseJsonValue(item, childField));
+  const isList =
+    DataType.isList(type) ||
+    DataType.isFixedSizeList(type) ||
+    // Arrow 15–20 do not expose the LargeList predicate.
+    ("isLargeList" in DataType &&
+      typeof DataType.isLargeList === "function" &&
+      DataType.isLargeList(type));
+  if (isList && type.children?.length === 1) {
+    const childField = type.children[0];
+    if (isArrowVector(value)) {
+      return Array.from(value, (item) => parseJsonValue(item, childField));
+    }
+    if (Array.isArray(value)) {
+      return value.map((item) => parseJsonValue(item, childField));
+    }
   }
 
-  if (
-    (DataType.isList(field.type as DataType) ||
-      DataType.isLargeList(field.type as DataType) ||
-      DataType.isFixedSizeList(field.type as DataType)) &&
-    Array.isArray(value) &&
-    field.type.children?.length === 1
-  ) {
-    const childField = field.type.children[0];
-    return value.map((item) => parseJsonValue(item, childField));
-  }
-
-  if (DataType.isStruct(field.type as DataType) && isObject(value)) {
+  if (DataType.isStruct(type) && isObject(value)) {
     const children = new Map(
-      (field.type.children ?? []).map((child) => [child.name, child]),
+      (type.children ?? []).map((child) => [child.name, child]),
     );
     return Object.fromEntries(
       Object.entries(value).map(([name, childValue]) => [
@@ -494,7 +482,7 @@ function parseJsonValue(value: unknown, field: JsonFieldLike): unknown {
 }
 
 function parseJsonColumns(table: ArrowTable): Array<Record<string, unknown>> {
-  const fields = table.schema.fields as unknown as JsonFieldLike[];
+  const fields = table.schema.fields;
   return (table.toArray() as Array<Record<string, unknown>>).map((row) =>
     Object.fromEntries(
       Object.entries(row).map(([name, value]) => {

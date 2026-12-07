@@ -6594,6 +6594,23 @@ describe("when creating an empty table", () => {
     expect(parsedRows).toEqual([{ id: 1, meta: { nested: { value: 1 } } }]);
   });
 
+  it("parses JSON fields inside structs on the host Arrow version", async () => {
+    const schema = new Schema([
+      new Field(
+        "nested",
+        new Struct([makeJsonField("payload"), new Field("label", new Utf8())]),
+      ),
+    ]);
+    const table = await con.createEmptyTable("json_struct", schema);
+    const json = '{"value":1}';
+    await table.add([{ nested: { payload: json, label: json } }]);
+
+    const [raw] = await table.query().toArray({ parseJson: false });
+    expect(raw.nested.payload).toBe(json);
+    const [parsed] = await table.query().toArray({ parseJson: true });
+    expect(parsed.nested).toEqual({ payload: { value: 1 }, label: json });
+  });
+
   it("preserves non-JSON maps when parsing JSON columns", async () => {
     const schema = new Schema([
       new Field(
