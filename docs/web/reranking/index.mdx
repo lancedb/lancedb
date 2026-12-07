@@ -135,7 +135,7 @@ res1 = table.search(query, vector_column_name="vector").limit(3).with_row_id(Tru
 res2 = table.search(query, vector_column_name="text_vector").limit(3).with_row_id(True)
 res3 = table.search(query, vector_column_name="meta_vector").limit(3).with_row_id(True)
 
-reranked = reranker.rerank_multivector([res1, res2, res3], deduplicate=True)
+reranked = reranker.rerank_multivector([res1, res2, res3], query=query, deduplicate=True)
 ```
 </CodeGroup>
 
