@@ -982,7 +982,9 @@ class RemoteDBConnection(DBConnection):
             answer a drop of a missing table with success, so against them
             a missing table is never reported. On an Enterprise cluster that
             drops tables in the background, dropping a table again while the
-            earlier drop is still cleaning up also succeeds.
+            earlier drop is still cleaning up may succeed. Near the end of the
+            cleanup it reports the table missing instead, even while the
+            cleanup job still reports running.
         """
         if namespace_path is None:
             namespace_path = []

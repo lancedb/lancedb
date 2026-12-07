@@ -359,7 +359,8 @@ Dropping a table that does not exist raises an error. Pass `ignore_missing=True`
 servers report success for a missing table, so against them the error never comes
 and the option has no effect. On an Enterprise cluster that drops tables in the
 background, dropping a table again while the earlier drop is still cleaning up
-succeeds.
+may succeed. Near the end of the cleanup it reports the table missing instead,
+even while the cleanup job still reports running.
 
 <Warning>
 Dropping removes the table and **every version of it**.

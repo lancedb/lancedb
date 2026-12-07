@@ -53,7 +53,8 @@ impl DropTableBuilder {
     /// with success, so against them a missing table is never reported and this
     /// setting has no effect. On an Enterprise cluster that drops tables in the
     /// background, dropping a table again while the earlier drop is still
-    /// cleaning up also succeeds.
+    /// cleaning up may succeed. Near the end of the cleanup it reports the table
+    /// missing instead, even while the cleanup job still reports running.
     pub fn ignore_missing(mut self, ignore_missing: bool) -> Self {
         if let Some(request) = self.request.as_mut() {
             request.ignore_missing = ignore_missing;

@@ -477,7 +477,9 @@ export abstract class Connection {
    * Older LanceDB Enterprise servers answer a drop of a missing table with
    * success, so against them a missing table is never reported. On an
    * Enterprise cluster that drops tables in the background, dropping a table
-   * again while the earlier drop is still cleaning up also succeeds.
+   * again while the earlier drop is still cleaning up may succeed. Near the end of
+   * the cleanup it reports the table missing instead, even while the cleanup job
+   * still reports running.
    * @param {string} name The name of the table to drop.
    * @param {string[]} namespacePath The namespace path of the table (defaults to root namespace).
    * @param {Partial<DropTableOptions>} options Additional options.
