@@ -14,7 +14,6 @@ use arrow_array::{
     Array, ArrayRef, BooleanArray, FixedSizeListArray, LargeListArray, ListArray, RecordBatch,
 };
 use arrow_buffer::{BooleanBuffer, NullBuffer, NullBufferBuilder, OffsetBuffer};
-use arrow_cast::cast;
 use arrow_schema::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use arrow_select::nullif::nullif;
 use datafusion::functions::core::{get_field, named_struct};
@@ -26,6 +25,7 @@ use datafusion_physical_expr::expressions::{CastExpr, Literal};
 use datafusion_physical_plan::PhysicalExpr;
 use datafusion_physical_plan::expressions::Column;
 
+use crate::data::list_cast::cast_with_aligned_lists;
 use crate::error::{Error, Result};
 
 /// Build a projection expression coercing `input_expr` into the blob struct
@@ -331,7 +331,7 @@ impl PhysicalExpr for CoerceBlobList {
         let source = if source.data_type() == &intermediate_type {
             source
         } else {
-            cast(source.as_ref(), &intermediate_type)?
+            cast_with_aligned_lists(&source, &intermediate_type)?
         };
         let row_nulls = NullBuffer::union(
             source.logical_nulls().as_ref(),
@@ -925,6 +925,41 @@ mod tests {
             assert!(items.is_null(1));
             assert_eq!(data.value(2), b"after");
         }
+    }
+
+    #[tokio::test]
+    async fn sliced_binary_list_coerces_to_fixed_size_blob_list() {
+        use arrow_array::cast::AsArray;
+
+        let input_item = Arc::new(Field::new_list_field(DataType::Binary, true));
+        let lists = ListArray::new(
+            input_item.clone(),
+            OffsetBuffer::new(vec![0, 2, 4, 5].into()),
+            Arc::new(BinaryArray::from_iter_values([
+                b"a".as_slice(),
+                b"b".as_slice(),
+                b"c".as_slice(),
+                b"d".as_slice(),
+                b"e".as_slice(),
+            ])),
+            None,
+        );
+        let batch = batch_with_image(
+            Field::new("image", DataType::List(input_item), true),
+            Arc::new(lists.slice(1, 2)),
+        );
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new_fixed_size_list("image", wide_blob_field("item"), 2, true),
+        ]);
+
+        let result = coerce(batch, &schema).await;
+        let blobs = result.column(1).as_fixed_size_list();
+        let values = blobs.values().as_struct();
+        let data = values.column_by_name("data").unwrap().as_binary::<i64>();
+        assert_eq!(data.value(0), b"c");
+        assert_eq!(data.value(1), b"d");
+        assert!(blobs.is_null(1));
     }
 
     #[tokio::test]
