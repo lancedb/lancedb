@@ -2162,11 +2162,12 @@ impl VectorQuery {
             if results.num_columns() == 0 {
                 results = results.slice(start, len);
             } else {
-                // Materialize only the returned page rows into fresh buffers so
-                // deep pagination does not pin the entire `offset + limit`
-                // rerank window in memory.
-                let indices = UInt64Array::from_iter_values((start as u64)..((start + len) as u64));
-                results = arrow_select::take::take_record_batch(&results, &indices)?;
+                // Compact the sliced page so deep pagination releases discarded
+                // window buffers across all Arrow layouts (including `Utf8View`,
+                // `BinaryView`, `Dictionary`, `ListView`, and nested columns).
+                results = crate::dataloader::permutation::sort::compact_batch_sliced(
+                    &results.slice(start, len),
+                )?;
             }
         }
 
@@ -5118,6 +5119,141 @@ mod tests {
         assert!(
             eof_wide_bytes < 4096,
             "EOF empty page ({eof_wide_bytes} B) must not retain rerank window buffers"
+        );
+
+        // End-to-end custom hybrid reranker returning shared-buffer Arrow columns
+        // (`Utf8View` + `Dictionary<UInt16, Utf8>` with distinct 1 KiB payloads per row):
+        // deep pagination must preserve values and schema while compacting away
+        // unreferenced view data buffers and dictionary entries.
+        #[derive(Debug)]
+        struct WideViewDictReranker;
+
+        #[async_trait::async_trait]
+        impl Reranker for WideViewDictReranker {
+            async fn rerank_hybrid(
+                &self,
+                query: &str,
+                vector_results: RecordBatch,
+                fts_results: RecordBatch,
+            ) -> Result<RecordBatch> {
+                use arrow_array::types::Int32Type;
+                use arrow_array::{ArrayRef, DictionaryArray, StringViewArray, UInt16Array};
+
+                let base = RRFReranker::default()
+                    .rerank_hybrid(query, vector_results, fts_results)
+                    .await?;
+                let n = base.num_rows();
+                let ids = base["id"].as_primitive::<Int32Type>();
+                let pad = "x".repeat(1024);
+                let view_vals: Vec<String> = (0..n)
+                    .map(|i| format!("view-{:04}-{pad}", ids.value(i)))
+                    .collect();
+                let dict_vals: Vec<String> = (0..n)
+                    .map(|i| format!("dict-{:04}-{pad}", ids.value(i)))
+                    .collect();
+                let view_col: ArrayRef = Arc::new(StringViewArray::from_iter_values(
+                    view_vals.iter().map(String::as_str),
+                ));
+                let dict_keys = UInt16Array::from_iter_values(0..n as u16);
+                let dict_values: ArrayRef = Arc::new(StringArray::from(dict_vals));
+                let dict_col: ArrayRef = Arc::new(
+                    DictionaryArray::try_new(dict_keys, dict_values)
+                        .expect("valid dictionary array"),
+                );
+
+                let batch = base.try_with_column(
+                    ArrowField::new("summary_view", DataType::Utf8View, false),
+                    view_col,
+                )?;
+                Ok(batch.try_with_column(
+                    ArrowField::new(
+                        "category_dict",
+                        DataType::Dictionary(Box::new(DataType::UInt16), Box::new(DataType::Utf8)),
+                        false,
+                    ),
+                    dict_col,
+                )?)
+            }
+        }
+
+        let vd_full = wide_table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(query_vec.as_slice())
+            .unwrap()
+            .rerank(Arc::new(WideViewDictReranker))
+            .limit(122)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let vd_full_batch = concat_batches(&vd_full[0].schema(), &vd_full).unwrap();
+        let vd_full_bytes: usize = vd_full.iter().map(RecordBatch::get_array_memory_size).sum();
+
+        let vd_page = wide_table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(query_vec.as_slice())
+            .unwrap()
+            .rerank(Arc::new(WideViewDictReranker))
+            .limit(2)
+            .offset(120)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let vd_page_batch = concat_batches(&vd_page[0].schema(), &vd_page).unwrap();
+        assert_eq!(vd_page_batch.num_rows(), 2);
+        assert_eq!(vd_page_batch.schema(), vd_full_batch.schema());
+
+        let expected_ids: Vec<i32> = vd_full_batch["id"]
+            .as_primitive::<arrow_array::types::Int32Type>()
+            .values()[120..122]
+            .to_vec();
+        let actual_ids: Vec<i32> = vd_page_batch["id"]
+            .as_primitive::<arrow_array::types::Int32Type>()
+            .values()
+            .to_vec();
+        assert_eq!(actual_ids, expected_ids);
+
+        let view_col = vd_page_batch["summary_view"]
+            .as_any()
+            .downcast_ref::<arrow_array::StringViewArray>()
+            .expect("summary_view must stay Utf8View");
+        let dict_col = vd_page_batch["category_dict"]
+            .as_any()
+            .downcast_ref::<arrow_array::DictionaryArray<arrow_array::types::UInt16Type>>()
+            .expect("category_dict must stay Dictionary<UInt16, Utf8>");
+        let dict_strs = dict_col
+            .values()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("dictionary values must be Utf8");
+        let pad = "x".repeat(1024);
+        for (row, id) in expected_ids.iter().enumerate() {
+            assert_eq!(view_col.value(row), format!("view-{id:04}-{pad}"));
+            let key = dict_col.keys().value(row) as usize;
+            assert_eq!(dict_strs.value(key), format!("dict-{id:04}-{pad}"));
+        }
+
+        let vd_page_bytes: usize = vd_page.iter().map(RecordBatch::get_array_memory_size).sum();
+        assert!(
+            vd_page_bytes * 4 < vd_full_bytes,
+            "Utf8View/Dictionary deep page ({vd_page_bytes} B) must not retain full window ({vd_full_bytes} B)"
+        );
+        assert!(
+            view_col.get_array_memory_size() < 8 * 1024,
+            "compacted 2-row Utf8View ({} B) must not retain 122 KiB of discarded strings",
+            view_col.get_array_memory_size()
+        );
+        assert!(
+            dict_col.get_array_memory_size() < 8 * 1024,
+            "compacted 2-row Dictionary ({} B) must not retain 122 KiB of discarded entries",
+            dict_col.get_array_memory_size()
         );
 
         // Documented growing-window caveat: across DIFFERENT candidate windows
