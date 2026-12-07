@@ -249,6 +249,17 @@ impl std::fmt::Display for LanceNamespaceDatabase {
     }
 }
 
+/// A failed namespace lookup never reads as a missing table, even from a server that gives
+/// a missing namespace the table-not-found code.
+fn namespace_lookup_error(error: lance::Error) -> Error {
+    match error {
+        lance::Error::Namespace { source, .. } => Error::Runtime {
+            message: format!("Namespace error: {source}"),
+        },
+        other => other.into(),
+    }
+}
+
 #[async_trait]
 impl Database for LanceNamespaceDatabase {
     fn uri(&self) -> &str {
@@ -633,12 +644,26 @@ impl Database for LanceNamespaceDatabase {
             id: Some(table_id),
             ..Default::default()
         };
-        self.namespace
+        match self
+            .namespace
             .drop_table(drop_request)
             .await
-            .map_err(|e| map_namespace_lance_error(e, name))?;
-
-        Ok(())
+            .map_err(|e| map_namespace_lance_error(e, name))
+        {
+            // Some backends, such as the manifest-backed directory namespace, report a table in
+            // a missing namespace as a missing table, which `ignore_missing` would hide.
+            Err(error @ Error::TableNotFound { .. }) if !namespace_path.is_empty() => {
+                self.namespace
+                    .describe_namespace(DescribeNamespaceRequest {
+                        id: Some(namespace_path.to_vec()),
+                        ..Default::default()
+                    })
+                    .await
+                    .map_err(namespace_lookup_error)?;
+                Err(error)
+            }
+            result => result.map(|_| ()),
+        }
     }
 
     #[allow(deprecated)]
@@ -2036,6 +2061,42 @@ mod tests {
         ) -> lance_core::Result<lance_namespace::models::DropTableResponse> {
             self.inner.drop_table(request).await
         }
+    }
+
+    /// The manifest-backed directory namespace reports a table in a missing namespace as a
+    /// missing table, so `ignore_missing` must not hide a mistyped namespace.
+    #[tokio::test]
+    async fn test_drop_table_in_a_missing_namespace_is_not_a_missing_table() {
+        let tmp_dir = tempdir().unwrap();
+        let properties = HashMap::from([(
+            "root".to_string(),
+            tmp_dir.path().to_str().unwrap().to_string(),
+        )]);
+        let conn = connect_namespace("dir", properties)
+            .execute()
+            .await
+            .unwrap();
+        conn.create_namespace(CreateNamespaceRequest {
+            id: Some(vec!["ns".into()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        for ignore_missing in [false, true] {
+            let error = conn
+                .drop_table("t", &["absent".into()])
+                .ignore_missing(ignore_missing)
+                .await
+                .unwrap_err();
+            assert!(!matches!(error, Error::TableNotFound { .. }), "{error:?}");
+        }
+        let error = conn.drop_table("t", &["ns".into()]).await.unwrap_err();
+        assert!(matches!(error, Error::TableNotFound { .. }), "{error:?}");
+        conn.drop_table("t", &["ns".into()])
+            .ignore_missing(true)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
