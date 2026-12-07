@@ -1695,28 +1695,65 @@ async fn commit_initial_version_atomic_versions(
     let manifest_bytes_stage = manifest_bytes.clone();
     let temp_ver_dirname_stage = temp_ver_dirname.clone();
 
+    // Owns both `temp_ver` and newly created parent directories from the moment
+    // they are created inside `spawn_blocking`. Even if the async caller is
+    // cancelled before receiving the blocking worker's return value or during
+    // `head().await`, `Drop` removes `.lancedb_ver_*` first and then cleans up
+    // any empty parent directories created by this attempt.
+    struct StagedVersionCommit {
+        temp_ver: Option<StagingDirGuard>,
+        created_chain: Option<CreatedParentChain>,
+    }
+
+    impl StagedVersionCommit {
+        fn into_parts(mut self) -> (CreatedParentChain, StagingDirGuard) {
+            let created_chain = self
+                .created_chain
+                .take()
+                .expect("created_chain present before publish");
+            let temp_ver = self
+                .temp_ver
+                .take()
+                .expect("temp_ver present before publish");
+            (created_chain, temp_ver)
+        }
+    }
+
+    impl Drop for StagedVersionCommit {
+        fn drop(&mut self) {
+            drop(self.temp_ver.take());
+            if let Some(chain) = self.created_chain.take() {
+                cleanup_empty_created_parents(&chain.created_dirs);
+            }
+        }
+    }
+
     // Stage the manifest file inside a private per-commit temporary directory
     // before reading its ETag so the returned `e_tag` is strictly bound to this
     // commit's own inode/mtime/size and can never observe a replacement writer's
     // file after publication (matching `LocalFileSystem::put_opts`).
-    let (created_chain, temp_ver) = tokio::task::spawn_blocking(
-        move || -> std::result::Result<(CreatedParentChain, StagingDirGuard), CommitError> {
+    let staged = tokio::task::spawn_blocking(
+        move || -> std::result::Result<StagedVersionCommit, CommitError> {
             let created_chain = ensure_dir_all_tracking_ancestors(&final_dir_stage)
                 .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?;
+            let mut staged = StagedVersionCommit {
+                temp_ver: None,
+                created_chain: Some(created_chain),
+            };
 
             let temp_ver_path = final_dir_stage.join(&temp_ver_dirname_stage);
             let temp_ver = StagingDirGuard::create_exclusive_with_mode(temp_ver_path, false)
-                .map_err(|e| {
-                    cleanup_empty_created_parents(&created_chain.created_dirs);
-                    CommitError::OtherError(lance::Error::io(e.to_string()))
-                })?;
-            let write_res: std::result::Result<(), CommitError> = (|| {
+                .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?;
+            staged.temp_ver = Some(temp_ver);
+            let temp_ver_ref = staged.temp_ver.as_ref().expect("temp_ver just set");
+
+            {
                 use std::io::Write;
                 #[cfg(unix)]
                 let mut f = {
                     use rustix::fs::{OFlags, openat};
                     let fd = openat(
-                        temp_ver.dir_fd(),
+                        temp_ver_ref.dir_fd(),
                         &manifest_filename_stage,
                         OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
                         default_unix_file_mode(),
@@ -1730,7 +1767,7 @@ async fn commit_initial_version_atomic_versions(
                 };
                 #[cfg(not(unix))]
                 let mut f = {
-                    let staged_manifest = temp_ver.path().join(&manifest_filename_stage);
+                    let staged_manifest = temp_ver_ref.path().join(&manifest_filename_stage);
                     std::fs::OpenOptions::new()
                         .write(true)
                         .create_new(true)
@@ -1743,41 +1780,18 @@ async fn commit_initial_version_atomic_versions(
                     f.sync_all()
                         .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?;
                 }
-                drop(f);
-                #[cfg(unix)]
-                if local_fsync {
-                    rustix::fs::fsync(temp_ver.dir_fd()).map_err(|e| {
-                        CommitError::OtherError(lance::Error::io(
-                            std::io::Error::from(e).to_string(),
-                        ))
-                    })?;
-                }
-                Ok(())
-            })();
-            if let Err(err) = write_res {
-                drop(temp_ver);
-                cleanup_empty_created_parents(&created_chain.created_dirs);
-                return Err(err);
             }
-            Ok((created_chain, temp_ver))
+            #[cfg(unix)]
+            if local_fsync {
+                rustix::fs::fsync(temp_ver_ref.dir_fd()).map_err(|e| {
+                    CommitError::OtherError(lance::Error::io(std::io::Error::from(e).to_string()))
+                })?;
+            }
+            Ok(staged)
         },
     )
     .await
     .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))??;
-
-    // Declare parent-cleanup guard BEFORE `temp_ver` so on `head` error or task
-    // cancellation `temp_ver` drops first (removing `.lancedb_ver_*`), leaving
-    // newly created empty parent directories removable.
-    struct CreatedParentsCleanupGuard(Option<CreatedParentChain>);
-    impl Drop for CreatedParentsCleanupGuard {
-        fn drop(&mut self) {
-            if let Some(chain) = self.0.take() {
-                cleanup_empty_created_parents(&chain.created_dirs);
-            }
-        }
-    }
-    let mut created_chain_guard = CreatedParentsCleanupGuard(Some(created_chain));
-    let mut temp_ver = temp_ver;
 
     let staged_e_tag = object_store
         .inner
@@ -1785,11 +1799,6 @@ async fn commit_initial_version_atomic_versions(
         .await
         .map_err(|e| CommitError::OtherError(e.into()))?
         .e_tag;
-
-    let created_chain = created_chain_guard
-        .0
-        .take()
-        .expect("created_chain present before publish");
 
     let final_dir = final_dir.to_path_buf();
     let final_versions_dir = final_dir.join("_versions");
@@ -1802,6 +1811,7 @@ async fn commit_initial_version_atomic_versions(
     let base_path_str = base_path.to_string();
 
     tokio::task::spawn_blocking(move || -> std::result::Result<(), CommitError> {
+        let (created_chain, mut temp_ver) = staged.into_parts();
 
         // On Windows, `std::fs::rename` fails if the destination directory exists even
         // when empty; `remove_dir` atomically removes ONLY an empty `_versions` dir
@@ -7093,16 +7103,14 @@ mod tests {
             .execute()
             .await
             .unwrap();
-        table.add(int_batch(vec![4, 5])).execute().await.unwrap();
-        assert_eq!(table.version().await.unwrap(), 2);
 
         let ds = table.as_native().unwrap().dataset.get().await.unwrap();
         let exp_loc = ds.branch_location().find_branch(Some("exp")).unwrap();
-        let (_, exp_obj_path) = ObjectStore::from_uri(&exp_loc.uri).await.unwrap();
+        let (exp_store, exp_obj_path) = ObjectStore::from_uri(&exp_loc.uri).await.unwrap();
         let exp_dir = PathBuf::from(lance_io::local::to_local_path(&exp_obj_path));
 
-        // Commit A creates `exp` from source version 1 ([1, 2, 3]) and pauses
-        // right after publishing its version-1 manifest.
+        // Commit A creates `exp` from source version 1 and pauses right after
+        // publishing its version-1 manifest (`18446744073709551614.manifest`).
         let a_entered = Arc::new(tokio::sync::Notify::new());
         let a_release = Arc::new(tokio::sync::Notify::new());
         let a_entered_fut = a_entered.notified();
@@ -7120,33 +7128,89 @@ mod tests {
         let task_a = tokio::spawn(async move { ds_a.create_branch("exp", 1, None).await });
         a_entered_fut.await;
 
+        // Capture A's published version-1 manifest path and on-disk ETag BEFORE
+        // deleting `exp`. Keep a read-only handle open on Unix so the kernel
+        // cannot recycle A's inode number when B creates its replacement file.
+        let v1_manifest_path = ManifestNamingScheme::V2.manifest_path(&exp_obj_path, 1);
+        let e_tag_a_on_disk = exp_store
+            .inner
+            .head(&v1_manifest_path)
+            .await
+            .unwrap()
+            .e_tag
+            .expect("local manifest must have an ETag");
+        #[cfg(unix)]
+        let _keep_a_inode_alive = std::fs::File::open(PathBuf::from(
+            lance_io::local::to_local_path(&v1_manifest_path),
+        ))
+        .unwrap();
+
         // While A is paused post-publish, delete `exp` and recreate `exp` from
-        // source version 2 ([1, 2, 3, 4, 5]) via Commit B.
+        // the SAME source version 1 via Commit B so both commits publish the
+        // exact same manifest filename and version (`version == 1`).
         let mut ds_del = (*ds).clone();
         ds_del.force_delete_branch("exp").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
 
         let mut ds_b = (*ds).clone();
-        let branch_b = ds_b.create_branch("exp", 2, None).await.unwrap();
-        assert_eq!(branch_b.count_rows(None).await.unwrap(), 5);
+        let branch_b = ds_b.create_branch("exp", 1, None).await.unwrap();
+        assert_eq!(branch_b.manifest_location().path, v1_manifest_path);
+        let e_tag_b_on_disk = branch_b
+            .manifest_location()
+            .e_tag
+            .clone()
+            .expect("recreated branch B manifest must have an ETag");
+        assert_ne!(
+            e_tag_a_on_disk, e_tag_b_on_disk,
+            "recreated branch B must have a distinct ETag from deleted branch A"
+        );
+        let txn_b = branch_b
+            .manifest()
+            .transaction_file
+            .clone()
+            .expect("branch B manifest must record its transaction file");
 
-        // Resume Commit A and keep its returned Dataset handle. Because A's
-        // ETag is bound to A's own staged file (never read from `head(path)`
-        // after B replaced it), A must NOT adopt B's ETag or poison
-        // `DSMetadataCache` under B's ETag.
+        // Resume Commit A and keep its returned Dataset handle. A must retain
+        // its own pre-deletion ETag (NEVER B's ETag), must not poison
+        // `DSMetadataCache` under B's ETag, and `checkout_latest()` on A's
+        // handle must advance to B's manifest (`txn_b`).
         a_release.notify_one();
         let mut branch_a = task_a.await.unwrap().unwrap();
+        assert_eq!(
+            branch_a.manifest_location().e_tag.as_deref(),
+            Some(e_tag_a_on_disk.as_str()),
+            "Commit A must return A's own staged ETag, not B's replacement ETag"
+        );
+        let txn_a = branch_a
+            .manifest()
+            .transaction_file
+            .clone()
+            .expect("branch A manifest must record its transaction file");
+        assert_ne!(txn_a, txn_b);
+
         branch_a.checkout_latest().await.unwrap();
         assert_eq!(
-            branch_a.count_rows(None).await.unwrap(),
-            5,
-            "A's handle calling checkout_latest() must see B's 5 rows, not A's stale 3 rows"
+            branch_a.manifest().transaction_file.as_deref(),
+            Some(txn_b.as_str()),
+            "A's handle calling checkout_latest() must see B's transaction_file, not A's stale commit"
+        );
+        assert_eq!(
+            branch_a.manifest_location().e_tag.as_deref(),
+            Some(e_tag_b_on_disk.as_str()),
         );
 
         let checked_out = table.checkout_branch("exp", None).await.unwrap();
+        let checked_out_ds = checked_out
+            .as_native()
+            .unwrap()
+            .dataset
+            .get()
+            .await
+            .unwrap();
         assert_eq!(
-            read_ids(&checked_out).await,
-            vec![1, 2, 3, 4, 5],
-            "shared session metadata cache must not serve A's stale manifest for B"
+            checked_out_ds.manifest().transaction_file.as_deref(),
+            Some(txn_b.as_str()),
+            "shared session metadata cache must serve B's manifest, not A's stale manifest"
         );
     }
 }
