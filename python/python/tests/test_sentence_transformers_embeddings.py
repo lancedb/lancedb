@@ -7,18 +7,17 @@ from lancedb.embeddings import get_registry
 from lancedb.embeddings.sentence_transformers import SentenceTransformerEmbeddings
 from lancedb.pydantic import LanceModel, Vector
 
-# The "query" prompt in config_sentence_transformers.json of Qwen/Qwen3-Embedding-0.6B
-QUERY_PROMPT = (
-    "Instruct: Given a web search query, retrieve relevant passages that answer "
-    "the query\nQuery:"
-)
+# The retrieval prompts in config_sentence_transformers.json of
+# google/embeddinggemma-300m
+QUERY_PROMPT = "task: search result | query: "
+DOCUMENT_PROMPT = "title: none | text: "
 
 
 class FakeSentenceTransformer:
     """Behaves like sentence-transformers 5, where encode_query and
     encode_document add the model's own prompts."""
 
-    prompts = {"query": QUERY_PROMPT, "document": ""}
+    prompts = {"query": QUERY_PROMPT, "document": DOCUMENT_PROMPT}
 
     def __init__(self):
         self.encoded = []
@@ -52,7 +51,7 @@ def use_model(monkeypatch, model):
     )
 
 
-def test_query_uses_the_model_query_prompt(monkeypatch):
+def test_queries_and_rows_use_the_model_prompts(monkeypatch):
     model = FakeSentenceTransformer()
     use_model(monkeypatch, model)
     func = get_registry().get("sentence-transformers").create(name="org/model")
@@ -62,11 +61,11 @@ def test_query_uses_the_model_query_prompt(monkeypatch):
 
     assert model.encoded == [
         QUERY_PROMPT + "how much protein should a female eat",
-        "Protein needs depend on body weight.",
+        DOCUMENT_PROMPT + "Protein needs depend on body weight.",
     ]
 
 
-def test_table_search_embeds_the_query_with_the_query_prompt(monkeypatch, tmp_path):
+def test_table_embeds_rows_and_queries_with_the_model_prompts(monkeypatch, tmp_path):
     model = FakeSentenceTransformer()
     use_model(monkeypatch, model)
     func = get_registry().get("sentence-transformers").create(name="org/model")
@@ -79,7 +78,7 @@ def test_table_search_embeds_the_query_with_the_query_prompt(monkeypatch, tmp_pa
     table.add([{"text": "Protein needs depend on body weight."}])
     table.search("how much protein should a female eat").limit(1).to_list()
 
-    assert "Protein needs depend on body weight." in model.encoded
+    assert DOCUMENT_PROMPT + "Protein needs depend on body weight." in model.encoded
     assert model.encoded[-1] == QUERY_PROMPT + "how much protein should a female eat"
 
 

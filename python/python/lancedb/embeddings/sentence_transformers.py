@@ -19,6 +19,12 @@ class SentenceTransformerEmbeddings(TextEmbeddingFunction):
 
     https://huggingface.co/sentence-transformers
 
+    Search queries are embedded with the model's ``query`` prompt and rows with
+    its ``document``, ``passage`` or ``corpus`` prompt when the model defines
+    them, through ``encode_query`` and ``encode_document`` (sentence-transformers
+    5.0 and later). Older sentence-transformers versions embed both with
+    ``encode`` and no prompt.
+
     Parameters
     ----------
     name : str, default "all-MiniLM-L6-v2"

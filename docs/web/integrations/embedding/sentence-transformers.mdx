@@ -15,6 +15,8 @@ Sentence transformer embeddings are normalized by default. It is recommended to 
 Setting `trust_remote_code=True` allows the model to execute arbitrary code from its HuggingFace repository during loading. Only enable it for repositories you trust, and pin `revision` to a commit hash. When a table using such a model is opened in a new process, the model must be approved with `get_registry().allow_remote_code(...)`. See [Trusting remote code and custom endpoints](/embedding#trusting-remote-code-and-custom-endpoints).
 </Warning>
 
+Many retrieval models store their query instruction, and some a document prefix, as prompts in their sentence-transformers configuration, for example Qwen3-Embedding (`Instruct: ...\nQuery:` for queries) or EmbeddingGemma (`task: search result | query: ` for queries, `title: none | text: ` for documents). With sentence-transformers 5.0 or later, LanceDB embeds search queries with `encode_query` and table rows with `encode_document`, which apply these prompts. Older sentence-transformers versions embed both with `encode` and no prompt. All rows of a table should be embedded the same way, so re-embed a table built with a document-prompt model if you move it across that version.
+
 | Parameter | Type | Default Value | Description |
 |---|---|---|---|
 | `name` | `str` | `all-MiniLM-L6-v2` | The name of the model |
