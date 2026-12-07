@@ -2,7 +2,7 @@
 name = "lancedb"
 version = "0.43.0-beta.5"
 edition.workspace = true
-description = "LanceDB: A serverless, low-latency vector database for AI applications"
+description = "LanceDB: The multimodal lakehouse for AI, where teams store, generate features, search, and curate the data that trains their models, on the open Lance format"
 license.workspace = true
 repository.workspace = true
 keywords.workspace = true

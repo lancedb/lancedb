@@ -13,8 +13,8 @@ edition = "2024"
 authors = ["LanceDB Devs <dev@lancedb.com>"]
 license = "Apache-2.0"
 repository = "https://github.com/lancedb/lancedb"
-description = "Serverless, low-latency vector database for AI applications"
-keywords = ["lancedb", "lance", "database", "vector", "search"]
+description = "The multimodal lakehouse for AI. Store, search, curate and train on multimodal data in the open Lance format"
+keywords = ["lancedb", "lance", "multimodal", "lakehouse", "vector-database"]
 categories = ["database-implementations"]
 rust-version = "1.98.0"
 
