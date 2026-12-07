@@ -1310,8 +1310,8 @@ would be returned again.
 SQL response failures raise `SqlError`, retaining the numeric `grpc_code` and
 `request_id`. Servers that report a recognized `x-lancedb-error-code` select a
 specific input-error subclass. HTTP failures use the corresponding `HttpError`
-subclass. Missing metadata stays absent; diagnostic text is never used to guess
-the error type. An Internal or Unavailable response remains a server failure,
+subclass. Specific input-error subclasses require server metadata.
+An Internal or Unavailable response remains a server failure,
 even if its message or metadata resembles an input error.
 
 For errors that can arrive over either transport, catch the shared input type:
@@ -1331,6 +1331,12 @@ except (HttpError, SqlError) as error:
 `ReferenceNotFoundError` identifies a missing branch or table reference. Table
 errors are `TableNotFoundError` for HTTP and `SqlTableNotFoundError` for SQL;
 both remain compatible with `lance_namespace.errors.TableNotFoundError`.
+
+When an older Enterprise server reports that the requested tag does not exist,
+`table.tags.get_version(tag)` raises a plain `lancedb.remote.errors.HttpError`.
+Catch `HttpError` and inspect the server diagnostic if you need to distinguish
+a missing tag from a missing table. Both can return HTTP 404. A server that
+supplies the `reference_not_found` error code selects `ReferenceNotFoundError`.
 
 A background SQL job still raises `JobFailedError`. Its `__cause__` is the typed
 `SqlError` when available, and both carry the current `request_id` and original
