@@ -784,9 +784,9 @@ impl ListingDatabase {
                 // Deleting a prefix that holds nothing succeeds on an object store, so
                 // without this a missing table would only be reported on local disk,
                 // where `remove_dir_all` already fails with `NotFound`. It runs before
-                // anything is deleted, so a missing table, or a listing that fails, leaves
-                // the table as it was. A caller that ignores missing tables has no use for
-                // the answer, so skips the listing.
+                // anything is deleted, so a listing that fails leaves the table as it was.
+                // A caller that ignores missing tables has no use for the answer, so skips
+                // the listing.
                 if !ignore_missing
                     && !self.object_store.has_direct_local_paths()
                     && futures::TryStreamExt::try_next(
@@ -795,6 +795,10 @@ impl ListingDatabase {
                     .await?
                     .is_none()
                 {
+                    // An external manifest store such as DynamoDB can still hold the
+                    // table's versions after its objects were removed, and those would
+                    // shadow a table recreated at the same path.
+                    commit_handler.delete(&full_path).await?;
                     return Err(Error::TableNotFound {
                         name: name.clone(),
                         source: format!("no objects found under {full_path}").into(),
