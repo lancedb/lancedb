@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 from datetime import timedelta
+import dataclasses
 import random
 import struct
 from typing import get_args, get_type_hints
@@ -1021,6 +1022,19 @@ async def test_create_vector_index_kmeans_algorithm(
     indices = await some_table.list_indices()
     assert len(indices) == 1
     assert indices[0].index_type == expected_index_type
+
+
+@pytest.mark.parametrize("config_cls", [HnswPq, HnswSq, IvfFlat, IvfSq, IvfPq, IvfRq])
+def test_kmeans_algorithm_keeps_accelerator_position(config_cls):
+    # Positional calls that set accelerator must keep binding it after
+    # kmeans_algorithm was added.
+    fields = [field.name for field in dataclasses.fields(config_cls)]
+    accelerator_position = fields.index("accelerator")
+    defaults = config_cls()
+    args = [getattr(defaults, name) for name in fields[:accelerator_position]]
+    config = config_cls(*args, "cuda")
+    assert config.accelerator == "cuda"
+    assert config.kmeans_algorithm is None
 
 
 @pytest.mark.asyncio
