@@ -144,8 +144,9 @@ tbl = db.create_table("images", data)
 # Transform: add a feature column without rewriting the table
 tbl.add_columns({"aspect_ratio": "CAST(width AS FLOAT) / height"})
 
-# Search: find similar images, filtered on the new feature
-hits = tbl.search(np.random.rand(64)).where("aspect_ratio >= 1").limit(10).to_pandas()
+# Search: find images similar to photo 1, filtered on the new feature
+query_embedding = data[1]["vector"]
+hits = tbl.search(query_embedding).where("aspect_ratio >= 1").limit(10).to_pandas()
 
 # Curate: drop low-quality rows
 tbl.delete("aspect_ratio < 1 OR caption IS NULL")
