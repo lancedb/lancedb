@@ -5045,10 +5045,7 @@ mod tests {
         )
         .unwrap();
         let wide_table = conn
-            .create_table(
-                "hybrid_offset_memory_test",
-                RecordBatchIterator::new(vec![Ok(wide_batch)], wide_schema),
-            )
+            .create_table("hybrid_offset_memory_test", wide_batch)
             .execute()
             .await
             .unwrap();
