@@ -5226,6 +5226,11 @@ class LanceTable(Table):
 
         branch = self.current_branch()
         version = None if branch is not None else self.version
+        # Pass caller options and let Lance resolve and refresh namespace credentials.
+        storage_options = self._conn.storage_options
+        if self._storage_options:
+            storage_options = {**(storage_options or {}), **self._storage_options}
+
         namespace_client = self._namespace_client
         if namespace_client is None:
             conn_uri = getattr(self._conn, "uri", "")
@@ -5237,7 +5242,7 @@ class LanceTable(Table):
             table_id = self._namespace_path + [self.name]
             ds = lance.dataset(
                 version=version,
-                storage_options=self._conn.storage_options,
+                storage_options=storage_options,
                 namespace_client=namespace_client,
                 table_id=table_id,
                 **kwargs,
@@ -5246,7 +5251,7 @@ class LanceTable(Table):
             ds = lance.dataset(
                 self._dataset_path,
                 version=version,
-                storage_options=self._conn.storage_options,
+                storage_options=storage_options,
                 **kwargs,
             )
         if branch is not None:
