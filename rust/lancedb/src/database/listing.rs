@@ -881,9 +881,11 @@ impl ListingDatabase {
         data_schema: &arrow_schema::Schema,
     ) -> Result<Arc<dyn BaseTable>> {
         match mode {
-            CreateTableMode::Create => Err(Error::TableAlreadyExists {
-                name: table_name.to_string(),
-            }),
+            CreateTableMode::Create | CreateTableMode::Overwrite => {
+                Err(Error::TableAlreadyExists {
+                    name: table_name.to_string(),
+                })
+            }
             CreateTableMode::ExistOk(callback) => {
                 let req = OpenTableRequest {
                     name: table_name.to_string(),
@@ -912,7 +914,6 @@ impl ListingDatabase {
 
                 Ok(table)
             }
-            CreateTableMode::Overwrite => unreachable!(),
         }
     }
 }

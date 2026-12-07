@@ -83,6 +83,8 @@ pub mod test_hooks {
     > = LazyLock::new(|| Mutex::new(HashMap::new()));
     static INJECT_POST_VERSIONS_RENAME_FSYNC_ERR: LazyLock<Mutex<HashSet<std::path::PathBuf>>> =
         LazyLock::new(|| Mutex::new(HashSet::new()));
+    static INJECT_RECOVERY_ROLLBACK_UNLINK_ERR: LazyLock<Mutex<HashSet<std::path::PathBuf>>> =
+        LazyLock::new(|| Mutex::new(HashSet::new()));
     static WORKER_DONE_NOTIFIES: LazyLock<Mutex<HashMap<String, std::sync::Arc<Notify>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -104,6 +106,19 @@ pub mod test_hooks {
     impl Drop for FsyncErrHookGuard {
         fn drop(&mut self) {
             INJECT_POST_VERSIONS_RENAME_FSYNC_ERR
+                .lock()
+                .unwrap()
+                .remove(&self.target_dir);
+        }
+    }
+
+    pub struct RollbackUnlinkErrHookGuard {
+        target_dir: std::path::PathBuf,
+    }
+
+    impl Drop for RollbackUnlinkErrHookGuard {
+        fn drop(&mut self) {
+            INJECT_RECOVERY_ROLLBACK_UNLINK_ERR
                 .lock()
                 .unwrap()
                 .remove(&self.target_dir);
@@ -215,6 +230,18 @@ pub mod test_hooks {
         }
     }
 
+    pub fn arm_recovery_rollback_unlink_error(
+        target_dir: &std::path::Path,
+    ) -> RollbackUnlinkErrHookGuard {
+        INJECT_RECOVERY_ROLLBACK_UNLINK_ERR
+            .lock()
+            .unwrap()
+            .insert(target_dir.to_path_buf());
+        RollbackUnlinkErrHookGuard {
+            target_dir: target_dir.to_path_buf(),
+        }
+    }
+
     pub(super) async fn pause_before_rename(table_name: &str) {
         let hook = BEFORE_RENAME_HOOKS.lock().unwrap().remove(table_name);
         if let Some(hook) = hook {
@@ -269,6 +296,13 @@ pub mod test_hooks {
 
     pub(super) fn take_post_versions_rename_fsync_error(target_dir: &std::path::Path) -> bool {
         INJECT_POST_VERSIONS_RENAME_FSYNC_ERR
+            .lock()
+            .unwrap()
+            .remove(target_dir)
+    }
+
+    pub(super) fn take_recovery_rollback_unlink_error(target_dir: &std::path::Path) -> bool {
+        INJECT_RECOVERY_ROLLBACK_UNLINK_ERR
             .lock()
             .unwrap()
             .remove(target_dir)
@@ -366,11 +400,12 @@ fn open_dir_anchor(path: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
 /// is true or process-umask default when false) and automatically removed on
 /// drop unless disarmed after atomic publication.
 ///
-/// On Unix, cleanup is bound to the exact `(parent_fd, dir_name, dir_fd, (dev, ino))`
-/// created by this guard so a replacement directory or symlink swapped into a
-/// shared parent directory is never deleted or traversed on drop. Publication
-/// verifies `(dev, ino)` before calling `renameat` (the strongest check POSIX
-/// `renameat` supports without an inode-keyed rename syscall).
+/// On Unix, cleanup recursively empties the original `dir_fd` using
+/// `*at`/`NOFOLLOW` operations and verifies `(dev, ino)` before calling
+/// `unlinkat(REMOVEDIR)` so a replacement directory or symlink swapped into a
+/// shared parent directory is never recursively traversed. Publication
+/// verifies `(dev, ino)` before calling `renameat` (within POSIX's name-based
+/// `renameat`/`unlinkat` semantics).
 struct StagingDirGuard {
     path: PathBuf,
     #[cfg(unix)]
@@ -1608,11 +1643,39 @@ async fn commit_initial_version_atomic_versions(
                     .has_conflicting_v1_manifest(&opposite_v1_filename)
                     .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))?
                 {
-                    let _ = verified_versions.remove_file(&manifest_filename);
+                    let remove_res = {
+                        #[cfg(test)]
+                        {
+                            if test_hooks::take_recovery_rollback_unlink_error(&final_dir) {
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::PermissionDenied,
+                                    "injected recovery rollback unlink error",
+                                ))
+                            } else {
+                                verified_versions.remove_file(&manifest_filename)
+                            }
+                        }
+                        #[cfg(not(test))]
+                        {
+                            verified_versions.remove_file(&manifest_filename)
+                        }
+                    };
                     drop(lock_file);
                     drop(temp_ver);
                     cleanup_empty_created_parents(&created_chain.created_dirs);
-                    return Err(v1_conflict_error(strict_create_only, base_path_str));
+                    return match remove_res {
+                        Ok(()) => Err(v1_conflict_error(strict_create_only, base_path_str)),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            Err(v1_conflict_error(strict_create_only, base_path_str))
+                        }
+                        Err(remove_err) => Err(CommitError::OtherError(lance::Error::io(format!(
+                            "Conflicting initial manifest detected in '{}' and removing our \
+                             staged manifest '{}' failed (both v1 manifests may remain on disk): {}",
+                            final_versions_dir.display(),
+                            manifest_filename,
+                            remove_err
+                        )))),
+                    };
                 }
 
                 // Unlink after the manifest is published so any waiter waking on the
@@ -1714,7 +1777,11 @@ impl CommitHandler for AtomicInitialVersionCommitHandler {
     }
 
     fn propagate_commit_error_after_success(&self) -> bool {
-        self.local_fsync || self.inner.propagate_commit_error_after_success()
+        // Always propagate errors returned after our local manifest was linked/renamed
+        // (both `local_fsync` durability failures and failed cross-scheme rollback
+        // unlinks) so Lance never silently turns a failed rollback or unconfirmed
+        // fsync into `Ok` when our manifest is still readable on disk.
+        true
     }
 
     async fn resolve_latest_location(
@@ -2106,7 +2173,11 @@ impl CommitHandler for ReplayCommitHandler {
     }
 
     fn propagate_commit_error_after_success(&self) -> bool {
-        self.local_fsync || self.inner.propagate_commit_error_after_success()
+        // Always propagate errors returned after our local manifest was linked/renamed
+        // (both `local_fsync` durability failures and failed cross-scheme rollback
+        // unlinks) so Lance never silently turns a failed rollback or unconfirmed
+        // fsync into `Ok` when our manifest is still readable on disk.
+        true
     }
 
     async fn resolve_latest_location(
@@ -6218,6 +6289,109 @@ mod tests {
         assert!(
             raced_a.is_dir(),
             "raced_a created by the concurrent writer must survive failure cleanup"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_public_overwrite_race_on_empty_dir_returns_error_without_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let target_dir = dir.path().join("pub_overwrite_race.lance");
+        // Pre-create an empty directory (zero manifests) so public
+        // `create_table(...).mode(Overwrite)` takes the direct-create path.
+        std::fs::create_dir_all(&target_dir).unwrap();
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let hook = test_hooks::StagePauseHook {
+            entered: entered.clone(),
+            release: release.clone(),
+        };
+        let _guard = test_hooks::arm_before_atomic_v1_commit(&target_dir, hook);
+
+        let db_overwrite = db.clone();
+        let overwrite_task = tokio::spawn(async move {
+            db_overwrite
+                .create_table("pub_overwrite_race", int_batch(vec![1, 2]))
+                .mode(crate::database::CreateTableMode::Overwrite)
+                .execute()
+                .await
+        });
+
+        entered.notified().await;
+
+        // Concurrent creator wins version 1 while the Overwrite initial-create is paused.
+        let winner = db
+            .create_table("pub_overwrite_race", int_batch(vec![10, 20, 30]))
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(read_ids(&winner).await, vec![10, 20, 30]);
+
+        release.notify_waiters();
+        let err = overwrite_task
+            .await
+            .expect("public Overwrite race must NOT panic on unreachable!()")
+            .expect_err("losing Overwrite initial-create must report TableAlreadyExists");
+        assert!(
+            matches!(err, Error::TableAlreadyExists { .. }),
+            "expected TableAlreadyExists from public Overwrite race, got {err:?}"
+        );
+
+        let reopened = db.open_table("pub_overwrite_race").execute().await.unwrap();
+        assert_eq!(read_ids(&reopened).await, vec![10, 20, 30]);
+    }
+
+    #[tokio::test]
+    async fn test_recovery_rollback_unlink_failure_is_not_masked_as_table_already_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let target_dir = dir.path().join("rollback_unlink_err.lance");
+        let versions_dir = target_dir.join("_versions");
+        std::fs::create_dir_all(&versions_dir).unwrap();
+        std::fs::write(versions_dir.join("stray.tmp"), b"orphan").unwrap();
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let hook = test_hooks::StagePauseHook {
+            entered: entered.clone(),
+            release: release.clone(),
+        };
+        let _pause_guard = test_hooks::arm_after_recovery_hard_link(&target_dir, hook);
+        let _unlink_err_guard = test_hooks::arm_recovery_rollback_unlink_error(&target_dir);
+
+        let db_clone = db.clone();
+        let v2_task = tokio::spawn(async move {
+            db_clone
+                .create_table("rollback_unlink_err", int_batch(vec![1, 2]))
+                .execute()
+                .await
+        });
+
+        entered.notified().await;
+        // Inject a conflicting V1 manifest right after V2 hard-linked its manifest,
+        // triggering rollback whose unlink is configured to fail.
+        std::fs::write(versions_dir.join("1.manifest"), b"conflicting-v1").unwrap();
+        release.notify_waiters();
+
+        let err = v2_task
+            .await
+            .unwrap()
+            .expect_err("failed rollback unlink must return an error");
+        assert!(
+            !matches!(err, Error::TableAlreadyExists { .. }),
+            "rollback unlink failure must NOT be masked as TableAlreadyExists, got {err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains("injected recovery rollback unlink error"),
+            "expected rollback unlink error details, got {err}"
         );
     }
 }
