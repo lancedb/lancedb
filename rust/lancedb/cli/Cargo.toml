@@ -6,6 +6,8 @@ description = "Command-line client for LanceDB SQL, authentication, and connecti
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 publish = ["crates-io"]
 
 [[bin]]
