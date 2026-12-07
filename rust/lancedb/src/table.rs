@@ -4284,22 +4284,6 @@ impl NativeTable {
         }
     }
 
-    /// Creates a new Table
-    ///
-    /// # Arguments
-    ///
-    /// * `uri` - The URI to the table. When namespace is not empty, the caller must
-    ///   provide an explicit URI (location) rather than deriving it from the table name.
-    /// * `name` The Table name
-    /// * `namespace` - The namespace path. When non-empty, an explicit URI must be provided.
-    /// * `batches` RecordBatch to be saved in the database.
-    /// * `params` - Write parameters.
-    /// * `namespace_client` - Optional namespace client for namespace operations
-    /// * `pushdown_operations` - Operations to push down to the namespace server
-    ///
-    /// # Returns
-    ///
-    /// * A [TableImpl] object.
     fn map_create_insert_error(name: &str, err: lance::Error) -> Error {
         if matches!(err, lance::Error::DatasetAlreadyExists { .. }) {
             return Error::TableAlreadyExists {
@@ -4330,6 +4314,22 @@ impl NativeTable {
         err.into()
     }
 
+    /// Creates a new Table
+    ///
+    /// # Arguments
+    ///
+    /// * `uri` - The URI to the table. When namespace is not empty, the caller must
+    ///   provide an explicit URI (location) rather than deriving it from the table name.
+    /// * `name` The Table name
+    /// * `namespace` - The namespace path. When non-empty, an explicit URI must be provided.
+    /// * `batches` RecordBatch to be saved in the database.
+    /// * `params` - Write parameters.
+    /// * `namespace_client` - Optional namespace client for namespace operations
+    /// * `pushdown_operations` - Operations to push down to the namespace server
+    ///
+    /// # Returns
+    ///
+    /// * A [TableImpl] object.
     #[allow(clippy::too_many_arguments)]
     pub async fn create(
         uri: &str,

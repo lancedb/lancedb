@@ -81,6 +81,9 @@ pub mod test_hooks {
     static AFTER_RECOVERY_HARD_LINK_HOOKS: LazyLock<
         Mutex<HashMap<std::path::PathBuf, StagePauseHook>>,
     > = LazyLock::new(|| Mutex::new(HashMap::new()));
+    static BEFORE_VERIFY_V1_RESOLVE_HOOKS: LazyLock<
+        Mutex<HashMap<std::path::PathBuf, StagePauseHook>>,
+    > = LazyLock::new(|| Mutex::new(HashMap::new()));
     static INJECT_POST_VERSIONS_RENAME_FSYNC_ERR: LazyLock<Mutex<HashSet<std::path::PathBuf>>> =
         LazyLock::new(|| Mutex::new(HashSet::new()));
     static INJECT_RECOVERY_ROLLBACK_UNLINK_ERR: LazyLock<Mutex<HashSet<std::path::PathBuf>>> =
@@ -250,6 +253,20 @@ pub mod test_hooks {
         }
     }
 
+    pub fn arm_before_verify_v1_resolve(
+        target_dir: &std::path::Path,
+        hook: StagePauseHook,
+    ) -> PathHookGuard {
+        BEFORE_VERIFY_V1_RESOLVE_HOOKS
+            .lock()
+            .unwrap()
+            .insert(target_dir.to_path_buf(), hook);
+        PathHookGuard {
+            slot: &BEFORE_VERIFY_V1_RESOLVE_HOOKS,
+            target_dir: target_dir.to_path_buf(),
+        }
+    }
+
     pub fn arm_post_versions_rename_fsync_error(target_dir: &std::path::Path) -> FsyncErrHookGuard {
         INJECT_POST_VERSIONS_RENAME_FSYNC_ERR
             .lock()
@@ -348,6 +365,20 @@ pub mod test_hooks {
             notified.as_mut().enable();
             hook.entered.notify_waiters();
             tokio::runtime::Handle::current().block_on(notified);
+        }
+    }
+
+    pub(super) async fn pause_before_verify_v1_resolve(target_dir: &std::path::Path) {
+        let hook = BEFORE_VERIFY_V1_RESOLVE_HOOKS
+            .lock()
+            .unwrap()
+            .remove(target_dir);
+        if let Some(hook) = hook {
+            let notified = hook.release.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            hook.entered.notify_waiters();
+            notified.await;
         }
     }
 
@@ -1451,6 +1482,50 @@ fn v1_conflict_error(_strict_create_only: bool, base_path_str: String) -> Commit
     CommitError::OtherError(lance::Error::dataset_already_exists(base_path_str))
 }
 
+/// Per-`base_path` tracker for version-1 recovery commits whose outcome became
+/// unverified after our manifest was hard-linked into `_versions` (for example,
+/// an I/O error while checking for an opposite-scheme version-1 manifest or
+/// while rolling back our hard-linked manifest).
+///
+/// Tracking per `base_path` instead of toggling a shared boolean keeps each
+/// commit's outcome isolated across overlapping creations that share the same
+/// `CommitHandler` (such as concurrent `Dataset::create_branch` calls), while
+/// preserving transient post-publication `head` recovery for other branches and
+/// `version > 1` commits when `local_fsync=false`.
+#[derive(Debug, Default)]
+struct UnverifiedV1Paths {
+    has_any: std::sync::atomic::AtomicBool,
+    paths: std::sync::Mutex<HashSet<ObjectPath>>,
+}
+
+impl UnverifiedV1Paths {
+    fn mark(&self, base_path: &ObjectPath) {
+        let mut guard = self.paths.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(base_path.clone());
+        self.has_any
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn clear(&self, base_path: &ObjectPath) {
+        if !self.has_any.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.paths.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.remove(base_path) && guard.is_empty() {
+            self.has_any
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn contains(&self, base_path: &ObjectPath) -> bool {
+        if !self.has_any.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        let guard = self.paths.lock().unwrap_or_else(|e| e.into_inner());
+        guard.contains(base_path)
+    }
+}
+
 /// Atomically publishes initial version 1 by staging the single manifest inside
 /// a hidden temporary directory within `final_dir` and renaming it onto
 /// `<final_dir>/_versions`.
@@ -1462,9 +1537,9 @@ fn v1_conflict_error(_strict_create_only: bool, base_path_str: String) -> Commit
 ///   directory regardless of publish order or write mode (`Create` vs `Overwrite`).
 /// - If `_versions` already exists only because of a stray non-manifest temp file
 ///   left by an interrupted prior write (zero committed `*.manifest` files), an
-///   atomic `O_CREAT|O_EXCL` `.lancedb_v1.lock` inside `_versions` serializes
-///   initial manifest publication without misclassifying the orphan file as an
-///   existing table.
+///   OS-kernel exclusive file lock (`.lancedb_v1.lock`) inside `_versions`
+///   serializes initial manifest publication without misclassifying the orphan
+///   file as an existing table.
 #[allow(clippy::too_many_arguments)]
 async fn commit_initial_version_atomic_versions(
     final_dir: &Path,
@@ -1472,7 +1547,7 @@ async fn commit_initial_version_atomic_versions(
     #[cfg_attr(not(unix), allow(unused_variables))] extra_first_existing: Option<&Path>,
     strict_create_only: bool,
     local_fsync: bool,
-    rollback_unlink_failed: &Arc<std::sync::atomic::AtomicBool>,
+    unverified_v1_paths: &Arc<UnverifiedV1Paths>,
     manifest: &mut Manifest,
     indices: Option<Vec<IndexMetadata>>,
     base_path: &ObjectPath,
@@ -1481,7 +1556,6 @@ async fn commit_initial_version_atomic_versions(
     naming_scheme: ManifestNamingScheme,
     transaction: Option<Transaction>,
 ) -> std::result::Result<ManifestLocation, CommitError> {
-    rollback_unlink_failed.store(false, std::sync::atomic::Ordering::Release);
     let path = naming_scheme.manifest_path(base_path, manifest.version);
     let manifest_filename = path
         .filename()
@@ -1515,7 +1589,8 @@ async fn commit_initial_version_atomic_versions(
     let final_dir_for_hook = final_dir.to_path_buf();
     let final_dir = final_dir.to_path_buf();
     let final_versions_dir = final_dir.join("_versions");
-    let rollback_unlink_failed = rollback_unlink_failed.clone();
+    let unverified_v1_paths_blocking = unverified_v1_paths.clone();
+    let base_path_blocking = base_path.clone();
     #[cfg(unix)]
     let extra_created = extra_created_parents.to_vec();
     #[cfg(unix)]
@@ -1736,9 +1811,10 @@ async fn commit_initial_version_atomic_versions(
                     Err(e) => {
                         // Our manifest is already hard-linked, but we could not
                         // verify whether an opposite-scheme v1 manifest exists:
-                        // force Lance to propagate this error rather than turning
-                        // our readable manifest into `Ok(Table)`.
-                        rollback_unlink_failed.store(true, std::sync::atomic::Ordering::Release);
+                        // mark this `base_path` unverified so Lance's
+                        // `verify_commit_outcome` returns `CommitOutcome::Unknown`
+                        // instead of turning our readable manifest into `Ok(Table)`.
+                        unverified_v1_paths_blocking.mark(&base_path_blocking);
                         drop(lock_file);
                         drop(temp_ver);
                         cleanup_empty_created_parents(&created_chain.created_dirs);
@@ -1777,7 +1853,7 @@ async fn commit_initial_version_atomic_versions(
                             Err(v1_conflict_error(strict_create_only, base_path_str))
                         }
                         Err(remove_err) => {
-                            rollback_unlink_failed.store(true, std::sync::atomic::Ordering::Release);
+                            unverified_v1_paths_blocking.mark(&base_path_blocking);
                             Err(CommitError::OtherError(lance::Error::io(format!(
                                 "Conflicting initial manifest detected in '{}' and removing our \
                                  staged manifest '{}' failed (both v1 manifests may remain on disk): {}",
@@ -1822,6 +1898,12 @@ async fn commit_initial_version_atomic_versions(
     .await
     .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))??;
 
+    // Publication, opposite-scheme conflict verification, and any requested
+    // `local_fsync` succeeded for this `base_path`, so clear any stale
+    // unverified mark (e.g., after a prior failed branch was deleted and
+    // recreated at the same path) before reading optional `head` metadata.
+    unverified_v1_paths.clear(base_path);
+
     write_version_hint(object_store, base_path, manifest.version).await;
     #[cfg(test)]
     if test_hooks::take_post_publish_head_error(&final_dir_for_hook) {
@@ -1860,7 +1942,7 @@ struct AtomicInitialVersionCommitHandler {
     inner: Arc<dyn CommitHandler>,
     strict_create_only: bool,
     local_fsync: bool,
-    rollback_unlink_failed: Arc<std::sync::atomic::AtomicBool>,
+    unverified_v1_paths: Arc<UnverifiedV1Paths>,
 }
 
 impl AtomicInitialVersionCommitHandler {
@@ -1895,15 +1977,12 @@ impl CommitHandler for AtomicInitialVersionCommitHandler {
     }
 
     fn propagate_commit_error_after_success(&self) -> bool {
-        // Propagate errors after our manifest is readable on disk ONLY when
-        // durability (`local_fsync`) or cross-scheme rollback unlink failed;
-        // transient post-publish metadata errors (e.g., `head(&path)` EIO)
-        // remain recoverable via Lance's `verify_commit_outcome`.
-        self.local_fsync
-            || self
-                .rollback_unlink_failed
-                .load(std::sync::atomic::Ordering::Acquire)
-            || self.inner.propagate_commit_error_after_success()
+        // Keep propagation policy immutable across concurrent commits sharing
+        // this handler (`Dataset::create_branch`): `local_fsync` failures
+        // always propagate, while per-`base_path` post-hard-link conflict-check
+        // and rollback-unlink failures are isolated via `unverified_v1_paths`
+        // in `resolve_version_location`.
+        self.local_fsync || self.inner.propagate_commit_error_after_success()
     }
 
     async fn resolve_latest_location(
@@ -1922,6 +2001,17 @@ impl CommitHandler for AtomicInitialVersionCommitHandler {
         version: u64,
         object_store: &dyn OSObjectStore,
     ) -> lance_core::Result<ManifestLocation> {
+        #[cfg(test)]
+        if version == 1 {
+            let target_dir = PathBuf::from(lance_io::local::to_local_path(base_path));
+            test_hooks::pause_before_verify_v1_resolve(&target_dir).await;
+        }
+        if version == 1 && self.unverified_v1_paths.contains(base_path) {
+            return Err(lance_core::Error::io(format!(
+                "Initial version-1 commit outcome for '{base_path}' is unverified after a \
+                 post-publication conflict-check or rollback I/O failure"
+            )));
+        }
         self.inner
             .resolve_version_location(base_path, version, object_store)
             .await
@@ -2003,7 +2093,7 @@ impl CommitHandler for AtomicInitialVersionCommitHandler {
                 None,
                 self.strict_create_only,
                 self.local_fsync,
-                &self.rollback_unlink_failed,
+                &self.unverified_v1_paths,
                 manifest,
                 indices,
                 base_path,
@@ -2052,7 +2142,7 @@ impl CommitHandler for AtomicInitialVersionCommitHandler {
                 None,
                 self.strict_create_only,
                 self.local_fsync,
-                &self.rollback_unlink_failed,
+                &self.unverified_v1_paths,
                 manifest,
                 indices,
                 base_path,
@@ -2115,7 +2205,9 @@ impl CommitHandler for AtomicInitialVersionCommitHandler {
     }
 
     async fn delete(&self, base_path: &ObjectPath) -> lance_core::Result<()> {
-        self.inner.delete(base_path).await
+        self.inner.delete(base_path).await?;
+        self.unverified_v1_paths.clear(base_path);
+        Ok(())
     }
 }
 
@@ -2172,7 +2264,7 @@ pub async fn maybe_attach_atomic_initial_version_commit_handler(
         inner,
         strict_create_only,
         local_fsync,
-        rollback_unlink_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        unverified_v1_paths: Arc::new(UnverifiedV1Paths::default()),
     }));
     Ok(())
 }
@@ -2194,7 +2286,7 @@ struct ReplayCommitHandler {
     created_parents: Vec<PathBuf>,
     first_existing_parent: Option<PathBuf>,
     local_fsync: bool,
-    rollback_unlink_failed: Arc<std::sync::atomic::AtomicBool>,
+    unverified_v1_paths: Arc<UnverifiedV1Paths>,
     gate: Arc<PublishGate>,
     #[cfg(test)]
     table_name: String,
@@ -2261,7 +2353,7 @@ impl ReplayCommitHandler {
             self.first_existing_parent.as_deref(),
             self.create_only,
             self.local_fsync,
-            &self.rollback_unlink_failed,
+            &self.unverified_v1_paths,
             manifest,
             indices,
             base_path,
@@ -2300,15 +2392,10 @@ impl CommitHandler for ReplayCommitHandler {
     }
 
     fn propagate_commit_error_after_success(&self) -> bool {
-        // Propagate errors after our manifest is readable on disk ONLY when
-        // durability (`local_fsync`) or cross-scheme rollback unlink failed;
-        // transient post-publish metadata errors (e.g., `head(&path)` EIO)
-        // remain recoverable via Lance's `verify_commit_outcome`.
-        self.local_fsync
-            || self
-                .rollback_unlink_failed
-                .load(std::sync::atomic::Ordering::Acquire)
-            || self.inner.propagate_commit_error_after_success()
+        // Keep propagation policy immutable; per-`base_path` post-hard-link
+        // conflict-check and rollback-unlink failures are isolated via
+        // `unverified_v1_paths` in `resolve_version_location`.
+        self.local_fsync || self.inner.propagate_commit_error_after_success()
     }
 
     async fn resolve_latest_location(
@@ -2327,6 +2414,12 @@ impl CommitHandler for ReplayCommitHandler {
         version: u64,
         object_store: &dyn OSObjectStore,
     ) -> lance_core::Result<ManifestLocation> {
+        if version == 1 && self.unverified_v1_paths.contains(base_path) {
+            return Err(lance_core::Error::io(format!(
+                "Initial version-1 commit outcome for '{base_path}' is unverified after a \
+                 post-publication conflict-check or rollback I/O failure"
+            )));
+        }
         self.inner
             .resolve_version_location(base_path, version, object_store)
             .await
@@ -2504,7 +2597,9 @@ impl CommitHandler for ReplayCommitHandler {
     }
 
     async fn delete(&self, base_path: &ObjectPath) -> lance_core::Result<()> {
-        self.inner.delete(base_path).await
+        self.inner.delete(base_path).await?;
+        self.unverified_v1_paths.clear(base_path);
+        Ok(())
     }
 }
 
@@ -3434,7 +3529,7 @@ async fn run_staged_worker(
                 created_parents: parent_chain.fsync_dirs.clone(),
                 first_existing_parent: parent_chain.first_existing.clone(),
                 local_fsync,
-                rollback_unlink_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                unverified_v1_paths: Arc::new(UnverifiedV1Paths::default()),
                 gate: gate.clone(),
                 #[cfg(test)]
                 table_name: table_name.clone(),
@@ -6491,6 +6586,9 @@ mod tests {
 
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
+        let entered_fut = entered.notified();
+        tokio::pin!(entered_fut);
+        entered_fut.as_mut().enable();
         let hook = test_hooks::StagePauseHook {
             entered: entered.clone(),
             release: release.clone(),
@@ -6506,7 +6604,7 @@ mod tests {
                 .await
         });
 
-        entered.notified().await;
+        entered_fut.await;
         // Inject a conflicting V1 manifest right after V2 hard-linked its manifest,
         // triggering rollback whose unlink is configured to fail.
         std::fs::write(versions_dir.join("1.manifest"), b"conflicting-v1").unwrap();
@@ -6562,6 +6660,9 @@ mod tests {
 
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
+        let entered_fut = entered.notified();
+        tokio::pin!(entered_fut);
+        entered_fut.as_mut().enable();
         let hook = test_hooks::StagePauseHook {
             entered: entered.clone(),
             release: release.clone(),
@@ -6577,7 +6678,7 @@ mod tests {
                 .await
         });
 
-        entered.notified().await;
+        entered_fut.await;
         // Concurrent V1 manifest exists on disk, and checking for it returns EIO.
         std::fs::write(versions_dir.join("1.manifest"), b"conflicting-v1").unwrap();
         release.notify_one();
@@ -6594,6 +6695,91 @@ mod tests {
             err.to_string()
                 .contains("injected recovery conflict check EIO"),
             "expected conflict check EIO details, got {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_branch_creations_isolate_post_publish_errors_when_local_fsync_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        // Pre-create empty `shared_branches.lance` so `create_table` takes the
+        // direct path attaching `AtomicInitialVersionCommitHandler` with
+        // `local_fsync = false` onto the returned `Dataset`.
+        std::fs::create_dir_all(dir.path().join("shared_branches.lance")).unwrap();
+
+        let table = db
+            .create_table("shared_branches", int_batch(vec![1, 2, 3]))
+            .execute()
+            .await
+            .unwrap();
+        let ds = table.as_native().unwrap().dataset.get().await.unwrap();
+
+        let branch_a_loc = ds.branch_location().find_branch(Some("branch_a")).unwrap();
+        let (_, branch_a_obj_path) = ObjectStore::from_uri(&branch_a_loc.uri).await.unwrap();
+        let branch_a_dir = PathBuf::from(lance_io::local::to_local_path(&branch_a_obj_path));
+
+        let branch_b_loc = ds.branch_location().find_branch(Some("branch_b")).unwrap();
+        let (_, branch_b_obj_path) = ObjectStore::from_uri(&branch_b_loc.uri).await.unwrap();
+        let branch_b_dir = PathBuf::from(lance_io::local::to_local_path(&branch_b_obj_path));
+
+        // Reserve `branch_a` first (so `reserve_branch`'s leftover-version check
+        // passes), then seed `branch_a/_versions/stray.tmp` so `complete_branch`
+        // enters the recovery hard-link path, hits a post-link conflict-check
+        // EIO, and pauses inside Lance's async `verify_commit_outcome`.
+        let ds_a = (*ds).clone();
+        let reservation_a = ds_a.reserve_branch("branch_a", 1).await.unwrap();
+        std::fs::create_dir_all(branch_a_dir.join("_versions")).unwrap();
+        std::fs::write(branch_a_dir.join("_versions").join("stray.tmp"), b"orphan").unwrap();
+
+        let _check_err_guard = test_hooks::arm_recovery_conflict_check_error(&branch_a_dir);
+        let verify_entered = Arc::new(tokio::sync::Notify::new());
+        let verify_release = Arc::new(tokio::sync::Notify::new());
+        let verify_entered_fut = verify_entered.notified();
+        tokio::pin!(verify_entered_fut);
+        verify_entered_fut.as_mut().enable();
+        let _verify_pause = test_hooks::arm_before_verify_v1_resolve(
+            &branch_a_dir,
+            test_hooks::StagePauseHook {
+                entered: verify_entered.clone(),
+                release: verify_release.clone(),
+            },
+        );
+
+        let branch_a_task =
+            tokio::spawn(async move { ds_a.complete_branch(reservation_a, None).await });
+
+        // Wait until `branch_a` has recorded its post-link conflict-check EIO
+        // and entered `verify_commit_outcome`.
+        verify_entered_fut.await;
+
+        // While `branch_a` is mid-verification on the SAME shared
+        // `AtomicInitialVersionCommitHandler`, create `branch_b` with a
+        // transient post-publish `head` EIO:
+        // 1) `branch_b` must still recover to `Ok` (`branch_a`'s failure must
+        //    not disable recovery for `branch_b`);
+        // 2) `branch_b`'s v1 commit must NOT clear `branch_a`'s recorded error.
+        let _head_err_guard = test_hooks::arm_post_publish_head_error(&branch_b_dir);
+        let mut ds_b = (*ds).clone();
+        let branch_b = ds_b
+            .create_branch("branch_b", 1, None)
+            .await
+            .expect("branch_b transient post-publish head EIO must still recover");
+        assert_eq!(branch_b.count_rows(None).await.unwrap(), 3);
+
+        // Resume `branch_a` verification: it must still surface its error
+        // rather than returning `Ok(Dataset)`.
+        verify_release.notify_one();
+        let err = branch_a_task
+            .await
+            .unwrap()
+            .expect_err("concurrent branch_b commit must NOT hide branch_a's post-publish EIO");
+        assert!(
+            err.to_string()
+                .contains("injected recovery conflict check EIO"),
+            "expected branch_a conflict check EIO details, got {err}"
         );
     }
 }
