@@ -151,7 +151,7 @@ pub use update::{UpdateBuilder, UpdateResult};
 /// Callers like `DatasetBuilder::from_namespace` re-wrap their inner namespace error
 /// inside a fresh `lance::Error::Namespace`, so a single downcast at the top level
 /// won't find it. This walks `.source()` to unwrap arbitrarily nested layers.
-fn find_namespace_error<'a>(
+pub(crate) fn find_namespace_error<'a>(
     err: &'a (dyn std::error::Error + 'static),
 ) -> Option<&'a NamespaceError> {
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
