@@ -25,6 +25,7 @@ class MavenWrapperTest(unittest.TestCase):
         workdir = Path(tmp.name)
         bin_dir = workdir / "bin"
         bin_dir.mkdir()
+        self.bin_dir = bin_dir
         self.wget = bin_dir / "wget"
         self.download_log = workdir / "downloads"
         properties = JAVA_DIR / ".mvn/wrapper/maven-wrapper.properties"
@@ -88,6 +89,21 @@ class MavenWrapperTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(), PUBLISH_ARGS)
         self.assertEqual(self.download_log.read_text().splitlines(), ["wget"])
+
+    def test_falls_back_to_installed_maven_when_download_fails(self):
+        self.wget.write_text('#!/bin/sh\nexit 8\n')
+        self.wget.chmod(0o755)
+        curl = self.bin_dir / "curl"
+        curl.write_text('#!/bin/sh\nexit 1\n')
+        curl.chmod(0o755)
+        mvn = self.bin_dir / "mvn"
+        mvn.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+        mvn.chmod(0o755)
+
+        result = self.run_wrapper("exit 8")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), PUBLISH_ARGS)
 
 
 if __name__ == "__main__":
