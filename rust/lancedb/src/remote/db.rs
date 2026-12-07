@@ -3457,13 +3457,24 @@ mod tests {
     /// the server does not have, is not a missing table, so `ignore_missing` keeps it.
     #[tokio::test]
     async fn test_drop_table_unrelated_404_is_not_table_not_found() {
-        let responses: [fn() -> http::Response<&'static str>; 3] = [
+        // A missing namespace carries body code 4 on older servers and 1 (`NamespaceNotFound`)
+        // on newer ones. Only the `x-lancedb-error-code` header marks a missing table.
+        let responses: [fn() -> http::Response<&'static str>; 4] = [
             || {
                 http::Response::builder()
                     .status(404)
                     .header("content-type", "application/json")
                     .body(
                         r#"{"code":4,"error":"Namespace \"ns1\" not found","error_code":"not_found","resource":{"kind":"namespace","name":"ns1","namespace_path":[]}}"#,
+                    )
+                    .unwrap()
+            },
+            || {
+                http::Response::builder()
+                    .status(404)
+                    .header("content-type", "application/json")
+                    .body(
+                        r#"{"code":1,"error":"Namespace \"ns1\" not found","error_code":"not_found","resource":{"kind":"namespace","name":"ns1","namespace_path":[]}}"#,
                     )
                     .unwrap()
             },
