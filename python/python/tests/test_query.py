@@ -2469,6 +2469,42 @@ async def test_query_search_auto(mem_db_async: AsyncConnection):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("query_type", ["auto", "vector"])
+async def test_async_search_tuple_vector(table_async, query_type):
+    query = await table_async.search((3.0, 4.0), query_type=query_type)
+    assert [row["id"] for row in await query.limit(1).to_list()] == [2]
+
+
+@pytest.mark.asyncio
+async def test_async_search_auto_image(mem_db_async):
+    from PIL import Image
+
+    @register("test-image-query")
+    class PixelEmbedding(TextEmbeddingFunction):
+        def ndims(self):
+            return 2
+
+        def compute_query_embeddings(self, image):
+            red, green, _ = image.getpixel((0, 0))
+            return [[float(red), float(green)]]
+
+        def generate_embeddings(self, texts):
+            return [[float(text), 0.0] for text in texts]
+
+    embedding = PixelEmbedding.create()
+
+    class PixelModel(LanceModel):
+        text: str = embedding.SourceField()
+        vector: Vector(2) = embedding.VectorField()
+
+    table = await mem_db_async.create_table(
+        "pixels", data=[{"text": "0"}, {"text": "255"}], schema=PixelModel
+    )
+    query = await table.search(Image.new("RGB", (1, 1), (255, 0, 0)))
+    assert [row["text"] for row in await query.limit(1).to_list()] == ["255"]
+
+
+@pytest.mark.asyncio
 async def test_query_search_specified(mem_db_async: AsyncConnection):
     nrows, ndims = 1000, 16
     data = pa.table(

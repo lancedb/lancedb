@@ -235,7 +235,7 @@ def _rows_to_models(model: type[T], rows: List[dict]) -> List[T]:
 
 
 AnalyzePlanDistributedMetrics = Literal["aggregate", "per_worker", "full"]
-_SYNC_VECTOR_QUERY_TYPES = (list, tuple, np.ndarray, pa.Array, pa.ChunkedArray)
+_VECTOR_QUERY_TYPES = (list, tuple, np.ndarray, pa.Array, pa.ChunkedArray)
 _NESTED_VECTOR_ELEMENT_TYPES = (list, tuple, np.ndarray, pa.Array, pa.ChunkedArray)
 
 
@@ -2192,7 +2192,7 @@ class LanceQueryBuilder(ABC):
                 fast_search=fast_search,
             ).operator(operator)
 
-        if isinstance(query, _SYNC_VECTOR_QUERY_TYPES):
+        if isinstance(query, _VECTOR_QUERY_TYPES):
             query = _query_vector_to_arrow(query, reject_empty=True)
         else:
             raise TypeError(f"Unsupported query type: {type(query)}")
@@ -2215,7 +2215,7 @@ class LanceQueryBuilder(ABC):
             query = cls._query_to_vector(table, query, vector_column_name)
             return query, query_type
         elif query_type == "auto":
-            if isinstance(query, _SYNC_VECTOR_QUERY_TYPES):
+            if isinstance(query, _VECTOR_QUERY_TYPES):
                 return query, "vector"
             if vector_column_name is not None:
                 conf = _embedding_for_column(
@@ -2232,7 +2232,7 @@ class LanceQueryBuilder(ABC):
 
     @classmethod
     def _query_to_vector(cls, table, query, vector_column_name):
-        if isinstance(query, _SYNC_VECTOR_QUERY_TYPES):
+        if isinstance(query, _VECTOR_QUERY_TYPES):
             return query
         conf = _embedding_for_column(table.embedding_functions, vector_column_name)
         if conf is not None:
@@ -4403,7 +4403,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         vector_query = vector if vector is not None else query
         # Accept the same containers as the vector search path, which
         # normalizes them in `LanceQueryBuilder.create`.
-        if isinstance(vector_query, _SYNC_VECTOR_QUERY_TYPES):
+        if isinstance(vector_query, _VECTOR_QUERY_TYPES):
             _validate_query_vector(vector_query)
             vector_query = _query_vector_to_arrow(vector_query, reject_empty=True)
         elif not isinstance(vector_query, str):
