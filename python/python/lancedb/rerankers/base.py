@@ -274,3 +274,11 @@ class Reranker(ABC):
             if "_distance" in combined_results.column_names:
                 combined_results = combined_results.drop_columns(["_distance"])
         return combined_results
+
+    @staticmethod
+    def _sort_by_relevance_score(table: pa.Table) -> pa.Table:
+        """Sort results by `_relevance_score` descending, breaking ties by `_rowid` ascending."""
+        sort_keys = [("_relevance_score", "descending")]
+        if "_rowid" in table.column_names:
+            sort_keys.append(("_rowid", "ascending"))
+        return table.sort_by(sort_keys)

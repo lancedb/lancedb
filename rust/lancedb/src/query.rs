@@ -2044,11 +2044,26 @@ impl VectorQuery {
             }
         }
 
+        let limit = self.request.base.limit.unwrap_or(DEFAULT_TOP_K);
+        let offset = self.request.base.offset.unwrap_or(0);
         // RRF and custom rerankers consume each leg in rank order.
         fts_query.request.ordered_results = true;
         vector_query.request.base.ordered_results = true;
         vector_query.request.base.full_text_search = None;
         vector_query.request.base.reranker = None;
+        // For positive limits, offset must be applied after fusion/reranking rather
+        // than pushed into each leg independently (which would drop each leg's top
+        // `offset` candidates before fusion). Keep `limit == 0` untouched so every
+        // backend preserves its existing zero-limit behavior across offsets.
+        if limit > 0 {
+            fts_query.request.offset = None;
+            vector_query.request.base.offset = None;
+            if offset > 0 {
+                let sub_query_limit = limit.saturating_add(offset);
+                fts_query.request.limit = Some(sub_query_limit);
+                vector_query.request.base.limit = Some(sub_query_limit);
+            }
+        }
         vector_query
             .share_subquery_filter_with(&mut fts_query)
             .await?;
@@ -2133,9 +2148,14 @@ impl VectorQuery {
             }
         }
 
-        let limit = self.request.base.limit.unwrap_or(DEFAULT_TOP_K);
-        if results.num_rows() > limit {
-            results = results.slice(0, limit);
+        let start = if limit == 0 {
+            0
+        } else {
+            offset.min(results.num_rows())
+        };
+        let len = (results.num_rows() - start).min(limit);
+        if start > 0 || results.num_rows() > len {
+            results = results.slice(start, len);
         }
 
         // WAL-PK-FUSION: without the fallback, keep only the `None` arm.
@@ -4752,6 +4772,265 @@ mod tests {
         assert_eq!(texts.value(1), "dog");
         let scores = batch["_relevance_score"].as_primitive::<Float32Type>();
         assert_eq!(scores.values().as_ref(), &[1.0 / 61.0, 1.0 / 62.0]);
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_search_offset_matches_same_window_slice_and_handles_edges() {
+        #[derive(Debug)]
+        struct ExtraColReranker;
+
+        #[async_trait::async_trait]
+        impl Reranker for ExtraColReranker {
+            async fn rerank_hybrid(
+                &self,
+                query: &str,
+                vector_results: RecordBatch,
+                fts_results: RecordBatch,
+            ) -> Result<RecordBatch> {
+                let batch = RRFReranker::default()
+                    .rerank_hybrid(query, vector_results, fts_results)
+                    .await?;
+                let tag = StringArray::from(vec!["custom"; batch.num_rows()]);
+                Ok(batch.try_with_column(
+                    ArrowField::new("reranker_tag", DataType::Utf8, false),
+                    Arc::new(tag),
+                )?)
+            }
+        }
+
+        let tmp_dir = tempdir().unwrap();
+        let conn = connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let dims = 2;
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("text", DataType::Utf8, false),
+            ArrowField::new(
+                "vector",
+                DataType::FixedSizeList(
+                    Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                    dims,
+                ),
+                false,
+            ),
+        ]));
+
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4, 5])),
+                Arc::new(StringArray::from(vec![
+                    "alpha beta",
+                    "alpha alpha",
+                    "alpha gamma",
+                    "alpha delta",
+                    "alpha epsilon",
+                    "alpha zeta",
+                ])),
+                Arc::new(
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                        vec![
+                            Some(vec![Some(0.0), Some(0.0)]),
+                            Some(vec![Some(1.0), Some(0.0)]),
+                            Some(vec![Some(2.0), Some(0.0)]),
+                            Some(vec![Some(3.0), Some(0.0)]),
+                            Some(vec![Some(4.0), Some(0.0)]),
+                            Some(vec![Some(5.0), Some(0.0)]),
+                        ],
+                        dims,
+                    ),
+                ),
+            ],
+        )
+        .unwrap();
+
+        let table = conn
+            .create_table("hybrid_offset", batch)
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["text"], crate::index::Index::FTS(Default::default()))
+            .replace(true)
+            .execute()
+            .await
+            .unwrap();
+
+        // Same-window oracle: `.limit(2).offset(2)` must match rows `[2..4]` of
+        // `.limit(4).offset(0)` (same candidate window `limit + offset = 4`).
+        let full_window = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(&[0.0, 0.0])
+            .unwrap()
+            .with_row_id()
+            .limit(4)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let full_window = concat_batches(&full_window[0].schema(), &full_window).unwrap();
+        assert_eq!(full_window.num_rows(), 4);
+
+        let paged = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(&[0.0, 0.0])
+            .unwrap()
+            .with_row_id()
+            .limit(2)
+            .offset(2)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let paged = concat_batches(&paged[0].schema(), &paged).unwrap();
+        let expected = full_window.slice(2, 2);
+        assert_eq!(paged.num_rows(), 2);
+        assert_eq!(
+            paged["id"].as_primitive::<Int32Type>().values(),
+            expected["id"].as_primitive::<Int32Type>().values()
+        );
+        assert_eq!(
+            paged["_relevance_score"]
+                .as_primitive::<Float32Type>()
+                .values(),
+            expected["_relevance_score"]
+                .as_primitive::<Float32Type>()
+                .values()
+        );
+
+        // `offset >= num_rows` returns an empty batch preserving output schema and
+        // custom reranker columns.
+        let past_eof = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(&[0.0, 0.0])
+            .unwrap()
+            .rerank(Arc::new(ExtraColReranker))
+            .limit(2)
+            .offset(100)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(past_eof.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
+        assert!(
+            past_eof[0]
+                .schema()
+                .column_with_name("reranker_tag")
+                .is_some()
+        );
+        assert!(
+            past_eof[0]
+                .schema()
+                .column_with_name("_relevance_score")
+                .is_some()
+        );
+
+        // Zero-limit baseline preservation on native tables:
+        // - `limit(0)` / `limit(0).offset(0)` rejects `k = 0` with "k must be positive".
+        // - `limit(0).offset(2)` preserves the baseline empty batch with valid schema.
+        let err_zero_no_offset = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(&[0.0, 0.0])
+            .unwrap()
+            .limit(0)
+            .execute()
+            .await
+            .expect_err("limit(0) without positive offset must reject k = 0");
+        assert!(
+            matches!(&err_zero_no_offset, Error::InvalidInput { message } if message.contains("k must be positive")),
+            "unexpected error for limit(0): {err_zero_no_offset:?}"
+        );
+
+        let err_zero_offset_zero = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(&[0.0, 0.0])
+            .unwrap()
+            .limit(0)
+            .offset(0)
+            .execute()
+            .await
+            .expect_err("limit(0).offset(0) must reject k = 0");
+        assert!(
+            matches!(&err_zero_offset_zero, Error::InvalidInput { message } if message.contains("k must be positive")),
+            "unexpected error for limit(0).offset(0): {err_zero_offset_zero:?}"
+        );
+
+        let zero_with_offset = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(&[0.0, 0.0])
+            .unwrap()
+            .limit(0)
+            .offset(2)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            zero_with_offset.iter().map(|b| b.num_rows()).sum::<usize>(),
+            0
+        );
+        assert!(
+            zero_with_offset[0]
+                .schema()
+                .column_with_name("_relevance_score")
+                .is_some()
+        );
+
+        // Documented growing-window caveat: across DIFFERENT candidate windows
+        // (window 1 vs window 2), RRF scores can shift when a row enters both legs
+        // at rank 2 (vec=[1,2], fts=[3,2]).
+        let id_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            ROW_ID,
+            DataType::UInt64,
+            false,
+        )]));
+        let vec_w1 = RecordBatch::try_new(
+            id_schema.clone(),
+            vec![Arc::new(UInt64Array::from(vec![1]))],
+        )
+        .unwrap();
+        let fts_w1 = RecordBatch::try_new(
+            id_schema.clone(),
+            vec![Arc::new(UInt64Array::from(vec![3]))],
+        )
+        .unwrap();
+        let vec_w2 = RecordBatch::try_new(
+            id_schema.clone(),
+            vec![Arc::new(UInt64Array::from(vec![1, 2]))],
+        )
+        .unwrap();
+        let fts_w2 =
+            RecordBatch::try_new(id_schema, vec![Arc::new(UInt64Array::from(vec![3, 2]))]).unwrap();
+        let rrf = RRFReranker::default();
+        let p1 = rrf
+            .rerank_hybrid("", vec_w1, fts_w1)
+            .await
+            .unwrap()
+            .slice(0, 1);
+        let p2 = rrf
+            .rerank_hybrid("", vec_w2, fts_w2)
+            .await
+            .unwrap()
+            .slice(1, 1);
+        assert_eq!(p1[ROW_ID].as_primitive::<UInt64Type>().value(0), 1);
+        assert_eq!(p2[ROW_ID].as_primitive::<UInt64Type>().value(0), 1);
     }
 
     #[tokio::test]
