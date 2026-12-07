@@ -34,6 +34,7 @@ from lancedb.db import AsyncConnection, DBConnection
 from lancedb.embeddings import EmbeddingFunctionConfig, EmbeddingFunctionRegistry
 from lancedb.expr import col, lit
 from lancedb.pydantic import LanceModel, Vector
+from lancedb.query import _parse_json_value
 from lancedb.table import LanceTable
 from pydantic import BaseModel
 
@@ -2286,15 +2287,44 @@ async def test_async_namespace_open_table_with_branch_version(tmp_path):
     )
 
 
-def test_branch_to_lance_targets_branch(tmp_path):
+@pytest.mark.parametrize("entrypoint", ["create", "open"])
+def test_to_lance_preserves_table_storage_options(tmp_path, entrypoint):
+    pytest.importorskip("lance")
+    db = lancedb.connect(
+        tmp_path, storage_options={"block_size": "4096", "client_max_retries": "2"}
+    )
+    table_options = {"block_size": "8192", "download_retry_count": "3"}
+    if entrypoint == "create":
+        table = db.create_table("t", [{"i": 1}], storage_options=table_options)
+    else:
+        db.create_table("t", [{"i": 1}])
+        table = db.open_table("t", storage_options=table_options)
+
+    dataset = table.to_lance()
+    options = dataset.initial_storage_options
+    assert options["block_size"] == "8192"
+    assert options["client_max_retries"] == "2"
+    assert options["download_retry_count"] == "3"
+    assert db.open_table("t").to_lance().initial_storage_options["block_size"] == "4096"
+
+
+def test_to_lance_targets_branch_and_version(tmp_path):
     pytest.importorskip("lance")
     db = lancedb.connect(tmp_path)
     table = db.create_table("t", [{"i": 1}])
+    main_version = table.version
     branch = table.branches.create("exp")
-    branch.add([{"i": 2}])  # branch: 2 rows, main: 1 row
+    branch.add([{"i": 2}])
+    branch_version = branch.version
+    branch.add([{"i": 3}])
+    table.add([{"i": 4}, {"i": 5}])
 
-    assert branch.to_lance().count_rows() == 2
-    assert table.to_lance().count_rows() == 1
+    assert branch.to_lance().to_table()["i"].to_pylist() == [1, 2, 3]
+    assert table.to_lance().to_table()["i"].to_pylist() == [1, 4, 5]
+    pinned_branch = db.open_table("t", branch="exp", version=branch_version)
+    assert pinned_branch.to_lance().to_table()["i"].to_pylist() == [1, 2]
+    pinned_main = db.open_table("t", version=main_version)
+    assert pinned_main.to_lance().to_table()["i"].to_pylist() == [1]
 
 
 @pytest.mark.asyncio
@@ -5456,6 +5486,76 @@ def test_json_serialization_plan_skips_non_json_branches():
     assert documents_item is not None
     assert documents_item.children is not None
     assert set(documents_item.children) == {"payload"}
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+@pytest.mark.asyncio
+async def test_to_list_parses_json_when_requested(mem_db_async: AsyncConnection):
+    schema = pa.schema([pa.field("id", pa.string()), pa.field("j", pa.json_())])
+    table = await mem_db_async.create_table("json_to_list", schema=schema)
+    await table.add(
+        _json_arrow_table(
+            schema,
+            [("a", '{"nested":{"value": 1}}'), ("b", None)],
+        )
+    )
+
+    rows = sorted(await table.query().to_list(), key=lambda row: row["id"])
+    assert rows == [
+        {"id": "a", "j": '{"nested":{"value":1}}'},
+        {"id": "b", "j": None},
+    ]
+
+    parsed = sorted(
+        await table.query().to_list(parse_json=True), key=lambda row: row["id"]
+    )
+    assert parsed == [
+        {"id": "a", "j": {"nested": {"value": 1}}},
+        {"id": "b", "j": None},
+    ]
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+def test_to_list_parses_json_sync(mem_db: DBConnection):
+    schema = pa.schema([pa.field("id", pa.string()), pa.field("j", pa.json_())])
+    table = mem_db.create_table("json_to_list_sync", schema=schema)
+    table.add(_json_arrow_table(schema, [("a", '{"value": 1}')]))
+
+    assert table.search().to_list(parse_json=True) == [{"id": "a", "j": {"value": 1}}]
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+def test_parse_json_is_scoped_and_safe_for_nested_values():
+    json_type = pa.json_()
+    json_field = pa.field("json", json_type)
+    nested_field = pa.field(
+        "nested",
+        pa.struct(
+            [
+                json_field,
+                pa.field("items", pa.list_(pa.field("item", json_type))),
+                pa.field("mapping", pa.map_(pa.string(), json_type)),
+            ]
+        ),
+    )
+
+    assert _parse_json_value('{"value": 1}', json_field) == {"value": 1}
+    assert _parse_json_value("not json", json_field) == "not json"
+    assert _parse_json_value('{"value": 1}', pa.field("text", pa.string())) == (
+        '{"value": 1}'
+    )
+    assert _parse_json_value(
+        {
+            "json": '{"value": 1}',
+            "items": ['{"value": 2}'],
+            "mapping": [("key", '{"value": 3}')],
+        },
+        nested_field,
+    ) == {
+        "json": {"value": 1},
+        "items": [{"value": 2}],
+        "mapping": [("key", {"value": 3})],
+    }
 
 
 @pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")

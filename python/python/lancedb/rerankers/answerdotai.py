@@ -20,7 +20,7 @@ class AnswerdotaiRerankers(Reranker):
     ----------
     model_type : str, default "colbert"
         The type of the model to use.
-    model_name : str, default "rerank-english-v2.0"
+    model_name : str, default "answerdotai/answerai-colbert-small-v1"
         The name of the model to use from the given model type.
     column : str, default "text"
         The name of the column to use as input to the cross encoder model.

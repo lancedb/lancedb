@@ -911,7 +911,8 @@ class RemoteTable(Table):
             Skip a flat search of unindexed data. This may improve
             search performance but search results will not include unindexed data.
 
-            - *default None*, which leaves fast search disabled.
+            Pass ``False`` to include unindexed data. The default, ``None``,
+            uses the server's fast search setting.
 
         operator: "AND" or "OR", optional
             Combine terms in a string full-text query; the default is OR.

@@ -11,7 +11,7 @@ availability:
 import { PyConnectEnterprisePlaceholders, TsConnectEnterprisePlaceholders } from '/snippets/connection.mdx';
 
 import { PyHybridSearch, TsHybridSearchBody, TsHybridSearchTail } from '/snippets/search_examples.mdx';
-import { RsExampleBody as RsHybridSearchBody, RsExampleTail as RsHybridSearchTail } from '/snippets/search_hybrid_search.mdx';
+import { RsExampleBody, RsExampleTail } from '/snippets/search_hybrid_search.mdx';
 
 Hybrid search combines vector similarity with keyword matching. It is useful
 when a query needs both: for example, finding products with a particular model
@@ -43,7 +43,7 @@ and removes it when finished.
 {TsHybridSearchBody + "\n" + TsHybridSearchTail}
 </CodeBlock>
 <CodeBlock filename="Rust" language="rust" icon="rust">
-{RsHybridSearchBody + "\n" + RsHybridSearchTail}
+{RsExampleBody + "\n" + RsExampleTail}
 </CodeBlock>
 </CodeGroup>
 

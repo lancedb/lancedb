@@ -1955,6 +1955,30 @@ async fn write_signatures_impl(
     entries: SignatureMap,
     failures: Option<&FailureEvidence>,
 ) -> Result<u64> {
+    let state = merge_signatures(
+        dataset,
+        column,
+        definition_version,
+        inputs,
+        entries,
+        failures,
+    )
+    .await?;
+    Ok(
+        write_freshness_state(dataset, column, definition_version, state, false, None)
+            .await?
+            .version,
+    )
+}
+
+async fn merge_signatures(
+    dataset: &Dataset,
+    column: &str,
+    definition_version: &str,
+    inputs: Option<&InputFields>,
+    entries: SignatureMap,
+    failures: Option<&FailureEvidence>,
+) -> Result<FreshnessState> {
     if let Some(failures) = failures {
         failures.validate()?;
         if inputs.is_none() {
@@ -2037,11 +2061,7 @@ async fn write_signatures_impl(
     if state.row_state.is_empty() || state_unreadable || signatures_changed {
         state.basis.clear();
     }
-    Ok(
-        write_freshness_state(dataset, column, definition_version, state, false, None)
-            .await?
-            .version,
-    )
+    Ok(state)
 }
 
 struct FreshnessWrite {
@@ -2121,6 +2141,35 @@ async fn write_freshness_state(
     retain_empty_sidecar: bool,
     expected_latest_version: Option<u64>,
 ) -> Result<FreshnessWrite> {
+    let describes = dataset.version().version;
+    let (updates, intent_digest) = prepare_freshness_metadata(
+        dataset,
+        column,
+        definition_version,
+        state,
+        retain_empty_sidecar,
+        describes,
+    )
+    .await?;
+    let builder = dataset.update_field_metadata().update(column, updates)?;
+    match expected_latest_version {
+        Some(expected) => builder.with_expected_latest_version(expected).await?,
+        None => builder.await?,
+    };
+    Ok(FreshnessWrite {
+        version: dataset.version().version,
+        intent_digest,
+    })
+}
+
+async fn prepare_freshness_metadata(
+    dataset: &Dataset,
+    column: &str,
+    definition_version: &str,
+    state: FreshnessState,
+    retain_empty_sidecar: bool,
+    describes: u64,
+) -> Result<(Vec<(String, Option<String>)>, Option<String>)> {
     let state = state.normalize()?;
     let inline_empty = state.signatures.is_empty()
         && state.row_state.is_empty()
@@ -2140,7 +2189,6 @@ async fn write_freshness_state(
             .to_string();
         (reference, Some(digest))
     };
-    let describes = dataset.version().version;
     let mut updates = vec![
         (SOURCE_SIGNATURE_META_KEY.to_string(), Some(signature_ref)),
         (
@@ -2159,14 +2207,78 @@ async fn write_freshness_state(
     {
         updates.push((PENDING_FILL_SIGNATURE_META_KEY.to_string(), None));
     }
-    let builder = dataset.update_field_metadata().update(column, updates)?;
-    match expected_latest_version {
-        Some(expected) => builder.with_expected_latest_version(expected).await?,
-        None => builder.await?,
-    };
-    Ok(FreshnessWrite {
-        version: dataset.version().version,
-        intent_digest,
+    Ok((updates, intent_digest))
+}
+
+/// Field metadata for a refresh whose data and freshness share a commit.
+/// The sidecar is durable when preparation returns. Install these updates
+/// in the data transaction, conditional on the exact dataset snapshot given
+/// to the preparation API.
+#[doc(hidden)]
+pub struct PreparedFreshness {
+    pub updates: Vec<(String, Option<String>)>,
+    /// Refreshed fragments with the accepted signature and no dirty rows.
+    pub clean_fragments: HashSet<u32>,
+}
+
+/// Prepare whole-fragment signatures for an in-place refresh. `computed` is
+/// signed at the original input snapshot and checked against `dataset`.
+/// The metadata describes the next version of that same snapshot.
+#[doc(hidden)]
+pub async fn prepare_fragment_freshness(
+    dataset: &Dataset,
+    column: &str,
+    definition_version: &str,
+    inputs: &InputFields,
+    computed: SignatureMap,
+) -> Result<PreparedFreshness> {
+    for (fragment, signature) in &computed {
+        if signature_of(dataset, *fragment, inputs)?.as_ref() != Some(signature) {
+            return Err(invalid(format!(
+                "refresh fragment {fragment} input basis changed before publication"
+            )));
+        }
+    }
+    let computed_fragments = computed.keys().copied().collect();
+    let state = merge_signatures(
+        dataset,
+        column,
+        definition_version,
+        Some(inputs),
+        computed,
+        None,
+    )
+    .await?;
+    prepare_refresh_metadata(
+        dataset,
+        column,
+        definition_version,
+        state,
+        computed_fragments,
+    )
+    .await
+}
+
+async fn prepare_refresh_metadata(
+    dataset: &Dataset,
+    column: &str,
+    definition_version: &str,
+    state: FreshnessState,
+    mut clean_fragments: HashSet<u32>,
+) -> Result<PreparedFreshness> {
+    clean_fragments.retain(|id| !state.row_state.contains_key(id));
+    let (updates, _) = prepare_freshness_metadata(
+        dataset,
+        column,
+        definition_version,
+        state,
+        false,
+        dataset.version().version + 1,
+    )
+    .await?;
+    Ok(PreparedFreshness {
+        updates,
+        clean_fragments,
     })
 }
 
@@ -2249,6 +2361,34 @@ pub async fn begin_row_repair(
     if basis.is_empty() {
         return Err(invalid("row repair basis must not be empty".to_string()));
     }
+    dataset.checkout_latest().await?;
+    let mut freshness =
+        row_repair_state(dataset, column, definition_version, inputs, repairs).await?;
+    freshness.basis.clone_from(&basis);
+    freshness.intent_id = Uuid::new_v4();
+
+    let write =
+        write_freshness_state(dataset, column, definition_version, freshness, true, None).await?;
+    let intent_digest = write
+        .intent_digest
+        .ok_or_else(|| invalid("row repair dirty intent produced no sidecar".to_string()))?;
+    Ok(RowStateToken {
+        basis,
+        intent_digest,
+        selected_rows: repairs
+            .iter()
+            .map(|(fragment_id, repair)| (*fragment_id, repair.rows.clone()))
+            .collect(),
+    })
+}
+
+async fn row_repair_state(
+    dataset: &Dataset,
+    column: &str,
+    definition_version: &str,
+    inputs: &InputFields,
+    repairs: &BTreeMap<u32, RowRepair>,
+) -> Result<FreshnessState> {
     if repairs.is_empty() {
         return Err(invalid("row repair has no fragments".to_string()));
     }
@@ -2259,7 +2399,6 @@ pub async fn begin_row_repair(
             ));
         }
     }
-    dataset.checkout_latest().await?;
     let live: HashSet<u32> = dataset
         .get_fragments()
         .iter()
@@ -2348,22 +2487,7 @@ pub async fn begin_row_repair(
     freshness
         .failed_rows
         .retain(|fragment_id, _| live.contains(fragment_id));
-    freshness.basis = basis.clone();
-    freshness.intent_id = Uuid::new_v4();
-
-    let write =
-        write_freshness_state(dataset, column, definition_version, freshness, true, None).await?;
-    let intent_digest = write
-        .intent_digest
-        .ok_or_else(|| invalid("row repair dirty intent produced no sidecar".to_string()))?;
-    Ok(RowStateToken {
-        basis,
-        intent_digest,
-        selected_rows: repairs
-            .iter()
-            .map(|(fragment_id, repair)| (*fragment_id, repair.rows.clone()))
-            .collect(),
-    })
+    Ok(freshness)
 }
 
 fn apply_row_repair(
@@ -2414,6 +2538,83 @@ fn apply_row_repair(
     }
     rows.retain(|_, state| !state.is_explicitly_empty());
     Ok(())
+}
+
+/// Selection and final row outcomes from a single publication.
+#[doc(hidden)]
+pub struct RowRepairPublication<'a> {
+    pub repairs: &'a BTreeMap<u32, RowRepair>,
+    pub filled: &'a BTreeMap<u32, RoaringBitmap>,
+    pub skipped: &'a BTreeMap<u32, RoaringBitmap>,
+    pub failures: &'a FailureEvidence,
+}
+
+/// Prepare the final row freshness without committing a separate dirty intent.
+/// Install the result with the data at exactly `dataset.version() + 1`.
+#[doc(hidden)]
+pub async fn prepare_row_repair_publication(
+    dataset: &Dataset,
+    column: &str,
+    definition_version: &str,
+    inputs: &InputFields,
+    publication: &RowRepairPublication<'_>,
+) -> Result<PreparedFreshness> {
+    let RowRepairPublication {
+        repairs,
+        filled,
+        skipped,
+        failures,
+    } = *publication;
+    let selected = repairs
+        .iter()
+        .map(|(id, repair)| (*id, repair.rows.clone()))
+        .collect();
+    validate_row_repair_outcomes(&selected, filled, skipped, Some(failures))?;
+    let mut state = row_repair_state(dataset, column, definition_version, inputs, repairs).await?;
+    let mut outcomes = filled.clone();
+    for (id, rows) in skipped {
+        *outcomes.entry(*id).or_default() |= rows;
+    }
+    state.invalidate_failure_rows(&outcomes);
+    apply_row_repair(&mut state.row_state, &selected, filled, skipped)?;
+    for id in outcomes.keys() {
+        let Some(dirty) = state.row_state.get(id) else {
+            continue;
+        };
+        let fragment = dataset
+            .get_fragment(*id as usize)
+            .ok_or_else(|| invalid(format!("row repair fragment {id} disappeared")))?;
+        let physical_rows = u32::try_from(fragment.physical_rows().await?)
+            .map_err(|_| invalid(format!("row repair fragment {id} has too many rows")))?;
+        let mut live = RoaringBitmap::new();
+        live.insert_range(0..physical_rows);
+        if let Some(deleted) = fragment.get_deletion_vector().await? {
+            live -= RoaringBitmap::from(deleted.as_ref());
+        }
+        // AllExcept remains symbolic after marking its last live row clean.
+        // Remove that state so a fully repaired fragment can be certified.
+        if dirty.live_dirty_rows(&live).is_empty() {
+            state.row_state.remove(id);
+        }
+    }
+    let signatures = repairs
+        .iter()
+        .map(|(id, repair)| (*id, repair.signature.clone()))
+        .collect();
+    apply_failure_evidence(dataset, inputs, &signatures, &mut state, failures).await?;
+    // There is no dirty intent to resume. An older completion token must not
+    // apply to the new sidecar.
+    state.basis.clear();
+    state.intent_id = Uuid::nil();
+    let published_fragments = outcomes.keys().copied().collect();
+    prepare_refresh_metadata(
+        dataset,
+        column,
+        definition_version,
+        state,
+        published_fragments,
+    )
+    .await
 }
 
 /// Clear rows whose publication was accepted and keep every skipped row dirty.
@@ -2505,45 +2706,7 @@ async fn finish_row_repair_impl(
     if !is_sha256_hex(&token.intent_digest) {
         return Err(invalid("row repair token is malformed".to_string()));
     }
-    if filled_rows
-        .keys()
-        .chain(skipped_rows.keys())
-        .any(|fragment_id| !token.selected_rows.contains_key(fragment_id))
-    {
-        return Err(invalid(
-            "row repair result names a fragment outside its token".to_string(),
-        ));
-    }
-    if let Some(failures) = failures {
-        failures.validate()?;
-        for (fragment_id, covered) in &failures.known_rows {
-            let selected = token.selected_rows.get(fragment_id).ok_or_else(|| {
-                invalid(format!(
-                    "failure evidence names fragment {fragment_id} outside its token"
-                ))
-            })?;
-            let mut known = filled_rows.get(fragment_id).cloned().unwrap_or_default();
-            if let Some(skipped) = skipped_rows.get(fragment_id) {
-                known |= skipped;
-            }
-            if !covered.is_subset(selected) || !covered.is_subset(&known) {
-                return Err(invalid(format!(
-                    "failure evidence for fragment {fragment_id} covers rows without a final outcome"
-                )));
-            }
-        }
-        for (fragment_id, failed) in &failures.failed_rows {
-            if !failures.known_rows.contains_key(fragment_id)
-                || skipped_rows
-                    .get(fragment_id)
-                    .is_none_or(|skipped| !failed.is_subset(skipped))
-            {
-                return Err(invalid(format!(
-                    "failed rows for fragment {fragment_id} must be an explicit skipped subset"
-                )));
-            }
-        }
-    }
+    validate_row_repair_outcomes(&token.selected_rows, filled_rows, skipped_rows, failures)?;
     dataset.checkout_latest().await?;
     if verified_version.is_some_and(|version| dataset.version().version != version) {
         return Err(invalid(
@@ -2632,6 +2795,54 @@ async fn finish_row_repair_impl(
     )
     .await?;
     Ok(write.version)
+}
+
+fn validate_row_repair_outcomes(
+    selection: &BTreeMap<u32, RoaringBitmap>,
+    filled_rows: &BTreeMap<u32, RoaringBitmap>,
+    skipped_rows: &BTreeMap<u32, RoaringBitmap>,
+    failures: Option<&FailureEvidence>,
+) -> Result<()> {
+    if filled_rows
+        .keys()
+        .chain(skipped_rows.keys())
+        .any(|fragment_id| !selection.contains_key(fragment_id))
+    {
+        return Err(invalid(
+            "row repair result names a fragment outside its token".to_string(),
+        ));
+    }
+    if let Some(failures) = failures {
+        failures.validate()?;
+        for (fragment_id, covered) in &failures.known_rows {
+            let selected = selection.get(fragment_id).ok_or_else(|| {
+                invalid(format!(
+                    "failure evidence names fragment {fragment_id} outside its token"
+                ))
+            })?;
+            let mut known = filled_rows.get(fragment_id).cloned().unwrap_or_default();
+            if let Some(skipped) = skipped_rows.get(fragment_id) {
+                known |= skipped;
+            }
+            if !covered.is_subset(selected) || !covered.is_subset(&known) {
+                return Err(invalid(format!(
+                    "failure evidence for fragment {fragment_id} covers rows without a final outcome"
+                )));
+            }
+        }
+        for (fragment_id, failed) in &failures.failed_rows {
+            if !failures.known_rows.contains_key(fragment_id)
+                || skipped_rows
+                    .get(fragment_id)
+                    .is_none_or(|skipped| !failed.is_subset(skipped))
+            {
+                return Err(invalid(format!(
+                    "failed rows for fragment {fragment_id} must be an explicit skipped subset"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -4179,6 +4390,114 @@ mod tests {
                 .contains("failed rows are not covered by failure evidence"),
             "{error}"
         );
+    }
+
+    #[tokio::test]
+    async fn prepared_row_freshness_is_only_visible_in_its_publishing_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut dataset = table(uri).await;
+        stamp_all(&mut dataset).await;
+        let before = dataset.version().version;
+        let definition = definition_version(EXPRESSION);
+        let ids = inputs(&dataset);
+        let selected = RoaringBitmap::from_iter([1, 2]);
+        let repairs = BTreeMap::from([(0, repair(&dataset, 0, selected.clone()))]);
+        let failed = BTreeMap::from([(0, RoaringBitmap::from_iter([2]))]);
+        let prepared = prepare_row_repair_publication(
+            &dataset,
+            COLUMN,
+            &definition,
+            &ids,
+            &RowRepairPublication {
+                repairs: &repairs,
+                filled: &BTreeMap::from([(0, RoaringBitmap::from_iter([1]))]),
+                skipped: &failed,
+                failures: &FailureEvidence {
+                    known_rows: BTreeMap::from([(0, selected.clone())]),
+                    failed_rows: failed.clone(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert!(prepared.clean_fragments.is_empty());
+        let reader = Dataset::open(uri).await.unwrap();
+        assert_eq!(reader.version().version, before);
+        assert!(!plan(&reader).await.needs_recompute(0));
+
+        dataset
+            .update_field_metadata()
+            .update(COLUMN, prepared.updates)
+            .unwrap()
+            .with_expected_latest_version(before)
+            .await
+            .unwrap();
+        let reader = Dataset::open(uri)
+            .await
+            .unwrap()
+            .checkout_version(before + 1)
+            .await
+            .unwrap();
+        let StrictFreshness::Certified {
+            staleness,
+            failures,
+        } = strict_freshness_against(&reader, COLUMN, &definition, &ids)
+            .await
+            .unwrap()
+        else {
+            panic!("the existing reader should see a complete failure certificate");
+        };
+        assert_eq!(failures.known_rows[&0], selected);
+        assert_eq!(failures.failed_rows, failed);
+        assert_eq!(
+            staleness.row_dirty[&0].live_dirty_rows(&selected),
+            failed[&0]
+        );
+        assert_eq!(
+            field_meta(&reader, COLUMN, RECORDED_AT_VERSION_META_KEY),
+            Some((before + 1).to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn prepared_row_repair_certifies_a_fragment_when_its_last_live_rows_are_filled() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut dataset = table(uri).await;
+        dataset.delete("id = 2").await.unwrap();
+        let definition = definition_version(EXPRESSION);
+        let first = RoaringBitmap::from_iter([0, 1]);
+        let mut tail = RoaringBitmap::new();
+        tail.insert_range(3..50);
+        for (rows, complete) in [(first, false), (tail, true)] {
+            let version = dataset.version().version;
+            let prepared = prepare_row_repair_publication(
+                &dataset,
+                COLUMN,
+                &definition,
+                &inputs(&dataset),
+                &RowRepairPublication {
+                    repairs: &BTreeMap::from([(0, repair(&dataset, 0, rows.clone()))]),
+                    filled: &BTreeMap::from([(0, rows)]),
+                    skipped: &BTreeMap::new(),
+                    failures: &FailureEvidence::default(),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(prepared.clean_fragments.contains(&0), complete);
+            dataset
+                .update_field_metadata()
+                .update(COLUMN, prepared.updates)
+                .unwrap()
+                .with_expected_latest_version(version)
+                .await
+                .unwrap();
+            let reader = Dataset::open(uri).await.unwrap();
+            assert_eq!(plan(&reader).await.needs_recompute(0), !complete);
+            assert!(plan(&reader).await.needs_recompute(1));
+        }
     }
 
     #[tokio::test]

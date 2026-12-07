@@ -9,6 +9,8 @@ from typing import Dict, List, Literal, Optional, Tuple
 import pyarrow as pa
 import pydantic
 import pytest
+import collections.abc
+from typing import Mapping, Sequence
 from lancedb.conftest import MockTextEmbeddingFunction
 from lancedb.pydantic import (
     LanceModel,
@@ -1701,6 +1703,80 @@ def test_literal_of_str_enum_with_none_round_trip(mem_db):
     tbl.add(rows)
 
     assert tbl.search().to_pydantic(TestModel) == rows
+
+
+def test_abstract_sequence_and_mapping_types():
+    class TestModel(LanceModel):
+        values: Sequence[int]
+        names: collections.abc.Sequence[str]
+        rows: Sequence[Sequence[float]]
+        optional_values: Optional[Sequence[int]]
+        nullable_items: Sequence[Optional[int]]
+        scores: Mapping[str, float]
+        counts: Optional[collections.abc.Mapping[str, Optional[int]]]
+
+    class Concrete(LanceModel):
+        values: List[int]
+        names: List[str]
+        rows: List[List[float]]
+        optional_values: Optional[List[int]]
+        nullable_items: List[Optional[int]]
+        scores: Dict[str, float]
+        counts: Optional[Dict[str, Optional[int]]]
+
+    assert pydantic_to_schema(TestModel) == pydantic_to_schema(Concrete)
+
+
+def test_abstract_sequence_and_mapping_round_trip(mem_db):
+    class TestModel(LanceModel):
+        values: Sequence[int]
+        scores: Mapping[str, float]
+        vector: Vector(2)
+
+    rows = [
+        TestModel(values=[1, 2], scores={"a": 1.5}, vector=[1.0, 2.0]),
+        TestModel(values=[], scores={}, vector=[3.0, 4.0]),
+    ]
+    tbl = mem_db.create_table("test", schema=TestModel)
+    tbl.add(rows)
+
+    assert tbl.search().to_pydantic(TestModel) == rows
+
+
+@pytest.mark.parametrize("annotation", [Sequence, Mapping])
+def test_bare_abstract_collection_raises_type_error(annotation):
+    class TestModel(LanceModel):
+        value: annotation
+
+    with pytest.raises(TypeError, match="Specify the"):
+        pydantic_to_schema(TestModel)
+
+
+@pytest.mark.parametrize("annotation", [Sequence[float], Optional[Sequence[float]]])
+def test_embedding_sequence(annotation):
+    embedding = MockTextEmbeddingFunction.create()
+
+    class Row(LanceModel):
+        text: str = embedding.SourceField()
+        vector: annotation = embedding.VectorField()
+
+    field = pydantic_to_schema(Row).field("vector")
+    assert field.type == pa.list_(pa.float32(), embedding.ndims())
+    assert field.nullable
+    assert Row.parse_embedding_functions()[0].vector_column == "vector"
+
+
+def test_embedding_sequence_round_trip(mem_db):
+    embedding = MockTextEmbeddingFunction.create()
+
+    class Row(LanceModel):
+        text: str = embedding.SourceField()
+        vector: Sequence[float] = embedding.VectorField()
+
+    tbl = mem_db.create_table("test", schema=Row)
+    tbl.add([{"text": "hello"}])
+
+    assert len(tbl.to_arrow().column("vector")[0]) == embedding.ndims()
 
 
 def test_literal_time_and_timedelta_round_trip(mem_db):

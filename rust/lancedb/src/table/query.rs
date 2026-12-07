@@ -1435,7 +1435,7 @@ fn convert_to_namespace_query(query: &AnyQuery) -> Result<NsQueryTableRequest> {
                 lower_bound: vq.lower_bound,
                 upper_bound: vq.upper_bound,
                 prefilter: Some(vq.base.prefilter),
-                fast_search: Some(vq.base.fast_search),
+                fast_search: vq.base.fast_search_override(),
                 with_row_id: Some(vq.base.with_row_id),
                 bypass_vector_index: Some(!vq.use_index),
                 full_text_query,
@@ -1503,7 +1503,7 @@ fn convert_to_namespace_query(query: &AnyQuery) -> Result<NsQueryTableRequest> {
                 filter,
                 columns,
                 prefilter: Some(q.prefilter),
-                fast_search: Some(q.fast_search),
+                fast_search: q.fast_search_override(),
                 offset: q.offset.map(|o| o as i32),
                 vector_column: None, // No vector column for plain queries
                 with_row_id: Some(q.with_row_id),
@@ -2110,6 +2110,59 @@ mod tests {
         let ns_request = convert_to_namespace_query(&any_query).unwrap();
 
         assert_eq!(ns_request.k, i32::MAX);
+    }
+
+    #[test]
+    fn test_convert_to_namespace_query_fast_search_override() {
+        let unset_plain = AnyQuery::Query(QueryRequest::default());
+        assert_eq!(
+            convert_to_namespace_query(&unset_plain)
+                .unwrap()
+                .fast_search,
+            None
+        );
+
+        let mut enabled_plain = QueryRequest::default();
+        enabled_plain.set_fast_search(true);
+        assert_eq!(
+            convert_to_namespace_query(&AnyQuery::Query(enabled_plain))
+                .unwrap()
+                .fast_search,
+            Some(true)
+        );
+
+        let mut disabled_plain = QueryRequest::default();
+        disabled_plain.set_fast_search(false);
+        assert_eq!(
+            convert_to_namespace_query(&AnyQuery::Query(disabled_plain))
+                .unwrap()
+                .fast_search,
+            Some(false)
+        );
+
+        let query_vector = Arc::new(Float32Array::from(vec![1.0, 2.0, 3.0, 4.0]));
+        let unset_vector = AnyQuery::VectorQuery(VectorQueryRequest {
+            query_vector: vec![query_vector.clone() as ArrayRef],
+            ..Default::default()
+        });
+        assert_eq!(
+            convert_to_namespace_query(&unset_vector)
+                .unwrap()
+                .fast_search,
+            None
+        );
+
+        let mut disabled_vector = VectorQueryRequest {
+            query_vector: vec![query_vector as ArrayRef],
+            ..Default::default()
+        };
+        disabled_vector.base.set_fast_search(false);
+        assert_eq!(
+            convert_to_namespace_query(&AnyQuery::VectorQuery(disabled_vector))
+                .unwrap()
+                .fast_search,
+            Some(false)
+        );
     }
 
     #[test]

@@ -96,6 +96,61 @@ are cumulative across iterations of the same dataset instance; because work runs
 can exceed wall-clock time. The queue depths report rows currently waiting in the pipeline, and the progress counters
 reflect the latest iterator snapshot.
 
+## Per-Worker and Per-Rank Data-Ready Latency {#per-worker-and-per-rank-latency}
+
+Cumulative counters do not show whether the slowest rank is blocked waiting for data or what the steady-state `p50`/`p95`/`p99` data-ready latency looks like after warmup. For steady-state latency and per-worker queue occupancy, `StreamingDataset` records a bounded ring buffer of `BatchLatencyObservation` records in the consumer process (controlled by `metrics_history_size`, default `1024`, or `0` to disable retention) and optionally streams each observation to a consumer-side `metrics_callback`.
+
+When iterating with `StreamingDataLoader(..., num_workers > 0)`, worker observations and per-worker queue depths (`worker_queue_depths`) are piggybacked on the existing worker batch transport back to the parent process without extra IPC round-trips, and `metrics_callback` runs in the parent process so it does not need to be picklable.
+
+Each `BatchLatencyObservation` records:
+
+- `rank`, `worker_id`, `step`, and `batch_size`
+- `fetch_ms`: Stage 1 table I/O latency attributed to the emission
+- `transform_ms`: Stage 2 transform latency attributed to the emission
+- `queue_wait_ms`: time transformed rows waited in the ready queue before handoff
+- `consumer_wait_ms`: wall-clock time the consumer waited inside `next()` for the next emission
+- `raw_queue_depth` and `prefetch_queue_depth`: that worker's queue occupancy at emission
+
+Dataset construction and plan-building setup time are excluded from steady-state observations. Because I/O, transforms, and DataLoader prefetch run concurrently, stage latencies (`fetch_ms`, `transform_ms`, `queue_wait_ms`, `consumer_wait_ms`) can overlap and their sum can exceed wall-clock step time.
+
+<CodeGroup>
+```py Python icon=Python
+from lancedb.streaming import (
+    StreamingDataLoader,
+    StreamingDataset,
+    summarize_latency_observations,
+)
+
+dataset = StreamingDataset(
+    table,
+    num_splits=16,
+    rank=rank,
+    world_size=8,
+    metrics_history_size=2048,
+)
+loader = StreamingDataLoader(dataset, batch_size=32, num_workers=2)
+
+for batch in loader:
+    train_step(batch)
+
+# Summarize this rank after skipping the first 10 warmup batches.
+summary = dataset.latency_summary(warmup=10)
+print(
+    f"rank={rank} p50={summary.overall.consumer_wait_ms.p50_ms:.2f}ms "
+    f"p95={summary.overall.consumer_wait_ms.p95_ms:.2f}ms "
+    f"p99={summary.overall.consumer_wait_ms.p99_ms:.2f}ms"
+)
+print("per-worker queue depths:", dataset.worker_queue_depths)
+
+# Combine observations gathered from all ranks to locate the slowest rank:
+# all_summary = summarize_latency_observations(all_rank_observations, warmup=10)
+# slowest_rank, slowest_stats = max(
+#     all_summary.by_rank.items(),
+#     key=lambda item: item[1].consumer_wait_ms.p99_ms,
+# )
+```
+</CodeGroup>
+
 ## Next steps {#next}
 
 <CardGroup cols={2}>

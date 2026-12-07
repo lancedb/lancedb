@@ -1427,6 +1427,16 @@ and sample positions.
 
 ::: lancedb.streaming.StreamingDataLoader
 
+::: lancedb.streaming.BatchLatencyObservation
+
+::: lancedb.streaming.LatencyDistribution
+
+::: lancedb.streaming.StageLatencySummary
+
+::: lancedb.streaming.LatencySummary
+
+::: lancedb.streaming.summarize_latency_observations
+
 ::: lancedb.permutation.permutation_builder
 
 ::: lancedb.permutation.PermutationBuilder

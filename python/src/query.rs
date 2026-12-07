@@ -11,9 +11,9 @@ use crate::sync_stream::SyncRecordBatchStream;
 use crate::util::parse_distance_type;
 use crate::{arrow::RecordBatchStream, util::PyLanceDB};
 use crate::{error::PythonErrorExt, index::class_name};
-use arrow::array::Array;
-use arrow::array::ArrayData;
-use arrow::array::make_array;
+use arrow::array::{Array, ArrayData, ArrayRef, AsArray, make_array};
+use arrow::compute::{CastOptions, cast_with_options};
+use arrow::datatypes::DataType;
 use arrow::pyarrow::FromPyArrow;
 use arrow::pyarrow::IntoPyArrow;
 use arrow::pyarrow::ToPyArrow;
@@ -433,6 +433,7 @@ impl From<AnyQuery> for PyQueryRequest {
     fn from(query: AnyQuery) -> Self {
         match query {
             AnyQuery::Query(query_request) => Self {
+                fast_search: query_request.fast_search_override(),
                 limit: query_request.limit,
                 offset: query_request.offset,
                 take_offsets: query_request.take_offsets,
@@ -449,7 +450,6 @@ impl From<AnyQuery> for PyQueryRequest {
                     .and_then(|fts| fts.wand_factor),
                 select_source_columns: PySelect::source_columns(&query_request.select),
                 select: PySelect(query_request.select),
-                fast_search: Some(query_request.fast_search),
                 with_row_id: Some(query_request.with_row_id),
                 use_rte: query_request.use_rte,
                 column: None,
@@ -474,6 +474,7 @@ impl From<AnyQuery> for PyQueryRequest {
                 ordered_results: query_request.ordered_results,
             },
             AnyQuery::VectorQuery(vector_query) => Self {
+                fast_search: vector_query.base.fast_search_override(),
                 limit: vector_query.base.limit,
                 offset: vector_query.base.offset,
                 take_offsets: vector_query.base.take_offsets,
@@ -492,7 +493,6 @@ impl From<AnyQuery> for PyQueryRequest {
                     .and_then(|fts| fts.wand_factor),
                 select_source_columns: PySelect::source_columns(&vector_query.base.select),
                 select: PySelect(vector_query.base.select),
-                fast_search: Some(vector_query.base.fast_search),
                 with_row_id: Some(vector_query.base.with_row_id),
                 use_rte: vector_query.base.use_rte,
                 column: vector_query.column,
@@ -595,6 +595,87 @@ impl<'py> IntoPyObject<'py> for PyQueryFilter {
     }
 }
 
+fn ensure_non_null_query_vector(array: &dyn Array) -> PyResult<()> {
+    if array.null_count() > 0 {
+        return Err(PyValueError::new_err(
+            "Invalid input, Query vectors must be non-null",
+        ));
+    }
+    Ok(())
+}
+
+fn prepare_query_vector(array: ArrayRef) -> PyResult<ArrayRef> {
+    ensure_non_null_query_vector(array.as_ref())?;
+    if array.data_type() == &DataType::Float32 {
+        return Ok(array);
+    }
+    let options = CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    let casted = cast_with_options(array.as_ref(), &DataType::Float32, &options).map_err(|e| {
+        PyValueError::new_err(format!(
+            "Invalid input, failed to create query vector, the input data type was {:?} \
+                 but the expected data type was Float32.  Attempt to cast yielded: {}",
+            array.data_type(),
+            e
+        ))
+    })?;
+    ensure_non_null_query_vector(casted.as_ref())?;
+    Ok(casted)
+}
+
+fn import_query_vectors(vector: Bound<'_, PyAny>) -> PyResult<Vec<ArrayRef>> {
+    let data: ArrayData = ArrayData::from_pyarrow_bound(&vector)?;
+    let array = make_array(data);
+    if let Some(fsl) = array.as_fixed_size_list_opt() {
+        let len = fsl.len();
+        let dim = usize::try_from(fsl.value_length()).unwrap_or(0);
+        if len == 0 || dim == 0 {
+            return Err(PyValueError::new_err("Query vector must not be empty"));
+        }
+        if fsl.null_count() > 0 {
+            return Err(PyValueError::new_err(
+                "Invalid input, Query vectors must be non-null",
+            ));
+        }
+        // Verified in arrow-array 59.3.2 (`FixedSizeListArray::from(ArrayData)`):
+        // `fsl.values()` is already sliced to `[offset * dim .. (offset + len) * dim]`.
+        let total = len
+            .checked_mul(dim)
+            .ok_or_else(|| PyValueError::new_err("Query vector size overflow"))?;
+        let prepared = prepare_query_vector(fsl.values().slice(0, total))?;
+        return Ok((0..len).map(|i| prepared.slice(i * dim, dim)).collect());
+    }
+    Ok(vec![array])
+}
+
+fn import_query_vector_list(vectors: Vec<Bound<'_, PyAny>>) -> PyResult<Vec<ArrayRef>> {
+    if vectors.is_empty() {
+        return Err(PyValueError::new_err("Query vector must not be empty"));
+    }
+    vectors
+        .into_iter()
+        .map(|v| ArrayData::from_pyarrow_bound(&v).map(make_array))
+        .collect()
+}
+
+fn build_vector_query(base: LanceDbQuery, vectors: Vec<ArrayRef>) -> PyResult<VectorQuery> {
+    let mut iter = vectors.into_iter();
+    let first = iter
+        .next()
+        .ok_or_else(|| PyValueError::new_err("Query vector must not be empty"))?;
+    let mut inner = base
+        .nearest_to(prepare_query_vector(first)?)
+        .infer_error()?;
+    for vec in iter {
+        inner = inner
+            .add_query_vector(prepare_query_vector(vec)?)
+            .infer_error()?;
+    }
+    Ok(VectorQuery { inner })
+}
+
 #[pyclass]
 pub struct Query {
     inner: LanceDbQuery,
@@ -638,8 +719,11 @@ impl Query {
         self.inner = self.inner.clone().offset(offset as usize);
     }
 
-    pub fn fast_search(&mut self) {
-        self.inner = self.inner.clone().fast_search();
+    #[pyo3(signature = (enabled=None))]
+    pub fn fast_search(&mut self, enabled: Option<bool>) {
+        self.inner
+            .mut_query()
+            .set_fast_search(enabled.unwrap_or(true));
     }
 
     pub fn use_rte(&mut self, enable: bool) {
@@ -659,10 +743,13 @@ impl Query {
     }
 
     pub fn nearest_to(&mut self, vector: Bound<'_, PyAny>) -> PyResult<VectorQuery> {
-        let data: ArrayData = ArrayData::from_pyarrow_bound(&vector)?;
-        let array = make_array(data);
-        let inner = self.inner.clone().nearest_to(array).infer_error()?;
-        Ok(VectorQuery { inner })
+        let vectors = import_query_vectors(vector)?;
+        build_vector_query(self.inner.clone(), vectors)
+    }
+
+    pub fn nearest_to_many(&mut self, vectors: Vec<Bound<'_, PyAny>>) -> PyResult<VectorQuery> {
+        let arrays = import_query_vector_list(vectors)?;
+        build_vector_query(self.inner.clone(), arrays)
     }
 
     pub fn nearest_to_text(&mut self, query: Bound<'_, PyDict>) -> PyResult<FTSQuery> {
@@ -1047,8 +1134,11 @@ impl FTSQuery {
         Ok(())
     }
 
-    pub fn fast_search(&mut self) {
-        self.inner = self.inner.clone().fast_search();
+    #[pyo3(signature = (enabled=None))]
+    pub fn fast_search(&mut self, enabled: Option<bool>) {
+        self.inner
+            .mut_query()
+            .set_fast_search(enabled.unwrap_or(true));
     }
 
     pub fn use_rte(&mut self, enable: bool) {
@@ -1169,7 +1259,17 @@ impl FTSQuery {
     }
 
     pub fn nearest_to(&mut self, vector: Bound<'_, PyAny>) -> PyResult<HybridQuery> {
-        let vector_query = Query::new(self.inner.clone()).nearest_to(vector)?;
+        let vectors = import_query_vectors(vector)?;
+        let vector_query = build_vector_query(self.inner.clone(), vectors)?;
+        Ok(HybridQuery {
+            inner_fts: self.clone(),
+            inner_vec: vector_query,
+        })
+    }
+
+    pub fn nearest_to_many(&mut self, vectors: Vec<Bound<'_, PyAny>>) -> PyResult<HybridQuery> {
+        let arrays = import_query_vector_list(vectors)?;
+        let vector_query = build_vector_query(self.inner.clone(), arrays)?;
         Ok(HybridQuery {
             inner_fts: self.clone(),
             inner_vec: vector_query,
@@ -1261,7 +1361,7 @@ impl VectorQuery {
 
     pub fn add_query_vector(&mut self, vector: Bound<'_, PyAny>) -> PyResult<()> {
         let data: ArrayData = ArrayData::from_pyarrow_bound(&vector)?;
-        let array = make_array(data);
+        let array = prepare_query_vector(make_array(data))?;
         self.inner = self.inner.clone().add_query_vector(array).infer_error()?;
         Ok(())
     }
@@ -1295,8 +1395,11 @@ impl VectorQuery {
         Ok(())
     }
 
-    pub fn fast_search(&mut self) {
-        self.inner = self.inner.clone().fast_search();
+    #[pyo3(signature = (enabled=None))]
+    pub fn fast_search(&mut self, enabled: Option<bool>) {
+        self.inner
+            .mut_query()
+            .set_fast_search(enabled.unwrap_or(true));
     }
 
     pub fn use_rte(&mut self, enable: bool) {
@@ -1538,9 +1641,10 @@ impl HybridQuery {
         Ok(())
     }
 
-    pub fn fast_search(&mut self) {
-        self.inner_vec.fast_search();
-        self.inner_fts.fast_search();
+    #[pyo3(signature = (enabled=None))]
+    pub fn fast_search(&mut self, enabled: Option<bool>) {
+        self.inner_vec.fast_search(enabled);
+        self.inner_fts.fast_search(enabled);
     }
 
     pub fn with_row_id(&mut self) {
@@ -1655,6 +1759,7 @@ impl HybridQuery {
         req.ef = vec_req.ef;
         req.approx_mode = vec_req.approx_mode;
         req.refine_factor = vec_req.refine_factor;
+        req.bypass_vector_index = vec_req.bypass_vector_index.filter(|&bypass| bypass);
         req.lower_bound = vec_req.lower_bound;
         req.upper_bound = vec_req.upper_bound;
         req

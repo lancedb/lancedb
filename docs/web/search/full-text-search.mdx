@@ -315,7 +315,7 @@ how existing text is tokenized.
 - `stem`: true
 - `remove_stop_words`: true
 - `ascii_folding`: true
-- `custom_stop_words`: `None`; pass a `list[str]` to drop additional words beyond the language defaults. Requires `remove_stop_words=True`.
+- `custom_stop_words`: `None`; pass a `list[str]` to replace the built-in language stop-word list. Requires `remove_stop_words=True`.
 
 For multilingual use cases, use `base_tokenizer="icu"` for unicode-aware word segmentation on mixed-language text. ICU stands for [International Components for Unicode](https://icu.unicode.org/). The ICU tokenizer uses bundled ICU4X segmenter data, so it does not require external tokenizer model files. It is a good default when documents mix languages or include scripts where the simple tokenizer would keep an unspaced span as one large token.
 

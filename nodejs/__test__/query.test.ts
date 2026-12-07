@@ -395,6 +395,13 @@ describe("Query empty results", () => {
     expect(result.schema.metadata.get("source")).toBe("empty-query-regression");
   });
 
+  it("restores the Embedded flat vector scan when fast search is disabled", async () => {
+    const query = table.vectorSearch([1, 2]).bypassVectorIndex().fastSearch();
+    expect(await query.toArray()).toEqual([]);
+    const rows = await query.fastSearch(false).toArray();
+    expect(rows.map((row) => row.id)).toEqual([1n]);
+  });
+
   it("preserves the score column for full-text search with no matches", async () => {
     await table.createIndex("text", { config: Index.fts() });
     const result = await table

@@ -817,6 +817,20 @@ impl Connection {
             .await
     }
 
+    /// Build and register a Function with an optional result stability declaration.
+    /// See [`Self::create_function_async`] for job and namespace semantics.
+    #[doc(hidden)]
+    pub async fn create_function_async_with_result_stability(
+        &self,
+        request: crate::function::FunctionRegistrationRequest,
+        namespace_path: &[String],
+        result_stability: Option<crate::function::FunctionResultStability>,
+    ) -> Result<crate::job::Job<crate::function::FunctionVersion>> {
+        self.internal
+            .create_function_async_with_result_stability(request, namespace_path, result_stability)
+            .await
+    }
+
     /// Look up one exact immutable Function version in the remote catalog.
     ///
     /// Both the logical name and server-assigned version id are required.

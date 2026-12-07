@@ -29,12 +29,12 @@ credentials from environment variables or a secrets manager.
 ## Accepted Arguments {#accepted-arguments}
 | Argument | Type | Default | Description |
 | --- | --- | --- | --- |
-| `model_name` | `str` | `None` | The name of the reranker model to use. Available models are: rerank-2, rerank-2-lite |
+| `model_name` | `str` | required | The name of the reranker model to use, for example rerank-3 or rerank-3-lite. See [Voyage AI's current list](https://docs.voyageai.com/docs/reranker). |
 | `column` | `str` | `"text"` | The name of the column to use as input to the cross encoder model. |
-| `top_n` | `str` | `None` | The number of results to return. If None, will return all results. |
+| `top_n` | `int` | `None` | The number of results to return. If None, will return all results. |
 | `api_key` | `str` | `None` | The API key for the Voyage AI API. If not provided, the `VOYAGE_API_KEY` environment variable is used. |
 | `return_score` | `str` | `"relevance"` | Options are "relevance" or "all". The type of score to return. If "relevance", will return only the `_relevance_score` column. If "all" is supported, will return relevance score along with the vector and/or fts scores depending on query type |
-| `truncation` | `bool` | `None` | Whether to truncate the input to satisfy the "context length limit" on the query and the documents. |
+| `truncation` | `bool` | `True` | Whether to truncate the input to satisfy the "context length limit" on the query and the documents. |
 
 
 ## Supported Scores for each query type {#supported-scores-for-each-query-type}
@@ -44,7 +44,7 @@ You can specify the type of scores you want the reranker to return. The followin
 |`return_score`| Status | Description |
 | --- | --- | --- |
 | `relevance` | ✅ Supported | Returns only have the `_relevance_score` column |
-| `all` | ❌ Not Supported | Returns have vector(`_distance`) and FTS(`score`) along with Hybrid Search score(`_relevance_score`) |
+| `all` | ✅ Supported | Returns have vector(`_distance`) and FTS(`_score`) along with Hybrid Search score(`_relevance_score`) |
 
 ### Vector Search {#vector-search}
 |`return_score`| Status | Description |
@@ -56,4 +56,4 @@ You can specify the type of scores you want the reranker to return. The followin
 |`return_score`| Status | Description |
 | --- | --- | --- |
 | `relevance` | ✅ Supported | Returns only have the `_relevance_score` column |
-| `all` | ✅ Supported | Returns have FTS(`score`) along with Hybrid Search score(`_relevance_score`) |
+| `all` | ✅ Supported | Returns have FTS(`_score`) along with Hybrid Search score(`_relevance_score`) |

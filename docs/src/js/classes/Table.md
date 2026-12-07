@@ -1867,7 +1867,11 @@ and the key cannot be changed once set.
 abstract stats(): Promise<TableStatistics>
 ```
 
-Returns table and fragment statistics
+Returns table and fragment statistics.
+
+In LanceDB Enterprise, statistics for a checked-out version require
+server support for versioned table statistics. Older servers return
+statistics for the latest version of the selected branch.
 
 #### Returns
 
@@ -1999,7 +2003,11 @@ preinstalled dictionary, set `LANCE_LANGUAGE_MODEL_HOME`.
 abstract update(opts): Promise<UpdateResult>
 ```
 
-Update existing records in the Table
+Update existing records in the table.
+
+Direct column values also accept signed 64-bit `bigint` and
+`Float32Array` with finite elements. For example, pass the result of
+`toArray()` on an Arrow Float32 vector.
 
 ##### Parameters
 

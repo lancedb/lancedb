@@ -108,6 +108,7 @@ from .functions import (
 from .merge import LanceMergeInsertBuilder
 from .pydantic import LanceModel, _model_value_to_arrow_compatible, model_to_dict
 from .query import (
+    _VECTOR_QUERY_TYPES,
     FullTextOperator,
     AnalyzePlanDistributedMetrics,
     AsyncFTSQuery,
@@ -135,6 +136,8 @@ from .util import (
 )
 from .index import lang_mapping
 from .schema import (
+    _field_extension_name,
+    _is_json_field,
     _restore_blob_extensions,
     blob_v2_column_paths,
     is_blob_v2_field,
@@ -1304,24 +1307,6 @@ def _is_binary_like(data_type: pa.DataType) -> bool:
         or pa.types.is_large_binary(data_type)
         or pa.types.is_binary_view(data_type)
     )
-
-
-def _field_extension_name(field: pa.Field) -> Optional[str]:
-    extension_name = getattr(field.type, "extension_name", None)
-    if extension_name is not None:
-        return extension_name
-
-    metadata = field.metadata or {}
-    extension_name = metadata.get(b"ARROW:extension:name") or metadata.get(
-        "ARROW:extension:name"
-    )
-    if isinstance(extension_name, bytes):
-        return extension_name.decode()
-    return extension_name
-
-
-def _is_json_field(field: pa.Field) -> bool:
-    return _field_extension_name(field) in ("arrow.json", "lance.json")
 
 
 @dataclass(frozen=True)
@@ -2634,6 +2619,10 @@ class Table(ABC):
     def stats(self) -> TableStatistics:
         """
         Retrieve table and fragment statistics.
+
+        In LanceDB Enterprise, statistics for a checked-out version require
+        server support for versioned table statistics. Older servers return
+        statistics for the latest version of the selected branch.
         """
         raise NotImplementedError("stats is not supported for this table type")
 
@@ -3046,6 +3035,10 @@ class Table(ABC):
             Use a path object with `query_type="vector"` when the embedding
             function supports image files.
 
+            - Writable NumPy inputs are snapshotted when the query is created;
+            PyArrow arrays and read-only NumPy arrays share backing buffers
+            zero-copy and must remain unchanged while the builder is in use.
+
             - If None then the select/where/limit clauses are applied to filter
             the table
         vector_column_name: str, optional
@@ -3064,8 +3057,8 @@ class Table(ABC):
 
             - If "auto" then the query type is inferred from the query;
 
-                - If `query` is a list/np.ndarray then the query type is
-                "vector";
+                - If `query` is a list, tuple, NumPy array, or Arrow array, the
+                query type is "vector";
 
                 - If `query` is a PIL.Image.Image then either do vector search,
                 or raise an error if no corresponding embedding function is found.
@@ -3074,6 +3067,13 @@ class Table(ABC):
               vector column has an embedding function. Otherwise, it uses the
               embedding function for the inferred or specified vector column,
               when available.
+
+        fast_search: bool, optional
+            Skip a flat search of unindexed data. This may improve
+            search performance but search results will not include unindexed data.
+
+            Pass ``False`` to include unindexed data. The default, ``None``,
+            uses the server's fast search setting on Enterprise.
 
         operator: "AND" or "OR", optional
             Combine terms in a string full-text query; the default is OR.
@@ -5233,6 +5233,11 @@ class LanceTable(Table):
 
         branch = self.current_branch()
         version = None if branch is not None else self.version
+        # Pass caller options and let Lance resolve and refresh namespace credentials.
+        storage_options = self._conn.storage_options
+        if self._storage_options:
+            storage_options = {**(storage_options or {}), **self._storage_options}
+
         namespace_client = self._namespace_client
         if namespace_client is None:
             conn_uri = getattr(self._conn, "uri", "")
@@ -5244,7 +5249,7 @@ class LanceTable(Table):
             table_id = self._namespace_path + [self.name]
             ds = lance.dataset(
                 version=version,
-                storage_options=self._conn.storage_options,
+                storage_options=storage_options,
                 namespace_client=namespace_client,
                 table_id=table_id,
                 **kwargs,
@@ -5253,7 +5258,7 @@ class LanceTable(Table):
             ds = lance.dataset(
                 self._dataset_path,
                 version=version,
-                storage_options=self._conn.storage_options,
+                storage_options=storage_options,
                 **kwargs,
             )
         if branch is not None:
@@ -6571,6 +6576,13 @@ class LanceTable(Table):
             The column(s) to search in for full-text search.
             If None then the search is performed on all indexed columns.
             For now, only one column can be searched at a time.
+
+        fast_search: bool, optional
+            Skip a flat search of unindexed data. This may improve
+            search performance but search results will not include unindexed data.
+
+            Pass ``False`` to include unindexed data. The default, ``None``,
+            uses the server's fast search setting on Enterprise.
 
         operator: "AND" or "OR", optional
             Combine terms in a string full-text query; the default is OR.
@@ -8908,6 +8920,10 @@ class AsyncTable:
     async def stats(self) -> TableStatistics:
         """
         Retrieve table and fragment statistics.
+
+        In LanceDB Enterprise, statistics for a checked-out version require
+        server support for versioned table statistics. Older servers return
+        statistics for the latest version of the selected branch.
         """
         return await self._inner.stats()
 
@@ -9119,6 +9135,7 @@ class AsyncTable:
         query_type: QueryType = "auto",
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
         *,
         operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> AsyncQuery: ...
@@ -9131,6 +9148,7 @@ class AsyncTable:
         query_type: Literal["auto"] = ...,
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
         *,
         operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> Union[AsyncHybridQuery, AsyncFTSQuery, AsyncVectorQuery]: ...
@@ -9143,6 +9161,7 @@ class AsyncTable:
         query_type: Literal["hybrid"] = ...,
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
         *,
         operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> AsyncHybridQuery: ...
@@ -9155,6 +9174,7 @@ class AsyncTable:
         query_type: Literal["auto"] = ...,
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
         *,
         operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> AsyncVectorQuery: ...
@@ -9167,6 +9187,7 @@ class AsyncTable:
         query_type: Literal["fts"] = ...,
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
         *,
         operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> AsyncFTSQuery: ...
@@ -9179,6 +9200,7 @@ class AsyncTable:
         query_type: Literal["vector"] = ...,
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
         *,
         operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> AsyncVectorQuery: ...
@@ -9192,6 +9214,7 @@ class AsyncTable:
         query_type: QueryType = "auto",
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
         *,
         operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> Union[AsyncQuery, AsyncHybridQuery, AsyncFTSQuery, AsyncVectorQuery]:
@@ -9210,6 +9233,10 @@ class AsyncTable:
             Acceptable types are: list, np.ndarray, PIL.Image.Image
             Use a path object with `query_type="vector"` when the embedding
             function supports image files.
+
+            - Writable NumPy inputs are snapshotted when the query is created;
+            PyArrow arrays and read-only NumPy arrays share backing buffers
+            zero-copy and must remain unchanged while the builder is in use.
 
             - If None then a plain [AsyncQuery][lancedb.query.AsyncQuery] is
             returned, equivalent to calling [query][lancedb.table.AsyncTable.query].
@@ -9230,8 +9257,8 @@ class AsyncTable:
 
             - If "auto" then the query type is inferred from the query;
 
-                - If `query` is a list/np.ndarray then the query type is
-                "vector";
+                - If `query` is a list, tuple, NumPy array, or Arrow array, the
+                query type is "vector";
 
                 - If `query` is a PIL.Image.Image then either do vector search,
                 or raise an error if no corresponding embedding function is found.
@@ -9241,6 +9268,13 @@ class AsyncTable:
               embedding function for the inferred or specified vector column,
               when available. If an FTS index exists on the embedding source
               column, it uses hybrid search.
+
+        fast_search: bool, optional
+            Skip a flat search of unindexed data. This may improve
+            search performance but search results will not include unindexed data.
+
+            Pass ``False`` to include unindexed data. The default, ``None``,
+            uses the server's fast search setting on Enterprise.
 
         operator: "AND" or "OR", optional
             Combine terms in a string full-text query; the default is OR.
@@ -9257,10 +9291,10 @@ class AsyncTable:
             if not isinstance(query, str) or query_type not in ("auto", "fts"):
                 raise ValueError("operator requires a string full-text query")
         if query is None:
-            return self.query()
-
-        def is_embedding(query):
-            return isinstance(query, (list, np.ndarray, pa.Array, pa.ChunkedArray))
+            builder = self.query()
+            if fast_search is not None:
+                builder = builder.fast_search(fast_search)
+            return builder
 
         async def get_embedding_func(
             vector_column_name: Optional[str],
@@ -9319,44 +9353,32 @@ class AsyncTable:
             else:
                 return None
 
-        if query_type == "auto":
-            # Infer the query type.
-            if is_embedding(query):
-                vector_query = query
-                query_type = "vector"
-            elif isinstance(query, FullTextQuery):
+        if query_type == "auto" and isinstance(query, FullTextQuery):
+            query_type = "fts"
+        elif query_type == "auto" and isinstance(query, str):
+            vector_column_name, embedding_conf = await get_embedding_func(
+                vector_column_name, query_type, query
+            )
+            if embedding_conf is None:
                 query_type = "fts"
-            elif isinstance(query, str):
-                vector_column_name, embedding_conf = await get_embedding_func(
-                    vector_column_name, query_type, query
-                )
-                if embedding_conf is None:
-                    query_type = "fts"
-                else:
-                    indices = await self.list_indices()
-                    vector_query = await make_embedding(embedding_conf, query)
-                    if any(
-                        i.columns[0] == embedding_conf.source_column
-                        and i.index_type == "FTS"
-                        for i in indices
-                    ):
-                        query_type = "hybrid"
-                    else:
-                        query_type = "vector"
             else:
-                # it's an image or something else embeddable.
-                query_type = "vector"
-        elif query_type == "vector":
-            if is_embedding(query):
-                vector_query = query
-            else:
-                vector_column_name, embedding_conf = await get_embedding_func(
-                    vector_column_name, query_type, query
-                )
+                indices = await self.list_indices()
                 vector_query = await make_embedding(embedding_conf, query)
-        elif query_type == "hybrid":
-            if is_embedding(query):
-                raise ValueError("Hybrid search requires a text query")
+                if any(
+                    i.columns[0] == embedding_conf.source_column
+                    and i.index_type == "FTS"
+                    for i in indices
+                ):
+                    query_type = "hybrid"
+                else:
+                    query_type = "vector"
+        elif query_type in ("auto", "vector", "hybrid"):
+            if query_type == "auto":
+                query_type = "vector"
+            if isinstance(query, _VECTOR_QUERY_TYPES):
+                if query_type == "hybrid":
+                    raise ValueError("Hybrid search requires a text query")
+                vector_query = query
             else:
                 vector_column_name, embedding_conf = await get_embedding_func(
                     vector_column_name, query_type, query
@@ -9369,16 +9391,24 @@ class AsyncTable:
             builder = self.query().nearest_to(vector_query)
             if vector_column_name:
                 builder = builder.column(vector_column_name)
+            if fast_search is not None:
+                builder = builder.fast_search(fast_search)
             return builder
         elif query_type == "fts":
-            return self.query().nearest_to_text(
+            builder = self.query().nearest_to_text(
                 query, columns=fts_columns, operator=operator
             )
+            if fast_search is not None:
+                builder = builder.fast_search(fast_search)
+            return builder
         elif query_type == "hybrid":
             builder = self.query().nearest_to(vector_query)
             if vector_column_name:
                 builder = builder.column(vector_column_name)
-            return builder.nearest_to_text(query, columns=fts_columns)
+            builder = builder.nearest_to_text(query, columns=fts_columns)
+            if fast_search is not None:
+                builder = builder.fast_search(fast_search)
+            return builder
         else:
             raise ValueError(f"Unknown query type: '{query_type}'")
 
@@ -9448,8 +9478,8 @@ class AsyncTable:
             async_query = async_query.select(columns)
         if query.filter is not None:
             async_query = async_query.where(query.filter)
-        if query.fast_search:
-            async_query = async_query.fast_search()
+        if query.fast_search is not None:
+            async_query = async_query.fast_search(query.fast_search)
         if query.use_rte is not None:
             async_query = async_query.use_rte(query.use_rte)
         if query.with_row_id:
@@ -9459,10 +9489,12 @@ class AsyncTable:
         if query.scan_in_order is not None:
             async_query = async_query.scan_in_order(query.scan_in_order)
 
-        if query.vector:
-            async_query = async_query.nearest_to(query.vector).distance_range(
-                query.lower_bound, query.upper_bound
-            )
+        if query.vector is not None and len(query.vector) > 0:
+            async_query = async_query.nearest_to(query.vector)
+            if query.lower_bound is not None or query.upper_bound is not None:
+                async_query = async_query.distance_range(
+                    query.lower_bound, query.upper_bound
+                )
             if query.distance_type is not None:
                 async_query = async_query.distance_type(query.distance_type)
             if query.nprobes is not None:

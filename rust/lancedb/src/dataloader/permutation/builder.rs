@@ -4,22 +4,18 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use arrow_array::RecordBatch;
-use datafusion::error::DataFusionError;
-use datafusion::prelude::{SessionConfig, SessionContext};
-use datafusion_execution::{disk_manager::DiskManagerBuilder, runtime_env::RuntimeEnvBuilder};
-use datafusion_expr::col;
 use futures::TryStreamExt;
 use lance_core::ROW_ID;
-use lance_datafusion::exec::SessionContextExt;
 
 use crate::{
     Error, Result, Table,
-    arrow::{SendableRecordBatchStream, SendableRecordBatchStreamExt, SimpleRecordBatchStream},
+    arrow::{SendableRecordBatchStream, SimpleRecordBatchStream},
     connect,
     database::{CreateTableMode, CreateTableRequest, Database},
     dataloader::permutation::{
         shuffle::{PERMUTATION_SHUFFLE_RUN_ROWS, Shuffler, ShufflerConfig},
-        split::{SPLIT_ID_COLUMN, SplitStrategy, Splitter},
+        sort::{sort_by_column_chunked, sort_by_split_id},
+        split::{SplitStrategy, Splitter},
         timing::StageTimer,
         util::{TemporaryDirectory, rename_column},
     },
@@ -242,59 +238,6 @@ impl PermutationBuilder {
             })
     }
 
-    async fn sort_by_column(
-        &self,
-        data: SendableRecordBatchStream,
-        column: &str,
-        memory_limit: usize,
-    ) -> Result<SendableRecordBatchStream> {
-        let ctx = SessionContext::new_with_config_rt(
-            SessionConfig::default(),
-            RuntimeEnvBuilder::new()
-                .with_memory_limit(memory_limit, 1.0)
-                .with_disk_manager_builder(
-                    DiskManagerBuilder::default()
-                        .with_mode(self.config.temp_dir.to_disk_manager_mode()),
-                )
-                .build_arc()
-                .unwrap(),
-        );
-        let df = ctx
-            .read_one_shot(data.into_df_stream())
-            .map_err(|e| Error::Other {
-                message: format!("Failed to setup sort by {}: {}", column, e),
-                source: Some(e.into()),
-            })?;
-        let df_stream = df
-            .sort_by(vec![col(column)])
-            .map_err(|e| Error::Other {
-                message: format!("Failed to plan sort by {}: {}", column, e),
-                source: Some(e.into()),
-            })?
-            .execute_stream()
-            .await
-            .map_err(|e| Error::Other {
-                message: format!("Failed to sort by {}: {}", column, e),
-                source: Some(e.into()),
-            })?;
-
-        let column = column.to_string();
-        let schema = df_stream.schema();
-        let stream = df_stream.map_err(move |e| {
-            let mut message = format!("Failed to execute sort by {}: {}", column, e);
-            if matches!(e.find_root(), DataFusionError::ResourcesExhausted(_)) {
-                message.push_str(
-                    " Set LANCEDB_PERM_BUILDER_MEMORY_LIMIT on the client to change the sort budget in bytes.",
-                );
-            }
-            Error::Other {
-                message,
-                source: Some(e.into()),
-            }
-        });
-        Ok(Box::pin(SimpleRecordBatchStream { schema, stream }))
-    }
-
     /// Replaces the stream's schema metadata with the permutation config.
     ///
     /// The scan of the base table can carry the base table's schema metadata (e.g. Hugging
@@ -323,9 +266,8 @@ impl PermutationBuilder {
 
     /// Builds the permutation table and stores it in the given database.
     pub async fn build(self) -> Result<Table> {
-        self.build_inner(Self::sort_memory_limit(), false)
+        self.build_with_sort_memory_limit(Self::sort_memory_limit())
             .await
-            .map(|(table, _)| table)
     }
 
     /// Builds the permutation table and reports elapsed time for its execution stages.
@@ -348,6 +290,12 @@ impl PermutationBuilder {
     /// ```
     pub async fn build_with_timings(self) -> Result<(Table, PermutationBuildTimings)> {
         self.build_inner(Self::sort_memory_limit(), true).await
+    }
+
+    pub(crate) async fn build_with_sort_memory_limit(self, memory_limit: usize) -> Result<Table> {
+        self.build_inner(memory_limit, false)
+            .await
+            .map(|(table, _)| table)
     }
 
     async fn build_inner(
@@ -430,7 +378,14 @@ impl PermutationBuilder {
                 if self.base_table.base_table().scan_order_is_deterministic() {
                     Ok(rows)
                 } else {
-                    self.sort_by_column(rows, ROW_ID, memory_limit).await
+                    sort_by_column_chunked(
+                        rows,
+                        ROW_ID,
+                        self.config.temp_dir.clone(),
+                        memory_limit,
+                        false,
+                    )
+                    .await
                 }
             })
             .await?;
@@ -465,7 +420,7 @@ impl PermutationBuilder {
         let sorted = if needs_sort {
             split
                 .transform(shuffled, |input| {
-                    self.sort_by_column(input, SPLIT_ID_COLUMN, memory_limit)
+                    sort_by_split_id(input, self.config.temp_dir.clone(), memory_limit)
                 })
                 .await?
         } else {
@@ -537,7 +492,11 @@ mod tests {
     use arrow::datatypes::Int32Type;
     use lance_datagen::{BatchCount, RowCount};
 
-    use crate::{arrow::LanceDbDatagenExt, connect, dataloader::permutation::split::SplitSizes};
+    use crate::{
+        arrow::LanceDbDatagenExt,
+        connect,
+        dataloader::permutation::split::{SPLIT_ID_COLUMN, SplitSizes},
+    };
 
     use super::*;
 
@@ -1182,23 +1141,50 @@ mod tests {
             arrow::compute::concat_batches(&schema, &batches).unwrap()
         };
 
-        let (reference, _) = builder()
-            .build_inner(DEFAULT_MEMORY_LIMIT, false)
-            .await
-            .unwrap();
-        let reference = read(reference).await;
+        let reference = read(
+            builder()
+                .build_with_sort_memory_limit(DEFAULT_MEMORY_LIMIT)
+                .await
+                .unwrap(),
+        )
+        .await;
         let memory_limit = 64 * 1024;
-        let (bounded, _) = builder().build_inner(memory_limit, false).await.unwrap();
+        let (bounded, _) = builder().build_inner(memory_limit, true).await.unwrap();
         let bounded = read(bounded).await;
         assert_eq!(bounded.num_rows(), 3000);
         assert_eq!(bounded, reference);
 
+        // With the compact 8-byte/row split-bucket sorter, 3000 rows (~24 KiB) fit in 64 KiB
+        // even with an explicit post-split shuffle, and match the default budget bit-for-bit.
+        let shuffled_default = read(
+            builder()
+                .with_shuffle_strategy(ShuffleStrategy::Random {
+                    seed: Some(13),
+                    clump_size: None,
+                })
+                .build_with_sort_memory_limit(DEFAULT_MEMORY_LIMIT)
+                .await
+                .unwrap(),
+        )
+        .await;
+        let (shuffled_64k, _) = builder()
+            .with_shuffle_strategy(ShuffleStrategy::Random {
+                seed: Some(13),
+                clump_size: None,
+            })
+            .build_inner(memory_limit, true)
+            .await
+            .unwrap();
+        assert_eq!(read(shuffled_64k).await, shuffled_default);
+
+        // A budget smaller than the 3000 * 8 = 24 KiB bucket storage still enforces the limit
+        // and surfaces the override hint when spilling is disabled.
         let error = builder()
             .with_shuffle_strategy(ShuffleStrategy::Random {
                 seed: Some(13),
                 clump_size: None,
             })
-            .build_inner(memory_limit, false)
+            .build_inner(16 * 1024, true)
             .await
             .unwrap_err();
         assert!(
@@ -1529,7 +1515,7 @@ mod tests {
                     .with_split_strategy(strategy, None)
                     .with_shuffle_strategy(shuffle)
                     .with_temp_dir(TemporaryDirectory::None)
-                    .build_inner(1, false)
+                    .build_inner(1, true)
                     .await
                     .unwrap();
                 read_permutation_columns(&perm).await
@@ -1817,10 +1803,10 @@ mod tests {
                 .with_split_strategy(strategy.clone(), None)
                 .with_shuffle_strategy(shuffle.clone())
                 .with_temp_dir(TemporaryDirectory::None)
-                .build_inner(1, false)
+                .build_inner(1, true)
                 .await
                 .expect_err(&format!(
-                    "expected sort_by_column to fail with 1-byte budget for {name}"
+                    "expected split sort to fail with 1-byte budget for {name}"
                 ));
             assert!(
                 err.to_string()
@@ -1832,7 +1818,7 @@ mod tests {
                 .with_split_strategy(strategy, None)
                 .with_shuffle_strategy(shuffle)
                 .with_temp_dir(TemporaryDirectory::None)
-                .build_inner(DEFAULT_MEMORY_LIMIT, false)
+                .build_inner(DEFAULT_MEMORY_LIMIT, true)
                 .await
                 .unwrap_or_else(|e| {
                     panic!("expected default budget build to succeed for {name}: {e}")
