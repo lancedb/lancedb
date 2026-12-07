@@ -847,13 +847,16 @@ def _iterator_to_reader(
         if schema is None:
             raise ValueError("Cannot create table from empty iterable without a schema")
         return pa.RecordBatchReader.from_batches(schema, [])
-    first = _into_pyarrow_reader(first_batch)
+    # Each batch gets the target schema, so JSON, map and blob values in a batch
+    # of rows are converted the same way as in a single list of rows.
+    target_schema = schema
+    first = _into_pyarrow_reader(first_batch, target_schema)
     schema = first.schema
 
     def gen():
         yield from first
         for batch in data:
-            table: pa.Table = _into_pyarrow_reader(batch).read_all()
+            table: pa.Table = _into_pyarrow_reader(batch, target_schema).read_all()
             if table.schema != schema:
                 try:
                     table = table.cast(schema)
@@ -868,6 +871,18 @@ def _iterator_to_reader(
     return pa.RecordBatchReader.from_batches(schema, gen())
 
 
+def _typed_batches(batches: Iterator, schema: pa.Schema) -> Iterator:
+    """Convert each batch of an iterator like a single list of rows or DataFrame.
+
+    JSON values are serialized and map and blob columns take the table's types,
+    which Arrow cannot infer from Python values.
+    """
+    for batch in batches:
+        batch = _serialize_json_values(batch, schema)
+        table = _rows_to_arrow(batch, schema)
+        yield batch if table is None else table
+
+
 async def _prepare_add_data(
     data: DATA,
     schema: pa.Schema,
@@ -879,6 +894,8 @@ async def _prepare_add_data(
     typed_table = _rows_to_arrow(data, schema)
     if typed_table is not None:
         data = typed_table
+    elif isinstance(data, Iterator) and not isinstance(data, pa.RecordBatchReader):
+        data = _typed_batches(data, schema)
     if on_bad_vectors is None:
         on_bad_vectors = "error"
     if fill_value is None:

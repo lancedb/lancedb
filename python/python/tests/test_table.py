@@ -5259,7 +5259,8 @@ async def test_add_sanitization_encodes_json(mem_db_async: AsyncConnection):
 
 
 @pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
-def test_add_python_objects_to_json_column(mem_db: DBConnection):
+@pytest.mark.parametrize("input_type", ["rows", "iterator"])
+def test_add_python_objects_to_json_column(mem_db: DBConnection, input_type):
     schema = pa.schema(
         [
             pa.field("id", pa.int64()),
@@ -5269,7 +5270,15 @@ def test_add_python_objects_to_json_column(mem_db: DBConnection):
         ]
     )
     table = mem_db.create_table("json_python_objects_add", schema=schema)
-    table.add(
+    if input_type == "rows":
+        add = table.add
+    else:
+
+        def add(rows):
+            # Two batches, each converted on its own.
+            return table.add(iter([rows[:2], rows[2:]]))
+
+    add(
         [
             {
                 "id": 1,
