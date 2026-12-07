@@ -2287,15 +2287,44 @@ async def test_async_namespace_open_table_with_branch_version(tmp_path):
     )
 
 
-def test_branch_to_lance_targets_branch(tmp_path):
+@pytest.mark.parametrize("entrypoint", ["create", "open"])
+def test_to_lance_preserves_table_storage_options(tmp_path, entrypoint):
+    pytest.importorskip("lance")
+    db = lancedb.connect(
+        tmp_path, storage_options={"block_size": "4096", "client_max_retries": "2"}
+    )
+    table_options = {"block_size": "8192", "download_retry_count": "3"}
+    if entrypoint == "create":
+        table = db.create_table("t", [{"i": 1}], storage_options=table_options)
+    else:
+        db.create_table("t", [{"i": 1}])
+        table = db.open_table("t", storage_options=table_options)
+
+    dataset = table.to_lance()
+    options = dataset.initial_storage_options
+    assert options["block_size"] == "8192"
+    assert options["client_max_retries"] == "2"
+    assert options["download_retry_count"] == "3"
+    assert db.open_table("t").to_lance().initial_storage_options["block_size"] == "4096"
+
+
+def test_to_lance_targets_branch_and_version(tmp_path):
     pytest.importorskip("lance")
     db = lancedb.connect(tmp_path)
     table = db.create_table("t", [{"i": 1}])
+    main_version = table.version
     branch = table.branches.create("exp")
-    branch.add([{"i": 2}])  # branch: 2 rows, main: 1 row
+    branch.add([{"i": 2}])
+    branch_version = branch.version
+    branch.add([{"i": 3}])
+    table.add([{"i": 4}, {"i": 5}])
 
-    assert branch.to_lance().count_rows() == 2
-    assert table.to_lance().count_rows() == 1
+    assert branch.to_lance().to_table()["i"].to_pylist() == [1, 2, 3]
+    assert table.to_lance().to_table()["i"].to_pylist() == [1, 4, 5]
+    pinned_branch = db.open_table("t", branch="exp", version=branch_version)
+    assert pinned_branch.to_lance().to_table()["i"].to_pylist() == [1, 2]
+    pinned_main = db.open_table("t", version=main_version)
+    assert pinned_main.to_lance().to_table()["i"].to_pylist() == [1]
 
 
 @pytest.mark.asyncio
