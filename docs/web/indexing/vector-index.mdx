@@ -242,10 +242,6 @@ Specify `vector_column_name` if you have multiple vector columns or non-default 
     </CodeBlock>
 </CodeGroup>
 
-<Note>
-TypeScript currently doesn't support `IvfSq` (IVF with Scalar Quantization).
-</Note>
-
 For a vector field nested inside a struct, pass its full dotted path as `vector_column_name` (e.g. `image.embedding`). The same path is used at query time and is what `list_indices()` reports under `columns`. See [Selecting the vector column](/search/vector-search#selecting-the-vector-column) for the full path syntax.
 
 <CodeGroup>
