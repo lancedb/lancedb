@@ -116,12 +116,10 @@ print(results)
 
 ### From search to training
 
-One table through feature engineering, search, curation and training. It runs in a
-temporary folder, so it never touches your own tables:
+One table through feature engineering, search, curation and training. It writes only
+to its own `./lancedb-quickstart` folder, so it never touches your tables:
 
 ```python
-import tempfile
-
 import lancedb
 import numpy as np
 import torch
@@ -138,7 +136,8 @@ data = [
     for i in range(1000)
 ]
 
-db = lancedb.connect(tempfile.mkdtemp())    # or a folder, or s3://bucket/path
+db = lancedb.connect("./lancedb-quickstart")    # or s3://bucket/path
+db.drop_table("images", ignore_missing=True)    # start fresh on every run
 tbl = db.create_table("images", data)
 
 # Transform: add a feature column without rewriting the table

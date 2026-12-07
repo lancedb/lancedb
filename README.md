@@ -37,8 +37,6 @@ pip install lancedb
 One table, the whole pipeline:
 
 ```python
-import tempfile
-
 import lancedb
 import numpy as np
 import torch
@@ -55,7 +53,8 @@ data = [
     for i in range(1000)
 ]
 
-db = lancedb.connect(tempfile.mkdtemp())    # or a folder, or s3://bucket/path
+db = lancedb.connect("./lancedb-quickstart")    # or s3://bucket/path
+db.drop_table("images", ignore_missing=True)    # start fresh on every run
 tbl = db.create_table("images", data)
 
 # Transform: add a feature column without rewriting the table
