@@ -8,7 +8,7 @@ use arrow_array::{
     Array, ArrayRef, FixedSizeListArray, GenericListArray, MapArray, OffsetSizeTrait, StructArray,
 };
 use arrow_schema::{ArrowError, DataType, Fields};
-use lance_arrow::ListArrayExt;
+use lance_arrow::list::ListArrayExt;
 
 /// Prepare arrays for Arrow 59's List/LargeList to FixedSizeList cast. It reads
 /// from child index zero even when the input's first offset is nonzero.
