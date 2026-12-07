@@ -6059,14 +6059,14 @@ def test_checkpoint_provenance_uses_built_plan_snapshot_under_concurrent_write(
     table = lancedb.connect(tmp_path).create_table(
         "items", pa.table({"id": list(range(8))})
     )
-    execute = PermutationBuilder.execute
+    execute_with_timings = PermutationBuilder._execute_with_timings
 
     def execute_then_update(builder):
-        plan = execute(builder)
+        plan, timings = execute_with_timings(builder)
         table.update(values_sql={"id": "id + 100"})
-        return plan
+        return plan, timings
 
-    with patch.object(PermutationBuilder, "execute", execute_then_update):
+    with patch.object(PermutationBuilder, "_execute_with_timings", execute_then_update):
         source = StreamingDataset(table, num_splits=1, shuffle=False)
 
     it = iter(source)
