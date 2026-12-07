@@ -112,16 +112,32 @@ for sample in eval_ds:
 
 ### Block Shuffle {#block-shuffle}
 
-Setting `block_size` enables a two-phase shuffled read. First, contiguous blocks of `block_size` rows are shuffled and read with range scans. Then each split shuffles rows across a rolling window of `window_blocks` blocks (default `8`). Unlike a clump, a block does not stay together: a row can move up to `max_shuffle_distance` positions (default `window_blocks * block_size`) from its place in the block order. Every split serves the same number of rows, so a split can start or end partway through a block, and fewer than `num_splits` rows are left out per epoch.
+<Note>
+The `block_size` and `window_blocks` options are available in the Python SDK starting with the `0.43.0b1` pre-release in the 0.43 series. They also appeared in `0.42.0b31` through `0.42.0b38`. The stable `0.42.x` packages reject these arguments.
+</Note>
 
-`block_size=512` is a good starting point. Use [DataLoader workers](#dataloader-workers), because throughput comes from reading many splits in parallel; `num_splits` must be divisible by `world_size * num_workers`. Keep in mind:
+Setting `block_size` enables a two-phase shuffled read. First, blocks of `block_size` consecutive live rows are shuffled and fetched. With no filter, LanceDB Embedded can read on-disk blocks with range scans. LanceDB Enterprise fetches each block by row offset. Then each split shuffles rows across a rolling window of `window_blocks` blocks (default `8`). A row can move up to `max_shuffle_distance` positions (default `window_blocks * block_size`) from its place in the block order. Every split serves the same number of rows, so a split can start or end partway through a block, and fewer than `num_splits` rows are left out per epoch.
+
+The example uses `block_size=512` and [DataLoader workers](#dataloader-workers). When using workers, `num_splits` must be divisible by `world_size * num_workers`.
 
 - The table needs at least `num_splits * block_size` live rows (after `filter`), so that each split gets at least one full block. The example below needs at least 32,768.
 - `block_size` cannot be combined with `shuffle_clump_size` or `split_strategy`; passing both raises `ValueError`.
-- On LanceDB Embedded, reading on-disk tables requires the optional `pylance` package (`pip install "lancedb[pylance]"`).
+
+For block shuffle on LanceDB Embedded tables stored on disk or in object storage, install the `pylance` extra. The following example pins a compatible pair of pre-releases. The LanceDB index provides `lancedb`, and the Lance index provides `pylance`.
+
+```bash
+pip install --pre \
+  --extra-index-url https://pypi.fury.io/lancedb/ \
+  --extra-index-url https://pypi.fury.io/lance-format/ \
+  "lancedb[pylance]==0.43.0b4" "pylance==16.0.0b10"
+```
+
+When running the example as a Python script, put the training loop under `if __name__ == "__main__":` so the worker processes can import the script safely.
 
 <CodeGroup>
 ```py Python icon=Python
+from lancedb.streaming import StreamingDataLoader, StreamingDataset
+
 # Block shuffle: shuffle contiguous blocks, then rows within a bounded window.
 for epoch in range(num_epochs):
     ds = StreamingDataset(
@@ -394,6 +410,6 @@ dataloader = torch.utils.data.DataLoader(
     Save progress so a failed run can pick back up.
   </Card>
   <Card title="Training Cache" icon="gauge-high" href="/training/training-cache">
-    How an Enterprise connection speeds up repeated epochs.
+    Which Enterprise training reads can reuse cached data pages.
   </Card>
 </CardGroup>

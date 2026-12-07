@@ -6753,22 +6753,21 @@ mod tests {
         }
     }
 
-    #[rstest]
-    #[case::string_view(DataType::Utf8View)]
-    #[case::binary_view(DataType::BinaryView)]
-    #[case::nested_view(DataType::Struct(vec![Field::new("value", DataType::Utf8View, true)].into()))]
     #[tokio::test]
-    async fn test_alter_columns_unsupported_type(#[case] data_type: DataType) {
+    async fn test_alter_columns_rejects_unserializable_type_before_request() {
         let table = Table::new_with_handler("my_table", |_| -> http::Response<String> {
             panic!("an unserializable alteration must not reach the server")
         });
+        let data_type = DataType::ListView(Arc::new(Field::new("item", DataType::Int32, true)));
         let err = table
             .alter_columns(&[ColumnAlteration::new("value".into()).cast_to(data_type)])
             .await
             .unwrap_err();
-        assert!(matches!(err, Error::InvalidInput { .. }), "got {err:?}");
-        assert!(err.to_string().contains("value"));
-        assert!(err.to_string().contains("Unsupported type"));
+        let Error::InvalidInput { message } = err else {
+            panic!("expected an invalid input error, got {err:?}");
+        };
+        assert!(message.contains("Cannot serialize data type for column 'value'"));
+        assert!(message.contains("Unsupported type"));
     }
 
     #[rstest]
@@ -6788,7 +6787,7 @@ mod tests {
                 let body = std::str::from_utf8(body).unwrap();
                 let value: serde_json::Value = serde_json::from_str(body).unwrap();
                 let alterations = value.get("alterations").unwrap().as_array().unwrap();
-                assert!(alterations.len() == 2);
+                assert_eq!(alterations.len(), 3);
 
                 let path = alterations[0]["path"].as_str().unwrap();
                 let data_type = alterations[0]["data_type"]["type"].as_str().unwrap();
@@ -6801,6 +6800,20 @@ mod tests {
                 assert_eq!(path, "x");
                 assert!(nullable);
                 assert_eq!(rename, "y");
+
+                assert_eq!(
+                    alterations[2],
+                    json!({
+                        "path": "payload",
+                        "data_type": {
+                            "type": "struct",
+                            "fields": [
+                                {"name": "text", "type": {"type": "string_view"}, "nullable": true},
+                                {"name": "bytes", "type": {"type": "binary_view"}, "nullable": true},
+                            ],
+                        },
+                    })
+                );
 
                 if old_server {
                     http::Response::builder()
@@ -6818,12 +6831,20 @@ mod tests {
             }
         });
 
+        let payload_type = DataType::Struct(
+            vec![
+                Field::new("text", DataType::Utf8View, true),
+                Field::new("bytes", DataType::BinaryView, true),
+            ]
+            .into(),
+        );
         let result = table
             .alter_columns(&[
                 ColumnAlteration::new("b.c".into()).cast_to(DataType::Int32),
                 ColumnAlteration::new("x".into())
                     .rename("y".into())
                     .set_nullable(true),
+                ColumnAlteration::new("payload".into()).cast_to(payload_type),
             ])
             .await
             .unwrap();

@@ -29,7 +29,7 @@ class CrossEncoderReranker(Reranker):
         The device to use for the cross encoder model. If None, will use "cuda"
         if available, otherwise "cpu".
     return_score : str, default "relevance"
-        options are "relevance" or "all". Only "relevance" is supported for now.
+        options are "relevance" or "all".
     trust_remote_code : bool, default True
         If True, will trust the remote code to be safe. If False, will not trust
         the remote code and will not run it

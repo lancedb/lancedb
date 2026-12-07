@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import math
 import sys
 from abc import ABC, abstractmethod
@@ -56,6 +57,7 @@ from .rerankers.base import Reranker
 from .rerankers.rrf import RRFReranker
 from .rerankers.util import check_reranker_result
 from .schema import (
+    _is_json_field,
     blob_column_paths,
     is_blob_like_field,
     schema_has_blob_field,
@@ -105,6 +107,63 @@ if TYPE_CHECKING:
     from .table import AsyncTable, Table
 
 T = TypeVar("T", bound="LanceModel")
+
+
+def _parse_json_value(value: Any, field: pa.Field) -> Any:
+    if value is None:
+        return None
+
+    if _is_json_field(field):
+        if not isinstance(value, str):
+            return value
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return value
+
+    if pa.types.is_struct(field.type) and isinstance(value, dict):
+        child_fields = {child.name: child for child in field.type}
+        return {
+            name: _parse_json_value(child_value, child_fields[name])
+            if name in child_fields
+            else child_value
+            for name, child_value in value.items()
+        }
+
+    if (
+        pa.types.is_list(field.type)
+        or pa.types.is_large_list(field.type)
+        or pa.types.is_fixed_size_list(field.type)
+    ) and isinstance(value, list):
+        return [_parse_json_value(item, field.type.value_field) for item in value]
+
+    if pa.types.is_map(field.type) and isinstance(value, list):
+        entries = []
+        for entry in value:
+            if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                return value
+            key, item = entry
+            entries.append(
+                (
+                    _parse_json_value(key, field.type.key_field),
+                    _parse_json_value(item, field.type.item_field),
+                )
+            )
+        return entries
+
+    return value
+
+
+def _to_pylist(table: pa.Table, parse_json: bool) -> List[dict]:
+    rows = table.to_pylist()
+    if not parse_json:
+        return rows
+
+    fields = list(table.schema)
+    return [
+        {field.name: _parse_json_value(row[field.name], field) for field in fields}
+        for row in rows
+    ]
 
 
 def _top_level_alias_key(alias: Any) -> str | None:
@@ -235,7 +294,7 @@ def _rows_to_models(model: type[T], rows: List[dict]) -> List[T]:
 
 
 AnalyzePlanDistributedMetrics = Literal["aggregate", "per_worker", "full"]
-_SYNC_VECTOR_QUERY_TYPES = (list, tuple, np.ndarray, pa.Array, pa.ChunkedArray)
+_VECTOR_QUERY_TYPES = (list, tuple, np.ndarray, pa.Array, pa.ChunkedArray)
 _NESTED_VECTOR_ELEMENT_TYPES = (list, tuple, np.ndarray, pa.Array, pa.ChunkedArray)
 
 
@@ -2192,7 +2251,7 @@ class LanceQueryBuilder(ABC):
                 fast_search=fast_search,
             ).operator(operator)
 
-        if isinstance(query, _SYNC_VECTOR_QUERY_TYPES):
+        if isinstance(query, _VECTOR_QUERY_TYPES):
             query = _query_vector_to_arrow(query, reject_empty=True)
         else:
             raise TypeError(f"Unsupported query type: {type(query)}")
@@ -2215,7 +2274,7 @@ class LanceQueryBuilder(ABC):
             query = cls._query_to_vector(table, query, vector_column_name)
             return query, query_type
         elif query_type == "auto":
-            if isinstance(query, _SYNC_VECTOR_QUERY_TYPES):
+            if isinstance(query, _VECTOR_QUERY_TYPES):
                 return query, "vector"
             if vector_column_name is not None:
                 conf = _embedding_for_column(
@@ -2232,7 +2291,7 @@ class LanceQueryBuilder(ABC):
 
     @classmethod
     def _query_to_vector(cls, table, query, vector_column_name):
-        if isinstance(query, _SYNC_VECTOR_QUERY_TYPES):
+        if isinstance(query, _VECTOR_QUERY_TYPES):
             return query
         conf = _embedding_for_column(table.embedding_functions, vector_column_name)
         if conf is not None:
@@ -2502,6 +2561,7 @@ class LanceQueryBuilder(ABC):
         *,
         timeout: Optional[timedelta] = None,
         blob_mode: BlobMode = "lazy",
+        parse_json: bool = False,
     ) -> List[dict]:
         """
         Execute the query and return the results as a list of dictionaries.
@@ -2517,9 +2577,27 @@ class LanceQueryBuilder(ABC):
             If None, wait indefinitely.
         blob_mode: str, default "lazy"
             Passed through to :meth:`to_arrow`.
+        parse_json: bool
+            If True, parse values in JSON columns into native Python objects.
+            Defaults to False, returning JSON values as strings.
+
+        Examples
+        --------
+        >>> import lancedb
+        >>> import pyarrow as pa
+        >>> metadata = {b"ARROW:extension:name": b"arrow.json"}
+        >>> field = pa.field("metadata", pa.string(), metadata=metadata)
+        >>> db = lancedb.connect("memory://")
+        >>> table = db.create_table(
+        ...     "json_to_list", [{"metadata": '{"source":"api"}'}],
+        ...     schema=pa.schema([field]),
+        ... )
+        >>> query = table.search()
+        >>> assert query.to_list() == [{"metadata": '{"source":"api"}'}]
+        >>> assert query.to_list(parse_json=True) == [{"metadata": {"source": "api"}}]
         """
         validate_blob_mode(blob_mode)
-        return self._to_arrow_in_mode(timeout, blob_mode).to_pylist()
+        return _to_pylist(self._to_arrow_in_mode(timeout, blob_mode), parse_json)
 
     def _uses_builtin_to_arrow(self) -> bool:
         return (
@@ -4403,7 +4481,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         vector_query = vector if vector is not None else query
         # Accept the same containers as the vector search path, which
         # normalizes them in `LanceQueryBuilder.create`.
-        if isinstance(vector_query, _SYNC_VECTOR_QUERY_TYPES):
+        if isinstance(vector_query, _VECTOR_QUERY_TYPES):
             _validate_query_vector(vector_query)
             vector_query = _query_vector_to_arrow(vector_query, reject_empty=True)
         elif not isinstance(vector_query, str):
@@ -5864,6 +5942,7 @@ class AsyncQueryBase(object):
         timeout: Optional[timedelta] = None,
         *,
         blob_mode: BlobMode = "lazy",
+        parse_json: bool = False,
     ) -> List[dict]:
         """
         Execute the query and return the results as a list of dictionaries.
@@ -5880,8 +5959,32 @@ class AsyncQueryBase(object):
             complete within the specified time, an error will be raised.
         blob_mode: str, default "lazy"
             Passed through to :meth:`to_arrow`.
+        parse_json: bool
+            If True, parse values in JSON columns into native Python objects.
+            Defaults to False, returning JSON values as strings.
+
+        Examples
+        --------
+        >>> import asyncio
+        >>> import lancedb
+        >>> import pyarrow as pa
+        >>> async def example():
+        ...     metadata = {b"ARROW:extension:name": b"arrow.json"}
+        ...     field = pa.field("metadata", pa.string(), metadata=metadata)
+        ...     db = await lancedb.connect_async("memory://")
+        ...     table = await db.create_table(
+        ...         "json_to_list", [{"metadata": '{"source":"api"}'}],
+        ...         schema=pa.schema([field]),
+        ...     )
+        ...     query = table.query()
+        ...     assert await query.to_list() == [{"metadata": '{"source":"api"}'}]
+        ...     parsed = await query.to_list(parse_json=True)
+        ...     assert parsed == [{"metadata": {"source": "api"}}]
+        >>> asyncio.run(example())
         """
-        return (await self.to_arrow(timeout=timeout, blob_mode=blob_mode)).to_pylist()
+        return _to_pylist(
+            await self.to_arrow(timeout=timeout, blob_mode=blob_mode), parse_json
+        )
 
     async def to_pandas(
         self,
@@ -7863,6 +7966,7 @@ class BaseQueryBuilder(object):
         timeout: Optional[timedelta] = None,
         *,
         blob_mode: BlobMode = "lazy",
+        parse_json: bool = False,
     ) -> List[dict]:
         """
         Execute the query and return the results as a list of dictionaries.
@@ -7879,8 +7983,28 @@ class BaseQueryBuilder(object):
             complete within the specified time, an error will be raised.
         blob_mode: str, default "lazy"
             Passed through to :meth:`to_arrow`.
+        parse_json: bool
+            If True, parse values in JSON columns into native Python objects.
+            Defaults to False, returning JSON values as strings.
+
+        Examples
+        --------
+        >>> import lancedb
+        >>> import pyarrow as pa
+        >>> metadata = {b"ARROW:extension:name": b"arrow.json"}
+        >>> field = pa.field("metadata", pa.string(), metadata=metadata)
+        >>> db = lancedb.connect("memory://")
+        >>> table = db.create_table(
+        ...     "json_to_list", [{"metadata": '{"source":"api"}'}],
+        ...     schema=pa.schema([field]),
+        ... )
+        >>> query = table.take_offsets([0])
+        >>> assert query.to_list() == [{"metadata": '{"source":"api"}'}]
+        >>> assert query.to_list(parse_json=True) == [{"metadata": {"source": "api"}}]
         """
-        return LOOP.run(self._inner.to_list(timeout, blob_mode=blob_mode))
+        return LOOP.run(
+            self._inner.to_list(timeout, blob_mode=blob_mode, parse_json=parse_json)
+        )
 
     def to_pandas(
         self,

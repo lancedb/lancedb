@@ -26,7 +26,7 @@ class OpenaiReranker(Reranker):
     column : str, default "text"
         The name of the column to use as input to the cross encoder model.
     return_score : str, default "relevance"
-        options are "relevance" or "all". Only "relevance" is supported for now.
+        options are "relevance" or "all".
     api_key : str, default None
         The API key to use. If None, will use the OPENAI_API_KEY environment variable.
     """

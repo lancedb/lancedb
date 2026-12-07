@@ -60,6 +60,27 @@ in smaller chunks.
 
 ***
 
+### parseJson?
+
+```ts
+optional parseJson: boolean;
+```
+
+Parse JSON extension columns into native JavaScript objects when calling
+[QueryBase.toArray](../classes/QueryBase.md#toarray). Defaults to false.
+
+#### Example
+
+```ts
+const defaultRows = await table.query().toArray();
+// defaultRows[0].metadata is '{"source":"api"}'
+
+const parsedRows = await table.query().toArray({ parseJson: true });
+// parsedRows[0].metadata is { source: "api" }
+```
+
+***
+
 ### timeoutMs?
 
 ```ts
