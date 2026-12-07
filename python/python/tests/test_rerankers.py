@@ -2010,7 +2010,7 @@ def test_provider_rerankers_tie_break_by_rowid_ascending(mocker):
     assert jina.rerank_vector("q", tbl)["_rowid"].to_pylist() == [10, 30]
 
     # VoyageAI
-    voyage = VoyageAIReranker(api_key="test", top_n=2)
+    voyage = VoyageAIReranker(model_name="rerank-2", api_key="test", top_n=2)
     voyage_client = mocker.Mock()
     voyage_client.rerank.return_value = SimpleNamespace(
         results=[
@@ -2023,7 +2023,7 @@ def test_provider_rerankers_tie_break_by_rowid_ascending(mocker):
 
     # Watsonx
     watsonx = WatsonxReranker(
-        model_id="test-model",
+        model_name="test-model",
         url="https://example.com",
         api_key="test",
         project_id="proj",
