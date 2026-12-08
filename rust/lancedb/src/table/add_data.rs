@@ -311,7 +311,7 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::{
         Array, ArrayRef, FixedSizeListArray, Float32Array, Int32Array, LargeListArray,
-        LargeStringArray, ListArray, RecordBatch, RecordBatchIterator, record_batch,
+        LargeStringArray, ListArray, RecordBatch, RecordBatchIterator, StringArray, record_batch,
     };
     use arrow_schema::{ArrowError, DataType, Field, Schema};
     use futures::TryStreamExt;
@@ -932,8 +932,17 @@ mod tests {
     async fn test_add_preserves_sliced_vector_alignment(
         #[case] large: bool,
         #[values(false, true)] with_null: bool,
+        #[values(false, true)] with_embeddings: bool,
     ) {
-        let db = connect("memory://").execute().await.unwrap();
+        let registry = Arc::new(MemoryRegistry::new());
+        registry
+            .register("mock", Arc::new(MockEmbed::new("mock", 4)))
+            .unwrap();
+        let db = connect("memory://")
+            .embedding_registry(registry)
+            .execute()
+            .await
+            .unwrap();
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int32, false),
             Field::new_fixed_size_list(
@@ -942,12 +951,17 @@ mod tests {
                 2,
                 true,
             ),
+            Field::new("text", DataType::Utf8, false),
         ]));
-        let table = db
-            .create_empty_table("vectors", schema)
-            .execute()
-            .await
-            .unwrap();
+        let create = db.create_empty_table("vectors", schema);
+        let create = if with_embeddings {
+            create
+                .add_embedding(EmbeddingDefinition::new("text", "mock", Some("text_vec")))
+                .unwrap()
+        } else {
+            create
+        };
+        let table = create.execute().await.unwrap();
 
         let vectors = [
             Some([10.0, 11.0]),
@@ -972,6 +986,12 @@ mod tests {
                 Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5])) as ArrayRef,
             ),
             ("vector", lists),
+            (
+                "text",
+                Arc::new(StringArray::from(vec![
+                    "one", "two", "three", "four", "five",
+                ])) as ArrayRef,
+            ),
         ])
         .unwrap();
 
@@ -981,6 +1001,7 @@ mod tests {
 
         let batches: Vec<RecordBatch> = table
             .query()
+            .select(Select::columns(&["id", "vector"]))
             .execute()
             .await
             .unwrap()
