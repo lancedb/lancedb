@@ -3404,19 +3404,19 @@ impl Table {
 
     /// Run the index maintenance stage of [`Self::optimize`].
     ///
-    /// See [`OptimizeOptions`] for selecting indices, merging segments, and retraining.
+    /// See [`IndexOptimizeOptions`] for selecting indices, merging segments, and retraining.
     /// LanceDB Enterprise returns [`Error::NotSupported`] for this action.
     ///
     /// ```
-    /// use lancedb::{Table, table::OptimizeOptions};
+    /// use lancedb::{Table, table::IndexOptimizeOptions};
     /// # async fn update_index(table: &Table) -> lancedb::Result<()> {
-    /// let mut options = OptimizeOptions::default();
+    /// let mut options = IndexOptimizeOptions::default();
     /// options.index_names = Some(vec!["id_idx".into()]);
     /// table.optimize_indices(options).await?;
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn optimize_indices(&self, options: OptimizeOptions) -> Result<()> {
+    pub async fn optimize_indices(&self, options: IndexOptimizeOptions) -> Result<()> {
         self.optimize(OptimizeAction::Index(options)).await?;
         Ok(())
     }

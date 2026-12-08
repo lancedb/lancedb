@@ -5,7 +5,7 @@ use arrow_array::{ArrayRef, Int32Array, RecordBatch};
 use lancedb::{
     Table,
     index::{Index, scalar::BTreeIndexBuilder},
-    table::{OptimizeAction, optimize::OptimizeOptions},
+    table::{IndexOptimizeOptions, OptimizeAction, optimize::OptimizeOptions},
 };
 use std::sync::Arc;
 
@@ -18,6 +18,47 @@ async fn table() -> Table {
         .execute()
         .await
         .unwrap()
+}
+
+#[tokio::test]
+#[deny(deprecated)]
+async fn optimize_indices_accepts_preferred_index_options() {
+    let table = table().await;
+    table
+        .create_index(&["id"], Index::BTree(BTreeIndexBuilder::default()))
+        .execute()
+        .await
+        .unwrap();
+    table.add(rows(vec![2])).execute().await.unwrap();
+    let index = table.list_indices().await.unwrap()[0].name.clone();
+    assert_eq!(
+        table
+            .index_stats(&index)
+            .await
+            .unwrap()
+            .unwrap()
+            .num_unindexed_rows,
+        1
+    );
+
+    table
+        .optimize_indices(IndexOptimizeOptions {
+            index_names: Some(vec![index.clone()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        table
+            .index_stats(&index)
+            .await
+            .unwrap()
+            .unwrap()
+            .num_unindexed_rows,
+        0
+    );
+    assert_eq!(table.count_rows(None).await.unwrap(), 2);
 }
 
 #[tokio::test]

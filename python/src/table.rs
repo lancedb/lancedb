@@ -2584,7 +2584,7 @@ impl Table {
         max_rows_to_consolidate: Option<u64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self_.inner_ref()?.clone();
-        let mut options = lancedb::table::OptimizeOptions::default();
+        let mut options = lancedb::table::IndexOptimizeOptions::default();
         options.num_indices_to_merge = num_indices_to_merge;
         options.enable_partition_rebalancing = enable_partition_rebalancing;
         options.index_names = index_names;
