@@ -667,6 +667,75 @@ def test_add(mem_db: DBConnection):
     _add(table, schema)
 
 
+@pytest.mark.parametrize("list_type", [pa.list_, pa.large_list])
+def test_add_preserves_sliced_vector_alignment(mem_db: DBConnection, list_type):
+    vector_type = pa.list_(pa.float32(), 2)
+    schema = pa.schema([pa.field("id", pa.int64()), pa.field("vector", vector_type)])
+    table = mem_db.create_table("vectors", schema=schema)
+    table.add(pa.record_batch([[1], [[10.0, 11.0]]], schema=schema))
+
+    vectors = pa.array(
+        [[10.0, 11.0], [20.0, 21.0], [30.0, 31.0], [40.0, 41.0]],
+        type=list_type(pa.float32()),
+    )
+    batch = pa.record_batch([pa.array([1, 2, 3, 4]), vectors], names=["id", "vector"])
+    sliced = batch.slice(1, 2)
+    assert sliced.column("vector").offsets[0].as_py() == 2
+    table.add(sliced)
+
+    result = table.to_arrow().sort_by("id")
+    assert result.schema.field("vector").type == vector_type
+    assert result.to_pylist() == [
+        {"id": 1, "vector": [10.0, 11.0]},
+        {"id": 2, "vector": [20.0, 21.0]},
+        {"id": 3, "vector": [30.0, 31.0]},
+    ]
+
+
+@pytest.mark.parametrize("start", [0, 1])
+def test_add_casts_only_visible_multivectors(mem_db: DBConnection, start):
+    vector_type = pa.list_(pa.float32(), 2)
+    schema = pa.schema(
+        [pa.field("id", pa.int64()), pa.field("vector", pa.list_(vector_type))]
+    )
+    table = mem_db.create_table("vectors", schema=schema)
+    first = [[10.0, 11.0]] if start == 0 else [[10.0]]
+    vectors = pa.array(
+        [first, [[20.0, 21.0], [22.0, 23.0]], [[30.0]]],
+        type=pa.list_(pa.large_list(pa.float32())),
+    )
+    batch = pa.record_batch([pa.array([1, 2, 3]), vectors], names=["id", "vector"])
+    table.add(batch.slice(start, 2 - start))
+
+    assert (
+        table.to_arrow().sort_by("id").to_pylist()
+        == [
+            {"id": 1, "vector": [[10.0, 11.0]]},
+            {"id": 2, "vector": [[20.0, 21.0], [22.0, 23.0]]},
+        ][start:]
+    )
+
+
+def test_add_rejects_wrong_sliced_vector_length_atomically(mem_db: DBConnection):
+    schema = pa.schema(
+        [pa.field("id", pa.int64()), pa.field("vector", pa.list_(pa.float32(), 2))]
+    )
+    table = mem_db.create_table("vectors", schema=schema)
+    table.add(pa.record_batch([[1], [[10.0, 11.0]]], schema=schema))
+    version = table.version
+
+    vectors = pa.array([[20.0, 21.0], [30.0]], type=pa.large_list(pa.float32()))
+    batch = pa.record_batch([pa.array([2, 3]), vectors], names=["id", "vector"])
+    reader = pa.RecordBatchReader.from_batches(
+        batch.schema, [batch.slice(0, 1), batch.slice(1, 1)]
+    )
+    with pytest.raises(ValueError, match="Cannot cast to FixedSizeList"):
+        table.add(reader)
+
+    assert table.version == version
+    assert table.to_arrow().to_pylist() == [{"id": 1, "vector": [10.0, 11.0]}]
+
+
 def test_add_from_iterator_that_queries_table(mem_db: DBConnection):
     source = mem_db.create_table("source", data=pa.table({"id": range(16)}))
     target = mem_db.create_table("target", schema=source.schema)
