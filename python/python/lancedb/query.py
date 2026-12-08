@@ -7583,6 +7583,10 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         schema: Optional[pa.Schema] = None,
     ) -> Tuple["AsyncFTSQuery", "AsyncVectorQuery", int, int, Optional[pa.Schema]]:
         self._ensure_fragment_constraints_supported("this hybrid query")
+        # An ordering set before nearest_to()/nearest_to_text() made the query
+        # hybrid would re-sort the legs, which rerankers consume in rank order.
+        if self._inner._has_order_by():
+            raise _hybrid_order_by_error()
         fts_query = AsyncFTSQuery(self._inner.to_fts_query(), self._table)
         vec_query = AsyncVectorQuery(self._inner.to_vector_query(), self._table)
 
