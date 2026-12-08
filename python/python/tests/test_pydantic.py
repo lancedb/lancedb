@@ -348,7 +348,7 @@ class _DictInputRow(LanceModel):
     labels: Optional[dict[str, list[str]]] = None
 
 
-@pytest.mark.parametrize("input_type", ["rows", "pandas"])
+@pytest.mark.parametrize("input_type", ["rows", "pandas", "iterator"])
 @pytest.mark.parametrize("operation", ["create", "add"])
 def test_dict_rows_write_to_map_columns(mem_db, operation, input_type):
     rows = [
@@ -365,6 +365,9 @@ def test_dict_rows_write_to_map_columns(mem_db, operation, input_type):
         pd = pytest.importorskip("pandas")
 
         data = pd.DataFrame(rows)
+    elif input_type == "iterator":
+        # One batch per row, so each batch is converted on its own.
+        data = iter([rows[:1], rows[1:]])
     else:
         data = rows
     if operation == "create":
