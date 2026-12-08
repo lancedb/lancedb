@@ -186,8 +186,19 @@ class JinaEmbeddings(EmbeddingFunction):
 
     def compute_source_embeddings(
         self, inputs: Union[TEXT, IMAGES], *args, **kwargs
-    ) -> List[np.array]:
+    ) -> List[Union[np.array, None]]:
         inputs = self.sanitize_input(inputs)
+        # A null row has no embedding. Send only the other rows to Jina, then put
+        # None back in place of each null row.
+        present = [i for i, value in enumerate(inputs) if value is not None]
+        embeddings: List[Union[np.array, None]] = [None] * len(inputs)
+        if present:
+            computed = self._compute_source_embeddings([inputs[i] for i in present])
+            for i, embedding in zip(present, computed):
+                embeddings[i] = embedding
+        return embeddings
+
+    def _compute_source_embeddings(self, inputs: List[Any]) -> List[np.array]:
         model_inputs = []
         image_inputs = 0
 
