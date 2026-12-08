@@ -27,16 +27,11 @@ import java.util.concurrent.ThreadLocalRandom;
  * ms, 500 ms, and 1000 ms, plus up to 250 ms of jitter on each wait. {@link LanceDbTableRTE} keeps
  * a separate budget. This helper is not used on that transport, so the two loops cannot stack.
  *
- * <p>A {@link ThrottlingException} (namespace error 21, what Lance maps from HTTP 429 when the body
- * is a namespace error) is retried for every call this helper runs. The server refused the call. A
- * 429 whose body is not a namespace error, including the pre-execution plain-text response, is
- * reported as {@link InternalException} with {@code status=429} in the message. That refusal also
- * happens before the call runs, so it uses this same budget on reads and writes. {@link
- * ServiceUnavailableException} (error 17: HTTP 503, connect failures, and timeouts) is retried only
- * when the caller marks the operation as a read, because a 503 can arrive after the server applied
- * a write. A 503 whose body is not a namespace error, and any other internal error, stays {@link
- * InternalException} and is not retried. Every other failure, including other 4xx errors, is
- * returned immediately.
+ * <p>Typed namespace throttling ({@link ThrottlingException}, error code 21) is retried on reads
+ * and writes. Reads also retry {@link ServiceUnavailableException} (error code 17) and {@link
+ * InternalException} messages that report an unparsed HTTP 429. A structured internal error can
+ * carry the same message after a write has been applied, so writes retry only typed throttling. All
+ * other errors are returned on the first attempt.
  *
  * <p>{@code Retry-After} is not available through JNI: the bridge throws {@link
  * ThrottlingException} with the message only, so namespace calls pass no delay and use the
@@ -57,8 +52,7 @@ final class ThrottleRetry {
 
   /**
    * Prefix of the message the pinned Lance transport uses when an HTTP error body is not a
-   * namespace error. The status that follows is the only throttling signal JNI keeps. It is parsed
-   * from the first occurrence, so a later copy of this phrase inside the body is not a status.
+   * namespace error. The status that follows is part of the exception text passed through JNI.
    */
   private static final String UNPARSED_STATUS_PREFIX = "Failed to parse error response: status=";
 
@@ -76,13 +70,13 @@ final class ThrottleRetry {
 
   private ThrottleRetry() {}
 
-  static <T> T call(Callable<T> action, boolean idempotent) {
+  static <T> T call(Callable<T> action, boolean readOnly) {
     int attempt = 0;
     while (true) {
       try {
         return action.call();
       } catch (Exception error) {
-        if (!shouldRetry(error, idempotent) || attempt >= MAX_RETRIES) {
+        if (!shouldRetry(error, readOnly) || attempt >= MAX_RETRIES) {
           throw propagate(error);
         }
         sleep(delayMillis(attempt, null, randomJitter()));
@@ -91,18 +85,16 @@ final class ThrottleRetry {
     }
   }
 
-  static boolean shouldRetry(Throwable error, boolean idempotent) {
-    if (error instanceof ThrottlingException || isPlainTextThrottle(error)) {
+  static boolean shouldRetry(Throwable error, boolean readOnly) {
+    if (error instanceof ThrottlingException) {
       return true;
     }
-    return idempotent && error instanceof ServiceUnavailableException;
+    return readOnly && (error instanceof ServiceUnavailableException || isPlainTextThrottle(error));
   }
 
   /**
-   * A 429 that arrives before the request executes, with a body that is not namespace JSON. The
-   * transport could not classify it, so the HTTP status in the {@link InternalException} message is
-   * the signal. Only the digits immediately after the first {@code status=} count. The live display
-   * is {@code 429 Too Many Requests}, and a 500 or 503 whose body quotes that phrase is not a 429.
+   * Recognizes the message that Lance uses for an unparsed HTTP 429. Reading the first status
+   * prevents a copy of the 429 message quoted in a later response body from triggering a retry.
    */
   private static boolean isPlainTextThrottle(Throwable error) {
     if (!(error instanceof InternalException)) {

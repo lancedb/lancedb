@@ -118,9 +118,9 @@ import java.util.concurrent.Callable;
  * the real handle stays on {@code delegate}. {@link #getNativeHandle()} forwards that handle. Every
  * public instance method {@link RestNamespace} declares is overridden for the same reason: an
  * inherited method would see a zero handle and throw "not initialized" instead of reaching the
- * delegate. Reads retry throttling and service unavailable. Writes retry throttling only. The
- * budget is four attempts, with base waits of 250 ms, 500 ms, and 1000 ms, plus up to 250 ms of
- * jitter.
+ * delegate. Reads retry typed throttling, typed service unavailable, and internal errors whose
+ * messages report an unparsed HTTP 429. Writes retry only typed throttling. The budget is four
+ * attempts, with base waits of 250 ms, 500 ms, and 1000 ms, plus up to 250 ms of jitter.
  */
 final class RetryingRestNamespace extends RestNamespace {
   private final RestNamespace delegate;

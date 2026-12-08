@@ -63,17 +63,18 @@ LanceNamespace namespaceClient = LanceDbNamespaceClientBuilder.newBuilder()
     .build();
 ```
 
-Calls made on the namespace client from `build()` retry namespace error code 21
-(throttling, what Lance maps from HTTP 429 with a namespace error body) on every
-such call. A pre-execution HTTP 429 whose body is plain text is retried on that
-same budget. Error code 17 (service unavailable, including HTTP 503, connect
-failures, and timeouts) is retried on reads only. A 503 without a namespace
-error body surfaces as an internal error and is not retried. `Retry-After` is not
-available through JNI. The budget is four attempts in total, with base waits of
-250 ms, 500 ms, and 1000 ms, plus up to 250 ms of jitter. These retries do
-not cover credential refresh or namespace commits that `Dataset.open` makes
-through the native handle. The RTE client below keeps its own retry budget
-and does not add another one.
+The namespace client returned by `build()` retries typed namespace throttling
+(error code 21) on reads and writes. Reads also retry typed service unavailable
+(error code 17, including HTTP 503, connection failures, and timeouts) and
+internal errors whose messages report an unparsed HTTP 429. All other errors
+return after the first attempt. In particular, the message alone cannot establish
+whether the server applied a write.
+
+A call can make up to four attempts, with base waits of 250 ms, 500 ms, and
+1000 ms plus up to 250 ms of jitter per wait. JNI passes the exception message
+without `Retry-After`, so namespace calls use these delays. Credential refresh
+and namespace commits through the native `Dataset.open` handle bypass this
+policy. The separate RTE client keeps its own 429/503 retry budget.
 
 ## RTE write path
 

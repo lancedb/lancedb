@@ -133,17 +133,17 @@ public class LanceDbNamespaceClientBuilder {
   /**
    * Build the LanceNamespace instance.
    *
-   * <p>Retries apply to calls made on the returned namespace client. They do not apply to
-   * credential refresh or namespace commits that {@code Dataset.open} makes through the native
-   * handle. Namespace error code 21 (throttling, what Lance maps from HTTP 429 with a namespace
-   * error body) is retried on every such call, as is a pre-execution HTTP 429 whose body is not a
-   * namespace error. Error code 17 (service unavailable, including HTTP 503, connect failures, and
-   * timeouts) is retried on reads only. A 503 without a namespace error body, and any other
-   * internal error, surfaces as {@link org.lance.namespace.errors.InternalException} and is not
-   * retried. Other 4xx errors are not retried. {@code Retry-After} is not available through JNI.
-   * The budget is four attempts in total, with base waits of 250 ms, 500 ms, and 1000 ms, plus up
-   * to 250 ms of jitter. The RTE client's own 429/503 loop is unchanged and is not stacked on top
-   * of this one.
+   * <p>The returned client retries typed namespace throttling (error code 21) on reads and writes.
+   * Reads also retry typed service unavailable (error code 17, including HTTP 503, connection
+   * failures, and timeouts) and internal errors whose messages report an unparsed HTTP 429. All
+   * other errors return after the first attempt. This includes an unparsed HTTP 429 on a write,
+   * since the exception message alone cannot establish whether a write was applied.
+   *
+   * <p>A call can make up to four attempts, with base waits of 250 ms, 500 ms, and 1000 ms plus up
+   * to 250 ms of jitter per wait. JNI passes the exception message without {@code Retry-After}, so
+   * namespace calls use these delays. Credential refresh and namespace commits through the native
+   * {@code Dataset.open} handle bypass this policy. The RTE client has its own 429/503 retry
+   * budget.
    *
    * @return A configured LanceNamespace
    * @throws IllegalStateException if required parameters are missing

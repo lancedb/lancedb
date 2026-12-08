@@ -53,7 +53,7 @@ import static org.junit.jupiter.api.Assertions.*;
  * <p>The server speaks the namespace error body Lance's REST client classifies: code 21 is
  * throttling (HTTP 429) and code 17 is service unavailable (HTTP 503). A 429 with a plain-text body
  * is not a namespace error. The transport reports it as an internal error that still names status
- * 429, and that path is retried. A bare 503 is not.
+ * 429, so reads can retry it. A bare 503 surfaces on the first attempt.
  */
 public class RetryingRestNamespaceTest {
   private HttpServer server;
@@ -159,15 +159,20 @@ public class RetryingRestNamespaceTest {
   }
 
   @Test
-  public void retriesPlainText429OnAppend() throws Exception {
+  public void doesNotRetryPlainText429OnAppend() {
     enqueue(429, "too many requests");
     enqueue(200, "{}");
 
-    namespace()
-        .insertIntoTable(
-            new InsertIntoTableRequest().id(Collections.singletonList("events")), new byte[] {1});
-
-    assertEquals(2, calls.get());
+    LanceNamespace namespace = namespace();
+    InternalException error =
+        assertThrows(
+            InternalException.class,
+            () ->
+                namespace.insertIntoTable(
+                    new InsertIntoTableRequest().id(Collections.singletonList("events")),
+                    new byte[] {1}));
+    assertTrue(error.getMessage().contains("status=429"));
+    assertEquals(1, calls.get());
   }
 
   @Test

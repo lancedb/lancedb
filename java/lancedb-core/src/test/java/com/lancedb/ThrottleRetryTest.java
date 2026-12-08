@@ -31,7 +31,7 @@ public class ThrottleRetryTest {
   }
 
   @Test
-  public void serviceUnavailableIsRetriedOnlyForIdempotentCalls() {
+  public void serviceUnavailableIsRetriedOnlyForReads() {
     ServiceUnavailableException unavailable = new ServiceUnavailableException("down");
     assertTrue(ThrottleRetry.shouldRetry(unavailable, true));
     assertFalse(ThrottleRetry.shouldRetry(unavailable, false));
@@ -44,9 +44,9 @@ public class ThrottleRetryTest {
   }
 
   @Test
-  public void plainText429IsRetriedForWritesAndReads() {
+  public void plainText429IsRetriedOnlyForReads() {
     InternalException throttled = plainTextThrottle(429, "too many requests");
-    assertTrue(ThrottleRetry.shouldRetry(throttled, false));
+    assertFalse(ThrottleRetry.shouldRetry(throttled, false));
     assertTrue(ThrottleRetry.shouldRetry(throttled, true));
   }
 
@@ -57,11 +57,11 @@ public class ThrottleRetryTest {
     assertFalse(
         ThrottleRetry.shouldRetry(plainTextThrottle(500, "see status=429 in the body"), true));
     assertFalse(ThrottleRetry.shouldRetry(new InternalException("internal oops"), true));
-    assertFalse(ThrottleRetry.shouldRetry(new InternalException((String) null), false));
+    assertFalse(ThrottleRetry.shouldRetry(new InternalException((String) null), true));
   }
 
   @Test
-  public void writeDoesNotRetryWhenTheBodyEchoesA429ParseFailure() {
+  public void readDoesNotRetryWhenTheBodyEchoesA429ParseFailure() {
     String echoed = "Failed to parse error response: status=429 Too Many Requests";
     InternalException status500 =
         plainTextStatus(
@@ -71,28 +71,32 @@ public class ThrottleRetryTest {
         plainTextStatus(
             "503 Service Unavailable",
             echoed + ", error=Error(\"expected ident\", line: 1, column: 2)");
-    assertTrue(status500.getMessage().contains(echoed));
-    assertTrue(status503.getMessage().contains(echoed));
-    assertFalse(ThrottleRetry.shouldRetry(status500, false));
-    assertFalse(ThrottleRetry.shouldRetry(status503, false));
-
     ThrottleRetry.Sleeper original = ThrottleRetry.sleeper;
     ThrottleRetry.sleeper = millis -> {};
     try {
-      assertEquals(1, writeAttempts(status500));
-      assertEquals(1, writeAttempts(status503));
+      assertEquals(1, attemptsBeforeInternalError(status500, true));
+      assertEquals(1, attemptsBeforeInternalError(status503, true));
     } finally {
       ThrottleRetry.sleeper = original;
     }
   }
 
   @Test
-  public void writeRetriesTheLivePlainText429Message() {
+  public void writeDoesNotRetryStructuredInternalErrorQuoting429() {
+    // A structured internal error can carry the same JNI message as an unparsed HTTP 429.
+    InternalException error = plainTextThrottle(429, "too many requests");
+    ThrottleRetry.Sleeper original = ThrottleRetry.sleeper;
+    ThrottleRetry.sleeper = millis -> {};
+    try {
+      assertEquals(1, attemptsBeforeInternalError(error, false));
+    } finally {
+      ThrottleRetry.sleeper = original;
+    }
+  }
+
+  @Test
+  public void readRetriesTheLivePlainText429Message() {
     InternalException live = plainTextThrottle(429, "too many requests");
-    assertEquals(
-        "Internal error: Failed to parse error response: status=429 Too Many Requests, body=too many requests, error=Error(\"expected ident\", line: 1, column: 2)",
-        live.getMessage());
-    assertTrue(ThrottleRetry.shouldRetry(live, false));
 
     ThrottleRetry.Sleeper original = ThrottleRetry.sleeper;
     ThrottleRetry.sleeper = millis -> {};
@@ -107,7 +111,7 @@ public class ThrottleRetryTest {
                 }
                 return "ok";
               },
-              false);
+              true);
       assertEquals("ok", value);
       assertEquals(2, calls[0]);
     } finally {
@@ -116,7 +120,7 @@ public class ThrottleRetryTest {
   }
 
   @Test
-  public void backoffDoublesFromTheRemoteClientBaseAndHonorsRetryAfter() {
+  public void backoffDoublesFrom250MillisecondsAndHonorsRetryAfter() {
     assertEquals(250L, ThrottleRetry.delayMillis(0, null, 0));
     assertEquals(500L, ThrottleRetry.delayMillis(1, null, 0));
     assertEquals(1_000L, ThrottleRetry.delayMillis(2, null, 0));
@@ -131,6 +135,7 @@ public class ThrottleRetryTest {
     ThrottleRetry.Sleeper original = ThrottleRetry.sleeper;
     ThrottleRetry.sleeper = millis -> {};
     try {
+      // Typed throttling allows a write to retry and return the later success.
       int[] calls = {0};
       String value =
           ThrottleRetry.call(
@@ -141,7 +146,7 @@ public class ThrottleRetryTest {
                 }
                 return "ok";
               },
-              true);
+              false);
       assertEquals("ok", value);
       assertEquals(2, calls[0]);
 
@@ -155,9 +160,9 @@ public class ThrottleRetryTest {
                         exhausted[0]++;
                         throw new ThrottlingException("limited");
                       },
-                      true));
+                      false));
       assertEquals("limited", error.getMessage());
-      assertEquals(ThrottleRetry.MAX_RETRIES + 1, exhausted[0]);
+      assertEquals(4, exhausted[0]);
 
       int[] rejected = {0};
       assertThrows(
@@ -181,23 +186,12 @@ public class ThrottleRetryTest {
                 }
                 return "ok";
               },
-              false);
+              true);
       assertEquals("ok", recovered);
       assertEquals(3, plainText[0]);
 
-      int[] plainTextExhausted = {0};
-      InternalException surfaced =
-          assertThrows(
-              InternalException.class,
-              () ->
-                  ThrottleRetry.call(
-                      () -> {
-                        plainTextExhausted[0]++;
-                        throw plainTextThrottle(429, "too many requests");
-                      },
-                      false));
-      assertTrue(surfaced.getMessage().contains("too many requests"));
-      assertEquals(ThrottleRetry.MAX_RETRIES + 1, plainTextExhausted[0]);
+      assertEquals(
+          4, attemptsBeforeInternalError(plainTextThrottle(429, "too many requests"), true));
     } finally {
       ThrottleRetry.sleeper = original;
     }
@@ -221,17 +215,19 @@ public class ThrottleRetryTest {
             + body);
   }
 
-  private static int writeAttempts(InternalException error) {
+  private static int attemptsBeforeInternalError(InternalException error, boolean readOnly) {
     int[] calls = {0};
-    assertThrows(
-        InternalException.class,
-        () ->
-            ThrottleRetry.call(
-                () -> {
-                  calls[0]++;
-                  throw error;
-                },
-                false));
+    InternalException propagated =
+        assertThrows(
+            InternalException.class,
+            () ->
+                ThrottleRetry.call(
+                    () -> {
+                      calls[0]++;
+                      throw error;
+                    },
+                    readOnly));
+    assertSame(error, propagated);
     return calls[0];
   }
 }
