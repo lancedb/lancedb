@@ -37,7 +37,61 @@ latest and stays writable.
 
 ***
 
+### cherryPick()
+
+```ts
+cherryPick(fromBranch, dryRun): Promise<CherryPickResult>
+```
+
+Cherry-pick a branch onto main.
+
+Set `dryRun` to `true` to preview. A failed cherry-pick resolves
+with `status: "failed"` instead of throwing.
+
+#### Parameters
+
+* **fromBranch**: `string`
+    Branch to cherry-pick from.
+
+* **dryRun**: `boolean` = `false`
+    When true, only preview. Defaults to false.
+
+#### Returns
+
+`Promise`&lt;[`CherryPickResult`](../interfaces/CherryPickResult.md)&gt;
+
+***
+
 ### create()
+
+#### create(name, options)
+
+```ts
+create(name, options): Promise<Table>
+```
+
+Create a branch from a tag and return a handle scoped to it.
+
+##### Parameters
+
+* **name**: `string`
+    Name of the new branch.
+
+* **options**: [`CreateBranchOptions`](../interfaces/CreateBranchOptions.md)
+    Named source. `fromTag` keeps the tag's branch and version.
+
+##### Returns
+
+`Promise`&lt;[`Table`](Table.md)&gt;
+
+##### Example
+
+```typescript
+const branches = await table.branches();
+const branch = await branches.create("exp", { fromTag: "baseline" });
+```
+
+#### create(name, fromRef, fromVersion)
 
 ```ts
 create(
@@ -48,7 +102,7 @@ create(
 
 Create a branch and return a handle scoped to it.
 
-#### Parameters
+##### Parameters
 
 * **name**: `string`
     Name of the new branch.
@@ -59,7 +113,7 @@ Create a branch and return a handle scoped to it.
 * **fromVersion?**: `number`
     A specific version on `fromRef`. Defaults to latest.
 
-#### Returns
+##### Returns
 
 `Promise`&lt;[`Table`](Table.md)&gt;
 
@@ -104,36 +158,14 @@ Compare a branch against main without modifying either branch.
 ### list()
 
 ```ts
-list(): Promise<Record<string, BranchContents>>
+list(): Promise<Record<string, ListedBranchContents>>
 ```
 
 List all branches, mapping name to branch metadata.
 
-#### Returns
-
-`Promise`&lt;`Record`&lt;`string`, [`BranchContents`](BranchContents.md)&gt;&gt;
-
-***
-
-### merge()
-
-```ts
-merge(fromBranch, dryRun): Promise<MergeBranchResult>
-```
-
-Merge a branch into main.
-
-Set `dryRun` to `true` to preview the merge. A rejected merge resolves
-with `status: "rejected"` instead of throwing.
-
-#### Parameters
-
-* **fromBranch**: `string`
-    Branch to merge from.
-
-* **dryRun**: `boolean` = `false`
-    When true, only preview the merge. Defaults to false.
+Every entry always carries `createAt` (the branch creation time in Unix
+seconds) and `metadata` (a string map), in addition to the fork source.
 
 #### Returns
 
-`Promise`&lt;[`MergeBranchResult`](../interfaces/MergeBranchResult.md)&gt;
+`Promise`&lt;`Record`&lt;`string`, [`ListedBranchContents`](../interfaces/ListedBranchContents.md)&gt;&gt;

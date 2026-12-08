@@ -3,7 +3,13 @@
 
 import * as tmp from "tmp";
 
-import { type Table, connect } from "../lancedb";
+import {
+  MetadataCancelledError,
+  MetadataPendingError,
+  type Table,
+  UnsupportedMetadataError,
+  connect,
+} from "../lancedb";
 import {
   Field,
   FixedSizeList,
@@ -14,6 +20,121 @@ import {
   makeArrowTable,
 } from "../lancedb/arrow";
 import { Index } from "../lancedb/indices";
+
+describe("Search subquery filters", () => {
+  const documentIdColumn = "document_id";
+  const teamIdColumn = "team_id";
+  let tmpDir: tmp.DirResult;
+  let chunks: Table;
+  let teamDocuments: Table;
+
+  beforeEach(async () => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connect(tmpDir.name);
+    chunks = await db.createTable("chunks", [
+      { [documentIdColumn]: "AAA", text: "cat cat cat cat", vector: [0, 0] },
+      { [documentIdColumn]: "BBB", text: "cat dog dog dog", vector: [1, 1] },
+    ]);
+    await chunks.createIndex("text", { config: Index.fts() });
+    teamDocuments = await db.createTable("team_documents", [
+      { [teamIdColumn]: "Team 1", [documentIdColumn]: "BBB" },
+      { [teamIdColumn]: "Team 1", [documentIdColumn]: "BBB" },
+      { [teamIdColumn]: "Team 2", [documentIdColumn]: "AAA" },
+    ]);
+  });
+
+  afterEach(() => {
+    tmpDir.removeCallback();
+  });
+
+  it.each(["vector", "fts"])(
+    "%s search preserves the selected rows when delivery order is relaxed",
+    async (kind) => {
+      const search = () =>
+        (kind === "vector"
+          ? chunks.vectorSearch([0, 0])
+          : chunks.search("cat", "fts")
+        ).limit(1);
+      const ranked = await search().toArray();
+      expect(ranked.map((row) => row[documentIdColumn])).toEqual(["AAA"]);
+      const scoreColumn = kind === "vector" ? "_distance" : "_score";
+      const hits = (rows: typeof ranked) =>
+        rows.map((row) => [row[documentIdColumn], row[scoreColumn]]);
+      expect(typeof ranked[0][scoreColumn]).toBe("number");
+      expect(hits(await search().orderedResults(false).toArray())).toEqual(
+        hits(ranked),
+      );
+    },
+  );
+
+  it.each(["vector", "fts"])(
+    "%s search prefilters by keys from another table",
+    async (kind) => {
+      const search = () =>
+        (kind === "vector"
+          ? chunks.vectorSearch([0, 0])
+          : chunks.search("cat", "fts")
+        ).limit(1);
+      const ids = async (query: ReturnType<typeof search>) =>
+        (await query.toArray()).map((row) => row[documentIdColumn]);
+
+      expect(await ids(search())).toEqual(["AAA"]);
+      expect(await ids(search().where("document_id IN ('BBB')"))).toEqual([
+        "BBB",
+      ]);
+
+      const predicate = (team: string) =>
+        `document_id IN (SELECT "document_id" FROM team_documents WHERE team_id = '${team}')`;
+      expect(
+        await ids(
+          search().where("document_id IS NOT NULL").where(predicate("Team 1")),
+        ),
+      ).toEqual(["BBB"]);
+      expect(
+        await ids(
+          search().where("document_id = 'AAA'").where(predicate("Team 1")),
+        ),
+      ).toEqual([]);
+      expect(await ids(search().where(predicate("Missing team")))).toEqual([]);
+    },
+  );
+
+  it.each(["flat", "indexed"])(
+    "%s vector search reads current keys on repeated execution",
+    async (kind) => {
+      if (kind === "indexed") {
+        await chunks.createIndex("vector", {
+          config: Index.ivfFlat({ numPartitions: 1 }),
+        });
+      }
+      const query = chunks
+        .vectorSearch([0, 0])
+        .where(
+          "document_id IN (SELECT document_id FROM team_documents WHERE team_id = 'Team 1')",
+        )
+        .limit(1);
+      expect(
+        (await query.toArray()).map((row) => row[documentIdColumn]),
+      ).toEqual(["BBB"]);
+      await teamDocuments.add([
+        { [teamIdColumn]: "Team 1", [documentIdColumn]: "AAA" },
+      ]);
+      expect(
+        (await query.toArray()).map((row) => row[documentIdColumn]),
+      ).toEqual(["AAA"]);
+    },
+  );
+
+  it("rejects a missing lookup table and explicit postfiltering", async () => {
+    const filter = "document_id IN (SELECT document_id FROM missing_table)";
+    await expect(
+      chunks.vectorSearch([0, 0]).where(filter).toArray(),
+    ).rejects.toThrow(/missing_table/);
+    await expect(
+      chunks.vectorSearch([0, 0]).postfilter().where(filter).toArray(),
+    ).rejects.toThrow("SQL subquery filters require prefiltering");
+  });
+});
 
 describe("Query outputSchema", () => {
   let tmpDir: tmp.DirResult;
@@ -78,6 +199,20 @@ describe("Query outputSchema", () => {
     expect(schema.fields[1].type.toString()).toBe("Float32");
   });
 
+  it.each([false, true])(
+    "reports a rejected vector when outputSchema is called later (with filters: %s)",
+    async (withFilters) => {
+      const failure = new Error("vector preparation failed");
+      const query = table.query().nearestTo(Promise.reject(failure));
+      if (withFilters) {
+        query.where("a > 1").limit(1);
+      }
+
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await expect(query.outputSchema()).rejects.toBe(failure);
+    },
+  );
+
   it("should return schema for FTS search", async () => {
     await table.createIndex("text", { config: Index.fts() });
 
@@ -107,6 +242,254 @@ describe("Query outputSchema", () => {
 
     // Should return all columns
     expect(schema.fields.length).toBe(3);
+  });
+});
+
+describe("vectorSearch with promised additional vectors", () => {
+  let tmpDir: tmp.DirResult;
+  let table: Table;
+
+  beforeEach(async () => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connect(tmpDir.name);
+    table = await db.createTable("vectors", [
+      { label: "first", vector: [1, 2] },
+      { label: "second", vector: [3, 4] },
+    ]);
+  });
+
+  afterEach(() => {
+    tmpDir.removeCallback();
+  });
+
+  it("rejects with the original error when the promised vector fails", async () => {
+    const failure = new Error("additional vector rejected");
+    const query = table.vectorSearch([[1, 2], Promise.reject(failure)]);
+
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await expect(query.toArray()).rejects.toBe(failure);
+  });
+
+  it("returns results for both vectors when the promised vector resolves", async () => {
+    const results = await table
+      .vectorSearch([[1, 2], Promise.resolve([3, 4])])
+      .limit(1)
+      .toArray();
+
+    expect(results).toHaveLength(2);
+    expect(
+      results.map(({ query_index, label }) => [query_index, label]),
+    ).toEqual(
+      expect.arrayContaining([
+        [0, "first"],
+        [1, "second"],
+      ]),
+    );
+  });
+});
+
+describe("Query empty results", () => {
+  let tmpDir: tmp.DirResult;
+  let table: Table;
+
+  beforeEach(async () => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connect(tmpDir.name);
+    const schema = new Schema(
+      [
+        new Field("id", new Int64(), false),
+        new Field(
+          "text",
+          new Utf8(),
+          true,
+          new Map([["description", "searchable text"]]),
+        ),
+        new Field(
+          "vector",
+          new FixedSizeList(2, new Field("item", new Float32())),
+          true,
+        ),
+      ],
+      new Map([["source", "empty-query-regression"]]),
+    );
+    table = await db.createTable(
+      "test",
+      makeArrowTable([{ id: 1n, text: "hello", vector: [1, 2] }], { schema }),
+    );
+  });
+
+  afterEach(() => {
+    tmpDir.removeCallback();
+  });
+
+  it.each([
+    {
+      name: "filtered scan",
+      query: (table: Table) => table.query().where("id < 0"),
+      fields: ["id", "text", "vector"],
+    },
+    {
+      name: "zero limit",
+      query: (table: Table) => table.query().limit(0),
+      fields: ["id", "text", "vector"],
+    },
+    {
+      name: "column projection",
+      query: (table: Table) =>
+        table.query().where("id < 0").select(["text", "id"]),
+      fields: ["text", "id"],
+    },
+    {
+      name: "dynamic projection",
+      query: (table: Table) =>
+        table.query().where("id < 0").select({ doubled: "id * 2" }),
+      fields: ["doubled"],
+    },
+    {
+      name: "filtered vector search",
+      query: (table: Table) =>
+        table.search([0.5, 0.5]).where("id < 0").limit(3),
+      fields: ["id", "text", "vector", "_distance"],
+    },
+    {
+      name: "vector projection with row id",
+      query: (table: Table) =>
+        table
+          .vectorSearch([0.5, 0.5])
+          .where("id < 0")
+          .select(["id"])
+          .withRowId(),
+      fields: ["id", "_distance", "_rowid"],
+    },
+    {
+      name: "fast search without an index",
+      query: (table: Table) => table.search([0.5, 0.5]).fastSearch(),
+      fields: ["id", "text", "vector", "_distance"],
+    },
+    {
+      name: "take with no offsets",
+      query: (table: Table) => table.takeOffsets([]).select(["text"]),
+      fields: ["text"],
+    },
+  ])("preserves the output schema for $name", async ({ query, fields }) => {
+    const result = await query(table).toArrow({ maxBatchLength: 1 });
+
+    expect(result.numRows).toBe(0);
+    expect(result.schema.fields.map((field) => field.name)).toEqual(fields);
+    for (const name of fields) {
+      expect(result.getChild(name)).not.toBeNull();
+      expect(result.getChild(name)?.length).toBe(0);
+    }
+  });
+
+  it("preserves types, nullability, and metadata", async () => {
+    const result = await table.query().where("id < 0").toArrow();
+    const schema = await table.schema();
+
+    expect(result.schema).toEqual(schema);
+    expect(result.getChild("id")?.type.toString()).toBe("Int64");
+    expect(result.schema.fields[0].nullable).toBe(false);
+    expect(result.schema.fields[1].metadata.get("description")).toBe(
+      "searchable text",
+    );
+    expect(result.schema.metadata.get("source")).toBe("empty-query-regression");
+  });
+
+  it("restores the Embedded flat vector scan when fast search is disabled", async () => {
+    const query = table.vectorSearch([1, 2]).bypassVectorIndex().fastSearch();
+    expect(await query.toArray()).toEqual([]);
+    const rows = await query.fastSearch(false).toArray();
+    expect(rows.map((row) => row.id)).toEqual([1n]);
+  });
+
+  it("preserves the score column for full-text search with no matches", async () => {
+    await table.createIndex("text", { config: Index.fts() });
+    const result = await table
+      .search("missing", "fts")
+      .select(["id"])
+      .toArrow();
+
+    expect(result.numRows).toBe(0);
+    expect(result.schema.fields.map((field) => field.name)).toEqual([
+      "id",
+      "_score",
+    ]);
+    expect(result.getChild("_score")?.type.toString()).toBe("Float32");
+  });
+});
+
+describe("Search pagination", () => {
+  let tmpDir: tmp.DirResult;
+  let table: Table;
+
+  beforeEach(async () => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connect(tmpDir.name);
+    const schema = new Schema([
+      new Field("id", new Int64(), false),
+      new Field("text", new Utf8(), false),
+      new Field(
+        "vector",
+        new FixedSizeList(2, new Field("item", new Float32())),
+        false,
+      ),
+    ]);
+    const data = makeArrowTable(
+      [
+        { id: 1n, text: "common", vector: [0, 0] },
+        { id: 2n, text: "common common", vector: [1, 1] },
+        { id: 3n, text: "common common common", vector: [2, 2] },
+        { id: 4n, text: "common common common common", vector: [3, 3] },
+      ],
+      { schema },
+    );
+    table = await db.createTable("test", data);
+  });
+
+  afterEach(() => {
+    tmpDir.removeCallback();
+  });
+
+  it("applies offset after the vector search limit", async () => {
+    const allResults = await table
+      .vectorSearch([0, 0])
+      .select(["id"])
+      .limit(4)
+      .toArray();
+    const secondPage = await table
+      .vectorSearch([0, 0])
+      .select(["id"])
+      .limit(2)
+      .offset(2)
+      .toArray();
+
+    expect(allResults).toHaveLength(4);
+    expect(secondPage).toHaveLength(2);
+    expect(secondPage.map((row) => row.id)).toEqual(
+      allResults.slice(2, 4).map((row) => row.id),
+    );
+  });
+
+  it("applies offset after the full-text search limit", async () => {
+    await table.createIndex("text", { config: Index.fts() });
+
+    const allResults = await table
+      .search("common", "fts")
+      .select(["id"])
+      .limit(4)
+      .toArray();
+    const secondPage = await table
+      .search("common", "fts")
+      .select(["id"])
+      .limit(2)
+      .offset(2)
+      .toArray();
+
+    expect(allResults).toHaveLength(4);
+    expect(secondPage).toHaveLength(2);
+    expect(secondPage.map((row) => row.id)).toEqual(
+      allResults.slice(2, 4).map((row) => row.id),
+    );
   });
 });
 
@@ -328,4 +711,186 @@ describe("Query orderBy", () => {
       [2n, 0.5, "c"],
     ]);
   });
+});
+
+describe("IVF search effort", () => {
+  let directory: tmp.DirResult;
+  let table: Table;
+  const vector = Array.from({ length: 16 }, (_, i) => (i === 0 ? 1 : 0));
+
+  beforeEach(async () => {
+    directory = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connect(directory.name);
+    const rows = Array.from({ length: 512 }, (_, id) => ({
+      id,
+      // Keep all eight exact neighbors together even if random IVF training
+      // splits the first cluster. This tests effort, not training recall.
+      vector:
+        id < 8
+          ? [...vector]
+          : Array.from(
+              { length: 16 },
+              (_, j) =>
+                (Math.floor(id / 32) === j ? 1 : 0) +
+                Math.sin(id * 17 + j) * 0.001,
+            ),
+    }));
+    table = await db.createTable("effort", rows.slice(0, 256));
+    await table.add(rows.slice(256));
+    await table.createIndex("vector", {
+      config: Index.ivfFlat({ numPartitions: 16 }),
+    });
+  });
+
+  afterEach(() => {
+    directory.removeCallback();
+  });
+
+  it.each([
+    [null, 6],
+    [0, 1],
+    [0.1, 2],
+    [0.25, 4],
+    [0.5, 6],
+    [0.75, 10],
+    [1, 16],
+  ])(
+    "preserves effort %s through execution and probe precedence",
+    async (effort, expected) => {
+      const partitions = async (query: ReturnType<Table["vectorSearch"]>) => {
+        const plan = await query.limit(8).analyzePlan();
+        const matches = [...plan.matchAll(/partitions_searched=(\d+)/g)];
+        expect(matches.length).toBeGreaterThan(0);
+        return matches.reduce((total, match) => total + Number(match[1]), 0);
+      };
+      expect(
+        await partitions(table.vectorSearch(vector).searchEffort(effort)),
+      ).toBe(expected);
+      expect(
+        await partitions(
+          table.vectorSearch(vector).nprobes(1).searchEffort(effort),
+        ),
+      ).toBe(effort === null ? 1 : expected);
+      expect(
+        await partitions(
+          table.vectorSearch(vector).searchEffort(effort).nprobes(1),
+        ),
+      ).toBe(effort === null ? 1 : expected);
+      expect(
+        await partitions(
+          table
+            .vectorSearch(vector)
+            .searchEffort(effort)
+            .nprobes(1)
+            .searchEffort(null),
+        ),
+      ).toBe(1);
+      expect(
+        await partitions(
+          table.vectorSearch(vector).searchEffort(effort).maximumNprobes(2),
+        ),
+      ).toBeLessThanOrEqual(2);
+      const actual = await table
+        .vectorSearch(vector)
+        .searchEffort(effort)
+        .limit(8)
+        .toArray();
+      const exact = await table
+        .vectorSearch(vector)
+        .bypassVectorIndex()
+        .limit(8)
+        .toArray();
+      const ids = new Set(exact.map((row) => row.id));
+      expect(
+        actual.filter((row) => ids.has(row.id)).length / 8,
+      ).toBeGreaterThanOrEqual(0.5);
+    },
+  );
+
+  it.each([
+    -0.1,
+    1.1,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+  ])("rejects invalid effort %s before execution", (effort) => {
+    expect(() => table.vectorSearch(vector).searchEffort(effort)).toThrow(
+      "search_effort must be finite and in [0, 1]",
+    );
+    expect(() =>
+      table.vectorSearch(vector).fullTextSearch("dog").searchEffort(effort),
+    ).toThrow("search_effort must be finite and in [0, 1]");
+  });
+});
+
+describe("Query result metadata", () => {
+  let dir: tmp.DirResult;
+  let table: Table;
+
+  beforeEach(async () => {
+    dir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connect(dir.name);
+    table = await db.createTable("docs", [
+      { id: 1, text: "cat", vector: [0, 0] },
+      { id: 2, text: "cat dog", vector: [0, 1] },
+      { id: 3, text: "dog", vector: [1, 0] },
+    ]);
+  });
+
+  afterEach(() => dir.removeCallback());
+
+  it("keeps metadata pending until EOF and retains it after close", async () => {
+    const result = await table
+      .query()
+      .limit(1)
+      .toResult({ trackTotalHits: true });
+    expect((await result.batches.next()).value.numRows).toEqual(1);
+    expect(() => result.metadata()).toThrow(MetadataPendingError);
+    expect(await result.finish()).toEqual({
+      totalHits: { value: 3n, relation: "eq" },
+    });
+    await result.close();
+    expect(result.metadata().totalHits?.value).toEqual(3n);
+    expect(await (await table.query().toResult()).finish()).toEqual({});
+  });
+
+  it("preserves ranking with a capped count and cancels on break", async () => {
+    await table.createIndex("text", { config: Index.fts() });
+    const query = table.query().fullTextSearch("cat dog").limit(1);
+    const capped = await query.toResult({ trackTotalHits: 2n });
+    expect(await capped.finish()).toEqual({
+      totalHits: { value: 2n, relation: "gte" },
+    });
+    const early = await query.toResult({ trackTotalHits: true });
+    for await (const batch of early.batches) {
+      expect(batch.numRows).toEqual(1);
+      break;
+    }
+    expect(() => early.metadata()).toThrow(MetadataCancelledError);
+    await expect(
+      table.vectorSearch([0, 0]).toResult({ trackTotalHits: true }),
+    ).rejects.toThrow(UnsupportedMetadataError);
+  });
+
+  it("normalizes threshold boundaries and accepts the largest u64", async () => {
+    const query = table.query().limit(1);
+    for (const [cap, value, relation] of [
+      [2n, 2n, "gte"],
+      [3, 3n, "gte"],
+      [4n, 3n, "eq"],
+      [(1n << 64n) - 1n, 3n, "eq"],
+    ] as const) {
+      const result = await query.toResult({ trackTotalHits: cap });
+      expect((await result.finish()).totalHits).toEqual({ value, relation });
+    }
+  });
+
+  it.each([0n, -1, 0.5, Number.MAX_SAFE_INTEGER + 1, 1n << 64n])(
+    "rejects invalid cap %s",
+    async (cap) => {
+      await expect(
+        table.query().toResult({ trackTotalHits: cap }),
+      ).rejects.toThrow(RangeError);
+    },
+  );
 });

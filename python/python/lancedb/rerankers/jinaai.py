@@ -65,6 +65,9 @@ class JinaReranker(Reranker):
         return self._session
 
     def _rerank(self, result_set: pa.Table, query: str):
+        if len(result_set) > 0:
+            # Jina result indices refer to the documents actually sent.
+            result_set = result_set.filter(result_set[self.column].is_valid())
         result_set = self._handle_empty_results(result_set)
         if len(result_set) == 0:
             return result_set
@@ -91,6 +94,7 @@ class JinaReranker(Reranker):
         result_set = result_set.append_column(
             "_relevance_score", pa.array(scores, type=pa.float32())
         )
+        result_set = self._sort_by_relevance_score(result_set)
 
         return result_set
 
