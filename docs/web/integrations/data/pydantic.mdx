@@ -83,7 +83,7 @@ Current supported type conversions:
 | `pydantic.AwareDatetime` | `pyarrow.timestamp("us", tz="UTC")` |
 | `pydantic.PastDatetime`, `pydantic.FutureDatetime` | `pyarrow.timestamp("us")`, like `datetime` |
 | `pydantic.PastDate`, `pydantic.FutureDate` | `pyarrow.date32()`, like `date` |
-| `uuid.UUID` | `pyarrow.utf8()`, the canonical string form |
+| `uuid.UUID` | `pyarrow.utf8()`, the canonical string form; a `Literal` of UUIDs, a UUID-valued `Enum` and a strict UUID are rejected, since they cannot be read back |
 | `Annotated[Decimal, Field(max_digits=p, decimal_places=s)]` | `pyarrow.decimal128(p, s)`, or `decimal256` above 38 digits; both constraints are required, up to 76 digits; write an optional one as `Optional[Annotated[Decimal, Field(...)]]`; `Annotated[Optional[Decimal], Field(...)]` also works with pydantic 2.8 or later |
 
 `AwareDatetime` fields use UTC by default. To use another time zone for

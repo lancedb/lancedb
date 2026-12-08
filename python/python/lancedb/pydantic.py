@@ -314,6 +314,12 @@ def _py_type_to_arrow_type(py_type: Type[Any], field: FieldInfo) -> pa.DataType:
                 "Converting Pydantic type to Arrow Type: unsupported type "
                 f"{py_type}. All values of a Literal must have the same type."
             )
+        if uuid.UUID in value_types:
+            raise TypeError(
+                "Converting Pydantic type to Arrow Type: unsupported type "
+                f"{py_type}. A Literal of UUID values cannot be read back, because "
+                "a UUID is stored as a string; use a UUID field instead."
+            )
         return _pydantic_type_to_arrow_type(value_types.pop(), field)
     elif getattr(py_type, "__origin__", None) in (list, tuple):
         # A bare, unparameterised ``typing.List`` / ``typing.Tuple`` matches this
@@ -365,12 +371,39 @@ def _py_type_to_arrow_type(py_type: Type[Any], field: FieldInfo) -> pa.DataType:
     )
 
 
+def _contains_uuid(tp: Any) -> bool:
+    """Whether ``uuid.UUID`` appears anywhere in a type annotation."""
+    return tp is uuid.UUID or any(_contains_uuid(arg) for arg in get_args(tp))
+
+
+def _is_strict(model: pydantic.BaseModel, field: FieldInfo) -> bool:
+    """Whether Pydantic validates ``field`` in strict mode.
+
+    A ``Strict`` marker on the field overrides the strict setting of the model.
+    """
+    strict = bool(model.model_config.get("strict"))
+    for meta in field.metadata:
+        if isinstance(meta, pydantic.Strict):
+            strict = meta.strict
+    return strict
+
+
 def _pydantic_model_to_fields(model: pydantic.BaseModel) -> List[pa.Field]:
-    return [
-        _pydantic_to_field(name, field)
-        for name, field in model.model_fields.items()
-        if field.exclude is not True
-    ]
+    fields = []
+    for name, field in model.model_fields.items():
+        if field.exclude is True:
+            continue
+        if _contains_uuid(field.annotation) and _is_strict(model, field):
+            # A UUID is stored as a string, which strict validation does not turn
+            # back into a UUID.
+            raise TypeError(
+                "Converting Pydantic type to Arrow Type: unsupported type "
+                f"{field.annotation} in strict field {name!r}. A strict UUID "
+                "cannot be read back, because a UUID is stored as a string; "
+                "remove strict from the model or the field."
+            )
+        fields.append(_pydantic_to_field(name, field))
+    return fields
 
 
 def _pydantic_type_to_arrow_type(tp: Any, field: FieldInfo) -> pa.DataType:
@@ -384,18 +417,18 @@ def _pydantic_type_to_arrow_type(tp: Any, field: FieldInfo) -> pa.DataType:
         # Pydantic keeps Annotated on a constrained type nested in an Optional or a
         # container, e.g. Optional[Annotated[Decimal, Field(max_digits=10, ...)]].
         # Its constraints, which a Decimal needs for its precision and scale, are
-        # not on the field then, so add them to it.
+        # not on the field then, so add them to it. Other Annotated types stay
+        # unsupported there, as before.
         inner, *annotations = get_args(tp)
-        constraints = []
-        for annotation in annotations:
-            constraints.extend(getattr(annotation, "metadata", [annotation]))
-        if constraints:
-            field = copy.copy(field)
-            field.metadata = [*field.metadata, *constraints]
         unwrapped = _unwrap_optional_annotation(inner)
-        return _pydantic_type_to_arrow_type(
-            inner if unwrapped is None else unwrapped, field
-        )
+        if (inner if unwrapped is None else unwrapped) is Decimal:
+            constraints = []
+            for annotation in annotations:
+                constraints.extend(getattr(annotation, "metadata", [annotation]))
+            if constraints:
+                field = copy.copy(field)
+                field.metadata = [*field.metadata, *constraints]
+            return _pydantic_type_to_arrow_type(Decimal, field)
 
     if inspect.isclass(tp):
         if _safe_issubclass(tp, pydantic.BaseModel):
@@ -422,6 +455,12 @@ def _pydantic_type_to_arrow_type(tp: Any, field: FieldInfo) -> pa.DataType:
                 if value_type is str:
                     # Use dictionary encoding for string enums
                     return pa.dictionary(pa.int32(), pa.utf8())
+                if value_type is uuid.UUID:
+                    raise TypeError(
+                        f"Converting Pydantic Enum {tp.__name__} to Arrow Type: "
+                        "UUID values cannot be read back, because a UUID is stored "
+                        "as a string; use a UUID field instead."
+                    )
                 return _py_type_to_arrow_type(value_type, field)
             return pa.utf8()
     return _py_type_to_arrow_type(tp, field)

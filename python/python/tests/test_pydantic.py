@@ -2001,3 +2001,142 @@ def test_decimal_and_uuid_round_trip(mem_db):
 
     assert tbl.search().to_pydantic(TestModel) == rows
     assert tbl.search().where(f"id = '{second}'").to_pydantic(TestModel) == [rows[1]]
+
+
+class PlainPriority(Enum):
+    HIGH = 3
+
+
+class UuidRef(Enum):
+    A = uuid.UUID("550e8400-e29b-41d4-a716-446655440000")
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        List[Annotated[Literal[PlainPriority.HIGH], Field(description="priority")]],
+        List[Annotated[int, Field(gt=0)]],
+    ],
+)
+def test_nested_annotated_non_decimal_stays_unsupported(annotation):
+    class TestModel(LanceModel):
+        items: annotation
+
+    with pytest.raises(TypeError, match="unsupported type"):
+        pydantic_to_schema(TestModel)
+
+
+def test_nested_annotated_decimals():
+    decimal = Annotated[Decimal, Field(max_digits=10, decimal_places=2)]
+
+    class TestModel(LanceModel):
+        prices: List[decimal]
+        by_name: Dict[str, decimal]
+        maybe: List[Optional[decimal]]
+
+    schema = pydantic_to_schema(TestModel)
+    assert schema.field("prices").type == pa.list_(pa.decimal128(10, 2))
+    assert schema.field("by_name").type == pa.map_(pa.utf8(), pa.decimal128(10, 2))
+    assert schema.field("maybe").type == pa.list_(
+        pa.field("item", pa.decimal128(10, 2), True)
+    )
+
+
+def test_nested_annotated_decimals_round_trip(mem_db):
+    decimal = Annotated[Decimal, Field(max_digits=10, decimal_places=2)]
+
+    class TestModel(LanceModel):
+        prices: List[decimal]
+        by_name: Dict[str, decimal]
+
+    rows = [TestModel(prices=[Decimal("1.50")], by_name={"a": Decimal("2.25")})]
+    tbl = mem_db.create_table("test", schema=TestModel)
+    tbl.add(rows)
+
+    assert tbl.search().to_pydantic(TestModel) == rows
+
+
+def test_uuid_literal_raises_type_error():
+    class TestModel(LanceModel):
+        ref: Literal[UuidRef.A.value]
+
+    with pytest.raises(TypeError, match="Literal of UUID values"):
+        pydantic_to_schema(TestModel)
+
+
+@pytest.mark.parametrize("annotation", [UuidRef, List[UuidRef], Literal[UuidRef.A]])
+def test_uuid_valued_enum_raises_type_error(annotation):
+    class TestModel(LanceModel):
+        ref: annotation
+
+    with pytest.raises(TypeError, match="UUID values cannot be read back"):
+        pydantic_to_schema(TestModel)
+
+
+def _strict_model():
+    class TestModel(LanceModel):
+        model_config = pydantic.ConfigDict(strict=True)
+        ref: uuid.UUID
+
+    return TestModel
+
+
+def _strict_list_model():
+    class TestModel(LanceModel):
+        model_config = pydantic.ConfigDict(strict=True)
+        refs: List[Optional[uuid.UUID]]
+
+    return TestModel
+
+
+def _strict_field_model():
+    class TestModel(LanceModel):
+        ref: Optional[uuid.UUID] = Field(None, strict=True)
+
+    return TestModel
+
+
+def _strict_annotated_model():
+    class TestModel(LanceModel):
+        ref: Annotated[uuid.UUID, pydantic.Strict()]
+
+    return TestModel
+
+
+def _strict_nested_model():
+    class Nested(LanceModel):
+        model_config = pydantic.ConfigDict(strict=True)
+        ref: uuid.UUID
+
+    class TestModel(LanceModel):
+        nested: List[Nested]
+
+    return TestModel
+
+
+@pytest.mark.parametrize(
+    "make_model",
+    [
+        _strict_model,
+        _strict_list_model,
+        _strict_field_model,
+        _strict_annotated_model,
+        _strict_nested_model,
+    ],
+)
+def test_strict_uuid_raises_type_error(make_model):
+    with pytest.raises(TypeError, match="strict UUID cannot be read back"):
+        pydantic_to_schema(make_model())
+
+
+def test_uuid_in_lax_field_of_strict_model_round_trip(mem_db):
+    class TestModel(LanceModel):
+        model_config = pydantic.ConfigDict(strict=True)
+        ref: uuid.UUID = Field(strict=False)
+        count: int
+
+    rows = [TestModel(ref=uuid.uuid4(), count=1)]
+    tbl = mem_db.create_table("test", schema=TestModel)
+    tbl.add(rows)
+
+    assert tbl.search().to_pydantic(TestModel) == rows
