@@ -100,7 +100,8 @@ fn assert_overall_timeout<T>(result: Result<T>, operation: &str) {
         Err(Error::Runtime { message }) => {
             assert_eq!(message, format!("SQL query {operation} timed out"));
         }
-        _ => panic!("SQL query {operation} did not honor the overall timeout"),
+        Err(error) => panic!("SQL query {operation} did not honor the overall timeout: {error:?}"),
+        Ok(_) => panic!("SQL query {operation} succeeded when a timeout was expected"),
     }
 }
 
@@ -143,6 +144,7 @@ struct TestSqlService {
     gate_refresh_release: Arc<Notify>,
     exchanges: ReceivedExchanges,
     result_overrides: Arc<std::sync::Mutex<HashMap<String, RecordBatch>>>,
+    submission_errors: HashMap<&'static str, Status>,
     materialized_view_job_handle_supported: bool,
     optimize_error: Option<Status>,
     prewarm_error: Option<Status>,
@@ -326,6 +328,7 @@ impl Default for TestSqlService {
             gate_refresh_release: Arc::new(Notify::new()),
             exchanges: Arc::new(std::sync::Mutex::new(Vec::new())),
             result_overrides: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            submission_errors: HashMap::new(),
             materialized_view_job_handle_supported: false,
             optimize_error: None,
             prewarm_error: None,
@@ -538,6 +541,9 @@ impl FlightService for TestSqlService {
                 return Err(Status::invalid_argument("invalid statement"));
             }
             self.capture_headers(request.metadata());
+            if let Some(error) = self.submission_errors.get(command.query.as_str()) {
+                return Err(error.clone());
+            }
             assert_eq!(
                 request.metadata().get(PROTOCOL_HEADER).unwrap(),
                 PROTOCOL_VERSION
@@ -2649,14 +2655,14 @@ fn normalizes_supported_uris() {
 #[test]
 fn derives_plaintext_endpoint_from_host_override() {
     assert_eq!(
-        resolve_sql_host_override(Some("http://localhost:10024"), None).unwrap(),
+        resolve_sql_host_override(Some("http://localhost:10024"), None, "").unwrap(),
         SqlTarget {
             uri: "http://localhost:10025".to_string(),
             tls: false,
         }
     );
     assert_eq!(
-        resolve_sql_host_override(Some("http://localhost:80"), None).unwrap(),
+        resolve_sql_host_override(Some("http://localhost:80"), None, "").unwrap(),
         SqlTarget {
             uri: "http://localhost:81".to_string(),
             tls: false,
@@ -2669,7 +2675,7 @@ fn rejects_unsafe_or_ambiguous_endpoints() {
     assert!(normalize_sql_host_override("ftp://localhost").is_err());
     assert!(normalize_sql_host_override("grpc://user@localhost").is_err());
     assert!(normalize_sql_host_override("grpc://localhost/path").is_err());
-    assert!(resolve_sql_host_override(Some("https://localhost"), None).is_err());
+    assert!(resolve_sql_host_override(Some("https://localhost"), None, "").is_err());
 }
 
 #[test]
@@ -4139,6 +4145,105 @@ async fn secret_listing_preserves_empty_continuations_and_validates_page_options
 }
 
 #[tokio::test]
+async fn function_catalog_reports_pairing_for_rejected_clauses() {
+    const FORMAT: &str = "unexpected trailing input after the statement: FORMAT";
+    const LIMIT: &str = "unexpected trailing input after the statement: LIMIT";
+    const DESCRIBE: &str = "DESCRIBE FUNCTION \"embed\" FORMAT JSON";
+    const DESCRIBE_VERSION: &str = "DESCRIBE FUNCTION \"embed\" WITH (version = '1') FORMAT JSON";
+    const LIST: &str = "SHOW FUNCTIONS HISTORY IN \"public\" LIMIT 1000";
+    const CONTINUATION: &str = "SHOW FUNCTIONS HISTORY IN \"public\" LIMIT 1 FROM 'cursor'";
+
+    let mut describe_version_error = Status::invalid_argument(FORMAT);
+    describe_version_error.metadata_mut().insert_bin(
+        "x-lancedb-server-build-bin",
+        tonic::metadata::MetadataValue::from_bytes(
+            br#"{"release":"1.2.3","git_sha":"0123456789ab","build_date":"2024-01-01T00:00:00Z"}"#,
+        ),
+    );
+    let service = TestSqlService {
+        submission_errors: HashMap::from([
+            (DESCRIBE, Status::invalid_argument(FORMAT)),
+            (DESCRIBE_VERSION, describe_version_error),
+            (LIST, Status::invalid_argument(LIMIT)),
+            (CONTINUATION, Status::invalid_argument(LIMIT)),
+        ]),
+        ..Default::default()
+    };
+    let statements = service.statements.clone();
+    let headers = service.headers.clone();
+    let (client, shutdown) = start_sql_service(service, ClientConfig::default()).await;
+    let db = RemoteDatabase::new_mock(|_| -> http::Response<String> {
+        panic!("unexpected REST request");
+    })
+    .with_sql_client(client);
+    let connection = Connection::new(Arc::new(db), Arc::new(MemoryRegistry::new()));
+    let errors = [
+        connection
+            .get_function_latest("embed", &[])
+            .await
+            .unwrap_err(),
+        connection
+            .get_function("embed", "1", &[])
+            .await
+            .unwrap_err(),
+        connection
+            .list_functions(&[], Default::default())
+            .next_page()
+            .await
+            .unwrap_err(),
+        connection
+            .list_functions(
+                &[],
+                crate::listing::ListingOptions::default()
+                    .page_limit(1)
+                    .page_token("cursor"),
+            )
+            .next_page()
+            .await
+            .unwrap_err(),
+    ];
+    assert_eq!(
+        *statements.lock().unwrap(),
+        [DESCRIBE, DESCRIBE_VERSION, LIST, CONTINUATION]
+    );
+    let headers = headers.lock().unwrap();
+    for (index, (error, diagnostic)) in errors
+        .into_iter()
+        .zip([FORMAT, FORMAT, LIMIT, LIMIT])
+        .enumerate()
+    {
+        let Error::Sql {
+            message,
+            request_id,
+            grpc_code,
+            metadata,
+        } = error
+        else {
+            panic!("unexpected catalog error: {error}")
+        };
+        assert_eq!(grpc_code, tonic::Code::InvalidArgument as i32);
+        assert_eq!(request_id, headers[index].request_id);
+        assert_eq!(metadata.error_code, None);
+        let original = if let Some(server) = &metadata.server {
+            assert_eq!(index, 1);
+            assert_eq!(server.release, "1.2.3");
+            format!("{diagnostic} [server: {server}]")
+        } else {
+            assert_ne!(index, 1);
+            diagnostic.to_owned()
+        };
+        assert!(message.starts_with(&format!("{original}. ")), "{message}");
+        assert!(message.contains("lancedb==0.42.0b8"), "{message}");
+        assert!(message.contains("lancedb==0.42.0b38"), "{message}");
+        assert!(
+            message.contains("LanceDB Enterprise build that pins b38"),
+            "{message}"
+        );
+    }
+    shutdown.send(()).unwrap();
+}
+
+#[tokio::test]
 async fn function_listing_uses_server_tokens_for_numeric_revision_pages() {
     const VERSION: &str = include_str!(
         "../../tests/fixtures/first_class_functions/v1/remote_function_version.canonical.json"
@@ -5519,13 +5624,29 @@ async fn a_deferred_result_timeout_sends_cancellation() {
         ..TestSqlService::default()
     };
     let cancellations = service.cancel_count.clone();
-    let (client, _shutdown) = start_sql_service(service, ClientConfig::default()).await;
-    let mut request = ExecuteQueryRequest::new("SELECT slow get");
+    let header_provider = Arc::new(DelayedHeaderProvider::default());
+    let client_config = ClientConfig {
+        header_provider: Some(header_provider.clone()),
+        ..Default::default()
+    };
+    let (client, _shutdown) = start_sql_service(service, client_config).await;
+    let mut request = ExecuteQueryRequest::new("SELECT 1");
     request.options.timeout = Some(Duration::from_secs(3));
     let query = client.execute(request).await.unwrap();
+
+    // Leave less than the header delay in the query budget before the reader starts.
+    // The SDK deadline then expires while preparing headers, before DoGet starts.
     tokio::time::pause();
-    tokio::time::advance(Duration::from_millis(2_900)).await;
-    let result = query.reader().await;
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    header_provider.delay_next.store(true, Ordering::SeqCst);
+    let reader = query.reader();
+    tokio::pin!(reader);
+    assert!(futures::poll!(reader.as_mut()).is_pending());
+    assert!(
+        !header_provider.delay_next.load(Ordering::SeqCst),
+        "the deferred reader must be preparing a result request"
+    );
+    let result = reader.await;
     tokio::time::resume();
     assert_overall_timeout(result, "result");
     wait_for(
@@ -5547,7 +5668,19 @@ async fn sql_read_timeout_is_per_query_and_cancels_deferred_execution() {
     let (client, _shutdown) = start_sql_service(service, ClientConfig::default()).await;
     let mut request = ExecuteQueryRequest::new("SELECT slow get");
     request.options.read_timeout = Some(Duration::from_millis(100));
-    let query = client.execute(request).await.unwrap();
+
+    // A blocking task keeps Tokio's paused clock from auto-advancing while
+    // Flight submission waits on loopback I/O.
+    tokio::time::pause();
+    let submission_client = client.clone();
+    let query = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(submission_client.execute(request))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    tokio::time::resume();
+
     let error = collect_result(&query).await.unwrap_err();
     assert!(
         error.to_string().contains("SQL result read timed out"),

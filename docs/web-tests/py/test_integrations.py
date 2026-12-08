@@ -343,7 +343,7 @@ def test_embedding_ibm_usage() -> None:
         EmbeddingFunctionRegistry.get_instance()
         .get("watsonx")
         .create(
-            name="ibm/slate-125m-english-rtrvr",
+            name="ibm/granite-embedding-278m-multilingual",
             api_key=os.environ.get("WATSONX_API_KEY"),
             project_id=os.environ.get("WATSONX_PROJECT_ID"),
         )
@@ -621,6 +621,46 @@ def test_embedding_ollama_usage() -> None:
     actual = table.search(query).limit(1).to_pydantic(Words)[0]
     print(actual.text)
     # --8<-- [end:embedding_ollama_usage]
+
+
+def test_embedding_openclip_siglip_example(tmp_path, monkeypatch) -> None:
+    require_flag("RUN_SIGLIP_SNIPPETS")
+    from PIL import Image as PILImage
+
+    monkeypatch.chdir(tmp_path)
+    PILImage.new("RGB", (384, 384), "red").save("frame.jpg")
+
+    # --8<-- [start:embedding_openclip_siglip]
+    from pathlib import Path
+
+    import lancedb
+    from lancedb.embeddings import get_registry
+    from lancedb.pydantic import LanceModel, Vector
+    from PIL import Image
+
+    embedder = get_registry().get("open-clip").create(
+        name="ViT-SO400M-14-SigLIP-384",
+        pretrained="webli",
+    )
+
+    class Frame(LanceModel):
+        image_path: str = embedder.SourceField()
+        vector: Vector(embedder.ndims()) = embedder.VectorField()
+
+    db = lancedb.connect("./frame-search")
+    table = db.create_table("frames", schema=Frame)
+    frame = Path("frame.jpg")
+    table.add([{"image_path": str(frame)}])
+
+    text_matches = table.search("a dog running", query_type="vector").limit(5).to_list()
+    path_matches = table.search(frame, query_type="vector").limit(5).to_list()
+    with Image.open(frame) as image:
+        image_matches = table.search(image, query_type="vector").limit(5).to_list()
+    # --8<-- [end:embedding_openclip_siglip]
+
+    for matches in (text_matches, path_matches, image_matches):
+        assert matches[0]["image_path"] == str(frame)
+        assert len(matches[0]["vector"]) == 1152
 
 
 def test_embedding_openclip_examples() -> None:

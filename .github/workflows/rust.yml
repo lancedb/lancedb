@@ -43,7 +43,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
-      - name: Read the pinned Lance tag
+      - name: Read the pinned Lance ref
         id: lance
         run: |
           python3 - <<'PYTHON'
@@ -52,14 +52,17 @@ jobs:
           from pathlib import Path
 
           manifest = tomllib.loads(Path("Cargo.toml").read_text())
-          tag = manifest["workspace"]["dependencies"]["lance"]["tag"]
+          pin = manifest["workspace"]["dependencies"]["lance"]
+          ref = pin.get("rev") or pin.get("tag")
+          if not ref:
+              raise SystemExit("Lance must be pinned to a commit or tag")
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              output.write(f"tag={tag}\n")
+              output.write(f"ref={ref}\n")
           PYTHON
       - uses: actions/checkout@v6
         with:
           repository: lance-format/lance
-          ref: ${{ steps.lance.outputs.tag }}
+          ref: ${{ steps.lance.outputs.ref }}
           path: local-lance
       - name: Resolve a downstream workspace with a local Lance override
         run: |
@@ -203,6 +206,8 @@ jobs:
       CXX: clang++-18
       # Preserve the repository CPU flags and use setup-mold's system linker.
       RUSTFLAGS: "-C target-cpu=haswell -C target-feature=+avx2,+fma,+f16c -C linker-features=-lld"
+      # Limit concurrent compiler and linker work, as in build-no-lock.
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v6
         with:

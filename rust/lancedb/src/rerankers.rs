@@ -8,6 +8,7 @@ use arrow::{
     compute::{concat_batches, filter_record_batch},
 };
 use arrow_array::{BooleanArray, RecordBatch, UInt64Array};
+use arrow_schema::{DataType, Field, SchemaRef};
 use async_trait::async_trait;
 use lance::dataset::ROW_ID;
 
@@ -16,7 +17,11 @@ use crate::error::{Error, Result};
 pub mod rrf;
 
 /// column name for reranker relevance score
-const RELEVANCE_SCORE: &str = "_relevance_score";
+pub(crate) const RELEVANCE_SCORE: &str = "_relevance_score";
+
+pub(crate) fn relevance_score_field() -> Field {
+    Field::new(RELEVANCE_SCORE, DataType::Float32, false)
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum NormalizeMethod {
@@ -47,12 +52,46 @@ impl std::fmt::Display for NormalizeMethod {
     }
 }
 
-/// Interface for a reranker. A reranker is used to rerank the results from a
-/// vector and FTS search. This is useful for combining the results from both
-/// search methods.
+/// Reranks the results of vector, full-text, or hybrid search.
+///
+/// Implement [`Self::rerank_hybrid`] to combine vector and full-text results.
+/// Override [`Self::rerank_vector`] and [`Self::rerank_fts`] to support
+/// single-mode searches. Their default implementations return
+/// [`Error::NotSupported`].
 #[async_trait]
 pub trait Reranker: std::fmt::Debug + Sync + Send {
-    // TODO support vector reranking and FTS reranking. Currently only hybrid reranking is supported.
+    /// Declare the output fields of a single-mode rerank without scoring any rows.
+    ///
+    /// Returning `None` keeps the input fields and appends a non-nullable
+    /// Float32 `_relevance_score` field. Return a schema if your vector or
+    /// full-text callback changes the fields in a different way.
+    async fn output_schema(&self, _input: &SchemaRef) -> Result<Option<SchemaRef>> {
+        Ok(None)
+    }
+
+    /// Rerank vector search results, including empty results.
+    ///
+    /// The query builder passes an empty query string because it only has the
+    /// query vector. The result must match the fields from [`Self::output_schema`].
+    async fn rerank_vector(
+        &self,
+        _query: &str,
+        _vector_results: RecordBatch,
+    ) -> Result<RecordBatch> {
+        Err(Error::NotSupported {
+            message: format!("{:?} does not implement vector-only reranking", self),
+        })
+    }
+
+    /// Rerank full-text search results, including empty results.
+    ///
+    /// The query builder passes the full-text query string. The result must
+    /// match the fields from [`Self::output_schema`].
+    async fn rerank_fts(&self, _query: &str, _fts_results: RecordBatch) -> Result<RecordBatch> {
+        Err(Error::NotSupported {
+            message: format!("{:?} does not implement FTS-only reranking", self),
+        })
+    }
 
     /// Rerank function receives the individual results from the vector and FTS search
     /// results. You can choose to use any of the results to generate the final results,

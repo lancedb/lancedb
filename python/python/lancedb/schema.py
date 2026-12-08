@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
-"""Schema helpers for Lance blob columns."""
+"""Schema helpers for Lance column types."""
 
 import ctypes
 import importlib
@@ -128,6 +128,21 @@ def _metadata_value(metadata: dict, key: str):
     return metadata.get(key.encode()) or metadata.get(key)
 
 
+def _field_extension_name(field: pa.Field) -> Optional[str]:
+    extension_name = getattr(field.type, "extension_name", None)
+    if extension_name is not None:
+        return extension_name
+
+    extension_name = _metadata_value(field.metadata or {}, _ARROW_EXT_NAME_KEY)
+    if isinstance(extension_name, bytes):
+        return extension_name.decode()
+    return extension_name
+
+
+def _is_json_field(field: pa.Field) -> bool:
+    return _field_extension_name(field) in ("arrow.json", "lance.json")
+
+
 def _metadata_marks_blob_v2(metadata: dict) -> bool:
     if not metadata:
         return False
@@ -216,6 +231,21 @@ def row_addressable_blob_v2_paths(schema: pa.Schema) -> list[str]:
         for path, has_list_ancestor in _collect_blob_paths(schema, is_blob_v2_field)
         if not has_list_ancestor
     ]
+
+
+def type_contains_map(arrow_type: pa.DataType) -> bool:
+    """Whether `arrow_type` is a map or has a map in a struct field or list item."""
+    if pa.types.is_map(arrow_type):
+        return True
+    if pa.types.is_struct(arrow_type):
+        return any(type_contains_map(field.type) for field in arrow_type)
+    if (
+        pa.types.is_list(arrow_type)
+        or pa.types.is_large_list(arrow_type)
+        or pa.types.is_fixed_size_list(arrow_type)
+    ):
+        return type_contains_map(arrow_type.value_type)
+    return False
 
 
 def schema_has_blob_field(schema: pa.Schema) -> bool:

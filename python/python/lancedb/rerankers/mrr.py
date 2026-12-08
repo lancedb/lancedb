@@ -108,9 +108,7 @@ class MRRReranker(Reranker):
         combined_results = combined_results.append_column(
             "_relevance_score", pa.array(relevance_scores, type=pa.float32())
         )
-        combined_results = combined_results.sort_by(
-            [("_relevance_score", "descending")]
-        )
+        combined_results = self._sort_by_relevance_score(combined_results)
 
         if self.score == "relevance":
             combined_results = self._keep_relevance_score(combined_results)
@@ -121,7 +119,7 @@ class MRRReranker(Reranker):
         self,
         vector_results: Union[List[pa.Table], List["LanceVectorQueryBuilder"]],
         query: str = None,
-        deduplicate: bool = True,  # noqa: F821
+        deduplicate: bool = True,
     ):
         """
         Reranks the results from multiple vector searches using MRR algorithm.
@@ -129,6 +127,8 @@ class MRRReranker(Reranker):
         and MRR calculates the mean of reciprocal ranks across all systems.
         This cannot reuse rerank_hybrid because MRR semantics require treating
         each vector result as a separate ranking system.
+
+        Set `deduplicate=False` to keep all result rows with their fused scores.
         """
         if not vector_results:
             raise ValueError("vector_results must not be empty")
@@ -174,7 +174,8 @@ class MRRReranker(Reranker):
             final_mrr_scores[result_id] = mean_rr
 
         combined = pa.concat_tables(vector_results, **self._concat_tables_args)
-        combined = self._deduplicate(combined)
+        if deduplicate:
+            combined = self._deduplicate(combined)
 
         combined_row_ids = combined["_rowid"].to_pylist()
 
@@ -182,7 +183,7 @@ class MRRReranker(Reranker):
         combined = combined.append_column(
             "_relevance_score", pa.array(relevance_scores, type=pa.float32())
         )
-        combined = combined.sort_by([("_relevance_score", "descending")])
+        combined = self._sort_by_relevance_score(combined)
 
         if self.score == "relevance":
             combined = self._keep_relevance_score(combined)

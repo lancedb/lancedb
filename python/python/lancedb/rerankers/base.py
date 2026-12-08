@@ -8,6 +8,7 @@ from typing import Union, List, TYPE_CHECKING
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
 if TYPE_CHECKING:
     from ..table import LanceVectorQueryBuilder
@@ -243,35 +244,29 @@ class Reranker(ABC):
         This op is slower than just keeping relevance score but can be useful
         for debugging.
         """
-        combined_schema = pa.unify_schemas([vector_results.schema, fts_results.schema])
-        # add nulls to fts results for _distance
-        if "_distance" not in fts_results.column_names:
-            fts_results = fts_results.append_column(
-                "_distance",
-                pa.array([None] * len(fts_results), type=pa.float32()),
-            )
-        # add nulls to vector results for _score
-        if "_score" not in vector_results.column_names:
-            vector_results = vector_results.append_column(
-                "_score",
-                pa.array([None] * len(vector_results), type=pa.float32()),
-            )
-
-        # combine them and fill the scores
-        vector_results_dict = {row["_rowid"]: row for row in vector_results.to_pylist()}
-        fts_results_dict = {row["_rowid"]: row for row in fts_results.to_pylist()}
-
-        # merge them into vector_results
-        for key, value in fts_results_dict.items():
-            if key in vector_results_dict:
-                vector_results_dict[key]["_score"] = value["_score"]
-            else:
-                vector_results_dict[key] = value
-
-        combined = pa.Table.from_pylist(
-            list(vector_results_dict.values()), schema=combined_schema
+        combined = pa.concat_tables(
+            [vector_results, fts_results], **self._concat_tables_args
         )
-        return combined
+        if combined.num_rows == 0:
+            return combined
+
+        row_ids = combined["_rowid"].to_pylist()
+        vector_indices = {
+            row_id: i for i, row_id in enumerate(row_ids[: len(vector_results)])
+        }
+        # Keep the first-seen ID order and the last occurrence within each search.
+        # For shared IDs the payload comes from vector search and the score from FTS.
+        score_indices = {row_id: i for i, row_id in enumerate(row_ids)}
+        result = combined.take(
+            [vector_indices.get(row_id, i) for row_id, i in score_indices.items()]
+        )
+        score_idx = combined.schema.get_field_index("_score")
+        if score_idx >= 0:
+            scores = combined["_score"].take(list(score_indices.values()))
+            result = result.set_column(
+                score_idx, combined.schema.field(score_idx), scores
+            )
+        return result
 
     def _keep_relevance_score(self, combined_results: pa.Table):
         if self.score == "relevance":
@@ -280,3 +275,25 @@ class Reranker(ABC):
             if "_distance" in combined_results.column_names:
                 combined_results = combined_results.drop_columns(["_distance"])
         return combined_results
+
+    @staticmethod
+    def _sort_by_relevance_score(table: pa.Table) -> pa.Table:
+        """Sort results by newest `_relevance_score` desc, then `_rowid` asc."""
+        if table.num_rows <= 1:
+            return table
+        names = table.column_names
+        # Select the last `_relevance_score` column by index so chained rerankers
+        # (which append a new `_relevance_score` onto a table that already carries
+        # one) sort by this stage's score without duplicate-column lookup errors.
+        score_idx = len(names) - 1 - names[::-1].index("_relevance_score")
+        key_cols = [table.column(score_idx)]
+        key_names = ["_sort_score"]
+        sort_keys = [("_sort_score", "descending")]
+        if "_rowid" in names:
+            row_id_idx = len(names) - 1 - names[::-1].index("_rowid")
+            key_cols.append(table.column(row_id_idx))
+            key_names.append("_sort_rowid")
+            sort_keys.append(("_sort_rowid", "ascending"))
+        sort_table = pa.Table.from_arrays(key_cols, names=key_names)
+        indices = pc.sort_indices(sort_table, sort_keys=sort_keys)
+        return table.take(indices)

@@ -47,7 +47,7 @@ import {
 } from '/snippets/search.mdx';
 
 import { PyVectorSearch, TsVectorSearchBody, TsVectorSearchTail } from '/snippets/search_examples.mdx';
-import { RsExampleBody as RsVectorSearchBody, RsExampleTail as RsVectorSearchTail } from '/snippets/search_vector_search.mdx';
+import { RsExampleBody, RsExampleTail } from '/snippets/search_vector_search.mdx';
 import { PyVectorIndexAuto, PyVectorIndexSearchEffort, PyVectorIndexFixedProbes } from '/snippets/indexing.mdx';
 
 Vector search finds similar items by comparing their embeddings: numerical
@@ -84,7 +84,7 @@ an embedding model. The temporary table is removed when the program finishes.
 {TsVectorSearchBody + "\n" + TsVectorSearchTail}
 </CodeBlock>
 <CodeBlock filename="Rust" language="rust" icon="rust">
-{RsVectorSearchBody + "\n" + RsVectorSearchTail}
+{RsExampleBody + "\n" + RsExampleTail}
 </CodeBlock>
 </CodeGroup>
 
@@ -93,6 +93,12 @@ The dog record is next. `_distance` is smaller for closer matches. This example
 uses an exhaustive scan; the indexing section explains how to search larger tables.
 
 </Accordion>
+
+To process every selected neighbor in any order, use
+`table.search(vector).limit(100).ordered_results(False)` in Python, `.ordered_results(false)` in Rust, or
+`.orderedResults(false)` in TypeScript. The distance calculation and candidate
+selection follow the same rules as the default ranked query. An explicit
+`order_by` still applies. The result order can vary across executions.
 
 ## Supported distance metrics {#supported-distance-metrics}
 
@@ -323,6 +329,28 @@ Prefer choosing either effort or a fixed count. If both are set, explicit
 `search_effort` overrides `nprobes`. Explicit min/max bounds still apply;
 setting them equal fixes the count.
 
+#### Set partition-search concurrency {#partition-search-concurrency}
+
+In Rust, use `VectorQuery::query_parallelism` to control how many selected IVF
+partitions can be searched concurrently within each Embedded IVF index segment.
+Separate segments may be searched at the same time:
+
+```rust
+let results = table.query().nearest_to(query_vector)?
+    .query_parallelism(4)?.limit(10).execute().await?;
+```
+
+The default is unset, preserving Lance's automatic policy. `0` explicitly selects
+Auto, `1` searches partitions sequentially, `-1` uses the available CPU pool, and
+larger positive values cap concurrency at that count and the execution CPU budget.
+Values below `-1` are invalid. Pass `None` to reset the setting.
+
+This setting changes concurrency, not the probe budget. It does not control
+brute-force scans without an IVF index. Benchmark latency and throughput together:
+giving one query more CPU can reduce capacity for concurrent queries. Enterprise, shared batch IVF search, and RTE vector search return
+`NotSupported` for any explicit value, including `0`. Leave the option unset
+to use their default scheduling.
+
 #### Check result quality {#measure-auto-probe-recall}
 
 Auto was tuned toward roughly **95% average recall** in benchmark tests. That
@@ -494,11 +522,18 @@ associate each row with the corresponding input vector.
 
 ### Include or skip unindexed rows {#search-with-asynchronous-indexing}
 
-To optimize for speed over completeness, enable the `fast_search` flag in your query to skip searching unindexed data.
+Embedded searches indexed vectors and visible unindexed rows by default.
+Enterprise uses the server's fast search setting when you omit `fast_search`.
+Enabling `fast_search` skips the scan of unindexed rows, which can reduce query
+time and omit recent records.
 
-By default, search includes both indexed vectors and unindexed rows visible to
-the query. LanceDB scans the unindexed rows directly. `fast_search` skips that
-scan, which can reduce query time but omit recent records.
+In Python, use `table.search(query_vector, fast_search=False)` to include
+unindexed rows when an Enterprise deployment enables fast search by default.
+In TypeScript, use `table.vectorSearch(queryVector).fastSearch(false)` for
+the same per-query override.
+In Rust, bring the extension trait into scope with
+`use lancedb::query::fast_search::FastSearchExt;`, then call
+`table.query().nearest_to(query_vector)?.with_fast_search(false)`.
 
 <CodeGroup>
 <CodeBlock filename="Python" language="python" icon="python">

@@ -51,9 +51,38 @@ impl<V: Clone, E> State<V, E> {
 
 struct CacheInner<V, E> {
     state: State<V, E>,
-    /// Incremented on invalidation. Background fetches check this to avoid
-    /// overwriting with stale data after a concurrent invalidation.
+    /// Advances on every state transition, fencing out stale cache writes.
     generation: u64,
+}
+
+impl<V: Clone, E> CacheInner<V, E> {
+    fn set_state(&mut self, state: State<V, E>) {
+        self.state = state;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn finish_refresh(&mut self, value: Option<V>) {
+        let state = match value {
+            Some(value) => State::Current(value, clock::now()),
+            None => match &mut self.state {
+                State::Refreshing { previous, .. } => previous
+                    .take()
+                    .map_or(State::Empty, |(value, time)| State::Current(value, time)),
+                _ => State::Empty,
+            },
+        };
+        self.set_state(state);
+    }
+
+    /// A caller can finish polling the shared future before the spawned task
+    /// gets the lock. Publish that result before consulting the cache.
+    fn settle_completed_refresh(&mut self) {
+        if let State::Refreshing { future, .. } = &self.state
+            && let Some(result) = future.peek()
+        {
+            self.finish_refresh(result.as_ref().ok().cloned());
+        }
+    }
 }
 
 enum Action<V, E> {
@@ -130,7 +159,8 @@ where
     /// This is a cheap synchronous check useful as a fast path before
     /// constructing a fetch closure for [`get()`](Self::get).
     pub fn try_get(&self) -> Option<V> {
-        let cache = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        cache.settle_completed_refresh();
         cache.state.fresh_value(self.ttl, self.refresh_window)
     }
 
@@ -144,12 +174,8 @@ where
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = Result<V, E>> + Send + 'static,
     {
-        // Fast path: check if cache is fresh
-        {
-            let cache = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(value) = cache.state.fresh_value(self.ttl, self.refresh_window) {
-                return Ok(value);
-            }
+        if let Some(value) = self.try_get() {
+            return Ok(value);
         }
 
         // Slow path
@@ -168,9 +194,31 @@ where
     /// Pre-populate the cache with an initial value.
     ///
     /// This avoids a blocking fetch on the first [`get()`](Self::get) call.
+    /// Any in-flight background fetch from before this call will not overwrite
+    /// or clear the seeded value.
     pub fn seed(&self, value: V) {
         let mut cache = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        cache.state = State::Current(value, clock::now());
+        cache.set_state(State::Current(value, clock::now()));
+    }
+
+    /// Return the generation after settling any already-completed refresh.
+    #[cfg(any(test, feature = "remote"))]
+    pub fn generation(&self) -> u64 {
+        let mut cache = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        cache.settle_completed_refresh();
+        cache.generation
+    }
+
+    /// Seed only if the cache has not changed since `expected_generation`.
+    #[cfg(any(test, feature = "remote"))]
+    pub fn seed_if_generation(&self, expected_generation: u64, value: V) -> bool {
+        let mut cache = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        cache.settle_completed_refresh();
+        if cache.generation != expected_generation {
+            return false;
+        }
+        cache.set_state(State::Current(value, clock::now()));
+        true
     }
 
     /// Invalidate the cache. The next [`get()`](Self::get) will start a fresh fetch.
@@ -179,8 +227,7 @@ where
     /// cache (the generation counter prevents stale writes).
     pub fn invalidate(&self) {
         let mut cache = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        cache.state = State::Empty;
-        cache.generation += 1;
+        cache.set_state(State::Empty);
     }
 
     fn determine_action<F, Fut>(
@@ -192,6 +239,7 @@ where
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = Result<V, E>> + Send + 'static,
     {
+        cache.settle_completed_refresh();
         match &cache.state {
             State::Empty => {
                 let f = fetch
@@ -225,23 +273,6 @@ where
                 }
             }
             State::Refreshing { previous, future } => {
-                // If the background fetch already completed (spawned task hasn't
-                // run yet to update state), transition the state and re-evaluate.
-                if let Some(result) = future.peek() {
-                    match result {
-                        Ok(value) => {
-                            cache.state = State::Current(value.clone(), clock::now());
-                        }
-                        Err(_) => {
-                            cache.state = match previous.clone() {
-                                Some((v, t)) => State::Current(v, t),
-                                None => State::Empty,
-                            };
-                        }
-                    }
-                    return self.determine_action(cache, fetch);
-                }
-
                 if let Some((value, cached_at)) = previous {
                     if clock::now().duration_since(*cached_at) < self.ttl {
                         Action::Return(value.clone())
@@ -265,10 +296,14 @@ where
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = Result<V, E>> + Send + 'static,
     {
-        let generation = cache.generation;
         let shared = async move { (fetch)().await.map_err(Arc::new) }
             .boxed()
             .shared();
+        cache.set_state(State::Refreshing {
+            previous,
+            future: shared.clone(),
+        });
+        let generation = cache.generation;
 
         // Spawn task to eagerly drive the future and update state on completion
         let inner = self.inner.clone();
@@ -276,31 +311,12 @@ where
         tokio::spawn(async move {
             let result = fut_for_spawn.await;
             let mut cache = inner.lock().unwrap_or_else(|e| e.into_inner());
-            // Only update if no invalidation has happened since we started
+            // Only update if the cache state has not moved on since this fetch started
             if cache.generation != generation {
                 return;
             }
-            match result {
-                Ok(value) => {
-                    cache.state = State::Current(value, clock::now());
-                }
-                Err(_) => {
-                    let prev = match &cache.state {
-                        State::Refreshing { previous, .. } => previous.clone(),
-                        _ => None,
-                    };
-                    cache.state = match prev {
-                        Some((v, t)) => State::Current(v, t),
-                        None => State::Empty,
-                    };
-                }
-            }
+            cache.finish_refresh(result.ok());
         });
-
-        cache.state = State::Refreshing {
-            previous,
-            future: shared.clone(),
-        };
 
         shared
     }
@@ -429,9 +445,6 @@ mod tests {
         let count = Arc::new(AtomicUsize::new(0));
 
         cache.get(ok_fetcher(count.clone(), "hello")).await.unwrap();
-        // Peek transition
-        cache.get(ok_fetcher(count.clone(), "hello")).await.unwrap();
-
         assert_eq!(cache.try_get().unwrap(), "hello");
     }
 
@@ -669,5 +682,221 @@ mod tests {
 
         // invalidate() should not panic
         cache.invalidate();
+    }
+
+    #[test]
+    fn test_seed_if_generation_succeeds_when_unchanged() {
+        let cache = new_cache();
+        let generation = cache.generation();
+
+        assert!(cache.seed_if_generation(generation, "seeded".into()));
+        assert!(!cache.seed_if_generation(generation, "stale".into()));
+        assert_eq!(cache.try_get().as_deref(), Some("seeded"));
+    }
+
+    #[tokio::test]
+    async fn test_seed_if_generation_rejects_after_invalidation_seed_or_fetch_start() {
+        let cache = new_cache();
+        cache.seed("old".into());
+        let generation = cache.generation();
+        cache.invalidate();
+        assert!(!cache.seed_if_generation(generation, "old".into()));
+        assert!(cache.try_get().is_none());
+
+        let generation = cache.generation();
+        cache.seed("new".into());
+        assert!(!cache.seed_if_generation(generation, "old".into()));
+        assert_eq!(cache.try_get().as_deref(), Some("new"));
+
+        cache.invalidate();
+        let generation = cache.generation();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut fetch = std::pin::pin!(cache.get(move || async move { Ok(rx.await.unwrap()) }));
+        assert!(futures::poll!(&mut fetch).is_pending());
+        assert!(!cache.seed_if_generation(generation, "old".into()));
+        tx.send("fetched".into()).unwrap();
+        assert_eq!(fetch.await.unwrap(), "fetched");
+    }
+
+    #[tokio::test]
+    async fn test_seed_if_generation_supersedes_preexisting_inflight_fetch() {
+        let cache = new_cache();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut fetch = std::pin::pin!(cache.get(move || async move { Ok(rx.await.unwrap()) }));
+        assert!(futures::poll!(&mut fetch).is_pending());
+
+        assert!(cache.seed_if_generation(cache.generation(), "newer".into()));
+        tx.send("older".into()).unwrap();
+        assert_eq!(fetch.await.unwrap(), "older");
+        tokio::task::yield_now().await;
+        assert_eq!(cache.try_get().as_deref(), Some("newer"));
+    }
+
+    #[tokio::test]
+    async fn test_generation_and_try_get_settle_completed_refresh_before_spawned_task() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let cache = new_cache();
+        cache
+            .get(ok_fetcher(count.clone(), "fetched"))
+            .await
+            .unwrap();
+        assert_eq!(cache.try_get().as_deref(), Some("fetched"));
+
+        cache.invalidate();
+        cache.get(ok_fetcher(count, "fetched")).await.unwrap();
+        let generation = cache.generation();
+        tokio::task::yield_now().await;
+        assert!(cache.seed_if_generation(generation, "newer".into()));
+        assert_eq!(cache.try_get().as_deref(), Some("newer"));
+    }
+
+    #[rstest::rstest]
+    #[case::before_spawned_task(false)]
+    #[case::after_spawned_task(true)]
+    #[tokio::test]
+    async fn test_seed_if_generation_does_not_overwrite_completed_fetch(#[case] background: bool) {
+        let cache = new_cache();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (completed_tx, completed_rx) = tokio::sync::oneshot::channel();
+        let mut fetch = std::pin::pin!(cache.get(move || async move {
+            let value = rx.await.unwrap();
+            completed_tx.send(()).unwrap();
+            Ok(value)
+        }));
+        assert!(futures::poll!(&mut fetch).is_pending());
+        let generation = cache.generation();
+
+        tx.send("newer".into()).unwrap();
+        if background {
+            // Only the spawned task drives the fetch here. On the current-thread
+            // runtime it publishes the result before the notified test resumes.
+            tokio::task::yield_now().await;
+            completed_rx.await.unwrap();
+        } else {
+            assert_eq!(fetch.await.unwrap(), "newer");
+        }
+        assert!(!cache.seed_if_generation(generation, "older".into()));
+        assert_eq!(cache.try_get().as_deref(), Some("newer"));
+    }
+
+    #[tokio::test]
+    async fn test_seed_during_inflight_fetch_prevents_stale_overwrite() {
+        let cache = new_cache();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, TestError>>();
+
+        let mut in_flight = std::pin::pin!(cache.get(move || async move { rx.await.unwrap() }));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(in_flight.as_mut().poll(&mut cx).is_pending());
+
+        // Yield so the spawned background task begins polling the in-flight fetch.
+        tokio::task::yield_now().await;
+
+        // Seed a newer value while the earlier fetch is still in flight.
+        cache.seed("seeded".to_string());
+
+        // Complete the stale fetch and let its spawned task run.
+        tx.send(Ok("stale".to_string())).unwrap();
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+
+        assert_eq!(cache.try_get().as_deref(), Some("seeded"));
+    }
+
+    #[tokio::test]
+    async fn test_seed_during_inflight_fetch_error_preserves_seeded_value() {
+        let cache = new_cache();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, TestError>>();
+
+        let mut in_flight = std::pin::pin!(cache.get(move || async move { rx.await.unwrap() }));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(in_flight.as_mut().poll(&mut cx).is_pending());
+
+        tokio::task::yield_now().await;
+
+        cache.seed("seeded".to_string());
+
+        tx.send(Err(TestError("stale error".to_string()))).unwrap();
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+
+        assert_eq!(cache.try_get().as_deref(), Some("seeded"));
+    }
+
+    #[tokio::test]
+    async fn test_peek_transition_prevents_delayed_task_from_clobbering_next_fetch() {
+        let cache = new_cache();
+        let count = Arc::new(AtomicUsize::new(0));
+        clock::pin();
+
+        // Fetch #1 completes inline; its spawned task is queued but has not run yet.
+        let v1 = cache.get(ok_fetcher(count.clone(), "v1")).await.unwrap();
+        assert_eq!(v1, "v1");
+
+        // Second call consumes fetch #1 via peek() and transitions to Current("v1", t0).
+        let v1_cached = cache
+            .get(ok_fetcher(count.clone(), "unused"))
+            .await
+            .unwrap();
+        assert_eq!(v1_cached, "v1");
+
+        // Advance past TTL and start fetch #2 before fetch #1's spawned task runs.
+        clock::advance_by(Duration::from_secs(31));
+        let (tx2, rx2) = tokio::sync::oneshot::channel::<Result<String, TestError>>();
+        let mut fetch2 = std::pin::pin!(cache.get(move || async move { rx2.await.unwrap() }));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(fetch2.as_mut().poll(&mut cx).is_pending());
+
+        // Let fetch #1's delayed spawned task run while fetch #2 is in flight.
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+
+        // Fetch #1's delayed task must not overwrite the in-flight fetch #2 with stale "v1".
+        assert!(cache.try_get().is_none());
+
+        // Complete fetch #2 and verify callers observe "v2".
+        tx2.send(Ok("v2".to_string())).unwrap();
+        let v2 = fetch2.await.unwrap();
+        assert_eq!(v2, "v2");
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(cache.try_get().as_deref(), Some("v2"));
+    }
+
+    #[tokio::test]
+    async fn test_peek_transition_prevents_delayed_error_task_from_wiping_next_fetch() {
+        let cache = new_cache();
+        let count = Arc::new(AtomicUsize::new(0));
+
+        // Fetch #1 fails inline; its spawned task is queued but has not run yet.
+        let err = cache.get(err_fetcher(count.clone(), "err1")).await;
+        assert!(err.is_err());
+
+        // Next call consumes the failed fetch via peek() and starts fetch #2.
+        let (tx2, rx2) = tokio::sync::oneshot::channel::<Result<String, TestError>>();
+        let mut fetch2 = std::pin::pin!(cache.get(move || async move { rx2.await.unwrap() }));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(fetch2.as_mut().poll(&mut cx).is_pending());
+
+        // Let fetch #1's delayed spawned task run while fetch #2 is in flight.
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+
+        // A concurrent caller must still coalesce onto fetch #2 rather than starting fetch #3.
+        let mut coalesced = std::pin::pin!(cache.get(ok_fetcher(count.clone(), "duplicate")));
+        assert!(coalesced.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+
+        tx2.send(Ok("v2".to_string())).unwrap();
+        assert_eq!(fetch2.await.unwrap(), "v2");
+        assert_eq!(coalesced.await.unwrap(), "v2");
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(cache.try_get().as_deref(), Some("v2"));
     }
 }

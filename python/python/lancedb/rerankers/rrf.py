@@ -14,20 +14,38 @@ if TYPE_CHECKING:
 
 class RRFReranker(Reranker):
     """
-    Reranks the results using Reciprocal Rank Fusion(RRF) algorithm based
-    on the scores of vector and FTS search.
+    Rerank vector, full-text, or hybrid search results using Reciprocal Rank
+    Fusion (RRF). Each list contributes `1 / (K + rank)` per row, with ranks
+    starting at 1. A single list keeps its input order.
+
+    For vector reranking, run independent searches one query vector at a time.
+    Multiple query vectors against a multivector column form one ranked list.
+
     Parameters
     ----------
     K : int, default 60
-        A constant used in the RRF formula (default is 60). Experiments
-        indicate that k = 60 was near-optimal, but that the choice is
-        not critical. See paper:
-        https://plg.uwaterloo.ca/~gvcormac/cormacksigir09-rrf.pdf
+        The constant used in RRF formula. Research suggests K=60 is
+        near-optimal, but the choice is not critical.
     return_score : str, default "relevance"
-        opntions are "relevance" or "all"
-        The type of score to return. If "relevance", will return only the relevance
-        score. If "all", will return all scores from the vector and FTS search along
-        with the relevance score.
+        Whether to return only "_relevance_score" or "all" scores
+        including "_distance" and "_score".
+
+    Examples
+    --------
+    For a vector query, pass the query text to the builder when supplying a
+    precomputed vector. Full-text and hybrid queries already have query text.
+
+    ```python
+    reranker = RRFReranker(K=60)
+    vector = table.search(query_vector).rerank(reranker, query_string=query).to_arrow()
+    fts = table.search(query, query_type="fts").rerank(reranker).to_arrow()
+    ```
+
+    References
+    ----------
+    Cormack et al. (2009). "Reciprocal rank fusion outperforms condorcet
+    and individual rank learning methods." SIGIR '09.
+    https://plg.uwaterloo.ca/~gvcormac/cormacksigir09-rrf.pdf
     """
 
     def __init__(self, K: int = 60, return_score="relevance"):
@@ -38,6 +56,23 @@ class RRFReranker(Reranker):
 
     def __str__(self):
         return f"RRFReranker(K={self.K})"
+
+    def _rerank_list(self, results: pa.Table) -> pa.Table:
+        scores = pa.array(
+            [1 / (rank + self.K) for rank in range(1, len(results) + 1)],
+            type=pa.float32(),
+        )
+        return self._keep_relevance_score(
+            results.append_column("_relevance_score", scores)
+        )
+
+    def rerank_vector(self, query: str, vector_results: pa.Table) -> pa.Table:
+        """Score vector search results in rank order."""
+        return self._rerank_list(vector_results)
+
+    def rerank_fts(self, query: str, fts_results: pa.Table) -> pa.Table:
+        """Score full-text search results in rank order."""
+        return self._rerank_list(fts_results)
 
     def rerank_hybrid(
         self,
@@ -65,9 +100,7 @@ class RRFReranker(Reranker):
         combined_results = combined_results.append_column(
             "_relevance_score", pa.array(relevance_scores, type=pa.float32())
         )
-        combined_results = combined_results.sort_by(
-            [("_relevance_score", "descending")]
-        )
+        combined_results = self._sort_by_relevance_score(combined_results)
 
         if self.score == "relevance":
             combined_results = self._keep_relevance_score(combined_results)
@@ -78,13 +111,12 @@ class RRFReranker(Reranker):
         self,
         vector_results: Union[List[pa.Table], List["LanceVectorQueryBuilder"]],
         query: str = None,
-        deduplicate: bool = True,  # noqa: F821 # TODO: automatically deduplicates
+        deduplicate: bool = True,
     ):
         """
-        Overridden method to rerank the results from multiple vector searches.
-        This leverages the RRF hybrid reranking algorithm to combine the
-        results from multiple vector searches as it doesn't support reranking
-        vector results individually.
+        Combine the ranked lists from multiple vector searches using RRF.
+
+        Set `deduplicate=False` to keep all result rows with their fused scores.
         """
         if not vector_results:
             raise ValueError("vector_results must not be empty")
@@ -119,14 +151,15 @@ class RRFReranker(Reranker):
                 rrf_score_map[result_id] += 1 / (i + self.K)
 
         combined = pa.concat_tables(vector_results, **self._concat_tables_args)
-        combined = self._deduplicate(combined)
+        if deduplicate:
+            combined = self._deduplicate(combined)
         relevance_scores = [
             rrf_score_map[row_id] for row_id in combined["_rowid"].to_pylist()
         ]
         combined = combined.append_column(
             "_relevance_score", pa.array(relevance_scores, type=pa.float32())
         )
-        combined = combined.sort_by([("_relevance_score", "descending")])
+        combined = self._sort_by_relevance_score(combined)
 
         if self.score == "relevance":
             combined = self._keep_relevance_score(combined)

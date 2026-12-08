@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import { runInNewContext } from "node:vm";
 import { IntoSql, toSQL } from "../lancedb/util";
 test.each([
   ["string", "'string'"],
@@ -19,6 +20,13 @@ test.each([
   [-Infinity, "CAST('-Infinity' AS DOUBLE)"],
 ])("toSQL(%p) === %p", (value, expected) => {
   expect(toSQL(value)).toBe(expected);
+});
+
+test("toSQL serializes an ArrayBuffer from another realm", () => {
+  const buffer: ArrayBuffer = runInNewContext(
+    "Uint8Array.of(0, 128, 255).buffer",
+  );
+  expect(toSQL(buffer)).toBe("X'0080ff'");
 });
 
 test("toSQL({}) throws on unsupported value type", () => {

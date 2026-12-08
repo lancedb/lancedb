@@ -242,10 +242,6 @@ Specify `vector_column_name` if you have multiple vector columns or non-default 
     </CodeBlock>
 </CodeGroup>
 
-<Note>
-TypeScript currently doesn't support `IvfSq` (IVF with Scalar Quantization).
-</Note>
-
 For a vector field nested inside a struct, pass its full dotted path as `vector_column_name` (e.g. `image.embedding`). The same path is used at query time and is what `list_indices()` reports under `columns`. See [Selecting the vector column](/search/vector-search#selecting-the-vector-column) for the full path syntax.
 
 <CodeGroup>
@@ -340,6 +336,18 @@ These fields are populated for LanceDB Embedded tables. In LanceDB Enterprise, `
 
 The `{column}_idx` suffix is the default naming convention. 
 Pass `name=...` to `create_index()` to override it. Once set, the custom name will be reflected in `list_indices()`, `index_stats(name)`, and `wait_for_index([name])`.
+
+{/*
+Draft for the Enterprise index-route safety fix (#5007). Publish this guidance
+after the SDK changes ship.
+
+Remote tables reject empty names, `.` and `..` in index operations to prevent
+URL path normalization. Existing indexes named `.` or `..` require
+server-side cleanup on managed tables, or a native connection with direct
+access to the dataset. Other existing names remain usable. On older Enterprise
+servers, index listings omit these unaddressable entries so they do not prevent
+listing or waiting for other indices.
+*/}
 
 <CodeGroup>
     <CodeBlock filename="Python" language="Python" icon="python">

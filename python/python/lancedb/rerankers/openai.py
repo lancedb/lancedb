@@ -26,7 +26,7 @@ class OpenaiReranker(Reranker):
     column : str, default "text"
         The name of the column to use as input to the cross encoder model.
     return_score : str, default "relevance"
-        options are "relevance" or "all". Only "relevance" is supported for now.
+        options are "relevance" or "all".
     api_key : str, default None
         The API key to use. If None, will use the OPENAI_API_KEY environment variable.
     """
@@ -50,37 +50,45 @@ class OpenaiReranker(Reranker):
         result_set = self._handle_empty_results(result_set)
         if len(result_set) == 0:
             return result_set
-        docs = result_set[self.column].to_pylist()
+        docs = [
+            {"index": index, "content": content}
+            for index, content in enumerate(result_set[self.column].to_pylist())
+        ]
         response = self._client.chat.completions.create(
             model=self.model_name,
             response_format={"type": "json_object"},
             messages=[
                 {
                     "role": "system",
-                    "content": "You are an expert relevance ranker. Given a list of\
-                        documents and a query, your job is to determine the relevance\
-                        each document is for answering the query. Your output is JSON,\
-                        which is a list of documents. Each document has two fields,\
-                        content and relevance_score.  relevance_score is from 0.0 to\
-                        1.0 indicating the relevance of the text to the given query.\
-                        Make sure to include all documents in the response.",
+                    "content": (
+                        "Rank each document's relevance to the query. Return a JSON "
+                        "object with a documents array containing one entry per input. "
+                        "Each entry must contain the original integer index and a "
+                        "relevance_score from 0.0 to 1.0."
+                    ),
                 },
-                {"role": "user", "content": f"Query: {query} Docs: {docs}"},
+                {
+                    "role": "user",
+                    "content": json.dumps({"query": str(query), "documents": docs}),
+                },
             ],
         )
         results = json.loads(response.choices[0].message.content)["documents"]
-        # The model returns the documents in its own order, so match each score
-        # back to its row by content.
-        scores_by_content = {
-            result["content"]: result["relevance_score"] for result in results
-        }
-        missing = sum(doc not in scores_by_content for doc in docs)
+        scores_by_index = {}
+        for result in results:
+            index = result.get("index")
+            if type(index) is not int or not 0 <= index < len(docs):
+                raise ValueError("The model returned an invalid document index")
+            if index in scores_by_index:
+                raise ValueError("The model returned a duplicate document index")
+            scores_by_index[index] = result["relevance_score"]
+        missing = len(docs) - len(scores_by_index)
         if missing:
             raise ValueError(
                 f"The model returned no relevance_score for {missing} of "
                 f"{len(docs)} documents"
             )
-        scores = [scores_by_content[doc] for doc in docs]
+        scores = [scores_by_index[index] for index in range(len(docs))]
         result_set = result_set.append_column(
             "_relevance_score", pa.array(scores, type=pa.float32())
         )
@@ -101,9 +109,7 @@ class OpenaiReranker(Reranker):
         if self.score == "relevance":
             combined_results = self._keep_relevance_score(combined_results)
 
-        combined_results = combined_results.sort_by(
-            [("_relevance_score", "descending")]
-        )
+        combined_results = self._sort_by_relevance_score(combined_results)
 
         return combined_results
 
@@ -111,14 +117,14 @@ class OpenaiReranker(Reranker):
         vector_results = self._rerank(vector_results, query)
         if self.score == "relevance":
             vector_results = vector_results.drop_columns(["_distance"])
-        vector_results = vector_results.sort_by([("_relevance_score", "descending")])
+        vector_results = self._sort_by_relevance_score(vector_results)
         return vector_results
 
     def rerank_fts(self, query: str, fts_results: pa.Table):
         fts_results = self._rerank(fts_results, query)
         if self.score == "relevance":
             fts_results = fts_results.drop_columns(["_score"])
-        fts_results = fts_results.sort_by([("_relevance_score", "descending")])
+        fts_results = self._sort_by_relevance_score(fts_results)
         return fts_results
 
     @cached_property

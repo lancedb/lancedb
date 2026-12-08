@@ -55,7 +55,10 @@ public class LanceDbRestClient implements Closeable {
     // place, where the loop is designed to fall through to a fresh stats poll instead.
     // The checkpoint loop owns the 421/429/503 transitions; the transport must not.
     // Namespace throttling is retried by RetryingRestNamespace instead.
-    this.http = HttpClients.custom().disableAutomaticRetries().build();
+    //
+    // Redirects off too: HttpClient copies custom headers such as x-api-key onto the
+    // redirected request, even when it goes to a different host.
+    this.http = HttpClients.custom().disableAutomaticRetries().disableRedirectHandling().build();
   }
 
   /**
