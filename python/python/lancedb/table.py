@@ -9670,6 +9670,10 @@ class AsyncTable:
         async_query = self._sync_query_to_async(query)
         async_query._blob_row_id_prepared = query._blob_row_id_prepared
 
+        if query._stream_fts_batches and isinstance(async_query, AsyncFTSQuery):
+            return await async_query._stream_batches(
+                max_batch_length=batch_size, timeout=timeout
+            )
         return await async_query.to_batches(
             max_batch_length=batch_size, timeout=timeout
         )

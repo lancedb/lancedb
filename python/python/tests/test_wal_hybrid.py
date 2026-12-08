@@ -259,6 +259,33 @@ def _install_learned_hooks(monkeypatch, table):
     return learned
 
 
+def test_sync_wal_hybrid_batches_omit_internal_ids(tmp_path, monkeypatch):
+    table = lancedb.connect(tmp_path).create_table("wal", _pk_hybrid_data())
+    table.create_index("text", config=FTS())
+    learned = _install_learned_hooks(monkeypatch, table)
+    execute_arrow = LanceQueryBuilder._execute_arrow_prepared
+
+    def refuse_row_id(self, query, *args, **kwargs):
+        if query.with_row_id:
+            raise _REFUSAL
+        return execute_arrow(self, query, *args, **kwargs)
+
+    monkeypatch.setattr(LanceQueryBuilder, "_execute_arrow_prepared", refuse_row_id)
+    query = (
+        table.search(query_type="hybrid", vector_column_name="vector")
+        .vector([1.0, 0.0])
+        .text("alpha")
+        .select(["text"])
+        .limit(2)
+    )
+
+    reader = query.to_batches(1)
+
+    assert learned[0]
+    assert reader.schema.names == ["text", "_relevance_score"]
+    assert reader.read_all().equals(query.to_arrow())
+
+
 @pytest.mark.asyncio
 async def test_async_wal_hybrid_to_arrow_schema_count_learned_and_retry(
     tmp_path, monkeypatch
