@@ -6,8 +6,8 @@ icon: terminal
 keywords: ["cli", "command line", "sql", "profiles", "authentication"]
 ---
 
-Use the `lancedb` command-line client to open an interactive SQL shell, run a
-statement, or execute a SQL file. SQL requires a running deployment with an
+Use the `lancedb` command-line client to open an interactive SQL shell or run
+SQL from a command, file, or pipe. SQL requires a running deployment with an
 [Arrow Flight SQL endpoint](/basics/sql#sql-is-remote).
 
 This public client exposes `auth`, `profile`, and `sql`. Commands such as
@@ -179,9 +179,9 @@ lancedb
 </CodeGroup>
 
 <Note>
-Running `lancedb` opens the SQL shell when the default profile has a Flight SQL
-endpoint. If no endpoint is configured, it prints usage and connection setup
-guidance. Command and file execution also require a configured endpoint.
+Running `lancedb` in a terminal opens the SQL shell when the default profile
+has a Flight SQL endpoint. A bare invocation without an endpoint prints
+connection setup guidance. Running SQL requires a configured endpoint.
 </Note>
 
 To connect to an existing server on localhost, explicitly select the built-in
@@ -225,6 +225,22 @@ lancedb --profile production --file queries.sql
 
 Quoted strings and comments in SQL files are preserved when statements are
 split. `--command` and `--file` are mutually exclusive.
+
+Without `--command` or `--file`, pipe SQL to `lancedb` or `lancedb sql` to
+execute it as a script:
+
+<CodeGroup>
+```bash Bash icon="terminal"
+printf 'SELECT 1;\nSELECT 2\n' | lancedb --profile production --format ndjson
+```
+</CodeGroup>
+
+The CLI reads the script through EOF. Separate statements with semicolons.
+The final semicolon is optional. Query results use the selected format, and an error
+stops execution with a nonzero exit code.
+
+Scripts can include metacommands such as `\c DATABASE`, `\dt`, and `\dj` on
+separate lines. Commands such as `\e` and `\watch` require an interactive shell.
 
 ### Choose an output format
 

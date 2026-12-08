@@ -4,6 +4,7 @@
 use crate::server_config::{ConnectionArgs, ResolvedConnection};
 use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
+use std::io::{self, IsTerminal, Read};
 
 /// Public client commands. Runtime and administrative commands live in Enterprise.
 #[derive(Parser, Debug)]
@@ -50,6 +51,15 @@ pub struct SqlArgs {
 const SQL_ENDPOINT_HELP: &str = "No Flight SQL endpoint is configured. Use --sql-server-url, \
     select a profile with sql_server_url, or use --profile local for localhost.";
 
+fn read_sql_stdin() -> Result<String> {
+    let mut script = String::new();
+    io::stdin()
+        .lock()
+        .read_to_string(&mut script)
+        .context("Failed to read SQL from stdin")?;
+    Ok(script)
+}
+
 pub async fn run_sql(args: SqlArgs) -> Result<()> {
     let connection = args.connection.resolve_sql()?.context(SQL_ENDPOINT_HELP)?;
     run_sql_with_connection(args, connection).await
@@ -66,8 +76,10 @@ async fn run_sql_with_connection(args: SqlArgs, connection: ResolvedConnection) 
         .await
     } else if let Some(sql) = args.command_string {
         crate::client::run_client_command_with_writer(&connection, sql, args.format, None).await
-    } else {
+    } else if io::stdin().is_terminal() {
         crate::client::run_client_with_writer(&connection, None).await
+    } else {
+        crate::client::run_client_stdin(&connection, &read_sql_stdin()?, &args.format).await
     }
 }
 
@@ -79,6 +91,9 @@ pub async fn run(args: Args) -> Result<()> {
                 && args.sql.file.is_none()
                 && args.sql.connection.profile.is_none() =>
             {
+                if !io::stdin().is_terminal() && !read_sql_stdin()?.trim().is_empty() {
+                    bail!(SQL_ENDPOINT_HELP);
+                }
                 println!("{SQL_ENDPOINT_HELP}\n");
                 Args::command().print_help()?;
                 println!();

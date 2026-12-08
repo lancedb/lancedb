@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Stdio};
 
 #[test]
 fn version_matches_the_release() {
@@ -64,6 +65,48 @@ fn an_unconfigured_default_sql_invocation_prints_usage() {
             assert!(!home.path().join(".lancedb").exists());
         }
     }
+}
+
+#[test]
+fn an_unconfigured_default_sql_invocation_rejects_piped_sql() {
+    let home = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lancedb"))
+        .env("HOME", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"SELECT 1").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success(), "{:?}", output.stdout);
+    assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("No Flight SQL endpoint is configured")
+    );
+}
+
+#[test]
+fn configured_empty_stdin_does_not_connect() {
+    let home = tempfile::tempdir().unwrap();
+    // Hold an address without accepting connections. No server is required for
+    // a script that has no executable input.
+    let endpoint = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    endpoint.set_nonblocking(true).unwrap();
+    let address = endpoint.local_addr().unwrap().to_string();
+    let output = Command::new(env!("CARGO_BIN_EXE_lancedb"))
+        .args(["--sql-server-url", &address, "--http-server-url", &address])
+        .env("HOME", home.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+    assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+    assert_eq!(
+        endpoint.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 #[test]

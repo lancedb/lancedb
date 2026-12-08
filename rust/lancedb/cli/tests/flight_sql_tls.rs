@@ -10,6 +10,7 @@
 
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::process::Stdio;
 
 use arrow_array::{Int32Array, RecordBatch};
 use arrow_flight::encode::FlightDataEncoderBuilder;
@@ -29,6 +30,7 @@ use lancedb_cli::sql_executor::SdkSqlExecutor as FlightSqlExecutor;
 use lancedb_cli::sql_executor::{SqlQueryExecutor, SqlResult};
 use prost::Message;
 use std::sync::{Arc, Mutex};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::{Identity, Server, ServerTlsConfig};
@@ -109,13 +111,28 @@ impl FlightService for StubFlightService {
                     "missing configured Azure storage account",
                 ));
             }
+            let metadata = request.metadata().clone();
             let ticket = CommandTicket::decode(request.into_inner().ticket).unwrap();
             let command = Any::decode(ticket.command.as_slice())
                 .unwrap()
                 .unpack::<CommandStatementQuery>()
                 .unwrap()
                 .unwrap();
+            let expected_database = if command.query == "SELECT 'switched'" {
+                "other"
+            } else {
+                "test"
+            };
+            if metadata.get("database").and_then(|v| v.to_str().ok()) != Some(expected_database)
+                || metadata.get("x-api-key").and_then(|v| v.to_str().ok()) != Some("test-key")
+            {
+                return Err(Status::invalid_argument("unexpected database or API key"));
+            }
+            let fail = command.query == "SELECT fail";
             queries.lock().unwrap().push(command.query);
+            if fail {
+                return Err(Status::invalid_argument("SQL rejected by test server"));
+            }
         }
         if let Some(frames) = &self.result_frames {
             return Ok(Response::new(Box::pin(futures::stream::iter(
@@ -284,12 +301,13 @@ fn write_pem(dir: &tempfile::TempDir, name: &str, contents: &str) -> String {
 /// Exercise argument parsing, file reading, script execution, and SQL transport.
 /// The stub records SQL without executing it against a database.
 async fn run_sql_cli(args: &[&str], script: Option<&str>) -> (std::process::Output, Vec<String>) {
-    run_sql_cli_with_options(args, script, true, None).await
+    run_sql_cli_with_options(args, script, None, true, None).await
 }
 
 async fn run_sql_cli_with_options(
     args: &[&str],
     script: Option<&str>,
+    stdin: Option<&str>,
     http_available: bool,
     result_frames: Option<Vec<Result<FlightData, Status>>>,
 ) -> (std::process::Output, Vec<String>) {
@@ -328,7 +346,16 @@ async fn run_sql_cli_with_options(
                 })))
             }),
         )
-        .fallback(|| async { axum::Json(serde_json::json!({"tables": []})) });
+        .fallback(|headers: HeaderMap| async move {
+            let tables = match headers
+                .get("x-lancedb-database")
+                .and_then(|value| value.to_str().ok())
+            {
+                Some("other") => vec!["switched_db_only"],
+                _ => vec![],
+            };
+            axum::Json(serde_json::json!({"tables": tables}))
+        });
     let http_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
     let dir = tempfile::tempdir().unwrap();
@@ -356,10 +383,16 @@ async fn run_sql_cli_with_options(
     config
         .save_to_path(&dir.path().join(".lancedb/config.toml"))
         .unwrap();
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_lancedb"))
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_lancedb"))
         .args(args)
         .current_dir(dir.path())
-        .stdin(std::process::Stdio::null())
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .env("HOME", dir.path())
         .env("XDG_DATA_HOME", dir.path().join("data"))
         .env("XDG_CONFIG_HOME", dir.path().join("config"))
@@ -370,9 +403,18 @@ async fn run_sql_cli_with_options(
         .env_remove("LANCEDB_CLIENT_CERT")
         .env_remove("LANCEDB_CLIENT_KEY")
         .env_remove("AZURE_STORAGE_ACCOUNT_NAME")
-        .output()
-        .await
+        .spawn()
         .unwrap();
+    if let Some(input) = stdin {
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .await
+            .unwrap();
+    }
+    let output = child.wait_with_output().await.unwrap();
     sql_server.abort();
     http_server.abort();
     let recorded = queries.lock().unwrap().clone();
@@ -388,22 +430,155 @@ async fn run_sql_file(script: &str) -> (std::process::Output, Vec<String>) {
 }
 
 #[tokio::test]
-async fn no_subcommand_opens_the_sql_shell() {
-    for args in [vec![], vec!["sql"]] {
-        let (output, queries) = run_sql_cli(&args, None).await;
-        assert!(
-            output.status.success(),
+async fn piped_sql_runs_the_last_statement_at_eof() {
+    for mut args in [vec![], vec!["sql"]] {
+        args.extend(["--format", "ndjson"]);
+        let (output, queries) =
+            run_sql_cli_with_options(&args, None, Some("SELECT 'a;b';\nSELECT 42"), false, None)
+                .await;
+        assert!(output.status.success(), "{args:?}: {:?}", output.stderr);
+        assert_eq!(
+            queries,
+            ["SELECT 'a;b'", "SELECT 42"],
             "{args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
+            String::from_utf8_lossy(&output.stdout)
         );
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(stdout.contains("LanceDB CLI v"), "{stdout}");
-        assert!(
-            stdout.contains("Type \\? for help or \\q to quit"),
-            "{stdout}"
-        );
+        assert_eq!(output.stdout, b"{\"answer\":42}\n{\"answer\":42}\n");
+        assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+    }
+}
+
+#[tokio::test]
+async fn empty_piped_sql_exits_quietly() {
+    for input in [None, Some(" \n"), Some("-- comment\n/* comment */ ; ;")] {
+        let (output, queries) = run_sql_cli_with_options(&[], None, input, false, None).await;
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+        assert!(output.stderr.is_empty(), "{:?}", output.stderr);
         assert!(queries.is_empty());
     }
+}
+
+#[tokio::test]
+async fn piped_sql_stops_at_errors() {
+    let args = ["sql", "--format", "ndjson"];
+    let (output, queries) = run_sql_cli_with_options(
+        &args,
+        None,
+        Some("SELECT 42; SELECT fail; SELECT 13"),
+        true,
+        None,
+    )
+    .await;
+    assert!(!output.status.success(), "{:?}", output.stdout);
+    assert_eq!(queries, ["SELECT 42", "SELECT fail"]);
+    assert_eq!(output.stdout, b"{\"answer\":42}\n");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("SQL rejected by test server"));
+
+    let (output, queries) = run_sql_cli_with_options(
+        &args,
+        None,
+        Some("SELECT 42; SELECT 'unterminated"),
+        true,
+        None,
+    )
+    .await;
+    assert!(!output.status.success(), "{:?}", output.stdout);
+    assert!(queries.is_empty(), "{queries:?}");
+    assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Failed to tokenize SQL script"));
+}
+
+#[tokio::test]
+async fn piped_metacommands_preserve_statement_boundaries() {
+    let (output, queries) = run_sql_cli_with_options(
+        &["sql", "--format", "ndjson"],
+        None,
+        Some("\\dj\r\nSELECT '\\dt';\n/* \\di */ SELECT $$\n\\dt;\n$$"),
+        true,
+        None,
+    )
+    .await;
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(
+        queries,
+        [
+            "SHOW JOBS",
+            "SELECT '\\dt'",
+            "/* \\di */ SELECT $$\n\\dt;\n$$"
+        ]
+    );
+    assert_eq!(
+        output.stdout,
+        b"{\"answer\":42}\n{\"answer\":42}\n{\"answer\":42}\n"
+    );
+
+    for input in [
+        "\\unknown\nSELECT 42",
+        "\\e\nSELECT 42",
+        "\\watch\nSELECT 42",
+        "\\c 'bad\nSELECT 42'",
+    ] {
+        let (output, queries) = run_sql_cli_with_options(&[], None, Some(input), true, None).await;
+        assert!(!output.status.success(), "{input}: {:?}", output.stdout);
+        assert!(queries.is_empty(), "{input}: {queries:?}");
+        assert!(output.stdout.is_empty(), "{input}: {:?}", output.stdout);
+        assert!(!output.stderr.is_empty(), "{input}");
+    }
+}
+
+#[tokio::test]
+async fn piped_database_switch_applies_to_flight_and_http() {
+    let args = ["--format", "ndjson"];
+    let (output, queries) = run_sql_cli_with_options(
+        &args,
+        None,
+        Some("\\c other\n\\dt\nSELECT 'switched'"),
+        true,
+        None,
+    )
+    .await;
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(queries, ["SELECT 'switched'"]);
+    assert_eq!(
+        output.stdout,
+        b"{\"name\":\"switched_db_only\"}\n{\"answer\":42}\n"
+    );
+
+    let (output, queries) = run_sql_cli_with_options(
+        &args,
+        None,
+        Some("\\c invalid..database\n\\dt\nSELECT 42"),
+        true,
+        None,
+    )
+    .await;
+    assert!(!output.status.success(), "{:?}", output.stdout);
+    assert!(queries.is_empty(), "{queries:?}");
+    assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Failed to switch to database"));
+
+    let (output, queries) = run_sql_cli_with_options(
+        &["--sql-server-url", "127.0.0.1:1", "--format", "json"],
+        None,
+        Some("\\c other\n\\dt"),
+        true,
+        None,
+    )
+    .await;
+    assert!(!output.status.success(), "{:?}", output.stdout);
+    assert!(queries.is_empty(), "{queries:?}");
+    assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Failed to switch to database"));
+}
+
+#[tokio::test]
+async fn piped_table_list_honors_json_format_when_empty() {
+    let (output, queries) =
+        run_sql_cli_with_options(&["--format", "json"], None, Some("\\dt"), true, None).await;
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(queries.is_empty(), "{queries:?}");
+    assert_eq!(output.stdout, b"[]\n");
 }
 
 #[tokio::test]
@@ -411,7 +586,8 @@ async fn sql_options_work_with_and_without_the_subcommand() {
     for prefix in [vec![], vec!["sql"]] {
         let mut args = prefix.clone();
         args.extend(["--command", "SELECT 42", "--format", "json"]);
-        let (output, queries) = run_sql_cli(&args, None).await;
+        let (output, queries) =
+            run_sql_cli_with_options(&args, None, Some("SELECT 13"), true, None).await;
         assert!(
             output.status.success(),
             "{args:?}: {}",
@@ -423,7 +599,14 @@ async fn sql_options_work_with_and_without_the_subcommand() {
 
         let mut args = prefix;
         args.extend(["--file", "script.sql", "--format", "json"]);
-        let (output, queries) = run_sql_cli(&args, Some("SELECT 'semi;colon';")).await;
+        let (output, queries) = run_sql_cli_with_options(
+            &args,
+            Some("SELECT 'semi;colon';"),
+            Some("SELECT 13"),
+            true,
+            None,
+        )
+        .await;
         assert!(
             output.status.success(),
             "{args:?}: {}",
@@ -454,6 +637,7 @@ async fn empty_flight_sql_results_match_the_output_format() {
             let args = ["sql", "--command", query, "--format", format];
             let (output, queries) = run_sql_cli_with_options(
                 &args,
+                None,
                 None,
                 true,
                 Some(frames.iter().cloned().map(Ok).collect()),
@@ -493,6 +677,7 @@ async fn nonempty_flight_sql_results_and_dml_keep_their_output() {
     let (output, _) = run_sql_cli_with_options(
         &["sql", "--command", "DELETE FROM example WHERE id = 42"],
         None,
+        None,
         true,
         Some(frames.into_iter().map(Ok).collect()),
     )
@@ -515,6 +700,7 @@ async fn flight_sql_stream_errors_do_not_print_a_result() {
         let (output, _) = run_sql_cli_with_options(
             &["sql", "--command", "SELECT 42", "--format", "json"],
             None,
+            None,
             true,
             Some(frames),
         )
@@ -534,7 +720,7 @@ async fn sql_command_and_file_run_with_http_unreachable() {
             Some("SELECT 42;"),
         ),
     ] {
-        let (output, queries) = run_sql_cli_with_options(&args, script, false, None).await;
+        let (output, queries) = run_sql_cli_with_options(&args, script, None, false, None).await;
         assert!(
             output.status.success(),
             "{}",

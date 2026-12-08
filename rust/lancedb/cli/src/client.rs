@@ -8,7 +8,8 @@ use crate::server_config::{
 };
 use crate::sql_executor::SdkSqlExecutor;
 use crate::sql_executor::{SqlQueryExecutor, SqlResult};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use arrow_array::{ArrayRef, RecordBatch, StringArray};
 use arrow_schema::Schema;
 use directories::ProjectDirs;
 use futures::TryStreamExt;
@@ -20,7 +21,7 @@ use rustyline::hint::Hinter;
 use rustyline::validate::Validator;
 use rustyline::{Editor, Helper};
 use sqlparser::dialect::{Dialect, GenericDialect};
-use sqlparser::tokenizer::{Location, Token, Tokenizer};
+use sqlparser::tokenizer::{Location, Token, Tokenizer, Whitespace};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -724,13 +725,14 @@ where
     }
 
     pub async fn connect(&mut self, conn: &ResolvedConnection) -> Result<()> {
-        self.connect_internal(conn, true).await
+        self.connect_internal(conn, true, false).await
     }
 
     async fn connect_internal(
         &mut self,
         conn: &ResolvedConnection,
         show_message: bool,
+        require_sql: bool,
     ) -> Result<()> {
         let sql_addr = &conn.sql_server_url;
         let http_addr = &conn.http_server_url;
@@ -771,6 +773,9 @@ where
 
         if let Some(error) = &sql_err {
             let message = connection_failure_message(&flight_server, "sql", error);
+            if require_sql {
+                bail!(message);
+            }
             // With SQL down, verify that the CLI can still serve metadata commands.
             connection
                 .list_tables(&[], ListingOptions::default().page_limit(1))
@@ -1055,7 +1060,7 @@ where
                 let detailed = cmd.ends_with('+');
                 if parts.len() < 2 {
                     // \d without argument lists tables
-                    self.list_tables(detailed).await?;
+                    self.list_tables(detailed, false).await?;
                 } else {
                     // \d <table> describes the table
                     self.describe_table(parts[1]).await?;
@@ -1073,7 +1078,7 @@ where
             }
             "\\dt" | "\\dt+" => {
                 let detailed = cmd.ends_with('+');
-                self.list_tables(detailed).await?;
+                self.list_tables(detailed, false).await?;
             }
             // `\dj+` is a synonym for now.
             "\\dj" | "\\dj+" => {
@@ -1138,7 +1143,7 @@ where
 
                     // If we're connected, reconnect with the new database
                     if let Some(conn) = &self.connection_info.clone() {
-                        match self.connect_internal(conn, false).await {
+                        match self.connect_internal(conn, false, false).await {
                             Ok(_) => {
                                 println!("You are now connected to database \"{}\".", new_db);
                             }
@@ -1176,6 +1181,47 @@ where
             }
         }
         Ok(MetaCommandResult::Handled)
+    }
+
+    async fn run_stdin_metacommand(&mut self, command: &str) -> Result<()> {
+        let args: Vec<_> = command.split_whitespace().collect();
+        let format = self.formatter.output_format();
+        match args.as_slice() {
+            ["\\c", database] => {
+                if self.sql_connected && self.current_database.as_deref() == Some(*database) {
+                    return Ok(());
+                }
+                let connection = self
+                    .connection_info
+                    .clone()
+                    .context("Not connected to LanceDB")?;
+                self.current_database = Some((*database).to_owned());
+                self.connect_internal(&connection, false, true)
+                    .await
+                    .with_context(|| format!("Failed to switch to database {database:?}"))
+            }
+            ["\\d" | "\\dt"] => self.list_tables(false, true).await,
+            ["\\d+" | "\\dt+"] if matches!(format, OutputFormat::Table | OutputFormat::Json) => {
+                self.list_tables(true, true).await
+            }
+            ["\\d" | "\\d+", _]
+            | ["\\dj" | "\\dj+"]
+            | ["\\dj" | "\\dj+", _]
+            | ["\\?" | "\\h" | "\\help"] => self.handle_metacommand(command).await.map(|_| ()),
+            ["\\di" | "\\di+"] if matches!(format, OutputFormat::Table | OutputFormat::Json) => {
+                self.handle_metacommand(command).await.map(|_| ())
+            }
+            ["\\di" | "\\di+", _] if matches!(format, OutputFormat::Table) => {
+                self.handle_metacommand(command).await.map(|_| ())
+            }
+            ["\\e" | "\\watch" | "\\q" | "\\quit", ..] => {
+                bail!("{} requires an interactive SQL shell", args[0])
+            }
+            [name, ..] => {
+                bail!("Unsupported piped metacommand {name} for these arguments or output format")
+            }
+            [] => unreachable!("a metacommand starts with a backslash"),
+        }
     }
 
     /// Re-run `command` (a SQL query or a `\d*` listing) every `interval`
@@ -1249,7 +1295,7 @@ where
         println!();
     }
 
-    async fn list_tables(&mut self, detailed: bool) -> Result<()> {
+    async fn list_tables(&mut self, detailed: bool, piped: bool) -> Result<()> {
         let connection = self
             .connection
             .as_ref()
@@ -1257,7 +1303,7 @@ where
 
         let tables = Self::table_names(connection).await?;
 
-        if tables.is_empty() {
+        if tables.is_empty() && !piped {
             println!("Did not find any relations.");
             return Ok(());
         }
@@ -1318,7 +1364,17 @@ where
             display_with_pager(&output, self.interactive_mode)?;
         } else {
             // Simple list without stats
-            let result = QueryResult::TableList(tables);
+            let result = if piped
+                && matches!(
+                    self.formatter.output_format(),
+                    OutputFormat::Csv | OutputFormat::Ndjson
+                ) {
+                let names = Arc::new(StringArray::from(tables)) as ArrayRef;
+                let batch = RecordBatch::try_from_iter([("name", names)])?;
+                QueryResult::SqlResult(vec![batch].into())
+            } else {
+                QueryResult::TableList(tables)
+            };
             let output = self.formatter.format(&result)?;
             display_with_pager(&output, self.interactive_mode)?;
         }
@@ -1657,9 +1713,10 @@ impl Dialect for ScriptDialect {
     }
 }
 
-/// Split only on SQL delimiter tokens, retaining the original spelling of each
-/// statement. Tokenize the whole script before executing any of its statements.
-fn split_sql_script(script: &str) -> Result<Vec<&str>> {
+/// Retain the original SQL text between statement delimiters. In stdin mode,
+/// standalone metacommands may also end at a newline.
+/// Tokenize the whole script before executing any of its statements.
+fn split_sql_script(script: &str, piped: bool) -> Result<Vec<&str>> {
     let tokens = Tokenizer::new(&ScriptDialect::default(), script)
         .tokenize_with_location()
         .context("Failed to tokenize SQL script")?;
@@ -1677,15 +1734,48 @@ fn split_sql_script(script: &str) -> Result<Vec<&str>> {
             }
             Some((start, offset))
         });
+    let mut offset_at = |position| {
+        offsets
+            .find(|(location, _)| *location == position)
+            .map(|(_, offset)| offset)
+            .context("SQL token location is outside the script")
+    };
+    let mut tokens = tokens.into_iter();
     let mut commands = Vec::new();
     let mut start = 0;
     let mut has_statement = false;
-    for token in tokens {
+    while let Some(token) = tokens.next() {
         match token.token {
+            Token::Backslash if piped && !has_statement => {
+                let command_start = offset_at(token.span.start)?;
+                let mut command_end = script.len();
+                start = script.len();
+                // A backslash at a SQL statement boundary starts a line
+                // command. SQL strings and comments remain opaque tokens.
+                for next in tokens.by_ref() {
+                    match next.token {
+                        Token::SemiColon => {
+                            command_end = offset_at(next.span.start)?;
+                            start = command_end + 1;
+                            break;
+                        }
+                        Token::Whitespace(
+                            Whitespace::Newline | Whitespace::SingleLineComment { .. },
+                        ) => {
+                            command_end = offset_at(next.span.start)?;
+                            start = command_end;
+                            break;
+                        }
+                        _ => ensure!(
+                            next.span.end.line == token.span.start.line,
+                            "A piped metacommand must fit on one line"
+                        ),
+                    }
+                }
+                commands.push(script[command_start..command_end].trim());
+            }
             Token::SemiColon => {
-                let (_, end) = offsets
-                    .find(|(location, _)| *location == token.span.start)
-                    .context("SQL delimiter location is outside the script")?;
+                let end = offset_at(token.span.start)?;
                 if has_statement {
                     commands.push(script[start..end].trim());
                 }
@@ -1709,9 +1799,28 @@ pub async fn run_client_script_with_writer(
     writer: Option<Box<dyn std::io::Write + Send + 'static>>,
 ) -> anyhow::Result<()> {
     let _ = writer;
-    let commands = split_sql_script(&script)?;
+    run_sql_script(conn, &script, &format, false).await
+}
 
+pub(crate) async fn run_client_stdin(
+    conn: &ResolvedConnection,
+    script: &str,
+    format: &str,
+) -> Result<()> {
+    run_sql_script(conn, script, format, true).await
+}
+
+async fn run_sql_script(
+    conn: &ResolvedConnection,
+    script: &str,
+    format: &str,
+    piped: bool,
+) -> Result<()> {
+    let commands = split_sql_script(script, piped)?;
     let output_format = format.parse::<OutputFormat>()?;
+    if piped && commands.is_empty() {
+        return Ok(());
+    }
 
     // Create concrete implementations
     let sql_executor = SdkSqlExecutor::from_connection(conn);
@@ -1731,7 +1840,11 @@ pub async fn run_client_script_with_writer(
 
     for command in commands {
         if command.starts_with('\\') {
-            client.handle_metacommand(command).await?;
+            if piped {
+                client.run_stdin_metacommand(command).await?;
+            } else {
+                client.handle_metacommand(command).await?;
+            }
         } else {
             client.execute_query(command).await?;
         }
