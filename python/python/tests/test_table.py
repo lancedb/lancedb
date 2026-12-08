@@ -5259,7 +5259,9 @@ async def test_add_sanitization_encodes_json(mem_db_async: AsyncConnection):
 
 
 @pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
-@pytest.mark.parametrize("input_type", ["rows", "iterator"])
+@pytest.mark.parametrize(
+    "input_type", ["rows", "iterator", "dataframe", "dataframe_iterator"]
+)
 def test_add_python_objects_to_json_column(mem_db: DBConnection, input_type):
     schema = pa.schema(
         [
@@ -5272,11 +5274,23 @@ def test_add_python_objects_to_json_column(mem_db: DBConnection, input_type):
     table = mem_db.create_table("json_python_objects_add", schema=schema)
     if input_type == "rows":
         add = table.add
-    else:
+    elif input_type == "iterator":
 
         def add(rows):
             # Two batches, each converted on its own.
             return table.add(iter([rows[:2], rows[2:]]))
+
+    else:
+        pd = pytest.importorskip("pandas")
+        if input_type == "dataframe":
+
+            def add(rows):
+                return table.add(pd.DataFrame(rows))
+
+        else:
+
+            def add(rows):
+                return table.add(iter([pd.DataFrame(rows[:2]), pd.DataFrame(rows[2:])]))
 
     add(
         [
@@ -5332,6 +5346,26 @@ def test_add_python_objects_to_json_column(mem_db: DBConnection, input_type):
 
     matched = table.search().where("json_extract(payload, '$.count') = '2'").to_list()
     assert [row["id"] for row in matched] == [1]
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+def test_dataframe_python_objects_to_json_column(mem_db: DBConnection):
+    pd = pytest.importorskip("pandas")
+    schema = pa.schema([pa.field("id", pa.int64()), pa.field("payload", pa.json_())])
+    table = mem_db.create_table(
+        "json_python_objects_frame",
+        data=pd.DataFrame([{"id": 1, "payload": {"a": 1}}, {"id": 2, "payload": [1]}]),
+        schema=schema,
+    )
+    merge = table.merge_insert("id").when_matched_update_all()
+    merge.when_not_matched_insert_all().execute(
+        pd.DataFrame([{"id": 2, "payload": {"b": [2]}}, {"id": 3, "payload": None}])
+    )
+
+    rows = {row["id"]: row["payload"] for row in table.to_arrow().to_pylist()}
+    assert json.loads(rows[1]) == {"a": 1}
+    assert json.loads(rows[2]) == {"b": [2]}
+    assert rows[3] is None
 
 
 @pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
