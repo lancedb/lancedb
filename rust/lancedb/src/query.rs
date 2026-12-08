@@ -5121,10 +5121,13 @@ mod tests {
             "EOF empty page ({eof_wide_bytes} B) must not retain rerank window buffers"
         );
 
-        // End-to-end custom hybrid reranker returning shared-buffer Arrow columns
-        // (`Utf8View` + `Dictionary<UInt16, Utf8>` with distinct 1 KiB payloads per row):
-        // deep pagination must preserve values and schema while compacting away
-        // unreferenced view data buffers and dictionary entries.
+        // End-to-end custom hybrid reranker returning shared-buffer & edge-layout
+        // Arrow columns (`Utf8View`, `ListView<Utf8View>`, ordered
+        // `Dictionary<UInt16, Utf8>` with reversed keys, zero-field `Struct<>`,
+        // and zero-width `FixedSizeList<Float32, 0>`):
+        // deep pagination (and `offset == 0` truncation) must preserve values,
+        // ordered dictionary category order, empty-struct/zero-width lengths,
+        // and schema while compacting away unreferenced buffers and entries.
         #[derive(Debug)]
         struct WideViewDictReranker;
 
@@ -5137,7 +5140,12 @@ mod tests {
                 fts_results: RecordBatch,
             ) -> Result<RecordBatch> {
                 use arrow_array::types::Int32Type;
-                use arrow_array::{ArrayRef, DictionaryArray, StringViewArray, UInt16Array};
+                use arrow_array::{
+                    ArrayRef, DictionaryArray, ListViewArray, StringViewArray, StructArray,
+                    UInt16Array,
+                };
+                use arrow_buffer::ScalarBuffer;
+                use arrow_schema::Fields;
 
                 let base = RRFReranker::default()
                     .rerank_hybrid(query, vector_results, fts_results)
@@ -5148,30 +5156,78 @@ mod tests {
                 let view_vals: Vec<String> = (0..n)
                     .map(|i| format!("view-{:04}-{pad}", ids.value(i)))
                     .collect();
-                let dict_vals: Vec<String> = (0..n)
-                    .map(|i| format!("dict-{:04}-{pad}", ids.value(i)))
+                let lv_vals: Vec<String> = (0..n)
+                    .map(|i| format!("lv-{:04}-{pad}", ids.value(i)))
+                    .collect();
+                // Ordered dictionary of 128 tiers (`tier-0000` < `tier-0001` < ...),
+                // referenced in REVERSED key order (`127 - i`) so page rows reference
+                // higher category indices before lower ones.
+                let dict_vals: Vec<String> = (0..128usize)
+                    .map(|k| format!("tier-{k:04}-{pad}"))
                     .collect();
                 let view_col: ArrayRef = Arc::new(StringViewArray::from_iter_values(
                     view_vals.iter().map(String::as_str),
                 ));
-                let dict_keys = UInt16Array::from_iter_values(0..n as u16);
+                let lv_field = Arc::new(ArrowField::new("item", DataType::Utf8View, false));
+                let lv_child: ArrayRef = Arc::new(StringViewArray::from_iter_values(
+                    lv_vals.iter().map(String::as_str),
+                ));
+                let lv_offsets = ScalarBuffer::from_iter(0..n as i32);
+                let lv_sizes = ScalarBuffer::from(vec![1i32; n]);
+                let lv_col: ArrayRef = Arc::new(
+                    ListViewArray::try_new(lv_field.clone(), lv_offsets, lv_sizes, lv_child, None)
+                        .expect("valid ListView<Utf8View>"),
+                );
+                let dict_keys = UInt16Array::from_iter_values((0..n).map(|i| (127 - i) as u16));
                 let dict_values: ArrayRef = Arc::new(StringArray::from(dict_vals));
                 let dict_col: ArrayRef = Arc::new(
                     DictionaryArray::try_new(dict_keys, dict_values)
                         .expect("valid dictionary array"),
+                );
+                let empty_struct_col: ArrayRef = Arc::new(
+                    StructArray::try_new_with_length(Fields::empty(), vec![], None, n)
+                        .expect("valid empty struct array"),
+                );
+                let zero_fsl_field = Arc::new(ArrowField::new("item", DataType::Float32, true));
+                let zero_fsl_col: ArrayRef = Arc::new(
+                    FixedSizeListArray::try_new_with_length(
+                        zero_fsl_field.clone(),
+                        0,
+                        Arc::new(Float32Array::from(Vec::<f32>::new())),
+                        None,
+                        n,
+                    )
+                    .expect("valid zero-width FixedSizeListArray"),
                 );
 
                 let batch = base.try_with_column(
                     ArrowField::new("summary_view", DataType::Utf8View, false),
                     view_col,
                 )?;
-                Ok(batch.try_with_column(
+                let batch = batch.try_with_column(
+                    ArrowField::new("tags_list_view", DataType::ListView(lv_field), false),
+                    lv_col,
+                )?;
+                let batch = batch.try_with_column(
                     ArrowField::new(
                         "category_dict",
                         DataType::Dictionary(Box::new(DataType::UInt16), Box::new(DataType::Utf8)),
                         false,
-                    ),
+                    )
+                    .with_dict_is_ordered(true),
                     dict_col,
+                )?;
+                let batch = batch.try_with_column(
+                    ArrowField::new("empty_meta", DataType::Struct(Fields::empty()), false),
+                    empty_struct_col,
+                )?;
+                Ok(batch.try_with_column(
+                    ArrowField::new(
+                        "empty_fsl",
+                        DataType::FixedSizeList(zero_fsl_field, 0),
+                        false,
+                    ),
+                    zero_fsl_col,
                 )?)
             }
         }
@@ -5192,6 +5248,25 @@ mod tests {
         let vd_full_batch = concat_batches(&vd_full[0].schema(), &vd_full).unwrap();
         let vd_full_bytes: usize = vd_full.iter().map(RecordBatch::get_array_memory_size).sum();
 
+        // Also check `offset == 0` truncation with empty struct & zero-width FSL.
+        let vd_head = wide_table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(query_vec.as_slice())
+            .unwrap()
+            .rerank(Arc::new(WideViewDictReranker))
+            .limit(2)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let vd_head_batch = concat_batches(&vd_head[0].schema(), &vd_head).unwrap();
+        assert_eq!(vd_head_batch.num_rows(), 2);
+        assert_eq!(vd_head_batch["empty_meta"].len(), 2);
+        assert_eq!(vd_head_batch["empty_fsl"].len(), 2);
+
         let vd_page = wide_table
             .query()
             .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
@@ -5209,6 +5284,16 @@ mod tests {
         let vd_page_batch = concat_batches(&vd_page[0].schema(), &vd_page).unwrap();
         assert_eq!(vd_page_batch.num_rows(), 2);
         assert_eq!(vd_page_batch.schema(), vd_full_batch.schema());
+        assert_eq!(
+            vd_page_batch
+                .schema()
+                .field_with_name("category_dict")
+                .unwrap()
+                .dict_is_ordered(),
+            Some(true)
+        );
+        assert_eq!(vd_page_batch["empty_meta"].len(), 2);
+        assert_eq!(vd_page_batch["empty_fsl"].len(), 2);
 
         let expected_ids: Vec<i32> = vd_full_batch["id"]
             .as_primitive::<arrow_array::types::Int32Type>()
@@ -5224,6 +5309,15 @@ mod tests {
             .as_any()
             .downcast_ref::<arrow_array::StringViewArray>()
             .expect("summary_view must stay Utf8View");
+        let lv_col = vd_page_batch["tags_list_view"]
+            .as_any()
+            .downcast_ref::<arrow_array::ListViewArray>()
+            .expect("tags_list_view must stay ListView<Utf8View>");
+        let lv_child = lv_col
+            .values()
+            .as_any()
+            .downcast_ref::<arrow_array::StringViewArray>()
+            .expect("tags_list_view child must stay Utf8View");
         let dict_col = vd_page_batch["category_dict"]
             .as_any()
             .downcast_ref::<arrow_array::DictionaryArray<arrow_array::types::UInt16Type>>()
@@ -5236,19 +5330,43 @@ mod tests {
         let pad = "x".repeat(1024);
         for (row, id) in expected_ids.iter().enumerate() {
             assert_eq!(view_col.value(row), format!("view-{id:04}-{pad}"));
+            let lv_item = lv_col.value(row);
+            let lv_item_view = lv_item
+                .as_any()
+                .downcast_ref::<arrow_array::StringViewArray>()
+                .unwrap();
+            assert_eq!(lv_item_view.len(), 1);
+            assert_eq!(lv_item_view.value(0), format!("lv-{id:04}-{pad}"));
             let key = dict_col.keys().value(row) as usize;
-            assert_eq!(dict_strs.value(key), format!("dict-{id:04}-{pad}"));
+            let expected_tier = 127 - (120 + row);
+            assert_eq!(
+                dict_strs.value(key),
+                format!("tier-{expected_tier:04}-{pad}")
+            );
         }
+        // Ordered dictionary must keep ascending category order (`tier-0006` < `tier-0007`),
+        // so row 0 (tier 7) maps to key 1 and row 1 (tier 6) maps to key 0.
+        assert_eq!(dict_strs.len(), 2);
+        assert!(
+            dict_strs.value(0) < dict_strs.value(1),
+            "ordered dictionary values must preserve ascending category order"
+        );
+        assert_eq!(dict_col.keys().values().as_ref(), &[1u16, 0u16]);
 
         let vd_page_bytes: usize = vd_page.iter().map(RecordBatch::get_array_memory_size).sum();
         assert!(
             vd_page_bytes * 4 < vd_full_bytes,
-            "Utf8View/Dictionary deep page ({vd_page_bytes} B) must not retain full window ({vd_full_bytes} B)"
+            "Utf8View/ListView/Dictionary deep page ({vd_page_bytes} B) must not retain full window ({vd_full_bytes} B)"
         );
         assert!(
             view_col.get_array_memory_size() < 8 * 1024,
             "compacted 2-row Utf8View ({} B) must not retain 122 KiB of discarded strings",
             view_col.get_array_memory_size()
+        );
+        assert!(
+            lv_child.get_array_memory_size() < 8 * 1024,
+            "compacted 2-row ListView<Utf8View> child ({} B) must not retain 122 KiB of discarded strings",
+            lv_child.get_array_memory_size()
         );
         assert!(
             dict_col.get_array_memory_size() < 8 * 1024,
