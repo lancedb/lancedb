@@ -118,13 +118,16 @@ impl FlightService for StubFlightService {
                 .unpack::<CommandStatementQuery>()
                 .unwrap()
                 .unwrap();
-            let expected_database = if command.query == "SELECT 'switched'" {
-                "other"
-            } else {
-                "test"
+            let expected_database = match command.query.as_str() {
+                "SELECT 'switched'" => "other",
+                "SELECT 'qa--blue'" => "qa--blue",
+                "SELECT 'team/search'" => "team/search",
+                "SELECT 'restricted'" => "restricted",
+                _ => "test",
             };
             if metadata.get("database").and_then(|v| v.to_str().ok()) != Some(expected_database)
                 || metadata.get("x-api-key").and_then(|v| v.to_str().ok()) != Some("test-key")
+                || metadata.contains_key("x-lancedb-database-prefix")
             {
                 return Err(Status::invalid_argument("unexpected database or API key"));
             }
@@ -336,23 +339,35 @@ async fn run_sql_cli_with_options(
                     .and_then(|value| value.to_str().ok())
                     != Some(PROFILE_AZURE_ACCOUNT)
                 {
-                    return Err((StatusCode::BAD_REQUEST, "missing configured Azure storage account"));
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "missing configured Azure storage account",
+                    ));
                 }
                 Ok(axum::Json(serde_json::json!({
                     "version": 1,
                     "schema": {
-                        "fields": [{"name": "widget_id", "type": {"type": "int32"}, "nullable": false}]
+                        "fields": [
+                            {"name": "widget_id", "type": {"type": "int32"}, "nullable": false},
+                            {"name": "price, USD", "type": {"type": "int32"}, "nullable": false}
+                        ]
                     }
                 })))
             }),
         )
+        .route(
+            "/v1/table/blocked/describe/",
+            axum::routing::post(|| async { (StatusCode::FORBIDDEN, "table metadata forbidden") }),
+        )
         .fallback(|headers: HeaderMap| async move {
-            let tables = match headers
+            let database = headers
                 .get("x-lancedb-database")
-                .and_then(|value| value.to_str().ok())
-            {
-                Some("other") => vec!["switched_db_only"],
-                _ => vec![],
+                .and_then(|value| value.to_str().ok());
+            let tables = match (database, headers.contains_key("x-lancedb-database-prefix")) {
+                (Some("other"), false) => vec!["switched_db_only"],
+                (Some(name @ ("qa--blue" | "team/search")), false) => vec![name],
+                (Some("restricted"), false) => vec!["blocked"],
+                _ => Vec::new(),
             };
             axum::Json(serde_json::json!({"tables": tables}))
         });
@@ -548,7 +563,7 @@ async fn piped_database_switch_applies_to_flight_and_http() {
     let (output, queries) = run_sql_cli_with_options(
         &args,
         None,
-        Some("\\c invalid..database\n\\dt\nSELECT 42"),
+        Some("\\c team//search\n\\dt\nSELECT 42"),
         true,
         None,
     )
@@ -570,6 +585,62 @@ async fn piped_database_switch_applies_to_flight_and_http() {
     assert!(queries.is_empty(), "{queries:?}");
     assert!(output.stdout.is_empty(), "{:?}", output.stdout);
     assert!(String::from_utf8_lossy(&output.stderr).contains("Failed to switch to database"));
+}
+
+#[tokio::test]
+async fn piped_database_switch_keeps_the_literal_database_name() {
+    for (name, terminator) in [
+        ("qa--blue", ";\r\n"),
+        ("qa--blue", "\n"),
+        ("team/search", "\n"),
+    ] {
+        let query = format!("SELECT '{name}'");
+        let input = format!("\\c {name}{terminator}\\dt\n{query}");
+        let (output, queries) =
+            run_sql_cli_with_options(&["--format", "ndjson"], None, Some(&input), true, None).await;
+        assert!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(queries, [query]);
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("{{\"name\":\"{name}\"}}\n{{\"answer\":42}}\n")
+        );
+    }
+}
+
+#[tokio::test]
+async fn piped_metadata_failure_stops_the_script() {
+    for command in [r"\di", r"\di+", r"\di idx", r"\di blocked.idx", r"\d+"] {
+        let input = format!("\\c restricted\n{command}\nSELECT 'restricted'");
+        let (output, queries) = run_sql_cli_with_options(&[], None, Some(&input), true, None).await;
+        assert!(!output.status.success(), "{command}: {:?}", output.stdout);
+        assert!(queries.is_empty(), "{command}: {queries:?}");
+        assert!(output.stdout.is_empty(), "{command}: {:?}", output.stdout);
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("table metadata forbidden"),
+            "{command}: {:?}",
+            output.stderr
+        );
+    }
+}
+
+#[tokio::test]
+async fn piped_table_description_rejects_csv_before_writing_output() {
+    let (output, queries) = run_sql_cli_with_options(
+        &["--format", "csv"],
+        None,
+        Some("\\d widgets\nSELECT 42"),
+        true,
+        None,
+    )
+    .await;
+    assert!(!output.status.success(), "{:?}", output.stdout);
+    assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+    assert!(queries.is_empty(), "{queries:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("output format"));
 }
 
 #[tokio::test]

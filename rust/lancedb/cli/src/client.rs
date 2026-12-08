@@ -238,19 +238,21 @@ impl Highlighter for LanceDBCompleter {}
 impl Validator for LanceDBCompleter {}
 impl Helper for LanceDBCompleter {}
 
-/// Unwrap one of a listing's per-table requests, reporting failure instead of
-/// degrading silently.
-///
-/// The `\d`-family listings issue several requests per table and render a blank
-/// cell for each one that fails, which reads as "this table has no stats"
-/// rather than "this request failed". The error carries the request ID the
-/// query node logged, so this warning is what makes such a failure traceable.
-fn or_warn<T, E: std::fmt::Display>(result: std::result::Result<T, E>, subject: &str) -> Option<T> {
+/// Piped scripts must fail when a metadata request fails. The shell and
+/// explicit modes may still display partial metadata and report warnings.
+fn metadata_result<T>(
+    result: lancedb::Result<T>,
+    warning: Option<&str>,
+    piped: bool,
+) -> Result<Option<T>> {
     match result {
-        Ok(value) => Some(value),
+        Ok(value) => Ok(Some(value)),
+        Err(error) if piped => Err(error.into()),
         Err(e) => {
-            eprintln!("warning: {subject} failed: {e}");
-            None
+            if let Some(subject) = warning {
+                eprintln!("warning: {subject} failed: {e}");
+            }
+            Ok(None)
         }
     }
 }
@@ -742,7 +744,17 @@ where
         let lancedb_uri = parse_endpoint(http_addr, DEFAULT_HTTP_PORT)?.url();
 
         // Build the database URI
-        let db_name = self.current_database.as_deref().unwrap_or("test");
+        let database = self.current_database.as_deref().unwrap_or("test");
+        let literal_database;
+        let db_name = if require_sql {
+            // A piped \c takes a database name. The SDK interprets raw slashes
+            // in its URI as a separate storage prefix.
+            lancedb::utils::validate_database_name(database)?;
+            literal_database = database.replace('/', "%2F");
+            &literal_database
+        } else {
+            database
+        };
 
         let (flight_server, sql_err) =
             connect_sql_endpoint(&mut self.sql_executor, sql_addr, db_name).await?;
@@ -1063,17 +1075,17 @@ where
                     self.list_tables(detailed, false).await?;
                 } else {
                     // \d <table> describes the table
-                    self.describe_table(parts[1]).await?;
+                    self.describe_table(parts[1], false).await?;
                 }
             }
             "\\di" | "\\di+" => {
                 let detailed = cmd.ends_with('+');
                 if parts.len() < 2 {
                     // \di without argument lists all indexes
-                    self.list_all_indexes(detailed).await?;
+                    self.list_all_indexes(detailed, false).await?;
                 } else {
                     // \di <index> describes the specific index
-                    self.describe_index(parts[1], detailed).await?;
+                    self.describe_index(parts[1], detailed, false).await?;
                 }
             }
             "\\dt" | "\\dt+" => {
@@ -1188,9 +1200,6 @@ where
         let format = self.formatter.output_format();
         match args.as_slice() {
             ["\\c", database] => {
-                if self.sql_connected && self.current_database.as_deref() == Some(*database) {
-                    return Ok(());
-                }
                 let connection = self
                     .connection_info
                     .clone()
@@ -1204,15 +1213,19 @@ where
             ["\\d+" | "\\dt+"] if matches!(format, OutputFormat::Table | OutputFormat::Json) => {
                 self.list_tables(true, true).await
             }
-            ["\\d" | "\\d+", _]
-            | ["\\dj" | "\\dj+"]
-            | ["\\dj" | "\\dj+", _]
-            | ["\\?" | "\\h" | "\\help"] => self.handle_metacommand(command).await.map(|_| ()),
-            ["\\di" | "\\di+"] if matches!(format, OutputFormat::Table | OutputFormat::Json) => {
+            ["\\d" | "\\d+", table] if !matches!(format, OutputFormat::Csv) => {
+                self.describe_table(table, true).await
+            }
+            ["\\dj" | "\\dj+"] | ["\\dj" | "\\dj+", _] | ["\\?" | "\\h" | "\\help"] => {
                 self.handle_metacommand(command).await.map(|_| ())
             }
-            ["\\di" | "\\di+", _] if matches!(format, OutputFormat::Table) => {
-                self.handle_metacommand(command).await.map(|_| ())
+            [name @ ("\\di" | "\\di+")]
+                if matches!(format, OutputFormat::Table | OutputFormat::Json) =>
+            {
+                self.list_all_indexes(name.ends_with('+'), true).await
+            }
+            [name @ ("\\di" | "\\di+"), index] if matches!(format, OutputFormat::Table) => {
+                self.describe_index(index, name.ends_with('+'), true).await
             }
             ["\\e" | "\\watch" | "\\q" | "\\quit", ..] => {
                 bail!("{} requires an interactive SQL shell", args[0])
@@ -1313,10 +1326,12 @@ where
             // Fetch table info for each table
             let mut table_infos = Vec::new();
             for table_name in &tables {
-                let Some(table) = or_warn(
+                let Some(table) = metadata_result(
                     connection.open_table(table_name).execute().await,
-                    &format!("opening table '{table_name}'"),
-                ) else {
+                    Some(&format!("opening table '{table_name}'")),
+                    piped,
+                )?
+                else {
                     table_infos.push(TableInfo {
                         name: table_name.clone(),
                         schema: Arc::new(Schema::empty()),
@@ -1328,21 +1343,24 @@ where
                     continue;
                 };
 
-                let schema = or_warn(
+                let schema = metadata_result(
                     table.schema().await,
-                    &format!("reading schema for table '{table_name}'"),
-                )
+                    Some(&format!("reading schema for table '{table_name}'")),
+                    piped,
+                )?
                 .unwrap_or_else(|| Arc::new(Schema::empty()));
-                let stats = or_warn(
+                let stats = metadata_result(
                     table.stats().await,
-                    &format!("reading stats for table '{table_name}'"),
-                );
+                    Some(&format!("reading stats for table '{table_name}'")),
+                    piped,
+                )?;
                 let row_count = match stats.as_ref() {
                     Some(s) => Some(s.num_rows as u64),
-                    None => or_warn(
+                    None => metadata_result(
                         table.count_rows(None).await,
-                        &format!("counting rows for table '{table_name}'"),
-                    )
+                        Some(&format!("counting rows for table '{table_name}'")),
+                        piped,
+                    )?
                     .map(|n| n as u64),
                 };
 
@@ -1381,7 +1399,7 @@ where
         Ok(())
     }
 
-    async fn describe_table(&mut self, table_name: &str) -> Result<()> {
+    async fn describe_table(&mut self, table_name: &str, piped: bool) -> Result<()> {
         let connection = self
             .connection
             .as_ref()
@@ -1398,15 +1416,15 @@ where
             .await
             .map_err(|e| anyhow!("Failed to get schema: {}", e))?;
 
-        let stats = table.stats().await.ok();
+        let stats = metadata_result(table.stats().await, None, piped)?;
         let row_count = if let Some(s) = stats.as_ref() {
             Some(s.num_rows as u64)
         } else {
-            table.count_rows(None).await.ok().map(|n| n as u64)
+            metadata_result(table.count_rows(None).await, None, piped)?.map(|n| n as u64)
         };
 
         // Get index information
-        let indices = table.list_indices().await.ok();
+        let indices = metadata_result(table.list_indices().await, None, piped)?;
         let mut index_info = Vec::new();
         if let Some(indices) = indices {
             for index in indices {
@@ -1418,7 +1436,9 @@ where
                 };
 
                 // Try to get distance type for vector indices
-                if let Ok(Some(stats)) = table.index_stats(&index.name).await {
+                if let Some(stats) =
+                    metadata_result(table.index_stats(&index.name).await, None, piped)?.flatten()
+                {
                     if let Some(distance_type) = stats.distance_type {
                         info.index_type =
                             format!("{} distance={}", index.index_type, distance_type);
@@ -1446,7 +1466,7 @@ where
         Ok(())
     }
 
-    async fn list_all_indexes(&mut self, detailed: bool) -> Result<()> {
+    async fn list_all_indexes(&mut self, detailed: bool, piped: bool) -> Result<()> {
         let connection = self
             .connection
             .as_ref()
@@ -1462,16 +1482,20 @@ where
             // A failure here drops the table from the listing entirely, so it
             // has to be reported: an incomplete index list is indistinguishable
             // from a table that genuinely has no indexes.
-            let Some(table) = or_warn(
+            let Some(table) = metadata_result(
                 connection.open_table(&table_name).execute().await,
-                &format!("opening table '{table_name}'"),
-            ) else {
+                Some(&format!("opening table '{table_name}'")),
+                piped,
+            )?
+            else {
                 continue;
             };
-            let Some(indices) = or_warn(
+            let Some(indices) = metadata_result(
                 table.list_indices().await,
-                &format!("listing indexes for table '{table_name}'"),
-            ) else {
+                Some(&format!("listing indexes for table '{table_name}'")),
+                piped,
+            )?
+            else {
                 continue;
             };
             let infos: Vec<IndexInfo> = indices
@@ -1494,13 +1518,14 @@ where
                     // `Ok(None)` is an index that legitimately has no stats;
                     // only `Err` is a failed request. Collapsing the two is what
                     // makes a failure read as an index without statistics.
-                    let stats = or_warn(
+                    let stats = metadata_result(
                         table.index_stats(&index.name).await,
-                        &format!(
+                        Some(&format!(
                             "reading stats for index '{}' on table '{}'",
                             index.name, table_name
-                        ),
-                    )
+                        )),
+                        piped,
+                    )?
                     .flatten()
                     .map(|s| IndexStats {
                         num_indexed_rows: s.num_indexed_rows as u64,
@@ -1525,7 +1550,12 @@ where
         Ok(())
     }
 
-    async fn describe_index(&mut self, index_name: &str, detailed: bool) -> Result<()> {
+    async fn describe_index(
+        &mut self,
+        index_name: &str,
+        detailed: bool,
+        piped: bool,
+    ) -> Result<()> {
         let connection = self
             .connection
             .as_ref()
@@ -1537,11 +1567,17 @@ where
                 .open_table(table_name)
                 .execute()
                 .await
-                .map_err(|_| anyhow!("Table \"{}\" not found.", table_name))?;
+                .map_err(|error| {
+                    if piped {
+                        error.into()
+                    } else {
+                        anyhow!("Table \"{}\" not found.", table_name)
+                    }
+                })?;
             let indices = table.list_indices().await?;
             for index in indices {
                 if index.name == idx_name {
-                    Self::print_index_details(&index, table_name, detailed, &table).await;
+                    Self::print_index_details(&index, table_name, detailed, &table, piped).await?;
                     return Ok(());
                 }
             }
@@ -1557,18 +1593,22 @@ where
         let mut found_count = 0u32;
 
         for table_name in &tables {
-            if let Ok(table) = connection.open_table(table_name).execute().await {
-                if let Ok(indices) = table.list_indices().await {
-                    for index in &indices {
-                        if index.name == index_name {
-                            if found_count == 0 {
-                                Self::print_index_details(index, table_name, detailed, &table)
-                                    .await;
-                            }
-                            found_count += 1;
-                        }
-                    }
+            let Some(table) = metadata_result(
+                connection.open_table(table_name).execute().await,
+                None,
+                piped,
+            )?
+            else {
+                continue;
+            };
+            let Some(indices) = metadata_result(table.list_indices().await, None, piped)? else {
+                continue;
+            };
+            for index in indices.iter().filter(|index| index.name == index_name) {
+                if found_count == 0 {
+                    Self::print_index_details(index, table_name, detailed, &table, piped).await?;
                 }
+                found_count += 1;
             }
         }
 
@@ -1589,14 +1629,17 @@ where
         table_name: &str,
         detailed: bool,
         table: &lancedb::Table,
-    ) {
+        piped: bool,
+    ) -> Result<()> {
         println!("Index \"{}\"", index.name);
         println!("  Table: {}", table_name);
         println!("  Type: {}", index.index_type);
         println!("  Columns: {}", index.columns.join(", "));
 
         if detailed {
-            if let Ok(Some(stats)) = table.index_stats(&index.name).await {
+            if let Some(stats) =
+                metadata_result(table.index_stats(&index.name).await, None, piped)?.flatten()
+            {
                 println!("\nStatistics:");
                 println!("  Indexed rows: {}", stats.num_indexed_rows);
                 println!("  Unindexed rows: {}", stats.num_unindexed_rows);
@@ -1605,6 +1648,7 @@ where
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -1759,10 +1803,18 @@ fn split_sql_script(script: &str, piped: bool) -> Result<Vec<&str>> {
                             start = command_end + 1;
                             break;
                         }
-                        Token::Whitespace(
-                            Whitespace::Newline | Whitespace::SingleLineComment { .. },
-                        ) => {
+                        Token::Whitespace(Whitespace::Newline) => {
                             command_end = offset_at(next.span.start)?;
+                            start = command_end;
+                            break;
+                        }
+                        Token::Whitespace(Whitespace::SingleLineComment { .. }) => {
+                            // '--' can be part of a command argument, such as
+                            // a database name. Keep the original line.
+                            let marker = offset_at(next.span.start)?;
+                            command_end = script[marker..]
+                                .find('\n')
+                                .map_or(script.len(), |end| marker + end);
                             start = command_end;
                             break;
                         }
@@ -1772,7 +1824,8 @@ fn split_sql_script(script: &str, piped: bool) -> Result<Vec<&str>> {
                         ),
                     }
                 }
-                commands.push(script[command_start..command_end].trim());
+                let command = script[command_start..command_end].trim();
+                commands.push(command.strip_suffix(';').unwrap_or(command).trim_end());
             }
             Token::SemiColon => {
                 let end = offset_at(token.span.start)?;

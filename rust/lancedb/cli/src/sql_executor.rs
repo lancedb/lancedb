@@ -49,6 +49,7 @@ impl From<Vec<RecordBatch>> for SqlResult {
 pub struct SdkSqlExecutor {
     connection: Option<lancedb::Connection>,
     server_url: String,
+    http_server_url: Option<String>,
     database: String,
     authentication: crate::server_config::Authentication,
     tls: crate::server_config::TlsOptions,
@@ -60,6 +61,7 @@ impl SdkSqlExecutor {
         let mut executor =
             Self::new_with_authentication(String::new(), conn.authentication.clone())
                 .with_tls(conn.tls.clone());
+        executor.http_server_url = Some(conn.http_server_url.clone());
         executor.azure_storage_account_name = conn.azure_storage_account_name.clone();
         executor
     }
@@ -71,6 +73,7 @@ impl SdkSqlExecutor {
         Self {
             connection: None,
             server_url,
+            http_server_url: None,
             database: "test".into(),
             authentication,
             tls: Default::default(),
@@ -125,13 +128,23 @@ impl SqlQueryExecutor for SdkSqlExecutor {
     }
 
     async fn connect(&mut self, server_url: &str) -> Result<()> {
-        use crate::server_config::{parse_grpc_endpoint, Authentication, DEFAULT_SQL_PORT};
+        use crate::server_config::{
+            parse_endpoint, parse_grpc_endpoint, Authentication, DEFAULT_HTTP_PORT,
+            DEFAULT_SQL_PORT,
+        };
         self.connection = None;
         self.server_url = server_url.to_owned();
         let endpoint = parse_grpc_endpoint(server_url, DEFAULT_SQL_PORT)?.url();
         let mut builder = lancedb::connect(&format!("db://{}", self.database))
             .region("self-hosted")
             .sql_host_override(&endpoint);
+        if let Some(http_server_url) = &self.http_server_url {
+            // With an explicit HTTP endpoint, the SDK does not derive a
+            // hostname from database names that contain slashes. SQL still
+            // dials the explicit Flight endpoint and makes no HTTP requests.
+            let http_endpoint = parse_endpoint(http_server_url, DEFAULT_HTTP_PORT)?.url();
+            builder = builder.host_override(&http_endpoint);
+        }
         builder = match &self.authentication {
             Authentication::ApiKey(key) => builder.api_key(key),
             _ => builder.api_key(""),

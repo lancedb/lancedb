@@ -241,6 +241,8 @@ stops execution with a nonzero exit code.
 
 Scripts can include metacommands such as `\c DATABASE`, `\dt`, and `\dj` on
 separate lines. Commands such as `\e` and `\watch` require an interactive shell.
+In a script, `\c` takes a literal database name, including any slashes.
+Use `table`, `json`, or `ndjson` for a piped `\d TABLE` description.
 
 ### Choose an output format
 
