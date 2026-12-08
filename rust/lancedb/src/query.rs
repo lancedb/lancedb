@@ -5374,6 +5374,198 @@ mod tests {
             dict_col.get_array_memory_size()
         );
 
+        // Regression tests for Gate 2 R4 compaction edge cases:
+        // 1. Shared `ListView<Binary>` spans (2,048 rows referencing the SAME
+        //    1 MiB payload must NOT expand to 2 GiB / OffsetOverflowError).
+        // 2. Nested `ListView<FixedSizeList<Float32, 0>>` single-row slice must
+        //    retain length 1 without hitting Arrow's zero-width `take` bug.
+        // 3. 64-bit `Dictionary<UInt64, Null>` with key `1u64 << 32` into
+        //    `NullArray::new((1usize << 32) + 1)` must compact without u32 narrowing panic.
+        #[derive(Debug)]
+        struct EdgeCompactionReranker;
+
+        #[async_trait::async_trait]
+        impl Reranker for EdgeCompactionReranker {
+            async fn rerank_hybrid(
+                &self,
+                query: &str,
+                vector_results: RecordBatch,
+                fts_results: RecordBatch,
+            ) -> Result<RecordBatch> {
+                use arrow_array::{
+                    ArrayRef, BinaryArray, DictionaryArray, ListViewArray, NullArray,
+                };
+                use arrow_buffer::ScalarBuffer;
+
+                let base = RRFReranker::default()
+                    .rerank_hybrid(query, vector_results, fts_results)
+                    .await?;
+                let n = base.num_rows();
+
+                // 1. Shared ListView<Binary>: every row shares index 0 (16 KiB),
+                //    while index 1 holds an unreferenced 16 KiB payload.
+                let bin_field = Arc::new(ArrowField::new("item", DataType::Binary, false));
+                let shared_payload = vec![0xABu8; 16 * 1024];
+                let unused_payload = vec![0xCDu8; 16 * 1024];
+                let bin_child: ArrayRef = Arc::new(BinaryArray::from_iter_values([
+                    shared_payload.as_slice(),
+                    unused_payload.as_slice(),
+                ]));
+                let shared_lv: ArrayRef = Arc::new(
+                    ListViewArray::try_new(
+                        bin_field.clone(),
+                        ScalarBuffer::from(vec![0i32; n]),
+                        ScalarBuffer::from(vec![1i32; n]),
+                        bin_child,
+                        None,
+                    )
+                    .expect("valid shared ListView<Binary>"),
+                );
+
+                // 2. Nested ListView<FixedSizeList<Float32, 0>>: each row holds
+                //    one valid empty vector.
+                let fsl0_item = Arc::new(ArrowField::new("item", DataType::Float32, true));
+                let fsl0_type = DataType::FixedSizeList(fsl0_item.clone(), 0);
+                let fsl0_child: ArrayRef = Arc::new(
+                    FixedSizeListArray::try_new_with_length(
+                        fsl0_item,
+                        0,
+                        Arc::new(Float32Array::from(Vec::<f32>::new())),
+                        None,
+                        n,
+                    )
+                    .expect("valid child zero-width FixedSizeList"),
+                );
+                let lv_fsl0_field = Arc::new(ArrowField::new("item", fsl0_type, false));
+                let lv_fsl0: ArrayRef = Arc::new(
+                    ListViewArray::try_new(
+                        lv_fsl0_field.clone(),
+                        ScalarBuffer::from_iter(0..n as i32),
+                        ScalarBuffer::from(vec![1i32; n]),
+                        fsl0_child,
+                        None,
+                    )
+                    .expect("valid ListView<FixedSizeList<Float32, 0>>"),
+                );
+
+                // 3. 64-bit Dictionary<UInt64, Null> with key `1u64 << 32` (on 64-bit platforms).
+                let big_key = if usize::BITS >= 64 { 1u64 << 32 } else { 1u64 };
+                let big_nulls: ArrayRef = Arc::new(NullArray::new((big_key as usize) + 1));
+                let big_dict: ArrayRef = Arc::new(
+                    DictionaryArray::try_new(UInt64Array::from(vec![big_key; n]), big_nulls)
+                        .expect("valid 64-bit Dictionary<UInt64, Null>"),
+                );
+
+                let batch = base.try_with_column(
+                    ArrowField::new("shared_lv_bin", DataType::ListView(bin_field), false),
+                    shared_lv,
+                )?;
+                let batch = batch.try_with_column(
+                    ArrowField::new("nested_lv_fsl0", DataType::ListView(lv_fsl0_field), false),
+                    lv_fsl0,
+                )?;
+                Ok(batch.try_with_column(
+                    ArrowField::new(
+                        "big_u64_dict",
+                        DataType::Dictionary(Box::new(DataType::UInt64), Box::new(DataType::Null)),
+                        false,
+                    ),
+                    big_dict,
+                )?)
+            }
+        }
+
+        // Single-row deep page exercises all three edge cases end-to-end.
+        let edge_one = wide_table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(query_vec.as_slice())
+            .unwrap()
+            .rerank(Arc::new(EdgeCompactionReranker))
+            .limit(1)
+            .offset(120)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let edge_one_batch = concat_batches(&edge_one[0].schema(), &edge_one).unwrap();
+        assert_eq!(edge_one_batch.num_rows(), 1);
+        let shared_lv_one = edge_one_batch["shared_lv_bin"]
+            .as_any()
+            .downcast_ref::<arrow_array::ListViewArray>()
+            .unwrap();
+        assert_eq!(shared_lv_one.values().len(), 1);
+        let nested_lv_one = edge_one_batch["nested_lv_fsl0"]
+            .as_any()
+            .downcast_ref::<arrow_array::ListViewArray>()
+            .unwrap();
+        assert_eq!(nested_lv_one.len(), 1);
+        assert_eq!(nested_lv_one.value(0).len(), 1);
+        let big_dict_one = edge_one_batch["big_u64_dict"]
+            .as_any()
+            .downcast_ref::<arrow_array::DictionaryArray<arrow_array::types::UInt64Type>>()
+            .unwrap();
+        assert_eq!(big_dict_one.values().len(), 1);
+        assert_eq!(big_dict_one.keys().value(0), 0);
+
+        // Multi-row shared ListView<Binary> page preserves span sharing (values.len() == 1).
+        let edge_many = wide_table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(query_vec.as_slice())
+            .unwrap()
+            .rerank(Arc::new(EdgeCompactionReranker))
+            .limit(64)
+            .offset(60)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let edge_many_batch = concat_batches(&edge_many[0].schema(), &edge_many).unwrap();
+        assert_eq!(edge_many_batch.num_rows(), 64);
+        let shared_lv_many = edge_many_batch["shared_lv_bin"]
+            .as_any()
+            .downcast_ref::<arrow_array::ListViewArray>()
+            .unwrap();
+        assert_eq!(
+            shared_lv_many.values().len(),
+            1,
+            "64 rows sharing one ListView<Binary> element must preserve span sharing"
+        );
+        assert!(
+            shared_lv_many.values().get_array_memory_size() < 24 * 1024,
+            "shared 16 KiB child must not be duplicated per row (got {} B)",
+            shared_lv_many.values().get_array_memory_size()
+        );
+
+        // Direct 2,048-row × 1 MiB shared ListView<Binary> compaction must not
+        // overflow i32 Binary offsets (would be 2 GiB if expanded per row).
+        {
+            use arrow_array::{ArrayRef, BinaryArray, ListViewArray};
+            use arrow_buffer::ScalarBuffer;
+
+            let one_mib = vec![0x55u8; 1024 * 1024];
+            let bin_child: ArrayRef = Arc::new(BinaryArray::from_iter_values([one_mib.as_slice()]));
+            let bin_field = Arc::new(ArrowField::new("item", DataType::Binary, false));
+            let shared_2048 = ListViewArray::try_new(
+                bin_field,
+                ScalarBuffer::from(vec![0i32; 2048]),
+                ScalarBuffer::from(vec![1i32; 2048]),
+                bin_child,
+                None,
+            )
+            .unwrap();
+            let compacted =
+                crate::dataloader::permutation::sort::compact_array_sliced(&shared_2048).unwrap();
+            let compacted_lv = compacted.as_any().downcast_ref::<ListViewArray>().unwrap();
+            assert_eq!(compacted_lv.len(), 2048);
+            assert_eq!(compacted_lv.values().len(), 1);
+        }
+
         // Documented growing-window caveat: across DIFFERENT candidate windows
         // (window 1 vs window 2), RRF scores can shift when a row enters both legs
         // at rank 2 (vec=[1,2], fts=[3,2]).

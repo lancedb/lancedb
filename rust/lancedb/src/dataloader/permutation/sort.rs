@@ -42,8 +42,9 @@ use arrow_array::types::{
 };
 use arrow_array::{
     Array, ArrayRef, DictionaryArray, FixedSizeListArray, GenericByteViewArray, GenericListArray,
-    GenericListViewArray, Int8Array, Int16Array, Int32Array, Int64Array, MapArray, OffsetSizeTrait,
-    RecordBatch, StructArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array, new_null_array,
+    GenericListViewArray, Int8Array, Int16Array, Int32Array, Int64Array, MapArray, NullArray,
+    OffsetSizeTrait, RecordBatch, StructArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    new_empty_array, new_null_array,
 };
 use arrow_buffer::{
     ArrowNativeType, BooleanBufferBuilder, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer,
@@ -1067,6 +1068,88 @@ fn compact_byte_view_array<T: ByteViewType>(array: &GenericByteViewArray<T>) -> 
     ))
 }
 
+fn gather_nulls(array: &dyn Array, indices: &[usize]) -> Option<NullBuffer> {
+    if array.null_count() == 0 {
+        return None;
+    }
+    let mut builder = BooleanBufferBuilder::new(indices.len());
+    for &idx in indices {
+        builder.append(array.is_valid(idx));
+    }
+    compact_null_buffer(Some(&NullBuffer::new(builder.finish())))
+}
+
+fn concat_run_nulls(
+    array: &dyn Array,
+    runs: &[(usize, usize)],
+    total_len: usize,
+) -> Option<NullBuffer> {
+    if array.null_count() == 0 {
+        return None;
+    }
+    let mut builder = BooleanBufferBuilder::new(total_len);
+    for &(start, end) in runs {
+        for idx in start..end {
+            builder.append(array.is_valid(idx));
+        }
+    }
+    compact_null_buffer(Some(&NullBuffer::new(builder.finish())))
+}
+
+/// Gathers `indices` (full 64-bit `usize` width) from `values` and compacts the
+/// result, bypassing Arrow `take` bugs on zero-width `FixedSizeList` and
+/// avoiding unnecessary work on `Null` / zero-field `Struct`.
+fn gather_array_by_indices(values: &dyn Array, indices: &[usize]) -> Result<ArrayRef> {
+    if indices.is_empty() {
+        return Ok(new_empty_array(values.data_type()));
+    }
+    match values.data_type() {
+        DataType::Null => Ok(Arc::new(NullArray::new(indices.len()))),
+        DataType::Struct(fields) => {
+            let s = values.as_struct();
+            let children = s
+                .columns()
+                .iter()
+                .map(|c| gather_array_by_indices(c.as_ref(), indices))
+                .collect::<Result<Vec<_>>>()?;
+            let nulls = gather_nulls(values, indices);
+            Ok(Arc::new(StructArray::try_new_with_length(
+                fields.clone(),
+                children,
+                nulls,
+                indices.len(),
+            )?))
+        }
+        DataType::FixedSizeList(field, size) => {
+            let fsl = values.as_fixed_size_list();
+            let step = *size as usize;
+            let compacted_values = if step == 0 {
+                new_empty_array(field.data_type())
+            } else {
+                let mut child_indices = Vec::with_capacity(indices.len() * step);
+                for &idx in indices {
+                    let base = (fsl.offset() + idx) * step;
+                    child_indices.extend(base..base + step);
+                }
+                gather_array_by_indices(fsl.values().as_ref(), &child_indices)?
+            };
+            let nulls = gather_nulls(values, indices);
+            Ok(Arc::new(FixedSizeListArray::try_new_with_length(
+                field.clone(),
+                *size,
+                compacted_values,
+                nulls,
+                indices.len(),
+            )?))
+        }
+        _ => {
+            let take_indices = UInt64Array::from_iter_values(indices.iter().map(|&idx| idx as u64));
+            let taken = arrow_select::take::take(values, &take_indices, None)?;
+            compact_array_sliced(taken.as_ref())
+        }
+    }
+}
+
 fn compact_dictionary_typed<K: ArrowDictionaryKeyType>(
     dict: &DictionaryArray<K>,
 ) -> Result<ArrayRef> {
@@ -1074,12 +1157,12 @@ fn compact_dictionary_typed<K: ArrowDictionaryKeyType>(
     let len = keys.len();
     let nulls = compact_null_buffer(keys.nulls());
 
-    // Preserve ascending old dictionary index order so ordered dictionaries
-    // retain their relative category order after compaction.
-    let mut used_old_indices: Vec<u32> = Vec::new();
+    // Preserve ascending old dictionary index order at full `usize` width so
+    // ordered dictionaries keep category order and 64-bit keys never narrow.
+    let mut used_old_indices: Vec<usize> = Vec::new();
     for i in 0..len {
         if !keys.is_null(i) {
-            used_old_indices.push(keys.value(i).as_usize() as u32);
+            used_old_indices.push(keys.value(i).as_usize());
         }
     }
     used_old_indices.sort_unstable();
@@ -1088,7 +1171,7 @@ fn compact_dictionary_typed<K: ArrowDictionaryKeyType>(
     let remap: HashMap<usize, usize> = used_old_indices
         .iter()
         .enumerate()
-        .map(|(new_idx, &old_idx)| (old_idx as usize, new_idx))
+        .map(|(new_idx, &old_idx)| (old_idx, new_idx))
         .collect();
 
     let mut new_keys: Vec<K::Native> = Vec::with_capacity(len);
@@ -1107,13 +1190,106 @@ fn compact_dictionary_typed<K: ArrowDictionaryKeyType>(
 
     new_keys.shrink_to_fit();
     let new_keys_arr = arrow_array::PrimitiveArray::<K>::new(ScalarBuffer::from(new_keys), nulls);
-    let take_indices = UInt32Array::from(used_old_indices);
-    let taken_values = arrow_select::take::take(dict.values().as_ref(), &take_indices, None)?;
-    let compacted_values = compact_array_sliced(taken_values.as_ref())?;
+    let compacted_values = gather_array_by_indices(dict.values().as_ref(), &used_old_indices)?;
     Ok(Arc::new(DictionaryArray::<K>::try_new(
         new_keys_arr,
         compacted_values,
     )?))
+}
+
+fn compact_dictionary_runs<K: ArrowDictionaryKeyType>(
+    dict: &DictionaryArray<K>,
+    runs: &[(usize, usize)],
+) -> Result<ArrayRef> {
+    let key_slices: Vec<arrow_array::PrimitiveArray<K>> = runs
+        .iter()
+        .map(|&(s, e)| dict.keys().slice(s, e - s))
+        .collect();
+    let key_refs: Vec<&dyn Array> = key_slices.iter().map(|a| a as &dyn Array).collect();
+    let concat_keys = arrow_select::concat::concat(&key_refs)?;
+    let concat_prim = concat_keys
+        .as_any()
+        .downcast_ref::<arrow_array::PrimitiveArray<K>>()
+        .ok_or_else(|| Error::Runtime {
+            message: "Dictionary key concatenation produced unexpected array type".to_string(),
+        })?
+        .clone();
+    let combined = DictionaryArray::<K>::try_new(concat_prim, dict.values().clone())?;
+    compact_dictionary_typed(&combined)
+}
+
+/// Extracts and compacts a sorted list of disjoint `[start, end)` runs from
+/// `values` without duplicating shared spans or invoking Arrow `take` on
+/// zero-width / zero-field / `Null` arrays.
+fn compact_array_runs(values: &dyn Array, runs: &[(usize, usize)]) -> Result<ArrayRef> {
+    if runs.is_empty() {
+        return Ok(new_empty_array(values.data_type()));
+    }
+    if runs.len() == 1 {
+        let (start, end) = runs[0];
+        return compact_array_sliced(values.slice(start, end - start).as_ref());
+    }
+    let total_len: usize = runs.iter().map(|&(s, e)| e - s).sum();
+    match values.data_type() {
+        DataType::Null => Ok(Arc::new(NullArray::new(total_len))),
+        DataType::Struct(fields) => {
+            let s = values.as_struct();
+            let children = s
+                .columns()
+                .iter()
+                .map(|c| compact_array_runs(c.as_ref(), runs))
+                .collect::<Result<Vec<_>>>()?;
+            let nulls = concat_run_nulls(values, runs, total_len);
+            Ok(Arc::new(StructArray::try_new_with_length(
+                fields.clone(),
+                children,
+                nulls,
+                total_len,
+            )?))
+        }
+        DataType::FixedSizeList(field, size) => {
+            let fsl = values.as_fixed_size_list();
+            let step = *size as usize;
+            let compacted_values = if step == 0 {
+                new_empty_array(field.data_type())
+            } else {
+                let child_runs: Vec<(usize, usize)> = runs
+                    .iter()
+                    .map(|&(s, e)| ((fsl.offset() + s) * step, (fsl.offset() + e) * step))
+                    .collect();
+                compact_array_runs(fsl.values().as_ref(), &child_runs)?
+            };
+            let nulls = concat_run_nulls(values, runs, total_len);
+            Ok(Arc::new(FixedSizeListArray::try_new_with_length(
+                field.clone(),
+                *size,
+                compacted_values,
+                nulls,
+                total_len,
+            )?))
+        }
+        DataType::Dictionary(key_type, _) => match key_type.as_ref() {
+            DataType::Int8 => compact_dictionary_runs(values.as_dictionary::<Int8Type>(), runs),
+            DataType::Int16 => compact_dictionary_runs(values.as_dictionary::<Int16Type>(), runs),
+            DataType::Int32 => compact_dictionary_runs(values.as_dictionary::<Int32Type>(), runs),
+            DataType::Int64 => compact_dictionary_runs(values.as_dictionary::<Int64Type>(), runs),
+            DataType::UInt8 => compact_dictionary_runs(values.as_dictionary::<UInt8Type>(), runs),
+            DataType::UInt16 => compact_dictionary_runs(values.as_dictionary::<UInt16Type>(), runs),
+            DataType::UInt32 => compact_dictionary_runs(values.as_dictionary::<UInt32Type>(), runs),
+            DataType::UInt64 => compact_dictionary_runs(values.as_dictionary::<UInt64Type>(), runs),
+            other => Err(Error::Runtime {
+                message: format!("Unsupported dictionary key type: {other:?}"),
+            }),
+        },
+        _ => {
+            let slices: Vec<ArrayRef> = runs
+                .iter()
+                .map(|&(s, e)| compact_array_sliced(values.slice(s, e - s).as_ref()))
+                .collect::<Result<Vec<_>>>()?;
+            let refs: Vec<&dyn Array> = slices.iter().map(|a| a.as_ref()).collect();
+            Ok(arrow_select::concat::concat(&refs)?)
+        }
+    }
 }
 
 fn compact_list_array<O: OffsetSizeTrait>(array: &GenericListArray<O>) -> Result<ArrayRef> {
@@ -1150,33 +1326,59 @@ fn compact_list_view_array<O: OffsetSizeTrait>(
     let sizes = array.value_sizes();
     let nulls = compact_null_buffer(array.nulls());
 
+    // Merge referenced `[off, off + size)` intervals into sorted disjoint runs
+    // so shared ListView spans are preserved instead of expanded per row.
+    let mut intervals: Vec<(usize, usize)> = Vec::new();
+    for i in 0..len {
+        if nulls.as_ref().is_some_and(|n| n.is_null(i)) {
+            continue;
+        }
+        let size = sizes[i].as_usize();
+        if size > 0 {
+            let off = offsets[i].as_usize();
+            intervals.push((off, off + size));
+        }
+    }
+    intervals.sort_unstable();
+    let mut runs: Vec<(usize, usize)> = Vec::with_capacity(intervals.len());
+    for (start, end) in intervals {
+        if let Some(last) = runs.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            runs.push((start, end));
+        }
+    }
+
+    let mut run_out_starts: Vec<usize> = Vec::with_capacity(runs.len());
+    let mut cursor = 0usize;
+    for &(start, end) in &runs {
+        run_out_starts.push(cursor);
+        cursor += end - start;
+    }
+
+    let zero = O::from_usize(0).unwrap();
     let mut new_offsets = Vec::<O>::with_capacity(len);
     let mut new_sizes = Vec::<O>::with_capacity(len);
-    let mut take_indices = Vec::<u64>::new();
-    let mut next_off = 0usize;
-
     for i in 0..len {
-        let next_off_o = O::from_usize(next_off).ok_or_else(|| Error::Runtime {
-            message: format!("ListView offset overflow during compaction: {next_off}"),
-        })?;
-        if nulls.as_ref().is_some_and(|n| n.is_null(i)) {
-            new_offsets.push(next_off_o);
-            new_sizes.push(O::from_usize(0).unwrap());
+        if nulls.as_ref().is_some_and(|n| n.is_null(i)) || sizes[i].as_usize() == 0 {
+            new_offsets.push(zero);
+            new_sizes.push(zero);
             continue;
         }
         let off = offsets[i].as_usize();
-        let size = sizes[i].as_usize();
-        new_offsets.push(next_off_o);
+        let run_idx = runs.partition_point(|&(s, _)| s <= off) - 1;
+        let mapped_off = run_out_starts[run_idx] + (off - runs[run_idx].0);
+        new_offsets.push(O::from_usize(mapped_off).ok_or_else(|| Error::Runtime {
+            message: format!("ListView offset overflow during compaction: {mapped_off}"),
+        })?);
         new_sizes.push(sizes[i]);
-        take_indices.extend((off..off + size).map(|j| j as u64));
-        next_off += size;
     }
 
     new_offsets.shrink_to_fit();
     new_sizes.shrink_to_fit();
-    let idx_arr = UInt64Array::from(take_indices);
-    let taken_values = arrow_select::take::take(array.values().as_ref(), &idx_arr, None)?;
-    let compacted_values = compact_array_sliced(taken_values.as_ref())?;
+    let compacted_values = compact_array_runs(array.values().as_ref(), &runs)?;
     let field = match array.data_type() {
         DataType::ListView(f) | DataType::LargeListView(f) => f.clone(),
         _ => unreachable!(),
@@ -1192,9 +1394,10 @@ fn compact_list_view_array<O: OffsetSizeTrait>(
 
 /// Recursively compacts a sliced Arrow array so its backing buffers hold only
 /// the data referenced by the slice (including `Utf8View`, `BinaryView`,
-/// `Dictionary`, and nested containers).
+/// `Dictionary`, `ListView`, and nested containers).
 pub fn compact_array_sliced(array: &dyn Array) -> Result<ArrayRef> {
     match array.data_type() {
+        DataType::Null => Ok(Arc::new(NullArray::new(array.len()))),
         DataType::Utf8View => Ok(compact_byte_view_array(
             array.as_byte_view::<StringViewType>(),
         )),
