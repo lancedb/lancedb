@@ -90,6 +90,12 @@ pub struct LanceDBClient<S: SqlQueryExecutor> {
     /// recurse, and one-shot commands like `\c`/`\e`/`\q`.
     last_command: Option<String>,
     profile_name: String,
+    /// How long a server may take to send its first reply.
+    connect_timeout: Duration,
+    /// The REST URL, for error messages.
+    rest_url: String,
+    /// Whether the REST server has answered since the last connect.
+    rest_checked: bool,
 }
 
 #[derive(Clone)]
@@ -270,6 +276,39 @@ async fn connect_sql_endpoint<S: SqlQueryExecutor + ?Sized>(
     executor.set_database(database.to_string());
     let err = executor.connect(&url).await.err();
     Ok((url, err))
+}
+
+/// A server accepted the connection but sent no reply within the connect timeout.
+#[derive(Debug)]
+pub(crate) struct NoReply {
+    pub timeout: Duration,
+}
+
+impl std::fmt::Display for NoReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the server accepted the connection but sent no reply within {}s; \
+             pass --connect-timeout <SECONDS> or set connect_timeout in the profile to wait longer",
+            self.timeout.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for NoReply {}
+
+/// Wait up to `timeout` for the REST server's reply to a one-row table
+/// listing. Any reply, including an error status, shows the server is alive;
+/// the error is returned for the caller to report. Only silence is a timeout.
+async fn check_rest_reply(
+    connection: &lancedb::Connection,
+    timeout: Duration,
+) -> Result<std::result::Result<(), lancedb::Error>> {
+    let mut listing = connection.list_tables(&[], ListingOptions::default().page_limit(1));
+    match tokio::time::timeout(timeout, listing.next_page()).await {
+        Ok(result) => Ok(result.map(|_| ())),
+        Err(_) => Err(NoReply { timeout }.into()),
+    }
 }
 
 fn connection_failure_message(endpoint: &str, protocol: &str, error: &anyhow::Error) -> String {
@@ -720,6 +759,11 @@ where
             last_query: None,
             last_command: None,
             profile_name,
+            connect_timeout: Duration::from_secs(
+                crate::server_config::DEFAULT_CONNECT_TIMEOUT_SECS,
+            ),
+            rest_url: String::new(),
+            rest_checked: false,
         })
     }
 
@@ -772,19 +816,24 @@ where
         if let Some(error) = &sql_err {
             let message = connection_failure_message(&flight_server, "sql", error);
             // With SQL down, verify that the CLI can still serve metadata commands.
-            connection
-                .list_tables(&[], ListingOptions::default().page_limit(1))
-                .next_page()
+            check_rest_reply(&connection, conn.connect_timeout)
                 .await
+                .and_then(|reply| reply.map_err(Into::into))
                 .map_err(|error| {
                     anyhow!(
                         "{message}\n{}",
-                        connection_failure_message(&lancedb_uri, "http", &error.into())
+                        connection_failure_message(&lancedb_uri, "http", &error)
                     )
                 })?;
+            self.rest_checked = true;
             eprintln!("{message}\nlancedb: SQL queries will not work, but metadata commands are available");
         }
 
+        if sql_err.is_none() {
+            self.rest_checked = false;
+        }
+        self.rest_url = lancedb_uri;
+        self.connect_timeout = conn.connect_timeout;
         self.connection = Some(Arc::new(connection));
         self.sql_connected = sql_err.is_none();
         self.connection_info = Some(conn.clone());
@@ -815,8 +864,31 @@ where
         Ok(all_tables)
     }
 
+    /// The REST connection, after the server has answered once within the
+    /// connect timeout. Later requests use the SDK's own timeouts, so a slow
+    /// metadata command is not cut short.
+    async fn rest_connection(&mut self) -> Result<Arc<lancedb::Connection>> {
+        let connection = self
+            .connection
+            .clone()
+            .ok_or_else(|| anyhow!("Not connected to LanceDB"))?;
+        if !self.rest_checked {
+            // An error reply still shows the server is alive; the command
+            // itself reports it.
+            if let Err(error) = check_rest_reply(&connection, self.connect_timeout).await {
+                return Err(anyhow!(
+                    "{}",
+                    connection_failure_message(&self.rest_url, "http", &error)
+                ));
+            }
+            self.rest_checked = true;
+        }
+        Ok(connection)
+    }
+
     async fn update_completions(&mut self) {
-        if let Some(connection) = &self.connection {
+        if let Ok(connection) = self.rest_connection().await {
+            let connection = connection.as_ref();
             if let Ok(table_names) = Self::table_names(connection).await {
                 if let Some(helper) = self.editor.helper_mut() {
                     helper.update_table_names(table_names.clone());
@@ -1250,10 +1322,8 @@ where
     }
 
     async fn list_tables(&mut self, detailed: bool) -> Result<()> {
-        let connection = self
-            .connection
-            .as_ref()
-            .ok_or_else(|| anyhow!("Not connected to LanceDB"))?;
+        let connection = self.rest_connection().await?;
+        let connection = connection.as_ref();
 
         let tables = Self::table_names(connection).await?;
 
@@ -1326,10 +1396,8 @@ where
     }
 
     async fn describe_table(&mut self, table_name: &str) -> Result<()> {
-        let connection = self
-            .connection
-            .as_ref()
-            .ok_or_else(|| anyhow!("Not connected to LanceDB"))?;
+        let connection = self.rest_connection().await?;
+        let connection = connection.as_ref();
 
         let table = connection
             .open_table(table_name)
@@ -1391,10 +1459,8 @@ where
     }
 
     async fn list_all_indexes(&mut self, detailed: bool) -> Result<()> {
-        let connection = self
-            .connection
-            .as_ref()
-            .ok_or_else(|| anyhow!("Not connected to LanceDB"))?;
+        let connection = self.rest_connection().await?;
+        let connection = connection.as_ref();
 
         let tables = Self::table_names(connection).await?;
 
@@ -1470,10 +1536,8 @@ where
     }
 
     async fn describe_index(&mut self, index_name: &str, detailed: bool) -> Result<()> {
-        let connection = self
-            .connection
-            .as_ref()
-            .ok_or_else(|| anyhow!("Not connected to LanceDB"))?;
+        let connection = self.rest_connection().await?;
+        let connection = connection.as_ref();
 
         // Support qualified table.index_name syntax
         if let Some((table_name, idx_name)) = index_name.split_once('.') {

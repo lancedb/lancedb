@@ -5855,3 +5855,73 @@ async fn sql_rejects_timeouts_that_cannot_be_encoded_by_grpc() {
         Err(Error::InvalidInput { .. })
     ));
 }
+
+/// A listener that accepts connections and never answers used to pass the
+/// SQL connection check, then stall the first query for the full read timeout.
+#[tokio::test]
+async fn check_sql_connection_requires_a_reply_from_the_server() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent = listener.local_addr().unwrap();
+    let accept = tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            held.push(socket);
+        }
+    });
+    let config = ClientConfig {
+        timeout_config: crate::remote::client::TimeoutConfig {
+            connect_timeout: Some(Duration::from_millis(500)),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let connect = |address: std::net::SocketAddr| {
+        crate::connect("db://analytics")
+            .region("self-hosted")
+            .api_key("test-key")
+            .host_override("http://127.0.0.1:1")
+            .sql_host_override(&format!("grpc://{address}"))
+            .client_config(config.clone())
+            .execute()
+    };
+
+    let started = Instant::now();
+    let error = connect(silent)
+        .await
+        .unwrap()
+        .check_sql_connection()
+        .await
+        .unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(error.to_string().contains("sent no reply"), "{error}");
+    accept.abort();
+
+    // A live server passes even though it does not implement ListActions.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let incoming = futures::stream::try_unfold(listener, |listener| async {
+        let (socket, _) = listener.accept().await?;
+        Ok::<_, std::io::Error>(Some((socket, listener)))
+    });
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(FlightServiceServer::new(TestSqlService::default()))
+            .serve_with_incoming_shutdown(incoming, async {
+                let _ = shutdown_rx.await;
+            }),
+    );
+    connect(address)
+        .await
+        .unwrap()
+        .check_sql_connection()
+        .await
+        .unwrap();
+    shutdown_tx.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
