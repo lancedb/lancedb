@@ -978,8 +978,6 @@ mod tests {
         )
     }
 
-    /// ENT-5031: `--sql-server-url` alone used to send REST calls to
-    /// localhost:10024, so one command could reach two servers.
     #[test]
     fn sql_url_alone_sends_rest_calls_to_the_same_host() {
         let config = Config::default();
