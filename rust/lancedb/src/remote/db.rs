@@ -1837,10 +1837,7 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
 
         for table in tables {
             // Another caller may have dropped a listed table since the listing was read.
-            match self.drop_table(&table, namespace_path).await {
-                Ok(()) | Err(Error::TableNotFound { .. }) => {}
-                Err(err) => return Err(err),
-            }
+            self.drop_table_if_exists(&table, namespace_path).await?;
         }
 
         Ok(())
