@@ -287,11 +287,6 @@ async fn run_sql_cli(args: &[&str], script: Option<&str>) -> (std::process::Outp
     run_sql_cli_with_options(args, script, true, None).await
 }
 
-/// Like `run_sql_cli`, with `stdin` piped to the CLI's standard input.
-async fn run_sql_cli_with_stdin(args: &[&str], stdin: &str) -> (std::process::Output, Vec<String>) {
-    run_sql_cli_with_input(args, None, true, None, Some(stdin)).await
-}
-
 async fn run_sql_cli_with_options(
     args: &[&str],
     script: Option<&str>,
@@ -416,83 +411,134 @@ async fn run_sql_file(script: &str) -> (std::process::Output, Vec<String>) {
     .await
 }
 
-/// With standard input that is not a terminal, the CLI runs that input as a
-/// script instead of opening the interactive shell. Empty input runs nothing.
+/// Without a terminal, the CLI runs standard input as a script instead of
+/// opening the interactive shell; `-f` runs a file the same way.
 #[tokio::test]
-async fn no_subcommand_without_a_terminal_does_not_open_the_shell() {
-    for args in [vec![], vec!["sql"]] {
-        let (output, queries) = run_sql_cli(&args, None).await;
-        assert!(
-            output.status.success(),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(!stdout.contains("LanceDB CLI v"), "{stdout}");
-        assert!(queries.is_empty());
+async fn sql_input_without_a_terminal_runs_as_a_script() {
+    struct Case {
+        name: &'static str,
+        args: &'static [&'static str],
+        file: Option<&'static str>,
+        stdin: &'static str,
+        submitted: &'static [&'static str],
+        succeeds: bool,
     }
-}
-
-#[tokio::test]
-async fn piped_sql_runs_without_the_shell_including_a_final_statement_without_a_semicolon() {
-    for (args, input, expected) in [
-        (vec![], "SELECT 42\n", vec!["SELECT 42"]),
-        (vec!["sql"], "SELECT 42", vec!["SELECT 42"]),
-        (
-            vec![],
-            "SELECT 1;\nSELECT 42\n",
-            vec!["SELECT 1", "SELECT 42"],
-        ),
-        (vec!["-f", "-"], "SELECT 42\n", vec!["SELECT 42"]),
-        (vec!["sql", "--file", "-"], "SELECT 42;", vec!["SELECT 42"]),
-    ] {
-        let mut args = args;
+    let cases = [
+        Case {
+            name: "empty input runs nothing",
+            args: &[],
+            file: None,
+            stdin: "",
+            submitted: &[],
+            succeeds: true,
+        },
+        Case {
+            name: "empty input with sql",
+            args: &["sql"],
+            file: None,
+            stdin: "",
+            submitted: &[],
+            succeeds: true,
+        },
+        Case {
+            name: "final statement without ;",
+            args: &[],
+            file: None,
+            stdin: "SELECT 42\n",
+            submitted: &["SELECT 42"],
+            succeeds: true,
+        },
+        Case {
+            name: "no trailing newline",
+            args: &["sql"],
+            file: None,
+            stdin: "SELECT 42",
+            submitted: &["SELECT 42"],
+            succeeds: true,
+        },
+        Case {
+            name: "several statements",
+            args: &[],
+            file: None,
+            stdin: "SELECT 1;\nSELECT 42\n",
+            submitted: &["SELECT 1", "SELECT 42"],
+            succeeds: true,
+        },
+        Case {
+            name: "-f -",
+            args: &["-f", "-"],
+            file: None,
+            stdin: "SELECT 42\n",
+            submitted: &["SELECT 42"],
+            succeeds: true,
+        },
+        Case {
+            name: "--file -",
+            args: &["sql", "--file", "-"],
+            file: None,
+            stdin: "SELECT 42;",
+            submitted: &["SELECT 42"],
+            succeeds: true,
+        },
+        Case {
+            name: "backslash command then SQL, piped",
+            args: &[],
+            file: None,
+            stdin: "\\dt\nSELECT 42\n",
+            submitted: &["SELECT 42"],
+            succeeds: true,
+        },
+        Case {
+            name: "backslash command then SQL, from a file",
+            args: &["-f", "script.sql"],
+            file: Some("\\dt\nSELECT 42\n"),
+            stdin: "",
+            submitted: &["SELECT 42"],
+            succeeds: true,
+        },
+        Case {
+            name: "input that cannot be tokenized submits nothing",
+            args: &[],
+            file: None,
+            stdin: "SELECT 'unterminated\n",
+            submitted: &[],
+            succeeds: false,
+        },
+    ];
+    for Case {
+        name: case,
+        args,
+        file,
+        stdin,
+        submitted: expected,
+        succeeds,
+    } in cases
+    {
+        let mut args = args.to_vec();
         args.extend(["--format", "json"]);
-        let (output, queries) = run_sql_cli_with_stdin(&args, input).await;
+        let (output, queries) = run_sql_cli_with_input(&args, file, true, None, Some(stdin)).await;
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success(),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(queries, expected, "{args:?}");
-        assert!(!stdout.contains("LanceDB CLI v"), "{stdout}");
-        // --format applies to piped input: each statement prints a JSON array.
-        let rows: serde_json::Value =
-            serde_json::from_str(stdout.trim().lines().last().unwrap()).unwrap();
-        assert_eq!(rows, serde_json::json!([{"answer": ANSWER}]), "{stdout}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), succeeds, "{case}: {stderr}");
+        assert_eq!(queries, expected, "{case}");
+        assert!(!stdout.contains("LanceDB CLI v"), "{case}: {stdout}");
+        if args.contains(&"script.sql") || stdin.contains("\\dt") {
+            assert!(
+                stdout.contains("Did not find any relations."),
+                "{case}: {stdout}"
+            );
+        }
+        if !expected.is_empty() {
+            // --format applies: the last statement prints a JSON array.
+            let rows: serde_json::Value =
+                serde_json::from_str(stdout.trim().lines().last().unwrap()).unwrap();
+            assert_eq!(
+                rows,
+                serde_json::json!([{"answer": ANSWER}]),
+                "{case}: {stdout}"
+            );
+        }
     }
-}
-
-/// A backslash command on its own line ends there, so the SQL after it still
-/// runs, from piped input and from `-f` alike.
-#[tokio::test]
-async fn backslash_commands_and_sql_mix_in_piped_input_and_files() {
-    let script = "\\dt\nSELECT 42\n";
-    let (output, queries) = run_sql_cli_with_stdin(&[], script).await;
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(queries, ["SELECT 42"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("Did not find any relations."), "{stdout}");
-
-    let (output, queries) = run_sql_cli(&["-f", "script.sql"], Some(script)).await;
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(queries, ["SELECT 42"]);
-}
-
-#[tokio::test]
-async fn piped_sql_that_cannot_be_tokenized_submits_nothing_and_fails() {
-    let (output, queries) = run_sql_cli_with_stdin(&[], "SELECT 'unterminated\n").await;
-    assert!(!output.status.success());
-    assert!(queries.is_empty(), "{queries:?}");
 }
 
 #[tokio::test]
