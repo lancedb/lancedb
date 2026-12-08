@@ -252,6 +252,90 @@ pub struct ResolvedConnection {
     pub azure_storage_account_name: Option<String>,
     pub tls: TlsOptions,
     pub profile_name: String,
+    /// Where `sql_server_url` came from, for error messages.
+    pub sql_server_url_source: UrlSource,
+    /// Where `http_server_url` came from, for error messages.
+    pub http_server_url_source: UrlSource,
+    /// The saved profile's REST URL, when `--sql-server-url` pointed at
+    /// another host and the REST URL was taken from that host instead.
+    pub replaced_profile_http_url: Option<String>,
+}
+
+/// Where a resolved server URL came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UrlSource {
+    /// Its own command-line flag.
+    Flag,
+    /// The selected profile, or the built-in `local` profile.
+    Profile,
+    /// The REST URL, taken from the Flight SQL URL's host because no REST URL
+    /// was given that matches it.
+    DerivedFromSqlUrl,
+    /// The built-in localhost default.
+    Default,
+}
+
+impl ResolvedConnection {
+    /// A notice for stderr when a REST URL saved in the profile was replaced
+    /// because `--sql-server-url` points at another host.
+    pub fn replaced_url_notice(&self) -> Option<String> {
+        let saved = self.replaced_profile_http_url.as_ref()?;
+        Some(format!(
+            "lancedb: using REST URL {} (the --sql-server-url host) instead of {saved} from profile '{}'; \
+             pass --http-server-url to choose",
+            self.http_server_url, self.profile_name
+        ))
+    }
+
+    /// A line telling the user which setting produced the URL for `protocol`
+    /// (`"sql"` or `"http"`) and how to change it.
+    pub fn url_source_hint(&self, protocol: &str) -> String {
+        let (flag, key, source) = match protocol {
+            "sql" => (
+                "--sql-server-url",
+                "sql_server_url",
+                self.sql_server_url_source,
+            ),
+            _ => (
+                "--http-server-url",
+                "http_server_url",
+                self.http_server_url_source,
+            ),
+        };
+        let profile = &self.profile_name;
+        match source {
+            UrlSource::Flag => format!("lancedb: this URL was set by {flag}"),
+            UrlSource::Profile => format!(
+                "lancedb: this URL comes from {key} in profile '{profile}'; pass {flag} to override it"
+            ),
+            UrlSource::DerivedFromSqlUrl => format!(
+                "lancedb: this URL uses the host from the Flight SQL URL and port {DEFAULT_HTTP_PORT}; \
+                 pass {flag} to use a different one"
+            ),
+            UrlSource::Default => {
+                format!("lancedb: this is the default URL; pass {flag} to use a different one")
+            }
+        }
+    }
+}
+
+/// The REST URL implied by a Flight SQL URL: the same host, the matching
+/// plaintext or TLS scheme, and the default REST port. A scheme is written
+/// only if the SQL URL had one, so `host:port` stays `host:port`.
+fn http_url_from_sql_url(sql_url: &str) -> Option<String> {
+    let endpoint = parse_grpc_endpoint(sql_url, DEFAULT_SQL_PORT).ok()?;
+    let host_port = crate::format_host_port(&endpoint.host, DEFAULT_HTTP_PORT);
+    Some(if sql_url.contains("://") {
+        format!("{}://{host_port}", endpoint.scheme)
+    } else {
+        host_port
+    })
+}
+
+fn url_host(url: &str, default_port: u16) -> Option<String> {
+    parse_grpc_endpoint(url, default_port)
+        .ok()
+        .map(|endpoint| endpoint.host.to_ascii_lowercase())
 }
 
 /// Common connection arguments that can be embedded in command structs.
@@ -364,17 +448,49 @@ impl ConnectionArgs {
         let profile = config.get_profile(self.profile.as_deref());
         let authentication = self.resolve_authentication(&profile, &profile_name)?;
 
-        let sql_server_url = self
-            .sql_server_url
-            .clone()
-            .or(profile.sql_server_url)
-            .unwrap_or_else(|| "localhost:10025".to_string());
+        // The built-in `local` profile is not a saved one, so its URLs count as defaults.
+        let from_profile = if config.profiles.contains_key(&profile_name) {
+            UrlSource::Profile
+        } else {
+            UrlSource::Default
+        };
+        let (sql_server_url, sql_server_url_source) =
+            match (&self.sql_server_url, &profile.sql_server_url) {
+                (Some(url), _) => (url.clone(), UrlSource::Flag),
+                (None, Some(url)) => (url.clone(), from_profile),
+                (None, None) => ("localhost:10025".to_string(), UrlSource::Default),
+            };
 
-        let http_server_url = self
-            .http_server_url
-            .clone()
-            .or(profile.http_server_url)
-            .unwrap_or_else(|| "localhost:10024".to_string());
+        // The REST URL must reach the same server as the Flight SQL URL. A REST
+        // URL from the profile is kept only if no SQL flag points elsewhere;
+        // otherwise, and when none is set, use the SQL URL's host.
+        let mut replaced_profile_http_url = None;
+        let derived_http_url = || {
+            http_url_from_sql_url(&sql_server_url).map(|url| (url, UrlSource::DerivedFromSqlUrl))
+        };
+        let (http_server_url, http_server_url_source) =
+            match (&self.http_server_url, profile.http_server_url) {
+                (Some(url), _) => (url.clone(), UrlSource::Flag),
+                (None, Some(url))
+                    if sql_server_url_source != UrlSource::Flag
+                        || url_host(&url, DEFAULT_HTTP_PORT)
+                            == url_host(&sql_server_url, DEFAULT_SQL_PORT) =>
+                {
+                    (url, from_profile)
+                }
+                (None, Some(url)) => match derived_http_url() {
+                    Some(derived) => {
+                        if from_profile == UrlSource::Profile {
+                            replaced_profile_http_url = Some(url);
+                        }
+                        derived
+                    }
+                    None => (url, from_profile),
+                },
+                (None, None) if sql_server_url_source != UrlSource::Default => derived_http_url()
+                    .unwrap_or(("localhost:10024".to_string(), UrlSource::Default)),
+                (None, None) => ("localhost:10024".to_string(), UrlSource::Default),
+            };
 
         let database = self
             .database
@@ -416,6 +532,9 @@ impl ConnectionArgs {
             azure_storage_account_name,
             tls,
             profile_name,
+            sql_server_url_source,
+            http_server_url_source,
+            replaced_profile_http_url,
         })
     }
 
@@ -844,6 +963,216 @@ mod tests {
         assert!(error
             .to_string()
             .contains("Flight SQL endpoint cannot be empty"));
+    }
+
+    fn resolve_urls(
+        args: &ConnectionArgs,
+        config: &Config,
+    ) -> (String, UrlSource, String, UrlSource) {
+        let conn = args.resolve_with_config(config, None).unwrap();
+        (
+            conn.sql_server_url,
+            conn.sql_server_url_source,
+            conn.http_server_url,
+            conn.http_server_url_source,
+        )
+    }
+
+    /// ENT-5031: `--sql-server-url` alone used to send REST calls to
+    /// localhost:10024, so one command could reach two servers.
+    #[test]
+    fn sql_url_alone_sends_rest_calls_to_the_same_host() {
+        let config = Config::default();
+        for (sql, http) in [
+            ("127.0.0.1:18091", "127.0.0.1:10024"),
+            ("db.example.com", "db.example.com:10024"),
+            ("grpc://db.example.com:18091", "http://db.example.com:10024"),
+            (
+                "grpcs://db.example.com:18091",
+                "https://db.example.com:10024",
+            ),
+            (
+                "https://db.example.com:18091",
+                "https://db.example.com:10024",
+            ),
+            ("[fd00::1]:18091", "[fd00::1]:10024"),
+        ] {
+            let args = ConnectionArgs {
+                sql_server_url: Some(sql.into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                resolve_urls(&args, &config),
+                (
+                    sql.to_string(),
+                    UrlSource::Flag,
+                    http.to_string(),
+                    UrlSource::DerivedFromSqlUrl
+                ),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn sql_url_flag_on_the_same_host_keeps_the_profile_rest_url() {
+        let mut config = Config::default();
+        config.set_profile(
+            "dev",
+            Profile {
+                sql_server_url: Some("db.example.com:18091".into()),
+                http_server_url: Some("http://db.example.com:18090".into()),
+                ..Default::default()
+            },
+        );
+        config.set_default_profile("dev");
+        let args = ConnectionArgs {
+            sql_server_url: Some("DB.example.com:28091".into()),
+            ..Default::default()
+        };
+        let (_, _, http, source) = resolve_urls(&args, &config);
+        assert_eq!(http, "http://db.example.com:18090");
+        assert_eq!(source, UrlSource::Profile);
+
+        // The built-in local profile points at localhost, so a SQL flag for
+        // localhost keeps localhost:10024 as before.
+        let args = ConnectionArgs {
+            sql_server_url: Some("localhost:18091".into()),
+            ..Default::default()
+        };
+        let (_, _, http, source) = resolve_urls(&args, &Config::default());
+        assert_eq!(http, "localhost:10024");
+        assert_eq!(source, UrlSource::Default);
+    }
+
+    #[test]
+    fn sql_url_flag_for_another_host_replaces_the_profile_rest_url() {
+        let mut config = Config::default();
+        config.set_profile(
+            "cloud",
+            Profile {
+                sql_server_url: Some("grpcs://sql.example.com".into()),
+                http_server_url: Some("https://api.example.com".into()),
+                ..Default::default()
+            },
+        );
+        config.set_default_profile("cloud");
+
+        // The profile's own pair is kept, even though the hosts differ.
+        let (_, sql_source, http, http_source) = resolve_urls(&ConnectionArgs::default(), &config);
+        assert_eq!(http, "https://api.example.com");
+        assert_eq!(
+            (sql_source, http_source),
+            (UrlSource::Profile, UrlSource::Profile)
+        );
+
+        let args = ConnectionArgs {
+            sql_server_url: Some("other.example.com:18091".into()),
+            ..Default::default()
+        };
+        let (_, _, http, source) = resolve_urls(&args, &config);
+        assert_eq!(http, "other.example.com:10024");
+        assert_eq!(source, UrlSource::DerivedFromSqlUrl);
+    }
+
+    #[test]
+    fn replacing_a_saved_rest_url_is_reported() {
+        let mut config = Config::default();
+        config.set_profile(
+            "cloud",
+            Profile {
+                sql_server_url: Some("grpcs://sql.example.com".into()),
+                http_server_url: Some("https://api.example.com".into()),
+                ..Default::default()
+            },
+        );
+        config.set_default_profile("cloud");
+        let args = ConnectionArgs {
+            sql_server_url: Some("other.example.com:18091".into()),
+            ..Default::default()
+        };
+        let conn = args.resolve_with_config(&config, None).unwrap();
+        assert_eq!(
+            conn.replaced_profile_http_url.as_deref(),
+            Some("https://api.example.com")
+        );
+        let notice = conn.replaced_url_notice().unwrap();
+        assert!(notice.contains("other.example.com:10024"), "{notice}");
+        assert!(notice.contains("https://api.example.com"), "{notice}");
+        assert!(notice.contains("profile 'cloud'"), "{notice}");
+        assert!(notice.contains("--http-server-url"), "{notice}");
+
+        // Filling in a missing REST URL, or replacing the built-in local
+        // profile's localhost default, is not reported.
+        for (args, config) in [
+            (args.clone(), Config::default()),
+            (ConnectionArgs::default(), config),
+        ] {
+            let conn = args.resolve_with_config(&config, None).unwrap();
+            assert!(conn.replaced_url_notice().is_none());
+        }
+    }
+
+    #[test]
+    fn profile_without_rest_url_uses_the_sql_host() {
+        let mut config = Config::default();
+        config.set_profile(
+            "sqlonly",
+            Profile {
+                sql_server_url: Some("grpcs://sql.example.com:443".into()),
+                ..Default::default()
+            },
+        );
+        config.set_default_profile("sqlonly");
+        let (_, _, http, source) = resolve_urls(&ConnectionArgs::default(), &config);
+        assert_eq!(http, "https://sql.example.com:10024");
+        assert_eq!(source, UrlSource::DerivedFromSqlUrl);
+    }
+
+    #[test]
+    fn explicit_urls_are_kept_even_on_different_hosts() {
+        let args = ConnectionArgs {
+            sql_server_url: Some("sql.example.com:18091".into()),
+            http_server_url: Some("api.example.com:18090".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_urls(&args, &Config::default()),
+            (
+                "sql.example.com:18091".to_string(),
+                UrlSource::Flag,
+                "api.example.com:18090".to_string(),
+                UrlSource::Flag
+            )
+        );
+    }
+
+    /// Only the REST URL set still means metadata-only: no SQL URL is invented.
+    #[test]
+    fn http_url_alone_does_not_invent_a_sql_url() {
+        let args = ConnectionArgs {
+            http_server_url: Some("api.example.com:18090".into()),
+            ..Default::default()
+        };
+        assert!(args
+            .resolve_sql_with_config(&Config::default())
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn url_source_hint_names_the_flag() {
+        let args = ConnectionArgs {
+            sql_server_url: Some("127.0.0.1:18091".into()),
+            ..Default::default()
+        };
+        let conn = args.resolve_with_config(&Config::default(), None).unwrap();
+        assert!(conn
+            .url_source_hint("sql")
+            .contains("set by --sql-server-url"));
+        let hint = conn.url_source_hint("http");
+        assert!(hint.contains("--http-server-url"), "{hint}");
+        assert!(hint.contains("host from the Flight SQL URL"), "{hint}");
     }
 
     #[test]
