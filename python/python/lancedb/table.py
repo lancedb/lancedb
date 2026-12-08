@@ -795,6 +795,7 @@ def _into_pyarrow_reader(
                 table if table is not None else pa.Table.from_pylist(data)
             ).to_reader()
     elif _check_for_pandas(data) and isinstance(data, pd.DataFrame):
+        data = _serialize_json_values(data, schema)
         table = _rows_to_arrow(data, schema)
         if table is None:
             table = pa.Table.from_pandas(data, preserve_index=False)
@@ -1399,12 +1400,18 @@ def _serialize_json_value(value: Any, plan: _JsonSerializationPlan) -> Any:
 
 
 def _serialize_json_values(data: Any, target_schema: Optional[pa.Schema]) -> Any:
-    if target_schema is None or not isinstance(data, list):
+    if target_schema is None:
+        return data
+    is_frame = _check_for_pandas(data) and isinstance(data, pd.DataFrame)
+    if not (isinstance(data, list) or is_frame):
         return data
 
     plans = _json_serialization_plans(target_schema)
     if not plans:
         return data
+
+    if is_frame:
+        return _serialize_json_frame(data, plans)
 
     serialized_rows = []
     for row in data:
@@ -1422,6 +1429,28 @@ def _serialize_json_values(data: Any, target_schema: Optional[pa.Schema]) -> Any
                 serialized_row[field_name] = value
         serialized_rows.append(serialized_row if serialized_row is not None else row)
     return serialized_rows
+
+
+def _serialize_json_frame(
+    frame: "pd.DataFrame", plans: Dict[str, _JsonSerializationPlan]
+) -> "pd.DataFrame":
+    """Serialize dict and list values in the JSON columns of a DataFrame.
+
+    Arrow would otherwise infer a struct or list type for a column of Python
+    objects, which cannot be written to a JSON column.
+    """
+    serialized = None
+    for field_name, plan in plans.items():
+        if field_name not in frame.columns or frame[field_name].dtype != object:
+            continue
+        column = frame[field_name]
+        values = [_serialize_json_value(value, plan) for value in column]
+        if all(new is old for new, old in zip(values, column)):
+            continue
+        if serialized is None:
+            serialized = frame.copy(deep=False)
+        serialized[field_name] = pd.Series(values, index=frame.index, dtype=object)
+    return serialized if serialized is not None else frame
 
 
 def _align_field_types(
