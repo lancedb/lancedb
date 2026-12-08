@@ -101,7 +101,7 @@ fn invalid_config_diagnostics_do_not_print_credentials() {
     }
 }
 
-/// ENT-5108: piped SQL that cannot run must fail, not print usage and exit 0.
+/// Piped SQL that cannot run fails rather than printing usage and exiting 0.
 #[test]
 fn piped_sql_without_an_endpoint_fails() {
     use std::io::Write;

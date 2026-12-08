@@ -1662,9 +1662,9 @@ impl Dialect for ScriptDialect {
 ///
 /// A backslash command (`\dt`, `\d table`) that starts where a statement could
 /// start ends at the end of its line or at a `;` on that line, as in the
-/// interactive shell and in psql scripts. Without this, `\dt` and the SQL on
-/// the next line became one command, and the metacommand silently took the
-/// SQL as its arguments.
+/// interactive shell and in psql scripts. Otherwise `\dt` and the SQL on the
+/// next line would be one command, and the metacommand would take the SQL as
+/// its arguments.
 fn split_sql_script(script: &str) -> Result<Vec<&str>> {
     let tokens = Tokenizer::new(&ScriptDialect::default(), script)
         .tokenize_with_location()
@@ -1783,8 +1783,6 @@ mod tests {
         split_sql_script, MAX_DISPLAYED_JOB_ROWS,
     };
 
-    /// ENT-5108: piped input runs as a script, so a backslash command followed
-    /// by SQL on the next line must stay two commands, as it is in the shell.
     #[test]
     fn script_backslash_commands_end_at_their_line_or_semicolon() {
         for (script, expected) in [

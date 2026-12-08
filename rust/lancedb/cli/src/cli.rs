@@ -74,8 +74,8 @@ enum SqlInput {
 
 impl SqlInput {
     /// Piped input runs as a script rather than in the shell. The shell runs a
-    /// statement only when it sees `;`, so a final statement without one was
-    /// silently dropped and the command still exited 0.
+    /// statement only when it sees `;`, so it would drop a final statement
+    /// without one and still exit 0.
     fn select(args: &SqlArgs, stdin_is_terminal: bool) -> Self {
         match (&args.command_string, args.file.as_deref()) {
             (Some(sql), _) => Self::Command(sql.clone()),

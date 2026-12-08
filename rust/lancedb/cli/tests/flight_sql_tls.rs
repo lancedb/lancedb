@@ -433,8 +433,6 @@ async fn no_subcommand_without_a_terminal_does_not_open_the_shell() {
     }
 }
 
-/// ENT-5108: piped SQL used to land in the interactive shell, which dropped a
-/// final statement without `;` and still exited 0.
 #[tokio::test]
 async fn piped_sql_runs_without_the_shell_including_a_final_statement_without_a_semicolon() {
     for (args, input, expected) in [
