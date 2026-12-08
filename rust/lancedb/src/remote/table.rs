@@ -26,7 +26,7 @@ use crate::blob::BlobFile;
 #[cfg(test)]
 use crate::data::scannable::RecordBatchReaderScannable;
 use crate::data::scannable::{PeekedScannable, Scannable, estimate_write_partitions};
-use crate::error::{HttpErrorSource, RemoteErrorMetadata};
+use crate::error::{HttpErrorSource, RemoteErrorMetadata, TableNotFoundHint};
 use crate::expr::expr_to_sql_string;
 use crate::index::IndexStatistics;
 use crate::index::scalar::{FtsQuery, Operator};
@@ -629,6 +629,75 @@ fn normalize_branch(branch: Option<String>) -> Option<String> {
     branch
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty() && value != "main")
+}
+
+fn extract_404_diagnostic(body: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
+        for key in ["error", "message"] {
+            if let Some(msg) = value.get(key).and_then(|v| v.as_str()) {
+                let trimmed = msg.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+    }
+    body.trim().to_string()
+}
+
+fn is_route_not_found(request_error: &Error, diagnostic: &str) -> bool {
+    if request_error
+        .remote_error_metadata()
+        .and_then(|metadata| metadata.error_code.as_deref())
+        == Some("route_not_found")
+    {
+        return true;
+    }
+    if request_error
+        .http_error_details()
+        .is_some_and(|details| details.error_code == "route_not_found")
+    {
+        return true;
+    }
+    diagnostic.to_ascii_lowercase().contains("route not found")
+}
+
+fn is_explicit_table_not_found(request_error: &Error) -> Option<bool> {
+    if let Some(code) = request_error
+        .remote_error_metadata()
+        .and_then(|metadata| metadata.error_code.as_deref())
+    {
+        return match code {
+            "table_not_found" => Some(true),
+            "not_found" => request_error
+                .http_error_details()
+                .map(|details| details.resource_kind == "table"),
+            _ => Some(false),
+        };
+    }
+    request_error.http_error_details().map(|details| {
+        details.error_code == "table_not_found"
+            || (details.error_code == "not_found" && details.resource_kind == "table")
+    })
+}
+
+fn is_non_table_not_found_message(diagnostic: &str) -> bool {
+    let lower = diagnostic.to_ascii_lowercase();
+    if lower.contains("ref not found")
+        || lower.contains("version not found")
+        || lower.contains("tag not found")
+        || lower.contains("branch not found")
+        || lower.contains("table id: tag ")
+    {
+        return true;
+    }
+    let mentions_missing = lower.contains("does not exist") || lower.contains("not found");
+    if !mentions_missing {
+        return false;
+    }
+    let mentions_ref =
+        lower.contains("tag ") || lower.contains("branch ") || lower.contains("version ");
+    mentions_ref && !lower.starts_with("table ")
 }
 
 pub struct RemoteTags<'a, S: HttpSend = Sender> {
@@ -1467,21 +1536,72 @@ impl<S: HttpSend> RemoteTable<S> {
         response: reqwest::Response,
         request_id: &str,
     ) -> Result<reqwest::Response> {
+        Self::handle_not_found_with_fallback(table_name, response, request_id, None).await
+    }
+
+    async fn handle_branch_not_found(
+        table_name: &str,
+        branch: &str,
+        response: reqwest::Response,
+        request_id: &str,
+    ) -> Result<reqwest::Response> {
+        let label = format!("{table_name} (branch: {branch})");
+        let fallback = format!("branch '{branch}' does not exist");
+        Self::handle_not_found_with_fallback(&label, response, request_id, Some(&fallback)).await
+    }
+
+    async fn handle_not_found_with_fallback(
+        table_label: &str,
+        response: reqwest::Response,
+        request_id: &str,
+        empty_body_fallback: Option<&str>,
+    ) -> Result<reqwest::Response> {
         let status = response.status();
-        if status == StatusCode::NOT_FOUND {
-            let metadata = RemoteErrorMetadata::from_headers(response.headers());
-            let body = response.text().await.ok().unwrap_or_default();
-            let request_error = Error::Http {
-                source: Box::new(HttpErrorSource::new(body.clone(), Some(&body), metadata)),
-                request_id: request_id.into(),
-                status_code: Some(status),
-            };
-            return Err(Error::TableNotFound {
-                name: table_name.to_string(),
-                source: Box::new(request_error),
+        if status != StatusCode::NOT_FOUND {
+            return Ok(response);
+        }
+        let metadata = RemoteErrorMetadata::from_headers(response.headers());
+        let raw_body = response.text().await.ok().unwrap_or_default();
+        let effective_body = if raw_body.trim().is_empty() {
+            empty_body_fallback.unwrap_or(&raw_body)
+        } else {
+            raw_body.as_str()
+        };
+        let diagnostic = extract_404_diagnostic(effective_body);
+        let probe_error = Error::Http {
+            source: Box::new(HttpErrorSource::new(
+                effective_body.to_string(),
+                Some(effective_body),
+                metadata.clone(),
+            )),
+            request_id: request_id.into(),
+            status_code: Some(status),
+        };
+        if is_route_not_found(&probe_error, &diagnostic) {
+            return Err(Error::NotSupported {
+                message: format!("server does not support this operation: {diagnostic}"),
             });
         }
-        Ok(response)
+        let non_table_404 = match is_explicit_table_not_found(&probe_error) {
+            Some(true) => false,
+            Some(false) => true,
+            None => is_non_table_not_found_message(&diagnostic),
+        };
+        if non_table_404 {
+            return Err(Error::Http {
+                source: Box::new(HttpErrorSource::new(
+                    format!("{status}: {effective_body}"),
+                    Some(effective_body),
+                    metadata,
+                )),
+                request_id: request_id.into(),
+                status_code: Some(status),
+            });
+        }
+        Err(Error::TableNotFound {
+            name: table_label.to_string(),
+            source: Box::new(probe_error),
+        })
     }
 
     /// Check if a status code should trigger schema cache invalidation
@@ -1505,8 +1625,12 @@ impl<S: HttpSend> RemoteTable<S> {
         let status = response.status();
         let not_found_result = Self::handle_table_not_found(&self.name, response, request_id).await;
 
-        // Check if we should invalidate cache for 404 errors
-        if not_found_result.is_err() && Self::should_invalidate_cache_for_status(status) {
+        // Check if we should invalidate cache for 404 errors (skip unsupported-route 404s)
+        if matches!(
+            &not_found_result,
+            Err(Error::TableNotFound { .. } | Error::Http { .. })
+        ) && Self::should_invalidate_cache_for_status(status)
+        {
             self.invalidate_schema_cache();
         }
 
@@ -3579,21 +3703,15 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             StatusCode::NOT_FOUND => {
                 // 404 covers both a missing table and a missing source ref; name
                 // the source coordinate so the error isn't misattributed to the table.
-                let body = response.text().await.unwrap_or_default();
                 let source_desc = match (&from_branch, from_version) {
                     (Some(b), Some(v)) => format!(" (source: branch '{b}' version {v})"),
                     (Some(b), None) => format!(" (source: branch '{b}')"),
                     (None, Some(v)) => format!(" (source: version {v})"),
                     (None, None) => String::new(),
                 };
-                return Err(Error::TableNotFound {
-                    name: format!("{}{}", self.name, source_desc),
-                    source: Box::new(Error::Http {
-                        source: body.into(),
-                        request_id,
-                        status_code: Some(StatusCode::NOT_FOUND),
-                    }),
-                });
+                let label = format!("{}{}", self.name, source_desc);
+                Self::handle_table_not_found(&label, response, &request_id).await?;
+                unreachable!("handle_table_not_found always returns Err for 404")
             }
             _ => {}
         }
@@ -3614,7 +3732,10 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         if !branches.contains_key(&branch) {
             return Err(Error::TableNotFound {
                 name: format!("{} (branch: {})", self.name, branch),
-                source: format!("branch '{}' does not exist", branch).into(),
+                source: Box::new(TableNotFoundHint::new(
+                    format!("; branch '{branch}' does not exist"),
+                    format!("branch '{branch}' does not exist").into(),
+                )),
             });
         }
 
@@ -3663,12 +3784,8 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         // Deletion is not idempotent: preserve conflicts and partial failures
         // instead of replaying a request that may already have removed the ref.
         let (request_id, response) = self.send(request, false).await?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Err(Error::TableNotFound {
-                name: format!("{} (branch: {})", self.name, name),
-                source: format!("branch '{}' does not exist", name).into(),
-            });
-        }
+        let response =
+            Self::handle_branch_not_found(&self.name, name, response, &request_id).await?;
         self.check_table_response(&request_id, response).await?;
         Ok(())
     }
@@ -3684,12 +3801,8 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             .post(&format!("/v1/table/{}/branches/diff/", self.identifier))
             .json(&serde_json::json!({ "from_branch": from_branch }));
         let (request_id, response) = self.send_unfenced(request, true).await?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Err(Error::TableNotFound {
-                name: format!("{} (branch: {})", self.name, from_branch),
-                source: format!("branch '{}' does not exist", from_branch).into(),
-            });
-        }
+        let response =
+            Self::handle_branch_not_found(&self.name, from_branch, response, &request_id).await?;
         let response = self.check_table_response(&request_id, response).await?;
         let body = response.text().await.err_to_http(request_id.clone())?;
         serde_json::from_str(&body).map_err(|err| Error::Http {
@@ -3727,13 +3840,9 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             }));
         // No retry. HTTP 409 is CherryPickStatus::Failed with a body, not a transport error.
         let (request_id, response) = self.send_unfenced(request, false).await?;
+        let response =
+            Self::handle_branch_not_found(&self.name, from_branch, response, &request_id).await?;
         let status = response.status();
-        if status == StatusCode::NOT_FOUND {
-            return Err(Error::TableNotFound {
-                name: format!("{} (branch: {})", self.name, from_branch),
-                source: format!("branch '{}' does not exist", from_branch).into(),
-            });
-        }
         // 200 and 409 both carry CherryPickResult.
         if status != StatusCode::OK && status != StatusCode::CONFLICT {
             let body = response.text().await.unwrap_or_default();
@@ -21796,5 +21905,166 @@ mod tests {
                 .unwrap()
         });
         assert_eq!(table.stats().await.unwrap().num_deleted_rows, None);
+    }
+
+    #[tokio::test]
+    async fn test_non_table_404_not_mapped_to_table_not_found() {
+        let table = Table::new_with_handler("my_table", |request| {
+            match request.url().path() {
+            "/v1/table/my_table/tags/version/" => http::Response::builder()
+                .status(404)
+                .body(r#"{"code":4,"error":"Not found: tag nope does not exist"}"#)
+                .unwrap(),
+            "/v1/table/my_table/tags/delete/" => http::Response::builder()
+                .status(404)
+                .body(r#"{"code":4,"error":"Table not found: table id: tag nope does not exist"}"#)
+                .unwrap(),
+            "/v1/table/my_table/tags/create/" => http::Response::builder()
+                .status(404)
+                .body(r#"{"code":4,"error":"Version not found error: version main:99 does not exist"}"#)
+                .unwrap(),
+            "/v1/table/my_table/tags/update/" => http::Response::builder()
+                .status(404)
+                .header("x-lancedb-error-code", "reference_not_found")
+                .body(r#"{"error":"tag nope does not exist"}"#)
+                .unwrap(),
+            "/v1/table/my_table/stats/" => http::Response::builder()
+                .status(404)
+                .body(r#"{"code":0,"error":"Route not found: POST /v1/table/my_table/stats/"}"#)
+                .unwrap(),
+            "/v1/table/my_table/branches/delete/"
+            | "/v1/table/my_table/branches/diff/"
+            | "/v1/table/my_table/branches/cherry_pick/" => http::Response::builder()
+                .status(404)
+                .body(r#"{"code":4,"error":"Not found: Branch b1 does not exist"}"#)
+                .unwrap(),
+            "/v1/table/my_table/describe/" => {
+                let body = request_body_json(&request);
+                if body["version"] == 999 {
+                    http::Response::builder()
+                        .status(404)
+                        .body(r#"{"code":4,"error":"Version not found error: version main:999 does not exist"}"#)
+                        .unwrap()
+                } else {
+                    http::Response::builder()
+                        .status(200)
+                        .body(r#"{"version":1,"schema":{"fields":[]}}"#)
+                        .unwrap()
+                }
+            }
+            path => panic!("unexpected path: {path}"),
+        }
+        });
+
+        let tags = table.tags().await.unwrap();
+        let err = tags.get_version("nope").await.unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                Error::Http {
+                    status_code: Some(StatusCode::NOT_FOUND),
+                    ..
+                }
+            ),
+            "expected Http 404, got {err:?}"
+        );
+        assert!(err.to_string().contains("tag nope does not exist"), "{err}");
+
+        let err = table.checkout_tag("nope").await.unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                Error::Http {
+                    status_code: Some(StatusCode::NOT_FOUND),
+                    ..
+                }
+            ),
+            "expected Http 404, got {err:?}"
+        );
+
+        let err = table.checkout(999).await.unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                Error::Http {
+                    status_code: Some(StatusCode::NOT_FOUND),
+                    ..
+                }
+            ),
+            "expected Http 404, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("version main:999 does not exist"),
+            "{err}"
+        );
+
+        let mut tags = table.tags().await.unwrap();
+        let err = tags.delete("nope").await.unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                Error::Http {
+                    status_code: Some(StatusCode::NOT_FOUND),
+                    ..
+                }
+            ),
+            "expected Http 404, got {err:?}"
+        );
+
+        let err = tags.create("v9", 99).await.unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                Error::Http {
+                    status_code: Some(StatusCode::NOT_FOUND),
+                    ..
+                }
+            ),
+            "expected Http 404, got {err:?}"
+        );
+
+        let err = tags.update("nope", 1).await.unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                Error::Http {
+                    status_code: Some(StatusCode::NOT_FOUND),
+                    ..
+                }
+            ),
+            "expected Http 404, got {err:?}"
+        );
+        assert_eq!(
+            err.remote_error_metadata()
+                .and_then(|m| m.error_code.as_deref()),
+            Some("reference_not_found")
+        );
+
+        let err = table.stats().await.unwrap_err();
+        assert!(
+            matches!(&err, Error::NotSupported { message } if message.contains("Route not found")),
+            "expected NotSupported, got {err:?}"
+        );
+
+        for err in [
+            table.delete_branch("b1").await.unwrap_err(),
+            table.diff_branch("b1").await.unwrap_err(),
+            table.cherry_pick("b1", false).await.unwrap_err(),
+        ] {
+            assert!(
+                matches!(
+                    &err,
+                    Error::Http {
+                        status_code: Some(StatusCode::NOT_FOUND),
+                        ..
+                    }
+                ),
+                "expected Http 404, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("Branch b1 does not exist"),
+                "{err}"
+            );
+        }
     }
 }

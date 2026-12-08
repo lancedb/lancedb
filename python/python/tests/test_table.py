@@ -6480,6 +6480,11 @@ def test_compact_cleanup(tmp_db: DBConnection):
     with pytest.raises(Exception, match="Version 3 no longer exists"):
         table.checkout(3)
 
+    from lancedb.exceptions import ReferenceNotFoundError
+
+    with pytest.raises(ReferenceNotFoundError, match="tag nope does not exist"):
+        table.checkout("nope")
+
 
 @pytest.mark.parametrize(
     "write",

@@ -57,7 +57,9 @@ from .types import BlobMode
 from lancedb.arrow import AsyncRecordBatchReader
 from lancedb.sql import QueryParameters, to_parameter_batch
 from lancedb.background_loop import LOOP, embedding_executor
+from lancedb.exceptions import ReferenceNotFoundError
 from lancedb.prewarm import PrewarmDataPlan, PrewarmDataResult
+from lancedb.remote.errors import HttpError
 from lancedb.job import AsyncJob, Job, _typed_job
 from lancedb.compaction import CompactionResult
 from lancedb.cleanup import CleanupPlan, CleanupResult, _validate_min_age_seconds
@@ -10850,12 +10852,16 @@ class AsyncTable:
             else:
                 await self._inner.checkout(version)
         except RuntimeError as e:
-            if "not found" in str(e):
-                raise ValueError(
-                    f"Version {version} no longer exists. Was it cleaned up?"
-                )
-            else:
+            if isinstance(e, (ValueError, HttpError)):
                 raise
+            if "not found" in str(e).lower():
+                if isinstance(version, str):
+                    raise ReferenceNotFoundError(str(e)) from e
+                if isinstance(version, int) and not isinstance(version, bool):
+                    raise ValueError(
+                        f"Version {version} no longer exists. Was it cleaned up?"
+                    ) from e
+            raise
 
     async def checkout_latest(self):
         """

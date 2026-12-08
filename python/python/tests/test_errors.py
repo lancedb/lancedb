@@ -105,6 +105,7 @@ def test_http_conflict_error_preserves_reason_and_metadata(error_code):
         ("not_found", "secret", 404, SecretNotFoundError),
         ("not_found", "function", 404, FunctionNotFoundError),
         ("not_found", "namespace", 404, NamespaceNotFoundError),
+        ("not_found", "table", 404, TableNotFoundError),
         ("already_exists", "secret", 409, AlreadyExistsError),
     ],
 )

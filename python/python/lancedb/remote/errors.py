@@ -157,6 +157,7 @@ def _http_error_class(
         "secret": SecretNotFoundError,
         "function": FunctionNotFoundError,
         "namespace": NamespaceNotFoundError,
+        "table": TableNotFoundError,
     }.get(resource_kind)
 
 
