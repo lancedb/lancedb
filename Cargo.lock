@@ -6383,6 +6383,7 @@ dependencies = [
  "futures",
  "lance-arrow",
  "lance-core",
+ "lance-index",
  "lance-io",
  "lance-namespace",
  "lance-namespace-impls",

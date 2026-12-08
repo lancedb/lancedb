@@ -704,6 +704,7 @@ class Table:
         name: Optional[str],
         train: Optional[bool],
         exist_ok: bool = False,
+        progress: Optional[Callable[[dict[str, Any]], None]] = None,
     ): ...
     async def create_index_async(
         self,

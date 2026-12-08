@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import deprecation
 import warnings
 from abc import ABC, abstractmethod
@@ -223,7 +224,31 @@ def _validate_index_accelerator(accelerator: Any) -> None:
         raise RuntimeError(_CUDA_UNAVAILABLE_MESSAGE) from err
 
 
-def _create_accelerated_index(dataset, *, exist_ok=False, name=None, **options):
+def _create_accelerated_index(
+    dataset, *, exist_ok=False, name=None, progress=None, **options
+):
+    if progress is not None:
+        if not callable(progress):
+            raise TypeError("progress must be a callable")
+
+        def report(event):
+            try:
+                progress(
+                    {
+                        "event": event.event,
+                        "stage": event.stage,
+                        "completed": event.completed,
+                        "total": event.total,
+                        "unit": event.unit or None,
+                    }
+                )
+            except Exception:
+                logging.getLogger(__name__).warning(
+                    "Index progress callback failed", exc_info=True
+                )
+
+        options["progress_callback"] = report
+
     if exist_ok:
         parts = _parse_field_path(options["column"])
         default_name = ".".join(parts)
@@ -2388,6 +2413,7 @@ class Table(ABC):
         name: Optional[str] = ...,
         exist_ok: bool = ...,
         train: bool = ...,
+        progress: Optional[Callable[[dict[str, Any]], None]] = ...,
     ) -> None: ...
 
     # Legacy API overload (deprecated)
@@ -2415,6 +2441,7 @@ class Table(ABC):
         exist_ok: bool = ...,
         train: bool = ...,
         target_partition_size: Optional[int] = ...,
+        progress: Optional[Callable[[dict[str, Any]], None]] = ...,
     ) -> None: ...
 
     def create_index(
@@ -2447,6 +2474,7 @@ class Table(ABC):
         exist_ok: bool = False,
         train: bool = True,
         target_partition_size: Optional[int] = None,
+        progress: Optional[Callable[[dict[str, Any]], None]] = None,
     ):
         """Create an index on a column.
 
@@ -2479,6 +2507,12 @@ class Table(ABC):
             Custom name for the index.
         train : bool, default True
             Whether to train the index with existing data.
+        progress : callable, optional
+            A synchronous callback for LanceDB Embedded index builds. Each event
+            is a dict with ``event`` ("start", "progress", or "complete"), ``stage``,
+            ``completed``, ``total``, and ``unit``. Unavailable counts and units
+            are ``None``. The callback runs on the indexing worker. Exceptions
+            from the callback are logged, and the build continues.
 
         Notes
         -----
@@ -2510,6 +2544,9 @@ class Table(ABC):
         ... )
         >>> table.create_index("category", config=BTree())  # doctest: +SKIP
         >>> table.create_index("content", config=FTS())  # doctest: +SKIP
+        >>> table.create_index(  # doctest: +SKIP
+        ...     "vector", config=IvfFlat(), progress=print
+        ... )
 
         Legacy API (deprecated):
 
@@ -5978,6 +6015,7 @@ class LanceTable(Table):
         name: Optional[str] = ...,
         exist_ok: bool = ...,
         train: bool = ...,
+        progress: Optional[Callable[[dict[str, Any]], None]] = ...,
     ) -> None: ...
 
     # Legacy API overload (deprecated)
@@ -6005,6 +6043,7 @@ class LanceTable(Table):
         exist_ok: bool = ...,
         train: bool = ...,
         target_partition_size: Optional[int] = ...,
+        progress: Optional[Callable[[dict[str, Any]], None]] = ...,
     ) -> None: ...
 
     def create_index(
@@ -6037,6 +6076,7 @@ class LanceTable(Table):
         exist_ok: bool = False,
         train: bool = True,
         target_partition_size: Optional[int] = None,
+        progress: Optional[Callable[[dict[str, Any]], None]] = None,
     ):
         """Create an index on a column.
 
@@ -6068,6 +6108,10 @@ class LanceTable(Table):
             Custom name for the index.
         train : bool, default True
             Whether to train the index with existing data.
+        progress : callable, optional
+            A synchronous callback for LanceDB Embedded index builds. See
+            [Table.create_index][lancedb.table.Table.create_index] for the event
+            fields and callback behavior.
 
         Examples
         --------
@@ -6141,6 +6185,7 @@ class LanceTable(Table):
                 dataset = self.to_lance()
                 _create_accelerated_index(
                     dataset,
+                    progress=progress,
                     exist_ok=exist_ok,
                     name=name,
                     column=column,
@@ -6187,6 +6232,7 @@ class LanceTable(Table):
 
                     _create_accelerated_index(
                         dataset,
+                        progress=progress,
                         exist_ok=exist_ok,
                         name=name,
                         column=column,
@@ -6215,6 +6261,7 @@ class LanceTable(Table):
                 wait_timeout=wait_timeout,
                 name=name,
                 train=train,
+                progress=progress,
             )
         )
 
@@ -8699,6 +8746,7 @@ class AsyncTable:
         name: Optional[str] = None,
         exist_ok: bool = False,
         train: bool = True,
+        progress: Optional[Callable[[dict[str, Any]], None]] = None,
     ):
         """Create an index to speed up queries
 
@@ -8734,6 +8782,10 @@ class AsyncTable:
         train: bool, default True
             Whether to train the index with existing data. Vector indices always train
             with existing data.
+        progress: callable, optional
+            A synchronous callback for LanceDB Embedded index builds. See
+            [Table.create_index][lancedb.table.Table.create_index] for the event
+            fields and callback behavior.
 
         Notes
         -----
@@ -8793,6 +8845,7 @@ class AsyncTable:
                 wait_timeout=wait_timeout,
                 name=name,
                 train=train,
+                progress=progress,
             )
         except (ValueError, RuntimeError) as e:
             if isinstance(config, FTS):

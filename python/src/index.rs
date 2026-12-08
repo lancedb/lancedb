@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use lance_index::progress::IndexBuildProgress;
 use lancedb::index::vector::{
     IvfFlatIndexBuilder, IvfHnswFlatIndexBuilder, IvfHnswPqIndexBuilder, IvfHnswSqIndexBuilder,
     IvfPqIndexBuilder, IvfRqIndexBuilder, IvfSqIndexBuilder,
@@ -20,10 +22,69 @@ use pyo3::{
     Bound, FromPyObject, Py, PyAny, PyResult, Python,
     exceptions::{PyKeyError, PyValueError},
     intern, pyclass, pymethods,
-    types::{PyAnyMethods, PyString},
+    types::{PyAnyMethods, PyDict, PyDictMethods, PyString},
 };
 
 use crate::util::parse_distance_type;
+
+#[derive(Debug)]
+pub(crate) struct PyIndexBuildProgress(pub Py<PyAny>);
+
+impl PyIndexBuildProgress {
+    fn report(
+        &self,
+        event: &str,
+        stage: &str,
+        completed: Option<u64>,
+        total: Option<u64>,
+        unit: Option<&str>,
+    ) {
+        Python::attach(|py| {
+            let result: PyResult<()> = (|| {
+                let payload = PyDict::new(py);
+                payload.set_item("event", event)?;
+                payload.set_item("stage", stage)?;
+                payload.set_item("completed", completed)?;
+                payload.set_item("total", total)?;
+                payload.set_item("unit", unit)?;
+                self.0.call1(py, (payload,))?;
+                Ok(())
+            })();
+            if let Err(error) = result {
+                log::warn!("index progress callback error: {error}");
+            }
+        });
+    }
+}
+
+#[async_trait]
+impl IndexBuildProgress for PyIndexBuildProgress {
+    async fn stage_start(
+        &self,
+        stage: &str,
+        total: Option<u64>,
+        unit: &str,
+    ) -> lance_core::Result<()> {
+        self.report(
+            "start",
+            stage,
+            None,
+            total,
+            (!unit.is_empty()).then_some(unit),
+        );
+        Ok(())
+    }
+
+    async fn stage_progress(&self, stage: &str, completed: u64) -> lance_core::Result<()> {
+        self.report("progress", stage, Some(completed), None, None);
+        Ok(())
+    }
+
+    async fn stage_complete(&self, stage: &str) -> lance_core::Result<()> {
+        self.report("complete", stage, None, None, None);
+        Ok(())
+    }
+}
 
 pub fn class_name(ob: &'_ Bound<'_, PyAny>) -> PyResult<String> {
     let full_name = ob

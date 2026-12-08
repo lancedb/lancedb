@@ -14,7 +14,7 @@ use crate::{
     connection::Connection,
     error::PythonErrorExt,
     expr::PyExpr,
-    index::{CodeAnalyzerOptions, IndexConfig, extract_index_params},
+    index::{CodeAnalyzerOptions, IndexConfig, PyIndexBuildProgress, extract_index_params},
     job::JobFailureInfo,
     query::{Query, TakeQuery},
     table::scannable::PyScannable,
@@ -37,7 +37,7 @@ use lancedb::table::{
 use lancedb::tokenize as lancedb_tokenize;
 use pyo3::{
     Bound, FromPyObject, Py, PyAny, PyErr, PyRef, PyResult, Python,
-    exceptions::{PyRuntimeError, PyValueError},
+    exceptions::{PyRuntimeError, PyTypeError, PyValueError},
     pyclass, pyfunction, pymethods,
     types::{
         IntoPyDict, PyAnyMethods, PyBool, PyBytes, PyDict, PyDictMethods, PyList, PyListMethods,
@@ -1779,7 +1779,7 @@ impl Table {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (column, index=None, replace=None, wait_timeout=None, *, name=None, train=None, exist_ok=false))]
+    #[pyo3(signature = (column, index=None, replace=None, wait_timeout=None, *, name=None, train=None, exist_ok=false, progress=None))]
     pub fn create_index<'a>(
         self_: PyRef<'a, Self>,
         column: String,
@@ -1789,6 +1789,7 @@ impl Table {
         name: Option<String>,
         train: Option<bool>,
         exist_ok: bool,
+        progress: Option<Py<PyAny>>,
     ) -> PyResult<Bound<'a, PyAny>> {
         let index = extract_index_params(&index)?;
         let timeout = wait_timeout
@@ -1806,6 +1807,12 @@ impl Table {
         }
         if let Some(train) = train {
             op = op.train(train);
+        }
+        if let Some(callback) = progress {
+            if !callback.bind(self_.py()).is_callable() {
+                return Err(PyTypeError::new_err("progress must be a callable"));
+            }
+            op = op.progress(Arc::new(PyIndexBuildProgress(callback)));
         }
 
         future_into_py(self_.py(), async move {

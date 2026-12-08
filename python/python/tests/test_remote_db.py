@@ -3720,6 +3720,20 @@ async def test_remote_scalar_plugin_nests_params(use_async):
     ]
 
 
+def test_remote_create_index_rejects_embedded_progress_callback():
+    requests = []
+
+    def handler(request):
+        requests.append(request.path)
+        send_json(request, {})
+
+    with mock_lancedb_connection(handler) as db:
+        table = db.open_table("test")
+        with pytest.raises(NotImplementedError, match="LanceDB Embedded"):
+            table.create_index("id", config=BTree(), progress=lambda event: None)
+    assert requests == ["/v1/table/test/describe/"]
+
+
 @pytest.mark.parametrize(
     "rq_kwargs", [{}, {"num_bits": None}, {"num_bits": 1}, {"num_bits": 4}]
 )
