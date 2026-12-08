@@ -865,51 +865,35 @@ async fn run_bounded(args: &[&str]) -> (std::process::Output, std::time::Duratio
     (output, started.elapsed())
 }
 
+/// A silent endpoint fails the command that needs it, naming the endpoint and
+/// the setting that waits longer.
 #[tokio::test]
-async fn a_silent_sql_server_fails_within_the_connect_timeout() {
-    let silent = silent_listener().await;
-    let args = [
-        "sql",
-        "--sql-server-url",
-        &silent,
-        "--connect-timeout",
-        "1",
-        "-c",
-        "SELECT 42",
-    ];
-    let (output, elapsed) = run_bounded(&args).await;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "{stderr}");
-    assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
-    assert!(
-        stderr.contains(&format!("http://{silent} (sql)")),
-        "{stderr}"
-    );
-    assert!(stderr.contains("sent no reply within 1s"), "{stderr}");
-    assert!(stderr.contains("--connect-timeout"), "{stderr}");
-}
-
-#[tokio::test]
-async fn a_silent_rest_server_fails_metadata_commands_within_the_connect_timeout() {
-    let silent = silent_listener().await;
-    let args = [
-        "sql",
-        "--http-server-url",
-        &silent,
-        "--connect-timeout",
-        "1",
-        "-c",
-        "\\dt",
-    ];
-    let (output, elapsed) = run_bounded(&args).await;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "{stderr}");
-    assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
-    assert!(
-        stderr.contains(&format!("http://{silent} (http)")),
-        "{stderr}"
-    );
-    assert!(stderr.contains("--connect-timeout"), "{stderr}");
+async fn a_silent_server_fails_within_the_connect_timeout() {
+    for (url_flag, command, protocol) in [
+        ("--sql-server-url", "SELECT 42", "sql"),
+        ("--http-server-url", "\\dt", "http"),
+    ] {
+        let silent = silent_listener().await;
+        let args = [
+            "sql",
+            url_flag,
+            &silent,
+            "--connect-timeout",
+            "1",
+            "-c",
+            command,
+        ];
+        let (output, elapsed) = run_bounded(&args).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{protocol}: {stderr}");
+        assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+        assert!(
+            stderr.contains(&format!("http://{silent} ({protocol})")),
+            "{stderr}"
+        );
+        assert!(stderr.contains("sent no reply within 1s"), "{stderr}");
+        assert!(stderr.contains("--connect-timeout"), "{stderr}");
+    }
 }
 
 /// SQL never waits on REST, so a silent REST server does not affect queries.
