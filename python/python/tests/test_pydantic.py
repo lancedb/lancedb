@@ -1876,6 +1876,41 @@ def test_bare_set_raises_type_error():
         pydantic_to_schema(TestModel)
 
 
+class FrozenChild(LanceModel):
+    model_config = pydantic.ConfigDict(frozen=True)
+    value: int
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        Set[FrozenChild],
+        FrozenSet[FrozenChild],
+        Optional[Set[FrozenChild]],
+        Set[Optional[FrozenChild]],
+        List[FrozenSet[FrozenChild]],
+        Set[Tuple[FrozenChild, ...]],
+    ],
+)
+def test_set_of_models_raises_type_error(annotation):
+    class TestModel(LanceModel):
+        children: annotation
+
+    with pytest.raises(TypeError, match="cannot dump a set of models"):
+        pydantic_to_schema(TestModel)
+
+
+def test_set_of_models_in_nested_model_raises_type_error():
+    class Parent(LanceModel):
+        children: Set[FrozenChild]
+
+    class TestModel(LanceModel):
+        parent: Parent
+
+    with pytest.raises(TypeError, match="cannot dump a set of models"):
+        pydantic_to_schema(TestModel)
+
+
 def test_aware_and_naive_datetime_types():
     class TestModel(pydantic.BaseModel):
         aware: pydantic.AwareDatetime

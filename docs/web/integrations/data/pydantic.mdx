@@ -74,7 +74,7 @@ Current supported type conversions:
 | `bool`              | `pyarrow.bool`    |
 | `str`               | `pyarrow.utf8()`    |
 | `list`, `Sequence[T]` | `pyarrow.List`    |
-| `set[T]`, `frozenset[T]` | `pyarrow.List`, written in sorted order when the elements can be ordered |
+| `set[T]`, `frozenset[T]` | `pyarrow.List`, written in sorted order when the elements can be ordered; `T` cannot be a model |
 | `BaseModel`         | `pyarrow.Struct`    |
 | `dict[K, V]`, `Dict[K, V]`, `Mapping[K, V]` | `pyarrow.Map(K, V)`; keys must be typed and cannot be `Optional` |
 | `Vector(n)`         | `pyarrow.FixedSizeList(float32, n)` |
