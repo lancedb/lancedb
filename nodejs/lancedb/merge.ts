@@ -149,6 +149,25 @@ export class MergeInsertBuilder {
     );
   }
   /**
+   * Override the non-rescannable merge source collection threshold in bytes.
+   *
+   * Defaults to the connection's `sourceCollectThresholdBytes` (64 MiB).
+   *
+   * @param bytes - Maximum number of array memory bytes to collect before
+   *   falling back to Lance's streaming replay path.
+   */
+  sourceCollectThresholdBytes(bytes: number): MergeInsertBuilder {
+    if (!Number.isInteger(bytes) || bytes < 0) {
+      throw new Error(
+        "sourceCollectThresholdBytes must be a non-negative integer",
+      );
+    }
+    return new MergeInsertBuilder(
+      this.#native.sourceCollectThresholdBytes(bytes),
+      this.#schema,
+    );
+  }
+  /**
    * Executes the merge insert operation
    *
    * @returns {Promise<MergeResult>} the merge result

@@ -68,6 +68,10 @@ pub struct ConnectionOptions {
     /// (For LanceDB Embedded only): the session to use for this connection. Holds
     /// shared caches and other session-specific state.
     pub session: Option<session::Session>,
+    /// (For LanceDB Embedded only): default threshold in bytes for collecting
+    /// non-rescannable merge_insert sources in memory before falling back to
+    /// Lance's replay path. Defaults to 64 MiB.
+    pub source_collect_threshold_bytes: Option<i64>,
 
     /// (For LanceDB Enterprise or LanceDB Cloud only): configuration for the HTTP client.
     pub client_config: Option<remote::ClientConfig>,
@@ -113,6 +117,9 @@ pub struct ConnectNamespaceOptions {
     /// The session to use for this connection. Holds shared caches and other
     /// session-specific state.
     pub session: Option<session::Session>,
+    /// Default threshold in bytes for collecting non-rescannable merge_insert
+    /// sources in memory before falling back to Lance's replay path. Defaults to 64 MiB.
+    pub source_collect_threshold_bytes: Option<i64>,
 }
 
 #[napi_derive::module_init]

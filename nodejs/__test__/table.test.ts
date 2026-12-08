@@ -1215,6 +1215,63 @@ describe("merge insert", () => {
 
     expect(result2.numInsertedRows).toBe(1); // a=5 should be inserted
   });
+
+  test("sourceCollectThresholdBytes defaults, propagates, and supports builder override", async () => {
+    const defaultConn = await connect(path.join(tmpDir.name, "default_thresh"));
+    const defaultTbl = await defaultConn.createTable("t", [{ a: 1, b: "x" }]);
+    expect(
+      (
+        defaultTbl as unknown as {
+          inner: { sourceCollectThresholdBytes: number };
+        }
+      ).inner.sourceCollectThresholdBytes,
+    ).toBe(64 * 1024 * 1024);
+
+    const customConn = await connect(path.join(tmpDir.name, "custom_thresh"), {
+      sourceCollectThresholdBytes: 1024,
+    });
+    const created = await customConn.createTable("t", [{ a: 1, b: "x" }]);
+    const opened = await customConn.openTable("t");
+    expect(
+      (created as unknown as { inner: { sourceCollectThresholdBytes: number } })
+        .inner.sourceCollectThresholdBytes,
+    ).toBe(1024);
+    expect(
+      (opened as unknown as { inner: { sourceCollectThresholdBytes: number } })
+        .inner.sourceCollectThresholdBytes,
+    ).toBe(1024);
+
+    const res = await opened
+      .mergeInsert("a")
+      .sourceCollectThresholdBytes(256)
+      .whenMatchedUpdateAll()
+      .whenNotMatchedInsertAll()
+      .execute([
+        { a: 1, b: "updated" },
+        { a: 2, b: "inserted" },
+      ]);
+    expect(res.numUpdatedRows).toBe(1);
+    expect(res.numInsertedRows).toBe(1);
+    expect(await opened.countRows()).toBe(2);
+
+    expect(() =>
+      opened.mergeInsert("a").sourceCollectThresholdBytes(-1),
+    ).toThrow("non-negative integer");
+    expect(() =>
+      opened.mergeInsert("a").sourceCollectThresholdBytes(1.5),
+    ).toThrow("non-negative integer");
+
+    const emptyArrow = makeArrowTable([], {
+      schema: await opened.schema(),
+    });
+    const emptyRes = await opened
+      .mergeInsert("a")
+      .whenMatchedUpdateAll()
+      .whenNotMatchedInsertAll()
+      .execute(emptyArrow);
+    expect(emptyRes.numInsertedRows).toBe(0);
+    expect(emptyRes.numUpdatedRows).toBe(0);
+  });
 });
 
 describe("When creating an index", () => {
