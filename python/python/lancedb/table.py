@@ -1774,36 +1774,44 @@ def _append_vector_columns(
                         batch[conf.source_column]
                     )
                     field = output_schema.field(vector_column)
-                    sanitize_type = (
-                        schema.field(vector_column).type
-                        if schema is not None and vector_column in schema.names
-                        else field.type
-                    )
-                    # A fixed-size input array must be built at its own width.
-                    # Sanitization can then apply the target column's width.
-                    if pa.types.is_fixed_size_list(field.type):
-                        expected_ndims = field.type.list_size
-                    elif pa.types.is_fixed_size_list(sanitize_type):
-                        expected_ndims = sanitize_type.list_size
+                    vector_type = field.type
+                    if (
+                        pa.types.is_list(vector_type)
+                        or pa.types.is_large_list(vector_type)
+                    ) and pa.types.is_fixed_size_list(vector_type.value_type):
+                        dim = vector_type.value_type.list_size
+                        col_data = [_sanitize_multivector(v, dim) for v in col_data]
                     else:
-                        expected_ndims = func.ndims()
-                    # Only floating-point vectors go through bad-vector
-                    # sanitization. Use a marker that lets it distinguish
-                    # generation failures from valid null parents. For types
-                    # it skips, such as binary vectors, keep a null parent so
-                    # the failure is never stored as a searchable vector.
-                    invalid_vector = (
-                        [None] * expected_ndims
-                        if _is_floating_list_type(sanitize_type)
-                        else None
-                    )
-                    col_data = [
-                        v
-                        if v is not None and len(v) == expected_ndims
-                        else invalid_vector
-                        for v in col_data
-                    ]
-                    array = pa.array(col_data, type=field.type)
+                        sanitize_type = (
+                            schema.field(vector_column).type
+                            if schema is not None and vector_column in schema.names
+                            else vector_type
+                        )
+                        # A fixed-size input array must be built at its own width.
+                        # Sanitization can then apply the target column's width.
+                        if pa.types.is_fixed_size_list(vector_type):
+                            expected_ndims = vector_type.list_size
+                        elif pa.types.is_fixed_size_list(sanitize_type):
+                            expected_ndims = sanitize_type.list_size
+                        else:
+                            expected_ndims = func.ndims()
+                        # Only floating-point vectors go through bad-vector
+                        # sanitization. Use a marker that lets it distinguish
+                        # generation failures from valid null parents. For types
+                        # it skips, such as binary vectors, keep a null parent so
+                        # the failure is never stored as a searchable vector.
+                        invalid_vector = (
+                            [None] * expected_ndims
+                            if _is_floating_list_type(sanitize_type)
+                            else None
+                        )
+                        col_data = [
+                            v
+                            if v is not None and len(v) == expected_ndims
+                            else invalid_vector
+                            for v in col_data
+                        ]
+                    array = pa.array(col_data, type=vector_type)
                     if no_vector_column:
                         batch = batch.append_column(field, array)
                     else:
@@ -1813,6 +1821,31 @@ def _append_vector_columns(
             yield batch
 
     return pa.RecordBatchReader.from_batches(output_schema, gen())
+
+
+def _sanitize_multivector(vector, dim: int):
+    """Check token widths and use an Arrow-compatible representation for NumPy rows."""
+    if isinstance(vector, np.ndarray):
+        if vector.ndim != 2 or vector.shape[1] != dim:
+            return None
+        # Arrow accepts the 1D token arrays but rejects a 2D array as a list item.
+        return list(np.asarray(vector))
+
+    if not isinstance(vector, Sequence) or isinstance(vector, (str, bytes, bytearray)):
+        return None
+
+    for token in vector:
+        if isinstance(token, np.ndarray):
+            valid = token.shape == (dim,)
+        else:
+            valid = (
+                isinstance(token, Sequence)
+                and not isinstance(token, str)
+                and len(token) == dim
+            )
+        if not valid:
+            return None
+    return vector
 
 
 def _table_path(base: str, table_name: str) -> str:

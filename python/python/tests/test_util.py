@@ -540,6 +540,114 @@ def test_append_vector_columns():
     assert output["vector"].null_count == 0
 
 
+@pytest.fixture
+def generated_vector_schema(monkeypatch):
+    def make_schema(vector_type, embeddings):
+        monkeypatch.setattr(MockTextEmbeddingFunction, "ndims", lambda self: 3)
+        monkeypatch.setattr(
+            MockTextEmbeddingFunction,
+            "compute_source_embeddings",
+            lambda self, source: embeddings,
+        )
+        config = EmbeddingFunctionConfig(
+            source_column="text",
+            vector_column="vector",
+            function=MockTextEmbeddingFunction.create(),
+        )
+        metadata = EmbeddingFunctionRegistry.get_instance().get_table_metadata([config])
+        return pa.schema(
+            {"text": pa.string(), "vector": vector_type}, metadata=metadata
+        )
+
+    return make_schema
+
+
+@pytest.mark.parametrize("outer_list", [pa.list_, pa.large_list])
+@pytest.mark.parametrize("existing_column", [False, True])
+def test_append_generated_multivectors(
+    generated_vector_schema, outer_list, existing_column
+):
+    tokens = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0], [10.0, 11.0, 12.0]]
+    embeddings = [
+        tokens[:1],
+        tokens[:3],
+        None,
+        [],
+        [np.array(token, dtype=np.float32) for token in tokens],
+        np.array(tokens[2:], dtype=np.float32),
+        np.empty((0, 3), dtype=np.float32),
+    ]
+    vector_type = outer_list(pa.list_(pa.float32(), 3))
+    schema = generated_vector_schema(vector_type, embeddings)
+    data = pa.table({"text": [str(i) for i in range(len(embeddings))]})
+    if existing_column:
+        data = data.append_column("vector", pa.nulls(len(embeddings), type=vector_type))
+
+    output = _sanitize_data(
+        data, target_schema=schema, on_bad_vectors="error"
+    ).read_all()
+
+    assert output.schema.field("vector").type == vector_type
+    assert output["text"].equals(data["text"])
+    assert output["vector"].to_pylist() == [
+        tokens[:1],
+        tokens[:3],
+        None,
+        [],
+        tokens,
+        tokens[2:],
+        [],
+    ]
+
+
+@pytest.mark.parametrize("outer_list", [pa.list_, pa.large_list])
+def test_append_generated_multivectors_with_bad_shapes(
+    generated_vector_schema, outer_list
+):
+    token = [1.0, 2.0, 3.0]
+    embeddings = [
+        [token, [1.0], token],
+        [[1.0, 2.0, 3.0, 4.0]],
+        [token, None, token],
+        token,
+        np.array(token, dtype=np.float32),
+        np.ones((2, 3, 1), dtype=np.float32),
+        [np.ones((3, 1), dtype=np.float32)],
+        np.empty((0, 2), dtype=np.float32),
+        [token],
+    ]
+    schema = generated_vector_schema(outer_list(pa.list_(pa.float32(), 3)), embeddings)
+    data = pa.table({"text": [str(i) for i in range(len(embeddings))]})
+
+    output = _sanitize_data(
+        data, target_schema=schema, on_bad_vectors="error"
+    ).read_all()
+
+    assert output["text"].equals(data["text"])
+    assert output["vector"].to_pylist() == [None] * (len(embeddings) - 1) + [[token]]
+
+
+@pytest.mark.parametrize(
+    ("vector_type", "invalid_vector"),
+    [
+        (pa.list_(pa.float32(), 3), [None] * 3),
+        (pa.list_(pa.uint8(), 3), None),
+        (pa.list_(pa.int32(), 3), None),
+        (pa.list_(pa.float32()), [None] * 3),
+    ],
+)
+def test_append_generated_single_vectors(
+    generated_vector_schema, vector_type, invalid_vector
+):
+    schema = generated_vector_schema(vector_type, [[1, 2, 3], [1, 2], None])
+    data = pa.table({"text": ["valid", "wrong width", "missing"]})
+
+    output = _append_vector_columns(data.to_reader(), schema).read_all()
+
+    assert output.schema.field("vector").type == vector_type
+    assert output["vector"].to_pylist() == [[1, 2, 3], invalid_vector, invalid_vector]
+
+
 @pytest.mark.parametrize("on_bad_vectors", ["error", "drop", "fill", "null"])
 def test_handle_bad_vectors_jagged(on_bad_vectors):
     vector = pa.array(
