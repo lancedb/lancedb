@@ -210,6 +210,7 @@ pub struct OpenTableBuilder {
     parent: Arc<dyn Database>,
     request: OpenTableRequest,
     embedding_registry: Arc<dyn EmbeddingRegistry>,
+    source_collect_threshold_bytes: usize,
     branch: Option<String>,
     version: Option<u64>,
 }
@@ -232,9 +233,16 @@ impl OpenTableBuilder {
                 managed_versioning: None,
             },
             embedding_registry,
+            source_collect_threshold_bytes:
+                crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
             branch: None,
             version: None,
         }
+    }
+
+    pub(crate) fn with_source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
+        self.source_collect_threshold_bytes = bytes;
+        self
     }
 
     /// Set the size of the index cache, specified as a number of entries
@@ -386,7 +394,8 @@ impl OpenTableBuilder {
     /// Open the table
     pub async fn execute(self) -> Result<Table> {
         let table = self.parent.open_table(self.request).await?;
-        let table = Table::new_with_embedding_registry(table, self.parent, self.embedding_registry);
+        let table = Table::new_with_embedding_registry(table, self.parent, self.embedding_registry)
+            .with_source_collect_threshold_bytes(self.source_collect_threshold_bytes);
         // "main" is the default branch, so treat it as no branch.
         let branch = self.branch.filter(|b| b.as_str() != MAIN_BRANCH);
         match branch {
@@ -412,6 +421,7 @@ impl OpenTableBuilder {
 pub struct CloneTableBuilder {
     parent: Arc<dyn Database>,
     request: CloneTableRequest,
+    source_collect_threshold_bytes: usize,
 }
 
 /// Builder for asynchronously executing a SQL statement on a LanceDB Enterprise database.
@@ -530,7 +540,14 @@ impl CloneTableBuilder {
         Self {
             parent,
             request: CloneTableRequest::new(target_table_name, source_uri),
+            source_collect_threshold_bytes:
+                crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
         }
+    }
+
+    pub(crate) fn with_source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
+        self.source_collect_threshold_bytes = bytes;
+        self
     }
 
     /// Preserve an existing target without reading or cloning the source.
@@ -584,8 +601,9 @@ impl CloneTableBuilder {
     /// Execute the clone operation
     pub async fn execute(self) -> Result<Table> {
         let parent = self.parent.clone();
+        let threshold = self.source_collect_threshold_bytes;
         let table = parent.clone_table(self.request).await?;
-        Ok(Table::new(table, parent))
+        Ok(Table::new(table, parent).with_source_collect_threshold_bytes(threshold))
     }
 }
 
@@ -594,6 +612,7 @@ impl CloneTableBuilder {
 pub struct Connection {
     internal: Arc<dyn Database>,
     embedding_registry: Arc<dyn EmbeddingRegistry>,
+    source_collect_threshold_bytes: usize,
 }
 
 impl std::fmt::Display for Connection {
@@ -610,7 +629,14 @@ impl Connection {
         Self {
             internal,
             embedding_registry,
+            source_collect_threshold_bytes:
+                crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
         }
+    }
+
+    /// Get the default non-rescannable merge source collection threshold in bytes.
+    pub fn source_collect_threshold_bytes(&self) -> usize {
+        self.source_collect_threshold_bytes
     }
 
     /// Get the URI of the connection
@@ -708,6 +734,7 @@ impl Connection {
             name.into(),
             initial_data,
         )
+        .with_source_collect_threshold_bytes(self.source_collect_threshold_bytes)
     }
 
     /// Create an empty table with a given schema
@@ -741,6 +768,7 @@ impl Connection {
             name.into(),
             self.embedding_registry.clone(),
         )
+        .with_source_collect_threshold_bytes(self.source_collect_threshold_bytes)
     }
 
     /// Clone a table in the database
@@ -767,6 +795,7 @@ impl Connection {
             target_table_name.into(),
             source_uri.into(),
         )
+        .with_source_collect_threshold_bytes(self.source_collect_threshold_bytes)
     }
 
     /// Build and register a Python callable as an immutable Function version
@@ -785,6 +814,20 @@ impl Connection {
     ) -> Result<crate::job::Job<crate::function::FunctionVersion>> {
         self.internal
             .create_function_async(request, namespace_path)
+            .await
+    }
+
+    /// Build and register a Function with an optional result stability declaration.
+    /// See [`Self::create_function_async`] for job and namespace semantics.
+    #[doc(hidden)]
+    pub async fn create_function_async_with_result_stability(
+        &self,
+        request: crate::function::FunctionRegistrationRequest,
+        namespace_path: &[String],
+        result_stability: Option<crate::function::FunctionResultStability>,
+    ) -> Result<crate::job::Job<crate::function::FunctionVersion>> {
+        self.internal
+            .create_function_async_with_result_stability(request, namespace_path, result_stability)
             .await
     }
 
@@ -1750,6 +1793,7 @@ pub struct ConnectRequest {
 pub struct ConnectBuilder {
     request: ConnectRequest,
     embedding_registry: Option<Arc<dyn EmbeddingRegistry>>,
+    source_collect_threshold_bytes: usize,
     #[cfg(feature = "remote")]
     oauth_config: Option<crate::remote::OAuthConfig>,
 }
@@ -1773,6 +1817,8 @@ impl ConnectBuilder {
                 session: None,
             },
             embedding_registry: None,
+            source_collect_threshold_bytes:
+                crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
             #[cfg(feature = "remote")]
             oauth_config: None,
         }
@@ -2017,6 +2063,16 @@ impl ConnectBuilder {
         self
     }
 
+    /// Set the default non-rescannable merge source collection threshold in bytes.
+    ///
+    /// Defaults to 64 MiB. Tables opened or created from this connection inherit
+    /// this threshold for `merge_insert`, and [`MergeInsertBuilder::source_collect_threshold_bytes`]
+    /// can override it per operation.
+    pub fn source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
+        self.source_collect_threshold_bytes = bytes;
+        self
+    }
+
     #[cfg(feature = "remote")]
     fn apply_env_defaults(
         env_var_to_remote_storage_option: &[(&str, &str)],
@@ -2119,6 +2175,7 @@ impl ConnectBuilder {
             embedding_registry: self
                 .embedding_registry
                 .unwrap_or_else(|| Arc::new(MemoryRegistry::new())),
+            source_collect_threshold_bytes: self.source_collect_threshold_bytes,
         })
     }
 
@@ -2143,6 +2200,7 @@ impl ConnectBuilder {
                 embedding_registry: self
                     .embedding_registry
                     .unwrap_or_else(|| Arc::new(MemoryRegistry::new())),
+                source_collect_threshold_bytes: self.source_collect_threshold_bytes,
             })
         } else {
             let internal = Arc::new(ListingDatabase::connect_with_options(&self.request).await?);
@@ -2151,6 +2209,7 @@ impl ConnectBuilder {
                 embedding_registry: self
                     .embedding_registry
                     .unwrap_or_else(|| Arc::new(MemoryRegistry::new())),
+                source_collect_threshold_bytes: self.source_collect_threshold_bytes,
             })
         }
     }
@@ -2192,6 +2251,7 @@ pub struct ConnectNamespaceBuilder {
     read_consistency_interval: Option<std::time::Duration>,
     embedding_registry: Option<Arc<dyn EmbeddingRegistry>>,
     session: Option<Arc<lance::session::Session>>,
+    source_collect_threshold_bytes: usize,
     pushdown_operations: HashSet<NamespaceClientPushdownOperation>,
 }
 
@@ -2205,6 +2265,8 @@ impl ConnectNamespaceBuilder {
             read_consistency_interval: None,
             embedding_registry: None,
             session: None,
+            source_collect_threshold_bytes:
+                crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
             pushdown_operations: HashSet::new(),
         }
     }
@@ -2283,6 +2345,12 @@ impl ConnectNamespaceBuilder {
         self
     }
 
+    /// Set the default non-rescannable merge source collection threshold in bytes.
+    pub fn source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
+        self.source_collect_threshold_bytes = bytes;
+        self
+    }
+
     /// Add operations to push down to the namespace server.
     ///
     /// When operations are added, they will be executed on the namespace server
@@ -2338,6 +2406,7 @@ impl ConnectNamespaceBuilder {
             embedding_registry: self
                 .embedding_registry
                 .unwrap_or_else(|| Arc::new(MemoryRegistry::new())),
+            source_collect_threshold_bytes: self.source_collect_threshold_bytes,
         })
     }
 }
@@ -2370,6 +2439,8 @@ mod test_utils {
             Self {
                 internal,
                 embedding_registry: Arc::new(MemoryRegistry::new()),
+                source_collect_threshold_bytes:
+                    crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
             }
         }
 
@@ -2386,6 +2457,8 @@ mod test_utils {
             Self {
                 internal,
                 embedding_registry: Arc::new(MemoryRegistry::new()),
+                source_collect_threshold_bytes:
+                    crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
             }
         }
     }

@@ -1,31 +1,113 @@
 <div align="center">
 
-[![Reverie](docs/src/assets/reverie-banner.png)](https://www.reveriesummit.com/?utm_medium=social&utm_source=github&utm_campaign=reverie-2026)
-[![LanceDB](docs/src/assets/hero-header.png)](https://lancedb.com)
-[![Website](https://img.shields.io/badge/-Website-100000?style=for-the-badge&labelColor=645cfb&color=645cfb)](https://lancedb.com/)
-[![Blog](https://img.shields.io/badge/Blog-100000?style=for-the-badge&labelColor=645cfb&color=645cfb)](https://blog.lancedb.com/)
-[![Discord](https://img.shields.io/badge/-Discord-100000?style=for-the-badge&logo=discord&logoColor=white&labelColor=645cfb&color=645cfb)](https://discord.gg/zMM32dvNtd)
-[![Twitter](https://img.shields.io/badge/-Twitter-100000?style=for-the-badge&logo=x&logoColor=white&labelColor=645cfb&color=645cfb)](https://twitter.com/lancedb)
-[![LinkedIn](https://img.shields.io/badge/-LinkedIn-100000?style=for-the-badge&logo=linkedin&logoColor=white&labelColor=645cfb&color=645cfb)](https://www.linkedin.com/company/lancedb/)
+<a href="https://lancedb.com"><img src="docs/src/assets/readme/banner.svg" alt="LanceDB: the multimodal lakehouse for AI, where teams store, generate features, search, and curate the data that trains their models." width="100%"></a>
 
+[![PyPI](https://img.shields.io/pypi/v/lancedb?label=pypi&color=ff5c2b)](https://pypi.org/project/lancedb/)
+[![npm](https://img.shields.io/npm/v/@lancedb/lancedb?label=npm&color=ff5c2b)](https://www.npmjs.com/package/@lancedb/lancedb)
+[![crates.io](https://img.shields.io/crates/v/lancedb?label=crates.io&color=ff5c2b)](https://crates.io/crates/lancedb)
+[![Docs](https://img.shields.io/badge/docs-docs.lancedb.com-ff5c2b)](https://docs.lancedb.com)
 
-<img src="docs/src/assets/lancedb.png" alt="LanceDB" width="50%">
-
-# **The Multimodal Lakehouse for AI**
-
-[**How to Install** ](#how-to-install) ✦ [**Detailed Documentation**](https://docs.lancedb.com) ✦ [**Tutorials and Recipes**](https://github.com/lancedb/vectordb-recipes/tree/main) ✦  [**Contributors**](#contributors) 
-
-**The ultimate multimodal data platform for AI/ML applications.** 
-
-LanceDB is designed for fast, scalable, and production-ready vector search. It is built on top of the Lance columnar format. You can store, index, and search over petabytes of multimodal data and vectors with ease. 
-LanceDB is a central location where developers can build, train and analyze their AI workloads.
+[![Website](https://img.shields.io/badge/-Website-100000?style=for-the-badge&labelColor=ff5c2b&color=ff5c2b)](https://lancedb.com/)
+[![Blog](https://img.shields.io/badge/Blog-100000?style=for-the-badge&labelColor=ff5c2b&color=ff5c2b)](https://blog.lancedb.com/)
+[![Discord](https://img.shields.io/badge/-Discord-100000?style=for-the-badge&logo=discord&logoColor=white&labelColor=ff5c2b&color=ff5c2b)](https://discord.gg/zMM32dvNtd)
+[![Twitter](https://img.shields.io/badge/-Twitter-100000?style=for-the-badge&logo=x&logoColor=white&labelColor=ff5c2b&color=ff5c2b)](https://twitter.com/lancedb)
+[![LinkedIn](https://img.shields.io/badge/-LinkedIn-100000?style=for-the-badge&logo=linkedin&logoColor=white&labelColor=ff5c2b&color=ff5c2b)](https://www.linkedin.com/company/lancedb/)
 
 </div>
 
-<br>
+LanceDB is the multimodal lakehouse for AI, where teams store, generate features, search, and curate the data that trains their models. Built on the open [Lance format](https://lance.org).
 
-## **Demo: Multimodal Search by Keyword, Vector or with SQL**
-<img max-width="750px" alt="LanceDB Multimodal Search" src="https://github.com/lancedb/lancedb/assets/917119/09c5afc5-7816-4687-bae4-f2ca194426ec">
+Store images, video, audio, text and embeddings next to their metadata, in versioned tables. Add feature columns without rewriting the data, run vector, full-text and hybrid search with SQL filters, and stream shuffled batches into PyTorch, all on the same table.
+
+The core is written in Rust, with SDKs for Python, TypeScript and Rust. [LanceDB Embedded](https://docs.lancedb.com/basics/lancedb-embedded) is open source and runs inside your application, like SQLite, with your data on local disk or in object storage. LanceDB Enterprise adds distributed indexing, search and jobs, SQL, computed columns and near-duplicate detection at production scale. See [Embedded vs Enterprise](https://docs.lancedb.com/basics/embedded-vs-enterprise).
+
+For questions, join us on [Discord](https://discord.gg/zMM32dvNtd). For bugs and feature requests, open a [GitHub issue](https://github.com/lancedb/lancedb/issues). LanceDB is open source under the [Apache 2.0](./LICENSE) license.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/src/assets/readme/pipeline-dark.svg">
+  <img alt="Your data (images, video, audio, text, embeddings) flows through four stages: Transform, Search, Curate and Train. All four run on one LanceDB table, stored in the open Lance format on local disk or object storage." src="docs/src/assets/readme/pipeline-light.svg" width="100%">
+</picture>
+
+## Quickstart
+
+```shell
+pip install lancedb
+```
+
+One table, the whole pipeline:
+
+```python
+import lancedb
+import torch
+from lancedb.streaming import StreamingDataset
+
+# A few images: a caption, the image size and an embedding for each
+data = [
+    {"caption": "cat on a sofa",        "width": 1024, "height": 768,  "vector": [0.9, 0.1, 0.0, 0.2]},
+    {"caption": "cat in a window",      "width": 800,  "height": 600,  "vector": [0.8, 0.2, 0.1, 0.1]},
+    {"caption": "dog at the beach",     "width": 1280, "height": 720,  "vector": [0.1, 0.9, 0.2, 0.0]},
+    {"caption": "portrait of a dog",    "width": 600,  "height": 900,  "vector": [0.2, 0.8, 0.1, 0.1]},
+    {"caption": None,                   "width": 1024, "height": 768,  "vector": [0.5, 0.5, 0.5, 0.5]},
+    {"caption": "city street at night", "width": 1920, "height": 1080, "vector": [0.0, 0.1, 0.9, 0.8]},
+]
+
+db = lancedb.connect("./lancedb-quickstart")    # or s3://bucket/path
+tbl = db.create_table("images", data)
+
+# Transform: add a feature column without rewriting the table
+tbl.add_columns({"aspect_ratio": "CAST(width AS FLOAT) / height"})
+
+# Search: find images like the cat on a sofa, landscape only (using the new feature)
+query_embedding = data[0]["vector"]
+hits = tbl.search(query_embedding).where("aspect_ratio >= 1").limit(2).to_pandas()
+
+# Curate: drop portrait images and rows with no caption
+tbl.delete("aspect_ratio < 1 OR caption IS NULL")
+
+# Train: pin this version, then stream shuffled batches into PyTorch
+tbl.tags.create("train-v1", tbl.version)
+loader = torch.utils.data.DataLoader(StreamingDataset(tbl, shuffle_seed=42), batch_size=64)
+```
+
+## What you can do
+
+| Stage | What you can do | Docs |
+|---|---|---|
+| **Transform** | Add feature columns without rewriting the table, even when it holds images, video and embeddings. Backfill and incremental refresh run on LanceDB Enterprise. | [Feature engineering →](https://docs.lancedb.com/feature-engineering) |
+| **Search** | Vector, full-text and hybrid search with SQL filters, over billions of rows. | [Search →](https://docs.lancedb.com/search/vector-search) |
+| **Curate** | Filter, sample, merge and delete rows. Tag and time-travel versions, so every experiment is reproducible. | [Curation →](https://docs.lancedb.com/curation) |
+| **Train** | Stream shuffled, split batches straight into PyTorch with `StreamingDataset` and `Permutation`. | [Training →](https://docs.lancedb.com/training/data-loading) |
+
+## Already have a Lance dataset?
+
+Every Lance dataset is already a LanceDB table:
+
+```python
+db = lancedb.connect("/data")
+tbl = db.open_table("frames")   # opens /data/frames.lance
+```
+
+## LanceDB and Lance
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/src/assets/readme/lance-vs-lancedb-dark.svg">
+  <img alt="lancedb is the multimodal lakehouse: use it for the pipeline. pylance is the Lance format's own low-level library. Both read and write the same Lance files: /data/clips.lance is lancedb.connect('/data').open_table('clips')." src="docs/src/assets/readme/lance-vs-lancedb-light.svg" width="100%">
+</picture>
+
+[Lance](https://lance.org) is the open, columnar file format. `lancedb` is the multimodal lakehouse built on it: use it to generate features, search, curate and train on your data. `pylance` (`import lance`) is the format's own low-level library. Both read and write the same files.
+
+## Integrations
+
+PyTorch · Pandas · Polars · DuckDB · Apache Arrow · [LeRobot](https://docs.lancedb.com/integrations/lerobotdataset) · [FiftyOne](https://docs.lancedb.com/integrations/data/voxel51) · dlt · [LangChain](https://docs.lancedb.com/integrations/ai/langchain) · [LlamaIndex](https://docs.lancedb.com/integrations/ai/llamaIndex) and more in the [integrations docs](https://docs.lancedb.com/integrations).
+
+## SDKs
+
+| Language | Install | Reference |
+|---|---|---|
+| Python | `pip install lancedb` | [Python SDK](https://lancedb.github.io/lancedb/python/python/) |
+| TypeScript | `npm i @lancedb/lancedb` | [TypeScript SDK](https://lancedb.github.io/lancedb/js/globals/) |
+| Rust | `cargo add lancedb` | [docs.rs](https://docs.rs/lancedb/latest/lancedb/) |
+| REST | n/a | [REST API](https://docs.lancedb.com/api-reference/rest) |
 
 ## **Star LanceDB to get updates!**
 
@@ -36,35 +118,6 @@ LanceDB is a central location where developers can build, train and analyze thei
   <img width="100%" src="https://api.star-history.com/svg?repos=lancedb/lancedb&theme=dark&type=Date">
 </picture>
 </details>
-
-## **Key Features**:
-
-- **Fast Vector Search**: Search billions of vectors in milliseconds with state-of-the-art indexing.
-- **Comprehensive Search**: Support for vector similarity search, full-text search and SQL.
-- **Multimodal Support**: Store, query and filter vectors, metadata and multimodal data (text, images, videos, point clouds, and more).
-- **Advanced Features**: Zero-copy, automatic versioning, manage versions of your data without needing extra infrastructure. GPU support in building vector index.
-
-### **Products**:
-- **LanceDB Embedded (open source)**: 100% open source, runs in your application's process; your data can live on local disk or in object storage. No vendor lock-in.
-- **LanceDB Enterprise**: Production-scale distributed search, indexing, and maintenance. Plus, complete data sovereignty and security.
-
-### **Ecosystem**:
-- **Columnar Storage**: Built on the Lance columnar format for efficient storage and analytics.
-- **Seamless Integration**: Python, Node.js, Rust, and REST APIs for easy integration. Native Python and Javascript/Typescript support.
-- **Rich Ecosystem**: Integrations with [**LangChain** 🦜️🔗](https://docs.lancedb.com/integrations/ai/langchain), [**LlamaIndex** 🦙](https://docs.lancedb.com/integrations/ai/llamaIndex), Apache-Arrow, Pandas, Polars, DuckDB and more on the way.
-
-## **How to Install**:
-
-Follow the [Quickstart](https://docs.lancedb.com/quickstart) doc to set up LanceDB locally. 
-
-**API & SDK:** We also support Python, Typescript and Rust SDKs
-
-| Interface | Documentation |
-|-----------|---------------|
-| Python SDK | https://lancedb.github.io/lancedb/python/python/ |
-| Typescript SDK | https://lancedb.github.io/lancedb/js/globals/ |
-| Rust SDK | https://docs.rs/lancedb/latest/lancedb/index.html |
-| REST API | https://docs.lancedb.com/api-reference/rest |
 
 ## **Join Us and Contribute**
 
@@ -86,11 +139,11 @@ If you have any suggestions or feature requests, please feel free to open an iss
 
 </br>
 
-[![Website](https://img.shields.io/badge/-Website-100000?style=for-the-badge&labelColor=645cfb&color=645cfb)](https://lancedb.com/)
-[![Blog](https://img.shields.io/badge/Blog-100000?style=for-the-badge&labelColor=645cfb&color=645cfb)](https://blog.lancedb.com/)
-[![Discord](https://img.shields.io/badge/-Discord-100000?style=for-the-badge&logo=discord&logoColor=white&labelColor=645cfb&color=645cfb)](https://discord.gg/zMM32dvNtd)
-[![Twitter](https://img.shields.io/badge/-Twitter-100000?style=for-the-badge&logo=x&logoColor=white&labelColor=645cfb&color=645cfb)](https://twitter.com/lancedb)
-[![LinkedIn](https://img.shields.io/badge/-LinkedIn-100000?style=for-the-badge&logo=linkedin&logoColor=white&labelColor=645cfb&color=645cfb)](https://www.linkedin.com/company/lancedb/)
+[![Website](https://img.shields.io/badge/-Website-100000?style=for-the-badge&labelColor=ff5c2b&color=ff5c2b)](https://lancedb.com/)
+[![Blog](https://img.shields.io/badge/Blog-100000?style=for-the-badge&labelColor=ff5c2b&color=ff5c2b)](https://blog.lancedb.com/)
+[![Discord](https://img.shields.io/badge/-Discord-100000?style=for-the-badge&logo=discord&logoColor=white&labelColor=ff5c2b&color=ff5c2b)](https://discord.gg/zMM32dvNtd)
+[![Twitter](https://img.shields.io/badge/-Twitter-100000?style=for-the-badge&logo=x&logoColor=white&labelColor=ff5c2b&color=ff5c2b)](https://twitter.com/lancedb)
+[![LinkedIn](https://img.shields.io/badge/-LinkedIn-100000?style=for-the-badge&logo=linkedin&logoColor=white&labelColor=ff5c2b&color=ff5c2b)](https://www.linkedin.com/company/lancedb/)
 
 </div>
 

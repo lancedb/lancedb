@@ -186,6 +186,7 @@ export {
   IndexOptions,
   IvfPqOptions,
   IvfRqOptions,
+  IvfSqOptions,
   IvfFlatOptions,
   HnswPqOptions,
   HnswSqOptions,
@@ -197,6 +198,7 @@ export {
 
 export {
   Table,
+  StagedWrite,
   TableDelta,
   TableDeltaReader,
   TableDeltaTransaction,
@@ -220,6 +222,7 @@ export {
   OptimizeOptions,
   CompactionOptions,
   PrewarmDataOptions,
+  OptimizeIndicesOptions,
   Version,
   WriteProgress,
   FtsToken,

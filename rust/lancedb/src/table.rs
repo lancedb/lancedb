@@ -90,6 +90,7 @@ pub mod freshness;
 pub mod function_column_status;
 pub mod merge;
 pub mod optimize;
+mod staged_write;
 pub use optimize::CompactionResult;
 mod cleanup;
 pub use cleanup::{CleanupOptions, CleanupPlan, CleanupResult};
@@ -140,6 +141,9 @@ pub use schema_evolution::{
     UpdateFieldMetadataResult,
 };
 use serde_with::skip_serializing_none;
+#[doc(hidden)]
+pub use staged_write::StagedWriteId;
+pub use staged_write::{StagedAddBuilder, StagedWrite};
 pub use update::{UpdateBuilder, UpdateResult};
 
 /// Walk a boxed error chain to find the innermost `NamespaceError`.
@@ -564,7 +568,16 @@ pub struct FtsToken {
 /// This does not require a table or FTS index. Use
 /// [`crate::index::scalar::FtsIndexBuilder`] to supply the same tokenizer
 /// options used when creating an FTS index.
+/// The first use of a supported Jieba or Lindera tokenizer installs its default
+/// dictionary. Set `LANCE_LANGUAGE_MODEL_HOME` to use your own model files.
 pub fn tokenize(query: &str, params: &InvertedIndexParams) -> Result<Vec<FtsToken>> {
+    if let Some(model) = crate::index::tokenizer_model::Model::for_params(params)? {
+        model.ensure()?;
+    }
+    tokenize_with_params(query, params)
+}
+
+fn tokenize_with_params(query: &str, params: &InvertedIndexParams) -> Result<Vec<FtsToken>> {
     let mut tokenizer = params.build().map_err(|err| Error::InvalidInput {
         message: format!("Failed to build tokenizer: {}", err),
     })?;
@@ -693,6 +706,35 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
 
     /// Add new records to the table.
     async fn add(&self, add: AddDataBuilder) -> Result<AddResult>;
+    #[doc(hidden)]
+    async fn begin_staged_write(&self, _mode: AddDataMode) -> Result<StagedWriteId> {
+        Err(staged_write::unsupported())
+    }
+    #[doc(hidden)]
+    async fn open_staged_write(&self, _id: &StagedWriteId) -> Result<()> {
+        Err(staged_write::unsupported())
+    }
+    #[doc(hidden)]
+    async fn staged_write_schema(&self, _id: &StagedWriteId) -> Result<SchemaRef> {
+        Err(staged_write::unsupported())
+    }
+    #[doc(hidden)]
+    async fn stage_add(
+        &self,
+        _id: &StagedWriteId,
+        _add: AddDataBuilder,
+        _key: uuid::Uuid,
+    ) -> Result<()> {
+        Err(staged_write::unsupported())
+    }
+    #[doc(hidden)]
+    async fn commit_staged_write(&self, _id: &StagedWriteId) -> Result<AddResult> {
+        Err(staged_write::unsupported())
+    }
+    #[doc(hidden)]
+    async fn abort_staged_write(&self, _id: &StagedWriteId) -> Result<()> {
+        Err(staged_write::unsupported())
+    }
     /// Delete rows from the table matching the given [`Predicate`].
     async fn delete(&self, predicate: Predicate<'_>) -> Result<DeleteResult>;
     /// Update rows in the table.
@@ -736,7 +778,7 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     async fn merge_insert(
         &self,
         params: MergeInsertBuilder,
-        new_data: Box<dyn RecordBatchReader + Send>,
+        new_data: Box<dyn Scannable>,
     ) -> Result<MergeResult>;
     /// Set the unenforced primary key for the table to a single column.
     ///
@@ -1286,6 +1328,7 @@ pub struct Table {
     inner: Arc<dyn BaseTable>,
     database: Option<Arc<dyn Database>>,
     embedding_registry: Arc<dyn EmbeddingRegistry>,
+    source_collect_threshold_bytes: usize,
 }
 
 #[cfg(all(test, feature = "remote"))]
@@ -1311,6 +1354,8 @@ mod test_utils {
                 database: Some(database),
                 // Registry is unused.
                 embedding_registry: Arc::new(MemoryRegistry::new()),
+                source_collect_threshold_bytes:
+                    crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
             }
         }
 
@@ -1335,6 +1380,8 @@ mod test_utils {
                 database: Some(database),
                 // Registry is unused.
                 embedding_registry: Arc::new(MemoryRegistry::new()),
+                source_collect_threshold_bytes:
+                    crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
             }
         }
 
@@ -1357,6 +1404,8 @@ mod test_utils {
                 database: Some(database),
                 // Registry is unused.
                 embedding_registry: Arc::new(MemoryRegistry::new()),
+                source_collect_threshold_bytes:
+                    crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
             }
         }
 
@@ -1381,6 +1430,8 @@ mod test_utils {
                 database: Some(database),
                 // Registry is unused.
                 embedding_registry: Arc::new(MemoryRegistry::new()),
+                source_collect_threshold_bytes:
+                    crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
             }
         }
 
@@ -1409,6 +1460,8 @@ mod test_utils {
                 database: Some(database),
                 // Registry is unused.
                 embedding_registry: Arc::new(MemoryRegistry::new()),
+                source_collect_threshold_bytes:
+                    crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
             }
         }
     }
@@ -1426,6 +1479,8 @@ impl From<Arc<dyn BaseTable>> for Table {
             inner,
             database: None,
             embedding_registry: Arc::new(MemoryRegistry::new()),
+            source_collect_threshold_bytes:
+                crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
         }
     }
 }
@@ -1436,6 +1491,8 @@ impl Table {
             inner,
             database: Some(database),
             embedding_registry: Arc::new(MemoryRegistry::new()),
+            source_collect_threshold_bytes:
+                crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
         }
     }
 
@@ -1465,7 +1522,19 @@ impl Table {
             inner,
             database: Some(database),
             embedding_registry,
+            source_collect_threshold_bytes:
+                crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
         }
+    }
+
+    pub(crate) fn with_source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
+        self.source_collect_threshold_bytes = bytes;
+        self
+    }
+
+    /// The default non-rescannable merge source collection threshold in bytes for this table.
+    pub fn source_collect_threshold_bytes(&self) -> usize {
+        self.source_collect_threshold_bytes
     }
 
     /// Cast as [`NativeTable`], or return None it if is not a [`NativeTable`].
@@ -1510,6 +1579,7 @@ impl Table {
             inner: self.inner.query_snapshot().await?,
             database: self.database.clone(),
             embedding_registry: self.embedding_registry.clone(),
+            source_collect_threshold_bytes: self.source_collect_threshold_bytes,
         })
     }
 
@@ -1523,6 +1593,7 @@ impl Table {
                 .await?,
             database: self.database.clone(),
             embedding_registry: self.embedding_registry.clone(),
+            source_collect_threshold_bytes: self.source_collect_threshold_bytes,
         })
     }
 
@@ -1767,6 +1838,44 @@ impl Table {
             Box::new(data),
             Some(self.embedding_registry.clone()),
         )
+    }
+
+    /// Begin a write that publishes only when [`StagedWrite::commit`] is called.
+    ///
+    /// Workers and the committing process can open the same table and branch
+    /// and use the returned ID. The table must be writable. Enterprise requires
+    /// a server with multipart write support.
+    ///
+    /// ```
+    /// use lancedb::{Table, table::AddDataMode};
+    ///
+    /// # async fn example(table: &Table, worker_table: &Table) -> lancedb::Result<()> {
+    /// let write = table.begin_write(AddDataMode::Append).await?;
+    /// let worker = worker_table.open_write(write.id()).await?;
+    /// let batch = arrow_array::record_batch!(("id", Int32, [1, 2, 3])).unwrap();
+    /// worker.add(batch).idempotency_key("task-1").execute().await?;
+    /// let version = write.commit().await?.version;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn begin_write(&self, mode: AddDataMode) -> Result<StagedWrite> {
+        let id = self.inner.begin_staged_write(mode).await?;
+        Ok(StagedWrite::new(
+            id,
+            self.inner.clone(),
+            self.embedding_registry.clone(),
+        ))
+    }
+
+    /// Reopen a staged write on its original writable table and branch.
+    pub async fn open_write(&self, write_id: impl AsRef<str>) -> Result<StagedWrite> {
+        let id = write_id.as_ref().parse()?;
+        self.inner.open_staged_write(&id).await?;
+        Ok(StagedWrite::new(
+            id,
+            self.inner.clone(),
+            self.embedding_registry.clone(),
+        ))
     }
 
     /// Update existing records in the Table
@@ -2024,6 +2133,7 @@ impl Table {
             self.inner.clone(),
             on.iter().map(|s| s.to_string()).collect(),
         )
+        .with_default_source_collect_threshold_bytes(self.source_collect_threshold_bytes)
     }
 
     /// Create a [`Query`] Builder.
@@ -3112,6 +3222,7 @@ impl Table {
             inner,
             database: self.database.clone(),
             embedding_registry: self.embedding_registry.clone(),
+            source_collect_threshold_bytes: self.source_collect_threshold_bytes,
         })
     }
 
@@ -3213,6 +3324,25 @@ impl Table {
         self.inner.list_versions().await
     }
 
+    /// Run the index maintenance stage of [`Self::optimize`].
+    ///
+    /// See [`OptimizeOptions`] for selecting indices, merging segments, and retraining.
+    /// LanceDB Enterprise returns [`Error::NotSupported`] for this action.
+    ///
+    /// ```
+    /// use lancedb::{Table, table::OptimizeOptions};
+    /// # async fn update_index(table: &Table) -> lancedb::Result<()> {
+    /// let mut options = OptimizeOptions::default();
+    /// options.index_names = Some(vec!["id_idx".into()]);
+    /// table.optimize_indices(options).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn optimize_indices(&self, options: OptimizeOptions) -> Result<()> {
+        self.optimize(OptimizeAction::Index(options)).await?;
+        Ok(())
+    }
+
     /// List all indices that have been created with [`Self::create_index`].
     ///
     /// On older remote servers, indices named `.`, `..` or the empty string are
@@ -3224,13 +3354,10 @@ impl Table {
 
     /// Tokenize a full-text search query using the tokenizer configured on an FTS index.
     ///
-    /// Model-backed tokenizers such as `jieba/*` and `lindera/*` are rebuilt in
-    /// the client process from index metadata. In LanceDB Enterprise, this means the
-    /// same tokenizer model files must also exist locally, and must match the
-    /// files the server uses: the client cannot detect a mismatch, so it may
-    /// return tokens the server's index never produces. If the model files are
-    /// missing, this returns an error naming the tokenizer and
-    /// `LANCE_LANGUAGE_MODEL_HOME`.
+    /// This runs on the client and downloads supported Jieba and Lindera dictionaries
+    /// on first use. For an Enterprise index, the client dictionary must match the
+    /// server's dictionary. Set `LANCE_LANGUAGE_MODEL_HOME` to use preinstalled
+    /// model files and disable downloads.
     pub async fn tokenize(&self, query: &str, index_name: &str) -> Result<Vec<FtsToken>> {
         let indices = self.inner.list_indices().await?;
         let matches = indices
@@ -3255,17 +3382,14 @@ impl Table {
                 message: format!("Index '{}' is not a full text search index", index_name),
             });
         }
-        self.tokenize_with_index(query, index, index_name)
+        self.tokenize_with_index(query, index, index_name).await
     }
 
     /// Tokenize a full-text search query using the tokenizer configured on the
     /// FTS index for a column.
     ///
-    /// The column must have exactly one FTS index. Model-backed tokenizers such
-    /// as `jieba/*` and `lindera/*` are rebuilt in the client process from
-    /// index metadata. In LanceDB Enterprise, this means the same tokenizer model
-    /// files must also exist locally, and must match the files the server uses
-    /// (see [`Self::tokenize`]).
+    /// The column must have exactly one FTS index. See [`Self::tokenize`] for
+    /// client dictionary setup and Enterprise requirements.
     pub async fn tokenize_with_column(&self, query: &str, column: &str) -> Result<Vec<FtsToken>> {
         let schema = self.inner.schema().await?;
         let (column, _) = resolve_arrow_field_path(schema.as_ref(), column)?;
@@ -3297,7 +3421,7 @@ impl Table {
         self.tokenize(query, &index.name).await
     }
 
-    fn tokenize_with_index(
+    async fn tokenize_with_index(
         &self,
         query: &str,
         index: &IndexConfig,
@@ -3321,24 +3445,26 @@ impl Table {
                 ),
             }
         })?;
-        let model_backed_tokenizer = serde_json::from_str::<serde_json::Value>(details)
-            .ok()
-            .and_then(|details| {
-                let tokenizer = details.get("base_tokenizer")?.as_str()?.to_string();
-                (tokenizer.starts_with("jieba/") || tokenizer.starts_with("lindera/"))
-                    .then_some(tokenizer)
-            });
-        tokenize(query, &params).map_err(|err| match err {
+        let tokenizer = lance_index::pbold::InvertedIndexDetails::try_from(&params)?
+            .base_tokenizer
+            .unwrap_or_default();
+        if let Some(model) = crate::index::tokenizer_model::Model::for_name(&tokenizer) {
+            model.ensure_async().await?;
+        }
+        tokenize_with_params(query, &params).map_err(|err| match err {
             Error::InvalidInput { message } => {
                 let mut message = format!(
                     "{} for full text search index '{}' for {}",
                     message, index.name, selector_description
                 );
-                if let Some(tokenizer) = model_backed_tokenizer {
+                if tokenizer == "jieba"
+                    || tokenizer.starts_with("jieba/")
+                    || tokenizer.starts_with("lindera/")
+                {
                     message.push_str(&format!(
                         ". tokenize() runs on the client: the '{}' tokenizer is rebuilt \
                          in this process from the index metadata, so its model files must \
-                         be available under LANCE_LANGUAGE_MODEL_HOME and, for remote \
+                         be available under LANCE_LANGUAGE_MODEL_HOME and, for Enterprise \
                          tables, match the files the server uses",
                         tokenizer
                     ));
@@ -3537,6 +3663,7 @@ impl Table {
             inner,
             database: self.database.clone(),
             embedding_registry: self.embedding_registry.clone(),
+            source_collect_threshold_bytes: self.source_collect_threshold_bytes,
         })
     }
 
@@ -3559,6 +3686,7 @@ impl Table {
             inner,
             database: self.database.clone(),
             embedding_registry: self.embedding_registry.clone(),
+            source_collect_threshold_bytes: self.source_collect_threshold_bytes,
         })
     }
 
@@ -3590,7 +3718,11 @@ impl Table {
         self.inner.current_branch()
     }
 
-    /// Retrieve statistics on the table
+    /// Retrieve table and fragment statistics.
+    ///
+    /// In LanceDB Enterprise, statistics for a checked-out version require
+    /// server support for versioned table statistics. Older servers return
+    /// statistics for the latest version of the selected branch.
     pub async fn stats(&self) -> Result<TableStatistics> {
         self.inner.stats().await
     }
@@ -4152,6 +4284,36 @@ impl NativeTable {
         }
     }
 
+    fn map_create_insert_error(name: &str, err: lance::Error) -> Error {
+        if matches!(err, lance::Error::DatasetAlreadyExists { .. }) {
+            return Error::TableAlreadyExists {
+                name: name.to_string(),
+            };
+        }
+        // In Lance v16.0.0-beta.11+, when a local CommitHandler returns
+        // `CommitError::OtherError(DatasetAlreadyExists)` after another writer
+        // committed version 1 under the opposite manifest naming scheme (V1 vs V2),
+        // `verify_commit_outcome` sees a scheme mismatch and wraps the handler's
+        // `DatasetAlreadyExists` inside `CommitStatusUnknownError`. Unwrap only
+        // when the underlying source is explicitly `DatasetAlreadyExists` so
+        // genuinely ambiguous I/O failures remain `CommitStatusUnknownError`.
+        if err.is_commit_status_unknown() {
+            let mut source: Option<&(dyn std::error::Error + 'static)> =
+                std::error::Error::source(&err);
+            while let Some(cur) = source {
+                if let Some(lance_err) = cur.downcast_ref::<lance::Error>()
+                    && matches!(lance_err, lance::Error::DatasetAlreadyExists { .. })
+                {
+                    return Error::TableAlreadyExists {
+                        name: name.to_string(),
+                    };
+                }
+                source = cur.source();
+            }
+        }
+        err.into()
+    }
+
     /// Creates a new Table
     ///
     /// # Arguments
@@ -4190,21 +4352,23 @@ impl NativeTable {
             ..Default::default()
         });
         // patch the params if we have a write store wrapper
-        let params = match write_store_wrapper.clone() {
+        let mut params = match write_store_wrapper.clone() {
             Some(wrapper) => params.patch_with_store_wrapper(wrapper)?,
             None => params,
         };
+        if write_store_wrapper.is_none() {
+            crate::database::listing_staging::maybe_attach_atomic_initial_version_commit_handler(
+                uri,
+                &mut params,
+            )
+            .await?;
+        }
 
         let insert_builder = InsertBuilder::new(uri).with_params(&params);
         let dataset = insert_builder
             .execute_stream(batches)
             .await
-            .map_err(|e| match e {
-                lance::Error::DatasetAlreadyExists { .. } => Error::TableAlreadyExists {
-                    name: name.to_string(),
-                },
-                e => e.into(),
-            })?;
+            .map_err(|e| Self::map_create_insert_error(name, e))?;
 
         let id = Self::build_id(&namespace, name);
 
@@ -4344,21 +4508,23 @@ impl NativeTable {
         store_params.storage_options_accessor = Some(accessor);
 
         // Patch the params if we have a write store wrapper
-        let params = match write_store_wrapper.clone() {
+        let mut params = match write_store_wrapper.clone() {
             Some(wrapper) => params.patch_with_store_wrapper(wrapper)?,
             None => params,
         };
+        if write_store_wrapper.is_none() {
+            crate::database::listing_staging::maybe_attach_atomic_initial_version_commit_handler(
+                uri,
+                &mut params,
+            )
+            .await?;
+        }
 
         let insert_builder = InsertBuilder::new(uri).with_params(&params);
         let dataset = insert_builder
             .execute_stream(batches)
             .await
-            .map_err(|e| match e {
-                lance::Error::DatasetAlreadyExists { .. } => Error::TableAlreadyExists {
-                    name: name.to_string(),
-                },
-                e => e.into(),
-            })?;
+            .map_err(|e| Self::map_create_insert_error(name, e))?;
 
         let id = Self::build_id(&namespace, name);
 
@@ -4517,6 +4683,22 @@ impl NativeTable {
         self.dataset.update(dataset);
         Ok(())
     }
+}
+
+fn validate_embedded_add(table_schema: &Schema, add: &AddDataBuilder) -> Result<()> {
+    computed_columns::ensure_supported_function_metadata(table_schema)?;
+    let input_schema = add.data.schema();
+    computed_columns::ensure_not_written(
+        table_schema,
+        input_schema
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str()),
+    )?;
+    if matches!(add.mode, AddDataMode::Overwrite) {
+        computed_columns::ensure_no_foreign_declarations(input_schema.fields())?;
+    }
+    Ok(())
 }
 
 #[async_trait::async_trait]
@@ -4718,6 +4900,48 @@ impl BaseTable for NativeTable {
         }
     }
 
+    async fn begin_staged_write(&self, mode: AddDataMode) -> Result<StagedWriteId> {
+        staged_write::native::NativeStagedWrite::begin(self, mode).await
+    }
+
+    async fn open_staged_write(&self, id: &StagedWriteId) -> Result<()> {
+        staged_write::native::NativeStagedWrite::open(self, id).await?;
+        Ok(())
+    }
+
+    async fn staged_write_schema(&self, id: &StagedWriteId) -> Result<SchemaRef> {
+        staged_write::native::NativeStagedWrite::open(self, id)
+            .await?
+            .schema()
+            .await
+    }
+
+    async fn stage_add(
+        &self,
+        id: &StagedWriteId,
+        add: AddDataBuilder,
+        key: uuid::Uuid,
+    ) -> Result<()> {
+        staged_write::native::NativeStagedWrite::open(self, id)
+            .await?
+            .add(self, add, key)
+            .await
+    }
+
+    async fn commit_staged_write(&self, id: &StagedWriteId) -> Result<AddResult> {
+        staged_write::native::NativeStagedWrite::open(self, id)
+            .await?
+            .commit(self)
+            .await
+    }
+
+    async fn abort_staged_write(&self, id: &StagedWriteId) -> Result<()> {
+        staged_write::native::NativeStagedWrite::open(self, id)
+            .await?
+            .abort()
+            .await
+    }
+
     async fn add(&self, mut add: AddDataBuilder) -> Result<AddResult> {
         let table_def = self.table_definition().await?;
 
@@ -4727,14 +4951,7 @@ impl BaseTable for NativeTable {
         crate::materialized_view::ensure_not_a_view(&self.name, &ds.schema().metadata, "add to")?;
 
         let table_schema = Schema::from(&ds.schema().clone());
-        computed_columns::ensure_supported_function_metadata(&table_schema)?;
-        computed_columns::ensure_not_written(
-            &table_schema,
-            add.data.schema().fields().iter().map(|f| f.name().as_str()),
-        )?;
-        if matches!(add.mode, AddDataMode::Overwrite) {
-            computed_columns::ensure_no_foreign_declarations(add.data.schema().fields())?;
-        }
+        validate_embedded_add(&table_schema, &add)?;
 
         let num_partitions = if let Some(parallelism) = add.write_parallelism {
             parallelism
@@ -4806,8 +5023,12 @@ impl BaseTable for NativeTable {
             let exec = insert_exec.clone();
             let ctx = task_ctx.clone();
             let tracker = tracker_for_tasks.clone();
+            // Register the partition before it is scheduled: a partition that is
+            // queued but never polled still counts as an unfinished writer, so
+            // completion cannot fire while it is pending.
+            let guard = tracker.as_ref().map(|t| t.track_task());
             handles.push(tokio::spawn(async move {
-                let _guard = tracker.as_ref().map(|t| t.track_task());
+                let _guard = guard;
                 let mut stream = exec
                     .execute(partition, ctx)
                     .map_err(|e| -> Error { e.into() })?;
@@ -4901,10 +5122,10 @@ impl BaseTable for NativeTable {
     async fn merge_insert(
         &self,
         params: MergeInsertBuilder,
-        new_data: Box<dyn RecordBatchReader + Send>,
+        new_data: Box<dyn Scannable>,
     ) -> Result<MergeResult> {
         self.dataset.ensure_mutable()?;
-        let source_schema = arrow_array::RecordBatchReader::schema(&new_data);
+        let source_schema = new_data.schema();
         self.ensure_not_a_view("merge insert into").await?;
         computed_columns::ensure_not_written(
             &Schema::from(self.dataset.get().await?.schema()),

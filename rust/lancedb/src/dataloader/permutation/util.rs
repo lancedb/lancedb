@@ -29,9 +29,15 @@ pub enum TemporaryDirectory {
 
 impl TemporaryDirectory {
     pub fn create_temp_dir(&self) -> Result<TempDir> {
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
         match self {
-            Self::OsDefault => tempfile::tempdir(),
-            Self::Specific(path) => tempfile::Builder::default().tempdir_in(path),
+            Self::OsDefault => builder.tempdir(),
+            Self::Specific(path) => builder.tempdir_in(path),
             Self::None => {
                 return Err(Error::Runtime {
                     message: "No temporary directory was supplied and this operation requires spilling to disk".to_string(),
@@ -95,4 +101,38 @@ pub fn rename_column(
         renamed_stream,
         new_schema_clone,
     )))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn test_create_temp_dir_sets_0700_permissions_unix() {
+        let os_dir = TemporaryDirectory::OsDefault.create_temp_dir().unwrap();
+        let os_mode = std::fs::metadata(os_dir.path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            os_mode, 0o700,
+            "OsDefault spill temp dir must be created with 0o700 permissions"
+        );
+
+        let custom_root = tempfile::tempdir().unwrap();
+        let specific_dir = TemporaryDirectory::Specific(custom_root.path().to_path_buf())
+            .create_temp_dir()
+            .unwrap();
+        let specific_mode = std::fs::metadata(specific_dir.path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            specific_mode, 0o700,
+            "Specific spill temp dir must be created with 0o700 permissions"
+        );
+    }
 }

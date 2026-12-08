@@ -52,9 +52,18 @@ pub struct SdkSqlExecutor {
     database: String,
     authentication: crate::server_config::Authentication,
     tls: crate::server_config::TlsOptions,
+    azure_storage_account_name: Option<String>,
 }
 
 impl SdkSqlExecutor {
+    pub(crate) fn from_connection(conn: &crate::server_config::ResolvedConnection) -> Self {
+        let mut executor =
+            Self::new_with_authentication(String::new(), conn.authentication.clone())
+                .with_tls(conn.tls.clone());
+        executor.azure_storage_account_name = conn.azure_storage_account_name.clone();
+        executor
+    }
+
     pub fn new_with_authentication(
         server_url: String,
         authentication: crate::server_config::Authentication,
@@ -65,6 +74,7 @@ impl SdkSqlExecutor {
             database: "test".into(),
             authentication,
             tls: Default::default(),
+            azure_storage_account_name: None,
         }
     }
 
@@ -94,7 +104,13 @@ impl SqlQueryExecutor for SdkSqlExecutor {
             builder = builder.default_namespace_path(namespace.split('$'));
         }
         let query = builder.execute().await?;
-        let batches: Vec<RecordBatch> = query.reader().await?.try_collect().await?;
+        let reader = query.reader().await?;
+        let schema = reader.schema();
+        let mut batches: Vec<RecordBatch> = reader.try_collect().await?;
+        if batches.is_empty() {
+            // Flight can send a schema without sending any record batches.
+            batches.push(RecordBatch::new_empty(schema));
+        }
         Ok(batches.into())
     }
 
@@ -120,6 +136,9 @@ impl SqlQueryExecutor for SdkSqlExecutor {
             Authentication::ApiKey(key) => builder.api_key(key),
             _ => builder.api_key(""),
         };
+        if let Some(account) = &self.azure_storage_account_name {
+            builder = builder.storage_option("azure_storage_account_name", account);
+        }
         let mut config =
             crate::lancedb_client_config(&self.tls, &self.authentication).unwrap_or_default();
         // Preserve the CLI's bounded startup probe, including the TLS handshake.

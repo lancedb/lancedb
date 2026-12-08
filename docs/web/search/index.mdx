@@ -10,7 +10,7 @@ availability:
 
 import { PyScanBatches, PyVectorSearch, TsVectorSearchBody, TsVectorSearchTail } from '/snippets/search_examples.mdx';
 import { RsScanBatches } from '/snippets/search_filter_search.mdx';
-import { RsExampleBody as RsVectorSearchBody, RsExampleTail as RsVectorSearchTail } from '/snippets/search_vector_search.mdx';
+import { RsExampleBody, RsExampleTail } from '/snippets/search_vector_search.mdx';
 
 LanceDB supports vector, full-text and hybrid search. Use vector search to find
 similar content, full-text search to match words, or hybrid search to combine
@@ -61,7 +61,7 @@ and removes it when finished.
 {TsVectorSearchBody + "\n" + TsVectorSearchTail}
 </CodeBlock>
 <CodeBlock filename="Rust" language="rust" icon="rust">
-{RsVectorSearchBody + "\n" + RsVectorSearchTail}
+{RsExampleBody + "\n" + RsExampleTail}
 </CodeBlock>
 </CodeGroup>
 
