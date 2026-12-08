@@ -118,3 +118,17 @@ def test_jina_add_with_null_text(tmp_path, monkeypatch):
     vectors = table.to_arrow().sort_by("text")["vector"].to_pylist()
     assert table.count_rows() == 3
     assert [v is None for v in vectors] == [False, False, True]
+
+
+@pytest.mark.parametrize("texts", [["alpha", "beta"], ["alpha", None, "beta"]])
+def test_jina_source_embeddings_reject_incomplete_response(monkeypatch, texts):
+    func = get_registry().get("jina").create(name="jina-embeddings-v3")
+    # Jina answered for only one of the two texts.
+    monkeypatch.setattr(
+        type(func),
+        "_generate_embeddings",
+        lambda self, input, *args, **kwargs: [[2.0, 2.0]],
+    )
+
+    with pytest.raises(ValueError, match="returned 1 embeddings for 2 inputs"):
+        func.compute_source_embeddings(texts)

@@ -194,6 +194,11 @@ class JinaEmbeddings(EmbeddingFunction):
         embeddings: List[Union[np.array, None]] = [None] * len(inputs)
         if present:
             computed = self._compute_source_embeddings([inputs[i] for i in present])
+            if len(computed) != len(present):
+                raise ValueError(
+                    f"{type(self).__name__} returned {len(computed)} embeddings "
+                    f"for {len(present)} inputs"
+                )
             for i, embedding in zip(present, computed):
                 embeddings[i] = embedding
         return embeddings
