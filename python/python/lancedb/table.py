@@ -6184,6 +6184,9 @@ class LanceTable(Table):
                     num_bits = getattr(config, "num_bits", 8)
                     if num_bits is not None:
                         quantization_kwargs["num_bits"] = num_bits
+                    kmeans_algorithm = getattr(config, "kmeans_algorithm", None)
+                    if kmeans_algorithm is not None:
+                        quantization_kwargs["kmeans_algorithm"] = kmeans_algorithm
 
                     _create_accelerated_index(
                         dataset,

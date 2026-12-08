@@ -55,6 +55,23 @@ is only valid for binary vectors.
 
 ***
 
+### kmeansAlgorithm?
+
+```ts
+optional kmeansAlgorithm: "lloyd" | "emeans";
+```
+
+The clustering algorithm used to train the IVF centroids: "lloyd" or "emeans".
+
+"emeans" (mini-batch e-means) trains substantially faster than "lloyd" with comparable
+recall. It supports only the "l2" and "cosine" distance types and ignores
+`maxIterations`. IVF training uses it when more than 256 partitions are trained from a
+sample.
+
+If unset, Lance's default ("lloyd") is used.
+
+***
+
 ### maxIterations?
 
 ```ts

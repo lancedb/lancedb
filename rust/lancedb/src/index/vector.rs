@@ -6,10 +6,14 @@
 //!
 //! Vector indices are only supported on fixed-size-list (tensor) columns of floating point
 //! values
+use std::str::FromStr;
+
 use lance::table::format::{IndexMetadata, Manifest};
+use lance_index::vector::kmeans::KMeansAlgorithm as LanceKMeansAlgorithm;
+use lance_index::vector::kmeans::emeans::EMeansParams;
 use serde::Serialize;
 
-use crate::DistanceType;
+use crate::{DistanceType, Error};
 
 pub struct VectorIndex {
     pub columns: Vec<String>,
@@ -35,6 +39,42 @@ impl VectorIndex {
             columns: fields,
             index_name: index.name.clone(),
             index_uuid: index.uuid.to_string(),
+        }
+    }
+}
+
+/// The clustering algorithm used to train IVF centroids and PQ codebooks.
+///
+/// See [`IvfPqIndexBuilder::kmeans_algorithm`] for details.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KMeansAlgorithm {
+    /// Classic Lloyd iterations bounded by `max_iterations`.  This is Lance's default.
+    Lloyd,
+    /// Mini-batch e-means.  It trains faster than Lloyd with comparable recall, ignores
+    /// `max_iterations`, and supports only the `l2` and `cosine` distance types.
+    EMeans,
+}
+
+impl FromStr for KMeansAlgorithm {
+    type Err = Error;
+
+    fn from_str(value: &str) -> crate::Result<Self> {
+        match value.to_lowercase().as_str() {
+            "lloyd" => Ok(Self::Lloyd),
+            "emeans" => Ok(Self::EMeans),
+            _ => Err(Error::InvalidInput {
+                message: format!("kmeans_algorithm must be 'lloyd' or 'emeans', got '{value}'"),
+            }),
+        }
+    }
+}
+
+impl From<KMeansAlgorithm> for LanceKMeansAlgorithm {
+    fn from(value: KMeansAlgorithm) -> Self {
+        match value {
+            KMeansAlgorithm::Lloyd => Self::Lloyd,
+            KMeansAlgorithm::EMeans => Self::EMeans(EMeansParams::default()),
         }
     }
 }
@@ -104,6 +144,21 @@ macro_rules! impl_ivf_params_setter {
         /// The default value is 50.
         pub fn max_iterations(mut self, max_iterations: u32) -> Self {
             self.max_iterations = max_iterations;
+            self
+        }
+
+        /// The clustering algorithm used to train the IVF centroids (and the PQ codebooks,
+        /// for PQ indices).
+        ///
+        /// [`KMeansAlgorithm::EMeans`] trains substantially faster than
+        /// [`KMeansAlgorithm::Lloyd`] with comparable recall.  It supports only the `l2` and
+        /// `cosine` distance types and ignores `max_iterations`.  Lance applies it to IVF
+        /// training when more than 256 partitions are trained from a sample, and to PQ
+        /// codebooks trained from scratch.
+        ///
+        /// If unset, Lance's default ([`KMeansAlgorithm::Lloyd`]) is used.
+        pub fn kmeans_algorithm(mut self, kmeans_algorithm: KMeansAlgorithm) -> Self {
+            self.kmeans_algorithm = Some(kmeans_algorithm);
             self
         }
 
@@ -189,6 +244,8 @@ pub struct IvfFlatIndexBuilder {
     pub(crate) max_iterations: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) target_partition_size: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) kmeans_algorithm: Option<KMeansAlgorithm>,
 }
 
 impl Default for IvfFlatIndexBuilder {
@@ -199,6 +256,7 @@ impl Default for IvfFlatIndexBuilder {
             sample_rate: 256,
             max_iterations: 50,
             target_partition_size: None,
+            kmeans_algorithm: None,
         }
     }
 }
@@ -224,6 +282,8 @@ pub struct IvfSqIndexBuilder {
     pub(crate) max_iterations: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) target_partition_size: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) kmeans_algorithm: Option<KMeansAlgorithm>,
 }
 
 impl Default for IvfSqIndexBuilder {
@@ -234,6 +294,7 @@ impl Default for IvfSqIndexBuilder {
             sample_rate: 256,
             max_iterations: 50,
             target_partition_size: None,
+            kmeans_algorithm: None,
         }
     }
 }
@@ -275,6 +336,8 @@ pub struct IvfPqIndexBuilder {
     pub(crate) max_iterations: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) target_partition_size: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) kmeans_algorithm: Option<KMeansAlgorithm>,
 
     // PQ
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -293,6 +356,7 @@ impl Default for IvfPqIndexBuilder {
             sample_rate: 256,
             max_iterations: 50,
             target_partition_size: None,
+            kmeans_algorithm: None,
         }
     }
 }
@@ -343,6 +407,8 @@ pub struct IvfRqIndexBuilder {
     pub(crate) max_iterations: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) target_partition_size: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) kmeans_algorithm: Option<KMeansAlgorithm>,
 }
 
 impl Default for IvfRqIndexBuilder {
@@ -354,6 +420,7 @@ impl Default for IvfRqIndexBuilder {
             sample_rate: 256,
             max_iterations: 50,
             target_partition_size: None,
+            kmeans_algorithm: None,
         }
     }
 }
@@ -390,6 +457,8 @@ pub struct IvfHnswPqIndexBuilder {
     pub(crate) max_iterations: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) target_partition_size: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) kmeans_algorithm: Option<KMeansAlgorithm>,
 
     // HNSW
     pub(crate) m: u32,
@@ -414,6 +483,7 @@ impl Default for IvfHnswPqIndexBuilder {
             m: 20,
             ef_construction: 300,
             target_partition_size: None,
+            kmeans_algorithm: None,
         }
     }
 }
@@ -445,6 +515,8 @@ pub struct IvfHnswSqIndexBuilder {
     pub(crate) max_iterations: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) target_partition_size: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) kmeans_algorithm: Option<KMeansAlgorithm>,
 
     // HNSW
     pub(crate) m: u32,
@@ -463,6 +535,7 @@ impl Default for IvfHnswSqIndexBuilder {
             m: 20,
             ef_construction: 300,
             target_partition_size: None,
+            kmeans_algorithm: None,
         }
     }
 }
@@ -490,6 +563,8 @@ pub struct IvfHnswFlatIndexBuilder {
     pub(crate) max_iterations: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) target_partition_size: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) kmeans_algorithm: Option<KMeansAlgorithm>,
 
     // HNSW
     pub(crate) m: u32,
@@ -506,6 +581,7 @@ impl Default for IvfHnswFlatIndexBuilder {
             m: 20,
             ef_construction: 300,
             target_partition_size: None,
+            kmeans_algorithm: None,
         }
     }
 }
@@ -514,4 +590,26 @@ impl IvfHnswFlatIndexBuilder {
     impl_distance_type_setter!();
     impl_ivf_params_setter!();
     impl_hnsw_params_setter!();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[rstest::rstest]
+    #[case::lloyd("lloyd", KMeansAlgorithm::Lloyd)]
+    #[case::emeans("emeans", KMeansAlgorithm::EMeans)]
+    #[case::mixed_case("EMeans", KMeansAlgorithm::EMeans)]
+    fn test_parse_kmeans_algorithm(#[case] value: &str, #[case] expected: KMeansAlgorithm) {
+        assert_eq!(value.parse::<KMeansAlgorithm>().unwrap(), expected);
+    }
+
+    #[test]
+    fn test_parse_kmeans_algorithm_rejects_unknown_value() {
+        let error = "kmeans++".parse::<KMeansAlgorithm>().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Invalid input, kmeans_algorithm must be 'lloyd' or 'emeans', got 'kmeans++'"
+        );
+    }
 }

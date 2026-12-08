@@ -1002,6 +1002,63 @@ async def test_create_ivf_index_reports_unsplittable_partitions(db_async):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "config,expected_index_type",
+    [
+        (IvfPq(num_partitions=2, kmeans_algorithm="emeans"), "IvfPq"),
+        (IvfFlat(num_partitions=2, kmeans_algorithm="emeans"), "IvfFlat"),
+        (IvfSq(num_partitions=2, kmeans_algorithm="lloyd"), "IvfSq"),
+        (IvfRq(num_partitions=2, kmeans_algorithm="emeans"), "IvfRq"),
+        (HnswPq(num_partitions=2, kmeans_algorithm="emeans"), "IvfHnswPq"),
+        (HnswSq(num_partitions=2, kmeans_algorithm="emeans"), "IvfHnswSq"),
+        (HnswFlat(num_partitions=2, kmeans_algorithm="emeans"), "IvfHnswFlat"),
+    ],
+)
+async def test_create_vector_index_kmeans_algorithm(
+    some_table: AsyncTable, config, expected_index_type
+):
+    await some_table.create_index("vector", config=config)
+    indices = await some_table.list_indices()
+    assert len(indices) == 1
+    assert indices[0].index_type == expected_index_type
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        HnswPq("l2", 64, 8, 8, 50, 256, 20, 300, None, "cuda"),
+        HnswSq("l2", 64, 50, 256, 20, 300, None, "cuda"),
+        IvfFlat("l2", 64, 50, 256, None, "cuda"),
+        IvfSq("l2", 64, 50, 256, None, "cuda"),
+        IvfPq("l2", 64, 8, 8, 50, 256, None, "cuda"),
+        IvfRq("l2", 64, 1, 50, 256, None, "cuda"),
+    ],
+)
+def test_kmeans_algorithm_keeps_accelerator_position(config):
+    # Positional calls written before kmeans_algorithm existed must still set
+    # accelerator.
+    assert (config.accelerator, config.kmeans_algorithm) == ("cuda", None)
+
+
+@pytest.mark.asyncio
+async def test_create_vector_index_kmeans_algorithm_errors(some_table: AsyncTable):
+    with pytest.raises(
+        ValueError, match="kmeans_algorithm must be 'lloyd' or 'emeans', got 'kmeans'"
+    ):
+        await some_table.create_index("vector", config=IvfPq(kmeans_algorithm="kmeans"))
+    # Lance owns the distance type check, so its error reaches the caller as-is.
+    with pytest.raises(
+        Exception, match="e-means supports only the l2 and cosine metrics"
+    ):
+        await some_table.create_index(
+            "vector",
+            config=IvfPq(
+                num_partitions=2, distance_type="dot", kmeans_algorithm="emeans"
+            ),
+        )
+
+
+@pytest.mark.asyncio
 async def test_create_4bit_ivfpq_index(some_table: AsyncTable):
     # Can create
     await some_table.create_index("vector", config=IvfPq(num_bits=4))

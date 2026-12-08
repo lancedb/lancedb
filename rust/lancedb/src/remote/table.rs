@@ -5642,7 +5642,7 @@ mod tests {
 
     use crate::index::vector::{
         IvfFlatIndexBuilder, IvfHnswFlatIndexBuilder, IvfHnswSqIndexBuilder, IvfRqIndexBuilder,
-        IvfSqIndexBuilder,
+        IvfSqIndexBuilder, KMeansAlgorithm,
     };
     use crate::remote::JSON_CONTENT_TYPE;
     use crate::remote::db::DEFAULT_SERVER_VERSION;
@@ -10050,6 +10050,20 @@ mod tests {
                 ),
             ),
             (
+                "IVF_PQ",
+                json!({
+                    "metric_type": "cosine",
+                    "sample_rate": 256,
+                    "max_iterations": 50,
+                    "kmeans_algorithm": "emeans",
+                }),
+                Index::IvfPq(
+                    IvfPqIndexBuilder::default()
+                        .distance_type(DistanceType::Cosine)
+                        .kmeans_algorithm(KMeansAlgorithm::EMeans),
+                ),
+            ),
+            (
                 "IVF_HNSW_SQ",
                 json!({
                     "metric_type": "l2",
@@ -10059,6 +10073,20 @@ mod tests {
                     "ef_construction": 300,
                 }),
                 Index::IvfHnswSq(Default::default()),
+            ),
+            (
+                "IVF_HNSW_SQ",
+                json!({
+                    "metric_type": "l2",
+                    "sample_rate": 256,
+                    "max_iterations": 50,
+                    "m": 20,
+                    "ef_construction": 300,
+                    "kmeans_algorithm": "lloyd",
+                }),
+                Index::IvfHnswSq(
+                    IvfHnswSqIndexBuilder::default().kmeans_algorithm(KMeansAlgorithm::Lloyd),
+                ),
             ),
             (
                 "IVF_HNSW_SQ",

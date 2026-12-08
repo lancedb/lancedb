@@ -137,6 +137,7 @@ Learn how to configure, build, and search LanceDB vector indexes, including buil
 | `num_sub_vectors` | Applies to `IVF_PQ`; defaults to `dimension // 16` (or `dimension // 8` if not a multiple of 16). Larger values produce better recall and slower search. |
 | `max_iterations` | Maximum number of k-means training iterations, for every IVF/HNSW index type. Default `50`. Increase for larger datasets or to improve training quality. |
 | `sample_rate` | Number of k-means training samples per partition, for every IVF/HNSW index type. Default `256`. Higher values increase both accuracy and training time. |
+| `kmeans_algorithm` | The clustering algorithm that trains IVF centroids and PQ codebooks, for every IVF/HNSW index type: `lloyd` (default) or `emeans`. `emeans` (mini-batch e-means) trains substantially faster with comparable recall, ignores `max_iterations`, and supports only the `l2` and `cosine` distance types. IVF training uses it when more than 256 partitions are trained from a sample. In TypeScript the option is `kmeansAlgorithm`. |
 
 #### Search-time Parameters
 

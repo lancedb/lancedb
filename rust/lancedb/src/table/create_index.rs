@@ -28,7 +28,7 @@ use crate::error::{Error, Result};
 
 /// Resolved column, index parameters and index type for one build.
 pub(super) type PreparedIndex = (String, Box<dyn lance::index::IndexParams>, IndexType);
-use crate::index::vector::{VectorIndex, suggested_num_sub_vectors};
+use crate::index::vector::{KMeansAlgorithm, VectorIndex, suggested_num_sub_vectors};
 use crate::index::{AutoIndex, Index};
 use crate::utils::{
     resolve_lance_fts_field_path, supported_vector_data_type, supports_btree_field,
@@ -73,6 +73,7 @@ impl NativeTable {
         target_partition_size: Option<u32>,
         sample_rate: u32,
         max_iterations: u32,
+        kmeans_algorithm: Option<KMeansAlgorithm>,
     ) -> IvfBuildParams {
         let mut ivf_params = match (num_partitions, target_partition_size) {
             (Some(num_partitions), _) => IvfBuildParams::new(num_partitions as usize),
@@ -83,6 +84,9 @@ impl NativeTable {
         };
         ivf_params.sample_rate = sample_rate as usize;
         ivf_params.max_iters = max_iterations as usize;
+        if let Some(kmeans_algorithm) = kmeans_algorithm {
+            ivf_params.kmeans_algorithm = kmeans_algorithm.into();
+        }
         ivf_params
     }
 
@@ -390,6 +394,7 @@ impl NativeTable {
                     index.target_partition_size,
                     index.sample_rate,
                     index.max_iterations,
+                    index.kmeans_algorithm,
                 );
                 let lance_idx_params =
                     VectorIndexParams::with_ivf_flat_params(index.distance_type.into(), ivf_params);
@@ -402,6 +407,7 @@ impl NativeTable {
                     index.target_partition_size,
                     index.sample_rate,
                     index.max_iterations,
+                    index.kmeans_algorithm,
                 );
                 let sq_params = SQBuildParams {
                     sample_rate: index.sample_rate as usize,
@@ -422,12 +428,16 @@ impl NativeTable {
                     index.target_partition_size,
                     index.sample_rate,
                     index.max_iterations,
+                    index.kmeans_algorithm,
                 );
                 let num_sub_vectors =
                     Self::get_num_sub_vectors(index.num_sub_vectors, dim, index.num_bits);
                 let num_bits = index.num_bits.unwrap_or(8) as usize;
                 let mut pq_params = PQBuildParams::new(num_sub_vectors as usize, num_bits);
                 pq_params.max_iters = index.max_iterations as usize;
+                if let Some(kmeans_algorithm) = index.kmeans_algorithm {
+                    pq_params.kmeans_algorithm = kmeans_algorithm.into();
+                }
                 let lance_idx_params = VectorIndexParams::with_ivf_pq_params(
                     index.distance_type.into(),
                     ivf_params,
@@ -442,6 +452,7 @@ impl NativeTable {
                     index.target_partition_size,
                     index.sample_rate,
                     index.max_iterations,
+                    index.kmeans_algorithm,
                 );
                 let rq_params = index
                     .num_bits
@@ -462,16 +473,20 @@ impl NativeTable {
                     index.target_partition_size,
                     index.sample_rate,
                     index.max_iterations,
+                    index.kmeans_algorithm,
                 );
                 let num_sub_vectors =
                     Self::get_num_sub_vectors(index.num_sub_vectors, dim, index.num_bits);
                 let hnsw_params = HnswBuildParams::default()
                     .num_edges(index.m as usize)
                     .ef_construction(index.ef_construction as usize);
-                let pq_params = PQBuildParams::new(
+                let mut pq_params = PQBuildParams::new(
                     num_sub_vectors as usize,
                     index.num_bits.unwrap_or(8) as usize,
                 );
+                if let Some(kmeans_algorithm) = index.kmeans_algorithm {
+                    pq_params.kmeans_algorithm = kmeans_algorithm.into();
+                }
                 let lance_idx_params = VectorIndexParams::with_ivf_hnsw_pq_params(
                     index.distance_type.into(),
                     ivf_params,
@@ -487,6 +502,7 @@ impl NativeTable {
                     index.target_partition_size,
                     index.sample_rate,
                     index.max_iterations,
+                    index.kmeans_algorithm,
                 );
                 let hnsw_params = HnswBuildParams::default()
                     .num_edges(index.m as usize)
@@ -510,6 +526,7 @@ impl NativeTable {
                     index.target_partition_size,
                     index.sample_rate,
                     index.max_iterations,
+                    index.kmeans_algorithm,
                 );
                 let hnsw_params = HnswBuildParams::default()
                     .num_edges(index.m as usize)
@@ -594,7 +611,7 @@ mod tests {
         FtsIndexBuilder, ZoneMapIndexBuilder,
     };
     use crate::index::vector::{
-        IvfHnswFlatIndexBuilder, IvfHnswPqIndexBuilder, IvfHnswSqIndexBuilder,
+        IvfHnswFlatIndexBuilder, IvfHnswPqIndexBuilder, IvfHnswSqIndexBuilder, KMeansAlgorithm,
     };
     use crate::query::{ExecutableQuery, QueryBase};
     use crate::table::optimize::{CompactionOptions, OptimizeAction};
@@ -788,6 +805,88 @@ mod tests {
 
         table.drop_index(index_name).await.unwrap();
         assert_eq!(table.list_indices().await.unwrap().len(), 0);
+    }
+
+    // num_bits = 4 trains 16 PQ codes, so 512 rows are enough for Lance to train the
+    // PQ codebooks with e-means instead of falling back to exact assignment.
+    #[rstest::rstest]
+    #[case::lloyd_l2(KMeansAlgorithm::Lloyd, crate::DistanceType::L2, None)]
+    #[case::emeans_l2(KMeansAlgorithm::EMeans, crate::DistanceType::L2, None)]
+    #[case::emeans_cosine(KMeansAlgorithm::EMeans, crate::DistanceType::Cosine, None)]
+    #[case::emeans_dot(
+        KMeansAlgorithm::EMeans,
+        crate::DistanceType::Dot,
+        Some("e-means supports only the l2 and cosine metrics")
+    )]
+    #[tokio::test]
+    async fn test_create_ivf_pq_index_kmeans_algorithm(
+        #[case] kmeans_algorithm: KMeansAlgorithm,
+        #[case] distance_type: crate::DistanceType,
+        #[case] expected_error: Option<&str>,
+    ) {
+        use crate::index::vector::IvfPqIndexBuilder;
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let dimension = 16;
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "embeddings",
+            DataType::FixedSizeList(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                dimension,
+            ),
+            false,
+        )]));
+        let float_arr = Float32Array::from_iter_values(
+            (0..512 * dimension as usize).map(|_| rand::random::<f32>()),
+        );
+        let vectors = Arc::new(create_fixed_size_list(float_arr, dimension).unwrap());
+        let batch = RecordBatch::try_new(schema, vec![vectors]).unwrap();
+        let table = conn.create_table("test", batch).execute().await.unwrap();
+
+        let builder = IvfPqIndexBuilder::default()
+            .distance_type(distance_type)
+            .num_partitions(2)
+            .num_bits(4)
+            .kmeans_algorithm(kmeans_algorithm);
+        let result = table
+            .create_index(&["embeddings"], Index::IvfPq(builder))
+            .execute()
+            .await;
+
+        match expected_error {
+            None => {
+                result.unwrap();
+                let stats = table.index_stats("embeddings_idx").await.unwrap().unwrap();
+                assert_eq!(stats.num_indexed_rows, 512);
+                assert_eq!(stats.distance_type, Some(distance_type));
+            }
+            Some(expected_error) => {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(expected_error), "unexpected error: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_build_ivf_params_kmeans_algorithm() {
+        use lance_index::vector::kmeans::KMeansAlgorithm as LanceKMeansAlgorithm;
+
+        let params = crate::table::NativeTable::build_ivf_params(None, None, 256, 50, None);
+        assert!(matches!(
+            params.kmeans_algorithm,
+            LanceKMeansAlgorithm::Lloyd
+        ));
+        let params = crate::table::NativeTable::build_ivf_params(
+            None,
+            None,
+            256,
+            50,
+            Some(KMeansAlgorithm::EMeans),
+        );
+        assert!(matches!(
+            params.kmeans_algorithm,
+            LanceKMeansAlgorithm::EMeans(_)
+        ));
     }
 
     #[rstest::rstest]

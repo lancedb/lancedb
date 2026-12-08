@@ -1876,6 +1876,47 @@ describe("When creating an index", () => {
     ).toBe(100);
   });
 
+  it.each([
+    ["IvfPq", Index.ivfPq({ numPartitions: 2, kmeansAlgorithm: "emeans" })],
+    ["IvfFlat", Index.ivfFlat({ numPartitions: 2, kmeansAlgorithm: "emeans" })],
+    ["IvfRq", Index.ivfRq({ numPartitions: 2, kmeansAlgorithm: "emeans" })],
+    ["IvfSq", Index.ivfSq({ numPartitions: 2, kmeansAlgorithm: "lloyd" })],
+    [
+      "IvfHnswPq",
+      Index.hnswPq({ numPartitions: 2, kmeansAlgorithm: "emeans" }),
+    ],
+    [
+      "IvfHnswSq",
+      Index.hnswSq({ numPartitions: 2, kmeansAlgorithm: "emeans" }),
+    ],
+  ])("should create %s with kmeansAlgorithm", async (indexType, config) => {
+    await tbl.createIndex("vec", { config });
+
+    const indices = await tbl.listIndices();
+    expect(indices).toHaveLength(1);
+    expect(indices[0].indexType).toBe(indexType);
+  });
+
+  it("should reject an unknown kmeansAlgorithm", () => {
+    expect(() =>
+      Index.ivfPq({
+        kmeansAlgorithm: "kmeans++" as unknown as "lloyd",
+      }),
+    ).toThrow("kmeans_algorithm must be 'lloyd' or 'emeans', got 'kmeans++'");
+  });
+
+  it("should surface the e-means distance type error", async () => {
+    await expect(
+      tbl.createIndex("vec", {
+        config: Index.ivfPq({
+          numPartitions: 2,
+          distanceType: "dot",
+          kmeansAlgorithm: "emeans",
+        }),
+      }),
+    ).rejects.toThrow("e-means supports only the l2 and cosine metrics");
+  });
+
   it("should prefer numPartitions over targetPartitionSize", async () => {
     await tbl.createIndex("vec", {
       config: Index.ivfFlat({ numPartitions: 2, targetPartitionSize: 100 }),

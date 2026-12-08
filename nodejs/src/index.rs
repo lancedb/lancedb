@@ -10,7 +10,7 @@ use lancedb::index::scalar::{
 };
 use lancedb::index::vector::{
     IvfFlatIndexBuilder, IvfHnswPqIndexBuilder, IvfHnswSqIndexBuilder, IvfPqIndexBuilder,
-    IvfRqIndexBuilder, IvfSqIndexBuilder,
+    IvfRqIndexBuilder, IvfSqIndexBuilder, KMeansAlgorithm,
 };
 use lancedb::tokenize as lancedb_tokenize;
 use napi_derive::napi;
@@ -18,6 +18,12 @@ use napi_derive::napi;
 use crate::error::NapiErrorExt;
 use crate::table::FtsToken;
 use crate::util::parse_distance_type;
+
+fn parse_kmeans_algorithm(kmeans_algorithm: &str) -> napi::Result<KMeansAlgorithm> {
+    kmeans_algorithm
+        .parse()
+        .map_err(|err: lancedb::Error| napi::Error::from_reason(err.to_string()))
+}
 
 #[napi]
 pub struct Index {
@@ -189,6 +195,7 @@ pub async fn tokenize(
 #[napi]
 impl Index {
     #[napi(factory)]
+    #[allow(clippy::too_many_arguments)]
     pub fn ivf_pq(
         distance_type: Option<String>,
         num_partitions: Option<u32>,
@@ -197,6 +204,7 @@ impl Index {
         max_iterations: Option<u32>,
         sample_rate: Option<u32>,
         target_partition_size: Option<u32>,
+        kmeans_algorithm: Option<String>,
     ) -> napi::Result<Self> {
         let mut ivf_pq_builder = IvfPqIndexBuilder::default();
         if let Some(distance_type) = distance_type {
@@ -221,6 +229,10 @@ impl Index {
         if let Some(sample_rate) = sample_rate {
             ivf_pq_builder = ivf_pq_builder.sample_rate(sample_rate);
         }
+        if let Some(kmeans_algorithm) = kmeans_algorithm {
+            ivf_pq_builder =
+                ivf_pq_builder.kmeans_algorithm(parse_kmeans_algorithm(&kmeans_algorithm)?);
+        }
         Ok(Self {
             inner: Mutex::new(Some(LanceDbIndex::IvfPq(ivf_pq_builder))),
         })
@@ -234,6 +246,7 @@ impl Index {
         max_iterations: Option<u32>,
         sample_rate: Option<u32>,
         target_partition_size: Option<u32>,
+        kmeans_algorithm: Option<String>,
     ) -> napi::Result<Self> {
         let mut ivf_rq_builder = IvfRqIndexBuilder::default();
         if let Some(distance_type) = distance_type {
@@ -255,6 +268,10 @@ impl Index {
         if let Some(sample_rate) = sample_rate {
             ivf_rq_builder = ivf_rq_builder.sample_rate(sample_rate);
         }
+        if let Some(kmeans_algorithm) = kmeans_algorithm {
+            ivf_rq_builder =
+                ivf_rq_builder.kmeans_algorithm(parse_kmeans_algorithm(&kmeans_algorithm)?);
+        }
         Ok(Self {
             inner: Mutex::new(Some(LanceDbIndex::IvfRq(ivf_rq_builder))),
         })
@@ -267,6 +284,7 @@ impl Index {
         max_iterations: Option<u32>,
         sample_rate: Option<u32>,
         target_partition_size: Option<u32>,
+        kmeans_algorithm: Option<String>,
     ) -> napi::Result<Self> {
         let mut ivf_sq_builder = IvfSqIndexBuilder::default();
         if let Some(distance_type) = distance_type {
@@ -285,6 +303,10 @@ impl Index {
         if let Some(sample_rate) = sample_rate {
             ivf_sq_builder = ivf_sq_builder.sample_rate(sample_rate);
         }
+        if let Some(kmeans_algorithm) = kmeans_algorithm {
+            ivf_sq_builder =
+                ivf_sq_builder.kmeans_algorithm(parse_kmeans_algorithm(&kmeans_algorithm)?);
+        }
         Ok(Self {
             inner: Mutex::new(Some(LanceDbIndex::IvfSq(ivf_sq_builder))),
         })
@@ -297,6 +319,7 @@ impl Index {
         max_iterations: Option<u32>,
         sample_rate: Option<u32>,
         target_partition_size: Option<u32>,
+        kmeans_algorithm: Option<String>,
     ) -> napi::Result<Self> {
         let mut ivf_flat_builder = IvfFlatIndexBuilder::default();
         if let Some(distance_type) = distance_type {
@@ -314,6 +337,10 @@ impl Index {
         }
         if let Some(sample_rate) = sample_rate {
             ivf_flat_builder = ivf_flat_builder.sample_rate(sample_rate);
+        }
+        if let Some(kmeans_algorithm) = kmeans_algorithm {
+            ivf_flat_builder =
+                ivf_flat_builder.kmeans_algorithm(parse_kmeans_algorithm(&kmeans_algorithm)?);
         }
         Ok(Self {
             inner: Mutex::new(Some(LanceDbIndex::IvfFlat(ivf_flat_builder))),
@@ -507,6 +534,7 @@ impl Index {
         m: Option<u32>,
         ef_construction: Option<u32>,
         target_partition_size: Option<u32>,
+        kmeans_algorithm: Option<String>,
     ) -> napi::Result<Self> {
         let mut hnsw_pq_builder = IvfHnswPqIndexBuilder::default();
         if let Some(distance_type) = distance_type {
@@ -534,12 +562,17 @@ impl Index {
         if let Some(ef_construction) = ef_construction {
             hnsw_pq_builder = hnsw_pq_builder.ef_construction(ef_construction);
         }
+        if let Some(kmeans_algorithm) = kmeans_algorithm {
+            hnsw_pq_builder =
+                hnsw_pq_builder.kmeans_algorithm(parse_kmeans_algorithm(&kmeans_algorithm)?);
+        }
         Ok(Self {
             inner: Mutex::new(Some(LanceDbIndex::IvfHnswPq(hnsw_pq_builder))),
         })
     }
 
     #[napi(factory)]
+    #[allow(clippy::too_many_arguments)]
     pub fn hnsw_sq(
         distance_type: Option<String>,
         num_partitions: Option<u32>,
@@ -548,6 +581,7 @@ impl Index {
         m: Option<u32>,
         ef_construction: Option<u32>,
         target_partition_size: Option<u32>,
+        kmeans_algorithm: Option<String>,
     ) -> napi::Result<Self> {
         let mut hnsw_sq_builder = IvfHnswSqIndexBuilder::default();
         if let Some(distance_type) = distance_type {
@@ -571,6 +605,10 @@ impl Index {
         }
         if let Some(ef_construction) = ef_construction {
             hnsw_sq_builder = hnsw_sq_builder.ef_construction(ef_construction);
+        }
+        if let Some(kmeans_algorithm) = kmeans_algorithm {
+            hnsw_sq_builder =
+                hnsw_sq_builder.kmeans_algorithm(parse_kmeans_algorithm(&kmeans_algorithm)?);
         }
         Ok(Self {
             inner: Mutex::new(Some(LanceDbIndex::IvfHnswSq(hnsw_sq_builder))),

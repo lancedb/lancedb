@@ -583,6 +583,16 @@ class HnswPq:
 
         This value controls the tradeoff between search performance and accuracy.
         faster search but less accurate results as higher value.
+    kmeans_algorithm: str, optional
+
+        The clustering algorithm used to train the IVF centroids and PQ codebooks:
+        "lloyd" or "emeans". If unset, Lance's default ("lloyd") is used.
+
+        "emeans" (mini-batch e-means) trains substantially faster than "lloyd"
+        with comparable recall. It supports only the "l2" and "cosine" distance
+        types and ignores ``max_iterations``. IVF training uses it when more than
+        256 partitions are trained from a sample; PQ codebooks use it when trained
+        from scratch on at least 16 rows per code.
     """
 
     distance_type: Literal["l2", "cosine", "dot"] = "l2"
@@ -597,6 +607,8 @@ class HnswPq:
     # Name of the accelerator (e.g. "cuda") to use for IVF training. When set,
     # create_index() dispatches to pylance to build the index on the accelerator.
     accelerator: Optional[str] = None
+    # Declared after accelerator so existing positional calls keep binding it.
+    kmeans_algorithm: Optional[Literal["lloyd", "emeans"]] = None
 
 
 @dataclass
@@ -693,6 +705,15 @@ class HnswSq:
 
         This value controls the tradeoff between search performance and accuracy.
         faster search but less accurate results as higher value.
+    kmeans_algorithm: str, optional
+
+        The clustering algorithm used to train the IVF centroids: "lloyd" or
+        "emeans". If unset, Lance's default ("lloyd") is used.
+
+        "emeans" (mini-batch e-means) trains substantially faster than "lloyd"
+        with comparable recall. It supports only the "l2" and "cosine" distance
+        types and ignores ``max_iterations``. IVF training uses it when more than
+        256 partitions are trained from a sample.
     """
 
     distance_type: Literal["l2", "cosine", "dot"] = "l2"
@@ -705,6 +726,8 @@ class HnswSq:
     # Name of the accelerator (e.g. "cuda") to use for IVF training. When set,
     # create_index() dispatches to pylance to build the index on the accelerator.
     accelerator: Optional[str] = None
+    # Declared after accelerator so existing positional calls keep binding it.
+    kmeans_algorithm: Optional[Literal["lloyd", "emeans"]] = None
 
 
 @dataclass
@@ -784,6 +807,15 @@ class HnswFlat:
     target_partition_size: int, default is 1,048,576
 
         The target size of each partition.
+    kmeans_algorithm: str, optional
+
+        The clustering algorithm used to train the IVF centroids: "lloyd" or
+        "emeans". If unset, Lance's default ("lloyd") is used.
+
+        "emeans" (mini-batch e-means) trains substantially faster than "lloyd"
+        with comparable recall. It supports only the "l2" and "cosine" distance
+        types and ignores ``max_iterations``. IVF training uses it when more than
+        256 partitions are trained from a sample.
     """
 
     distance_type: Literal["l2", "cosine", "dot"] = "l2"
@@ -793,6 +825,7 @@ class HnswFlat:
     m: int = 20
     ef_construction: int = 300
     target_partition_size: Optional[int] = None
+    kmeans_algorithm: Optional[Literal["lloyd", "emeans"]] = None
 
 
 # Backwards-compatible aliases
@@ -891,6 +924,15 @@ class IvfFlat:
 
         This value controls the tradeoff between search performance and accuracy.
         faster search but less accurate results as higher value.
+    kmeans_algorithm: str, optional
+
+        The clustering algorithm used to train the IVF centroids: "lloyd" or
+        "emeans". If unset, Lance's default ("lloyd") is used.
+
+        "emeans" (mini-batch e-means) trains substantially faster than "lloyd"
+        with comparable recall. It supports only the "l2" and "cosine" distance
+        types and ignores ``max_iterations``. IVF training uses it when more than
+        256 partitions are trained from a sample.
     """
 
     distance_type: Literal["l2", "cosine", "dot", "hamming"] = "l2"
@@ -901,6 +943,8 @@ class IvfFlat:
     # Name of the accelerator (e.g. "cuda") to use for IVF training. When set,
     # create_index() dispatches to pylance to build the index on the accelerator.
     accelerator: Optional[str] = None
+    # Declared after accelerator so existing positional calls keep binding it.
+    kmeans_algorithm: Optional[Literal["lloyd", "emeans"]] = None
 
 
 @dataclass
@@ -924,6 +968,15 @@ class IvfSq:
         Controls the number of training vectors: sample_rate * num_partitions.
     target_partition_size: int, optional
         Target size for each partition; adjusts the balance between speed and accuracy.
+    kmeans_algorithm: str, optional
+
+        The clustering algorithm used to train the IVF centroids: "lloyd" or
+        "emeans". If unset, Lance's default ("lloyd") is used.
+
+        "emeans" (mini-batch e-means) trains substantially faster than "lloyd"
+        with comparable recall. It supports only the "l2" and "cosine" distance
+        types and ignores ``max_iterations``. IVF training uses it when more than
+        256 partitions are trained from a sample.
     """
 
     distance_type: Literal["l2", "cosine", "dot"] = "l2"
@@ -934,6 +987,8 @@ class IvfSq:
     # Name of the accelerator (e.g. "cuda") to use for IVF training. When set,
     # create_index() dispatches to pylance to build the index on the accelerator.
     accelerator: Optional[str] = None
+    # Declared after accelerator so existing positional calls keep binding it.
+    kmeans_algorithm: Optional[Literal["lloyd", "emeans"]] = None
 
 
 @dataclass
@@ -1055,6 +1110,16 @@ class IvfPq:
 
         This value controls the tradeoff between search performance and accuracy.
         faster search but less accurate results as higher value.
+    kmeans_algorithm: str, optional
+
+        The clustering algorithm used to train the IVF centroids and PQ codebooks:
+        "lloyd" or "emeans". If unset, Lance's default ("lloyd") is used.
+
+        "emeans" (mini-batch e-means) trains substantially faster than "lloyd"
+        with comparable recall. It supports only the "l2" and "cosine" distance
+        types and ignores ``max_iterations``. IVF training uses it when more than
+        256 partitions are trained from a sample; PQ codebooks use it when trained
+        from scratch on at least 16 rows per code.
     """
 
     distance_type: Literal["l2", "cosine", "dot"] = "l2"
@@ -1067,6 +1132,8 @@ class IvfPq:
     # Name of the accelerator (e.g. "cuda") to use for IVF training. When set,
     # create_index() dispatches to pylance to build the index on the accelerator.
     accelerator: Optional[str] = None
+    # Declared after accelerator so existing positional calls keep binding it.
+    kmeans_algorithm: Optional[Literal["lloyd", "emeans"]] = None
 
 
 @dataclass
@@ -1116,6 +1183,15 @@ class IvfRq:
 
     target_partition_size: int, default is 8192
         Target size of each partition.
+    kmeans_algorithm: str, optional
+
+        The clustering algorithm used to train the IVF centroids: "lloyd" or
+        "emeans". If unset, Lance's default ("lloyd") is used.
+
+        "emeans" (mini-batch e-means) trains substantially faster than "lloyd"
+        with comparable recall. It supports only the "l2" and "cosine" distance
+        types and ignores ``max_iterations``. IVF training uses it when more than
+        256 partitions are trained from a sample.
     """
 
     distance_type: Literal["l2", "cosine", "dot"] = "l2"
@@ -1127,6 +1203,8 @@ class IvfRq:
     # Name of the accelerator (e.g. "cuda") to use for IVF training. When set,
     # create_index() dispatches to pylance to build the index on the accelerator.
     accelerator: Optional[str] = None
+    # Declared after accelerator so existing positional calls keep binding it.
+    kmeans_algorithm: Optional[Literal["lloyd", "emeans"]] = None
 
 
 # The API reference renders this module with a single mkdocstrings directive,
