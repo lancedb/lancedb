@@ -978,99 +978,147 @@ mod tests {
         )
     }
 
+    /// Where each URL comes from, given a saved default profile and the URL
+    /// flags.
     #[test]
-    fn sql_url_alone_sends_rest_calls_to_the_same_host() {
-        let config = Config::default();
-        for (sql, http) in [
-            ("127.0.0.1:18091", "127.0.0.1:10024"),
-            ("db.example.com", "db.example.com:10024"),
-            ("grpc://db.example.com:18091", "http://db.example.com:10024"),
-            (
-                "grpcs://db.example.com:18091",
-                "https://db.example.com:10024",
-            ),
-            (
-                "https://db.example.com:18091",
-                "https://db.example.com:10024",
-            ),
-            ("[fd00::1]:18091", "[fd00::1]:10024"),
-        ] {
+    fn rest_url_resolution() {
+        use UrlSource::*;
+        type Urls = (Option<&'static str>, Option<&'static str>);
+        struct Case {
+            name: &'static str,
+            /// The saved default profile's SQL and REST URLs.
+            profile: Option<Urls>,
+            /// The `--sql-server-url` and `--http-server-url` flags.
+            flags: Urls,
+            sql: (&'static str, UrlSource),
+            http: (&'static str, UrlSource),
+        }
+        let cases = [
+            Case {
+                name: "SQL flag alone: REST on the same host",
+                profile: None,
+                flags: (Some("127.0.0.1:18091"), None),
+                sql: ("127.0.0.1:18091", Flag),
+                http: ("127.0.0.1:10024", DerivedFromSqlUrl),
+            },
+            Case {
+                name: "SQL flag without a port",
+                profile: None,
+                flags: (Some("db.example.com"), None),
+                sql: ("db.example.com", Flag),
+                http: ("db.example.com:10024", DerivedFromSqlUrl),
+            },
+            Case {
+                name: "grpc becomes http",
+                profile: None,
+                flags: (Some("grpc://db.example.com:18091"), None),
+                sql: ("grpc://db.example.com:18091", Flag),
+                http: ("http://db.example.com:10024", DerivedFromSqlUrl),
+            },
+            Case {
+                name: "grpcs becomes https",
+                profile: None,
+                flags: (Some("grpcs://db.example.com:18091"), None),
+                sql: ("grpcs://db.example.com:18091", Flag),
+                http: ("https://db.example.com:10024", DerivedFromSqlUrl),
+            },
+            Case {
+                name: "https is kept",
+                profile: None,
+                flags: (Some("https://db.example.com:18091"), None),
+                sql: ("https://db.example.com:18091", Flag),
+                http: ("https://db.example.com:10024", DerivedFromSqlUrl),
+            },
+            Case {
+                name: "IPv6 host",
+                profile: None,
+                flags: (Some("[fd00::1]:18091"), None),
+                sql: ("[fd00::1]:18091", Flag),
+                http: ("[fd00::1]:10024", DerivedFromSqlUrl),
+            },
+            Case {
+                name: "built-in local profile: a localhost SQL flag keeps localhost:10024",
+                profile: None,
+                flags: (Some("localhost:18091"), None),
+                sql: ("localhost:18091", Flag),
+                http: ("localhost:10024", Default),
+            },
+            Case {
+                name: "SQL flag on the profile's host keeps the profile's REST URL",
+                profile: Some((
+                    Some("db.example.com:18091"),
+                    Some("http://db.example.com:18090"),
+                )),
+                flags: (Some("DB.example.com:28091"), None),
+                sql: ("DB.example.com:28091", Flag),
+                http: ("http://db.example.com:18090", Profile),
+            },
+            Case {
+                name: "the profile's own pair is kept on different hosts",
+                profile: Some((
+                    Some("grpcs://sql.example.com"),
+                    Some("https://api.example.com"),
+                )),
+                flags: (None, None),
+                sql: ("grpcs://sql.example.com", Profile),
+                http: ("https://api.example.com", Profile),
+            },
+            Case {
+                name: "SQL flag for another host replaces the profile's REST URL",
+                profile: Some((
+                    Some("grpcs://sql.example.com"),
+                    Some("https://api.example.com"),
+                )),
+                flags: (Some("other.example.com:18091"), None),
+                sql: ("other.example.com:18091", Flag),
+                http: ("other.example.com:10024", DerivedFromSqlUrl),
+            },
+            Case {
+                name: "profile without a REST URL uses the SQL host",
+                profile: Some((Some("grpcs://sql.example.com:443"), None)),
+                flags: (None, None),
+                sql: ("grpcs://sql.example.com:443", Profile),
+                http: ("https://sql.example.com:10024", DerivedFromSqlUrl),
+            },
+            Case {
+                name: "both flags are kept on different hosts",
+                profile: None,
+                flags: (Some("sql.example.com:18091"), Some("api.example.com:18090")),
+                sql: ("sql.example.com:18091", Flag),
+                http: ("api.example.com:18090", Flag),
+            },
+        ];
+        for Case {
+            name: case,
+            profile,
+            flags: (sql_flag, http_flag),
+            sql,
+            http,
+        } in cases
+        {
+            let mut config = Config::default();
+            if let Some((sql_server_url, http_server_url)) = profile {
+                config.set_profile(
+                    "saved",
+                    super::Profile {
+                        sql_server_url: sql_server_url.map(Into::into),
+                        http_server_url: http_server_url.map(Into::into),
+                        ..std::default::Default::default()
+                    },
+                );
+                config.set_default_profile("saved");
+            }
             let args = ConnectionArgs {
-                sql_server_url: Some(sql.into()),
-                ..Default::default()
+                sql_server_url: sql_flag.map(Into::into),
+                http_server_url: http_flag.map(Into::into),
+                ..std::default::Default::default()
             };
             assert_eq!(
                 resolve_urls(&args, &config),
-                (
-                    sql.to_string(),
-                    UrlSource::Flag,
-                    http.to_string(),
-                    UrlSource::DerivedFromSqlUrl
-                ),
-                "{sql}"
+                (sql.0.to_string(), sql.1, http.0.to_string(), http.1),
+                "{case}"
             );
         }
-    }
-
-    #[test]
-    fn sql_url_flag_on_the_same_host_keeps_the_profile_rest_url() {
-        let mut config = Config::default();
-        config.set_profile(
-            "dev",
-            Profile {
-                sql_server_url: Some("db.example.com:18091".into()),
-                http_server_url: Some("http://db.example.com:18090".into()),
-                ..Default::default()
-            },
-        );
-        config.set_default_profile("dev");
-        let args = ConnectionArgs {
-            sql_server_url: Some("DB.example.com:28091".into()),
-            ..Default::default()
-        };
-        let (_, _, http, source) = resolve_urls(&args, &config);
-        assert_eq!(http, "http://db.example.com:18090");
-        assert_eq!(source, UrlSource::Profile);
-
-        // The built-in local profile points at localhost, so a SQL flag for
-        // localhost keeps localhost:10024 as before.
-        let args = ConnectionArgs {
-            sql_server_url: Some("localhost:18091".into()),
-            ..Default::default()
-        };
-        let (_, _, http, source) = resolve_urls(&args, &Config::default());
-        assert_eq!(http, "localhost:10024");
-        assert_eq!(source, UrlSource::Default);
-    }
-
-    #[test]
-    fn sql_url_flag_for_another_host_replaces_the_profile_rest_url() {
-        let mut config = Config::default();
-        config.set_profile(
-            "cloud",
-            Profile {
-                sql_server_url: Some("grpcs://sql.example.com".into()),
-                http_server_url: Some("https://api.example.com".into()),
-                ..Default::default()
-            },
-        );
-        config.set_default_profile("cloud");
-
-        // The profile's own pair is kept, even though the hosts differ.
-        let (_, sql_source, http, http_source) = resolve_urls(&ConnectionArgs::default(), &config);
-        assert_eq!(http, "https://api.example.com");
-        assert_eq!(
-            (sql_source, http_source),
-            (UrlSource::Profile, UrlSource::Profile)
-        );
-
-        let args = ConnectionArgs {
-            sql_server_url: Some("other.example.com:18091".into()),
-            ..Default::default()
-        };
-        let (_, _, http, source) = resolve_urls(&args, &config);
-        assert_eq!(http, "other.example.com:10024");
-        assert_eq!(source, UrlSource::DerivedFromSqlUrl);
     }
 
     #[test]
@@ -1109,40 +1157,6 @@ mod tests {
             let conn = args.resolve_with_config(&config, None).unwrap();
             assert!(conn.replaced_url_notice().is_none());
         }
-    }
-
-    #[test]
-    fn profile_without_rest_url_uses_the_sql_host() {
-        let mut config = Config::default();
-        config.set_profile(
-            "sqlonly",
-            Profile {
-                sql_server_url: Some("grpcs://sql.example.com:443".into()),
-                ..Default::default()
-            },
-        );
-        config.set_default_profile("sqlonly");
-        let (_, _, http, source) = resolve_urls(&ConnectionArgs::default(), &config);
-        assert_eq!(http, "https://sql.example.com:10024");
-        assert_eq!(source, UrlSource::DerivedFromSqlUrl);
-    }
-
-    #[test]
-    fn explicit_urls_are_kept_even_on_different_hosts() {
-        let args = ConnectionArgs {
-            sql_server_url: Some("sql.example.com:18091".into()),
-            http_server_url: Some("api.example.com:18090".into()),
-            ..Default::default()
-        };
-        assert_eq!(
-            resolve_urls(&args, &Config::default()),
-            (
-                "sql.example.com:18091".to_string(),
-                UrlSource::Flag,
-                "api.example.com:18090".to_string(),
-                UrlSource::Flag
-            )
-        );
     }
 
     /// Only the REST URL set still means metadata-only: no SQL URL is invented.
