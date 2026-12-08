@@ -1659,6 +1659,12 @@ impl Dialect for ScriptDialect {
 
 /// Split only on SQL delimiter tokens, retaining the original spelling of each
 /// statement. Tokenize the whole script before executing any of its statements.
+///
+/// A backslash command (`\dt`, `\d table`) that starts where a statement could
+/// start ends at the end of its line or at a `;` on that line, as in the
+/// interactive shell and in psql scripts. Without this, `\dt` and the SQL on
+/// the next line became one command, and the metacommand silently took the
+/// SQL as its arguments.
 fn split_sql_script(script: &str) -> Result<Vec<&str>> {
     let tokens = Tokenizer::new(&ScriptDialect::default(), script)
         .tokenize_with_location()
@@ -1680,8 +1686,36 @@ fn split_sql_script(script: &str) -> Result<Vec<&str>> {
     let mut commands = Vec::new();
     let mut start = 0;
     let mut has_statement = false;
+    // The byte offset and line of the backslash command being read, if any.
+    let mut metacommand: Option<(usize, u64)> = None;
     for token in tokens {
+        if let Some((meta_start, line)) = metacommand {
+            if token.span.start.line == line {
+                if token.token == Token::SemiColon {
+                    let (_, end) = offsets
+                        .find(|(location, _)| *location == token.span.start)
+                        .context("SQL delimiter location is outside the script")?;
+                    commands.push(script[meta_start..end].trim());
+                    start = end + 1;
+                    metacommand = None;
+                }
+                continue;
+            }
+            // The first token on a later line ends the command at its newline.
+            let line_end = script[meta_start..]
+                .find('\n')
+                .map_or(script.len(), |newline| meta_start + newline);
+            commands.push(script[meta_start..line_end].trim());
+            start = (line_end + 1).min(script.len());
+            metacommand = None;
+        }
         match token.token {
+            Token::Backslash if !has_statement => {
+                let (_, offset) = offsets
+                    .find(|(location, _)| *location == token.span.start)
+                    .context("SQL metacommand location is outside the script")?;
+                metacommand = Some((offset, token.span.start.line));
+            }
             Token::SemiColon => {
                 let (_, end) = offsets
                     .find(|(location, _)| *location == token.span.start)
@@ -1696,7 +1730,9 @@ fn split_sql_script(script: &str) -> Result<Vec<&str>> {
             _ => has_statement = true,
         }
     }
-    if has_statement {
+    if let Some((meta_start, _)) = metacommand {
+        commands.push(script[meta_start..].trim());
+    } else if has_statement {
         commands.push(script[start..].trim());
     }
     Ok(commands)
@@ -1744,8 +1780,37 @@ pub async fn run_client_script_with_writer(
 mod tests {
     use super::{
         connect_sql_endpoint, copyable_columns, is_show_jobs, prepare_show_jobs_result,
-        MAX_DISPLAYED_JOB_ROWS,
+        split_sql_script, MAX_DISPLAYED_JOB_ROWS,
     };
+
+    /// ENT-5108: piped input runs as a script, so a backslash command followed
+    /// by SQL on the next line must stay two commands, as it is in the shell.
+    #[test]
+    fn script_backslash_commands_end_at_their_line_or_semicolon() {
+        for (script, expected) in [
+            ("\\dt\nSELECT 1", vec!["\\dt", "SELECT 1"]),
+            (
+                "\\d people\nSELECT 1;\n\\di\n",
+                vec!["\\d people", "SELECT 1", "\\di"],
+            ),
+            ("\\dt; SELECT 1;", vec!["\\dt", "SELECT 1"]),
+            (
+                "SELECT 1; \\dt\nSELECT 2",
+                vec!["SELECT 1", "\\dt", "SELECT 2"],
+            ),
+            ("-- list first\n\\dt\n", vec!["\\dt"]),
+            ("\\dt\n\\di", vec!["\\dt", "\\di"]),
+            // Statements without backslash commands split as before.
+            ("SELECT 1;\nSELECT 2", vec!["SELECT 1", "SELECT 2"]),
+            (
+                "SELECT 'a;b';\nSELECT\n  2",
+                vec!["SELECT 'a;b'", "SELECT\n  2"],
+            ),
+            ("SELECT '\\dt'", vec!["SELECT '\\dt'"]),
+        ] {
+            assert_eq!(split_sql_script(script).unwrap(), expected, "{script:?}");
+        }
+    }
     use crate::formatter::{row_count, OutputFormat, QueryResult, ResultFormatter};
     use crate::mocks::test_mocks::MockSqlExecutor;
     use crate::sql_executor::SqlResult;

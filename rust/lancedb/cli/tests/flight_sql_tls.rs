@@ -287,11 +287,27 @@ async fn run_sql_cli(args: &[&str], script: Option<&str>) -> (std::process::Outp
     run_sql_cli_with_options(args, script, true, None).await
 }
 
+/// Like `run_sql_cli`, with `stdin` piped to the CLI's standard input.
+async fn run_sql_cli_with_stdin(args: &[&str], stdin: &str) -> (std::process::Output, Vec<String>) {
+    run_sql_cli_with_input(args, None, true, None, Some(stdin)).await
+}
+
 async fn run_sql_cli_with_options(
     args: &[&str],
     script: Option<&str>,
     http_available: bool,
     result_frames: Option<Vec<Result<FlightData, Status>>>,
+) -> (std::process::Output, Vec<String>) {
+    run_sql_cli_with_input(args, script, http_available, result_frames, None).await
+}
+
+/// The CLI's standard input is empty and not a terminal unless `stdin` is set.
+async fn run_sql_cli_with_input(
+    args: &[&str],
+    script: Option<&str>,
+    http_available: bool,
+    result_frames: Option<Vec<Result<FlightData, Status>>>,
+    stdin: Option<&str>,
 ) -> (std::process::Output, Vec<String>) {
     let queries = Arc::new(Mutex::new(Vec::new()));
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -356,10 +372,16 @@ async fn run_sql_cli_with_options(
     config
         .save_to_path(&dir.path().join(".lancedb/config.toml"))
         .unwrap();
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_lancedb"))
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_lancedb"))
         .args(args)
         .current_dir(dir.path())
-        .stdin(std::process::Stdio::null())
+        .stdin(if stdin.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .env("HOME", dir.path())
         .env("XDG_DATA_HOME", dir.path().join("data"))
         .env("XDG_CONFIG_HOME", dir.path().join("config"))
@@ -370,9 +392,16 @@ async fn run_sql_cli_with_options(
         .env_remove("LANCEDB_CLIENT_CERT")
         .env_remove("LANCEDB_CLIENT_KEY")
         .env_remove("AZURE_STORAGE_ACCOUNT_NAME")
-        .output()
-        .await
+        .kill_on_drop(true)
+        .spawn()
         .unwrap();
+    if let Some(input) = stdin {
+        use tokio::io::AsyncWriteExt;
+        let mut pipe = child.stdin.take().unwrap();
+        pipe.write_all(input.as_bytes()).await.unwrap();
+        drop(pipe);
+    }
+    let output = child.wait_with_output().await.unwrap();
     sql_server.abort();
     http_server.abort();
     let recorded = queries.lock().unwrap().clone();
@@ -387,8 +416,10 @@ async fn run_sql_file(script: &str) -> (std::process::Output, Vec<String>) {
     .await
 }
 
+/// With standard input that is not a terminal, the CLI runs that input as a
+/// script instead of opening the interactive shell. Empty input runs nothing.
 #[tokio::test]
-async fn no_subcommand_opens_the_sql_shell() {
+async fn no_subcommand_without_a_terminal_does_not_open_the_shell() {
     for args in [vec![], vec!["sql"]] {
         let (output, queries) = run_sql_cli(&args, None).await;
         assert!(
@@ -397,13 +428,73 @@ async fn no_subcommand_opens_the_sql_shell() {
             String::from_utf8_lossy(&output.stderr)
         );
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(stdout.contains("LanceDB CLI v"), "{stdout}");
-        assert!(
-            stdout.contains("Type \\? for help or \\q to quit"),
-            "{stdout}"
-        );
+        assert!(!stdout.contains("LanceDB CLI v"), "{stdout}");
         assert!(queries.is_empty());
     }
+}
+
+/// ENT-5108: piped SQL used to land in the interactive shell, which dropped a
+/// final statement without `;` and still exited 0.
+#[tokio::test]
+async fn piped_sql_runs_without_the_shell_including_a_final_statement_without_a_semicolon() {
+    for (args, input, expected) in [
+        (vec![], "SELECT 42\n", vec!["SELECT 42"]),
+        (vec!["sql"], "SELECT 42", vec!["SELECT 42"]),
+        (
+            vec![],
+            "SELECT 1;\nSELECT 42\n",
+            vec!["SELECT 1", "SELECT 42"],
+        ),
+        (vec!["-f", "-"], "SELECT 42\n", vec!["SELECT 42"]),
+        (vec!["sql", "--file", "-"], "SELECT 42;", vec!["SELECT 42"]),
+    ] {
+        let mut args = args;
+        args.extend(["--format", "json"]);
+        let (output, queries) = run_sql_cli_with_stdin(&args, input).await;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(queries, expected, "{args:?}");
+        assert!(!stdout.contains("LanceDB CLI v"), "{stdout}");
+        // --format applies to piped input: each statement prints a JSON array.
+        let rows: serde_json::Value =
+            serde_json::from_str(stdout.trim().lines().last().unwrap()).unwrap();
+        assert_eq!(rows, serde_json::json!([{"answer": ANSWER}]), "{stdout}");
+    }
+}
+
+/// A backslash command on its own line ends there, so the SQL after it still
+/// runs, from piped input and from `-f` alike.
+#[tokio::test]
+async fn backslash_commands_and_sql_mix_in_piped_input_and_files() {
+    let script = "\\dt\nSELECT 42\n";
+    let (output, queries) = run_sql_cli_with_stdin(&[], script).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(queries, ["SELECT 42"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Did not find any relations."), "{stdout}");
+
+    let (output, queries) = run_sql_cli(&["-f", "script.sql"], Some(script)).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(queries, ["SELECT 42"]);
+}
+
+#[tokio::test]
+async fn piped_sql_that_cannot_be_tokenized_submits_nothing_and_fails() {
+    let (output, queries) = run_sql_cli_with_stdin(&[], "SELECT 'unterminated\n").await;
+    assert!(!output.status.success());
+    assert!(queries.is_empty(), "{queries:?}");
 }
 
 #[tokio::test]
