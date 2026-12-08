@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
+import asyncio
 import ctypes
 import gc
 import json
@@ -4751,6 +4752,86 @@ def test_merge_insert(mem_db: DBConnection):
         table.merge_insert("a").when_matched_update_all().execute(
             new_data, timeout=timedelta(0), retries=255
         )
+
+
+class _MergeInsertRecorder:
+    def __init__(self, inner):
+        self._inner = inner
+        self.timeouts = []
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    async def execute_merge_insert(self, data, options, *, retries=None):
+        self.timeouts.append(options["timeout"])
+        return await self._inner.execute_merge_insert(data, options, retries=retries)
+
+
+def test_merge_insert_timeout_reuse_sync(tmp_path, monkeypatch):
+    table = lancedb.connect(tmp_path).create_table(
+        "test", pa.table({"id": [1], "value": ["old"]})
+    )
+    recorder = _MergeInsertRecorder(table._table._inner)
+    monkeypatch.setattr(table._table, "_inner", recorder)
+    builder = (
+        table.merge_insert("id").when_matched_update_all().when_not_matched_insert_all()
+    )
+
+    builder.execute([{"id": 1, "value": "updated"}], timeout=timedelta(seconds=30))
+    builder.execute([{"id": 2, "value": "inserted"}])
+
+    assert recorder.timeouts == [timedelta(seconds=30), None]
+    assert table.to_arrow().sort_by("id").to_pylist() == [
+        {"id": 1, "value": "updated"},
+        {"id": 2, "value": "inserted"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_merge_insert_timeout_reuse_async(tmp_path, monkeypatch):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("test", pa.table({"id": [1], "value": ["old"]}))
+    recorder = _MergeInsertRecorder(table._inner)
+    monkeypatch.setattr(table, "_inner", recorder)
+    builder = (
+        table.merge_insert("id").when_matched_update_all().when_not_matched_insert_all()
+    )
+
+    await builder.execute(
+        [{"id": 1, "value": "updated"}], timeout=timedelta(seconds=30)
+    )
+    await builder.execute([{"id": 2, "value": "inserted"}])
+
+    assert recorder.timeouts == [timedelta(seconds=30), None]
+    assert (await table.to_arrow()).sort_by("id").to_pylist() == [
+        {"id": 1, "value": "updated"},
+        {"id": 2, "value": "inserted"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_merge_insert_timeout_concurrent_reuse_async(tmp_path, monkeypatch):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("test", pa.table({"id": [1], "value": ["old"]}))
+    recorder = _MergeInsertRecorder(table._inner)
+    monkeypatch.setattr(table, "_inner", recorder)
+    builder = (
+        table.merge_insert("id").when_matched_update_all().when_not_matched_insert_all()
+    )
+
+    await asyncio.gather(
+        builder.execute([{"id": 1, "value": "updated"}], timeout=timedelta(seconds=30)),
+        builder.execute([{"id": 2, "value": "inserted"}]),
+    )
+
+    assert sorted(recorder.timeouts, key=lambda timeout: timeout is None) == [
+        timedelta(seconds=30),
+        None,
+    ]
+    assert (await table.to_arrow()).sort_by("id").to_pylist() == [
+        {"id": 1, "value": "updated"},
+        {"id": 2, "value": "inserted"},
+    ]
 
 
 def test_merge_insert_with_schema_metadata(mem_db: DBConnection):
