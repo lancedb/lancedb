@@ -9,7 +9,12 @@ import {
   decodeCleanupResult,
   validateCleanupOptions,
 } from "./cleanup";
-import { OptimizeResult, decodeOptimizeResult } from "./optimize";
+import {
+  OptimizePlan,
+  OptimizeResult,
+  decodeOptimizePlan,
+  decodeOptimizeResult,
+} from "./optimize";
 import {
   PrewarmDataPlan,
   PrewarmDataResult,
@@ -1687,6 +1692,21 @@ export abstract class Table {
     throw new Error("cleanup previews require LanceDB Enterprise");
   }
 
+  /** Preview Enterprise data rewriting using the same flat settings as optimizeAsync().
+   * Requires structured SQL preview support, table Ownership and parent Usage.
+   * Creates no maintenance job and does not poll job APIs. Cleanup, separate index
+   * maintenance, Embedded and historical-version handles are unsupported.
+   * A later submission plans its own snapshot.
+   * @example
+   * const plan = await table.explainOptimize({ maxSourceRows: 1_000_000 });
+   * console.log(plan.sourceVersion, plan.plannedSourceRows);
+   */
+  async explainOptimize(_options?: OptimizeOptions): Promise<OptimizePlan> {
+    throw new Error(
+      "Optimize previews are only supported by LanceDB Enterprise",
+    );
+  }
+
   /**
    * Submit Enterprise Optimize and return its durable job after acceptance.
    *
@@ -2553,6 +2573,14 @@ export class LocalTable extends Table {
 
   currentBranch(): string | null {
     return this.inner.currentBranch() ?? null;
+  }
+
+  async explainOptimize(options?: OptimizeOptions): Promise<OptimizePlan> {
+    options = normalizeOptimizeOptions(options);
+    validateOptimizeOptions(options, true);
+    return decodeOptimizePlan(
+      await this.inner.explainOptimize(optimizeRewriteSettings(options)),
+    );
   }
 
   async optimizeAsync(options?: OptimizeOptions): Promise<Job<OptimizeResult>> {
