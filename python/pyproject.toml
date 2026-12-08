@@ -155,6 +155,7 @@ include = [
     "python/lancedb/embeddings/__init__.py",
     "python/lancedb/_lancedb.pyi",
     "python/type_tests/connect.py",
+    "python/type_tests/table_search.py",
 ]
 exclude = ["python/tests/"]
 pythonVersion = "3.13"

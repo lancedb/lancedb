@@ -26,6 +26,7 @@ from typing import (
     List,
     Literal,
     Optional,
+    Protocol,
     Sequence,
     Tuple,
     TypedDict,
@@ -362,7 +363,7 @@ if TYPE_CHECKING:
     )
     from .index import IndexConfig
     import pandas
-    import PIL
+    import PIL.Image
     from .types import (
         QueryType,
         OnBadVectorsType,
@@ -371,6 +372,28 @@ if TYPE_CHECKING:
         ScalarIndexType,
         BaseTokenizerType,
     )
+
+
+# Keep optional image and Arrow type information from widening search overloads
+# when Pillow or PyArrow stubs are absent from the caller's environment.
+class _ImageSearchInput(Protocol):
+    @property
+    def size(self) -> Tuple[int, int]: ...
+
+    def getbands(self) -> Tuple[str, ...]: ...
+
+
+class _ArrowSearchInput(Protocol):
+    @property
+    def type(self) -> pa.DataType: ...
+
+    def to_pylist(self) -> List[Any]: ...
+
+
+_VectorSearchInput = Union[
+    list, np.ndarray, Tuple, PathLike[str], _ImageSearchInput, _ArrowSearchInput
+]
+
 
 # Type alias for index configuration objects
 IndexConfigType = Union[
@@ -3030,12 +3053,159 @@ class Table(ABC):
 
         return LanceMergeInsertBuilder(self, on)
 
-    @abstractmethod
+    @overload
     def search(
         self,
-        query: Optional[
-            Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple, FullTextQuery]
-        ] = None,
+        query: None = None,
+        vector_column_name: Optional[str] = None,
+        query_type: Literal["auto", "vector", "fts"] = "auto",
+        ordering_field_name: Optional[str] = None,
+        fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
+        *,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
+    ) -> LanceEmptyQueryBuilder: ...
+
+    @overload
+    def search(
+        self,
+        query: FullTextQuery,
+        vector_column_name: Optional[str] = None,
+        query_type: QueryType = "auto",
+        ordering_field_name: Optional[str] = None,
+        fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
+        *,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
+    ) -> LanceFtsQueryBuilder: ...
+
+    @overload
+    def search(
+        self,
+        query: _VectorSearchInput,
+        vector_column_name: Optional[str] = None,
+        query_type: Literal["auto", "vector"] = "auto",
+        ordering_field_name: Optional[str] = None,
+        fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
+        *,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
+    ) -> LanceVectorQueryBuilder: ...
+
+    @overload
+    def search(
+        self,
+        query: str,
+        vector_column_name: Optional[str] = None,
+        query_type: Literal["auto"] = "auto",
+        ordering_field_name: Optional[str] = None,
+        fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
+        *,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
+    ) -> Union[LanceFtsQueryBuilder, LanceVectorQueryBuilder]: ...
+
+    # A required query_type distinguishes explicit modes from the default auto
+    # mode. Provide both forms to keep vector_column_name optional by keyword.
+    @overload
+    def search(
+        self,
+        query: str,
+        vector_column_name: Optional[str],
+        query_type: Literal["vector"],
+        /,
+        ordering_field_name: Optional[str] = None,
+        fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
+        *,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
+    ) -> LanceVectorQueryBuilder: ...
+
+    @overload
+    def search(
+        self,
+        query: str,
+        vector_column_name: Optional[str] = None,
+        *,
+        query_type: Literal["vector"],
+        ordering_field_name: Optional[str] = None,
+        fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
+    ) -> LanceVectorQueryBuilder: ...
+
+    @overload
+    def search(
+        self,
+        query: str,
+        vector_column_name: Optional[str],
+        query_type: Literal["fts"],
+        /,
+        ordering_field_name: Optional[str] = None,
+        fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
+        *,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
+    ) -> LanceFtsQueryBuilder: ...
+
+    @overload
+    def search(
+        self,
+        query: str,
+        vector_column_name: Optional[str] = None,
+        *,
+        query_type: Literal["fts"],
+        ordering_field_name: Optional[str] = None,
+        fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
+    ) -> LanceFtsQueryBuilder: ...
+
+    @overload
+    def search(
+        self,
+        query: Optional[Union[_VectorSearchInput, str]],
+        vector_column_name: Optional[str],
+        query_type: Literal["hybrid"],
+        /,
+        ordering_field_name: Optional[str] = None,
+        fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
+        *,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
+    ) -> LanceHybridQueryBuilder: ...
+
+    @overload
+    def search(
+        self,
+        query: Optional[Union[_VectorSearchInput, str]] = None,
+        vector_column_name: Optional[str] = None,
+        *,
+        query_type: Literal["hybrid"],
+        ordering_field_name: Optional[str] = None,
+        fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
+    ) -> LanceHybridQueryBuilder: ...
+
+    # A dynamic mode is valid for vector inputs. The builder validates whether
+    # the chosen mode can use that input.
+    @overload
+    def search(
+        self,
+        query: _VectorSearchInput,
+        vector_column_name: Optional[str] = None,
+        query_type: QueryType = "auto",
+        ordering_field_name: Optional[str] = None,
+        fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
+        *,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
+    ) -> Union[LanceHybridQueryBuilder, LanceVectorQueryBuilder]: ...
+
+    def search(
+        self,
+        query: Optional[Union[_VectorSearchInput, str, FullTextQuery]] = None,
         vector_column_name: Optional[str] = None,
         query_type: QueryType = "auto",
         ordering_field_name: Optional[str] = None,
@@ -3114,6 +3284,9 @@ class Table(ABC):
               embedding function for the inferred or specified vector column,
               when available.
 
+        fts_columns: str or list of str, optional
+            Full-text columns to search. The default uses all indexed columns.
+
         fast_search: bool, optional
             Skip a flat search of unindexed data. This may improve
             search performance but search results will not include unindexed data.
@@ -3138,7 +3311,33 @@ class Table(ABC):
             - and also the "_distance" column which is the distance between the query
             vector and the returned vector.
         """
-        raise NotImplementedError("search is not supported for this table type")
+        if isinstance(query, FullTextQuery):
+            query_type = "fts"
+        if (
+            vector_column_name is None
+            and query_type != "fts"
+            and not (query is None and query_type != "hybrid")
+        ):
+            schema = self.schema
+        else:
+            schema = None
+        vector_column_name = infer_vector_column_name(
+            schema=schema,
+            query_type=query_type,
+            query=query,
+            vector_column_name=vector_column_name,
+        )
+
+        return LanceQueryBuilder.create(
+            self,
+            query,
+            query_type,
+            vector_column_name=vector_column_name,
+            ordering_field_name=ordering_field_name,
+            fts_columns=fts_columns or [],
+            fast_search=fast_search,
+            operator=operator,
+        )
 
     @abstractmethod
     def take_offsets(
@@ -6490,184 +6689,6 @@ class LanceTable(Table):
         """
         return EmbeddingFunctionRegistry.get_instance().parse_functions(
             self.schema.metadata
-        )
-
-    @overload
-    def search(  # type: ignore
-        self,
-        query: Optional[
-            Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple]
-        ] = None,
-        vector_column_name: Optional[str] = None,
-        query_type: Literal["vector"] = "vector",
-        ordering_field_name: Optional[str] = None,
-        fts_columns: Optional[Union[str, List[str]]] = None,
-        fast_search: Optional[bool] = None,
-        *,
-        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
-    ) -> LanceVectorQueryBuilder: ...
-
-    @overload
-    def search(
-        self,
-        query: Optional[Union[VEC, str, "PIL.Image.Image", Tuple]] = None,
-        vector_column_name: Optional[str] = None,
-        query_type: Literal["fts"] = "fts",
-        ordering_field_name: Optional[str] = None,
-        fts_columns: Optional[Union[str, List[str]]] = None,
-        fast_search: Optional[bool] = None,
-        *,
-        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
-    ) -> LanceFtsQueryBuilder: ...
-
-    @overload
-    def search(
-        self,
-        query: Optional[
-            Union[VEC, str, "PIL.Image.Image", Tuple, FullTextQuery]
-        ] = None,
-        vector_column_name: Optional[str] = None,
-        query_type: Literal["hybrid"] = "hybrid",
-        ordering_field_name: Optional[str] = None,
-        fts_columns: Optional[Union[str, List[str]]] = None,
-        fast_search: Optional[bool] = None,
-        *,
-        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
-    ) -> LanceHybridQueryBuilder: ...
-
-    @overload
-    def search(
-        self,
-        query: None = None,
-        vector_column_name: Optional[str] = None,
-        query_type: QueryType = "auto",
-        ordering_field_name: Optional[str] = None,
-        fts_columns: Optional[Union[str, List[str]]] = None,
-        fast_search: Optional[bool] = None,
-        *,
-        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
-    ) -> LanceEmptyQueryBuilder: ...
-
-    def search(
-        self,
-        query: Optional[
-            Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple, FullTextQuery]
-        ] = None,
-        vector_column_name: Optional[str] = None,
-        query_type: QueryType = "auto",
-        ordering_field_name: Optional[str] = None,
-        fts_columns: Optional[Union[str, List[str]]] = None,
-        fast_search: Optional[bool] = None,
-        *,
-        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
-    ) -> LanceQueryBuilder:
-        """Create a search query to find the nearest neighbors
-        of the given query vector. We currently support [vector search](https://lancedb.com/docs/search/vector-search/)
-        and [full-text search](https://lancedb.com/docs/search/full-text-search/).
-
-        Examples
-        --------
-        >>> import lancedb
-        >>> db = lancedb.connect("./.lancedb")
-        >>> data = [
-        ...    {"original_width": 100, "caption": "bar", "vector": [0.1, 2.3, 4.5]},
-        ...    {"original_width": 2000, "caption": "foo",  "vector": [0.5, 3.4, 1.3]},
-        ...    {"original_width": 3000, "caption": "test", "vector": [0.3, 6.2, 2.6]}
-        ... ]
-        >>> table = db.create_table("my_table", data)
-        >>> query = [0.4, 1.4, 2.4]
-        >>> (table.search(query)
-        ...     .where("original_width > 1000", prefilter=True)
-        ...     .select(["caption", "original_width", "vector"])
-        ...     .limit(2)
-        ...     .to_pandas())
-          caption  original_width           vector  _distance
-        0     foo            2000  [0.5, 3.4, 1.3]   5.220000
-        1    test            3000  [0.3, 6.2, 2.6]  23.089996
-
-        Parameters
-        ----------
-        query: list/np.ndarray/str/PIL.Image.Image, default None
-            The targeted vector to search for.
-
-            - *default None*.
-            Acceptable types are: list, np.ndarray, PIL.Image.Image
-            Use a path object with `query_type="vector"` when the embedding
-            function supports image files.
-
-            - If None then the
-            select/[where][lancedb.query.LanceQueryBuilder.where]/limit clauses
-            are applied to filter the table
-        vector_column_name: str, optional
-            The name of the vector column to search.
-
-            The vector column needs to be a pyarrow fixed size list type
-            *default "vector"*
-
-            - If not specified then the vector column is inferred from
-            the table schema
-
-            - If the table has multiple vector columns and the query needs a
-            vector column, specify *vector_column_name* to resolve ambiguity.
-        query_type: str, default "auto"
-            "vector", "fts", or "auto"
-            If "auto" then the query type is inferred from the query;
-            If `query` is a list/np.ndarray then the query type is "vector";
-            If `query` is a PIL.Image.Image then either do vector search
-            or raise an error if no corresponding embedding function is found.
-            If `query` is a string, it uses full-text search when no vector
-            column has an embedding function. Otherwise, it uses the embedding
-            function for the inferred or specified vector column, when available.
-        fts_columns: str or list of str, default None
-            The column(s) to search in for full-text search.
-            If None then the search is performed on all indexed columns.
-            For now, only one column can be searched at a time.
-
-        fast_search: bool, optional
-            Skip a flat search of unindexed data. This may improve
-            search performance but search results will not include unindexed data.
-
-            Pass ``False`` to include unindexed data. The default, ``None``,
-            uses the server's fast search setting on Enterprise.
-
-        operator: "AND" or "OR", optional
-            Combine terms in a string full-text query; the default is OR.
-            Use ``query_type="fts"`` when the table also has embeddings.
-
-        Returns
-        -------
-        LanceQueryBuilder
-            A query builder object representing the query.
-            Once executed, the query returns selected columns, the vector,
-            and also the "_distance" column which is the distance between the query
-            vector and the returned vector.
-        """
-        if isinstance(query, FullTextQuery):
-            query_type = "fts"
-        if (
-            vector_column_name is None
-            and query_type != "fts"
-            and not (query is None and query_type != "hybrid")
-        ):
-            schema = self.schema
-        else:
-            schema = None
-        vector_column_name = infer_vector_column_name(
-            schema=schema,
-            query_type=query_type,
-            query=query,
-            vector_column_name=vector_column_name,
-        )
-
-        return LanceQueryBuilder.create(
-            self,
-            query,
-            query_type,
-            vector_column_name=vector_column_name,
-            ordering_field_name=ordering_field_name,
-            fts_columns=fts_columns or [],
-            fast_search=fast_search,
-            operator=operator,
         )
 
     @classmethod
