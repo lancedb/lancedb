@@ -2143,6 +2143,37 @@ def test_query_result_uses_custom_namespace_route(tmp_path):
     assert len(namespace.requests) == 3
 
 
+@pytest.mark.parametrize(("batch_size", "expected_sizes"), [(0, [5]), (2, [2, 2, 1])])
+def test_sync_fts_batches_preserve_namespace_pushdown(
+    tmp_path, batch_size, expected_sizes
+):
+    lancedb.connect(tmp_path).create_table("t", data=[{"id": 1, "text": "dog"}])
+    expected = pa.table({"id": [5, 2, 3, 1, 4]})
+    requests = []
+
+    class QueryNamespace(LanceNamespace):
+        def namespace_id(self):
+            return f"fts-batches:{tmp_path}"
+
+        def describe_table(self, request):
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+        def query_table(self, request):
+            requests.append(request)
+            return _ipc_file(expected)
+
+    table = LanceNamespaceDBConnection(
+        QueryNamespace(), namespace_client_pushdown_operations=["QueryTable"]
+    ).open_table("t")
+    reader = table.search("dog", query_type="fts").select(["id"]).to_batches(batch_size)
+    batches = list(reader)
+
+    assert len(requests) == 1
+    assert requests[0].full_text_query is not None
+    assert [batch.num_rows for batch in batches] == expected_sizes
+    assert pa.Table.from_batches(batches, schema=reader.schema).equals(expected)
+
+
 def test_python_namespace_attribute_access(tmp_path):
     pytest.importorskip("lance.namespace")
     root = str(tmp_path)

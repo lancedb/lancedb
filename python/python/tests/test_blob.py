@@ -25,6 +25,7 @@ from lancedb.expr import col
 from lancedb.index import FTS
 from lancedb.query import AsyncQuery, Query
 from lancedb.rerankers import Reranker
+from lancedb.rerankers.rrf import RRFReranker
 from lancedb.schema import blob_column_paths, blob_v2_column_paths
 from test_eager_collector import _CountingInnerProxy
 
@@ -2360,6 +2361,61 @@ def _blob_query_shape(table, shape):
     return table.search(query_type="hybrid").vector([1.0, 0.0]).text("hello")
 
 
+@pytest.mark.parametrize("kind", ["fts", "reranked_fts", "hybrid"])
+def test_sync_ranked_blob_batches_fetch_at_query_snapshot(tmp_path, monkeypatch, kind):
+    db = lancedb.connect(
+        tmp_path, storage_options={"new_table_enable_stable_row_ids": "true"}
+    )
+    table = _hybrid_blob_table(db)
+    old_version = table.version
+    row_id = _row_ids_by_id(table)[1]
+    table.merge_insert("id").when_matched_update_all().execute(
+        [{**_HYBRID_BLOB_ROWS[0], "image": b"new alpha"}]
+    )
+    row_ids = _row_ids_by_id(table)
+    assert row_ids[1] == row_id
+    table.create_index("text", config=FTS(with_position=False), replace=True)
+    query_version = table.version
+    query = _blob_query_shape(table, "hybrid" if kind == "hybrid" else "fts")
+    if kind == "reranked_fts":
+        query = query.rerank(RRFReranker())
+    query = query.where("id < 3").select(["id", "image"]).limit(2)
+    lazy = query.to_batches(1).read_all()
+    assert "_rowid" in lazy.column_names
+    assert dict(
+        zip(lazy["id"].to_pylist(), table.fetch_blobs("image", lazy).to_pylist())
+    ) == {
+        1: b"new alpha",
+        2: b"beta",
+    }
+
+    fetch = type(table).fetch_blobs
+    calls = []
+
+    def record_fetch(handle, column, row_ids):
+        calls.append((handle.version, row_ids))
+        return fetch(handle, column, row_ids)
+
+    monkeypatch.setattr(type(table), "fetch_blobs", record_fetch)
+    reader = query.to_batches(1, blob_mode="bytes")
+    assert calls == []
+    table.checkout(old_version)
+    assert fetch(table, "image", [row_id]).to_pylist() == [b"alpha"]
+    first = next(reader)
+    assert calls == [(query_version, [row_ids[first["id"][0].as_py()]])]
+    batches = [first, *reader]
+
+    assert len(calls) == 2
+    assert calls[1] == (query_version, [row_ids[batches[1]["id"][0].as_py()]])
+    assert "_rowid" not in reader.schema.names
+    assert {
+        row["id"]: row["image"] for batch in batches for row in batch.to_pylist()
+    } == {
+        1: b"new alpha",
+        2: b"beta",
+    }
+
+
 @pytest.mark.parametrize("with_row_id", [None, True, False])
 @pytest.mark.parametrize("blob_mode", ["bytes", "descriptions"])
 @pytest.mark.parametrize("shape", ["scan", "vector", "fts", "hybrid"])
@@ -2381,10 +2437,9 @@ def test_blob_mode_for_every_query_shape(shape, blob_mode, with_row_id):
         assert all("_lance_row_id" not in image for image in images.values())
     df = query.to_pandas(blob_mode=blob_mode)
     assert dict(zip(df["id"], df["image"])) == images
-    if shape in ("scan", "vector"):
-        reader = query.to_batches(batch_size=1, blob_mode=blob_mode)
-        assert reader.schema == hits.schema
-        assert reader.read_all().equals(hits)
+    reader = query.to_batches(batch_size=1, blob_mode=blob_mode)
+    assert reader.schema == hits.schema
+    assert reader.read_all().equals(hits)
 
 
 @pytest.mark.asyncio
