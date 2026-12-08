@@ -444,10 +444,15 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
         elif self._is_contextual_model(self.name):
 
             def embed_batch(batch: List[str]) -> List[np.array]:
+                # Texts in one inner list are embedded as chunks of the same document.
+                # Rows can come from any document, so each gets its own list.
                 result = client.contextualized_embed(
-                    inputs=[batch], model=self.name, input_type=input_type, **kwargs
+                    inputs=[[text] for text in batch],
+                    model=self.name,
+                    input_type=input_type,
+                    **kwargs,
                 )
-                return result.results[0].embeddings
+                return [document.embeddings[0] for document in result.results]
 
             return embed_batch
 

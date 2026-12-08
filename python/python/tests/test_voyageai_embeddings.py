@@ -179,3 +179,23 @@ def test_text_source_embeddings_reject_non_text_batch_entries(inputs):
         func.compute_source_embeddings(inputs)
     client.tokenize.assert_not_called()
     client.embed.assert_not_called()
+
+
+def test_contextual_source_embeddings_send_each_row_as_its_own_document():
+    from lancedb.embeddings.voyageai import VoyageAIEmbeddingFunction
+
+    client = MagicMock()
+    client.tokenize.return_value = [[1], [2]]
+    client.contextualized_embed.return_value.results = [
+        MagicMock(embeddings=[[0.1, 0.2]]),
+        MagicMock(embeddings=[[0.3, 0.4]]),
+    ]
+    VoyageAIEmbeddingFunction.client = client
+    func = get_registry().get("voyageai").create(name="voyage-context-3")
+
+    embeddings = func.compute_source_embeddings(["first", "second"])
+
+    assert embeddings == [[0.1, 0.2], [0.3, 0.4]]
+    client.contextualized_embed.assert_called_once_with(
+        inputs=[["first"], ["second"]], model="voyage-context-3", input_type="document"
+    )
