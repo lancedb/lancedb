@@ -865,8 +865,6 @@ async fn run_bounded(args: &[&str]) -> (std::process::Output, std::time::Duratio
     (output, started.elapsed())
 }
 
-/// ENT-5107: a server that accepts the connection and never answers used to
-/// leave the CLI waiting with no output.
 #[tokio::test]
 async fn a_silent_sql_server_fails_within_the_connect_timeout() {
     let silent = silent_listener().await;

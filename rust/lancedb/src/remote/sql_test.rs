@@ -5856,8 +5856,9 @@ async fn sql_rejects_timeouts_that_cannot_be_encoded_by_grpc() {
     ));
 }
 
-/// A listener that accepts connections and never answers used to pass the
-/// SQL connection check, then stall the first query for the full read timeout.
+/// A listener that accepts connections and never answers must fail the SQL
+/// connection check, rather than stall the first query for the full read
+/// timeout.
 #[tokio::test]
 async fn check_sql_connection_requires_a_reply_from_the_server() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
