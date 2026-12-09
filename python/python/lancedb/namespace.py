@@ -1056,6 +1056,8 @@ class LanceNamespaceDBConnection(DBConnection):
         bool
             True if the namespace exists, False otherwise.
         """
+        if self._route_pushdown_to_rust:
+            return LOOP.run(self._inner.namespace_exists(namespace_id))
         request = NamespaceExistsRequest(id=namespace_id)
         try:
             self._namespace_client.namespace_exists(request)
@@ -1700,6 +1702,8 @@ class AsyncLanceNamespaceDBConnection:
         bool
             True if the namespace exists, False otherwise.
         """
+        if self._route_pushdown_to_rust:
+            return await self._inner.namespace_exists(namespace_id)
         request = NamespaceExistsRequest(id=namespace_id)
         try:
             self._namespace_client.namespace_exists(request)
