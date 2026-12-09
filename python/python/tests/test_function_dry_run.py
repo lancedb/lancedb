@@ -10,7 +10,7 @@ from types import MappingProxyType
 import pyarrow as pa
 import pytest
 
-from lancedb import FunctionDryRunResult, col, function
+from lancedb import FunctionDryRunResult, FunctionRetryPolicy, col, function
 
 
 @function
@@ -155,6 +155,31 @@ def test_dry_run_keeps_vectorized_markers_at_their_input_offsets(sample_batch):
     assert result.values.equals(pa.nulls(3, type=pa.int64()))
     assert result.failed_rows == (2,)
     assert result.row_errors[0].message == "ValueError: bad integer"
+
+
+@pytest.mark.parametrize(
+    "retry_policy, expected",
+    [
+        (None, [1, None, 1]),
+        (FunctionRetryPolicy(max_attempts=1), [3, None, 3]),
+    ],
+)
+def test_dry_run_vectorized_skip_replays_invalid_output_with_default_policy(
+    retry_policy, expected
+):
+    @function(
+        input_schema=pa.schema([pa.field("x", pa.int64())]),
+        output_schema=pa.int64(),
+        retry_policy=retry_policy,
+    )
+    def batch_size(x: pa.Array) -> pa.Array:
+        return [None if value == 2 else len(x) for value in x.to_pylist()]
+
+    result = batch_size.dry_run(pa.record_batch({"x": [1, 2, 3]}), error_policy="skip")
+
+    assert result.values.to_pylist() == expected
+    assert result.failed_rows == (1,)
+    assert "non-nullable" in result.row_errors[0].message
 
 
 @pytest.mark.parametrize(

@@ -3799,6 +3799,13 @@ class FunctionDefinition:
         ``failed_rows == (2,)``, the second input returned NULL and the third
         input failed.
 
+        With ``error_policy="skip"`` and the default retry behavior, a
+        vectorized Function can rerun on smaller batches when a returned value
+        fails validation. Valid rows whose results depend on batch size can
+        change during replay. For this returned-value validation case,
+        declaring ``retry_policy=FunctionRetryPolicy(max_attempts=1)`` keeps
+        the valid values from the first batch call.
+
         Examples
         --------
         >>> import lancedb
