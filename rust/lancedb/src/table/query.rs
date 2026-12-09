@@ -937,7 +937,8 @@ pub(crate) async fn execute_with_metadata(
         ));
     }
 
-    if let Some(timeout) = options.timeout
+    if is_paginated
+        && let Some(timeout) = options.timeout
         && timeout.is_zero()
     {
         return Err(Error::Timeout {
@@ -1040,8 +1041,8 @@ pub(crate) async fn execute_with_metadata(
             })
     };
 
-    let result = match deadline {
-        Some(deadline_instant) => tokio::time::timeout_at(deadline_instant, execute_fut)
+    let result = match (is_paginated, deadline) {
+        (true, Some(deadline_instant)) => tokio::time::timeout_at(deadline_instant, execute_fut)
             .await
             .map_err(|_| Error::Timeout {
                 message: format!(
@@ -1052,7 +1053,7 @@ pub(crate) async fn execute_with_metadata(
                         .as_millis()
                 ),
             })??,
-        None => execute_fut.await?,
+        _ => execute_fut.await?,
     };
     Ok(QueryResult::from_embedded_with_deadline(
         result, options, deadline,

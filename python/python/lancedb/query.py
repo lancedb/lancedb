@@ -2395,6 +2395,8 @@ class LanceQueryBuilder(ABC):
             )
 
     def _attach_pagination(self, query: Query) -> Query:
+        if not self._has_pagination():
+            return query
         query.page_size = self._page_size
         query.page_token = self._page_token
         query.max_results = self._max_results
