@@ -2640,14 +2640,19 @@ class SourceFunction:
         self.error_policy = error_policy
         values = initialization.to_pylist()[0]
         if inspect.isclass(entry):
-            parameters = inspect.signature(entry).parameters
-            values = {
-                name: value
-                for name, value in values.items()
-                if value is not None
-                or name not in parameters
-                or parameters[name].default is inspect.Parameter.empty
-            }
+            if any(value is None for value in values.values()):
+                try:
+                    parameters = inspect.signature(entry).parameters
+                except (TypeError, ValueError):
+                    # The SDK declares initialization fields from __init__.
+                    parameters = inspect.signature(entry.__init__).parameters
+                values = {
+                    name: value
+                    for name, value in values.items()
+                    if value is not None
+                    or name not in parameters
+                    or parameters[name].default is inspect.Parameter.empty
+                }
         elif values:
             raise InitializationError(
                 "a function entrypoint takes no initialization values"

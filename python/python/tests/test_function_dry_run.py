@@ -4,7 +4,9 @@
 import importlib
 import os
 import platform
+import runpy
 import sys
+from textwrap import dedent
 from types import MappingProxyType
 
 import pyarrow as pa
@@ -22,6 +24,12 @@ class ParseCount:
 
     def __call__(self, text: str | None) -> int | None:
         return None if text is None else int(text) + self.increment
+
+
+@function
+class NormalizeText(str):
+    def __call__(self, text: str) -> str:
+        return self + text.strip().casefold()
 
 
 @function
@@ -87,6 +95,61 @@ def test_dry_run_uses_class_defaults_for_missing_and_null_initialization(sample_
     assert ParseCount.dry_run(batch, init={"increment": None}).values.to_pylist() == [
         1201
     ]
+
+
+def test_dry_run_constructs_class_with_no_initialization_fields():
+    batch = pa.record_batch(
+        {"text": pa.array([" AbC "])},
+        schema=pa.schema(
+            [
+                pa.field("text", pa.string(), nullable=False),
+            ]
+        ),
+    )
+    result = NormalizeText.dry_run(batch, init={})
+
+    assert result.initialization_error is None
+    assert result.values.to_pylist() == ["abc"]
+
+
+def test_dry_run_resolves_nulls_with_an_unavailable_class_signature(tmp_path):
+    author = tmp_path / "author.py"
+    author.write_text(
+        dedent("""\
+        from lancedb import function
+
+        class UnavailableClassSignature(type):
+            @property
+            def __signature__(cls):
+                raise ValueError("class signature is unavailable")
+
+        @function
+        class AddOffset(metaclass=UnavailableClassSignature):
+            def __init__(self, adjustment: int | None, offset: int = 7):
+                self.offset = offset if adjustment is None else offset + adjustment
+
+            def __call__(self, value: int) -> int:
+                return value + self.offset
+        """),
+        encoding="utf-8",
+    )
+    add_offset = runpy.run_path(str(author), run_name="__main__")["AddOffset"]
+    batch = pa.record_batch(
+        {"value": pa.array([10])},
+        schema=pa.schema(
+            [
+                pa.field("value", pa.int64(), nullable=False),
+            ]
+        ),
+    )
+
+    all_null = add_offset.dry_run(batch, init={"adjustment": None, "offset": None})
+    assert all_null.initialization_error is None
+    assert all_null.values.to_pylist() == [17]
+
+    nonempty = add_offset.dry_run(batch, init={"adjustment": 1, "offset": 0})
+    assert nonempty.initialization_error is None
+    assert nonempty.values.to_pylist() == [11]
 
 
 def test_dry_run_puts_constructor_failure_in_initialization(sample_batch):
