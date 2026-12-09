@@ -1,6 +1,6 @@
 [package]
 name = "lancedb-cli"
-version = "0.43.0-beta.5"
+version = "0.43.0-beta.6"
 edition = "2021"
 description = "Command-line client for LanceDB SQL, authentication, and connection profiles"
 rust-version.workspace = true

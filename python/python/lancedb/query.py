@@ -5550,10 +5550,12 @@ class AsyncQueryBase(object):
             operation=operation,
         )
 
-    def _inherit_fragment_constraints(self, query: Any) -> Any:
-        """Carry a fragment selection across an async query conversion."""
+    def _inherit_query_options(self, query: Any) -> Any:
+        """Carry Python-side query options across an async query conversion."""
         query._fragments = self._fragments
         query._fragment_ids = self._fragment_ids
+        query._with_row_id = self._with_row_id
+        query._with_row_address = self._with_row_address
         return query
 
     def _blob_auto_row_id_enabled(self) -> bool:
@@ -6798,7 +6800,7 @@ class AsyncQuery(AsyncStandardQuery):
         an additional column `query_index` will be added to the results. This column
         will contain the index of the query vector that the result is nearest to.
         """
-        return self._inherit_fragment_constraints(
+        return self._inherit_query_options(
             AsyncVectorQuery(
                 _dispatch_nearest_to(self._inner, query_vector),
                 self._table,
@@ -6842,7 +6844,7 @@ class AsyncQuery(AsyncStandardQuery):
             columns = []
 
         if isinstance(query, str):
-            return self._inherit_fragment_constraints(
+            return self._inherit_query_options(
                 AsyncFTSQuery(
                     self._inner.nearest_to_text(
                         {
@@ -6855,7 +6857,7 @@ class AsyncQuery(AsyncStandardQuery):
                 )
             )
         # FullTextQuery object
-        return self._inherit_fragment_constraints(
+        return self._inherit_query_options(
             AsyncFTSQuery(self._inner.nearest_to_text({"query": query}), self._table)
         )
 
@@ -7003,7 +7005,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
         will be added to the results.  This column will contain the index of the
         query vector that the result is nearest to.
         """
-        return self._inherit_fragment_constraints(
+        return self._inherit_query_options(
             AsyncHybridQuery(
                 _dispatch_nearest_to(self._inner, query_vector),
                 self._table,
@@ -7437,7 +7439,7 @@ class AsyncVectorQuery(
             columns = []
 
         if isinstance(query, str):
-            return self._inherit_fragment_constraints(
+            return self._inherit_query_options(
                 AsyncHybridQuery(
                     self._inner.nearest_to_text(
                         {
@@ -7450,7 +7452,7 @@ class AsyncVectorQuery(
                 )
             )
         # FullTextQuery object
-        return self._inherit_fragment_constraints(
+        return self._inherit_query_options(
             AsyncHybridQuery(self._inner.nearest_to_text({"query": query}), self._table)
         )
 
