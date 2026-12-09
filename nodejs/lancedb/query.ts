@@ -1771,6 +1771,12 @@ type CachedEmbeddingEntry = {
    * `undefined` means at least one caller has no timeout.
    */
   deadlineMs: number | undefined;
+  /**
+   * True once initialization passed `checkDeadline` and entered
+   * `computeQueryEmbeddings()`, so retries must share the in-flight provider
+   * request instead of spawning a duplicate provider call.
+   */
+  startedCompute: boolean;
   fulfilled: boolean;
 };
 
@@ -1783,7 +1789,7 @@ function createEmbeddingCache() {
     start: (checkDeadline: () => void) => Promise<QueryEmbedding>,
   ): Promise<QueryEmbedding> => {
     if (cached !== undefined && cached.metadata === metadata) {
-      if (cached.fulfilled) {
+      if (cached.fulfilled || cached.startedCompute) {
         return cached.embedding;
       }
       if (cached.deadlineMs === undefined || Date.now() < cached.deadlineMs) {
@@ -1794,14 +1800,16 @@ function createEmbeddingCache() {
         }
         return cached.embedding;
       }
-      // The previous preparation already passed its deadline and may reject
-      // asynchronously; start a fresh preparation bound to this caller's
-      // deadline instead of inheriting the expired one.
+      // The previous preparation already passed its deadline before starting
+      // provider compute and may reject asynchronously; start a fresh
+      // preparation bound to this caller's deadline instead of inheriting the
+      // expired one.
     }
 
     const entry: CachedEmbeddingEntry = {
       metadata,
       deadlineMs,
+      startedCompute: false,
       fulfilled: false,
       embedding: undefined as unknown as Promise<QueryEmbedding>,
     };
@@ -1811,6 +1819,7 @@ function createEmbeddingCache() {
           "Query timeout exceeded during preparation",
         );
       }
+      entry.startedCompute = true;
     };
     entry.embedding = Promise.resolve()
       .then(() => start(checkEntryDeadline))

@@ -408,6 +408,66 @@ describe("Cursor pagination", () => {
         expect(computeQueryCalls).toBe(1);
         computeQueryCalls = 0;
       }
+
+      // Pausing INSIDE computeQueryEmbeddings() across timeoutMs and retrying
+      // immediately on the same builder must share the in-flight provider call
+      // (total provider calls === 1, never launching a concurrent duplicate).
+      registry.parseFunctions = origParseFunctions;
+      let activeProviderCalls = 0;
+      let totalComputeCalls = 0;
+      let releaseCompute!: () => void;
+      const slowComputeName = `slow_compute_timeout_${Date.now()}`;
+      @register(slowComputeName)
+      class SlowComputeEmbedding extends TextEmbeddingFunction {
+        ndims(): number {
+          return 2;
+        }
+        async generateEmbeddings(texts: string[]): Promise<number[][]> {
+          return texts.map(() => [1, 0]);
+        }
+        override async computeQueryEmbeddings(
+          _data: string,
+        ): Promise<number[]> {
+          totalComputeCalls += 1;
+          activeProviderCalls += 1;
+          if (activeProviderCalls > 1) {
+            activeProviderCalls -= 1;
+            throw new Error("concurrent provider calls exceeded limit 1");
+          }
+          try {
+            await new Promise<void>((resolve) => {
+              releaseCompute = resolve;
+            });
+            return [1, 0];
+          } finally {
+            activeProviderCalls -= 1;
+          }
+        }
+      }
+      const computeFunc = getRegistry().get(slowComputeName)!.create();
+      const computeSchema = LanceSchema({
+        text: computeFunc.sourceField(new arrow.Utf8()),
+        vector: computeFunc.vectorField(),
+      });
+      const computeTable = await embDb.createTable(
+        `emb_compute_timeout_${Date.now()}`,
+        [{ text: "hello" }],
+        { schema: computeSchema },
+      );
+      for (const route of ["auto", "vector"] as const) {
+        totalComputeCalls = 0;
+        const builder = computeTable.search("hello", route);
+        await expect(builder.toResult({ timeoutMs: 30 })).rejects.toThrow(
+          LanceTimeoutError,
+        );
+        expect(totalComputeCalls).toBe(1);
+        const retryPromise = builder.toResult({ timeoutMs: 5000 });
+        setTimeout(() => releaseCompute(), 30);
+        const retryResult = await retryPromise;
+        await retryResult.close();
+        expect(totalComputeCalls).toBe(1);
+      }
+      void SlowComputeEmbedding;
     } finally {
       registry.parseFunctions = origParseFunctions;
     }
