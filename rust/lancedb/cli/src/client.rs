@@ -20,7 +20,7 @@ use rustyline::hint::Hinter;
 use rustyline::validate::Validator;
 use rustyline::{Editor, Helper};
 use sqlparser::dialect::{Dialect, GenericDialect};
-use sqlparser::tokenizer::{Location, Token, Tokenizer};
+use sqlparser::tokenizer::{Location, Token, Tokenizer, Whitespace};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -90,6 +90,10 @@ pub struct LanceDBClient<S: SqlQueryExecutor> {
     /// recurse, and one-shot commands like `\c`/`\e`/`\q`.
     last_command: Option<String>,
     profile_name: String,
+    /// How long a server may take to send its first reply.
+    connect_timeout: Duration,
+    /// The REST URL, for error messages.
+    rest_url: String,
 }
 
 #[derive(Clone)]
@@ -270,6 +274,41 @@ async fn connect_sql_endpoint<S: SqlQueryExecutor + ?Sized>(
     executor.set_database(database.to_string());
     let err = executor.connect(&url).await.err();
     Ok((url, err))
+}
+
+/// The connection check got no reply within the connect timeout. That covers
+/// a TCP connect that never completes as well as a server that accepts the
+/// connection and stays silent, so the message does not say which.
+#[derive(Debug)]
+pub(crate) struct ConnectCheckTimeout {
+    pub timeout: Duration,
+}
+
+impl std::fmt::Display for ConnectCheckTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "connection check timed out after {}s; \
+             pass --connect-timeout <SECONDS> or set connect_timeout in the profile to wait longer",
+            self.timeout.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for ConnectCheckTimeout {}
+
+/// Wait up to `timeout` for the REST server's reply to a one-row table
+/// listing. Any reply, including an error status, shows the server is alive;
+/// the error is returned for the caller to report. Only silence is a timeout.
+async fn check_rest_reply(
+    connection: &lancedb::Connection,
+    timeout: Duration,
+) -> Result<std::result::Result<(), lancedb::Error>> {
+    let mut listing = connection.list_tables(&[], ListingOptions::default().page_limit(1));
+    match tokio::time::timeout(timeout, listing.next_page()).await {
+        Ok(result) => Ok(result.map(|_| ())),
+        Err(_) => Err(ConnectCheckTimeout { timeout }.into()),
+    }
 }
 
 fn connection_failure_message(endpoint: &str, protocol: &str, error: &anyhow::Error) -> String {
@@ -720,6 +759,10 @@ where
             last_query: None,
             last_command: None,
             profile_name,
+            connect_timeout: Duration::from_secs(
+                crate::server_config::DEFAULT_CONNECT_TIMEOUT_SECS,
+            ),
+            rest_url: String::new(),
         })
     }
 
@@ -776,20 +819,21 @@ where
                 conn.url_source_hint("sql")
             );
             // With SQL down, verify that the CLI can still serve metadata commands.
-            connection
-                .list_tables(&[], ListingOptions::default().page_limit(1))
-                .next_page()
+            check_rest_reply(&connection, conn.connect_timeout)
                 .await
+                .and_then(|reply| reply.map_err(Into::into))
                 .map_err(|error| {
                     anyhow!(
                         "{message}\n{}\n{}",
-                        connection_failure_message(&lancedb_uri, "http", &error.into()),
+                        connection_failure_message(&lancedb_uri, "http", &error),
                         conn.url_source_hint("http")
                     )
                 })?;
             eprintln!("{message}\nlancedb: SQL queries will not work, but metadata commands are available");
         }
 
+        self.rest_url = lancedb_uri;
+        self.connect_timeout = conn.connect_timeout;
         self.connection = Some(Arc::new(connection));
         self.sql_connected = sql_err.is_none();
         self.connection_info = Some(conn.clone());
@@ -820,8 +864,30 @@ where
         Ok(all_tables)
     }
 
+    /// The REST connection, once the server has answered a cheap request
+    /// within the connect timeout. Checking before every metadata command also
+    /// catches a server that goes silent partway through a session. The
+    /// command's own requests use the SDK's timeouts, so a slow metadata
+    /// command is not cut short.
+    async fn rest_connection(&self) -> Result<Arc<lancedb::Connection>> {
+        let connection = self
+            .connection
+            .clone()
+            .ok_or_else(|| anyhow!("Not connected to LanceDB"))?;
+        // An error reply still shows the server is alive; the command itself
+        // reports it.
+        if let Err(error) = check_rest_reply(&connection, self.connect_timeout).await {
+            return Err(anyhow!(
+                "{}",
+                connection_failure_message(&self.rest_url, "http", &error)
+            ));
+        }
+        Ok(connection)
+    }
+
     async fn update_completions(&mut self) {
-        if let Some(connection) = &self.connection {
+        if let Ok(connection) = self.rest_connection().await {
+            let connection = connection.as_ref();
             if let Ok(table_names) = Self::table_names(connection).await {
                 if let Some(helper) = self.editor.helper_mut() {
                     helper.update_table_names(table_names.clone());
@@ -1255,10 +1321,8 @@ where
     }
 
     async fn list_tables(&mut self, detailed: bool) -> Result<()> {
-        let connection = self
-            .connection
-            .as_ref()
-            .ok_or_else(|| anyhow!("Not connected to LanceDB"))?;
+        let connection = self.rest_connection().await?;
+        let connection = connection.as_ref();
 
         let tables = Self::table_names(connection).await?;
 
@@ -1331,10 +1395,8 @@ where
     }
 
     async fn describe_table(&mut self, table_name: &str) -> Result<()> {
-        let connection = self
-            .connection
-            .as_ref()
-            .ok_or_else(|| anyhow!("Not connected to LanceDB"))?;
+        let connection = self.rest_connection().await?;
+        let connection = connection.as_ref();
 
         let table = connection
             .open_table(table_name)
@@ -1396,10 +1458,8 @@ where
     }
 
     async fn list_all_indexes(&mut self, detailed: bool) -> Result<()> {
-        let connection = self
-            .connection
-            .as_ref()
-            .ok_or_else(|| anyhow!("Not connected to LanceDB"))?;
+        let connection = self.rest_connection().await?;
+        let connection = connection.as_ref();
 
         let tables = Self::table_names(connection).await?;
 
@@ -1475,10 +1535,8 @@ where
     }
 
     async fn describe_index(&mut self, index_name: &str, detailed: bool) -> Result<()> {
-        let connection = self
-            .connection
-            .as_ref()
-            .ok_or_else(|| anyhow!("Not connected to LanceDB"))?;
+        let connection = self.rest_connection().await?;
+        let connection = connection.as_ref();
 
         // Support qualified table.index_name syntax
         if let Some((table_name, idx_name)) = index_name.split_once('.') {
@@ -1664,6 +1722,12 @@ impl Dialect for ScriptDialect {
 
 /// Split only on SQL delimiter tokens, retaining the original spelling of each
 /// statement. Tokenize the whole script before executing any of its statements.
+///
+/// A backslash command (`\dt`, `\d table`) that starts where a statement could
+/// start ends at the end of its line or at a `;` on that line, as in the
+/// interactive shell and in psql scripts. Otherwise `\dt` and the SQL on the
+/// next line would be one command, and the metacommand would take the SQL as
+/// its arguments.
 fn split_sql_script(script: &str) -> Result<Vec<&str>> {
     let tokens = Tokenizer::new(&ScriptDialect::default(), script)
         .tokenize_with_location()
@@ -1685,8 +1749,50 @@ fn split_sql_script(script: &str) -> Result<Vec<&str>> {
     let mut commands = Vec::new();
     let mut start = 0;
     let mut has_statement = false;
+    // The byte offset and line of the backslash command being read, if any.
+    let mut metacommand: Option<(usize, u64)> = None;
     for token in tokens {
+        if let Some((meta_start, line)) = metacommand {
+            if token.span.start.line == line {
+                // A block comment or string that starts on the command's line
+                // and continues past it would put the rest of its text back in
+                // play as SQL, so reject the whole script before running any
+                // of it. Newlines and `--` comments end on the next line too.
+                let ends_on_the_line = matches!(
+                    token.token,
+                    Token::Whitespace(Whitespace::Newline | Whitespace::SingleLineComment { .. })
+                ) || token.span.end.line == line;
+                if !ends_on_the_line {
+                    anyhow::bail!(
+                        "A comment or string that starts on the backslash command on line \
+                         {line} must end on that line"
+                    );
+                }
+                if token.token == Token::SemiColon {
+                    let (_, end) = offsets
+                        .find(|(location, _)| *location == token.span.start)
+                        .context("SQL delimiter location is outside the script")?;
+                    commands.push(script[meta_start..end].trim());
+                    start = end + 1;
+                    metacommand = None;
+                }
+                continue;
+            }
+            // The first token on a later line ends the command at its newline.
+            let line_end = script[meta_start..]
+                .find('\n')
+                .map_or(script.len(), |newline| meta_start + newline);
+            commands.push(script[meta_start..line_end].trim());
+            start = (line_end + 1).min(script.len());
+            metacommand = None;
+        }
         match token.token {
+            Token::Backslash if !has_statement => {
+                let (_, offset) = offsets
+                    .find(|(location, _)| *location == token.span.start)
+                    .context("SQL metacommand location is outside the script")?;
+                metacommand = Some((offset, token.span.start.line));
+            }
             Token::SemiColon => {
                 let (_, end) = offsets
                     .find(|(location, _)| *location == token.span.start)
@@ -1701,7 +1807,9 @@ fn split_sql_script(script: &str) -> Result<Vec<&str>> {
             _ => has_statement = true,
         }
     }
-    if has_statement {
+    if let Some((meta_start, _)) = metacommand {
+        commands.push(script[meta_start..].trim());
+    } else if has_statement {
         commands.push(script[start..].trim());
     }
     Ok(commands)
@@ -1749,8 +1857,52 @@ pub async fn run_client_script_with_writer(
 mod tests {
     use super::{
         connect_sql_endpoint, copyable_columns, is_show_jobs, prepare_show_jobs_result,
-        MAX_DISPLAYED_JOB_ROWS,
+        split_sql_script, MAX_DISPLAYED_JOB_ROWS,
     };
+
+    #[test]
+    fn script_backslash_commands_end_at_their_line_or_semicolon() {
+        for (script, expected) in [
+            ("\\dt\nSELECT 1", vec!["\\dt", "SELECT 1"]),
+            (
+                "\\d people\nSELECT 1;\n\\di\n",
+                vec!["\\d people", "SELECT 1", "\\di"],
+            ),
+            ("\\dt; SELECT 1;", vec!["\\dt", "SELECT 1"]),
+            (
+                "SELECT 1; \\dt\nSELECT 2",
+                vec!["SELECT 1", "\\dt", "SELECT 2"],
+            ),
+            ("-- list first\n\\dt\n", vec!["\\dt"]),
+            ("\\dt\n\\di", vec!["\\dt", "\\di"]),
+            // Statements without backslash commands split as before.
+            ("SELECT 1;\nSELECT 2", vec!["SELECT 1", "SELECT 2"]),
+            (
+                "SELECT 'a;b';\nSELECT\n  2",
+                vec!["SELECT 'a;b'", "SELECT\n  2"],
+            ),
+            ("SELECT '\\dt'", vec!["SELECT '\\dt'"]),
+            ("\\dt -- note\nSELECT 1", vec!["\\dt -- note", "SELECT 1"]),
+            (
+                "\\dt /* note */\nSELECT 1",
+                vec!["\\dt /* note */", "SELECT 1"],
+            ),
+        ] {
+            assert_eq!(split_sql_script(script).unwrap(), expected, "{script:?}");
+        }
+        // Text inside a comment or string that crosses the command's line must
+        // never be submitted as SQL.
+        for script in [
+            "\\dt /* note\nDROP TABLE people; -- */ SELECT 1;",
+            "\\d 'people\nDROP TABLE people; --'",
+        ] {
+            let error = split_sql_script(script).unwrap_err().to_string();
+            assert!(
+                error.contains("must end on that line"),
+                "{script:?}: {error}"
+            );
+        }
+    }
     use crate::formatter::{row_count, OutputFormat, QueryResult, ResultFormatter};
     use crate::mocks::test_mocks::MockSqlExecutor;
     use crate::sql_executor::SqlResult;
