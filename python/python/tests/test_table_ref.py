@@ -20,25 +20,53 @@ from utils import (
 
 
 class _SnapshotServer(MockPermutationServer):
-    def __init__(self):
+    def __init__(self, field=None):
         super().__init__()
-        self.snapshot_identity = "v1:" + "a" * 64
+        self.field = field if field is not None else pa.field("id", pa.int64(), False)
+        self.snapshot_identities = {1: "v1:" + "a" * 64, 2: "v1:" + "b" * 64}
         self.snapshot_versions = []
+
+    def __call__(self, request):
+        if request.path.endswith("/describe/"):
+            body = self._read_body(request)
+            version = body.get("version") or self.latest_version
+            return self._json(
+                request,
+                {
+                    "version": version,
+                    "schema": {
+                        "fields": [
+                            {
+                                "name": self.field.name,
+                                "type": {"type": str(self.field.type)},
+                                "nullable": self.field.nullable,
+                            }
+                        ]
+                    },
+                },
+            )
+        return super().__call__(request)
 
     def _query(self, request, body):
         if (body.get("filter") or "").lower() != "false":
             return super()._query(request, body)
+        columns = body.get("columns")
+        if isinstance(columns, dict) and self.field.name not in columns.values():
+            request.send_error(400, "Scans must request at least one column")
+            return
+        if isinstance(columns, list) and self.field.name not in columns:
+            request.send_error(400, "Column not found")
+            return
         version = body["version"]
         self.snapshot_versions.append(version)
-        payload = arrow_file_bytes(
-            pa.table({"snapshot_probe": pa.array([], pa.int64())})
-        )
+        payload = arrow_file_bytes(pa.schema([self.field]).empty_table())
         request.send_response(200)
         request.send_header("Content-Type", ARROW_FILE_CONTENT_TYPE)
         request.send_header("Content-Length", str(len(payload)))
         request.send_header("x-lancedb-query-version", str(version))
-        if self.snapshot_identity is not None:
-            request.send_header("x-lancedb-query-snapshot", self.snapshot_identity)
+        identity = self.snapshot_identities[version]
+        if identity is not None:
+            request.send_header("x-lancedb-query-snapshot", identity)
         request.end_headers()
         request.wfile.write(payload)
 
@@ -424,6 +452,27 @@ def test_table_ref_rejects_fields_ignored_by_selected_kind(
         TableRef.from_dict(wire)
 
 
+def test_table_ref_enterprise_capture_and_reopen_pinned_text_table():
+    field = pa.field("training text.v1", pa.string())
+    server = _SnapshotServer(field)
+    server.publish_version(2, range(100, 110))
+    with mock_remote_table(server) as table:
+        table.checkout(1)
+        ref = TableRef.from_source(table)
+        assert ref.spec["version"] == 1
+        assert ref.spec["snapshot_identity"] == server.snapshot_identities[1]
+        assert ref.provenance["num_rows"] == 8
+
+        db = lancedb.connect(
+            "db://dev", api_key="other", host_override=ref.spec["endpoint"]
+        )
+        reopened = TableRef.from_dict(ref.to_dict()).open_table(db=db)
+        assert reopened.version == 1
+        assert reopened.schema == pa.schema([field])
+        assert reopened.count_rows() == 8
+    assert server.snapshot_versions == [1, 1]
+
+
 def test_table_ref_enterprise_base_and_embedded_plan(tmp_db):
     server = _SnapshotServer()
     with mock_remote_table(server) as base:
@@ -450,7 +499,7 @@ def test_table_ref_enterprise_base_and_embedded_plan(tmp_db):
         assert server.snapshot_versions == [1, 1]
 
         server.publish_version(1, range(8))
-        server.snapshot_identity = "v1:" + "b" * 64
+        server.snapshot_identities[1] = "v1:" + "c" * 64
         new_base = new_db.open_table(server.name)
         new_source = (
             Permutation.from_tables(new_base, plan, 1).with_skip(1).with_take(2)
@@ -458,7 +507,7 @@ def test_table_ref_enterprise_base_and_embedded_plan(tmp_db):
         new_ref = TableRef.from_source(new_source)
         assert new_ref.spec == {
             **ref.spec,
-            "snapshot_identity": server.snapshot_identity,
+            "snapshot_identity": server.snapshot_identities[1],
         }
         assert new_ref.digest != ref.digest
         with pytest.raises(
@@ -472,7 +521,7 @@ def test_table_ref_enterprise_base_and_embedded_plan(tmp_db):
 def test_table_ref_requires_authoritative_enterprise_snapshot():
     server = _SnapshotServer()
     with mock_remote_table(server) as table:
-        server.snapshot_identity = None
+        server.snapshot_identities[1] = None
         with pytest.raises(NotImplementedError, match="x-lancedb-query-snapshot"):
             TableRef.from_source(table, pin=True)
     assert server.snapshot_versions == [1]

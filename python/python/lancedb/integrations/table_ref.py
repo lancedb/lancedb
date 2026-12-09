@@ -301,9 +301,9 @@ def _snapshot_identity(table: Table, version: int) -> str:
             )
         return generation
     if isinstance(table, RemoteTable):
-        # The Enterprise query response binds its version and commit identity
-        # to the same server handle. Probe the pinned version with zero rows.
-        query = table.search().select({"snapshot_probe": "1"}).where("false").limit(1)
+        # The response binds the version and commit identity to one snapshot.
+        # Keep the default projection because Lance scans need a physical column.
+        query = table.search().where("false").limit(1)
         with query.to_batches() as reader:
             query_version, identity = _query_snapshot_metadata(reader.schema)
         if query_version != version or identity is None:
