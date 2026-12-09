@@ -429,7 +429,10 @@ class _HTTPOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         _validate_image_url(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        redirect = super().redirect_request(req, fp, code, msg, headers, newurl)
+        # The next hop selects its own proxy and credentials.
+        redirect.remove_header("Proxy-authorization")
+        return redirect
 
 
 def url_retrieve(

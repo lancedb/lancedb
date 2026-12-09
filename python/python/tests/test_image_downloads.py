@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from unittest.mock import Mock
 from urllib.error import HTTPError
+from urllib.request import Request
 
 import pytest
 from pydantic import ValidationError
@@ -22,7 +23,11 @@ from lancedb.embeddings import (
     OpenClipEmbeddings,
     SigLipEmbeddings,
 )
-from lancedb.embeddings.utils import retry_with_exponential_backoff, url_retrieve
+from lancedb.embeddings.utils import (
+    _HTTPOnlyRedirectHandler,
+    retry_with_exponential_backoff,
+    url_retrieve,
+)
 
 
 @pytest.fixture
@@ -185,6 +190,18 @@ def test_download_times_out(image_server, path):
     url, _ = image_server
     with pytest.raises(ConnectionError, match="Could not download image"):
         url_retrieve(url + path, timeout=0.05)
+
+
+def test_redirect_drops_proxy_authorization():
+    request = Request(
+        "https://images.example/old",
+        headers={"Proxy-Authorization": "test-marker", "Accept": "image/png"},
+    )
+    redirect = _HTTPOnlyRedirectHandler().redirect_request(
+        request, None, 302, "Found", {}, "https://images.example/new"
+    )
+    assert not redirect.has_header("Proxy-authorization")
+    assert redirect.get_header("Accept") == "image/png"
 
 
 def test_download_redirects(image_server, image_bytes):
