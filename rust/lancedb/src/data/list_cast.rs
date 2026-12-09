@@ -14,7 +14,7 @@ use lance_arrow::list::ListArrayExt;
 /// from child index zero even when the input's first offset is nonzero.
 /// Remove this workaround when the Arrow pin includes arrow-rs #11065.
 #[derive(Debug, Hash, PartialEq, Eq)]
-pub(crate) enum AlignListCast {
+pub enum AlignListCast {
     List(Option<Box<Self>>),
     FixedSizeList(Box<Self>),
     Struct(Vec<(usize, Self)>),
@@ -222,10 +222,7 @@ impl AlignListCast {
 }
 
 /// Run the existing Arrow cast with its default (safe) options.
-pub(crate) fn cast_with_aligned_lists(
-    array: &ArrayRef,
-    to: &DataType,
-) -> Result<ArrayRef, ArrowError> {
+pub fn cast_with_aligned_lists(array: &ArrayRef, to: &DataType) -> Result<ArrayRef, ArrowError> {
     let Some(alignment) = AlignListCast::new(array.data_type(), to) else {
         return arrow_cast::cast(array.as_ref(), to);
     };

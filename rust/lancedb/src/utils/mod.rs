@@ -666,15 +666,21 @@ enum TimeoutState {
 /// The timeout starts when the first `poll_next` is called. As soon as the timeout
 /// duration has passed, the stream will return an `Err` indicating a timeout error
 /// for the next poll.
+///
+/// Once the timeout expires, the wrapped stream is dropped. Its execution may own
+/// cache loader guards, and retaining it after it stops being polled would leave
+/// other readers waiting on the same cache entries forever.
 pub struct TimeoutStream {
-    inner: SendableRecordBatchStream,
+    inner: Option<SendableRecordBatchStream>,
+    schema: SchemaRef,
     state: TimeoutState,
 }
 
 impl TimeoutStream {
     pub fn new(inner: SendableRecordBatchStream, timeout: std::time::Duration) -> Self {
         Self {
-            inner,
+            schema: inner.schema(),
+            inner: Some(inner),
             state: TimeoutState::NotStarted { timeout },
         }
     }
@@ -694,7 +700,8 @@ impl TimeoutStream {
         deadline: tokio::time::Instant,
     ) -> Self {
         Self {
-            inner,
+            schema: inner.schema(),
+            inner: Some(inner),
             state: TimeoutState::Started {
                 deadline: Box::pin(tokio::time::sleep_until(deadline)),
                 timeout,
@@ -709,7 +716,7 @@ impl TimeoutStream {
 
 impl RecordBatchStream for TimeoutStream {
     fn schema(&self) -> SchemaRef {
-        self.inner.schema()
+        self.schema.clone()
     }
 }
 
@@ -724,6 +731,7 @@ impl Stream for TimeoutStream {
             TimeoutState::NotStarted { timeout } => {
                 if timeout.is_zero() {
                     let err = Self::timeout_error(timeout);
+                    self.inner = None;
                     self.state = TimeoutState::Completed;
                     return std::task::Poll::Ready(Some(Err(err)));
                 }
@@ -737,13 +745,19 @@ impl Stream for TimeoutStream {
             TimeoutState::Started { deadline, timeout } => match deadline.poll_unpin(cx) {
                 std::task::Poll::Ready(_) => {
                     let err = Self::timeout_error(timeout);
+                    // Drop the parked execution so cache loader guards it owns
+                    // are released even if this stream stays referenced.
+                    self.inner = None;
                     self.state = TimeoutState::Completed;
                     std::task::Poll::Ready(Some(Err(err)))
                 }
-                std::task::Poll::Pending => {
-                    let inner = Pin::new(&mut self.inner);
-                    inner.poll_next(cx)
-                }
+                std::task::Poll::Pending => match self.inner.as_mut() {
+                    Some(inner) => Pin::new(inner).poll_next(cx),
+                    None => {
+                        self.state = TimeoutState::Completed;
+                        std::task::Poll::Ready(None)
+                    }
+                },
             },
             TimeoutState::Completed => std::task::Poll::Ready(None),
         }

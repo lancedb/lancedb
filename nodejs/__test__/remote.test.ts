@@ -935,6 +935,92 @@ describe("remote connection", () => {
     expect(attempts).toBe(succeeds ? 2 : 1);
   });
 
+  it("does not reuse merge timeout overrides across executions", async () => {
+    const timeouts: Array<string | undefined> = [];
+    await withMockDatabase(
+      (req, res) => {
+        if (req.url?.endsWith("/describe/")) {
+          res.writeHead(200).end(
+            JSON.stringify({
+              version: 1,
+              schema: {
+                fields: [
+                  { name: "id", type: { type: "int64" }, nullable: true },
+                ],
+              },
+            }),
+          );
+          return;
+        }
+        req.resume();
+        req.on("end", () => {
+          expect(req.url).toContain("/merge_insert/");
+          timeouts.push(
+            req.headers["x-request-timeout-ms"] as string | undefined,
+          );
+          res.writeHead(200).end('{"version":2}');
+        });
+      },
+      async (db) => {
+        const table = await db.openTable("items");
+        const merge = table.mergeInsert("id").whenNotMatchedInsertAll();
+        await merge.execute([{ id: 1n }], { timeoutMs: 10_000 });
+        await merge.execute([{ id: 2n }]);
+      },
+    );
+    expect(timeouts).toEqual(["10000", undefined]);
+  });
+
+  it("isolates concurrent merge timeout overrides", async () => {
+    const timeouts = new Map<string, string | undefined>();
+    await withMockDatabase(
+      (req, res) => {
+        if (req.url?.endsWith("/describe/")) {
+          res.writeHead(200).end(
+            JSON.stringify({
+              version: 1,
+              schema: {
+                fields: [
+                  { name: "id", type: { type: "string" }, nullable: true },
+                ],
+              },
+            }),
+          );
+          return;
+        }
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk) => chunks.push(chunk));
+        req.on("end", () => {
+          const body = Buffer.concat(chunks);
+          const rowId = ["timeout-1000", "timeout-5000"].find((id) =>
+            body.includes(Buffer.from(id)),
+          );
+          expect(req.url).toContain("/merge_insert/");
+          expect(rowId).toBeDefined();
+          timeouts.set(
+            rowId as string,
+            req.headers["x-request-timeout-ms"] as string | undefined,
+          );
+          res.writeHead(200).end('{"version":2}');
+        });
+      },
+      async (db) => {
+        const table = await db.openTable("items");
+        const merge = table.mergeInsert("id").whenNotMatchedInsertAll();
+        await Promise.all([
+          merge.execute([{ id: "timeout-1000" }], { timeoutMs: 1_000 }),
+          merge.execute([{ id: "timeout-5000" }], { timeoutMs: 5_000 }),
+        ]);
+      },
+    );
+    expect(timeouts).toEqual(
+      new Map([
+        ["timeout-1000", "1000"],
+        ["timeout-5000", "5000"],
+      ]),
+    );
+  });
+
   it("isolates merge retry overrides across reused builders and reads", async () => {
     let attempts = 0;
     let readAttempts = 0;
@@ -1393,7 +1479,7 @@ describe("remote connection", () => {
               );
           } else if (path === "/v1/table/docs/backfill_column") {
             res.writeHead(202).end('{"job_id":"refresh-1"}');
-          } else if (path === "/v1/jobs/describe") {
+          } else if (path === "/v1/jobs/wait") {
             res.writeHead(200).end(`{
               "job_id":"refresh-1", "job_type":"function_refresh", "job_state":"DONE",
               "result":{"rows_assigned":19, "rows_failed":1, "rows_remaining":0,
@@ -1498,7 +1584,7 @@ describe("remote connection", () => {
         "function_version":"2", "recompute":"failed", "max_failed_fraction":1
       }`),
       ],
-      ["/v1/jobs/describe", { ["job_id"]: "refresh-1" }],
+      ["/v1/jobs/wait", { ["job_id"]: "refresh-1", ["timeout_seconds"]: 20 }],
       probe,
       [
         "/v1/table/docs/backfill_column",
@@ -1543,7 +1629,7 @@ describe("remote connection", () => {
         { column: "embedding", version: 8, limit: 1 },
       ],
       ["/v1/table/docs/backfill_column", { column: "embedding" }],
-      ["/v1/jobs/describe", { ["job_id"]: "refresh-1" }],
+      ["/v1/jobs/wait", { ["job_id"]: "refresh-1", ["timeout_seconds"]: 20 }],
     ]);
   });
 

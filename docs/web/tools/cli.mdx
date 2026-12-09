@@ -153,6 +153,14 @@ SQL commands and scripts require only the Flight SQL endpoint. The HTTP endpoint
 supports shell commands that inspect table and index metadata. Replace both example URLs with the
 endpoints for your deployment; they may use different hosts or ports.
 
+If you set only the Flight SQL endpoint, the CLI sends HTTP requests to the same
+host on port `10024`. A `grpcs://` or `https://` SQL URL selects `https://`, a
+`grpc://` SQL URL selects `http://`, and a bare `host:port` stays plaintext.
+A profile's saved HTTP endpoint is kept unless `--sql-server-url` points to a
+host that is neither the profile's SQL host nor its HTTP host. In that case the
+CLI uses the SQL host instead and prints a notice on stderr. Pass
+`--http-server-url` to use a separate HTTP endpoint.
+
 If the deployment requires an Azure storage account, set
 `--azure-storage-account-name ACCOUNT` on the profile or the `sql` command.
 The CLI forwards the account name on the Flight SQL connection.

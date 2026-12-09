@@ -179,17 +179,17 @@ export class MergeInsertBuilder {
       throw new Error("MergeInsertBuilder requires a schema");
     }
 
-    if (execOptions?.timeoutMs !== undefined) {
-      this.#native.setTimeout(execOptions.timeoutMs);
-    }
-
     const buffer = await fromDataToBuffer(
       data,
       undefined,
       schema,
       schemaTrusted ? { schemaTrusted: true } : undefined,
     );
-    return await this.#native.execute(buffer, execOptions?.retries);
+    return await this.#native.execute(
+      buffer,
+      execOptions?.retries,
+      execOptions?.timeoutMs,
+    );
   }
 }
 

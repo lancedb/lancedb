@@ -106,6 +106,9 @@ fn nothing_to_run(args: &SqlArgs) -> Result<bool> {
 }
 
 async fn run_sql_with_connection(args: SqlArgs, connection: ResolvedConnection) -> Result<()> {
+    if let Some(notice) = connection.replaced_url_notice() {
+        eprintln!("{notice}");
+    }
     let script = match SqlInput::select(&args, std::io::stdin().is_terminal()) {
         SqlInput::Command(sql) => {
             return crate::client::run_client_command_with_writer(
