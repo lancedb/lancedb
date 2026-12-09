@@ -272,35 +272,9 @@ has no `tableExists`.
 ## Read a table into pandas or Arrow {#read-pandas-arrow}
 
 The synchronous Python methods `table.to_pandas()` and `table.to_arrow()` work
-on LanceDB Embedded tables. On LanceDB Enterprise tables, these methods raise
-`NotImplementedError` with one of these messages:
-
-```text
-to_pandas() is not supported in LanceDB Enterprise. Use table.search().to_pandas() instead.
-to_arrow() is not supported in LanceDB Enterprise. Use table.search().to_batches() to stream results or table.search().to_arrow() to materialize them.
-```
-
-Use a query with an explicit row limit on Enterprise tables. With `table`
-opened as shown in [Open and list tables](#open), use
-`table.search().limit(100).to_pandas()` for a DataFrame or
-`table.search().limit(100).to_arrow()` for an Arrow table. Each call returns
-at most 100 rows. For a five-row preview, use `table.head(5)` or
-`table.head(5).to_pandas()`.
-
-Query `to_pandas()` and `to_arrow()` collect the entire result in memory.
-The error messages omit a limit; `table.search()` without a query or limit
-can read the whole table. Choose a row limit that fits your available memory.
-Use `select()` to read only the columns you need.
-
-For larger results, iterate over `table.search().to_batches()` and process
-each batch before reading the next. Use `batch.to_pandas()` to convert one
-batch to a DataFrame. Do not collect all batches into a list or concatenate
-all DataFrames if the result does not fit in memory. Streaming responses
-require compatible SDK and Enterprise server versions; older versions can
-buffer the response before returning batches.
-
-See [Embedded vs Enterprise](/basics/embedded-vs-enterprise#3-materialization-apis)
-for the related API differences.
+on LanceDB Embedded tables. On LanceDB Enterprise tables, use 
+`table.search().to_pandas()` instead of `table.to_pandas`, and 
+`table.search.to_batches()` instead of `table.to_arrow`.
 
 ## Rename and clone tables {#rename-clone}
 
