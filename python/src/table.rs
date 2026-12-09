@@ -2849,7 +2849,7 @@ impl Table {
         })
     }
 
-    #[pyo3(signature = (columns, auto_refresh_enabled=None, auto_refresh_interval_seconds=None, total_cpu_millis=None, total_memory_bytes=None, total_gpu_count=None, gpu_class=None, gpu_count=None))]
+    #[pyo3(signature = (columns, auto_refresh_enabled=None, auto_refresh_interval_seconds=None, total_cpu_millis=None, total_memory_bytes=None, total_gpu_count=None, gpu_class=None, gpu_count=None, output_group=false))]
     #[allow(clippy::too_many_arguments)]
     pub fn add_computed_columns<'py>(
         self_: PyRef<'py, Self>,
@@ -2861,6 +2861,7 @@ impl Table {
         total_gpu_count: Option<u32>,
         gpu_class: Option<String>,
         gpu_count: Option<u32>,
+        output_group: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self_.inner_ref()?.clone();
         let options = ComputedColumnOptions {
@@ -2877,6 +2878,9 @@ impl Table {
             let mut builder = inner.add_columns();
             for (name, expression) in columns {
                 builder = builder.computed(name, expression);
+            }
+            if output_group {
+                builder = builder.output_group();
             }
             let result = builder
                 .computed_options(options)

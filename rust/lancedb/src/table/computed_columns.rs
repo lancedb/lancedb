@@ -59,6 +59,11 @@ pub const EXPRESSION_META_KEY: &str = "computed_column.expression";
 /// Field metadata key holding the column's inputs, as a JSON array of names.
 pub const INPUTS_META_KEY: &str = "computed_column.inputs";
 
+/// Field metadata key holding the id shared by SQL computed columns declared
+/// as one output group: a refresh of any of them fills them all and publishes
+/// them in one commit.
+pub const OUTPUT_GROUP_META_KEY: &str = "computed_column.output_group";
+
 /// Whether the server may automatically refresh this output.
 pub const AUTO_REFRESH_ENABLED_META_KEY: &str = "computed_column.auto_refresh_enabled";
 /// Minimum interval between successful automatic refreshes, in seconds.
@@ -249,6 +254,65 @@ impl ComputedColumnOptions {
     }
 }
 
+/// `schema` with every field marked as a member of output group `group`.
+///
+/// A refresh computes every member from one snapshot, so no member may read
+/// another: it would read the placeholder, not the new value.
+pub(crate) fn with_output_group(schema: &ArrowSchema, group: &str) -> Result<ArrowSchema> {
+    let members = schema
+        .fields()
+        .iter()
+        .map(|field| field.name().as_str())
+        .collect::<HashSet<_>>();
+    for declaration in computed_columns(schema) {
+        if let Some(input) = declaration
+            .inputs
+            .iter()
+            .find(|input| members.contains(root(input).as_str()))
+        {
+            return Err(Error::InvalidInput {
+                message: format!(
+                    "'{}' reads '{input}', another column of the same output group; \
+                     declare it separately",
+                    declaration.name
+                ),
+            });
+        }
+    }
+    let fields = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let mut metadata = field.metadata().clone();
+            metadata.insert(KIND_META_KEY.into(), SQL_OUTPUT_KIND.into());
+            metadata.insert(OUTPUT_GROUP_META_KEY.into(), group.into());
+            Arc::new(field.as_ref().clone().with_metadata(metadata))
+        })
+        .collect::<Vec<_>>();
+    Ok(ArrowSchema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    ))
+}
+
+/// The SQL computed columns a refresh of `column` fills, in schema order:
+/// every member of its output group, or `column` alone.
+pub(crate) fn output_group_members(schema: &ArrowSchema, column: &str) -> Vec<String> {
+    let group = schema
+        .field_with_name(column)
+        .ok()
+        .and_then(computed_column_from_field)
+        .and_then(|declaration| declaration.output_group);
+    let Some(group) = group else {
+        return vec![column.to_string()];
+    };
+    computed_columns(schema)
+        .into_iter()
+        .filter(|declaration| declaration.output_group.as_ref() == Some(&group))
+        .map(|declaration| declaration.name)
+        .collect()
+}
+
 /// Field metadata key holding the Function binding identity.
 pub const FUNCTION_BINDING_ID_META_KEY: &str = "computed_column.function.binding_id";
 
@@ -292,6 +356,10 @@ pub const RECORDED_AT_VERSION_META_KEY: &str = "computed_refresh.recorded_at_ver
 
 /// Value of [`KIND_META_KEY`] for a column defined by a SQL expression.
 pub const SQL_KIND: &str = "sql";
+
+/// Value of [`KIND_META_KEY`] for a SQL column declared in an output group,
+/// so that versions which cannot refresh the group together refuse it.
+pub const SQL_OUTPUT_KIND: &str = "sql_output";
 
 /// Value of [`KIND_META_KEY`] for a registered Function binding.
 pub const FUNCTION_KIND: &str = "function";
@@ -346,6 +414,9 @@ pub struct ComputedColumn {
     /// settled at declaration: derived from a SQL expression, supplied by the
     /// caller for a kind that cannot be parsed.
     pub inputs: Vec<String>,
+    /// The output group the column was declared in, if any: the columns
+    /// carrying the same [`OUTPUT_GROUP_META_KEY`] refresh together.
+    pub output_group: Option<String>,
 }
 
 /// Build the field metadata recording a SQL binding.
@@ -807,9 +878,24 @@ pub fn computed_column_from_field(field: &ArrowField) -> Option<ComputedColumn> 
     if metadata.get(COMPUTED_COLUMN_META_KEY).map(String::as_str) != Some("true") {
         return None;
     }
+    let group = metadata
+        .get(OUTPUT_GROUP_META_KEY)
+        .filter(|group| !group.is_empty());
+    let mut output_group = None;
     let kind = match metadata.get(KIND_META_KEY)?.as_str() {
         SQL_KIND => ComputedColumnKind::Sql {
             expression: metadata.get(EXPRESSION_META_KEY)?.clone(),
+        },
+        SQL_OUTPUT_KIND => match group {
+            Some(group) => {
+                output_group = Some(group.clone());
+                ComputedColumnKind::Sql {
+                    expression: metadata.get(EXPRESSION_META_KEY)?.clone(),
+                }
+            }
+            None => ComputedColumnKind::Unrecognized {
+                kind: SQL_OUTPUT_KIND.to_string(),
+            },
         },
         FUNCTION_KIND => match (
             metadata.get(FUNCTION_BINDING_ID_META_KEY),
@@ -839,6 +925,7 @@ pub fn computed_column_from_field(field: &ArrowField) -> Option<ComputedColumn> 
         name: field.name().clone(),
         kind,
         inputs,
+        output_group,
     })
 }
 
@@ -3241,6 +3328,7 @@ mod tests {
                     expression: "x * 2".into()
                 },
                 inputs: vec!["x".into()],
+                output_group: None,
             }]
         );
     }
@@ -3608,6 +3696,7 @@ mod tests {
                 name: "embedding".into(),
                 kind: ComputedColumnKind::Unrecognized { kind: "udf".into() },
                 inputs: vec!["x".into()],
+                output_group: None,
             }]
         );
 
@@ -6002,6 +6091,33 @@ mod tests {
         assert!(
             matches!(&err, Error::InvalidInput { message } if message.contains("non-nullable")),
             "{err:?}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::grouped(SQL_OUTPUT_KIND, Some("g"), Some("g"), true)]
+    #[case::grouped_without_an_id(SQL_OUTPUT_KIND, None, None, false)]
+    #[case::plain_sql_ignores_a_stray_id(SQL_KIND, Some("g"), None, true)]
+    fn test_output_group_is_read_only_from_its_kind(
+        #[case] kind: &str,
+        #[case] group: Option<&str>,
+        #[case] expected_group: Option<&str>,
+        #[case] is_sql: bool,
+    ) {
+        let mut metadata = HashMap::from([
+            (COMPUTED_COLUMN_META_KEY.to_string(), "true".to_string()),
+            (KIND_META_KEY.to_string(), kind.to_string()),
+            (EXPRESSION_META_KEY.to_string(), "x".to_string()),
+        ]);
+        if let Some(group) = group {
+            metadata.insert(OUTPUT_GROUP_META_KEY.to_string(), group.to_string());
+        }
+        let field = ArrowField::new("a", DataType::Int32, true).with_metadata(metadata);
+        let declaration = computed_column_from_field(&field).unwrap();
+        assert_eq!(declaration.output_group.as_deref(), expected_group);
+        assert_eq!(
+            matches!(declaration.kind, ComputedColumnKind::Sql { .. }),
+            is_sql
         );
     }
 

@@ -4260,6 +4260,7 @@ class Table(ABC):
         total_gpu_count: Optional[int] = None,
         gpu_class: Optional[str] = None,
         gpu_count: Optional[int] = None,
+        output_group: bool = False,
     ):
         """
         Add new columns with defined values.
@@ -4335,6 +4336,13 @@ class Table(ABC):
             Default total memory budget for these refreshes, in bytes.
         total_gpu_count: int, optional
             Default total GPU budget across the Function workers.
+        output_group: bool, default False
+            Declare the ``computed`` columns as one output group, such as the
+            fields of one struct-returning call: refreshing any of them fills
+            all of them in one commit. Requires at least two columns, none
+            reading another, and a LanceDB Embedded build with
+            ``experimental-functions``; LanceDB Enterprise does not support
+            output groups yet.
         Returns
         -------
         AddColumnsResult
@@ -7330,6 +7338,7 @@ class LanceTable(Table):
         total_gpu_count: Optional[int] = None,
         gpu_class: Optional[str] = None,
         gpu_count: Optional[int] = None,
+        output_group: bool = False,
     ) -> AddColumnsResult:
         _resource_options(
             total_cpu_millis,
@@ -7349,6 +7358,7 @@ class LanceTable(Table):
                 total_gpu_count=total_gpu_count,
                 gpu_class=gpu_class,
                 gpu_count=gpu_count,
+                output_group=output_group,
             )
         )
 
@@ -9969,6 +9979,7 @@ class AsyncTable:
         total_gpu_count: Optional[int] = None,
         gpu_class: Optional[str] = None,
         gpu_count: Optional[int] = None,
+        output_group: bool = False,
     ) -> AddColumnsResult:
         """
         Add new columns with defined values.
@@ -10042,6 +10053,13 @@ class AsyncTable:
             Default total memory budget for these refreshes, in bytes.
         total_gpu_count: int, optional
             Default total GPU budget across the Function workers.
+        output_group: bool, default False
+            Declare the ``computed`` columns as one output group, such as the
+            fields of one struct-returning call: refreshing any of them fills
+            all of them in one commit. Requires at least two columns, none
+            reading another, and a LanceDB Embedded build with
+            ``experimental-functions``; LanceDB Enterprise does not support
+            output groups yet.
         Examples
         --------
         >>> await table.add_columns(  # doctest: +SKIP
@@ -10082,6 +10100,10 @@ class AsyncTable:
             or gpu_class is not None
             or gpu_count is not None
         )
+        if type(output_group) is not bool:
+            raise ValueError("output_group must be a boolean")
+        if output_group and not computed:
+            raise ValueError("output_group requires computed columns")
         bindings: list[tuple[FunctionApplication, str | None]] = []
         if isinstance(transforms, FunctionApplication):
             bindings.append((transforms, None))
@@ -10138,6 +10160,7 @@ class AsyncTable:
                 total_gpu_count,
                 gpu_class,
                 gpu_count,
+                output_group,
             )
         if options_supplied:
             raise ValueError(

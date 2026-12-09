@@ -100,7 +100,10 @@ server, and the refresh runs as a server job -- see
     - A single Arrow Field defining one column with its data type (column will be initialized with null values)
     - An array of Arrow Fields defining columns with their data types (columns will be initialized with null values)
     - An Arrow Schema defining columns with their data types (columns will be initialized with null values)
-    - `{ computed }`, declaring columns defined by a SQL expression whose type and inputs are derived from it
+    - `{ computed }`, declaring columns defined by a SQL expression whose type and inputs are derived from it;
+    with `outputGroup: true` they form one output group, such as the fields of one
+    struct-returning call, and refreshing any of them fills all of them in one commit
+    (LanceDB Embedded with `experimental-functions` only; Enterprise does not support it yet)
 
 #### Returns
 
