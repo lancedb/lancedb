@@ -771,6 +771,14 @@ with BlobReader(read_range, len(payload)) as reader:
 
 ::: lancedb.functions.FunctionDefinition
 
+::: lancedb.functions.FunctionDryRunResult
+
+::: lancedb.functions.FunctionDryRunRowError
+
+::: lancedb.functions.FunctionDryRunError
+
+::: lancedb.functions.FunctionDryRunEnvironment
+
 ::: lancedb.secrets.EnvVarSecret
 
 ::: lancedb.secrets.SecretInfo

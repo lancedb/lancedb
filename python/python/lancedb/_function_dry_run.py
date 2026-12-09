@@ -5,13 +5,26 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import importlib
+import json
+import os
+import platform
+import re
+import subprocess
+import sys
+import tempfile
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, NamedTuple
+from pathlib import Path, PureWindowsPath
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import pyarrow as pa
 
+from ._function_dry_run_schema import _function_schemas, _initialization_batch
+
 if TYPE_CHECKING:
-    from .functions import FunctionRegistrationRequest
+    from .functions import FunctionArtifactRequest, FunctionRegistrationRequest
 
 
 class FunctionDryRunError(NamedTuple):
@@ -94,3 +107,264 @@ def _prepare_dry_run_inputs(
         raise TypeError("dry_run init must be a mapping with string keys")
     # Preserve omitted fields and explicit nulls for the runner's typed binding.
     return {name: _initialization_value(name, value) for name, value in init.items()}
+
+
+_WORKER_START = """
+import sys
+from lancedb._function_dry_run import _run_worker
+_run_worker(sys.argv[1])
+"""
+
+
+def _dry_run(
+    request: FunctionRegistrationRequest,
+    batch: pa.RecordBatch,
+    init: Mapping[str, Any] | None,
+    error_policy: Literal["fail", "skip"],
+) -> FunctionDryRunResult:
+    values = _prepare_dry_run_inputs(request, batch, init)
+    if error_policy not in ("fail", "skip"):
+        raise ValueError("dry_run error_policy must be 'fail' or 'skip'")
+    adapter = request.artifact.adapter
+    if (adapter.kind, adapter.version) != ("scalar_to_arrow_batch", 1):
+        raise ValueError(
+            f"unsupported Function adapter {adapter.kind!r}/{adapter.version}"
+        )
+    inputs, outputs = _function_schemas(request.signature)
+    initialization = _initialization_batch(request.signature.initialization, values)
+    with tempfile.TemporaryDirectory(prefix="lancedb-dry-run-") as temporary:
+        root = Path(temporary).resolve()
+        artifact = root / "artifact"
+        artifact.mkdir()
+        _unpack_artifact(request.artifact, artifact)
+        work = root / "work"
+        work.mkdir()
+        (root / "input.schema").write_bytes(inputs.serialize().to_pybytes())
+        (root / "output.schema").write_bytes(outputs.serialize().to_pybytes())
+        _write_batch(root / "initialization.arrow", initialization)
+        _write_batch(root / "batch.arrow", batch)
+        retry = request.retry_policy
+        _write_json(
+            root / "request.json",
+            {
+                "entrypoint": request.artifact.entrypoint,
+                "error_policy": error_policy,
+                "retry_policy": retry.model_dump(mode="json", exclude_none=True)
+                if retry is not None
+                else None,
+                "author_directory": str(Path.cwd()),
+                "sdk_module": str(Path(__file__).resolve()),
+            },
+        )
+        environment = {**os.environ, **(request.runtime.env or {})}
+        for name in ("PYTHONPATH", "PYTHONHOME"):
+            environment.pop(name, None)
+        # Retain the installed environment, including an enabled user site.
+        command = [sys.executable, "-E", "-P", "-B"]
+        if sys.flags.no_user_site:
+            command.append("-s")
+        with (root / "worker.log").open("wb") as log:
+            worker = subprocess.run(
+                [*command, "-c", _WORKER_START, str(root)],
+                cwd=work,
+                env=environment,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+        return _read_worker_result(root, worker.returncode)
+
+
+def _unpack_artifact(artifact: FunctionArtifactRequest, root: Path) -> None:
+    from .functions import (
+        _PYTHON_BUNDLE_ARTIFACT,
+        _PYTHON_CALLABLE_ARTIFACT,
+        _RESERVED_SOURCE_MODULES,
+        _SOURCE_ENTRY_FILE,
+        _SOURCE_PATH_COMPONENT,
+    )
+
+    if artifact.content.encoding != "base64":
+        raise ValueError("Function artifact content must be base64 encoded")
+    payload = base64.b64decode(artifact.content.data, validate=True)
+    if artifact.digest != f"sha256:{hashlib.sha256(payload).hexdigest()}":
+        raise ValueError("Function artifact content does not match its digest")
+    if artifact.kind == _PYTHON_CALLABLE_ARTIFACT:
+        (root / _SOURCE_ENTRY_FILE).write_bytes(payload)
+        return
+    if artifact.kind != _PYTHON_BUNDLE_ARTIFACT:
+        raise ValueError(f"unsupported Function artifact kind {artifact.kind!r}")
+    bundle = json.loads(payload)
+    files = bundle["files"]
+    resources = bundle.get("resources", {})
+    if _SOURCE_ENTRY_FILE not in files:
+        raise ValueError("Function bundle has no user_function.py")
+    for path, source in files.items():
+        parts = path.removesuffix(".py").split("/")
+        if path != _SOURCE_ENTRY_FILE and (
+            not path.endswith(".py")
+            or parts[0] in _RESERVED_SOURCE_MODULES
+            or not all(_SOURCE_PATH_COMPONENT.fullmatch(part) for part in parts)
+        ):
+            raise ValueError(f"invalid Function bundle source path {path!r}")
+        _write_bundle_file(root, path, source.encode("utf-8"))
+    for path, data in resources.items():
+        parts = path.split("/")
+        if (
+            len(parts) < 2
+            or f"{parts[0]}/__init__.py" not in files
+            or path.endswith((".py", ".pyc", ".pyo"))
+            or not all(
+                re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", part) for part in parts
+            )
+        ):
+            raise ValueError(f"invalid Function bundle resource path {path!r}")
+        _write_bundle_file(root, path, base64.b64decode(data, validate=True))
+
+
+def _write_bundle_file(root: Path, path: str, data: bytes) -> None:
+    relative = Path(*path.split("/"))
+    if os.name == "nt":
+        is_reserved = getattr(os.path, "isreserved", None)
+        if any(
+            is_reserved(part) if is_reserved else PureWindowsPath(part).is_reserved()
+            for part in relative.parts
+        ):
+            raise ValueError(f"invalid Function bundle path {path!r}")
+    destination = root / relative
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with destination.open("xb") as output:
+        output.write(data)
+
+
+def _write_json(path: Path, value: Any) -> None:
+    staging = path.with_suffix(".tmp")
+    staging.write_text(json.dumps(value, ensure_ascii=True), encoding="utf-8")
+    staging.replace(path)
+
+
+def _write_batch(path: Path, batch: pa.RecordBatch) -> None:
+    with path.open("wb") as file, pa.ipc.new_stream(file, batch.schema) as writer:
+        writer.write_batch(batch)
+
+
+def _read_batch(path: Path) -> pa.RecordBatch:
+    with path.open("rb") as file, pa.ipc.open_stream(file) as stream:
+        (batch,) = stream
+    return batch
+
+
+def _run_worker(directory: str) -> None:
+    from ._function_adapter import (
+        ExecutionError,
+        InvalidOutputError,
+        SourceFunction,
+        _format_exception,
+        _format_traceback,
+        validate_arrow_batch,
+        validate_arrow_schema,
+    )
+
+    root = Path(directory)
+    request = json.loads((root / "request.json").read_text(encoding="utf-8"))
+    if Path(request["sdk_module"]) != Path(__file__).resolve():
+        raise RuntimeError("dry_run requires the same installed SDK in the subprocess")
+    # The artifact can import its helpers and installed packages. The author's
+    # working directory and PYTHONPATH do not supply modules to the child.
+    author_directory = Path(request["author_directory"])
+    sys.path[:] = [
+        entry for entry in sys.path if Path(entry).resolve() != author_directory
+    ]
+    sys.path.insert(0, str(root / "artifact"))
+    response = {
+        "environment": FunctionDryRunEnvironment(
+            "author", sys.executable, platform.python_version(), pa.__version__
+        )._asdict(),
+        "stage": "initialization",
+    }
+    state = root / "response.json"
+    _write_json(state, response)
+    try:
+        inputs = pa.ipc.read_schema(pa.py_buffer((root / "input.schema").read_bytes()))
+        outputs = pa.ipc.read_schema(
+            pa.py_buffer((root / "output.schema").read_bytes())
+        )
+        validate_arrow_schema(inputs)
+        validate_arrow_schema(outputs)
+        initialization = _read_batch(root / "initialization.arrow")
+        validate_arrow_batch(initialization)
+        module = importlib.import_module("user_function")
+        source = SourceFunction(
+            getattr(module, request["entrypoint"]),
+            initialization,
+            inputs,
+            outputs,
+            error_policy=request["error_policy"],
+            retry_policy=request["retry_policy"],
+        )
+        response["stage"] = "batch"
+        _write_json(state, response)
+        batch = _read_batch(root / "batch.arrow")
+        validate_arrow_batch(batch)
+        output, row_errors = source.apply(batch)
+        try:
+            validate_arrow_batch(output)
+        except (pa.ArrowException, ValueError) as exc:
+            raise InvalidOutputError(str(exc)) from exc
+        _write_batch(root / "result.arrow", output)
+        response.update(stage="close", row_errors=row_errors)
+        _write_json(state, response)
+        source.close()
+        response["stage"] = "done"
+    except Exception as exc:
+        stage = response["stage"]
+        code = (
+            "initialization_failed" if stage == "initialization" else "execution_failed"
+        )
+        if stage == "batch" and isinstance(exc, InvalidOutputError):
+            code = "invalid_output"
+        row = (
+            getattr(exc, "row", None)
+            if stage == "batch"
+            and isinstance(exc, (ExecutionError, InvalidOutputError))
+            else None
+        )
+        response["error"] = FunctionDryRunError(
+            code, _format_exception(exc), _format_traceback(exc), row
+        )._asdict()
+    _write_json(state, response)
+
+
+def _read_worker_result(root: Path, returncode: int) -> FunctionDryRunResult:
+    state = root / "response.json"
+    if not state.is_file():
+        with (root / "worker.log").open("rb") as log:
+            diagnostic = log.read(4096).decode("utf-8", errors="replace").strip()
+        raise RuntimeError(
+            f"failed to start Function dry run (exit {returncode}): {diagnostic}"
+        )
+    response = json.loads(state.read_text(encoding="utf-8"))
+    environment = FunctionDryRunEnvironment(**response["environment"])
+    stage = response["stage"]
+    error = response.get("error")
+    if returncode or (stage != "done" and error is None):
+        if stage == "done":
+            stage = "close"
+        error = FunctionDryRunError(
+            "worker_failed", f"Function dry run process exited with status {returncode}"
+        )._asdict()
+    row_errors = response.get("row_errors")
+    values = (
+        _read_batch(root / "result.arrow").column(0) if row_errors is not None else None
+    )
+    return FunctionDryRunResult(
+        values,
+        tuple(FunctionDryRunRowError(*row) for row in row_errors or ()),
+        environment,
+        **(
+            {f"{stage}_error": FunctionDryRunError(**error)}
+            if error is not None
+            else {}
+        ),
+    )
