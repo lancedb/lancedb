@@ -462,8 +462,18 @@ impl ConnectionArgs {
             };
 
         // The REST URL must reach the same server as the Flight SQL URL. A REST
-        // URL from the profile is kept only if no SQL flag points elsewhere;
-        // otherwise, and when none is set, use the SQL URL's host.
+        // URL from the profile is kept unless a SQL flag moves to a host that is
+        // neither the profile's SQL host nor its REST host; then, and when none
+        // is set, use the SQL URL's host.
+        let flag_host = url_host(&sql_server_url, DEFAULT_SQL_PORT);
+        let stays_on_profile_hosts = |http_url: &str| {
+            flag_host.is_some()
+                && (flag_host == url_host(http_url, DEFAULT_HTTP_PORT)
+                    || profile
+                        .sql_server_url
+                        .as_deref()
+                        .is_some_and(|url| flag_host == url_host(url, DEFAULT_SQL_PORT)))
+        };
         let mut replaced_profile_http_url = None;
         let derived_http_url = || {
             http_url_from_sql_url(&sql_server_url).map(|url| (url, UrlSource::DerivedFromSqlUrl))
@@ -472,9 +482,7 @@ impl ConnectionArgs {
             match (&self.http_server_url, profile.http_server_url) {
                 (Some(url), _) => (url.clone(), UrlSource::Flag),
                 (None, Some(url))
-                    if sql_server_url_source != UrlSource::Flag
-                        || url_host(&url, DEFAULT_HTTP_PORT)
-                            == url_host(&sql_server_url, DEFAULT_SQL_PORT) =>
+                    if sql_server_url_source != UrlSource::Flag || stays_on_profile_hosts(&url) =>
                 {
                     (url, from_profile)
                 }
@@ -1061,6 +1069,26 @@ mod tests {
                 )),
                 flags: (None, None),
                 sql: ("grpcs://sql.example.com", Profile),
+                http: ("https://api.example.com", Profile),
+            },
+            Case {
+                name: "repeating the profile's SQL URL keeps its separate REST URL",
+                profile: Some((
+                    Some("grpcs://sql.example.com"),
+                    Some("https://api.example.com"),
+                )),
+                flags: (Some("grpcs://sql.example.com"), None),
+                sql: ("grpcs://sql.example.com", Flag),
+                http: ("https://api.example.com", Profile),
+            },
+            Case {
+                name: "another port on the profile's SQL host keeps its REST URL",
+                profile: Some((
+                    Some("grpcs://sql.example.com"),
+                    Some("https://api.example.com"),
+                )),
+                flags: (Some("SQL.example.com:18091"), None),
+                sql: ("SQL.example.com:18091", Flag),
                 http: ("https://api.example.com", Profile),
             },
             Case {
