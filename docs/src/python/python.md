@@ -1388,6 +1388,16 @@ generic HTTP/SQL exceptions with their transport status and current request ID.
 
 ## Integrations
 
+::: lancedb.integrations.TableRef
+
+### Weights & Biases
+
+Install the integration with `pip install "lancedb[wandb]"`.
+
+::: lancedb.integrations.wandb.log_input
+
+::: lancedb.integrations.wandb.open_input
+
 ## Pydantic
 
 ::: lancedb.pydantic.pydantic_to_schema
