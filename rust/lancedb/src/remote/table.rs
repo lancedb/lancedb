@@ -8459,6 +8459,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_add_bases_is_unsupported_in_enterprise() {
+        let table = Table::new_with_handler("my_table", |_| -> http::Response<String> {
+            panic!("registering bases must not send a request to the server");
+        });
+        let error = table
+            .add_bases(vec![crate::BasePath::new(
+                0,
+                "s3://bucket/media/".into(),
+                None,
+                false,
+            )])
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::NotSupported { ref message } if message.contains("Registering table bases")
+        ));
+    }
+
+    #[tokio::test]
     async fn test_remote_unsupported_hnsw_pq() {
         let table = Table::new_with_handler("my_table", |request| {
             assert_eq!(request.url().path(), "/v1/table/my_table/describe/");

@@ -635,6 +635,28 @@ impl Table {
     }
 
     #[napi(catch_unwind)]
+    pub async fn add_bases(&self, bases: Vec<BasePath>) -> napi::Result<()> {
+        let bases = bases
+            .into_iter()
+            .map(|base| {
+                if base.id == Some(0) {
+                    return Err(napi::Error::new(
+                        napi::Status::InvalidArg,
+                        "Base ID zero is reserved. Omit id to let Lance assign one.",
+                    ));
+                }
+                Ok(lancedb::BasePath::new(
+                    base.id.unwrap_or_default(),
+                    base.path,
+                    base.name,
+                    base.is_dataset_root.unwrap_or_default(),
+                ))
+            })
+            .collect::<napi::Result<Vec<_>>>()?;
+        self.inner_ref()?.add_bases(bases).await.default_error()
+    }
+
+    #[napi(catch_unwind)]
     pub fn fetch_blobs<'env>(
         &self,
         env: &'env Env,
@@ -1448,6 +1470,19 @@ impl Table {
             .await
             .default_error()
     }
+}
+
+/// A storage base registered on a table.
+#[napi(object)]
+pub struct BasePath {
+    /// Full URI of the base.
+    pub path: String,
+    /// Optional alias.
+    pub name: Option<String>,
+    /// Whether the URI points to a dataset root. Defaults to false.
+    pub is_dataset_root: Option<bool>,
+    /// The base ID. Omit it when registering a base to let Lance assign one.
+    pub id: Option<u32>,
 }
 
 #[napi(object)]

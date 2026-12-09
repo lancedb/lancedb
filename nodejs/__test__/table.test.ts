@@ -7546,3 +7546,22 @@ describe("vector write-path checks", () => {
     db.close();
   });
 });
+
+it("addBases registers a storage prefix supplied as a URI", async () => {
+  const directory = tmp.dirSync({ unsafeCleanup: true });
+  try {
+    const db = await connect(directory.name);
+    const table = await db.createTable("photos", [{ id: 1 }]);
+    const media = path.join(directory.name, "media");
+    fs.mkdirSync(media);
+    const uri = pathToFileURL(media).href;
+    await table.addBases(uri);
+    await expect(table.addBases({ path: uri, name: "media" })).rejects.toThrow(
+      /already exists/,
+    );
+    table.close();
+    db.close();
+  } finally {
+    directory.removeCallback();
+  }
+});

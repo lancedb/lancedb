@@ -138,6 +138,7 @@ from .util import (
 )
 from .index import lang_mapping
 from .schema import (
+    BasePath,
     _field_extension_name,
     _is_json_field,
     _restore_blob_extensions,
@@ -3543,6 +3544,22 @@ class Table(ABC):
         because a row id does not identify an individual list element.
         """
 
+    def add_bases(self, bases: Any) -> None:
+        """Register storage bases on the latest version of an Embedded table.
+
+        Accepts one base or a sequence of bases. A URI string registers a
+        non-root base with no name. ``BasePath`` objects, equivalent dictionaries,
+        and ``lance.DatasetBasePath`` objects can specify a name or dataset-root
+        layout. Lance assigns IDs for bases supplied without an ID.
+
+        Examples
+        --------
+        >>> table.add_bases("s3://bucket/media/")  # doctest: +SKIP
+        """
+        raise NotImplementedError(
+            "Registering table bases is only supported in LanceDB Embedded"
+        )
+
     @abstractmethod
     def fetch_blobs(
         self,
@@ -5637,6 +5654,9 @@ class LanceTable(Table):
 
     def blob_columns(self) -> list[str]:
         return LOOP.run(self._table.blob_columns())
+
+    def add_bases(self, bases: Any) -> None:
+        return LOOP.run(self._table.add_bases(bases))
 
     def fetch_blobs(
         self,
@@ -11028,6 +11048,17 @@ class AsyncTable:
 
     async def blob_columns(self) -> list[str]:
         return await self._inner.blob_columns()
+
+    async def add_bases(self, bases: Any) -> None:
+        """Register storage bases on the latest version of an Embedded table.
+
+        See [Table.add_bases][lancedb.table.Table.add_bases] for accepted inputs.
+        """
+        if isinstance(bases, str) or not isinstance(bases, Sequence):
+            bases = [bases]
+        await self._inner.add_bases(
+            [BasePath(path=base) if isinstance(base, str) else base for base in bases]
+        )
 
     async def fetch_blobs(
         self,
