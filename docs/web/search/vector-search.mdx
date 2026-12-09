@@ -135,7 +135,7 @@ Without a vector index, searches use `l2` by default. You can specify `cosine` o
 `dot` instead. For binary vectors, specify `hamming` even without an index. If
 you build an index for Hamming search, use `IVF_FLAT`.
 
-On an Embedded base-table search, Lance selects the first index trained with
+On an Embedded base-table search, Lance selects the first index configured for
 the requested metric. An ordinary search falls back to an exact scan when the
 requested metric cannot use an index. With `fast_search` and index use enabled,
 the search raises an error if a vector index on the column covers current

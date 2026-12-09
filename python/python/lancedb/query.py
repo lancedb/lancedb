@@ -3760,7 +3760,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         """Set the distance metric to use.
 
         On an Embedded base-table search, Lance selects the first index
-        trained with the requested metric. Ordinary queries can fall back to
+        configured for the requested metric. Ordinary queries can fall back to
         an exact scan. With ``fast_search`` and index use enabled, the query
         raises ``ValueError`` if some vector index covers current fragments on
         the column but the selected index is missing or has no coverage. If no
@@ -7708,7 +7708,7 @@ class AsyncVectorQueryBase:
         different distance metrics available.
 
         On an Embedded base-table search, Lance selects the first index
-        trained with the requested metric. Ordinary queries can fall back to
+        configured for the requested metric. Ordinary queries can fall back to
         an exact scan. With ``fast_search`` and index use enabled, the query
         raises ``ValueError`` if some vector index covers current fragments on
         the column but the selected index is missing or has no coverage. If no

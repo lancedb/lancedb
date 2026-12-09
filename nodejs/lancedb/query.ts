@@ -1390,8 +1390,8 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * use.  See @see {@link IvfPqOptions.distanceType} for more details on the different
    * distance metrics available.
    *
-   * On an Embedded base-table search, Lance selects the first index trained
-   * with the requested metric. Ordinary queries can fall back to an exact
+   * On an Embedded base-table search, Lance selects the first index configured
+   * for the requested metric. Ordinary queries can fall back to an exact
    * scan. With `fastSearch` and index use enabled, the query fails if some
    * vector index covers current fragments on the column but the selected index
    * is missing or has no coverage. If no vector index covers current

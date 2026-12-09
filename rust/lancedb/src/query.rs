@@ -523,7 +523,8 @@ pub trait QueryBase {
     /// Users can use [`crate::Table::optimize`] to merge new data into the index, and make the
     /// new data available for fast search.
     ///
-    /// By default, it is false.
+    /// Embedded queries default to `false`. Enterprise REST queries use the
+    /// deployment default when fast search is unset.
     ///
     /// For the effect of an explicit metric on Embedded base-table searches,
     /// see [`VectorQuery::distance_type`].
@@ -2082,9 +2083,9 @@ impl VectorQuery {
     /// use.  See [`DistanceType`] for more details on the different distance metrics
     /// available.
     ///
-    /// On an Embedded base-table search, Lance selects the first index trained
-    /// with the requested metric. Ordinary queries can fall back to an exact
-    /// scan. With [`QueryBase::fast_search`] and index use enabled, the query
+    /// On an Embedded base-table search, Lance selects the first index configured
+    /// for the requested metric. Ordinary queries can fall back to an exact scan.
+    /// With [`QueryBase::fast_search`] and index use enabled, the query
     /// returns [`crate::Error::InvalidInput`] if some vector index covers current
     /// fragments on the column but the selected index is missing or has no
     /// coverage. If no vector index covers current fragments, fast search
