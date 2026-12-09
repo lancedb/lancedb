@@ -1161,6 +1161,48 @@ def _inner_query_projection(inner: Any) -> QueryProjection:
     return _query_request_projection(inner.to_query_request())
 
 
+_U64_MAX = (1 << 64) - 1
+_USIZE_MAX = min(_U64_MAX, sys.maxsize * 2 + 1)
+_REMOTE_SCAN_MEMORY_ERROR = (
+    "local scan memory bounds (io_buffer_size, batch_readahead, "
+    "fragment_readahead, batch_size_bytes) are not supported on remote tables"
+)
+_RTE_SCAN_MEMORY_ERROR = (
+    "local scan memory bounds (io_buffer_size, batch_readahead, "
+    "fragment_readahead, batch_size_bytes) are not supported for "
+    "MemWAL LSM / RTE scans; set use_rte(False) to scan the base "
+    "table with local scanner memory bounds"
+)
+
+
+def _validate_positive_scan_memory_bound(
+    value: Optional[int], name: str, *, max_value: int
+) -> Optional[int]:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be a positive integer or None")
+    if value <= 0:
+        raise ValueError(f"{name} must be positive")
+    if value > max_value:
+        raise OverflowError(f"{name} exceeds maximum supported value ({max_value})")
+    return value
+
+
+def _has_scan_memory_bounds(
+    io_buffer_size: Optional[int],
+    batch_readahead: Optional[int],
+    fragment_readahead: Optional[int],
+    batch_size_bytes: Optional[int],
+) -> bool:
+    return (
+        io_buffer_size is not None
+        or batch_readahead is not None
+        or fragment_readahead is not None
+        or batch_size_bytes is not None
+    )
+
+
 def _scanner_kwargs_for_query(
     query: Query,
     blob_mode: BlobMode,
@@ -1178,6 +1220,10 @@ def _scanner_kwargs_for_query(
         "with_row_address": query.with_row_address,
         "fast_search": query.fast_search,
         "scan_in_order": query.scan_in_order,
+        "io_buffer_size": query.io_buffer_size,
+        "batch_readahead": query.batch_readahead,
+        "fragment_readahead": query.fragment_readahead,
+        "batch_size_bytes": query.batch_size_bytes,
         # Legacy scalar-index plans can reorder rows. Explicit storage order
         # evaluates filters over the manifest-ordered scan instead.
         "use_scalar_index": False if query.scan_in_order is True else None,
@@ -2105,6 +2151,36 @@ class Query(pydantic.BaseModel):
     # True requires manifest order, False allows an unordered scan.
     scan_in_order: Optional[bool] = None
 
+    # Local embedded scanner memory bounds (None preserves Lance defaults).
+    io_buffer_size: Optional[int] = None
+    batch_readahead: Optional[int] = None
+    fragment_readahead: Optional[int] = None
+    batch_size_bytes: Optional[int] = None
+
+    @pydantic.field_validator("io_buffer_size", "batch_size_bytes", mode="before")
+    @classmethod
+    def _validate_u64_scan_memory_bound(
+        cls, value: Any, info: pydantic.ValidationInfo
+    ) -> Optional[int]:
+        try:
+            return _validate_positive_scan_memory_bound(
+                value, info.field_name or "scan_memory_bound", max_value=_U64_MAX
+            )
+        except (TypeError, OverflowError) as err:
+            raise ValueError(str(err)) from err
+
+    @pydantic.field_validator("batch_readahead", "fragment_readahead", mode="before")
+    @classmethod
+    def _validate_usize_scan_memory_bound(
+        cls, value: Any, info: pydantic.ValidationInfo
+    ) -> Optional[int]:
+        try:
+            return _validate_positive_scan_memory_bound(
+                value, info.field_name or "scan_memory_bound", max_value=_USIZE_MAX
+            )
+        except (TypeError, OverflowError) as err:
+            raise ValueError(str(err)) from err
+
     @classmethod
     def from_inner(cls, req: PyQueryRequest) -> Self:
         query = cls()
@@ -2139,6 +2215,10 @@ class Query(pydantic.BaseModel):
             query.order_by = [ColumnOrdering(**o) for o in req.order_by]
         query.ordered = None if req.ordered_results else False
         query.scan_in_order = req.scan_in_order
+        query.io_buffer_size = req.io_buffer_size
+        query.batch_readahead = req.batch_readahead
+        query.fragment_readahead = req.fragment_readahead
+        query.batch_size_bytes = req.batch_size_bytes
         if req.full_text_search is not None:
             query.full_text_query = FullTextSearchQuery(
                 columns=None,
@@ -2357,6 +2437,22 @@ class LanceQueryBuilder(ABC):
         self._bypass_vector_index = None
         self._order_by = None
         self._scan_in_order = None
+        self._io_buffer_size: Optional[int] = None
+        self._batch_readahead: Optional[int] = None
+        self._fragment_readahead: Optional[int] = None
+        self._batch_size_bytes: Optional[int] = None
+
+    def _has_scan_memory_bounds(self) -> bool:
+        return _has_scan_memory_bounds(
+            self._io_buffer_size,
+            self._batch_readahead,
+            self._fragment_readahead,
+            self._batch_size_bytes,
+        )
+
+    def _ensure_scan_memory_bounds_supported(self) -> None:
+        if self._has_scan_memory_bounds() and _is_remote_query_table(self._table):
+            raise NotImplementedError(_REMOTE_SCAN_MEMORY_ERROR)
 
     @deprecation.deprecated(
         deprecated_in="0.3.1",
@@ -2414,6 +2510,7 @@ class LanceQueryBuilder(ABC):
             optional flattening.
         """
         validate_blob_mode(blob_mode)
+        self._ensure_scan_memory_bounds_supported()
         if _is_remote_query_table(self._table):
             blob_sources = self._validated_blob_sources(blob_mode)
             if blob_mode == "bytes":
@@ -2470,6 +2567,7 @@ class LanceQueryBuilder(ABC):
         """
         from .table import LanceTable
 
+        self._ensure_scan_memory_bounds_supported()
         track, _ = _result_tracking(track_total_hits, self._table)
 
         _validate_result_scan(self)
@@ -2659,6 +2757,7 @@ class LanceQueryBuilder(ABC):
         *,
         schema: Optional[pa.Schema] = None,
     ) -> pa.Table:
+        self._ensure_scan_memory_bounds_supported()
         # Older subclasses may not accept blob_mode. Omit it when it has no effect.
         if blob_mode == "lazy":
             if schema is not None and self._uses_builtin_to_arrow():
@@ -2884,6 +2983,7 @@ class LanceQueryBuilder(ABC):
         self, blob_mode: BlobMode, schema: Optional[pa.Schema] = None
     ) -> tuple[dict[str, str], Optional[pa.Schema]]:
         validate_blob_mode(blob_mode)
+        self._ensure_scan_memory_bounds_supported()
         if schema is None:
             schema = self._table.schema
         if not schema_has_blob_field(schema):
@@ -2897,6 +2997,7 @@ class LanceQueryBuilder(ABC):
         self, blob_mode: BlobMode
     ) -> tuple[Self, dict[str, str], Optional[pa.Schema]]:
         validate_blob_mode(blob_mode)
+        self._ensure_scan_memory_bounds_supported()
         query = copy(self)
         table = query._table
         schema = table.schema
@@ -3195,6 +3296,93 @@ class LanceQueryBuilder(ABC):
         self._use_rte = enable
         return self
 
+    def io_buffer_size(self, size: Optional[int]) -> Self:
+        """Set the scanner I/O buffer size in bytes for local embedded scans.
+
+        Parameters
+        ----------
+        size : Optional[int]
+            Positive byte budget for Lance's scanner I/O backpressure buffer, or
+            ``None`` to restore the Lance default.
+
+        Notes
+        -----
+        Supported only for local embedded base-table scans. Remote tables and
+        active RTE/LSM scans raise ``NotImplementedError`` (set
+        ``use_rte(False)`` to scan an RTE base table). Namespace tables with
+        ``QueryTable`` pushdown execute locally when this bound is set.
+        """
+        self._io_buffer_size = _validate_positive_scan_memory_bound(
+            size, "io_buffer_size", max_value=_U64_MAX
+        )
+        return self
+
+    def batch_readahead(self, readahead: Optional[int]) -> Self:
+        """Set the number of batches to read ahead for local embedded scans.
+
+        Parameters
+        ----------
+        readahead : Optional[int]
+            Positive number of batches to prefetch concurrently, or ``None`` to
+            restore the Lance default.
+
+        Notes
+        -----
+        Supported only for local embedded base-table scans. Remote tables and
+        active RTE/LSM scans raise ``NotImplementedError`` (set
+        ``use_rte(False)`` to scan an RTE base table). Namespace tables with
+        ``QueryTable`` pushdown execute locally when this bound is set.
+        """
+        self._batch_readahead = _validate_positive_scan_memory_bound(
+            readahead, "batch_readahead", max_value=_USIZE_MAX
+        )
+        return self
+
+    def fragment_readahead(self, readahead: Optional[int]) -> Self:
+        """Set the number of fragments to read ahead for local embedded scans.
+
+        Parameters
+        ----------
+        readahead : Optional[int]
+            Positive number of fragments to open concurrently, or ``None`` to
+            restore the Lance default.
+
+        Notes
+        -----
+        Supported only for local embedded base-table scans. Remote tables and
+        active RTE/LSM scans raise ``NotImplementedError`` (set
+        ``use_rte(False)`` to scan an RTE base table). Namespace tables with
+        ``QueryTable`` pushdown execute locally when this bound is set.
+        """
+        self._fragment_readahead = _validate_positive_scan_memory_bound(
+            readahead, "fragment_readahead", max_value=_USIZE_MAX
+        )
+        return self
+
+    def batch_size_bytes(self, size: Optional[int]) -> Self:
+        """Set the soft target batch size in bytes for local embedded scans.
+
+        Parameters
+        ----------
+        size : Optional[int]
+            Positive target size in bytes per decoded batch, or ``None`` to
+            restore the Lance default.
+
+        Notes
+        -----
+        This is a soft target rather than a hard per-batch cap: individual wide
+        rows still make forward progress, Lance V2.0 tables log a warning and
+        ignore byte-sized batching, and LanceDB's default 1024-row batch cap on
+        :meth:`to_batches` remains in effect unless overridden (for example via
+        ``to_batches(batch_size=0)`` or an explicit ``batch_size``). Supported
+        only for local embedded base-table scans; remote tables and active
+        RTE/LSM scans raise ``NotImplementedError``.
+        """
+        self._batch_size_bytes = _validate_positive_scan_memory_bound(
+            size, "batch_size_bytes", max_value=_U64_MAX
+        )
+        return self
+
     def explain_plan(self, verbose: Optional[bool] = False) -> str:
         """Return the execution plan for this query.
 
@@ -3223,6 +3411,7 @@ class LanceQueryBuilder(ABC):
         -------
         plan : str
         """  # noqa: E501
+        self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("explain_plan()")
         return self._table._explain_plan(
             self._execution_query_object(), verbose=verbose
@@ -3315,6 +3504,7 @@ class LanceQueryBuilder(ABC):
         plan : str
             The physical query execution plan with runtime metrics.
         """
+        self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("analyze_plan()")
         return self._table._analyze_plan(
             self._execution_query_object(), distributed_metrics=distributed_metrics
@@ -3408,6 +3598,22 @@ class LanceQueryBuilder(ABC):
             dataset = self._table.to_lance()
         except ImportError as err:
             raise _unsupported_blob_pandas_error(str(err)) from err
+        if _has_scan_memory_bounds(
+            query.io_buffer_size,
+            query.batch_readahead,
+            query.fragment_readahead,
+            query.batch_size_bytes,
+        ):
+            # Validate RTE against the exact opened dataset snapshot so a
+            # concurrent enable_rte cannot race past this guard.
+            has_rte_spec = self._table._table._inner._has_rte_spec_sync(dataset.version)
+            if query.use_rte is True and not has_rte_spec:
+                raise ValueError(
+                    "use_rte(True) was set but the table has no RTE write spec; "
+                    "install one with enable_rte or leave use_rte unset"
+                )
+            if query.use_rte is True or (query.use_rte is None and has_rte_spec):
+                raise NotImplementedError(_RTE_SCAN_MEMORY_ERROR)
         blob_auto_row_id = self._blob_auto_row_id_enabled(schema)
         if blob_mode == "bytes":
             reject_unfetchable_blob_columns(schema, query.columns, blob_sources)
@@ -3759,6 +3965,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
 
         This does not execute the query.
         """
+        self._ensure_scan_memory_bounds_supported()
         return self._table._output_schema(self._execution_query_object())
 
     def to_arrow(
@@ -3891,6 +4098,10 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             approx_mode=self._approx_mode,
             bypass_vector_index=self._bypass_vector_index,
             order_by=self._order_by,
+            io_buffer_size=self._io_buffer_size,
+            batch_readahead=self._batch_readahead,
+            fragment_readahead=self._fragment_readahead,
+            batch_size_bytes=self._batch_size_bytes,
         )
         # Preserve the local-execution requirement when converting to a Query.
         if self._force_local_namespace:
@@ -4164,6 +4375,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         For example, ``table.search("gripper closed", query_type="fts",``
         ``operator="AND").where("active = true").count_rows()``.
         """
+        self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("count_rows()")
         self._table._ensure_no_legacy_fts_index()
         query = self._table._table._sync_query_to_async(self.to_query_object())
@@ -4247,6 +4459,10 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             if not self._ordered_results and self._reranker is None
             else None,
             order_by=self._order_by,
+            io_buffer_size=self._io_buffer_size,
+            batch_readahead=self._batch_readahead,
+            fragment_readahead=self._fragment_readahead,
+            batch_size_bytes=self._batch_size_bytes,
         )
 
     def output_schema(self) -> pa.Schema:
@@ -4255,6 +4471,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
 
         This does not execute the query.
         """
+        self._ensure_scan_memory_bounds_supported()
         return self._table._output_schema(self.to_query_object())
 
     def to_arrow(
@@ -4518,9 +4735,14 @@ class LanceEmptyQueryBuilder(LanceQueryBuilder):
             order_by=self._order_by,
             scan_in_order=self._scan_in_order,
             fast_search=self._fast_search,
+            io_buffer_size=self._io_buffer_size,
+            batch_readahead=self._batch_readahead,
+            fragment_readahead=self._fragment_readahead,
+            batch_size_bytes=self._batch_size_bytes,
         )
 
     def output_schema(self) -> pa.Schema:
+        self._ensure_scan_memory_bounds_supported()
         query = self.to_query_object()
         return self._table._output_schema(query)
 
@@ -5390,6 +5612,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
 
     def _create_query_builders(self, *, schema: Optional[pa.Schema] = None):
         """Set up and configure the vector and FTS query builders."""
+        self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("this hybrid query")
         vector_query, fts_query = self._validate_query(
             self._query, self._vector, self._text
@@ -5453,6 +5676,18 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         if self._use_rte is not None:
             self._vector_query.use_rte(self._use_rte)
             self._fts_query.use_rte(self._use_rte)
+        if self._io_buffer_size is not None:
+            self._vector_query.io_buffer_size(self._io_buffer_size)
+            self._fts_query.io_buffer_size(self._io_buffer_size)
+        if self._batch_readahead is not None:
+            self._vector_query.batch_readahead(self._batch_readahead)
+            self._fts_query.batch_readahead(self._batch_readahead)
+        if self._fragment_readahead is not None:
+            self._vector_query.fragment_readahead(self._fragment_readahead)
+            self._fts_query.fragment_readahead(self._fragment_readahead)
+        if self._batch_size_bytes is not None:
+            self._vector_query.batch_size_bytes(self._batch_size_bytes)
+            self._fts_query.batch_size_bytes(self._batch_size_bytes)
         if self._phrase_query:
             self._fts_query.phrase_query(True)
         if self._wand_factor is not None:
@@ -5525,6 +5760,128 @@ class AsyncQueryBase(object):
         self._blob_paths: tuple[str, ...] = ()
         # Set by the sync table path, which has already prepared blob row ids.
         self._blob_row_id_prepared = False
+        self._io_buffer_size: Optional[int] = None
+        self._batch_readahead: Optional[int] = None
+        self._fragment_readahead: Optional[int] = None
+        self._batch_size_bytes: Optional[int] = None
+
+    def _has_scan_memory_bounds(self) -> bool:
+        return _has_scan_memory_bounds(
+            self._io_buffer_size,
+            self._batch_readahead,
+            self._fragment_readahead,
+            self._batch_size_bytes,
+        )
+
+    def _ensure_scan_memory_bounds_supported(self) -> None:
+        if (
+            self._has_scan_memory_bounds()
+            and self._table is not None
+            and not self._table._inner._is_native()
+        ):
+            raise NotImplementedError(_REMOTE_SCAN_MEMORY_ERROR)
+
+    def _copy_scan_memory_bounds_to(self, query: Any) -> Any:
+        query._io_buffer_size = self._io_buffer_size
+        query._batch_readahead = self._batch_readahead
+        query._fragment_readahead = self._fragment_readahead
+        query._batch_size_bytes = self._batch_size_bytes
+        return query
+
+    def io_buffer_size(self, size: Optional[int]) -> Self:
+        """Set the scanner I/O buffer size in bytes for local embedded scans.
+
+        Parameters
+        ----------
+        size : Optional[int]
+            Positive byte budget for Lance's scanner I/O backpressure buffer, or
+            ``None`` to restore the Lance default.
+
+        Notes
+        -----
+        Supported only for local embedded base-table scans. Remote tables and
+        active RTE/LSM scans raise ``NotImplementedError`` (set
+        ``use_rte(False)`` to scan an RTE base table). Namespace tables with
+        ``QueryTable`` pushdown execute locally when this bound is set.
+        """
+        validated = _validate_positive_scan_memory_bound(
+            size, "io_buffer_size", max_value=_U64_MAX
+        )
+        self._io_buffer_size = validated
+        self._inner.io_buffer_size(validated)
+        return self
+
+    def batch_readahead(self, readahead: Optional[int]) -> Self:
+        """Set the number of batches to read ahead for local embedded scans.
+
+        Parameters
+        ----------
+        readahead : Optional[int]
+            Positive number of batches to prefetch concurrently, or ``None`` to
+            restore the Lance default.
+
+        Notes
+        -----
+        Supported only for local embedded base-table scans. Remote tables and
+        active RTE/LSM scans raise ``NotImplementedError`` (set
+        ``use_rte(False)`` to scan an RTE base table). Namespace tables with
+        ``QueryTable`` pushdown execute locally when this bound is set.
+        """
+        validated = _validate_positive_scan_memory_bound(
+            readahead, "batch_readahead", max_value=_USIZE_MAX
+        )
+        self._batch_readahead = validated
+        self._inner.batch_readahead(validated)
+        return self
+
+    def fragment_readahead(self, readahead: Optional[int]) -> Self:
+        """Set the number of fragments to read ahead for local embedded scans.
+
+        Parameters
+        ----------
+        readahead : Optional[int]
+            Positive number of fragments to open concurrently, or ``None`` to
+            restore the Lance default.
+
+        Notes
+        -----
+        Supported only for local embedded base-table scans. Remote tables and
+        active RTE/LSM scans raise ``NotImplementedError`` (set
+        ``use_rte(False)`` to scan an RTE base table). Namespace tables with
+        ``QueryTable`` pushdown execute locally when this bound is set.
+        """
+        validated = _validate_positive_scan_memory_bound(
+            readahead, "fragment_readahead", max_value=_USIZE_MAX
+        )
+        self._fragment_readahead = validated
+        self._inner.fragment_readahead(validated)
+        return self
+
+    def batch_size_bytes(self, size: Optional[int]) -> Self:
+        """Set the soft target batch size in bytes for local embedded scans.
+
+        Parameters
+        ----------
+        size : Optional[int]
+            Positive target size in bytes per decoded batch, or ``None`` to
+            restore the Lance default.
+
+        Notes
+        -----
+        This is a soft target rather than a hard per-batch cap: individual wide
+        rows still make forward progress, Lance V2.0 tables log a warning and
+        ignore byte-sized batching, and LanceDB's default 1024-row batch cap on
+        :meth:`to_batches` remains in effect unless overridden (for example via
+        ``to_batches(max_batch_length=0)`` or an explicit ``max_batch_length``).
+        Supported only for local embedded base-table scans; remote tables and
+        active RTE/LSM scans raise ``NotImplementedError``.
+        """
+        validated = _validate_positive_scan_memory_bound(
+            size, "batch_size_bytes", max_value=_U64_MAX
+        )
+        self._batch_size_bytes = validated
+        self._inner.batch_size_bytes(validated)
+        return self
 
     def to_query_object(self) -> Query:
         """
@@ -5556,6 +5913,7 @@ class AsyncQueryBase(object):
         query._fragment_ids = self._fragment_ids
         query._with_row_id = self._with_row_id
         query._with_row_address = self._with_row_address
+        self._copy_scan_memory_bounds_to(query)
         return query
 
     def _blob_auto_row_id_enabled(self) -> bool:
@@ -5751,6 +6109,7 @@ class AsyncQueryBase(object):
         For example, `async with await query.to_result(track_total_hits=1000) as r`
         exposes `r.batches` and the nonblocking accessor `r.metadata()`.
         """
+        self._ensure_scan_memory_bounds_supported()
         track, cap = _result_tracking(track_total_hits, self._table)
         _validate_result_scan(self)
         if (
@@ -5807,6 +6166,7 @@ class AsyncQueryBase(object):
         Use ``async for batch in await query.to_batches(blob_mode="bytes")``
         to stream blob payloads and convert each batch with ``batch.to_pandas()``.
         """
+        self._ensure_scan_memory_bounds_supported()
         blob_sources, schema, _ = await self._prepare_blob_execution(blob_mode)
         return await self._to_batches_prepared(
             max_batch_length=max_batch_length,
@@ -5872,6 +6232,7 @@ class AsyncQueryBase(object):
         schema: Optional[pa.Schema] = None,
     ) -> pa.Table:
         """Execute with the native eager collector used by ``to_arrow``."""
+        self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("to_arrow()")
         if not self._blob_row_id_prepared:
             await self._maybe_add_blob_row_id(schema=schema)
@@ -5884,6 +6245,7 @@ class AsyncQueryBase(object):
         timeout: Optional[timedelta] = None,
     ) -> pa.Table:
         """Execute with the synchronous native eager collector."""
+        self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("to_arrow()")
         if not self._blob_row_id_prepared:
             self._maybe_add_blob_row_id_sync()
@@ -5899,6 +6261,7 @@ class AsyncQueryBase(object):
         schema: Optional[pa.Schema] = None,
         prepare_blob_row_id: bool = True,
     ) -> AsyncRecordBatchReader:
+        self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("to_batches()")
         if (
             blob_sources
@@ -5931,6 +6294,7 @@ class AsyncQueryBase(object):
 
         This does not execute the query.
         """
+        self._ensure_scan_memory_bounds_supported()
         return await self._inner.output_schema()
 
     def _uses_builtin_to_arrow(self) -> bool:
@@ -6037,6 +6401,7 @@ class AsyncQueryBase(object):
         schema: Optional[pa.Schema] = None,
         has_blob_columns: Optional[bool] = None,
     ) -> tuple[pa.Table, dict[str, str]]:
+        self._ensure_scan_memory_bounds_supported()
         blob_sources, schema, has_blob_columns = await self._prepare_blob_execution(
             blob_mode, schema=schema, has_blob_columns=has_blob_columns
         )
@@ -6224,6 +6589,7 @@ class AsyncQueryBase(object):
             optional flattening.
         """
         validate_blob_mode(blob_mode)
+        self._ensure_scan_memory_bounds_supported()
         if self._table is not None and not self._table._inner._is_native():
             await self._validated_blob_sources(blob_mode)
             if blob_mode == "bytes":
@@ -6354,6 +6720,22 @@ class AsyncQueryBase(object):
             dataset = await self._table.to_lance()
         except ImportError as err:
             raise _unsupported_blob_pandas_error(str(err)) from err
+        if _has_scan_memory_bounds(
+            query.io_buffer_size,
+            query.batch_readahead,
+            query.fragment_readahead,
+            query.batch_size_bytes,
+        ):
+            # Validate RTE against the exact opened dataset snapshot so a
+            # concurrent enable_rte cannot race past this guard.
+            has_rte_spec = await self._table._inner._has_rte_spec(dataset.version)
+            if query.use_rte is True and not has_rte_spec:
+                raise ValueError(
+                    "use_rte(True) was set but the table has no RTE write spec; "
+                    "install one with enable_rte or leave use_rte unset"
+                )
+            if query.use_rte is True or (query.use_rte is None and has_rte_spec):
+                raise NotImplementedError(_RTE_SCAN_MEMORY_ERROR)
         scanner = dataset.scanner(
             **_scanner_kwargs_for_query(
                 query,
@@ -6461,6 +6843,7 @@ class AsyncQueryBase(object):
         -------
         plan : str
         """  # noqa: E501
+        self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("explain_plan()")
         return await self._inner.explain_plan(verbose)
 
@@ -6479,6 +6862,7 @@ class AsyncQueryBase(object):
         -------
         plan : str
         """
+        self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("analyze_plan()")
         return await self._inner.analyze_plan(distributed_metrics)
 
@@ -6684,6 +7068,7 @@ class AsyncQuery(AsyncStandardQuery):
         background event loop. The public reader type and schema come from the
         same stream, so Arrow export and exception behavior stay unchanged.
         """
+        self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("to_batches()")
         stream = self._inner.execute_sync(max_batch_length, timeout)
         return pa.RecordBatchReader.from_batches(stream.schema, stream)
@@ -6895,6 +7280,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
         For example, ``await table.query().nearest_to_text("gripper closed",``
         ``operator="AND").where("active = true").count_rows()``.
         """
+        self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("count_rows()")
         try:
             return await self._inner.count_rows()
@@ -7491,6 +7877,7 @@ class AsyncVectorQuery(
         timeout: Optional[timedelta] = None,
         schema: Optional[pa.Schema] = None,
     ) -> pa.Table:
+        self._ensure_scan_memory_bounds_supported()
         await self._check_rrf_vector_query(schema=schema)
         if self._force_local_namespace and self._table is not None:
             # Preserve local execution for the vector leg so it uses the same
@@ -7511,6 +7898,7 @@ class AsyncVectorQuery(
         *,
         timeout: Optional[timedelta] = None,
     ) -> pa.Table:
+        self._ensure_scan_memory_bounds_supported()
         if (vector_input := self._rrf_multivector_input()) is not None:
             schema = self._table._schema_sync() if self._table is not None else None
             _check_rrf_multivector_column(schema, *vector_input)
@@ -7530,6 +7918,7 @@ class AsyncVectorQuery(
         schema: Optional[pa.Schema] = None,
         prepare_blob_row_id: bool = True,
     ) -> AsyncRecordBatchReader:
+        self._ensure_scan_memory_bounds_supported()
         await self._check_rrf_vector_query(schema=schema)
         reader = await super()._execute_batches(
             max_batch_length=max_batch_length,
@@ -7714,9 +8103,14 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         *,
         schema: Optional[pa.Schema] = None,
     ) -> Tuple["AsyncFTSQuery", "AsyncVectorQuery", int, int, Optional[pa.Schema]]:
+        self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("this hybrid query")
-        fts_query = AsyncFTSQuery(self._inner.to_fts_query(), self._table)
-        vec_query = AsyncVectorQuery(self._inner.to_vector_query(), self._table)
+        fts_query = self._copy_scan_memory_bounds_to(
+            AsyncFTSQuery(self._inner.to_fts_query(), self._table)
+        )
+        vec_query = self._copy_scan_memory_bounds_to(
+            AsyncVectorQuery(self._inner.to_vector_query(), self._table)
+        )
 
         # A non-default wand_factor forces the FTS leg to execute locally.
         # Force the vector leg local as well so both legs use the same
@@ -8061,6 +8455,26 @@ class BaseQueryBuilder(object):
         hatch for shapes the LSM scanner cannot honor (e.g. take-by-row-id).
         """
         self._inner.use_rte(enable)
+        return self
+
+    def io_buffer_size(self, size: Optional[int]) -> Self:
+        """Set the scanner I/O buffer size in bytes for local embedded scans."""
+        self._inner.io_buffer_size(size)
+        return self
+
+    def batch_readahead(self, readahead: Optional[int]) -> Self:
+        """Set the number of batches to read ahead for local embedded scans."""
+        self._inner.batch_readahead(readahead)
+        return self
+
+    def fragment_readahead(self, readahead: Optional[int]) -> Self:
+        """Set the number of fragments to read ahead for local embedded scans."""
+        self._inner.fragment_readahead(readahead)
+        return self
+
+    def batch_size_bytes(self, size: Optional[int]) -> Self:
+        """Set the soft target batch size in bytes for local embedded scans."""
+        self._inner.batch_size_bytes(size)
         return self
 
     def with_row_address(self, with_row_address: bool = True) -> Self:

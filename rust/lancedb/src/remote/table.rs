@@ -3983,6 +3983,9 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         query: &AnyQuery,
         options: QueryExecutionOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        options.reject_scan_memory_bounds_for(
+            "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
+        )?;
         if let AnyQuery::Query(request) = query
             && request.has_take()
         {
@@ -4008,6 +4011,9 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         query: &AnyQuery,
         options: QueryExecutionOptions,
     ) -> Result<DatasetRecordBatchStream> {
+        options.reject_scan_memory_bounds_for(
+            "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
+        )?;
         if let AnyQuery::Query(request) = query
             && request.has_take()
         {
@@ -4092,6 +4098,19 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
     }
 
     async fn explain_plan(&self, query: &AnyQuery, verbose: bool) -> Result<String> {
+        self.explain_plan_with_options(query, verbose, QueryExecutionOptions::default())
+            .await
+    }
+
+    async fn explain_plan_with_options(
+        &self,
+        query: &AnyQuery,
+        verbose: bool,
+        options: QueryExecutionOptions,
+    ) -> Result<String> {
+        options.reject_scan_memory_bounds_for(
+            "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
+        )?;
         if let AnyQuery::Query(request) = query
             && request.has_take()
         {
@@ -4151,6 +4170,9 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         query: &AnyQuery,
         options: QueryExecutionOptions,
     ) -> Result<String> {
+        options.reject_scan_memory_bounds_for(
+            "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
+        )?;
         let prepared_query = if let AnyQuery::Query(request) = query
             && request.has_take()
         {
@@ -7361,6 +7383,121 @@ mod tests {
                     && message.contains("Enterprise tables")),
             "unexpected error: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_remote_scan_memory_options_cold_schema_zero_requests() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let counter = request_count.clone();
+        let table = Table::new_with_handler::<&str>("cold_schema_table", move |req| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            panic!(
+                "scan memory options must reject before any HTTP request (saw {})",
+                req.url().path()
+            )
+        });
+
+        let opts = QueryExecutionOptions {
+            io_buffer_size: Some(4 * 1024 * 1024),
+            ..Default::default()
+        };
+
+        // Plain query paths
+        for err in [
+            table
+                .query()
+                .execute_with_options(opts.clone())
+                .await
+                .err()
+                .expect("remote query execute must reject"),
+            table
+                .query()
+                .create_plan(opts.clone())
+                .await
+                .expect_err("remote query create_plan must reject"),
+            table
+                .query()
+                .analyze_plan_with_options(opts.clone())
+                .await
+                .expect_err("remote query analyze_plan must reject"),
+            table
+                .query()
+                .explain_plan_with_options(false, opts.clone())
+                .await
+                .expect_err("remote query explain_plan_with_options must reject"),
+            table
+                .query()
+                .output_schema_with_options(opts.clone())
+                .await
+                .expect_err("remote query output_schema_with_options must reject"),
+        ] {
+            assert!(
+                matches!(&err, Error::NotSupported { message } if message.contains("remote")),
+                "unexpected error: {err}"
+            );
+        }
+        assert_eq!(request_count.load(Ordering::SeqCst), 0);
+
+        // Cold-schema TakeQuery with default Select::All: analyze_plan_with_options
+        let before = request_count.load(Ordering::SeqCst);
+        let err = table
+            .take_offsets(vec![0])
+            .analyze_plan_with_options(opts.clone())
+            .await
+            .expect_err("remote take_offsets analyze_plan_with_options must reject");
+        assert!(
+            matches!(&err, Error::NotSupported { message } if message.contains("remote")),
+            "unexpected take analyze error: {err}"
+        );
+        assert_eq!(request_count.load(Ordering::SeqCst) - before, 0);
+
+        // Cold-schema TakeQuery with default Select::All: explain_plan_with_options
+        let before = request_count.load(Ordering::SeqCst);
+        let err = table
+            .take_offsets(vec![0])
+            .explain_plan_with_options(false, opts.clone())
+            .await
+            .expect_err("remote take_offsets explain_plan_with_options must reject");
+        assert!(
+            matches!(&err, Error::NotSupported { message } if message.contains("remote")),
+            "unexpected take explain error: {err}"
+        );
+        assert_eq!(request_count.load(Ordering::SeqCst) - before, 0);
+
+        // Cold-schema TakeQuery with default Select::All: execute_with_options & create_plan
+        let before = request_count.load(Ordering::SeqCst);
+        let err = table
+            .take_offsets(vec![0])
+            .execute_with_options(opts.clone())
+            .await
+            .err()
+            .expect("remote take_offsets execute must reject");
+        assert!(
+            matches!(&err, Error::NotSupported { message } if message.contains("remote")),
+            "unexpected take execute error: {err}"
+        );
+        assert_eq!(request_count.load(Ordering::SeqCst) - before, 0);
+
+        // Cold-schema HybridQuery execute_with_options
+        let before = request_count.load(Ordering::SeqCst);
+        let err = table
+            .query()
+            .full_text_search(lance_index::scalar::FullTextSearchQuery::new(
+                "hello".to_string(),
+            ))
+            .nearest_to(&[0.0f32, 1.0])
+            .unwrap()
+            .execute_with_options(opts)
+            .await
+            .err()
+            .expect("remote hybrid execute must reject");
+        assert!(
+            matches!(&err, Error::NotSupported { message } if message.contains("remote")),
+            "unexpected hybrid execute error: {err}"
+        );
+        assert_eq!(request_count.load(Ordering::SeqCst) - before, 0);
     }
 
     #[tokio::test]

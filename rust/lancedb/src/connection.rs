@@ -680,8 +680,14 @@ impl Connection {
         ExecuteQueryAsyncBuilder::new(self.internal.clone(), query.into())
     }
 
-    /// Establish the remote SQL transport without executing a statement.
-    /// This checks connectivity and TLS; authentication is checked by subsequent requests.
+    /// Establish the remote SQL transport and wait for one reply from the
+    /// server, without executing a statement.
+    ///
+    /// This checks connectivity, TLS, and that the server answers within the
+    /// connect timeout (`ClientConfig::timeout_config.connect_timeout`), so a
+    /// server that accepts connections but never responds is reported here
+    /// rather than stalling the first query. Authentication is checked by
+    /// subsequent requests.
     pub async fn check_sql_connection(&self) -> Result<()> {
         self.internal.check_sql_connection().await
     }
