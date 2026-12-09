@@ -2776,6 +2776,33 @@ fn effective_read_params(
     read_params
 }
 
+async fn reopen_published_table(
+    uri: &str,
+    table_name: &str,
+    read_params: ReadParams,
+    read_consistency_interval: Option<std::time::Duration>,
+    namespace_client: Option<Arc<dyn LanceNamespace>>,
+) -> Result<NativeTable> {
+    // Reopen with the storage options used by the create and the normal commit
+    // handler. The namespace may have no record of this locally published table.
+    let table = NativeTable::open_with_params(
+        uri,
+        table_name,
+        Vec::new(),
+        None,
+        Some(read_params),
+        read_consistency_interval,
+        None,
+        HashSet::new(),
+        None,
+    )
+    .await?;
+    Ok(match namespace_client {
+        Some(client) => table.with_namespace_client(client),
+        None => table,
+    })
+}
+
 fn field_contains_blob_v2(field: &lance_core::datatypes::Field) -> bool {
     field.is_blob_v2() || field.children.iter().any(field_contains_blob_v2)
 }
@@ -3605,20 +3632,12 @@ async fn run_staged_worker(
                 }
             }
 
-            let read_params = effective_read_params(&write_params, &session);
-            // Pass `managed_versioning = Some(false)` so reopening preserves the exact
-            // non-managed local commit semantics of `NativeTable::create` without issuing
-            // an extra `namespace_client.describe_table(...)` RPC.
-            NativeTable::open_with_params(
+            reopen_published_table(
                 &target.final_table_uri,
                 &table_name,
-                Vec::new(),
-                None,
-                Some(read_params),
+                effective_read_params(&write_params, &session),
                 read_consistency_interval,
                 namespace_client,
-                HashSet::new(),
-                Some(false),
             )
             .await
             .map_err(|err| Error::Runtime {
@@ -3717,9 +3736,7 @@ async fn run_staged_worker(
             )
             .await?;
 
-            // Drop `replay_table` (which holds `ReplayCommitHandler` in `TableState`)
-            // and reopen with the normal commit handler (`managed_versioning = Some(false)`)
-            // so subsequent `add()` / writes commit v2+ cleanly without calling `describe_table`.
+            // Drop the replay commit handler before reopening for subsequent writes.
             drop(replay_table);
 
             #[cfg(unix)]
@@ -3741,16 +3758,12 @@ async fn run_staged_worker(
                     })?;
             }
 
-            let reopened = NativeTable::open_with_params(
+            let reopened = reopen_published_table(
                 &target.final_table_uri,
                 &table_name,
-                Vec::new(),
-                None,
-                Some(read_params),
+                read_params,
                 read_consistency_interval,
                 namespace_client,
-                HashSet::new(),
-                Some(false),
             )
             .await?;
 

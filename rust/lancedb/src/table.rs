@@ -4014,11 +4014,11 @@ impl NativeTable {
                 .and_then(|options| options.storage_options_accessor.as_deref())
                 .is_some_and(StorageOptionsAccessor::has_provider);
 
-            // Keep the caller's URI. Describe the logical table to discover managed
-            // versioning, and use the same response to seed vended options.
+            // Vending needs a seed even when managed versioning is known.
+            // Share the describe response when both are needed.
             let (managed_versioning, initial_namespace_options) = match managed_versioning {
-                Some(value) => (value, None),
-                None => {
+                Some(value) if explicit_provider => (value, None),
+                _ => {
                     let response = namespace_client
                         .describe_table(DescribeTableRequest {
                             id: Some(table_id.clone()),
@@ -4030,7 +4030,9 @@ impl NativeTable {
                             message: format!("Failed to describe table via namespace client: {e}"),
                         })?;
                     (
-                        response.managed_versioning == Some(true),
+                        managed_versioning
+                            .or(response.managed_versioning)
+                            .unwrap_or(false),
                         response.storage_options,
                     )
                 }
@@ -5864,35 +5866,34 @@ mod tests {
             ("token".into(), "current".into()),
             ("expires_at_millis".into(), "4102444800000".into()),
         ]);
-        let mut responses = VecDeque::from([(true, current.clone())]);
         let mut open = db
             .open_table("events")
             .storage_option("token", "caller")
             .storage_option("table_only", "keep")
             .version(retained);
         if managed_versioning_known {
-            open = open
-                .managed_versioning(false)
-                .storage_option("expires_at_millis", "1");
-        } else {
-            responses.push_front((
-                true,
-                HashMap::from([
-                    ("token".into(), "expired".into()),
-                    ("expires_at_millis".into(), "1".into()),
-                    ("expired_only".into(), "remove".into()),
-                ]),
-            ));
+            open = open.managed_versioning(false);
         }
         let namespace = Arc::new(OpenTableNamespace {
             table_name: "events",
-            describes: Mutex::new(responses),
+            describes: Mutex::new(VecDeque::from([
+                (
+                    true,
+                    HashMap::from([
+                        ("token".into(), "expired".into()),
+                        ("expires_at_millis".into(), "1".into()),
+                        ("expired_only".into(), "remove".into()),
+                    ]),
+                ),
+                (true, current.clone()),
+            ])),
             latest_version: None,
         });
         let table = open.namespace_client(namespace).execute().await.unwrap();
 
         assert_eq!(table.version().await.unwrap(), retained);
         assert_eq!(table.count_rows(None).await.unwrap(), batch.num_rows());
+        assert_eq!(table.storage_options().await.unwrap()["token"], "expired");
         let expected = HashMap::from([
             ("connection_only".into(), "keep".into()),
             ("table_only".into(), "keep".into()),

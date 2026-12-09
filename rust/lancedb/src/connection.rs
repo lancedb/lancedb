@@ -384,8 +384,8 @@ impl OpenTableBuilder {
     /// When set to `Some(false)`, the table will use local commits even if namespace_client is set.
     /// When set to `None` (default), the value will be fetched from the namespace if namespace_client is set.
     ///
-    /// A known value skips the metadata lookup for managed versioning. A namespace
-    /// storage options provider can still fetch storage options as needed.
+    /// A known value skips managed-versioning discovery. Opening can still fetch
+    /// storage options from the namespace when no explicit provider is set.
     pub fn managed_versioning(mut self, enabled: bool) -> Self {
         self.request.managed_versioning = Some(enabled);
         self
