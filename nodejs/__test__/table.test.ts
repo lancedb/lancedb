@@ -544,6 +544,42 @@ describe.each(arrowVersions)(
       expect(price(4)).toBe(4.5);
     });
 
+    it("updates arrays containing SQL expressions through values", async () => {
+      const db = await connect(tmpDir.name);
+      const element = new arrow.Field("item", new arrow.Float64(), true);
+      const floats = new arrow.List(element);
+      const nested = new arrow.List(new arrow.Field("item", floats, true));
+      const table = await db.createTable(
+        "list_updates",
+        new arrow.Table({
+          id: arrow.vectorFromArray([1, 2], new arrow.Int32()),
+          floats: arrow.vectorFromArray([[0], [9]], floats),
+          nested: arrow.vectorFromArray([[[0]], [[9]]], nested),
+        }),
+      );
+
+      await table.update({
+        where: "id = 1",
+        values: {
+          floats: [NaN, Infinity, -Infinity, null, 1.5],
+          nested: [[1], [2, 3]],
+        },
+      });
+
+      const rows = (await table.query().toArray()).sort((a, b) => a.id - b.id);
+      expect(rows.map((row) => Array.from(row.floats))).toEqual([
+        [NaN, Infinity, -Infinity, null, 1.5],
+        [9],
+      ]);
+      expect(
+        rows.map((row) =>
+          Array.from(row.nested, (list) =>
+            Array.from(list as Iterable<number>),
+          ),
+        ),
+      ).toEqual([[[1], [2, 3]], [[9]]]);
+    });
+
     // https://github.com/lancedb/lancedb/issues/1293
     test.each([new arrow.Float16(), new arrow.Float32(), new arrow.Float64()])(
       "can create empty table with non default float type: %s",
