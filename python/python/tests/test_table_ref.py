@@ -9,6 +9,7 @@ import pyarrow as pa
 import pytest
 from lancedb.integrations import TableRef
 from lancedb.permutation import Permutation, permutation_builder
+from lancedb.remote.errors import HttpError
 from lancedb.schema import blob, blob_uri_array
 from utils import (
     ARROW_FILE_CONTENT_TYPE,
@@ -40,6 +41,11 @@ class _SnapshotServer(MockPermutationServer):
             request.send_header("x-lancedb-query-snapshot", self.snapshot_identity)
         request.end_headers()
         request.wfile.write(payload)
+
+
+def _redigest(wire):
+    canonical = json.dumps(wire["spec"], sort_keys=True, separators=(",", ":"))
+    wire["digest"] = hashlib.sha256(canonical.encode()).hexdigest()
 
 
 def test_table_ref_snapshot_digest_and_retention(tmp_db, tmp_path):
@@ -266,6 +272,16 @@ def test_table_ref_permutation_round_trip(tmp_path):
     assert reopened.column_names == ["z", "a"]
     assert reopened.take_offsets([0, 1]) == [{"z": 108, "a": 8}, {"z": 109, "a": 9}]
 
+    current = TableRef.from_source(base).spec
+    wire["spec"].update(
+        version=current["version"], snapshot_identity=current["snapshot_identity"]
+    )
+    _redigest(wire)
+    with pytest.raises(
+        ValueError, match="base version differs from the permutation plan"
+    ):
+        TableRef.from_dict(wire).open_permutation(db=db, permutation_db=plans)
+
 
 def test_table_ref_rejects_recreated_permutation_plan(tmp_path):
     db = lancedb.connect(tmp_path / "base")
@@ -288,10 +304,7 @@ def test_table_ref_rejects_recreated_permutation_plan(tmp_path):
             else incomplete["spec"]["permutation"]
         )
         del coords["snapshot_identity"]
-        canonical = json.dumps(
-            incomplete["spec"], sort_keys=True, separators=(",", ":")
-        )
-        incomplete["digest"] = hashlib.sha256(canonical.encode()).hexdigest()
+        _redigest(incomplete)
         with pytest.raises(ValueError, match="snapshot_identity"):
             TableRef.from_dict(incomplete)
 
@@ -314,6 +327,101 @@ def test_table_ref_rejects_recreated_permutation_plan(tmp_path):
         {"id": 3},
         {"id": 2},
     ]
+
+
+@pytest.mark.parametrize("persisted", [False, True])
+def test_table_ref_permutation_slice_boundaries(tmp_db, persisted):
+    table = tmp_db.create_table("training", pa.table({"id": range(6)}))
+    if persisted:
+        plan = (
+            permutation_builder(table)
+            .split_sequential(fixed=2)
+            .persist(tmp_db, "splits")
+            .execute()
+        )
+        perm = Permutation.from_tables(table, plan, 1)
+    else:
+        perm = Permutation.identity(table)
+    rows = perm.num_rows
+
+    with pytest.raises(ValueError, match="Limit is greater"):
+        perm.with_take(rows + 1)
+    with pytest.raises(ValueError, match="Offset is greater"):
+        perm.with_skip(rows + 1)
+    for limit in (2, 2**64 - 1):
+        with pytest.raises(ValueError, match=r"Offset \+ limit is greater"):
+            perm.with_skip(rows - 1).with_take(limit)
+
+    for offset, limit, expected in ((rows - 1, 1, [{"id": 5}]), (rows, 0, [])):
+        source = perm.with_skip(offset).with_take(limit)
+        ref = TableRef.from_source(source)
+        opened = TableRef.from_dict(ref.to_dict()).open_permutation(db=tmp_db)
+        assert ref.spec["offset"] == offset
+        assert ref.spec["limit"] == limit
+        assert (
+            ref.provenance["num_rows"]
+            == source.num_rows
+            == opened.num_rows
+            == len(expected)
+        )
+        positions = list(range(len(expected)))
+        assert (
+            source.take_offsets(positions) == opened.take_offsets(positions) == expected
+        )
+
+
+def test_table_ref_rejects_legacy_plan_after_base_moves(tmp_path):
+    db = lancedb.connect(
+        tmp_path, storage_options={"new_table_enable_stable_row_ids": "true"}
+    )
+    base = db.create_table("training", pa.table({"id": range(4)}))
+    current_plan = permutation_builder(base).execute().to_arrow()
+    legacy_plan = db.create_table("splits", current_plan.replace_schema_metadata({}))
+    source = Permutation.from_tables(base, legacy_plan)
+    assert source.base_version is None
+    assert source.take_offsets([0]) == [{"id": 0}]
+    base.update(values_sql={"id": "id + 100"})
+    assert base.version == 2
+    assert source.take_offsets([0]) == [{"id": 100}]
+    with pytest.raises(ValueError, match="does not record a base version"):
+        TableRef.from_source(source, pin=True)
+    assert base.tags.list() == {}
+    assert legacy_plan.tags.list() == {}
+
+
+@pytest.mark.parametrize(
+    ("kind", "fields", "message"),
+    [
+        ("table", {"selection": ["id"]}, "only table coordinates"),
+        ("table", {"offset": 0}, "only table coordinates"),
+        ("permutation", {"filter": "id = 1"}, "cannot include filter"),
+        (
+            "streaming",
+            {"limit": 0, "streaming": {"num_splits": 1, "shuffle": False}},
+            "cannot include offset or limit",
+        ),
+        (
+            "streaming",
+            {
+                "streaming": {
+                    "num_splits": 1,
+                    "shuffle": True,
+                    "max_shuffle_distance": 5,
+                }
+            },
+            "Block shuffle options require block_size",
+        ),
+    ],
+)
+def test_table_ref_rejects_fields_ignored_by_selected_kind(
+    tmp_db, kind, fields, message
+):
+    base = tmp_db.create_table("training", [{"id": 1}])
+    wire = TableRef.from_source(base).to_dict()
+    wire["spec"].update(kind=kind, **fields)
+    _redigest(wire)
+    with pytest.raises(ValueError, match=message):
+        TableRef.from_dict(wire)
 
 
 def test_table_ref_enterprise_base_and_embedded_plan(tmp_db):
@@ -341,10 +449,18 @@ def test_table_ref_enterprise_base_and_embedded_plan(tmp_db):
         assert server.takes[-1]["version"] == 1
         assert server.snapshot_versions == [1, 1]
 
-        server.publish_version(1, range(100, 108))
+        server.publish_version(1, range(8))
         server.snapshot_identity = "v1:" + "b" * 64
-        new_ref = TableRef.from_source(new_db.open_table(server.name))
-        assert new_ref.spec["snapshot_identity"] != ref.spec["snapshot_identity"]
+        new_base = new_db.open_table(server.name)
+        new_source = (
+            Permutation.from_tables(new_base, plan, 1).with_skip(1).with_take(2)
+        )
+        new_ref = TableRef.from_source(new_source)
+        assert new_ref.spec == {
+            **ref.spec,
+            "snapshot_identity": server.snapshot_identity,
+        }
+        assert new_ref.digest != ref.digest
         with pytest.raises(
             ValueError, match="snapshot identity mismatch for 'remote_data'"
         ):
@@ -360,6 +476,60 @@ def test_table_ref_requires_authoritative_enterprise_snapshot():
         with pytest.raises(NotImplementedError, match="x-lancedb-query-snapshot"):
             TableRef.from_source(table, pin=True)
     assert server.snapshot_versions == [1]
+
+
+def test_table_ref_enterprise_pin_reports_existing_tag_branch():
+    class TaggedTable(_SnapshotServer):
+        def __call__(self, request):
+            if request.path.endswith("/tags/list/"):
+                self._read_body(request)
+                return self._json(
+                    request,
+                    {
+                        "custom": {
+                            "version": 1,
+                            "branch": "experiment",
+                            "manifestSize": 32,
+                        }
+                    },
+                )
+            if request.path.endswith("/tags/version/"):
+                assert self._read_body(request) == {"tag": "custom"}
+                return self._json(request, {"version": 1, "branch": "experiment"})
+            return super().__call__(request)
+
+    with mock_remote_table(TaggedTable()) as table:
+        with pytest.raises(
+            ValueError, match="belongs to branch 'experiment'.*scoped to branch 'main'"
+        ):
+            TableRef.from_source(table, pin="custom")
+
+
+def test_table_ref_enterprise_pin_preserves_create_error():
+    class ReadOnlyTable(_SnapshotServer):
+        listed = False
+
+        def __call__(self, request):
+            if request.path.endswith("/tags/list/") and not self.listed:
+                self._read_body(request)
+                self.listed = True
+                return self._json(request, {})
+            if request.path.endswith(("/tags/create/", "/tags/list/")):
+                self._read_body(request)
+                request.send_response(403)
+                request.end_headers()
+                message = (
+                    b"tag creation denied"
+                    if request.path.endswith("/tags/create/")
+                    else b"tag list denied"
+                )
+                request.wfile.write(message)
+                return
+            return super().__call__(request)
+
+    with mock_remote_table(ReadOnlyTable()) as table:
+        with pytest.raises(HttpError, match="tag creation denied"):
+            TableRef.from_source(table, pin="custom")
 
 
 def test_table_ref_rejects_unpersisted_permutation(tmp_db):

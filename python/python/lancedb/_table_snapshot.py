@@ -32,7 +32,11 @@ def _query_snapshot_metadata(schema: pa.Schema) -> tuple[int | None, str | None]
 
 def _embedded_generation(table: LanceTable, version: int) -> str | None:
     """Read the checkpoint-style generation from the table's visible manifest."""
-    commit = LOOP.run(table._table._inner._manifest_transaction_id())
+
+    async def read_commit():
+        return await table._table._inner._manifest_transaction_id()
+
+    commit = LOOP.run(read_commit())
     if commit is None or commit[0] != version:
         return None
     return f"tx:{version}:{commit[1]}"

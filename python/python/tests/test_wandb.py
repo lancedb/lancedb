@@ -6,6 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import lancedb
 import pyarrow as pa
@@ -71,6 +72,62 @@ def test_log_input_records_a_dataset_use_and_reads_the_artifact(wandb, tmp_db):
         open_input(run.artifact, db=tmp_db)
 
 
+def test_open_input_downloads_the_recorded_artifact_version(
+    wandb, tmp_db, tmp_path, monkeypatch
+):
+    from wandb.apis.public import Run as PublicRun
+
+    table = tmp_db.create_table("samples", [{"id": 1}])
+
+    def committed_artifact(ref, version):
+        artifact = Mock(spec=wandb.Artifact)
+        artifact.type = "dataset"
+        artifact.name = "training-input:latest"
+        artifact.entity = "team"
+        artifact.project = "training"
+        artifact.version = version
+        artifact.is_draft.return_value = False
+
+        def download(root):
+            path = Path(root) / _REF_FILE
+            path.write_text(json.dumps(ref.to_dict()), encoding="utf-8")
+            return str(path)
+
+        artifact.get_entry.return_value.download.side_effect = download
+        return artifact
+
+    recorded = committed_artifact(TableRef.from_source(table), "v0")
+    table.add([{"id": 2}])
+    newer = committed_artifact(TableRef.from_source(table), "v1")
+    name = "team/training/training-input:v0"
+    config = {"lancedb": {"artifact": name}}
+    public_run = Mock(spec=PublicRun)
+    public_run.config = config
+    public_run.used_artifacts.return_value = iter((newer, recorded))
+
+    expected = [{"id": 1}]
+    assert open_input(recorded, db=tmp_db).to_arrow().to_pylist() == expected
+    assert open_input(public_run, db=tmp_db).to_arrow().to_pylist() == expected
+    public_run.used_artifacts.assert_called_once_with()
+
+    with wandb.init(
+        project="training", mode="offline", dir=tmp_path, config=config
+    ) as run:
+        api = Mock(spec=wandb.Api)
+        api.artifact.return_value = recorded
+        create_api = Mock(return_value=api)
+        monkeypatch.setattr(wandb, "Api", create_api)
+        assert open_input(run, db=tmp_db).to_arrow().to_pylist() == expected
+        create_api.assert_called_once_with(
+            overrides={"base_url": run.settings.base_url}
+        )
+        api.artifact.assert_called_once_with(name, type="dataset")
+
+    assert recorded.get_entry.call_count == 3
+    recorded.get_entry.assert_called_with(_REF_FILE)
+    newer.get_entry.assert_not_called()
+
+
 def test_wandb_offline_run_has_no_use_artifact_api(wandb, tmp_db, tmp_path):
     table = tmp_db.create_table("samples", [{"id": 1}])
     with wandb.init(project="training", mode="offline", dir=tmp_path) as run:
@@ -112,7 +169,7 @@ def test_log_input_ignores_nonzero_rank_side_effects(
     assert table.tags.list() == {}
 
 
-@pytest.mark.parametrize("plan_mode", ["random", "block", "persisted"])
+@pytest.mark.parametrize("plan_mode", ["random", "block", "persisted", "custom"])
 def test_streaming_ref_reopens_in_another_process(wandb, tmp_path, plan_mode):
     pytest.importorskip("torch")
     from lancedb.streaming import StreamingDataset
@@ -129,6 +186,12 @@ def test_streaming_ref_reopens_in_another_process(wandb, tmp_path, plan_mode):
             .execute()
         )
         options = {"permutation_table": plan}
+    elif plan_mode == "custom":
+
+        def persist_plan(builder):
+            return builder.split_sequential(fixed=4).persist(plans, "plan")
+
+        options = {"filter": "id >= 8", "split_strategy": persist_plan}
     else:
         options = {"filter": "id >= 8", "shuffle_seed": 199, "epoch": 2}
         if plan_mode == "block":
@@ -152,7 +215,7 @@ def test_streaming_ref_reopens_in_another_process(wandb, tmp_path, plan_mode):
         assert TableRef.from_source(other).digest != ref.digest
         assert list(other) != expected
     table.delete("id >= 8")
-    if plan_mode == "persisted":
+    if plan_mode in ("persisted", "custom"):
         plans.open_table("plan").delete("true")
     path = tmp_path / _REF_FILE
     path.write_text(json.dumps(ref.to_dict()), encoding="utf-8")

@@ -37,8 +37,9 @@ _PRODUCER_VERSIONS = b"computed_refresh.producer_versions"
 _ASSIGNMENT_ORDINAL = 2**32 - 1
 _MAIN = "main"
 
-_Version = Annotated[int, Field(strict=True, gt=0)]
-_RowOffset = Annotated[int, Field(strict=True, ge=0)]
+_MAX_U64 = 2**64 - 1
+_Version = Annotated[int, Field(strict=True, gt=0, le=_MAX_U64)]
+_RowOffset = Annotated[int, Field(strict=True, ge=0, le=_MAX_U64)]
 _Selection = tuple[str, ...] | tuple[tuple[str, str], ...]
 
 
@@ -193,15 +194,28 @@ class _Spec(_Coordinates):
 
     @model_validator(mode="after")
     def _check_source(self) -> _Spec:
-        if (self.kind == "streaming") != (self.streaming is not None):
-            raise ValueError(
-                "Streaming options are required for a StreamingDataset ref"
-            )
-        if self.permutation is not None:
-            if self.kind == "table" or (
-                (self.kind == "permutation") != (self.permutation.split is not None)
+        if self.kind == "table":
+            if any(
+                value is not None
+                for value in (
+                    self.permutation,
+                    self.selection,
+                    self.filter,
+                    self.offset,
+                    self.limit,
+                    self.streaming,
+                )
             ):
-                raise ValueError("Invalid split for the referenced permutation")
+                raise ValueError("A table ref accepts only table coordinates")
+        elif self.kind == "permutation":
+            if self.filter is not None or self.streaming is not None:
+                raise ValueError(
+                    "A permutation ref cannot include filter or streaming options"
+                )
+            if self.permutation is not None and self.permutation.split is None:
+                raise ValueError("A persisted permutation ref requires a split")
+        else:
+            self._check_streaming_source()
         if self.selection is not None:
             names = {
                 column if isinstance(column, str) else column[0]
@@ -211,14 +225,65 @@ class _Spec(_Coordinates):
                 raise ValueError("Selection aliases must be unique")
         return self
 
+    def _check_streaming_source(self) -> None:
+        options = self.streaming
+        if options is None:
+            raise ValueError(
+                "Streaming options are required for a StreamingDataset ref"
+            )
+        if self.offset is not None or self.limit is not None:
+            raise ValueError("A StreamingDataset ref cannot include offset or limit")
+        if self.permutation is not None:
+            plan_options = options.model_dump(
+                exclude_none=True, exclude={"num_splits", "rank", "world_size"}
+            )
+            if (
+                self.permutation.split is not None
+                or self.filter is not None
+                or plan_options
+            ):
+                raise ValueError(
+                    "A persisted streaming plan defines the filter, shuffle and splits"
+                )
+            return
+        if options.shuffle is None:
+            raise ValueError(
+                "A built-in streaming plan requires an explicit shuffle setting"
+            )
+        block_options = (
+            options.max_shuffle_distance,
+            options.reshuffle_blocks_per_epoch,
+        )
+        if options.block_size is None and any(
+            value is not None for value in block_options
+        ):
+            raise ValueError("Block shuffle options require block_size")
+        if options.block_size is not None and options.shuffle_clump_size is not None:
+            raise ValueError("A block plan cannot include shuffle_clump_size")
+        if not options.shuffle and any(
+            value is not None
+            for value in (
+                options.shuffle_seed,
+                options.epoch,
+                options.shuffle_clump_size,
+                *block_options,
+            )
+        ):
+            raise ValueError("Shuffle options require shuffle=True")
+
 
 def _snapshot(
     table: Table, version: int | None = None, branch: str | None = None
 ) -> Table:
+    if isinstance(table, LanceTable):
+        pinned = table._pin_current_snapshot()
+        if version is None or (
+            pinned.version == version
+            and (pinned.current_branch() or _MAIN) == (branch or _MAIN)
+        ):
+            return pinned
     if version is not None:
         return table.branches.checkout(branch or _MAIN, version)
-    if isinstance(table, LanceTable):
-        return table._pin_current_snapshot()
     if isinstance(table, RemoteTable):
         pinned = LOOP.run(table._table._checkout_current())
         return table._wrap_branch_handle(pinned, LOOP.run(pinned.version()))
@@ -268,27 +333,38 @@ def _pin_version(table: Table, coords: _Coordinates, pin: bool | str) -> str:
     assert isinstance(tag, str)
     tags = table.tags
     existing = tags.list().get(tag)
+    create_error = None
     if existing is None:
         try:
             tags.create(tag, coords.version)
-        except Exception:
-            # Another caller may have created the tag, or the create response
-            # may have been lost. Keep the create error if it did not land.
-            existing = tags.list().get(tag)
+        except Exception as exc:
+            # A concurrent create or a lost response can still leave a valid pin.
+            try:
+                existing = tags.list().get(tag)
+            except Exception:
+                raise exc from None
             if existing is None:
                 raise
-    if existing is None or existing["version"] == coords.version:
-        # Tags.list() exposes version numbers but omits their branches.
-        # Resolve the tag on an independent handle to check both.
-        tagged = _snapshot(table)
-        tagged.checkout(tag)
-        if (tagged.current_branch() or _MAIN, tagged.version) == (
-            coords.branch,
-            coords.version,
-        ):
-            coords.verify_snapshot(tagged)
-            return tag
-    raise ValueError(f"Tag {tag!r} already names a different table version or branch")
+            create_error = exc
+    try:
+        if existing is None or existing["version"] == coords.version:
+            # Tags.list() exposes version numbers but omits their branches.
+            # Resolve the tag on an independent handle to check both.
+            tagged = _snapshot(table)
+            tagged.checkout(tag)
+            if (tagged.current_branch() or _MAIN, tagged.version) == (
+                coords.branch,
+                coords.version,
+            ):
+                coords.verify_snapshot(tagged)
+                return tag
+        raise ValueError(
+            f"Tag {tag!r} already names a different table version or branch"
+        )
+    except Exception as exc:
+        if create_error is not None:
+            raise exc from create_error
+        raise
 
 
 def _function_ref(ref: dict[str, Any]) -> dict[str, Any]:
@@ -344,17 +420,29 @@ def _columns(selection: _Selection | None) -> list[str] | dict[str, str] | None:
     return dict(cast(tuple[tuple[str, str], ...], selection))
 
 
+def _plan_base_pin(plan: Table) -> tuple[str, int]:
+    metadata = plan.schema.metadata or {}
+    version = metadata.get(b"base_version")
+    if version is None:
+        raise ValueError(
+            "The persisted permutation plan does not record a base version. "
+            "Rebuild and persist the plan to create a TableRef."
+        )
+    branch = metadata.get(b"base_branch", b"").decode("utf-8") or _MAIN
+    return branch, int(version)
+
+
 def _capture_permutation(source: Permutation) -> tuple[_Spec, Table, int, Table | None]:
     plan = source.permutation_table
-    if plan is not None:
-        _table_location(plan)
-        plan = _snapshot(plan, source._plan_version, source._plan_branch)
-    base = _snapshot(source.base_table, source.base_version, source.base_branch)
-    selection = _selection(source.selection)
     coordinates = None
     if plan is None:
+        base = _snapshot(source.base_table)
         available = base.count_rows()
     else:
+        _table_location(plan)
+        plan = _snapshot(plan)
+        branch, version = _plan_base_pin(plan)
+        base = _snapshot(source.base_table, version, branch)
         coordinates = _PermutationCoordinates(**_coordinates(plan), split=source.split)
         available = plan.count_rows(f"split_id = {source.split}")
     count = available - (source.offset or 0)
@@ -366,7 +454,7 @@ def _capture_permutation(source: Permutation) -> tuple[_Spec, Table, int, Table 
         **_coordinates(base),
         kind="permutation",
         permutation=coordinates,
-        selection=selection,
+        selection=_selection(source.selection),
         offset=source.offset,
         limit=source.limit,
     )
@@ -386,7 +474,14 @@ def _capture_streaming(
         # version in shared storage, just as when capturing a Permutation.
         assert plan is not None
         _table_location(plan)
-        plan = _snapshot(plan, source._plan_version, source._plan_branch)
+        plan = _snapshot(plan)
+        if _plan_base_pin(plan) != (
+            source._table_branch or _MAIN,
+            source._table_version,
+        ):
+            raise ValueError(
+                "The StreamingDataset base snapshot differs from its permutation plan"
+            )
         coordinates = _PermutationCoordinates(**_coordinates(plan))
     else:
         options = _StreamingOptions(
@@ -394,7 +489,11 @@ def _capture_streaming(
             shuffle=source._shuffle,
             shuffle_seed=source._shuffle_seed if source._shuffle else None,
             epoch=source._epoch if source._shuffle else None,
-            shuffle_clump_size=source._shuffle_clump_size if source._shuffle else None,
+            shuffle_clump_size=(
+                source._shuffle_clump_size
+                if source._shuffle and source._block_size is None
+                else None
+            ),
             block_size=source._block_size,
             max_shuffle_distance=(
                 getattr(source, "_max_shuffle_distance", None)
@@ -418,7 +517,7 @@ def _capture_streaming(
         kind="streaming",
         permutation=coordinates,
         selection=_selection(source._columns),
-        filter=source._filter,
+        filter=source._filter if coordinates is None else None,
         streaming=options,
     )
     return spec, base, count, plan if coordinates is not None else None
@@ -464,7 +563,8 @@ class TableRef:
         default, ordinary table retention applies.
 
         A Permutation ref captures its projection and slice. Any Python
-        transforms and output formatting remain with the caller.
+        transforms and output formatting remain with the caller. Persisted
+        plans must record the base version they were built against.
 
         A StreamingDataset ref describes the selected rows and their logical
         split order for that rank, starting at the beginning of the epoch.
@@ -572,12 +672,7 @@ class TableRef:
         plan = self._spec.permutation.open(
             db if permutation_db is None else permutation_db
         )
-        metadata = plan.schema.metadata or {}
-        base_version = metadata.get(b"base_version")
-        if base_version is not None and (
-            int(base_version) != self._spec.version
-            or metadata.get(b"base_branch", b"main").decode() != self._spec.branch
-        ):
+        if _plan_base_pin(plan) != (self._spec.branch, self._spec.version):
             raise ValueError(
                 "The TableRef base version differs from the permutation plan"
             )
@@ -621,6 +716,6 @@ class TableRef:
             self.open_table(db=db),
             permutation_table=plan,
             columns=_columns(self._spec.selection),
-            filter=self._spec.filter if plan is None else None,
+            filter=self._spec.filter,
             **options.model_dump(exclude_none=True),
         )
