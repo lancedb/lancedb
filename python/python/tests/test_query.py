@@ -6520,7 +6520,9 @@ def test_scan_memory_bounds_oversized_single_row_forward_progress(tmp_path):
     oversized = b"L" * (256 * 1024)
     tbl = db.create_table(
         "oversized",
-        pa.table({"id": [1, 2, 3], "payload": [small, oversized, small]}, schema=schema),
+        pa.table(
+            {"id": [1, 2, 3], "payload": [small, oversized, small]}, schema=schema
+        ),
     )
     reader = (
         tbl.search()
