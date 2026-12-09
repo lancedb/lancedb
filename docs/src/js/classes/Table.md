@@ -61,6 +61,31 @@ containing the new version number of the table
 
 ***
 
+### addBases()
+
+```ts
+addBases(_bases): Promise<void>
+```
+
+Register additional storage bases on the latest version of an Embedded table.
+A URI string registers a non-root base with no name.
+
+#### Parameters
+
+* **\_bases**: `string` \| [`BasePath`](../interfaces/BasePath.md) \| (`string` \| [`BasePath`](../interfaces/BasePath.md))[]
+
+#### Returns
+
+`Promise`&lt;`void`&gt;
+
+#### Example
+
+```typescript
+await table.addBases("s3://bucket/media/");
+```
+
+***
+
 ### addColumns()
 
 ```ts

@@ -99,6 +99,7 @@
 - [AddDataOptions](interfaces/AddDataOptions.md)
 - [AddResult](interfaces/AddResult.md)
 - [AlterColumnsResult](interfaces/AlterColumnsResult.md)
+- [BasePath](interfaces/BasePath.md)
 - [BlobDescriptor](interfaces/BlobDescriptor.md)
 - [BlobDescriptorSource](interfaces/BlobDescriptorSource.md)
 - [BloomFilterOptions](interfaces/BloomFilterOptions.md)
