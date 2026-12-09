@@ -43,7 +43,10 @@ import {
   runWithSignal,
   toNativeBlobDescriptor,
 } from "./blob";
-import { EmbeddingFunctionConfig, getRegistry } from "./embedding/registry";
+import {
+  type ResolvedEmbeddingFunctionConfig,
+  getRegistry,
+} from "./embedding/registry";
 import { bindErrorTranslator } from "./errors";
 import {
   type FunctionErrorRowsOptions,
@@ -1918,7 +1921,7 @@ export class LocalTable extends Table {
 
   private async getEmbeddingFunctions(
     inner: _NativeTable = this.inner,
-  ): Promise<Map<string, EmbeddingFunctionConfig>> {
+  ): Promise<Map<string, ResolvedEmbeddingFunctionConfig>> {
     const schemaBuf = await inner.schema();
     const schema = tableFromIPC(schemaBuf).schema;
     const registry = getRegistry();
@@ -2255,27 +2258,29 @@ export class LocalTable extends Table {
           new Map([["embedding_functions", metadata]]),
         );
         // TODO: Support multiple embedding functions
-        const embeddingFunc: EmbeddingFunctionConfig | undefined = functions
-          .values()
-          .next().value;
+        const embeddingFunc = functions.values().next().value;
         // The route only calls this callback when embedding metadata exists.
         // parseFunctions either yields a provider or reports malformed metadata.
         if (!embeddingFunc)
           throw new Error("Invalid embedding function metadata");
-        return await embeddingFunc.function.computeQueryEmbeddings(query);
+        return {
+          column: embeddingFunc.vectorColumn,
+          vector: await embeddingFunc.function.computeQueryEmbeddings(query),
+        };
       });
     }
 
     return createEmbeddingQuery(this.inner, async () => {
       const functions = await this.getEmbeddingFunctions();
       // TODO: Support multiple embedding functions
-      const embeddingFunc: EmbeddingFunctionConfig | undefined = functions
-        .values()
-        .next().value;
+      const embeddingFunc = functions.values().next().value;
       if (!embeddingFunc) {
         throw new Error("No embedding functions are defined in the table");
       }
-      return await embeddingFunc.function.computeQueryEmbeddings(query);
+      return {
+        column: embeddingFunc.vectorColumn,
+        vector: await embeddingFunc.function.computeQueryEmbeddings(query),
+      };
     });
   }
 
