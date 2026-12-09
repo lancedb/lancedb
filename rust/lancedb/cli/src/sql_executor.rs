@@ -160,7 +160,7 @@ impl SqlQueryExecutor for SdkSqlExecutor {
             Ok::<_, anyhow::Error>(connection)
         })
         .await
-        .map_err(|_| crate::client::NoReply { timeout })??;
+        .map_err(|_| crate::client::ConnectCheckTimeout { timeout })??;
         self.connection = Some(connection);
         Ok(())
     }

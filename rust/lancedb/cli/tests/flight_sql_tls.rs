@@ -891,7 +891,10 @@ async fn a_silent_server_fails_within_the_connect_timeout() {
             stderr.contains(&format!("http://{silent} ({protocol})")),
             "{stderr}"
         );
-        assert!(stderr.contains("sent no reply within 1s"), "{stderr}");
+        assert!(
+            stderr.contains("connection check timed out after 1s"),
+            "{stderr}"
+        );
         assert!(stderr.contains("--connect-timeout"), "{stderr}");
     }
 }

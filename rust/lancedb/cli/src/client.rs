@@ -276,24 +276,26 @@ async fn connect_sql_endpoint<S: SqlQueryExecutor + ?Sized>(
     Ok((url, err))
 }
 
-/// A server accepted the connection but sent no reply within the connect timeout.
+/// The connection check got no reply within the connect timeout. That covers
+/// a TCP connect that never completes as well as a server that accepts the
+/// connection and stays silent, so the message does not say which.
 #[derive(Debug)]
-pub(crate) struct NoReply {
+pub(crate) struct ConnectCheckTimeout {
     pub timeout: Duration,
 }
 
-impl std::fmt::Display for NoReply {
+impl std::fmt::Display for ConnectCheckTimeout {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "the server accepted the connection but sent no reply within {}s; \
+            "connection check timed out after {}s; \
              pass --connect-timeout <SECONDS> or set connect_timeout in the profile to wait longer",
             self.timeout.as_secs()
         )
     }
 }
 
-impl std::error::Error for NoReply {}
+impl std::error::Error for ConnectCheckTimeout {}
 
 /// Wait up to `timeout` for the REST server's reply to a one-row table
 /// listing. Any reply, including an error status, shows the server is alive;
@@ -305,7 +307,7 @@ async fn check_rest_reply(
     let mut listing = connection.list_tables(&[], ListingOptions::default().page_limit(1));
     match tokio::time::timeout(timeout, listing.next_page()).await {
         Ok(result) => Ok(result.map(|_| ())),
-        Err(_) => Err(NoReply { timeout }.into()),
+        Err(_) => Err(ConnectCheckTimeout { timeout }.into()),
     }
 }
 
