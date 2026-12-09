@@ -102,6 +102,7 @@ pub struct QueryResult {
     core_metadata: Option<scanner::MetadataHandle>,
     eof_metadata: Option<QueryMetadata>,
     timeout: Option<Duration>,
+    deadline_instant: Option<tokio::time::Instant>,
     deadline: Option<Pin<Box<Sleep>>>,
 }
 
@@ -114,6 +115,7 @@ impl QueryResult {
             core_metadata: None,
             eof_metadata: None,
             timeout: None,
+            deadline_instant: None,
             deadline: None,
         }
     }
@@ -130,9 +132,10 @@ impl QueryResult {
         result
     }
 
-    pub(crate) fn from_embedded(
+    pub(crate) fn from_embedded_with_deadline(
         result: scanner::QueryResult,
         options: QueryExecutionOptions,
+        deadline_instant: Option<tokio::time::Instant>,
     ) -> Self {
         let metadata = result.metadata_handle();
         let schema = result.schema();
@@ -148,6 +151,7 @@ impl QueryResult {
         )));
         result.core_metadata = Some(metadata);
         result.timeout = options.timeout;
+        result.deadline_instant = deadline_instant;
         result
     }
 
@@ -212,10 +216,21 @@ impl Stream for QueryResult {
             return Poll::Ready(None);
         }
         if let Some(timeout) = self.timeout {
-            let sleep = self
-                .deadline
-                .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
-            if timeout.is_zero() || sleep.as_mut().poll(cx).is_ready() {
+            if timeout.is_zero()
+                || self
+                    .deadline_instant
+                    .is_some_and(|instant| tokio::time::Instant::now() >= instant)
+            {
+                return self.fail(Error::Timeout {
+                    message: format!("Query timeout after {} ms", timeout.as_millis()),
+                });
+            }
+            let deadline_instant = self.deadline_instant;
+            let sleep = self.deadline.get_or_insert_with(|| match deadline_instant {
+                Some(instant) => Box::pin(tokio::time::sleep_until(instant)),
+                None => Box::pin(tokio::time::sleep(timeout)),
+            });
+            if sleep.as_mut().poll(cx).is_ready() {
                 return self.fail(Error::Timeout {
                     message: format!("Query timeout after {} ms", timeout.as_millis()),
                 });

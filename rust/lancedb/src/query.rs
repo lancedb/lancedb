@@ -1220,6 +1220,37 @@ impl QueryRequest {
         self.take_offsets.is_some() || self.take_row_ids.is_some()
     }
 
+    /// Clear any configured page token while preserving `page_size` and `max_results`.
+    #[doc(hidden)]
+    pub fn clear_page_token(&mut self) {
+        if let Some(pagination) = &mut self.pagination {
+            pagination.page_token = None;
+            if pagination.page_size.is_none() && pagination.max_results.is_none() {
+                self.pagination = None;
+            }
+        }
+    }
+
+    /// Whether any cursor pagination parameter (`paginate`, `page_token`, or
+    /// `max_results`) is configured on this request.
+    #[doc(hidden)]
+    pub fn has_pagination(&self) -> bool {
+        self.pagination.is_some()
+    }
+
+    /// Cursor pagination settings for language binding serialization.
+    #[doc(hidden)]
+    pub fn pagination_params(&self) -> (Option<usize>, Option<String>, Option<usize>) {
+        match &self.pagination {
+            Some(pagination) => (
+                pagination.page_size,
+                pagination.page_token.clone(),
+                pagination.max_results,
+            ),
+            None => (None, None, None),
+        }
+    }
+
     pub(crate) fn add_sql_filter(&mut self, filter: &str) {
         self.prepared_subquery = None;
         let canonical = match crate::expr::canonicalize_sql_predicate(filter) {
@@ -1522,10 +1553,22 @@ impl ExecutableQuery for Query {
     }
 
     async fn output_schema(&self) -> Result<SchemaRef> {
-        let input = self
-            .create_plan(QueryExecutionOptions::default())
-            .await?
-            .schema();
+        let input = if self.request.pagination.is_some() {
+            let _ = validate_pagination_request(&AnyQuery::Query(self.request.clone()))?;
+            let mut schema_request = self.request.clone();
+            schema_request.pagination = None;
+            self.parent
+                .create_plan(
+                    &AnyQuery::Query(schema_request),
+                    QueryExecutionOptions::default(),
+                )
+                .await?
+                .schema()
+        } else {
+            self.create_plan(QueryExecutionOptions::default())
+                .await?
+                .schema()
+        };
         match self.single_search_rerank() {
             Some(rerank) => rerank.output_schema(&input).await,
             None => Ok(input),
@@ -2476,6 +2519,9 @@ impl ExecutableQuery for VectorQuery {
     }
 
     async fn output_schema(&self) -> Result<SchemaRef> {
+        if self.request.base.pagination.is_some() {
+            let _ = validate_pagination_request(&AnyQuery::VectorQuery(self.request.clone()))?;
+        }
         let input = self
             .create_plan(QueryExecutionOptions::default())
             .await?
@@ -3326,6 +3372,12 @@ impl HasQuery for TakeQuery {
 
 impl ExecutableQuery for TakeQuery {
     async fn create_plan(&self, options: QueryExecutionOptions) -> Result<Arc<dyn ExecutionPlan>> {
+        if self.request.pagination.is_some() {
+            let _ = validate_pagination_request(&AnyQuery::Query(self.request.clone()))?;
+            return Err(Error::pagination_unsupported(
+                "take queries do not support cursor pagination",
+            ));
+        }
         if self.request.has_take() {
             return create_take_plan(
                 self.parent.as_ref(),
@@ -3344,6 +3396,11 @@ impl ExecutableQuery for TakeQuery {
         &self,
         options: QueryExecutionOptions,
     ) -> Result<SendableRecordBatchStream> {
+        if self.request.pagination.is_some() {
+            return Err(Error::InvalidInput {
+                message: "paginated queries require execute_page() or execute_with_metadata() to receive next_page_token".to_string(),
+            });
+        }
         if self.request.has_take() {
             let plan = self.create_plan(options.clone()).await?;
             let inner = execute_plan(plan, Default::default())?;
@@ -3362,7 +3419,46 @@ impl ExecutableQuery for TakeQuery {
         ))
     }
 
+    async fn execute_with_metadata(
+        &self,
+        options: QueryExecutionOptions,
+        fields: MetadataRequest,
+    ) -> Result<QueryResult> {
+        if self.request.pagination.is_some() {
+            let _ = validate_pagination_request(&AnyQuery::Query(self.request.clone()))?;
+            return Err(Error::pagination_unsupported(
+                "take queries do not support cursor pagination",
+            ));
+        }
+        if fields.total_hits != TrackTotalHits::Off {
+            return Err(Error::metadata_unsupported(
+                "this query does not support total_hits",
+            ));
+        }
+        Ok(QueryResult::from_batches(
+            self.execute_with_options(options).await?,
+        ))
+    }
+
+    async fn execute_page_with_options(&self, options: QueryExecutionOptions) -> Result<QueryPage> {
+        if self.request.pagination.is_none() {
+            return Err(Error::InvalidInput {
+                message: "execute_page() requires paginate(page_size) to be configured".to_string(),
+            });
+        }
+        let result = self
+            .execute_with_metadata(options, MetadataRequest::new())
+            .await?;
+        collect_query_page(result).await
+    }
+
     async fn explain_plan(&self, verbose: bool) -> Result<String> {
+        if self.request.pagination.is_some() {
+            let _ = validate_pagination_request(&AnyQuery::Query(self.request.clone()))?;
+            return Err(Error::pagination_unsupported(
+                "take queries do not support cursor pagination",
+            ));
+        }
         if self.request.has_take() {
             return explain_take_plan(
                 self.parent.as_ref(),
@@ -3378,6 +3474,12 @@ impl ExecutableQuery for TakeQuery {
     }
 
     async fn analyze_plan_with_options(&self, options: QueryExecutionOptions) -> Result<String> {
+        if self.request.pagination.is_some() {
+            let _ = validate_pagination_request(&AnyQuery::Query(self.request.clone()))?;
+            return Err(Error::pagination_unsupported(
+                "take queries do not support cursor pagination",
+            ));
+        }
         if self.request.has_take() {
             if self.parent.analyze_plan_is_remote() {
                 let request = prepare_take_request(self.parent.as_ref(), &self.request).await?;

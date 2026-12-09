@@ -410,6 +410,11 @@ async fn create_plan_canonical(
     options: QueryExecutionOptions,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     validate_scan_in_order(query)?;
+    if query.base().pagination.is_some() {
+        return Err(Error::pagination_unsupported(
+            "create_plan, explain_plan, and analyze_plan do not support cursor pagination; use execute_page() or execute_with_metadata()",
+        ));
+    }
     if let AnyQuery::Query(request) = query
         && request.has_take()
     {
@@ -797,118 +802,150 @@ pub(crate) async fn execute_with_metadata(
             "namespace query pushdown does not provide total_hits",
         ));
     }
-    let mut dataset = table.dataset.get().await?;
-    let has_spec = dataset.mem_wal_index_details().await?.is_some();
-    let uses_rte = match request.use_rte {
-        Some(true) if !has_spec => {
-            return Err(Error::InvalidInput {
-                message: "use_rte(true) was set but the table has no RTE write spec; \
-                    install one with enable_rte or leave use_rte unset"
-                    .to_string(),
-            });
-        }
-        Some(enabled) => enabled,
-        None => has_spec,
-    };
-    if uses_rte {
-        if is_paginated {
-            return Err(Error::pagination_unsupported(
-                "cursor pagination is unavailable for RTE scans; use use_rte(false) to read only the base table",
-            ));
-        }
-        return Err(Error::metadata_unsupported(
-            "total_hits is unavailable for RTE scans",
-        ));
-    }
 
-    if let Some(ref page) = pagination
-        && let Some(ref token) = page.page_token
+    if let Some(timeout) = options.timeout
+        && timeout.is_zero()
     {
-        let token_version = lance::dataset::scanner::decode_page_token_snapshot_version(token)
-            .map_err(|err| Error::pagination(err.into()))?;
-        if let Some(token_version) = token_version
-            && table.dataset.time_travel_version().is_none()
-            && dataset.manifest().version != token_version
+        return Err(Error::Timeout {
+            message: format!("Query timeout after {} ms", timeout.as_millis()),
+        });
+    }
+    let deadline = options
+        .timeout
+        .map(|timeout| tokio::time::Instant::now() + timeout);
+
+    let execute_fut = async {
+        let mut dataset = table.dataset.get().await?;
+        if let Some(ref page) = pagination
+            && let Some(ref token) = page.page_token
         {
-            let target_ref = lance::dataset::refs::Ref::Version(
-                table.dataset.current_branch(),
-                Some(token_version),
-            );
-            dataset = Arc::new(dataset.checkout_version(target_ref).await.map_err(
-                |err| match err {
-                    lance_core::Error::DatasetNotFound { .. } => {
-                        Error::pagination(PaginationError::SnapshotExpired {
-                            version: token_version,
-                            message: err.to_string(),
-                        })
-                    }
-                    other => other.into(),
-                },
-            )?);
+            let token_version = lance::dataset::scanner::decode_page_token_snapshot_version(token)
+                .map_err(|err| Error::pagination(err.into()))?;
+            if let Some(token_version) = token_version
+                && table.dataset.time_travel_version().is_none()
+                && dataset.manifest().version != token_version
+            {
+                let target_ref = lance::dataset::refs::Ref::Version(
+                    table.dataset.current_branch(),
+                    Some(token_version),
+                );
+                dataset =
+                    Arc::new(dataset.checkout_version(target_ref).await.map_err(
+                        |err| match err {
+                            lance_core::Error::DatasetNotFound { .. } => {
+                                Error::pagination(PaginationError::SnapshotExpired {
+                                    version: token_version,
+                                    message: err.to_string(),
+                                })
+                            }
+                            other => other.into(),
+                        },
+                    )?);
+            }
         }
-    }
 
-    if let Some(fts) = &request.full_text_search {
-        tokenizer_models::prepare(&dataset, &fts.query).await?;
-    }
-
-    let mut scanner = dataset.scan();
-    let with_row_address = query.requests_row_address();
-    if configure_scanner(
-        table,
-        &dataset,
-        &query,
-        &mut scanner,
-        &options,
-        false,
-        with_row_address,
-    )
-    .await?
-    .is_some()
-    {
-        if is_paginated {
+        let has_spec = dataset.mem_wal_index_details().await?.is_some();
+        let uses_rte = match request.use_rte {
+            Some(true) if !has_spec => {
+                return Err(Error::InvalidInput {
+                    message: "use_rte(true) was set but the table has no RTE write spec; \
+                        install one with enable_rte or leave use_rte unset"
+                        .to_string(),
+                });
+            }
+            Some(enabled) => enabled,
+            None => has_spec,
+        };
+        if is_paginated && has_spec {
             return Err(Error::pagination_unsupported(
-                "cursor pagination is unavailable for cross-table subqueries",
+                "cursor pagination is unavailable for tables with an RTE write spec",
             ));
         }
-        return Err(Error::metadata_unsupported(
-            "total_hits is unavailable for cross-table subqueries",
-        ));
-    }
-
-    if let Some(page) = pagination {
-        let mut page_req = lance::dataset::scanner::PageRequest::new(page.page_size);
-        if let Some(token) = page.page_token {
-            page_req = page_req.with_page_token(token);
+        if uses_rte {
+            return Err(Error::metadata_unsupported(
+                "total_hits is unavailable for RTE scans",
+            ));
         }
-        if let Some(max_results) = page.max_results {
-            page_req = page_req.with_max_results(max_results);
-        }
-        let branch = table.dataset.current_branch();
-        let fp_context = serde_json::to_vec(&(branch.as_deref(), request.use_rte))
-            .expect("tuple serialization cannot fail");
-        page_req = page_req.with_query_fingerprint_context(fp_context);
-        scanner.paginate(page_req);
-    }
 
-    let result = scanner
-        .try_into_stream_with_metadata(fields)
-        .await
-        .map_err(|error| match error {
-            lance::dataset::scanner::MetadataExecutionError::UnsupportedMetadata(message) => {
-                Error::metadata_unsupported(message)
+        if let Some(fts) = &request.full_text_search {
+            tokenizer_models::prepare(&dataset, &fts.query).await?;
+        }
+
+        let mut scanner = dataset.scan();
+        let with_row_address = query.requests_row_address();
+        if configure_scanner(
+            table,
+            &dataset,
+            &query,
+            &mut scanner,
+            &options,
+            false,
+            with_row_address,
+        )
+        .await?
+        .is_some()
+        {
+            if is_paginated {
+                return Err(Error::pagination_unsupported(
+                    "cursor pagination is unavailable for cross-table subqueries",
+                ));
             }
-            lance::dataset::scanner::MetadataExecutionError::Pagination(error) => {
-                Error::pagination(error.into())
+            return Err(Error::metadata_unsupported(
+                "total_hits is unavailable for cross-table subqueries",
+            ));
+        }
+
+        if let Some(page) = pagination {
+            let mut page_req = lance::dataset::scanner::PageRequest::new(page.page_size);
+            if let Some(token) = page.page_token {
+                page_req = page_req.with_page_token(token);
             }
-            lance::dataset::scanner::MetadataExecutionError::Execution(source) => {
-                enrich_lance_field_not_found(source, dataset.schema())
+            if let Some(max_results) = page.max_results {
+                page_req = page_req.with_max_results(max_results);
             }
-            other => Error::External {
-                source: Box::new(other),
-            },
-        })?;
-    Ok(QueryResult::from_embedded(result, options))
+            let branch = table.dataset.current_branch();
+            let fp_context = serde_json::to_vec(&(branch.as_deref(), request.use_rte))
+                .expect("tuple serialization cannot fail");
+            page_req = page_req.with_query_fingerprint_context(fp_context);
+            scanner.paginate(page_req);
+        }
+
+        scanner
+            .try_into_stream_with_metadata(fields)
+            .await
+            .map_err(|error| match error {
+                lance::dataset::scanner::MetadataExecutionError::UnsupportedMetadata(message) => {
+                    Error::metadata_unsupported(message)
+                }
+                lance::dataset::scanner::MetadataExecutionError::Pagination(error) => {
+                    Error::pagination(error.into())
+                }
+                lance::dataset::scanner::MetadataExecutionError::Execution(source) => {
+                    enrich_lance_field_not_found(source, dataset.schema())
+                }
+                other => Error::External {
+                    source: Box::new(other),
+                },
+            })
+    };
+
+    let result = match deadline {
+        Some(deadline_instant) => tokio::time::timeout_at(deadline_instant, execute_fut)
+            .await
+            .map_err(|_| Error::Timeout {
+                message: format!(
+                    "Query timeout after {} ms",
+                    options
+                        .timeout
+                        .expect("deadline implies timeout")
+                        .as_millis()
+                ),
+            })??,
+        None => execute_fut.await?,
+    };
+    Ok(QueryResult::from_embedded_with_deadline(
+        result, options, deadline,
+    ))
 }
 
 async fn create_scanner_plan(

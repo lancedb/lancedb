@@ -159,4 +159,75 @@ describe("Cursor pagination", () => {
       expect((error as PaginationError).code).toBe("invalid_token");
     }
   });
+
+  it("keeps native pagination state across async conversions, hides internal markers, rejects plan inspection, and skips AutoQuery snapshot re-routing on continuation", async () => {
+    // Internal markPaginated helper must not exist on public query builders.
+    expect("markPaginated" in table.query()).toBe(false);
+
+    // Async vector conversion preserves pagination and fails closed as unsupported
+    // instead of losing pagination state and throwing InvalidInputError.
+    for (const paginatedVector of [
+      table
+        .vectorSearch([1.0, 0.0])
+        .paginate(1)
+        .addQueryVector(Promise.resolve([0.0, 1.0])),
+      table
+        .query()
+        .paginate(1)
+        .nearestTo(Promise.resolve([1.0, 0.0])),
+    ]) {
+      try {
+        await paginatedVector.toPage();
+        throw new Error("expected PaginationError");
+      } catch (error) {
+        expect(error).toBeInstanceOf(PaginationError);
+        expect((error as PaginationError).code).toBe("unsupported");
+      }
+    }
+
+    // Plan inspection rejects paginated queries while outputSchema() succeeds.
+    const schema = await table.query().paginate(1).outputSchema();
+    expect(schema.fields.map((f) => f.name)).toContain("id");
+    for (const planCall of [
+      () => table.query().paginate(1).explainPlan(),
+      () => table.query().paginate(1).analyzePlan(),
+    ]) {
+      try {
+        await planCall();
+        throw new Error("expected PaginationError");
+      } catch (error) {
+        expect(error).toBeInstanceOf(PaginationError);
+        expect((error as PaginationError).code).toBe("unsupported");
+      }
+    }
+
+    // AutoQuery continuation must NOT call querySnapshot() (which would pin the
+    // latest version and risk conflicting with the token or re-routing to vector).
+    type SnapshotCountingNative = {
+      querySnapshot: () => Promise<unknown>;
+    };
+    const native = (table as unknown as { inner: SnapshotCountingNative })
+      .inner;
+    const origQuerySnapshot = native.querySnapshot.bind(native);
+    let snapshotCalls = 0;
+    native.querySnapshot = async () => {
+      snapshotCalls += 1;
+      return await origQuerySnapshot();
+    };
+    try {
+      try {
+        await table
+          .search("a")
+          .paginate(1, { pageToken: "bad-token" })
+          .toPage();
+        throw new Error("expected PaginationError");
+      } catch (error) {
+        expect(error).toBeInstanceOf(PaginationError);
+        expect((error as PaginationError).code).toBe("invalid_token");
+      }
+      expect(snapshotCalls).toBe(0);
+    } finally {
+      native.querySnapshot = origQuerySnapshot;
+    }
+  });
 });

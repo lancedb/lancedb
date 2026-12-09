@@ -149,11 +149,25 @@ def test_sync_d1_guards_and_error_types(tmp_path):
     with pytest.raises(ValueError):
         table.search().to_page()
 
-    # Legacy non-metadata terminals reject paginated queries.
+    # Legacy non-metadata terminals reject paginated queries (including hybrid).
     with pytest.raises(ValueError, match="to_page"):
         table.search().paginate(2).to_arrow()
     with pytest.raises(ValueError, match="to_page"):
         table.search().paginate(2).to_batches()
+    with pytest.raises(ValueError, match="to_page"):
+        table.search(query_type="hybrid").vector([1.0, 0.0]).text("hello").paginate(
+            2
+        ).to_batches()
+
+    # Plan inspection rejects paginated queries instead of running unpaginated scans.
+    with pytest.raises(PaginationUnsupportedError):
+        table.search().paginate(2).explain_plan()
+    with pytest.raises(PaginationUnsupportedError):
+        table.search().paginate(2).analyze_plan()
+    with pytest.raises(PaginationUnsupportedError):
+        table.search(query_type="hybrid").vector([1.0, 0.0]).text("hello").paginate(
+            2
+        ).explain_plan()
 
     # Vector and hybrid search fail closed with PaginationUnsupportedError.
     with pytest.raises(PaginationUnsupportedError):
@@ -248,9 +262,42 @@ async def test_async_three_row_default_options_tokens_cancellation_and_to_page(
 
     with pytest.raises(ValueError, match="to_page"):
         await table.query().paginate(2).to_arrow()
+    with pytest.raises(ValueError, match="to_page"):
+        await table.query().paginate(2).to_batches()
     with pytest.raises(ValueError):
         await table.query().limit(10).paginate(2).to_page()
     with pytest.raises(ValueError):
         await table.query().paginate(2).offset(0).to_page()
     with pytest.raises(PaginationUnsupportedError):
         await table.query().nearest_to([1.0, 0.0]).paginate(2).to_page()
+    with pytest.raises(PaginationUnsupportedError):
+        await table.query().paginate(2).explain_plan()
+    with pytest.raises(PaginationUnsupportedError):
+        await table.query().paginate(2).analyze_plan()
+
+    # Calling page_token(None) on a reused async builder must clear the native token.
+    reused = table.query().paginate(1)
+    first = await reused.to_page()
+    assert [row["id"] for row in first.to_list()] == [10]
+    second = await reused.page_token(first.next_page_token).to_page()
+    assert [row["id"] for row in second.to_list()] == [20]
+    restarted = await reused.page_token(None).to_page()
+    assert [row["id"] for row in restarted.to_list()] == [10]
+
+    # Async query conversions preserve pagination state and to_query_object() keeps it.
+    q_obj = (
+        table.query()
+        .paginate(2, page_token=first.next_page_token, max_results=5)
+        .to_query_object()
+    )
+    assert q_obj.page_size == 2
+    assert q_obj.page_token == first.next_page_token
+    assert q_obj.max_results == 5
+
+    fts_query = table.query().paginate(1).nearest_to_text("a")
+    assert fts_query._page_size == 1
+    assert fts_query.to_query_object().page_size == 1
+    with pytest.raises(ValueError, match="to_page"):
+        await fts_query.to_arrow()
+    with pytest.raises(PaginationUnsupportedError):
+        await table.query().paginate(1).nearest_to([1.0, 0.0]).to_page()

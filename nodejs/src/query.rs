@@ -254,6 +254,21 @@ impl Query {
     }
 
     #[napi(catch_unwind)]
+    pub async fn execute_page_with_metadata(
+        &self,
+        track: bool,
+        cap: Option<BigInt>,
+        timeout_ms: Option<u32>,
+    ) -> napi::Result<NativeQueryResult> {
+        if !self.inner.current_request().has_pagination() {
+            return Err(convert_error(&lancedb::Error::InvalidInput {
+                message: "toPage() requires paginate(pageSize) to be configured".to_string(),
+            }));
+        }
+        self.execute_with_metadata(track, cap, timeout_ms).await
+    }
+
+    #[napi(catch_unwind)]
     pub async fn execute(
         &self,
         max_batch_length: Option<u32>,
@@ -529,6 +544,21 @@ impl VectorQuery {
             .await
             .default_error()?;
         Ok(NativeQueryResult::new(result))
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn execute_page_with_metadata(
+        &self,
+        track: bool,
+        cap: Option<BigInt>,
+        timeout_ms: Option<u32>,
+    ) -> napi::Result<NativeQueryResult> {
+        if !self.inner.current_request().base.has_pagination() {
+            return Err(convert_error(&lancedb::Error::InvalidInput {
+                message: "toPage() requires paginate(pageSize) to be configured".to_string(),
+            }));
+        }
+        self.execute_with_metadata(track, cap, timeout_ms).await
     }
 
     #[napi(catch_unwind)]

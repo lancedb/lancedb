@@ -560,7 +560,10 @@ function addQueryVectorToNative(
   }
 }
 
-type PrepareQuery<T> = (trackTotalHits: boolean) => Promise<T>;
+type PrepareQuery<T> = (
+  trackTotalHits: boolean,
+  hasPageToken?: boolean,
+) => Promise<T>;
 
 /** Common methods supported by all query types
  *
@@ -633,6 +636,13 @@ export class QueryBase<
   }
 
   /**
+   * @hidden
+   */
+  protected hasPageToken(): boolean {
+    return false;
+  }
+
+  /**
    * Return the native query used by the next terminal operation.
    *
    * @hidden
@@ -641,7 +651,7 @@ export class QueryBase<
     if (this.deferred) {
       const calls = [...this.deferred.calls];
       const inner = bindErrorTranslator(
-        await this.deferred.prepare(trackTotalHits),
+        await this.deferred.prepare(trackTotalHits, this.hasPageToken()),
       );
       for (const call of calls) call(inner);
       return inner;
@@ -1101,16 +1111,13 @@ export class StandardQueryBase<
     return this;
   }
 
-  /**
-   * @hidden
-   */
-  protected isPaginated = false;
+  private pageTokenSet = false;
 
   /**
    * @hidden
    */
-  markPaginated(paginated: boolean): void {
-    this.isPaginated = paginated;
+  protected override hasPageToken(): boolean {
+    return this.pageTokenSet;
   }
 
   /**
@@ -1122,12 +1129,21 @@ export class StandardQueryBase<
     trackTotalHits?: boolean | number | bigint;
     timeoutMs?: number;
   }): Promise<QueryPage> {
-    if (!this.isPaginated) {
-      throw new InvalidInputError(
-        "toPage() requires paginate(pageSize) to be configured",
-      );
+    for (const field of Object.keys(options ?? {})) {
+      if (field !== "trackTotalHits" && field !== "timeoutMs") {
+        throw new UnsupportedMetadataError(
+          `Unknown query metadata option: ${field}`,
+        );
+      }
     }
-    const result = await this.toResult(options);
+    const [track, cap] = normalizeTrackTotalHits(options?.trackTotalHits);
+    if (options?.timeoutMs !== undefined) {
+      validateU32Integer(options.timeoutMs, "timeoutMs");
+    }
+    const query = await this.getInner(track);
+    const result = new QueryResult(
+      await query.executePageWithMetadata(track, cap, options?.timeoutMs),
+    );
     const batches: RecordBatch[] = [];
     try {
       for await (const batch of result) {
@@ -1154,7 +1170,6 @@ export class StandardQueryBase<
     if (pageSize <= 0) {
       throw new InvalidInputError("pageSize must be greater than 0");
     }
-    this.isPaginated = true;
     this.doCall((inner: NativeQueryType) => inner.paginate(pageSize));
     if (options?.pageToken !== undefined) {
       this.pageToken(options.pageToken);
@@ -1169,7 +1184,7 @@ export class StandardQueryBase<
    * Resume a cursor-paginated query from the previous page's opaque token.
    */
   pageToken(token: string): this {
-    this.isPaginated = true;
+    this.pageTokenSet = true;
     this.doCall((inner: NativeQueryType) => inner.pageToken(token));
     return this;
   }
@@ -1179,7 +1194,6 @@ export class StandardQueryBase<
    */
   maxResults(maxResults: number): this {
     validateU32Integer(maxResults, "maxResults");
-    this.isPaginated = true;
     this.doCall((inner: NativeQueryType) => inner.maxResults(maxResults));
     return this;
   }
@@ -1684,11 +1698,21 @@ export function createAutoQuery(
 
   const createInner = async (
     trackTotalHits: boolean,
+    hasPageToken = false,
   ): Promise<NativeQuery | NativeVectorQuery> => {
     if (trackTotalHits && !table.isNative()) {
       throw new UnsupportedMetadataError(
         "total_hits is unavailable on Enterprise tables",
       );
+    }
+    if (hasPageToken) {
+      // Continuations must not resolve a fresh latest snapshot or re-route to
+      // vector search based on newer schema metadata; keep the table handle's
+      // version semantics (unpinned latest or caller's explicit checkout) so
+      // the token pins the original snapshot.
+      const inner = table.query();
+      inner.fullTextSearch({ query, columns });
+      return inner;
     }
     const route = await snapshotRoute();
     if (route.embeddingMetadata === undefined) {
@@ -1860,7 +1884,6 @@ export class Query extends StandardQueryBase<NativeQuery> {
         this.blobContext,
       );
     }
-    vectorQuery.markPaginated(this.isPaginated);
     return vectorQuery;
   }
 

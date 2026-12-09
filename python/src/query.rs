@@ -48,6 +48,14 @@ use pyo3::{Borrowed, FromPyObject, exceptions::PyRuntimeError};
 use pyo3::{PyErr, pyclass};
 use pyo3::{exceptions::PyValueError, intern};
 
+fn map_plan_error<T>(result: std::result::Result<T, lancedb::Error>) -> PyResult<T> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(err) if err.pagination_error().is_some() => Err(err).infer_error(),
+        Err(err) => Err(PyRuntimeError::new_err(err.to_string())),
+    }
+}
+
 fn analyze_plan_options(distributed_metrics: Option<&str>) -> PyResult<QueryExecutionOptions> {
     let analyze_plan_distributed_metrics = match distributed_metrics.unwrap_or("aggregate") {
         "aggregate" => AnalyzePlanDistributedMetrics::Aggregate,
@@ -427,96 +435,111 @@ pub struct PyQueryRequest {
     pub order_by: Option<Vec<PyColumnOrdering>>,
     pub scan_in_order: Option<bool>,
     pub ordered_results: bool,
+    pub page_size: Option<usize>,
+    pub page_token: Option<String>,
+    pub max_results: Option<usize>,
 }
 
 impl From<AnyQuery> for PyQueryRequest {
     fn from(query: AnyQuery) -> Self {
         match query {
-            AnyQuery::Query(query_request) => Self {
-                fast_search: query_request.fast_search_override(),
-                limit: query_request.limit,
-                offset: query_request.offset,
-                take_offsets: query_request.take_offsets,
-                take_row_ids: query_request.take_row_ids,
-                preserve_order: query_request.preserve_order.then_some(true),
-                filter: query_request.filter.map(PyQueryFilter),
-                full_text_search: query_request
-                    .full_text_search
-                    .as_ref()
-                    .map(|fts| PyLanceDB(fts.query.clone())),
-                wand_factor: query_request
-                    .full_text_search
-                    .as_ref()
-                    .and_then(|fts| fts.wand_factor),
-                select_source_columns: PySelect::source_columns(&query_request.select),
-                select: PySelect(query_request.select),
-                with_row_id: Some(query_request.with_row_id),
-                use_rte: query_request.use_rte,
-                column: None,
-                query_vector: None,
-                nprobes: None,
-                minimum_nprobes: None,
-                maximum_nprobes: None,
-                search_effort: None,
-                lower_bound: None,
-                upper_bound: None,
-                ef: None,
-                approx_mode: None,
-                refine_factor: None,
-                distance_type: None,
-                bypass_vector_index: None,
-                postfilter: (!query_request.prefilter).then_some(true),
-                norm: None,
-                order_by: query_request
-                    .order_by
-                    .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
-                scan_in_order: query_request.scan_in_order,
-                ordered_results: query_request.ordered_results,
-            },
-            AnyQuery::VectorQuery(vector_query) => Self {
-                fast_search: vector_query.base.fast_search_override(),
-                limit: vector_query.base.limit,
-                offset: vector_query.base.offset,
-                take_offsets: vector_query.base.take_offsets,
-                take_row_ids: vector_query.base.take_row_ids,
-                preserve_order: vector_query.base.preserve_order.then_some(true),
-                filter: vector_query.base.filter.map(PyQueryFilter),
-                full_text_search: vector_query
-                    .base
-                    .full_text_search
-                    .as_ref()
-                    .map(|fts| PyLanceDB(fts.query.clone())),
-                wand_factor: vector_query
-                    .base
-                    .full_text_search
-                    .as_ref()
-                    .and_then(|fts| fts.wand_factor),
-                select_source_columns: PySelect::source_columns(&vector_query.base.select),
-                select: PySelect(vector_query.base.select),
-                with_row_id: Some(vector_query.base.with_row_id),
-                use_rte: vector_query.base.use_rte,
-                column: vector_query.column,
-                query_vector: Some(PyQueryVectors(vector_query.query_vector)),
-                nprobes: vector_query.nprobes,
-                minimum_nprobes: vector_query.minimum_nprobes,
-                maximum_nprobes: vector_query.maximum_nprobes,
-                search_effort: vector_query.search_effort,
-                lower_bound: vector_query.lower_bound,
-                upper_bound: vector_query.upper_bound,
-                ef: vector_query.ef,
-                approx_mode: vector_query.approx_mode.map(|m| m.to_string()),
-                refine_factor: vector_query.refine_factor,
-                distance_type: vector_query.distance_type.map(|d| d.to_string()),
-                bypass_vector_index: Some(!vector_query.use_index),
-                postfilter: Some(!vector_query.base.prefilter),
-                norm: vector_query.base.norm.map(|n| n.to_string()),
-                order_by: vector_query
-                    .base
-                    .order_by
-                    .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
-                scan_in_order: vector_query.base.scan_in_order,
-                ordered_results: vector_query.base.ordered_results,
-            },
+            AnyQuery::Query(query_request) => {
+                let (page_size, page_token, max_results) = query_request.pagination_params();
+                Self {
+                    fast_search: query_request.fast_search_override(),
+                    limit: query_request.limit,
+                    offset: query_request.offset,
+                    take_offsets: query_request.take_offsets,
+                    take_row_ids: query_request.take_row_ids,
+                    preserve_order: query_request.preserve_order.then_some(true),
+                    filter: query_request.filter.map(PyQueryFilter),
+                    full_text_search: query_request
+                        .full_text_search
+                        .as_ref()
+                        .map(|fts| PyLanceDB(fts.query.clone())),
+                    wand_factor: query_request
+                        .full_text_search
+                        .as_ref()
+                        .and_then(|fts| fts.wand_factor),
+                    select_source_columns: PySelect::source_columns(&query_request.select),
+                    select: PySelect(query_request.select),
+                    with_row_id: Some(query_request.with_row_id),
+                    use_rte: query_request.use_rte,
+                    column: None,
+                    query_vector: None,
+                    nprobes: None,
+                    minimum_nprobes: None,
+                    maximum_nprobes: None,
+                    search_effort: None,
+                    lower_bound: None,
+                    upper_bound: None,
+                    ef: None,
+                    approx_mode: None,
+                    refine_factor: None,
+                    distance_type: None,
+                    bypass_vector_index: None,
+                    postfilter: (!query_request.prefilter).then_some(true),
+                    norm: None,
+                    order_by: query_request
+                        .order_by
+                        .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
+                    scan_in_order: query_request.scan_in_order,
+                    ordered_results: query_request.ordered_results,
+                    page_size,
+                    page_token,
+                    max_results,
+                }
+            }
+            AnyQuery::VectorQuery(vector_query) => {
+                let (page_size, page_token, max_results) = vector_query.base.pagination_params();
+                Self {
+                    fast_search: vector_query.base.fast_search_override(),
+                    limit: vector_query.base.limit,
+                    offset: vector_query.base.offset,
+                    take_offsets: vector_query.base.take_offsets,
+                    take_row_ids: vector_query.base.take_row_ids,
+                    preserve_order: vector_query.base.preserve_order.then_some(true),
+                    filter: vector_query.base.filter.map(PyQueryFilter),
+                    full_text_search: vector_query
+                        .base
+                        .full_text_search
+                        .as_ref()
+                        .map(|fts| PyLanceDB(fts.query.clone())),
+                    wand_factor: vector_query
+                        .base
+                        .full_text_search
+                        .as_ref()
+                        .and_then(|fts| fts.wand_factor),
+                    select_source_columns: PySelect::source_columns(&vector_query.base.select),
+                    select: PySelect(vector_query.base.select),
+                    with_row_id: Some(vector_query.base.with_row_id),
+                    use_rte: vector_query.base.use_rte,
+                    column: vector_query.column,
+                    query_vector: Some(PyQueryVectors(vector_query.query_vector)),
+                    nprobes: vector_query.nprobes,
+                    minimum_nprobes: vector_query.minimum_nprobes,
+                    maximum_nprobes: vector_query.maximum_nprobes,
+                    search_effort: vector_query.search_effort,
+                    lower_bound: vector_query.lower_bound,
+                    upper_bound: vector_query.upper_bound,
+                    ef: vector_query.ef,
+                    approx_mode: vector_query.approx_mode.map(|m| m.to_string()),
+                    refine_factor: vector_query.refine_factor,
+                    distance_type: vector_query.distance_type.map(|d| d.to_string()),
+                    bypass_vector_index: Some(!vector_query.use_index),
+                    postfilter: Some(!vector_query.base.prefilter),
+                    norm: vector_query.base.norm.map(|n| n.to_string()),
+                    order_by: vector_query
+                        .base
+                        .order_by
+                        .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
+                    scan_in_order: vector_query.base.scan_in_order,
+                    ordered_results: vector_query.base.ordered_results,
+                    page_size,
+                    page_token,
+                    max_results,
+                }
+            }
         }
     }
 }
@@ -723,8 +746,11 @@ impl Query {
         self.inner = self.inner.clone().paginate(page_size);
     }
 
-    pub fn page_token(&mut self, token: String) {
-        self.inner = self.inner.clone().page_token(token);
+    pub fn page_token(&mut self, token: Option<String>) {
+        match token {
+            Some(token) => self.inner = self.inner.clone().page_token(token),
+            None => self.inner.mut_query().clear_page_token(),
+        }
     }
 
     pub fn max_results(&mut self, max_results: usize) {
@@ -936,10 +962,7 @@ impl Query {
     pub fn explain_plan(self_: PyRef<'_, Self>, verbose: bool) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
         future_into_py(self_.py(), async move {
-            inner
-                .explain_plan(verbose)
-                .await
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            map_plan_error(inner.explain_plan(verbose).await)
         })
     }
 
@@ -951,10 +974,7 @@ impl Query {
         let inner = self_.inner.clone();
         let options = analyze_plan_options(distributed_metrics.as_deref())?;
         future_into_py(self_.py(), async move {
-            inner
-                .analyze_plan_with_options(options)
-                .await
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            map_plan_error(inner.analyze_plan_with_options(options).await)
         })
     }
 
@@ -1056,10 +1076,7 @@ impl TakeQuery {
     pub fn explain_plan(self_: PyRef<'_, Self>, verbose: bool) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
         future_into_py(self_.py(), async move {
-            inner
-                .explain_plan(verbose)
-                .await
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            map_plan_error(inner.explain_plan(verbose).await)
         })
     }
 
@@ -1071,10 +1088,7 @@ impl TakeQuery {
         let inner = self_.inner.clone();
         let options = analyze_plan_options(distributed_metrics.as_deref())?;
         future_into_py(self_.py(), async move {
-            inner
-                .analyze_plan_with_options(options)
-                .await
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            map_plan_error(inner.analyze_plan_with_options(options).await)
         })
     }
 
@@ -1147,8 +1161,11 @@ impl FTSQuery {
         self.inner = self.inner.clone().paginate(page_size);
     }
 
-    pub fn page_token(&mut self, token: String) {
-        self.inner = self.inner.clone().page_token(token);
+    pub fn page_token(&mut self, token: Option<String>) {
+        match token {
+            Some(token) => self.inner = self.inner.clone().page_token(token),
+            None => self.inner.mut_query().clear_page_token(),
+        }
     }
 
     pub fn max_results(&mut self, max_results: usize) {
@@ -1310,10 +1327,7 @@ impl FTSQuery {
             .clone()
             .full_text_search(self_.fts_query_for_execution());
         future_into_py(self_.py(), async move {
-            inner
-                .explain_plan(verbose)
-                .await
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            map_plan_error(inner.explain_plan(verbose).await)
         })
     }
 
@@ -1328,10 +1342,7 @@ impl FTSQuery {
             .full_text_search(self_.fts_query_for_execution());
         let options = analyze_plan_options(distributed_metrics.as_deref())?;
         future_into_py(self_.py(), async move {
-            inner
-                .analyze_plan_with_options(options)
-                .await
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            map_plan_error(inner.analyze_plan_with_options(options).await)
         })
     }
 
@@ -1420,8 +1431,11 @@ impl VectorQuery {
         self.inner = self.inner.clone().paginate(page_size);
     }
 
-    pub fn page_token(&mut self, token: String) {
-        self.inner = self.inner.clone().page_token(token);
+    pub fn page_token(&mut self, token: Option<String>) {
+        match token {
+            Some(token) => self.inner = self.inner.clone().page_token(token),
+            None => self.inner.mut_query().clear_page_token(),
+        }
     }
 
     pub fn max_results(&mut self, max_results: usize) {
@@ -1583,10 +1597,7 @@ impl VectorQuery {
     pub fn explain_plan(self_: PyRef<'_, Self>, verbose: bool) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
         future_into_py(self_.py(), async move {
-            inner
-                .explain_plan(verbose)
-                .await
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            map_plan_error(inner.explain_plan(verbose).await)
         })
     }
 
@@ -1598,10 +1609,7 @@ impl VectorQuery {
         let inner = self_.inner.clone();
         let options = analyze_plan_options(distributed_metrics.as_deref())?;
         future_into_py(self_.py(), async move {
-            inner
-                .analyze_plan_with_options(options)
-                .await
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            map_plan_error(inner.analyze_plan_with_options(options).await)
         })
     }
 
@@ -1680,7 +1688,7 @@ impl HybridQuery {
         self.inner_fts.paginate(page_size);
     }
 
-    pub fn page_token(&mut self, token: String) {
+    pub fn page_token(&mut self, token: Option<String>) {
         self.inner_vec.page_token(token.clone());
         self.inner_fts.page_token(token);
     }

@@ -14,7 +14,7 @@ use lancedb::query::{
     ColumnOrdering, ExecutableQuery, MetadataAccessError, MetadataRequest, PaginationError,
     QueryBase, QueryExecutionOptions, QueryPage, Select, TrackTotalHits,
 };
-use lancedb::table::OptimizeAction;
+use lancedb::table::{OptimizeAction, RTEWriteSpec};
 use lancedb::{Error, Result, connect};
 use tempfile::tempdir;
 
@@ -458,5 +458,168 @@ async fn test_snapshot_pin_query_mismatch_drop_recreate_and_gc_expired() {
             Some(PaginationError::SnapshotMismatch { .. })
         ),
         "expected SnapshotMismatch after drop+recreate at same version, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_rte_historical_snapshot_resume_and_honest_rejection() {
+    let tmp = tempdir().unwrap();
+    let db = connect(tmp.path().to_str().unwrap())
+        .execute()
+        .await
+        .unwrap();
+    let table = db
+        .create_table("rte_items", make_batch(&[1, 2, 3], &["a", "b", "c"]))
+        .execute()
+        .await
+        .unwrap();
+
+    // Page 1 on pre-RTE v1.
+    let page1 = table.query().paginate(2).execute_page().await.unwrap();
+    assert_eq!(collect_ids(&page1.batches), vec![1, 2]);
+    let tok1 = page1.next_page_token.clone().unwrap();
+
+    // Enable RTE in a newer version (creates a new version with mem_wal_index_details).
+    table
+        .set_unenforced_primary_key(vec!["id".to_string()])
+        .await
+        .unwrap();
+    table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+
+    // Page 2 resumes against the historical pre-RTE v1 snapshot and MUST succeed.
+    let page2 = table
+        .query()
+        .paginate(2)
+        .page_token(tok1)
+        .execute_page()
+        .await
+        .unwrap();
+    assert_eq!(collect_ids(&page2.batches), vec![3]);
+    assert!(!page2.has_more());
+
+    // Starting pagination on the RTE-enabled v2 snapshot fails closed with an
+    // honest PaginationError::Unsupported message (both default and use_rte(false)).
+    for query in [
+        table.query().paginate(2),
+        table.query().use_rte(false).paginate(2),
+    ] {
+        let err = query.execute_page().await.unwrap_err();
+        assert!(
+            matches!(
+                err.pagination_error(),
+                Some(PaginationError::Unsupported { .. })
+            ),
+            "expected PaginationError::Unsupported on RTE snapshot, got {err:?}"
+        );
+        assert!(
+            !err.to_string().contains("use_rte(false)"),
+            "error must not falsely suggest use_rte(false): {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_take_query_plan_inspection_and_timeout_guards() {
+    let tmp = tempdir().unwrap();
+    let db = connect(tmp.path().to_str().unwrap())
+        .execute()
+        .await
+        .unwrap();
+    let table = db
+        .create_table("items", make_batch(&[1, 2, 3, 4], &["a", "b", "c", "d"]))
+        .execute()
+        .await
+        .unwrap();
+
+    // TakeQuery must reject pagination across execute, execute_with_metadata,
+    // execute_page, create_plan, explain_plan, and analyze_plan.
+    let err = table
+        .take_offsets(vec![0, 1])
+        .paginate(1)
+        .execute()
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(err, Error::InvalidInput { .. }));
+
+    let err = table
+        .take_offsets(vec![0, 1])
+        .paginate(1)
+        .execute_with_metadata(QueryExecutionOptions::default(), MetadataRequest::new())
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(
+        err.pagination_error(),
+        Some(PaginationError::Unsupported { .. })
+    ));
+
+    let err = table
+        .take_offsets(vec![0, 1])
+        .paginate(1)
+        .execute_page()
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err.pagination_error(),
+        Some(PaginationError::Unsupported { .. })
+    ));
+
+    let err = table
+        .take_offsets(vec![0, 1])
+        .paginate(1)
+        .create_plan(QueryExecutionOptions::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err.pagination_error(),
+        Some(PaginationError::Unsupported { .. })
+    ));
+
+    // Plain Query plan inspection rejects pagination instead of running an
+    // unpaginated full-table scan, while output_schema() still succeeds.
+    let schema = table.query().paginate(1).output_schema().await.unwrap();
+    assert_eq!(schema.fields().len(), 2);
+
+    let err = table
+        .query()
+        .paginate(1)
+        .create_plan(QueryExecutionOptions::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err.pagination_error(),
+        Some(PaginationError::Unsupported { .. })
+    ));
+
+    let err = table
+        .query()
+        .paginate(1)
+        .explain_plan(false)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err.pagination_error(),
+        Some(PaginationError::Unsupported { .. })
+    ));
+
+    let err = table.query().paginate(1).analyze_plan().await.unwrap_err();
+    assert!(matches!(
+        err.pagination_error(),
+        Some(PaginationError::Unsupported { .. })
+    ));
+
+    // Zero timeout must fail with Error::Timeout before producing a page/token.
+    let mut timeout_opts = QueryExecutionOptions::default();
+    timeout_opts.timeout = Some(std::time::Duration::ZERO);
+    let err = table
+        .query()
+        .paginate(2)
+        .execute_page_with_options(timeout_opts)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Timeout { .. }),
+        "expected Error::Timeout for zero timeout, got {err:?}"
     );
 }

@@ -4111,6 +4111,12 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         query: &AnyQuery,
         options: QueryExecutionOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        if query.base().pagination.is_some() {
+            let _ = crate::query::validate_pagination_request(query)?;
+            return Err(Error::pagination_unsupported(
+                "create_plan(), explain_plan(), and analyze_plan() do not support cursor-paginated queries; use execute_page() or execute_with_metadata()",
+            ));
+        }
         if let AnyQuery::Query(request) = query
             && request.has_take()
         {
@@ -4239,6 +4245,12 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
     }
 
     async fn explain_plan(&self, query: &AnyQuery, verbose: bool) -> Result<String> {
+        if query.base().pagination.is_some() {
+            let _ = crate::query::validate_pagination_request(query)?;
+            return Err(Error::pagination_unsupported(
+                "create_plan(), explain_plan(), and analyze_plan() do not support cursor-paginated queries; use execute_page() or execute_with_metadata()",
+            ));
+        }
         if let AnyQuery::Query(request) = query
             && request.has_take()
         {
@@ -4298,6 +4310,12 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         query: &AnyQuery,
         options: QueryExecutionOptions,
     ) -> Result<String> {
+        if query.base().pagination.is_some() {
+            let _ = crate::query::validate_pagination_request(query)?;
+            return Err(Error::pagination_unsupported(
+                "create_plan(), explain_plan(), and analyze_plan() do not support cursor-paginated queries; use execute_page() or execute_with_metadata()",
+            ));
+        }
         let prepared_query = if let AnyQuery::Query(request) = query
             && request.has_take()
         {

@@ -2153,6 +2153,9 @@ class Query(pydantic.BaseModel):
             query.order_by = [ColumnOrdering(**o) for o in req.order_by]
         query.ordered = None if req.ordered_results else False
         query.scan_in_order = req.scan_in_order
+        query.page_size = req.page_size
+        query.page_token = req.page_token
+        query.max_results = req.max_results
         if req.full_text_search is not None:
             query.full_text_query = FullTextSearchQuery(
                 columns=None,
@@ -4461,6 +4464,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         for batch sizing, query timeouts, and blob modes.
         """
         batch_size = _normalize_ranked_batch_size(batch_size)
+        self._reject_paginated_terminal()
         builder, sources, schema = self._prepare_ranked_batch_execution(blob_mode)
         builder._table._ensure_no_legacy_fts_index()
         builder._ensure_fragment_constraints_supported("to_batches()")
@@ -5076,6 +5080,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         for batch sizing, query timeouts, and blob modes.
         """
         batch_size = _normalize_ranked_batch_size(batch_size)
+        self._reject_paginated_terminal()
         builder, sources, schema = self._prepare_ranked_batch_execution(blob_mode)
         results = builder._rank_hybrid(timeout=timeout, schema=schema)
         if builder._pk_fusion is not None:
@@ -5477,6 +5482,10 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         -------
         plan : str
         """  # noqa: E501
+        if self._has_pagination():
+            raise PaginationUnsupportedError(
+                "explain_plan() does not support cursor pagination"
+            )
         self._create_query_builders()
 
         reranker_label = str(self._reranker) if self._reranker else "No reranker"
@@ -5506,6 +5515,10 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         -------
         plan : str
         """
+        if self._has_pagination():
+            raise PaginationUnsupportedError(
+                "analyze_plan() does not support cursor pagination"
+            )
         self._create_query_builders()
 
         results = ["Vector Search Plan:"]
@@ -5715,6 +5728,11 @@ class AsyncQueryBase(object):
         query._fragment_ids = self._fragment_ids
         query._with_row_id = self._with_row_id
         query._with_row_address = self._with_row_address
+        query._page_size = self._page_size
+        query._page_token = self._page_token
+        query._max_results = self._max_results
+        query._explicit_limit = self._explicit_limit
+        query._explicit_offset = self._explicit_offset
         return query
 
     def _blob_auto_row_id_enabled(self) -> bool:
@@ -5999,6 +6017,7 @@ class AsyncQueryBase(object):
         Use ``async for batch in await query.to_batches(blob_mode="bytes")``
         to stream blob payloads and convert each batch with ``batch.to_pandas()``.
         """
+        self._reject_paginated_terminal()
         blob_sources, schema, _ = await self._prepare_blob_execution(blob_mode)
         return await self._to_batches_prepared(
             max_batch_length=max_batch_length,
@@ -6314,6 +6333,7 @@ class AsyncQueryBase(object):
             Enterprise queries fetch bytes at the version reported by the query
             response. Namespace query pushdown refuses ``"bytes"``.
         """
+        self._reject_paginated_terminal()
         return await self._to_arrow_prepared(timeout=timeout, blob_mode=blob_mode)
 
     async def to_list(
@@ -6786,8 +6806,7 @@ class AsyncStandardQuery(AsyncQueryBase):
         if token is not None and not isinstance(token, str):
             raise TypeError("page_token must be a str or None")
         self._page_token = token
-        if token is not None:
-            self._inner.page_token(token)
+        self._inner.page_token(token)
         return self
 
     def max_results(self, max_results: int) -> Self:
@@ -8175,6 +8194,10 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         plan : str
         """  # noqa: E501
 
+        if self._has_pagination():
+            raise PaginationUnsupportedError(
+                "explain_plan() does not support cursor pagination"
+            )
         fts_query, vec_query, _, _ = await self._create_child_queries()
         vector_plan = await vec_query.explain_plan(verbose)
         fts_plan = await fts_query.explain_plan(verbose)
@@ -8204,9 +8227,17 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         -------
         plan : str
         """
+        if self._has_pagination():
+            raise PaginationUnsupportedError(
+                "analyze_plan() does not support cursor pagination"
+            )
         # Plan analysis executes both legs, so an explicit zero limit has
         # to be rejected before either of them runs.
         self._reject_explicit_zero_limit()
+        if self._has_pagination():
+            raise PaginationUnsupportedError(
+                "explain_plan() does not support cursor pagination"
+            )
         fts_query, vec_query, _, _ = await self._create_child_queries()
 
         results = ["Vector Search Query:"]
