@@ -61,6 +61,8 @@ mod metadata;
 #[doc(hidden)]
 pub mod metadata_reader;
 mod pagination;
+#[cfg(test)]
+mod pagination_tests;
 pub use lance::dataset::scanner::{
     HitRelation, MetadataRequest, QueryMetadata, TotalHits, TrackTotalHits,
 };

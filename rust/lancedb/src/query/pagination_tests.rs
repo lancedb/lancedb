@@ -3,19 +3,19 @@
 
 use std::sync::Arc;
 
+use crate::arrow::SendableRecordBatchStream;
+use crate::query::{
+    ColumnOrdering, ExecutableQuery, MetadataAccessError, MetadataRequest, PaginationError,
+    QueryBase, QueryExecutionOptions, QueryPage, Select, TrackTotalHits,
+};
+use crate::table::{OptimizeAction, RTEWriteSpec};
+use crate::{Error, Result, connect};
 use arrow_array::{Int32Array, RecordBatch, StringArray, cast::AsArray, types::Int32Type};
 use arrow_schema::{DataType, Field, Schema};
 use chrono::Duration;
 use datafusion_physical_plan::ExecutionPlan;
 use futures::{StreamExt, TryStreamExt};
 use lance_index::scalar::FullTextSearchQuery;
-use lancedb::arrow::SendableRecordBatchStream;
-use lancedb::query::{
-    ColumnOrdering, ExecutableQuery, MetadataAccessError, MetadataRequest, PaginationError,
-    QueryBase, QueryExecutionOptions, QueryPage, Select, TrackTotalHits,
-};
-use lancedb::table::{OptimizeAction, RTEWriteSpec};
-use lancedb::{Error, Result, connect};
 use tempfile::tempdir;
 
 fn make_batch(ids: &[i32], labels: &[&str]) -> RecordBatch {
@@ -626,8 +626,10 @@ async fn test_take_query_plan_inspection_and_timeout_guards() {
     ));
 
     // Zero timeout must fail with Error::Timeout before producing a page/token.
-    let mut timeout_opts = QueryExecutionOptions::default();
-    timeout_opts.timeout = Some(std::time::Duration::ZERO);
+    let timeout_opts = QueryExecutionOptions {
+        timeout: Some(std::time::Duration::ZERO),
+        ..Default::default()
+    };
     let err = table
         .query()
         .paginate(2)
@@ -640,7 +642,7 @@ async fn test_take_query_plan_inspection_and_timeout_guards() {
     );
 
     // Direct BaseTable::query() must also reject paginated requests.
-    let paginated_req = lancedb::table::AnyQuery::Query(table.query().paginate(1).into_request());
+    let paginated_req = crate::table::AnyQuery::Query(table.query().paginate(1).into_request());
     let err = table
         .base_table()
         .query(&paginated_req, QueryExecutionOptions::default())
