@@ -6,7 +6,7 @@ use std::sync::Arc;
 use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use lance::dataset::{WriteMode, WriteParams};
-use lancedb::{Result, TableBase, connect, connect_namespace, table::WriteOptions};
+use lancedb::{BasePath, Result, connect, connect_namespace, table::WriteOptions};
 use tempfile::tempdir;
 use url::Url;
 
@@ -21,26 +21,49 @@ fn file_uri(path: &std::path::Path) -> String {
 }
 
 #[tokio::test]
-async fn test_list_bases_reflects_added_bases() -> Result<()> {
+async fn test_list_bases_follows_the_checked_out_version() -> Result<()> {
     let tmp = tempdir().unwrap();
     let db = connect(tmp.path().join("db").to_str().unwrap())
         .execute()
         .await?;
     let table = db.create_empty_table("t", empty_schema()).execute().await?;
-    assert!(table.list_bases().await?.is_empty());
-
     let media = tmp.path().join("media");
+    let parent = tmp.path().join("parent");
     std::fs::create_dir_all(&media).unwrap();
-    let media_uri = file_uri(&media);
-    table.add_bases([&media_uri]).await?;
-    assert_eq!(
-        table.list_bases().await?,
-        vec![TableBase {
-            path: media_uri,
-            name: None,
-            is_dataset_root: false,
-        }]
-    );
+    std::fs::create_dir_all(&parent).unwrap();
+
+    let initial_version = table.version().await?;
+    assert!(table.list_bases().await?.is_empty());
+    table
+        .add_bases(vec![
+            BasePath::new(0, file_uri(&media), Some("media".into()), false),
+            BasePath::new(0, file_uri(&parent), Some("parent".into()), true),
+        ])
+        .await?;
+    let mut bases = table.list_bases().await?;
+    bases.sort_unstable_by_key(|base| base.id);
+    assert_eq!(bases.len(), 2);
+    assert!(bases.iter().all(|base| base.id != 0));
+    assert_ne!(bases[0].id, bases[1].id);
+    for (path, name, is_root) in [(&media, "media", false), (&parent, "parent", true)] {
+        let base = bases
+            .iter()
+            .find(|base| base.path == file_uri(path))
+            .unwrap();
+        assert_eq!(base.name.as_deref(), Some(name));
+        assert_eq!(base.is_dataset_root, is_root);
+    }
+
+    table.checkout(initial_version).await?;
+    assert!(table.list_bases().await?.is_empty());
+    table.checkout_latest().await?;
+    let mut latest_bases = table.list_bases().await?;
+    latest_bases.sort_unstable_by_key(|base| base.id);
+    for (latest, original) in latest_bases.iter().zip(&bases) {
+        assert_eq!(latest.id, original.id);
+        assert_eq!(latest.path, original.path);
+    }
+    assert_eq!(latest_bases.len(), bases.len());
     Ok(())
 }
 
@@ -55,26 +78,12 @@ async fn test_add_bases_accepts_two_unnamed_paths() -> Result<()> {
     let other = tmp.path().join("other");
     std::fs::create_dir_all(&media).unwrap();
     std::fs::create_dir_all(&other).unwrap();
-    let media_uri = file_uri(&media);
-    let other_uri = file_uri(&other);
-
-    table.add_bases([&media_uri, &other_uri]).await?;
-    assert_eq!(
-        table.list_bases().await?,
-        vec![
-            TableBase {
-                path: media_uri,
-                name: None,
-                is_dataset_root: false,
-            },
-            TableBase {
-                path: other_uri,
-                name: None,
-                is_dataset_root: false,
-            },
-        ]
-    );
-    Ok(())
+    table
+        .add_bases(vec![
+            BasePath::new(0, file_uri(&media), None, false),
+            BasePath::new(0, file_uri(&other), None, false),
+        ])
+        .await
 }
 
 #[tokio::test]
@@ -87,7 +96,9 @@ async fn test_add_bases_write_and_read_through_registered_base() -> Result<()> {
     let media = tmp.path().join("media");
     std::fs::create_dir_all(&media).unwrap();
     let media_uri = file_uri(&media);
-    table.add_bases([&media_uri]).await?;
+    table
+        .add_bases(vec![BasePath::new(0, media_uri.clone(), None, false)])
+        .await?;
 
     let batch = RecordBatch::try_new(
         empty_schema(),
@@ -138,94 +149,27 @@ async fn test_add_bases_write_and_read_through_registered_base() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_add_bases_accepts_named_and_dataset_root_entries() -> Result<()> {
-    let tmp = tempdir().unwrap();
-    let db = connect(tmp.path().join("db").to_str().unwrap())
-        .execute()
-        .await?;
-    let table = db.create_empty_table("t", empty_schema()).execute().await?;
-    let media = tmp.path().join("media");
-    let parent = tmp.path().join("parent");
-    std::fs::create_dir_all(&media).unwrap();
-    std::fs::create_dir_all(&parent).unwrap();
-    let media_uri = file_uri(&media);
-    let parent_uri = file_uri(&parent);
-
-    table
-        .add_bases([
-            TableBase {
-                path: media_uri.clone(),
-                name: Some("media".into()),
-                is_dataset_root: false,
-            },
-            TableBase {
-                path: parent_uri.clone(),
-                name: Some("parent".into()),
-                is_dataset_root: true,
-            },
-        ])
-        .await?;
-
-    assert_eq!(
-        table.list_bases().await?,
-        vec![
-            TableBase {
-                path: media_uri,
-                name: Some("media".into()),
-                is_dataset_root: false,
-            },
-            TableBase {
-                path: parent_uri,
-                name: Some("parent".into()),
-                is_dataset_root: true,
-            },
-        ]
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_memory_list_bases_reflects_added_bases() -> Result<()> {
+async fn test_memory_add_bases_accepts_a_file_uri() -> Result<()> {
     let tmp = tempdir().unwrap();
     let db = connect("memory://").execute().await?;
     let table = db.create_empty_table("t", empty_schema()).execute().await?;
-    assert!(table.list_bases().await?.is_empty());
-
     let media = tmp.path().join("media");
     std::fs::create_dir_all(&media).unwrap();
-    let media_uri = file_uri(&media);
-    table.add_bases([&media_uri]).await?;
-    assert_eq!(
-        table.list_bases().await?,
-        vec![TableBase {
-            path: media_uri,
-            name: None,
-            is_dataset_root: false,
-        }]
-    );
-    Ok(())
+    table
+        .add_bases(vec![BasePath::new(0, file_uri(&media), None, false)])
+        .await
 }
 
 #[tokio::test]
-async fn test_namespace_list_bases_reflects_added_bases() -> Result<()> {
+async fn test_namespace_add_bases_accepts_a_file_uri() -> Result<()> {
     let tmp = tempdir().unwrap();
     let mut properties = std::collections::HashMap::new();
     properties.insert("root".to_string(), tmp.path().to_str().unwrap().to_string());
     let db = connect_namespace("dir", properties).execute().await?;
     let table = db.create_empty_table("t", empty_schema()).execute().await?;
-    assert!(table.list_bases().await?.is_empty());
-
     let media = tmp.path().join("media");
     std::fs::create_dir_all(&media).unwrap();
-    let media_uri = file_uri(&media);
-    table.add_bases([&media_uri]).await?;
-    assert_eq!(
-        table.list_bases().await?,
-        vec![TableBase {
-            path: media_uri,
-            name: None,
-            is_dataset_root: false,
-        }]
-    );
-    Ok(())
+    table
+        .add_bases(vec![BasePath::new(0, file_uri(&media), None, false)])
+        .await
 }

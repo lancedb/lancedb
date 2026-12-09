@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
-from typing import List, Union
+from typing import List, Optional, Tuple, Union
 
 import numpy as np
 
@@ -19,6 +19,12 @@ class SentenceTransformerEmbeddings(TextEmbeddingFunction):
 
     https://huggingface.co/sentence-transformers
 
+    Search queries are embedded with the model's ``query`` prompt and rows with
+    its ``document``, ``passage`` or ``corpus`` prompt when the model defines
+    them, through ``encode_query`` and ``encode_document`` (sentence-transformers
+    5.0 and later). Older sentence-transformers versions embed both with
+    ``encode`` and no prompt.
+
     Parameters
     ----------
     name : str, default "all-MiniLM-L6-v2"
@@ -27,18 +33,31 @@ class SentenceTransformerEmbeddings(TextEmbeddingFunction):
         The device to use for the model
     normalize : bool, default True
         Whether to normalize the embeddings
-    trust_remote_code : bool, default True
-        Whether to trust the remote code
+    trust_remote_code : bool, default False
+        Whether to run code from the model's repository. Only enable this for
+        repositories you trust. When restored from table metadata, this is only
+        enabled for models allowed with
+        [allow_remote_code][lancedb.embeddings.EmbeddingFunctionRegistry.allow_remote_code].
+    revision : Optional[str], default None
+        The model revision to load, such as a commit hash.
     """
 
     name: str = "all-MiniLM-L6-v2"
     device: str = "cpu"
     normalize: bool = True
-    trust_remote_code: bool = True
+    trust_remote_code: bool = False
+    revision: Optional[str] = None
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self._ndims = None
+
+    def remote_code_model(self) -> Optional[Tuple[str, Optional[str]]]:
+        return (self.name, self.revision)
+
+    @classmethod
+    def _legacy_trust_remote_code_default(cls) -> bool:
+        return True
 
     @property
     def embedding_model(self):
@@ -65,7 +84,22 @@ class SentenceTransformerEmbeddings(TextEmbeddingFunction):
         texts: list[str] or np.ndarray (of str)
             The texts to embed
         """
-        return self.embedding_model.encode(
+        return self._encode(texts, query=False)
+
+    def compute_query_embeddings(self, query: str, *args, **kwargs) -> List[np.array]:
+        return self._encode(self.sanitize_input(query), query=True)
+
+    def _encode(
+        self, texts: Union[List[str], np.ndarray], query: bool
+    ) -> List[np.array]:
+        model = self.embedding_model
+        # sentence-transformers 5 adds the model's own query or document prompt,
+        # such as the query instruction of Qwen3-Embedding, in encode_query and
+        # encode_document. Older versions only have encode.
+        encode = getattr(
+            model, "encode_query" if query else "encode_document", model.encode
+        )
+        return encode(
             list(texts),
             convert_to_numpy=True,
             normalize_embeddings=self.normalize,
@@ -84,5 +118,8 @@ class SentenceTransformerEmbeddings(TextEmbeddingFunction):
             "sentence_transformers", "sentence-transformers"
         )
         return sentence_transformers.SentenceTransformer(
-            self.name, device=self.device, trust_remote_code=self.trust_remote_code
+            self.name,
+            device=self.device,
+            trust_remote_code=self.trust_remote_code,
+            revision=self.revision,
         )

@@ -33,6 +33,26 @@ rerankHybrid(
 
 ***
 
+### rerankVector()
+
+```ts
+rerankVector(query, results): Promise<RecordBatch<any>>
+```
+
+Score vector search results by their one-based rank.
+
+#### Parameters
+
+* **query**: `string`
+
+* **results**: `RecordBatch`&lt;`any`&gt;
+
+#### Returns
+
+`Promise`&lt;`RecordBatch`&lt;`any`&gt;&gt;
+
+***
+
 ### create()
 
 ```ts

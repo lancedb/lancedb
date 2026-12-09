@@ -1,0 +1,59 @@
+---
+title: OpenAI
+sidebarTitle: OpenAI
+---
+
+import { PyEmbeddingOpenaiBasic } from '/snippets/integrations.mdx';
+
+LanceDB registers the OpenAI embeddings function in the registry by default, as `openai`. Below are the parameters that you can customize when creating the instances:
+
+| Parameter | Type | Default Value | Description |
+|---|---|---|---|
+| `name` | `str` | `"text-embedding-ada-002"` | The name of the model. |
+| `dim` | `int` |  Model default   | Requested output dimensions for models that support shortening embeddings. Required for model names other than the OpenAI ones listed by `model_names()` (for example a model served behind an OpenAI-compatible `base_url`), where it is the model's embedding dimension. Use `func.ndims()` when defining the vector field. |
+| `batch_size` | `int` | `256` | Texts sent in one request when you add data. The API accepts at most 2048; use a lower value for a deployment with a smaller limit. If the API rejects a request, LanceDB splits it in half until it finds the rejected text. That text gets no embedding, and `on_bad_vectors` decides what happens to its row: the default `"error"` raises, and `"null"` stores a null vector. |
+| `max_concurrency` | `int` | `1` | Requests in flight at once when you add data. Raise it to ingest faster if your rate limits allow it. |
+| `base_url` | `str` | SDK default | Custom API base for OpenAI-compatible services, Azure gateways, and deployment-scoped Azure URLs. |
+| `use_azure` | `bool` | `False` | Use the Azure OpenAI client. |
+| `azure_endpoint` | `str` | `AZURE_OPENAI_ENDPOINT` | Azure resource root when `use_azure=True`. Set either `azure_endpoint` or `base_url`. |
+| `api_version` | `str` | `OPENAI_API_VERSION` | Azure OpenAI API version when `use_azure=True`. |
+
+Set your OpenAI API key before running the example:
+
+<CodeGroup>
+```bash Bash icon="terminal"
+export OPENAI_API_KEY="your-api-key"
+```
+</CodeGroup>
+
+<CodeGroup>
+  <CodeBlock filename="Python" language="Python" icon="python">
+    {PyEmbeddingOpenaiBasic}
+  </CodeBlock>
+</CodeGroup>
+
+## Azure OpenAI
+
+Set `AZURE_OPENAI_API_KEY` in your environment. Pass the resource URL as
+`azure_endpoint`, with or without a trailing slash, and set `name` to the Azure
+deployment name. If the deployment name differs from the names in `model_names()`,
+set `dim` to the embedding width for a model that supports the `dimensions`
+parameter.
+
+<CodeGroup>
+```python Python icon="python"
+from lancedb.embeddings import get_registry
+
+embedding_function = get_registry().get("openai").create(
+    use_azure=True,
+    azure_endpoint="https://my-resource.openai.azure.com",
+    name="text-embedding-3-small",
+    api_version="2024-10-21",
+)
+```
+</CodeGroup>
+
+Use `base_url` for an Azure gateway or a deployment-scoped API base. With a
+deployment-scoped URL, its path selects the deployment. When reopening a
+table in a new process, [approve the saved endpoint](/embedding#trusting-remote-code-and-custom-endpoints)
+before computing embeddings.

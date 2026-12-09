@@ -12,6 +12,7 @@ use std::sync::Arc;
 use crate::arrow::{
     SendableRecordBatchStream, SendableRecordBatchStreamExt, SimpleRecordBatchStream,
 };
+use crate::data::list_cast::cast_with_aligned_lists;
 use crate::embeddings::{
     EmbeddingDefinition, EmbeddingFunction, EmbeddingRegistry, compute_embeddings_for_batch,
     compute_output_schema,
@@ -126,6 +127,166 @@ impl Scannable for Vec<RecordBatch> {
     }
 }
 
+/// Byte budget for the blocking-reader bridge.
+///
+/// Bounds the producer plus the channel queue by bytes, not just by batch
+/// count: two very large batches would otherwise pin an unbounded amount of
+/// memory. The budget is released when the consumer receives a batch, so one
+/// batch may be in flight downstream on top of this limit.
+const READER_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+
+struct ByteBudget {
+    limit: usize,
+    used: std::sync::Mutex<usize>,
+    available: std::sync::Condvar,
+}
+
+impl ByteBudget {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            limit: limit.max(1),
+            used: std::sync::Mutex::new(0),
+            available: std::sync::Condvar::new(),
+        })
+    }
+
+    fn acquire(self: &Arc<Self>, bytes: usize) -> ByteBudgetGuard {
+        let oversized = bytes >= self.limit;
+        let charge = if oversized { self.limit } else { bytes.max(1) };
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        if oversized {
+            // A batch larger than the whole budget cannot be admitted alongside
+            // anything else: wait for the bridge to drain, then let it through
+            // alone instead of deadlocking on an impossible permit.
+            while *used > 0 {
+                used = self.available.wait(used).unwrap_or_else(|e| e.into_inner());
+            }
+            *used = self.limit;
+        } else {
+            while *used + charge > self.limit {
+                used = self.available.wait(used).unwrap_or_else(|e| e.into_inner());
+            }
+            *used += charge;
+        }
+        ByteBudgetGuard {
+            budget: self.clone(),
+            charge,
+        }
+    }
+}
+
+struct ByteBudgetGuard {
+    budget: Arc<ByteBudget>,
+    charge: usize,
+}
+
+impl Drop for ByteBudgetGuard {
+    fn drop(&mut self) {
+        let mut used = self.budget.used.lock().unwrap_or_else(|e| e.into_inner());
+        *used = used.saturating_sub(self.charge);
+        drop(used);
+        self.budget.available.notify_all();
+    }
+}
+
+pub struct RecordBatchReaderScannable {
+    reader: Option<Box<dyn RecordBatchReader + Send>>,
+    schema: SchemaRef,
+}
+
+impl RecordBatchReaderScannable {
+    pub fn new(reader: Box<dyn RecordBatchReader + Send>) -> Self {
+        let schema = RecordBatchReader::schema(reader.as_ref());
+        Self {
+            reader: Some(reader),
+            schema,
+        }
+    }
+}
+
+impl Scannable for RecordBatchReaderScannable {
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+
+    fn scan_as_stream(&mut self) -> SendableRecordBatchStream {
+        let schema = self.schema.clone();
+        let Some(reader) = self.reader.take() else {
+            return Box::pin(SimpleRecordBatchStream {
+                schema,
+                stream: once(async {
+                    Err(Error::InvalidInput {
+                        message: "Reader has already been consumed".to_string(),
+                    })
+                }),
+            });
+        };
+
+        // Bridge the blocking RecordBatchReader to an async stream via a channel.
+        let (tx, rx) =
+            tokio::sync::mpsc::channel::<(crate::Result<RecordBatch>, Option<ByteBudgetGuard>)>(2);
+        let budget = ByteBudget::new(READER_BUFFER_BYTES);
+        let handle = tokio::task::spawn_blocking(move || {
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for batch in reader {
+                    match batch {
+                        Ok(batch) => {
+                            // Hold a byte permit until this batch leaves the
+                            // bridge, so the producer cannot run ahead.
+                            let permit = budget.acquire(batch.get_array_memory_size());
+                            if tx.blocking_send((Ok(batch), Some(permit))).is_err() {
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            if tx.blocking_send((Err(err.into()), None)).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }))
+            .is_err();
+            if panicked {
+                // A panic in the reader must not become a clean EOF: the write
+                // path would otherwise commit a silently truncated input.
+                let _ = tx.blocking_send((
+                    Err(Error::Runtime {
+                        message: "RecordBatchReader panicked while producing a batch".to_string(),
+                    }),
+                    None,
+                ));
+            }
+        });
+        let stream =
+            futures::stream::unfold((rx, Some(handle)), |(mut rx, mut handle)| async move {
+                if let Some((item, permit)) = rx.recv().await {
+                    // Release the budget once the batch leaves the bridge.
+                    drop(permit);
+                    return Some((item, (rx, handle)));
+                }
+                match handle.take() {
+                    Some(handle) => match handle.await {
+                        Ok(()) => None,
+                        Err(join_error) => Some((
+                            Err(Error::Runtime {
+                                message: format!(
+                                    "RecordBatchReader blocking task failed: {join_error}"
+                                ),
+                            }),
+                            (rx, None),
+                        )),
+                    },
+                    None => None,
+                }
+            })
+            .fuse();
+        Box::pin(SimpleRecordBatchStream { schema, stream })
+    }
+}
+
+// Preserve the existing trait implementation for callers that explicitly use
+// `Box<dyn RecordBatchReader + Send>` with APIs other than merge_insert.
 impl Scannable for Box<dyn RecordBatchReader + Send> {
     fn schema(&self) -> SchemaRef {
         RecordBatchReader::schema(self.as_ref())
@@ -133,34 +294,57 @@ impl Scannable for Box<dyn RecordBatchReader + Send> {
 
     fn scan_as_stream(&mut self) -> SendableRecordBatchStream {
         let schema = Scannable::schema(self);
+        RecordBatchReaderScannable::new(std::mem::replace(
+            self,
+            Box::new(RecordBatchIterator::new(
+                vec![Err(ArrowError::InvalidArgumentError(
+                    "Reader has already been consumed".into(),
+                ))],
+                schema,
+            )),
+        ))
+        .scan_as_stream()
+    }
+}
 
-        // Swap self with a reader that errors on iteration, so a second call
-        // produces a clear error instead of silently returning empty data.
-        let err_reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
-            vec![Err(ArrowError::InvalidArgumentError(
-                "Reader has already been consumed".into(),
-            ))],
-            schema.clone(),
-        ));
-        let reader = std::mem::replace(self, err_reader);
+pub trait IntoScannable {
+    fn into_scannable(self) -> Box<dyn Scannable>;
+}
 
-        // Bridge the blocking RecordBatchReader to an async stream via a channel.
-        let (tx, rx) = tokio::sync::mpsc::channel::<crate::Result<RecordBatch>>(2);
-        tokio::task::spawn_blocking(move || {
-            for batch_result in reader {
-                let result = batch_result.map_err(Into::into);
-                if tx.blocking_send(result).is_err() {
-                    break;
-                }
-            }
-        });
+impl IntoScannable for RecordBatch {
+    fn into_scannable(self) -> Box<dyn Scannable> {
+        Box::new(self)
+    }
+}
 
-        let stream = futures::stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|batch| (batch, rx))
-        })
-        .fuse();
+impl IntoScannable for Vec<RecordBatch> {
+    fn into_scannable(self) -> Box<dyn Scannable> {
+        Box::new(self)
+    }
+}
 
-        Box::pin(SimpleRecordBatchStream { schema, stream })
+impl IntoScannable for SendableRecordBatchStream {
+    fn into_scannable(self) -> Box<dyn Scannable> {
+        Box::new(self)
+    }
+}
+
+impl IntoScannable for Box<dyn Scannable> {
+    fn into_scannable(self) -> Box<dyn Scannable> {
+        self
+    }
+}
+
+impl<R: RecordBatchReader + Send + 'static> IntoScannable for Box<R> {
+    fn into_scannable(self) -> Box<dyn Scannable> {
+        let reader: Box<dyn RecordBatchReader + Send> = self;
+        Box::new(RecordBatchReaderScannable::new(reader))
+    }
+}
+
+impl IntoScannable for Box<dyn RecordBatchReader + Send> {
+    fn into_scannable(self) -> Box<dyn Scannable> {
+        Box::new(RecordBatchReaderScannable::new(self))
     }
 }
 
@@ -195,21 +379,19 @@ impl Scannable for polars::frame::DataFrame {
     }
 
     fn scan_as_stream(&mut self) -> SendableRecordBatchStream {
-        let schema = Scannable::schema(self);
-        let batches: crate::Result<Vec<RecordBatch>> =
-            match crate::arrow::PolarsDataFrameRecordBatchReader::new(self.clone()) {
-                Err(e) => Err(e),
-                Ok(reader) => reader.map(|b| b.map_err(Into::into)).collect(),
-            };
-        match batches {
+        match crate::arrow::PolarsDataFrameRecordBatchReader::new(self.clone()) {
+            Ok(reader) if tokio::runtime::Handle::try_current().is_ok() => {
+                RecordBatchReaderScannable::new(Box::new(reader)).scan_as_stream()
+            }
+            // A DataFrame can also be scanned without a Tokio runtime.
+            Ok(reader) => Box::pin(SimpleRecordBatchStream {
+                schema: RecordBatchReader::schema(&reader),
+                stream: futures::stream::iter(reader.map(|batch| batch.map_err(Into::into))),
+            }),
             Err(e) => Box::pin(SimpleRecordBatchStream {
-                schema,
+                schema: Arc::new(arrow_schema::Schema::empty()),
                 stream: once(async move { Err(e) }),
             }),
-            Ok(batches) => {
-                let stream = futures::stream::iter(batches.into_iter().map(Ok));
-                Box::pin(SimpleRecordBatchStream { schema, stream })
-            }
         }
     }
 
@@ -238,6 +420,7 @@ pub struct WithEmbeddingsScannable {
     inner: Box<dyn Scannable>,
     embeddings: Vec<(EmbeddingDefinition, Arc<dyn EmbeddingFunction>)>,
     output_schema: SchemaRef,
+    max_concurrent_batches: usize,
 }
 
 impl WithEmbeddingsScannable {
@@ -281,6 +464,9 @@ impl WithEmbeddingsScannable {
             inner,
             embeddings,
             output_schema,
+            // Embeddings are computed before the input is split across write
+            // partitions, so this is sized like the partition cap.
+            max_concurrent_batches: lance_core::utils::tokio::get_num_compute_intensive_cpus(),
         })
     }
 }
@@ -295,8 +481,9 @@ impl Scannable for WithEmbeddingsScannable {
         let embeddings = self.embeddings.clone();
         let output_schema = self.output_schema.clone();
         let stream_schema = output_schema.clone();
+        let max_concurrent_batches = self.max_concurrent_batches;
 
-        let mapped_stream = inner_stream.then(move |batch_result| {
+        let mapped_stream = inner_stream.map(move |batch_result| {
             let embeddings = embeddings.clone();
             let output_schema = output_schema.clone();
             async move {
@@ -331,14 +518,15 @@ impl Scannable for WithEmbeddingsScannable {
                         if col.data_type() == target_type {
                             Ok(col.clone())
                         } else {
-                            arrow_cast::cast(col, target_type).map_err(Error::from)
+                            cast_with_aligned_lists(col, target_type).map_err(Error::from)
                         }
                     })
                     .collect::<Result<_>>()?;
                 let result = RecordBatch::try_new(output_schema, columns)?;
                 Ok(result)
             }
-        });
+        })
+        .buffered(max_concurrent_batches);
 
         Box::pin(SimpleRecordBatchStream {
             schema: stream_schema,
@@ -504,7 +692,7 @@ impl Scannable for PeekedScannable {
 /// when known; otherwise `sample_rows` row count is used as a lower bound
 /// estimate.
 ///
-/// Targets roughly 1 million rows or 2 GB per partition, capped at
+/// Targets roughly 1 million rows or 64 MiB per partition, capped at
 /// `max_partitions` (typically the number of available CPU cores).
 pub(crate) fn estimate_write_partitions(
     sample_bytes: usize,
@@ -519,14 +707,14 @@ pub(crate) fn estimate_write_partitions(
     let total_rows = total_rows_hint.unwrap_or(sample_rows);
     let total_bytes = total_rows * bytes_per_row;
     let by_rows = total_rows.div_ceil(1_000_000);
-    let by_bytes = total_bytes.div_ceil(2 * 1024 * 1024 * 1024);
+    let by_bytes = total_bytes.div_ceil(64 * 1024 * 1024);
     by_rows.max(by_bytes).max(1).min(max_partitions)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::record_batch;
+    use arrow_array::{RecordBatchIterator, record_batch};
     use futures::TryStreamExt;
 
     #[tokio::test]
@@ -566,6 +754,16 @@ mod tests {
         assert_eq!(result2[1], batches[1]);
     }
 
+    #[test]
+    fn test_vec_batch_num_rows() {
+        let batches = vec![
+            record_batch!(("id", Int64, [0, 1])).unwrap(),
+            record_batch!(("id", Int64, [2, 3, 4])).unwrap(),
+        ];
+        assert_eq!(batches.num_rows(), Some(5));
+        assert!(batches.rescannable());
+    }
+
     #[tokio::test]
     async fn test_vec_batch_empty_errors() {
         let mut empty: Vec<RecordBatch> = vec![];
@@ -594,6 +792,35 @@ mod tests {
         let result2 = stream2.next().await;
         assert!(result2.is_some());
         assert!(result2.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn test_record_batch_reader_adapter_preserves_schema_and_errors_once() {
+        let batch = record_batch!(("id", Int64, [0, 1])).unwrap();
+        let schema = batch.schema();
+        let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            vec![Ok(batch.clone())],
+            schema.clone(),
+        ));
+        let mut source = RecordBatchReaderScannable::new(reader);
+
+        assert_eq!(source.schema(), schema);
+        assert!(!source.rescannable());
+        assert_eq!(
+            source
+                .scan_as_stream()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap(),
+            vec![batch]
+        );
+
+        let error = source
+            .scan_as_stream()
+            .try_collect::<Vec<_>>()
+            .await
+            .expect_err("second scan must fail");
+        assert!(error.to_string().contains("already been consumed"));
     }
 
     #[tokio::test]
@@ -813,8 +1040,8 @@ mod tests {
 
         #[test]
         fn test_scales_by_byte_size() {
-            // 100k rows at 40KB/row = ~4GB total → ceil(4GB / 2GB) = 2
-            let sample_bytes = 40_000 * 10;
+            // 100k rows at 1KB/row exceeds one 64 MiB partition.
+            let sample_bytes = 1_000 * 10;
             assert_eq!(
                 estimate_write_partitions(sample_bytes, 10, Some(100_000), 8),
                 2
@@ -1125,6 +1352,139 @@ mod tests {
                 "expected InvalidInput about missing 'score' column, got: {err:?}"
             );
         }
+
+        /// Embeds a Utf8 column after waiting until `wait_for` calls are in
+        /// flight (or a deadline passes), recording the peak concurrency seen.
+        /// Calls for the row `"0"` also sleep, so a reordering stream would
+        /// emit that batch last.
+        #[derive(Debug)]
+        struct ConcurrencyProbe {
+            wait_for: usize,
+            in_flight: std::sync::atomic::AtomicUsize,
+            peak: std::sync::atomic::AtomicUsize,
+        }
+
+        impl ConcurrencyProbe {
+            fn new(wait_for: usize) -> Self {
+                Self {
+                    wait_for,
+                    in_flight: Default::default(),
+                    peak: Default::default(),
+                }
+            }
+
+            fn peak(&self) -> usize {
+                self.peak.load(std::sync::atomic::Ordering::SeqCst)
+            }
+        }
+
+        impl EmbeddingFunction for ConcurrencyProbe {
+            fn name(&self) -> &str {
+                "probe"
+            }
+
+            fn source_type(&self) -> Result<std::borrow::Cow<'_, DataType>> {
+                Ok(std::borrow::Cow::Owned(DataType::Utf8))
+            }
+
+            fn dest_type(&self) -> Result<std::borrow::Cow<'_, DataType>> {
+                Ok(std::borrow::Cow::Owned(
+                    MockEmbed::new("probe", 2).dest_type()?.into_owned(),
+                ))
+            }
+
+            fn compute_source_embeddings(&self, source: ArrayRef) -> Result<ArrayRef> {
+                use std::sync::atomic::Ordering::SeqCst;
+                use std::time::{Duration, Instant};
+
+                let now = self.in_flight.fetch_add(1, SeqCst) + 1;
+                self.peak.fetch_max(now, SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while self.in_flight.load(SeqCst) < self.wait_for && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let first = source.as_any().downcast_ref::<StringArray>().unwrap();
+                if first.value(0) == "0" {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                self.in_flight.fetch_sub(1, SeqCst);
+                MockEmbed::new("probe", 2).compute_source_embeddings(source)
+            }
+
+            fn compute_query_embeddings(&self, _input: ArrayRef) -> Result<ArrayRef> {
+                unimplemented!()
+            }
+        }
+
+        fn probe_scannable(
+            probe: Arc<ConcurrencyProbe>,
+            num_batches: usize,
+            max_concurrent_batches: usize,
+        ) -> WithEmbeddingsScannable {
+            let schema = Arc::new(Schema::new(vec![Field::new("text", DataType::Utf8, false)]));
+            let batches: Vec<RecordBatch> = (0..num_batches)
+                .map(|i| {
+                    RecordBatch::try_new(
+                        schema.clone(),
+                        vec![Arc::new(StringArray::from(vec![i.to_string()])) as ArrayRef],
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let embedding_def = EmbeddingDefinition::new("text", "probe", Some("text_vec"));
+            let mut scannable =
+                WithEmbeddingsScannable::try_new(Box::new(batches), vec![(embedding_def, probe)])
+                    .unwrap();
+            scannable.max_concurrent_batches = max_concurrent_batches;
+            scannable
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_with_embeddings_scannable_embeds_batches_concurrently() {
+            let probe = Arc::new(ConcurrencyProbe::new(2));
+            let mut scannable = probe_scannable(probe.clone(), 4, 2);
+
+            let results: Vec<RecordBatch> = scannable.scan_as_stream().try_collect().await.unwrap();
+
+            assert_eq!(results.len(), 4);
+            assert_eq!(probe.peak(), 2);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_with_embeddings_scannable_keeps_batch_order() {
+            let probe = Arc::new(ConcurrencyProbe::new(1));
+            let mut scannable = probe_scannable(probe.clone(), 4, 4);
+
+            let results: Vec<RecordBatch> = scannable.scan_as_stream().try_collect().await.unwrap();
+
+            let texts: Vec<String> = results
+                .iter()
+                .map(|batch| {
+                    let col = batch.column_by_name("text").unwrap();
+                    col.as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap()
+                        .value(0)
+                        .to_string()
+                })
+                .collect();
+            assert_eq!(texts, ["0", "1", "2", "3"]);
+        }
+
+        #[tokio::test]
+        async fn test_record_batch_reader_scannable_empty_reader_fused_after_eof() {
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+            let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+                Vec::<std::result::Result<RecordBatch, ArrowError>>::new(),
+                schema.clone(),
+            ));
+            let mut scannable = RecordBatchReaderScannable::new(reader);
+            assert_eq!(scannable.schema(), schema);
+
+            let mut stream = scannable.scan_as_stream();
+            assert!(stream.next().await.is_none());
+            assert!(stream.next().await.is_none());
+        }
     }
 
     #[cfg(feature = "polars")]
@@ -1180,6 +1540,42 @@ mod tests {
             // Can be scanned again.
             let batches2: Vec<RecordBatch> = df.scan_as_stream().try_collect().await.unwrap();
             assert_eq!(batches2.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
+        }
+
+        #[tokio::test]
+        async fn test_dataframe_streams_chunks_and_can_restart() {
+            use arrow_array::{cast::AsArray, types::Int32Type};
+
+            let chunk = |id: i32| DataFrame::new(vec![Series::new("id", &[id])]).unwrap();
+            let mut df = chunk(0);
+            let chunk_count = 64;
+            for id in 1..chunk_count {
+                df.vstack_mut(&chunk(id)).unwrap();
+            }
+
+            let mut stream = df.scan_as_stream();
+            let first = stream.try_next().await.unwrap().unwrap();
+            assert_eq!(first.column(0).as_primitive::<Int32Type>().values(), &[0]);
+            // Each converted batch holds a reference to the reader's schema.
+            // A paused consumer should not keep a converted batch for every chunk.
+            assert!(Arc::strong_count(&first.schema()) < chunk_count as usize);
+            drop(stream);
+
+            let mut stream = df.scan_as_stream();
+            for id in 0..chunk_count {
+                let batch = stream.try_next().await.unwrap().unwrap();
+                assert_eq!(batch.column(0).as_primitive::<Int32Type>().values(), &[id]);
+            }
+            assert!(stream.try_next().await.unwrap().is_none());
+        }
+
+        #[test]
+        fn test_dataframe_can_scan_without_tokio() {
+            let mut df = make_df();
+            let batches: Vec<RecordBatch> =
+                futures::executor::block_on(df.scan_as_stream().try_collect()).unwrap();
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].num_rows(), df.height());
         }
     }
 }

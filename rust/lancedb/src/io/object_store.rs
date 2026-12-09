@@ -10,13 +10,10 @@ use lance::io::WrappingObjectStore;
 use object_store::{
     CopyOptions, Error, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
     ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
-    UploadPart, path::Path,
+    UploadPart, list::PaginatedListStore, path::Path,
 };
 
 use async_trait::async_trait;
-
-#[cfg(test)]
-pub mod io_tracking;
 
 #[derive(Debug)]
 struct MirroringObjectStore {
@@ -41,7 +38,19 @@ trait PrimaryOnly {
 
 impl PrimaryOnly for Path {
     fn primary_only(&self) -> bool {
-        self.filename().unwrap_or("") == "_latest.manifest"
+        if self.filename() == Some("_latest.manifest") {
+            return true;
+        }
+        // Staged write state uses conditional creation. A write or failure on
+        // the secondary must not affect ownership of an authoritative slot.
+        let path = self.as_ref();
+        let staged = path
+            .rsplit_once("/data/_transactions/")
+            .map(|(_, staged)| staged)
+            .or_else(|| path.strip_prefix("data/_transactions/"));
+        staged
+            .and_then(|staged| staged.split_once('/'))
+            .is_some_and(|(upload, _)| uuid::Uuid::parse_str(upload).is_ok())
     }
 }
 
@@ -186,6 +195,14 @@ impl WrappingObjectStore for MirroringObjectStoreWrapper {
             primary,
             secondary: self.secondary.clone(),
         })
+    }
+
+    fn wrap_paginated(
+        &self,
+        _store_prefix: &str,
+        original: Arc<dyn PaginatedListStore>,
+    ) -> Option<Arc<dyn PaginatedListStore>> {
+        Some(original)
     }
 }
 
@@ -340,11 +357,6 @@ mod test {
         ));
     }
 
-    // This test is ignored because lance 3.0 introduced LocalWriter optimization
-    // that bypasses the object store wrapper for local writes. The mirroring feature
-    // still works for remote/cloud storage, but can't be tested with local storage.
-    // See lance commit c878af433 "perf: create local writer for efficient local writes"
-    #[ignore]
     #[tokio::test]
     async fn test_e2e() {
         let dir1 = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
@@ -355,7 +367,13 @@ mod test {
             secondary: Arc::new(secondary_store),
         });
 
-        let db = connect(dir1.to_str().unwrap()).execute().await.unwrap();
+        // Lance writes `file://` tables through LocalWriter, which skips object store
+        // wrappers. `file-object-store://` writes the same local files through the
+        // wrapped store.
+        let db = connect(&format!("file-object-store://{}", dir1.display()))
+            .execute()
+            .await
+            .unwrap();
 
         let mut param = WriteParams::default();
         let store_params = ObjectStoreParams {
@@ -408,7 +426,7 @@ mod test {
                 || path_str.contains("_transactions")
         };
 
-        let primary_files: Vec<_> = WalkDir::new(&primary_location)
+        let mut primary_files: Vec<_> = WalkDir::new(&primary_location)
             .into_iter()
             .filter_entry(|e| !should_skip(e.path()))
             .filter_map(|e| e.ok())
@@ -419,8 +437,9 @@ mod test {
                     .to_path_buf()
             })
             .collect();
+        primary_files.sort();
 
-        let secondary_files: Vec<_> = WalkDir::new(&secondary_location)
+        let mut secondary_files: Vec<_> = WalkDir::new(&secondary_location)
             .into_iter()
             .filter_entry(|e| !should_skip(e.path()))
             .filter_map(|e| e.ok())
@@ -431,6 +450,7 @@ mod test {
                     .to_path_buf()
             })
             .collect();
+        secondary_files.sort();
 
         assert_eq!(primary_files, secondary_files, "File lists should match");
     }
