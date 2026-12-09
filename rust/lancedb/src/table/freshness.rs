@@ -1334,7 +1334,7 @@ async fn appended_unfilled(
             filter.push_str(" OR ");
             filter.push_str(&populated(&assignment.output_name));
         }
-        return Ok(fragment.count_rows(Some(&filter)).await? == 0);
+        return Ok(fragment.count_rows(Some(filter)).await? == 0);
     }
     Ok(false)
 }
@@ -5530,7 +5530,7 @@ mod tests {
         for ordinal in 0..MAX_CARRY_FORWARD_VERSIONS {
             dataset
                 .update_field_metadata()
-                .update("value", [("test_history", ordinal.to_string())])
+                .update("value", [("test_history".to_string(), ordinal.to_string())])
                 .unwrap()
                 .await
                 .unwrap();
