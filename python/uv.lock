@@ -3720,9 +3720,13 @@ wheels = [
     { url = "https://pypi.fury.io/lance-format/-/ver_1lMBKc/pylance-16.0.0b12-cp310-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:e50fe92ef770c4e98d1e879855d73ad0e7f0f14ee7b1eaf5bce31f83c5fd6c21" },
     { url = "https://pypi.fury.io/lance-format/-/ver_2gSPsu/pylance-16.0.0b12-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:d9ebf4ab3575f8e08ad12b5fac1676e6b5a7fc3209ce424a29e7ae10bc7931c5" },
     { url = "https://pypi.fury.io/lance-format/-/ver_h2WYR/pylance-16.0.0b12-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:aae5d4b3e6be7a594d4f09a688e547589d18881fba90b371ee5494548cd3f584" },
+    { url = "https://pypi.fury.io/lance-format/-/ver_hScwY/pylance-16.0.0b12-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:9bc87791ff88937a74db6a4f4a29920fb9ab4d80b04c9661fdfeb9fd13ce1702" },
     { url = "https://pypi.fury.io/lance-format/-/ver_MKQE0/pylance-16.0.0b12-cp310-abi3-win_amd64.whl", hash = "sha256:126dca8ba5962cfdbc7336da12069f4cb1bd7250073ff81c15a3fd6f027e0ad9" },
+    { url = "https://pypi.fury.io/lance-format/-/ver_H2AC8/pylance-16.0.0b12-cp310-abi3-win_arm64.whl", hash = "sha256:68f067e415dd24cf412c211de053256e9a080a5c5c18542fb6c2f4603464d21c" },
     { url = "https://pypi.fury.io/lance-format/-/ver_1INa5i/pylance-16.0.0b12-cp315-cp315t-macosx_11_0_arm64.whl", hash = "sha256:612a903a8b778d93dc72fca12a8c145a9f240c3c7e7ea108edaabecb5eadb6c3" },
     { url = "https://pypi.fury.io/lance-format/-/ver_1TMoTB/pylance-16.0.0b12-cp315-cp315t-manylinux_2_28_aarch64.whl", hash = "sha256:a453a4348310e509781b85af3a20bb82f1b2053b1dbf58a6c19172be701fc8e7" },
+    { url = "https://pypi.fury.io/lance-format/-/ver_kceSl/pylance-16.0.0b12-cp315-cp315t-manylinux_2_28_x86_64.whl", hash = "sha256:427db6ffb92693139c05422783684edd387638699c38bed7920d2f9ef2c67f96" },
+    { url = "https://pypi.fury.io/lance-format/-/ver_uD7Jw/pylance-16.0.0b12-cp315-cp315t-win_amd64.whl", hash = "sha256:e65165a1e9a56ba25dfb5ee37fe1ee875527b50d42e89990edfa1dc957d54819" },
 ]
 
 [[package]]
