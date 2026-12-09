@@ -2124,6 +2124,13 @@ class Table(ABC):
     def to_pandas(self, blob_mode: BlobMode = "lazy", **kwargs) -> "pandas.DataFrame":
         """Return the table as a pandas DataFrame.
 
+        This method raises ``NotImplementedError`` on LanceDB Enterprise tables.
+        Use ``table.search().limit(100).to_pandas()`` to read at most 100 rows,
+        or ``table.head(5).to_pandas()`` for a preview.
+        Query ``to_pandas()`` collects the entire result in memory.
+        For larger results, iterate over ``table.search().to_batches()``
+        and convert each batch with ``batch.to_pandas()``.
+
         Parameters
         ----------
         blob_mode: str, default "lazy"
@@ -2141,6 +2148,12 @@ class Table(ABC):
     @abstractmethod
     def to_arrow(self, *, blob_mode: BlobMode = "lazy") -> pa.Table:
         """Return the table as a pyarrow Table.
+
+        This method raises ``NotImplementedError`` on LanceDB Enterprise tables.
+        Use ``table.search().limit(100).to_arrow()`` to read at most 100 rows,
+        or ``table.head(5)`` for a preview.
+        Query ``to_arrow()`` collects the entire result in memory.
+        For larger results, iterate over ``table.search().to_batches()``.
 
         Parameters
         ----------
