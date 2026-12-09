@@ -56,6 +56,9 @@ pub async fn run_sql(args: SqlArgs) -> Result<()> {
 }
 
 async fn run_sql_with_connection(args: SqlArgs, connection: ResolvedConnection) -> Result<()> {
+    if let Some(notice) = connection.replaced_url_notice() {
+        eprintln!("{notice}");
+    }
     if let Some(file) = args.file {
         crate::client::run_client_script_with_writer(
             &connection,
