@@ -945,9 +945,13 @@ pub(crate) async fn execute_with_metadata(
             message: format!("Query timeout after {} ms", timeout.as_millis()),
         });
     }
-    let deadline = options
-        .timeout
-        .map(|timeout| tokio::time::Instant::now() + timeout);
+    let deadline = is_paginated
+        .then(|| {
+            options
+                .timeout
+                .map(|timeout| tokio::time::Instant::now() + timeout)
+        })
+        .flatten();
 
     let execute_fut = async {
         let dataset = resolve_paginated_dataset(

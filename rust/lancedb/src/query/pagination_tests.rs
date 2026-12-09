@@ -641,6 +641,31 @@ async fn test_take_query_plan_inspection_and_timeout_guards() {
         "expected Error::Timeout for zero timeout, got {err:?}"
     );
 
+    // Non-paginated execute_with_metadata preserves the lazy first-poll timeout
+    // contract: waiting longer than `timeout` before the first poll must not
+    // pre-expire the stream.
+    let non_paginated_opts = QueryExecutionOptions {
+        timeout: Some(std::time::Duration::from_millis(100)),
+        ..Default::default()
+    };
+    let mut non_paginated = table
+        .query()
+        .limit(1)
+        .execute_with_metadata(
+            non_paginated_opts,
+            MetadataRequest::new().track_total_hits(TrackTotalHits::Exact),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let first_batch = non_paginated.try_next().await.unwrap();
+    assert!(first_batch.is_some());
+    assert!(non_paginated.try_next().await.unwrap().is_none());
+    assert_eq!(
+        non_paginated.metadata().unwrap().total_hits.unwrap().value,
+        4
+    );
+
     // Direct BaseTable::query() must also reject paginated requests.
     let paginated_req = crate::table::AnyQuery::Query(table.query().paginate(1).into_request());
     let err = table
