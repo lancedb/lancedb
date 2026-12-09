@@ -138,6 +138,7 @@ from .util import (
 )
 from .index import lang_mapping
 from .schema import (
+    BasePath,
     _field_extension_name,
     _is_json_field,
     _restore_blob_extensions,
@@ -194,6 +195,11 @@ def _requires_local_namespace_execution(
         # A hybrid vector subquery carries this sentinel when its FTS sibling
         # requires local execution, ensuring both legs use the same snapshot.
         or query._force_local_namespace
+        # Namespace QueryTable requests have no local scanner memory bound fields.
+        or query.io_buffer_size is not None
+        or query.batch_readahead is not None
+        or query.fragment_readahead is not None
+        or query.batch_size_bytes is not None
     )
 
 
@@ -2123,6 +2129,13 @@ class Table(ABC):
     def to_pandas(self, blob_mode: BlobMode = "lazy", **kwargs) -> "pandas.DataFrame":
         """Return the table as a pandas DataFrame.
 
+        This method raises ``NotImplementedError`` on LanceDB Enterprise tables.
+        Use ``table.search().limit(100).to_pandas()`` to read at most 100 rows,
+        or ``table.head(5).to_pandas()`` for a preview.
+        Query ``to_pandas()`` collects the entire result in memory.
+        For larger results, iterate over ``table.search().to_batches()``
+        and convert each batch with ``batch.to_pandas()``.
+
         Parameters
         ----------
         blob_mode: str, default "lazy"
@@ -2140,6 +2153,12 @@ class Table(ABC):
     @abstractmethod
     def to_arrow(self, *, blob_mode: BlobMode = "lazy") -> pa.Table:
         """Return the table as a pyarrow Table.
+
+        This method raises ``NotImplementedError`` on LanceDB Enterprise tables.
+        Use ``table.search().limit(100).to_arrow()`` to read at most 100 rows,
+        or ``table.head(5)`` for a preview.
+        Query ``to_arrow()`` collects the entire result in memory.
+        For larger results, iterate over ``table.search().to_batches()``.
 
         Parameters
         ----------
@@ -3542,6 +3561,36 @@ class Table(ABC):
         Struct-nested blobs use dotted paths. Blobs inside lists are omitted
         because a row id does not identify an individual list element.
         """
+
+    def add_bases(self, bases: Any) -> None:
+        """Register storage bases on the latest version of an Embedded table.
+
+        Accepts one base or a sequence of bases. A URI string registers a
+        non-root base with no name. ``BasePath`` objects, equivalent dictionaries,
+        and ``lance.DatasetBasePath`` objects can specify a name or dataset-root
+        layout. Lance assigns IDs for bases supplied without an ID.
+
+        Examples
+        --------
+        >>> table.add_bases("s3://bucket/media/")  # doctest: +SKIP
+        """
+        raise NotImplementedError(
+            "Registering table bases is only supported in LanceDB Embedded"
+        )
+
+    def list_bases(self) -> list[BasePath]:
+        """List registered bases and their IDs in the current Embedded checkout.
+
+        The result reflects the current snapshot. Ordering is unspecified.
+
+        ```python
+        for base in table.list_bases():
+            print(base.id, base.path)
+        ```
+        """
+        raise NotImplementedError(
+            "Listing table bases is only supported in LanceDB Embedded"
+        )
 
     @abstractmethod
     def fetch_blobs(
@@ -5637,6 +5686,12 @@ class LanceTable(Table):
 
     def blob_columns(self) -> list[str]:
         return LOOP.run(self._table.blob_columns())
+
+    def add_bases(self, bases: Any) -> None:
+        return LOOP.run(self._table.add_bases(bases))
+
+    def list_bases(self) -> list[BasePath]:
+        return LOOP.run(self._table.list_bases())
 
     def fetch_blobs(
         self,
@@ -9611,6 +9666,14 @@ class AsyncTable:
                 take_query = take_query.select(columns)
             if query.use_rte is not None:
                 take_query = take_query.use_rte(query.use_rte)
+            if query.io_buffer_size is not None:
+                take_query = take_query.io_buffer_size(query.io_buffer_size)
+            if query.batch_readahead is not None:
+                take_query = take_query.batch_readahead(query.batch_readahead)
+            if query.fragment_readahead is not None:
+                take_query = take_query.fragment_readahead(query.fragment_readahead)
+            if query.batch_size_bytes is not None:
+                take_query = take_query.batch_size_bytes(query.batch_size_bytes)
             if query.with_row_id:
                 take_query = take_query.with_row_id()
             return take_query
@@ -9648,6 +9711,14 @@ class AsyncTable:
             async_query = async_query.order_by(query.order_by)
         if query.scan_in_order is not None:
             async_query = async_query.scan_in_order(query.scan_in_order)
+        if query.io_buffer_size is not None:
+            async_query = async_query.io_buffer_size(query.io_buffer_size)
+        if query.batch_readahead is not None:
+            async_query = async_query.batch_readahead(query.batch_readahead)
+        if query.fragment_readahead is not None:
+            async_query = async_query.fragment_readahead(query.fragment_readahead)
+        if query.batch_size_bytes is not None:
+            async_query = async_query.batch_size_bytes(query.batch_size_bytes)
 
         if query.vector is not None and len(query.vector) > 0:
             async_query = async_query.nearest_to(query.vector)
@@ -11040,6 +11111,31 @@ class AsyncTable:
 
     async def blob_columns(self) -> list[str]:
         return await self._inner.blob_columns()
+
+    async def add_bases(self, bases: Any) -> None:
+        """Register storage bases on the latest version of an Embedded table.
+
+        See [Table.add_bases][lancedb.table.Table.add_bases] for accepted inputs.
+        """
+        if isinstance(bases, str) or not isinstance(bases, Sequence):
+            bases = [bases]
+        await self._inner.add_bases(
+            [BasePath(path=base) if isinstance(base, str) else base for base in bases]
+        )
+
+    async def list_bases(self) -> list[BasePath]:
+        """List registered bases and their IDs in the current Embedded checkout.
+
+        Ordering is unspecified.
+
+        ```python
+        for base in await table.list_bases():
+            print(base.id, base.path)
+        ```
+        """
+        return [
+            BasePath._from_manifest(*entry) for entry in await self._inner.list_bases()
+        ]
 
     async def fetch_blobs(
         self,

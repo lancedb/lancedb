@@ -668,6 +668,35 @@ def test_add(mem_db: DBConnection):
     _add(table, schema)
 
 
+def test_add_recordbatch_list(mem_db: DBConnection):
+    table = mem_db.create_table("test", [{"id": 0}])
+    batch1 = pa.record_batch({"id": [1]})
+    batch2 = pa.record_batch({"id": [2, 3]})
+
+    table.add([batch1, batch2])
+
+    assert table.to_arrow() == pa.table({"id": [0, 1, 2, 3]})
+
+
+def test_add_arrow_table_batches(mem_db: DBConnection):
+    data = pa.table({"id": [1, 2]})
+    table = mem_db.create_table("test", schema=data.schema)
+
+    table.add(data.to_batches())
+
+    assert table.to_arrow() == data
+
+
+def test_add_zero_row_recordbatch_list(mem_db: DBConnection):
+    data = pa.table({"id": [1]})
+    table = mem_db.create_table("test", data)
+    batch = data.to_batches()[0].slice(0, 0)
+
+    table.add([batch])
+
+    assert table.to_arrow() == data
+
+
 @pytest.mark.parametrize("list_type", [pa.list_, pa.large_list])
 def test_add_preserves_sliced_vector_alignment(mem_db: DBConnection, list_type):
     vector_type = pa.list_(pa.float32(), 2)
@@ -1074,6 +1103,17 @@ async def test_add_async(mem_db_async: AsyncConnection):
     )
     assert add_res.version == 2
     assert await table.count_rows() == 3
+
+
+@pytest.mark.asyncio
+async def test_add_recordbatch_list_async(mem_db_async: AsyncConnection):
+    table = await mem_db_async.create_table("test", [{"id": 0}])
+    batch1 = pa.record_batch({"id": [1]})
+    batch2 = pa.record_batch({"id": [2, 3]})
+
+    await table.add([batch1, batch2])
+
+    assert await table.to_arrow() == pa.table({"id": [0, 1, 2, 3]})
 
 
 def test_add_overwrite_infers_vector_schema(mem_db: DBConnection):

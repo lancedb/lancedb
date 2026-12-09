@@ -9,6 +9,7 @@ use std::{
     },
 };
 
+use crate::connection::parse_base_paths;
 use crate::runtime::{block_on, block_on_interruptible, future_into_py, spawn_background};
 use crate::{
     connection::Connection,
@@ -1574,6 +1575,37 @@ impl Table {
         Ok(self.inner_ref()?.as_native().is_some())
     }
 
+    /// Whether this table is a local native table with an installed RTE write spec.
+    ///
+    /// When `version` is provided, checks that exact dataset version.
+    #[pyo3(signature = (version=None))]
+    pub fn _has_rte_spec(
+        self_: PyRef<'_, Self>,
+        version: Option<u64>,
+    ) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let Some(native) = inner.as_native() else {
+                return Ok(false);
+            };
+            native.has_rte_spec(version).await.infer_error()
+        })
+    }
+
+    /// Synchronous counterpart of `_has_rte_spec`.
+    #[pyo3(signature = (version=None))]
+    pub fn _has_rte_spec_sync(self_: PyRef<'_, Self>, version: Option<u64>) -> PyResult<bool> {
+        let inner = self_.inner_ref()?.clone();
+        self_.py().detach(move || {
+            block_on_interruptible(async move {
+                let Some(native) = inner.as_native() else {
+                    return Ok(false);
+                };
+                native.has_rte_spec(version).await.infer_error()
+            })
+        })
+    }
+
     /// Closes the table, releasing any resources associated with it.
     pub fn close(&mut self) {
         self.inner.take();
@@ -2300,6 +2332,28 @@ impl Table {
         let inner = self_.inner_ref()?.clone();
         future_into_py(self_.py(), async move {
             inner.blob_columns().await.infer_error()
+        })
+    }
+
+    pub fn add_bases<'py>(
+        self_: PyRef<'py, Self>,
+        bases: Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let bases = parse_base_paths(&bases, "bases")?;
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            inner.add_bases(bases).await.infer_error()
+        })
+    }
+
+    pub fn list_bases(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let bases = inner.list_bases().await.infer_error()?;
+            Ok(bases
+                .into_iter()
+                .map(|base| (base.path, base.name, base.is_dataset_root, base.id))
+                .collect::<Vec<_>>())
         })
     }
 

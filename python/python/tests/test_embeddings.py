@@ -246,6 +246,164 @@ def test_embedding_function_variables():
     assert func.safe_model_dump()["secret_key"] == "$var:secret"
 
 
+@pytest.mark.parametrize(
+    "name,kwargs,key",
+    [
+        (
+            "openai",
+            {"default_headers": {"Authorization": "Bearer sk-1"}},
+            "Authorization",
+        ),
+        ("openai", {"default_headers": {"x-api-key": "sk-1"}}, "x-api-key"),
+        (
+            "ollama",
+            {"ollama_client_kwargs": {"headers": {"Authorization": "Bearer sk-1"}}},
+            "Authorization",
+        ),
+        ("ollama", {"ollama_client_kwargs": {"auth": ["user", "pw"]}}, "auth"),
+    ],
+)
+def test_nested_credentials_cannot_be_hardcoded(name, kwargs, key):
+    registry = EmbeddingFunctionRegistry.get_instance()
+
+    with pytest.raises(
+        ValueError, match=f"Sensitive key '{key}' cannot be set to a hardcoded value"
+    ):
+        registry.get(name).create(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "name,kwargs,key",
+    [
+        ("openai", {"api_key": "$var:missing_key:sk-inline"}, "api_key"),
+        (
+            "openai",
+            {"default_headers": {"Authorization": "$var:missing_tok:Bearer sk-1"}},
+            "Authorization",
+        ),
+        (
+            "ollama",
+            {"ollama_client_kwargs": {"headers": {"X-Api-Key": "$var:k:sk-1"}}},
+            "X-Api-Key",
+        ),
+    ],
+)
+def test_credentials_cannot_carry_an_inline_default(name, kwargs, key):
+    registry = EmbeddingFunctionRegistry.get_instance()
+
+    with pytest.raises(
+        ValueError,
+        match=f"Sensitive key '{key}' must use a registry variable without a default",
+    ):
+        registry.get(name).create(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "kwargs,key",
+    [
+        # The names inside a credential-like setting need not look like one.
+        ({"ollama_client_kwargs": {"cookies": {"session": "abc123"}}}, "cookies"),
+        ({"ollama_client_kwargs": {"auth": {"user": "u", "pass": "p"}}}, "auth"),
+        (
+            {"ollama_client_kwargs": {"cookies": {"session": "$var:c:abc123"}}},
+            "cookies",
+        ),
+    ],
+)
+def test_values_under_a_credential_setting_are_credentials(kwargs, key):
+    registry = EmbeddingFunctionRegistry.get_instance()
+
+    with pytest.raises(ValueError, match=f"Sensitive key '{key}' "):
+        registry.get("ollama").create(**kwargs)
+
+
+def test_credentials_under_a_credential_setting_stay_out_of_table_metadata():
+    registry = EmbeddingFunctionRegistry.get_instance()
+    registry.set_var("session_cookie", "session-secret-xyz")
+    registry.set_var("gateway_token", "Bearer token-secret-xyz")
+
+    functions = [
+        registry.get("ollama").create(
+            ollama_client_kwargs={"cookies": {"session": "$var:session_cookie"}}
+        ),
+        registry.get("openai").create(
+            default_headers={"Authorization": "$var:gateway_token"}
+        ),
+    ]
+
+    for i, func in enumerate(functions):
+        conf = EmbeddingFunctionConfig(
+            function=func, source_column="text", vector_column=f"vector{i}"
+        )
+        table_metadata = registry.get_table_metadata([conf])
+        stored = str(table_metadata["embedding_functions"])
+        assert "secret-xyz" not in stored
+        assert "$var:" in stored
+
+
+def test_table_metadata_is_a_snapshot_of_the_creation_arguments():
+    registry = EmbeddingFunctionRegistry.get_instance()
+    headers = {"X-Request-Source": "ci"}
+    func = registry.get("openai").create(default_headers=headers)
+
+    headers["X-Request-Source"] = "edited-later"
+    headers["X-Added-Later"] = "yes"
+
+    conf = EmbeddingFunctionConfig(
+        function=func, source_column="text", vector_column="vector"
+    )
+    stored = str(registry.get_table_metadata([conf])["embedding_functions"])
+    assert "edited-later" not in stored
+    assert "X-Added-Later" not in stored
+    assert "'ci'" in stored or '"ci"' in stored
+
+
+def test_non_credential_variables_may_still_have_defaults():
+    registry = EmbeddingFunctionRegistry.get_instance()
+
+    func = registry.get("openai").create(
+        default_headers={"X-Request-Source": "$var:missing_src:ci"}
+    )
+
+    assert func.default_headers["X-Request-Source"] == "ci"
+
+
+def test_nested_credentials_use_variables_and_are_not_serialized():
+    registry = EmbeddingFunctionRegistry.get_instance()
+    registry.set_var("gateway_token", "Bearer sk-secret")
+
+    func = registry.get("openai").create(
+        default_headers={
+            "Authorization": "$var:gateway_token",
+            "X-Request-Source": "ci",
+        }
+    )
+
+    assert func.default_headers["Authorization"] == "Bearer sk-secret"
+    dumped = func.safe_model_dump()
+    assert dumped["default_headers"]["Authorization"] == "$var:gateway_token"
+    assert "sk-secret" not in str(dumped)
+
+
+def test_nested_settings_that_are_not_credentials_are_allowed():
+    registry = EmbeddingFunctionRegistry.get_instance()
+
+    registry.get("openai").create(default_headers={"X-Request-Source": "ci"})
+    func = registry.get("ollama").create(
+        options={"num_predict": 8, "max_tokens": 5}, ollama_client_kwargs={"timeout": 5}
+    )
+    assert func.options["max_tokens"] == 5
+
+
+def test_restoring_existing_metadata_with_nested_credentials_still_works():
+    # Tables written before this check may already hold a hardcoded header.
+    # Opening them must keep working; only creating a new config is checked.
+    cls = EmbeddingFunctionRegistry.get_instance().get("openai")
+    args = {"default_headers": {"Authorization": "Bearer old"}}
+
+    assert cls._resolve_variables(args) == args
+
+
 def test_openai_variables_survive_metadata_round_trip():
     registry = EmbeddingFunctionRegistry.get_instance()
 

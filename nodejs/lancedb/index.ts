@@ -197,6 +197,7 @@ export {
   BaseTokenizer,
 } from "./indices";
 
+export type { BasePath } from "./table";
 export {
   Table,
   StagedWrite,

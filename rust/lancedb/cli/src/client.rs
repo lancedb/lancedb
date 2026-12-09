@@ -770,7 +770,11 @@ where
             .map_err(|e| anyhow!("Failed to connect to LanceDB: {}", e))?;
 
         if let Some(error) = &sql_err {
-            let message = connection_failure_message(&flight_server, "sql", error);
+            let message = format!(
+                "{}\n{}",
+                connection_failure_message(&flight_server, "sql", error),
+                conn.url_source_hint("sql")
+            );
             // With SQL down, verify that the CLI can still serve metadata commands.
             connection
                 .list_tables(&[], ListingOptions::default().page_limit(1))
@@ -778,8 +782,9 @@ where
                 .await
                 .map_err(|error| {
                     anyhow!(
-                        "{message}\n{}",
-                        connection_failure_message(&lancedb_uri, "http", &error.into())
+                        "{message}\n{}\n{}",
+                        connection_failure_message(&lancedb_uri, "http", &error.into()),
+                        conn.url_source_hint("http")
                     )
                 })?;
             eprintln!("{message}\nlancedb: SQL queries will not work, but metadata commands are available");

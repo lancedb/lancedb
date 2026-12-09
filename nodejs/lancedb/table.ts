@@ -66,6 +66,7 @@ import {
   AddColumnsSql,
   AddResult,
   AlterColumnsResult,
+  type BasePath,
   DeleteResult,
   DropColumnsResult,
   FunctionErrors,
@@ -188,6 +189,7 @@ import {
 import { sanitizeSchema, sanitizeType } from "./sanitize";
 import { QueryParameters, toParameterBuffer } from "./sql";
 import { IntoSql, toSQL } from "./util";
+export type { BasePath } from "./native";
 export { IndexConfig } from "./native";
 export {
   TableShardStats,
@@ -950,6 +952,38 @@ export abstract class Table {
    * Blobs inside lists are omitted because a row ID does not identify an element.
    */
   abstract blobColumns(): Promise<string[]>;
+
+  /**
+   * Register additional storage bases on the latest version of an Embedded table.
+   * A URI string registers a non-root base with no name.
+   *
+   * @example
+   * ```typescript
+   * await table.addBases("s3://bucket/media/");
+   * ```
+   */
+  async addBases(
+    _bases: string | BasePath | (string | BasePath)[],
+  ): Promise<void> {
+    throw new Error(
+      "Registering table bases is not supported on this table type",
+    );
+  }
+
+  /**
+   * List registered bases with their IDs in the current Embedded checkout.
+   * Ordering is unspecified.
+   *
+   * @example
+   * ```typescript
+   * for (const base of await table.listBases()) {
+   *   console.log(base.id, base.path);
+   * }
+   * ```
+   */
+  async listBases(): Promise<BasePath[]> {
+    throw new Error("Listing table bases is not supported on this table type");
+  }
 
   /**
    * Bytes for `column` at row IDs from {@link Query.withRowId}.
@@ -2116,6 +2150,19 @@ export class LocalTable extends Table {
 
   blobColumns(): Promise<string[]> {
     return this.inner.blobColumns();
+  }
+
+  async addBases(
+    bases: string | BasePath | (string | BasePath)[],
+  ): Promise<void> {
+    const entries = Array.isArray(bases) ? bases : [bases];
+    return this.inner.addBases(
+      entries.map((base) => (typeof base === "string" ? { path: base } : base)),
+    );
+  }
+
+  listBases(): Promise<BasePath[]> {
+    return this.inner.listBases();
   }
 
   async fetchBlobs(

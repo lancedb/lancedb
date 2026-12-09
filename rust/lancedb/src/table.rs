@@ -41,7 +41,7 @@ use lance_index::scalar::inverted::query::collect_query_tokens;
 use lance_namespace::LanceNamespace;
 use lance_namespace::error::NamespaceError;
 use lance_namespace::models::DescribeTableRequest;
-use lance_table::format::Manifest;
+use lance_table::format::{BasePath, Manifest};
 use lance_table::io::commit::CommitHandler;
 use lance_table::io::commit::ManifestNamingScheme;
 use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
@@ -710,7 +710,15 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     /// pinned by its page token (or current snapshot on page 1) without executing
     /// an unpaginated scan.
     #[doc(hidden)]
-    async fn paginated_output_schema(&self, query: &AnyQuery) -> Result<SchemaRef> {
+    async fn paginated_output_schema(
+        &self,
+        query: &AnyQuery,
+        options: QueryExecutionOptions,
+    ) -> Result<SchemaRef> {
+        options.validate_scan_memory_bounds()?;
+        options.reject_scan_memory_bounds_for(
+            "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
+        )?;
         let _ = crate::query::validate_pagination_request(query)?;
         Err(Error::pagination_unsupported(
             "output_schema() is not supported for cursor-paginated queries on this table; \
@@ -719,7 +727,17 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     }
     /// Explain the plan for a query.
     async fn explain_plan(&self, query: &AnyQuery, verbose: bool) -> Result<String> {
-        let plan = self.create_plan(query, Default::default()).await?;
+        self.explain_plan_with_options(query, verbose, Default::default())
+            .await
+    }
+    /// Explain the plan for a query using the given execution options.
+    async fn explain_plan_with_options(
+        &self,
+        query: &AnyQuery,
+        verbose: bool,
+        options: QueryExecutionOptions,
+    ) -> Result<String> {
+        let plan = self.create_plan(query, options).await?;
         let display = DisplayableExecutionPlan::new(plan.as_ref());
 
         Ok(format!("{}", display.indent(verbose)))
@@ -953,6 +971,20 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
             message: "blob_columns is not supported on this table type".into(),
         })
     }
+    /// Register additional storage bases for this table.
+    async fn add_bases(&self, _bases: Vec<BasePath>) -> Result<()> {
+        Err(Error::NotSupported {
+            message: "Registering table bases is only supported in LanceDB Embedded".into(),
+        })
+    }
+
+    /// List registered storage bases for the current checkout.
+    async fn list_bases(&self) -> Result<Vec<BasePath>> {
+        Err(Error::NotSupported {
+            message: "Listing table bases is only supported in LanceDB Embedded".into(),
+        })
+    }
+
     /// Bind a remote payload reader to an identity from its producing query.
     async fn query_snapshot_with_identity(
         &self,
@@ -1650,6 +1682,42 @@ impl Table {
     /// Returns [`Error::NotSupported`] on table types without blob support.
     pub async fn blob_columns(&self) -> Result<Vec<String>> {
         self.inner.blob_columns().await
+    }
+
+    /// Register additional storage bases on the latest version of an Embedded table.
+    ///
+    /// Use a non-root base to register a prefix for external blob URIs. Each
+    /// base must have a nonempty path. Lance assigns an ID when the input
+    /// base's ID is zero. Passing no bases is a no-op on an Embedded table.
+    ///
+    /// ```
+    /// # use lancedb::{BasePath, Result, Table};
+    /// # async fn register(table: &Table) -> Result<()> {
+    /// let base = BasePath::new(0, "s3://bucket/media/".into(), None, false);
+    /// table.add_bases(vec![base]).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn add_bases(&self, bases: Vec<BasePath>) -> Result<()> {
+        self.inner.add_bases(bases).await
+    }
+
+    /// List the storage bases registered in the current checkout of an Embedded table.
+    ///
+    /// The result includes the IDs stored in the current version's manifest.
+    /// Ordering is unspecified.
+    ///
+    /// ```
+    /// # use lancedb::{Result, Table};
+    /// # async fn list(table: &Table) -> Result<()> {
+    /// for base in table.list_bases().await? {
+    ///     println!("{}: {}", base.id, base.path);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn list_bases(&self) -> Result<Vec<BasePath>> {
+        self.inner.list_bases().await
     }
 
     /// Materialize blob bytes for the given row ids.
@@ -4318,6 +4386,23 @@ impl NativeTable {
         }
     }
 
+    /// Returns whether this native table has an installed RTE / MemWAL write spec.
+    ///
+    /// When `version` is `Some(v)`, checks that exact dataset version so callers
+    /// validating an already-opened snapshot cannot race with concurrent `enable_rte`.
+    #[doc(hidden)]
+    pub async fn has_rte_spec(&self, version: Option<u64>) -> Result<bool> {
+        use lance::dataset::mem_wal::DatasetMemWalExt;
+        let dataset = self.dataset.get().await?;
+        let checked = match version {
+            Some(v) if dataset.version().version != v => {
+                Arc::new(dataset.checkout_version(v).await?)
+            }
+            _ => dataset,
+        };
+        Ok(checked.mem_wal_index_details().await?.is_some())
+    }
+
     fn map_create_insert_error(name: &str, err: lance::Error) -> Error {
         if matches!(err, lance::Error::DatasetAlreadyExists { .. }) {
             return Error::TableAlreadyExists {
@@ -5174,8 +5259,12 @@ impl BaseTable for NativeTable {
         }
     }
 
-    async fn paginated_output_schema(&self, query: &AnyQuery) -> Result<SchemaRef> {
-        query::paginated_output_schema(self, query).await
+    async fn paginated_output_schema(
+        &self,
+        query: &AnyQuery,
+        options: QueryExecutionOptions,
+    ) -> Result<SchemaRef> {
+        query::paginated_output_schema(self, query, options).await
     }
 
     async fn analyze_plan(
@@ -5226,6 +5315,26 @@ impl BaseTable for NativeTable {
     async fn blob_columns(&self) -> Result<Vec<String>> {
         let schema = self.schema().await?;
         Ok(crate::blob::blob_column_names(schema.as_ref()))
+    }
+
+    async fn add_bases(&self, bases: Vec<BasePath>) -> Result<()> {
+        if bases.is_empty() {
+            return self.dataset.ensure_mutable();
+        }
+        if bases.iter().any(|base| base.path.is_empty()) {
+            return Err(Error::InvalidInput {
+                message: "Storage base path must not be empty".into(),
+            });
+        }
+        let dataset = self.dataset.writable_dataset().await?;
+        let updated = dataset.add_bases(bases, None).await?;
+        self.dataset.update(updated);
+        Ok(())
+    }
+
+    async fn list_bases(&self) -> Result<Vec<BasePath>> {
+        let dataset = self.dataset.get().await?;
+        Ok(dataset.manifest().base_paths.values().cloned().collect())
     }
 
     async fn fetch_blobs(&self, column: &str, row_ids: &[u64]) -> Result<LargeBinaryArray> {

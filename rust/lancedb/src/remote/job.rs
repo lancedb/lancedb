@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use async_trait::async_trait;
+use reqwest::StatusCode;
 use tokio::time::sleep;
 
 use serde::Deserialize;
@@ -26,6 +27,7 @@ const INITIAL_POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// A job's completion is seen at most this long after it happens. A 5 s cap
 /// added 2.5 s on average to every short refresh, as much as the job itself.
 const MAX_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_JOB_WAIT_WINDOW: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum JobState {
@@ -269,6 +271,33 @@ impl<S: HttpSend> RemoteJob<S> {
             .post("/v1/jobs/describe")
             .json(&serde_json::json!({ "job_id": self.job_id }));
         let (request_id, response) = self.client.send(request).await?;
+        self.decode_description(request_id, response).await
+    }
+
+    async fn fetch_wait(&self, window: Duration) -> Result<Option<(String, DescribeJobResponse)>> {
+        let request = self.client.post("/v1/jobs/wait").json(&serde_json::json!({
+            "job_id": self.job_id,
+            "timeout_seconds": window.as_secs_f64(),
+        }));
+        let (request_id, response) = self.client.send(request).await?;
+        if matches!(
+            response.status(),
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+        ) {
+            // A Job 404 is also possible. Describe applies the same visibility
+            // rules and supplies the canonical error for a missing or hidden job.
+            return Ok(None);
+        }
+        self.decode_description(request_id, response)
+            .await
+            .map(Some)
+    }
+
+    async fn decode_description(
+        &self,
+        request_id: String,
+        response: reqwest::Response,
+    ) -> Result<(String, DescribeJobResponse)> {
         let response = self.client.check_response(&request_id, response).await?;
         let body = response.text().await.err_to_http(request_id.clone())?;
         let description: DescribeJobResponse =
@@ -278,6 +307,89 @@ impl<S: HttpSend> RemoteJob<S> {
                 status_code: None,
             })?;
         Ok((request_id, description))
+    }
+
+    pub(super) async fn wait_for_refresh(
+        &self,
+        observer: Option<JobProgressCallback>,
+    ) -> Result<TerminalResult> {
+        // Leave headroom for transport and registry reads.
+        let window = (self.client.request_timeout / 2).min(MAX_JOB_WAIT_WINDOW);
+        let window = (window >= INITIAL_POLL_INTERVAL).then_some(window);
+        self.wait_inner(observer, window).await
+    }
+
+    async fn wait_inner(
+        &self,
+        progress: Option<JobProgressCallback>,
+        mut wait_window: Option<Duration>,
+    ) -> Result<TerminalResult> {
+        let mut interval = INITIAL_POLL_INTERVAL;
+        loop {
+            let waited = match wait_window {
+                Some(window) => self.fetch_wait(window).await?,
+                None => None,
+            };
+            let (request_id, description) = match waited {
+                Some(description) => description,
+                None => {
+                    wait_window = None;
+                    self.fetch_description().await?
+                }
+            };
+            if let Some(progress) = &progress {
+                if let Ok(mut callback) = progress.lock() {
+                    callback(&description.clone().into_description());
+                } else {
+                    log::warn!("job {} progress callback lock was poisoned", self.job_id);
+                }
+            }
+            match description.state() {
+                JobState::Done => return Ok(description.into_terminal_result(request_id)),
+                JobState::Failed => {
+                    let mut failure = description
+                        .failure
+                        .map(ReportedFailure::into_job_failure)
+                        .unwrap_or_default();
+                    // The responding query node may have upgraded since this job
+                    // failed. Only its persisted terminal writer identifies the failure.
+                    if let Some(server) = description
+                        .result
+                        .as_ref()
+                        .and_then(|result| result.get("terminal_server"))
+                        .and_then(|server| {
+                            serde_json::from_value::<crate::server_info::ServerBuildInfo>(
+                                server.clone(),
+                            )
+                            .ok()
+                        })
+                    {
+                        let provenance = format!("[server: {server}]");
+                        failure.message = Some(match failure.message {
+                            Some(message) => format!("{message} {provenance}"),
+                            None => provenance,
+                        });
+                    }
+                    return Err(Error::JobFailed {
+                        job_id: Some(self.job_id.clone()),
+                        failure: Box::new(failure),
+                    });
+                }
+                JobState::Cancelled => {
+                    return Err(Error::JobCancelled {
+                        job_id: Some(self.job_id.clone()),
+                    });
+                }
+                JobState::InProgress => {}
+                JobState::Other(ref state) => {
+                    log::debug!("job {} is in unrecognized state {state}", self.job_id)
+                }
+            }
+            if wait_window.is_none() {
+                sleep(interval).await;
+                interval = (interval * 2).min(MAX_POLL_INTERVAL);
+            }
+        }
     }
 }
 
@@ -428,60 +540,7 @@ impl<S: HttpSend> JobHandle for RemoteJob<S> {
         &self,
         progress: Option<JobProgressCallback>,
     ) -> Result<TerminalResult> {
-        let mut interval = INITIAL_POLL_INTERVAL;
-        loop {
-            let (request_id, description) = self.fetch_description().await?;
-            if let Some(progress) = &progress {
-                if let Ok(mut callback) = progress.lock() {
-                    callback(&description.clone().into_description());
-                } else {
-                    log::warn!("job {} progress callback lock was poisoned", self.job_id);
-                }
-            }
-            match description.state() {
-                JobState::Done => return Ok(description.into_terminal_result(request_id)),
-                JobState::Failed => {
-                    let mut failure = description
-                        .failure
-                        .map(ReportedFailure::into_job_failure)
-                        .unwrap_or_default();
-                    // The responding query node may have upgraded since this job
-                    // failed. Only its persisted terminal writer identifies the failure.
-                    if let Some(server) = description
-                        .result
-                        .as_ref()
-                        .and_then(|result| result.get("terminal_server"))
-                        .and_then(|server| {
-                            serde_json::from_value::<crate::server_info::ServerBuildInfo>(
-                                server.clone(),
-                            )
-                            .ok()
-                        })
-                    {
-                        let provenance = format!("[server: {server}]");
-                        failure.message = Some(match failure.message {
-                            Some(message) => format!("{message} {provenance}"),
-                            None => provenance,
-                        });
-                    }
-                    return Err(Error::JobFailed {
-                        job_id: Some(self.job_id.clone()),
-                        failure: Box::new(failure),
-                    });
-                }
-                JobState::Cancelled => {
-                    return Err(Error::JobCancelled {
-                        job_id: Some(self.job_id.clone()),
-                    });
-                }
-                JobState::InProgress => {}
-                JobState::Other(ref state) => {
-                    log::debug!("job {} is in unrecognized state {state}", self.job_id)
-                }
-            }
-            sleep(interval).await;
-            interval = (interval * 2).min(MAX_POLL_INTERVAL);
-        }
+        self.wait_inner(progress, None).await
     }
 
     async fn cancel(&self) -> Result<()> {
