@@ -362,6 +362,51 @@ describe("Cursor pagination", () => {
         releaseParse();
         await new Promise((resolve) => setTimeout(resolve, 30));
         expect(computeQueryCalls).toBe(0);
+
+        // Immediately retrying on the SAME builder while the first call's
+        // parseFunctions() is still pending must use the retry's own deadline
+        // instead of inheriting the first call's expired TimeoutError.
+        const resolvers: Array<() => void> = [];
+        registry.parseFunctions = async (metadata) => {
+          await new Promise<void>((resolve) => {
+            resolvers.push(resolve);
+          });
+          return origParseFunctions(metadata);
+        };
+        const reusedBuilder = embTable.search("hello", route);
+        await expect(reusedBuilder.toResult({ timeoutMs: 30 })).rejects.toThrow(
+          LanceTimeoutError,
+        );
+        expect(computeQueryCalls).toBe(0);
+        const retryPromise = reusedBuilder.toResult({ timeoutMs: 5000 });
+        setTimeout(() => {
+          for (const resolve of resolvers.splice(0)) resolve();
+        }, 40);
+        const retryRes = await retryPromise;
+        await retryRes.close();
+        expect(computeQueryCalls).toBe(1);
+        computeQueryCalls = 0;
+
+        // Same immediate retry check with paginate(1).toPage(): must surface
+        // PaginationError("unsupported"), not stale TimeoutError.
+        const pagedBuilder = embTable.search("hello", route).paginate(1);
+        await expect(pagedBuilder.toPage({ timeoutMs: 30 })).rejects.toThrow(
+          LanceTimeoutError,
+        );
+        expect(computeQueryCalls).toBe(0);
+        const pagedRetryPromise = pagedBuilder.toPage({ timeoutMs: 5000 });
+        setTimeout(() => {
+          for (const resolve of resolvers.splice(0)) resolve();
+        }, 40);
+        try {
+          await pagedRetryPromise;
+          throw new Error("expected PaginationError");
+        } catch (error) {
+          expect(error).toBeInstanceOf(PaginationError);
+          expect((error as PaginationError).code).toBe("unsupported");
+        }
+        expect(computeQueryCalls).toBe(1);
+        computeQueryCalls = 0;
       }
     } finally {
       registry.parseFunctions = origParseFunctions;

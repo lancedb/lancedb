@@ -1763,6 +1763,75 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
  *
  * @hidden
  */
+type CachedEmbeddingEntry = {
+  metadata?: string;
+  embedding: Promise<QueryEmbedding>;
+  /**
+   * Latest deadline among callers sharing this in-flight preparation.
+   * `undefined` means at least one caller has no timeout.
+   */
+  deadlineMs: number | undefined;
+  fulfilled: boolean;
+};
+
+function createEmbeddingCache() {
+  let cached: CachedEmbeddingEntry | undefined;
+
+  return async (
+    metadata: string | undefined,
+    deadlineMs: number | undefined,
+    start: (checkDeadline: () => void) => Promise<QueryEmbedding>,
+  ): Promise<QueryEmbedding> => {
+    if (cached !== undefined && cached.metadata === metadata) {
+      if (cached.fulfilled) {
+        return cached.embedding;
+      }
+      if (cached.deadlineMs === undefined || Date.now() < cached.deadlineMs) {
+        if (deadlineMs === undefined) {
+          cached.deadlineMs = undefined;
+        } else if (cached.deadlineMs !== undefined) {
+          cached.deadlineMs = Math.max(cached.deadlineMs, deadlineMs);
+        }
+        return cached.embedding;
+      }
+      // The previous preparation already passed its deadline and may reject
+      // asynchronously; start a fresh preparation bound to this caller's
+      // deadline instead of inheriting the expired one.
+    }
+
+    const entry: CachedEmbeddingEntry = {
+      metadata,
+      deadlineMs,
+      fulfilled: false,
+      embedding: undefined as unknown as Promise<QueryEmbedding>,
+    };
+    const checkEntryDeadline = () => {
+      if (entry.deadlineMs !== undefined && Date.now() >= entry.deadlineMs) {
+        throw new LanceTimeoutError(
+          "Query timeout exceeded during preparation",
+        );
+      }
+    };
+    entry.embedding = Promise.resolve()
+      .then(() => start(checkEntryDeadline))
+      .then(
+        (result) => {
+          entry.fulfilled = true;
+          return result;
+        },
+        (error) => {
+          if (cached === entry) {
+            cached = undefined;
+          }
+          throw error;
+        },
+      );
+    void entry.embedding.catch(() => undefined);
+    cached = entry;
+    return entry.embedding;
+  };
+}
+
 export function createAutoQuery(
   table: NativeTable,
   query: string,
@@ -1776,12 +1845,8 @@ export function createAutoQuery(
     table: NativeTable;
     embeddingMetadata: string | undefined;
   };
-  type CachedPreparation = {
-    metadata: string;
-    embedding: Promise<QueryEmbedding>;
-  };
 
-  let cachedPreparation: CachedPreparation | undefined;
+  const getCachedEmbedding = createEmbeddingCache();
 
   const snapshotRoute = async (): Promise<RouteSnapshot> => {
     const snapshot = await table.querySnapshot();
@@ -1829,25 +1894,11 @@ export function createAutoQuery(
 
     if (trackTotalHits) throw unsupportedVectorMetadata();
     const metadata = route.embeddingMetadata;
-    if (cachedPreparation?.metadata !== metadata) {
-      cachedPreparation = {
-        metadata,
-        embedding: Promise.resolve().then(() =>
-          getEmbedding(metadata, checkDeadline),
-        ),
-      };
-    }
-
-    const preparation = cachedPreparation;
-    let embedding: QueryEmbedding;
-    try {
-      embedding = await preparation.embedding;
-    } catch (error) {
-      if (cachedPreparation === preparation) {
-        cachedPreparation = undefined;
-      }
-      throw error;
-    }
+    const embedding = await getCachedEmbedding(
+      metadata,
+      deadlineMs,
+      (checkEntryDeadline) => getEmbedding(metadata, checkEntryDeadline),
+    );
     checkDeadline();
 
     return nearestToEmbedding(route.table.query(), embedding);
@@ -1867,7 +1918,7 @@ export function createEmbeddingQuery(
   table: NativeTable,
   getEmbedding: (checkDeadline?: () => void) => Promise<QueryEmbedding>,
 ): VectorQuery {
-  let embedding: Promise<QueryEmbedding> | undefined;
+  const getCachedEmbedding = createEmbeddingCache();
   return new VectorQuery(
     async (_trackTotalHits, _hasPageToken, deadlineMs) => {
       const checkDeadline = () => {
@@ -1878,23 +1929,11 @@ export function createEmbeddingQuery(
         }
       };
       checkDeadline();
-      if (embedding === undefined) {
-        const preparation = Promise.resolve().then(() =>
-          getEmbedding(checkDeadline),
-        );
-        embedding = preparation;
-        try {
-          const resolved = await preparation;
-          checkDeadline();
-          return nearestToEmbedding(table.query(), resolved);
-        } catch (error) {
-          if (embedding === preparation) {
-            embedding = undefined;
-          }
-          throw error;
-        }
-      }
-      const resolved = await embedding;
+      const resolved = await getCachedEmbedding(
+        undefined,
+        deadlineMs,
+        (checkEntryDeadline) => getEmbedding(checkEntryDeadline),
+      );
       checkDeadline();
       return nearestToEmbedding(table.query(), resolved);
     },
