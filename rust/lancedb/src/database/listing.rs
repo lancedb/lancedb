@@ -1214,20 +1214,16 @@ impl Database for ListingDatabase {
             }
         }
 
-        let cloned_table = NativeTable::open_with_params(
-            &target_uri,
-            &request.target_table_name,
-            request.target_namespace_path,
-            self.store_wrapper.clone(),
-            None,
-            self.read_consistency_interval,
-            request.namespace_client,
-            HashSet::new(), // listing database doesn't support server-side queries
-            None,           // managed_versioning - will be queried if namespace_client is provided
-        )
-        .await?;
-
-        Ok(Arc::new(cloned_table))
+        self.open_table(OpenTableRequest {
+            name: request.target_table_name,
+            namespace_path: request.target_namespace_path,
+            index_cache_size: None,
+            lance_read_params: None,
+            location: Some(target_uri),
+            namespace_client: request.namespace_client,
+            managed_versioning: None,
+        })
+        .await
     }
 
     async fn open_table(&self, mut request: OpenTableRequest) -> Result<Arc<dyn BaseTable>> {
