@@ -22,21 +22,26 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+use std::future::Future;
 use std::io::{Cursor, Read};
-use std::ops::Range;
+use std::ops::RangeInclusive;
 
-use arrow_array::{Array, UInt64Array};
 use arrow_schema::{DataType, Schema as ArrowSchema};
-use futures::TryStreamExt;
+use futures::{Stream, StreamExt, TryStreamExt, stream};
 use lance::Dataset;
 use lance::dataset::refs::Ref;
 use lance::dataset::transaction::{Operation, UpdateMode};
-use lance_core::ROW_ADDR;
+use lance::index::DatasetIndexExt;
+use lance::index::frag_reuse::load_frag_reuse_index_details;
 use lance_core::datatypes::{Field as LanceField, Schema as LanceSchema};
 use lance_io::object_store::{ObjectStore, uri_to_url};
 use lance_table::format::{DataFile, Fragment};
+use lance_table::system_index::frag_reuse::{
+    FRAG_REUSE_INDEX_NAME,
+    ledger::{FragReuseLedger, Mapping},
+};
 use object_store::path::Path;
-use roaring::RoaringBitmap;
+use roaring::{RoaringBitmap, RoaringTreemap};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -50,6 +55,7 @@ use crate::{Error, Result};
 /// A map recorded further back than this carries nothing through the
 /// compactions since: the fragments they produced are recomputed instead.
 const MAX_CARRY_FORWARD_VERSIONS: u64 = 1024;
+const CARRY_FORWARD_READ_CONCURRENCY: usize = 16;
 
 /// `{fragment id -> input signature}`.
 pub type SignatureMap = BTreeMap<u32, String>;
@@ -171,6 +177,17 @@ struct FreshnessState {
 }
 
 impl FreshnessState {
+    fn inherit(&mut self, signatures: SignatureMap, row_state: &RowStateMap) {
+        for (id, signature) in signatures {
+            if let std::collections::btree_map::Entry::Vacant(entry) = self.signatures.entry(id) {
+                entry.insert(signature);
+                if let Some(rows) = row_state.get(&id) {
+                    self.row_state.insert(id, rows.clone());
+                }
+            }
+        }
+    }
+
     fn normalize(mut self) -> Result<Self> {
         self.row_state.retain(|_, rows| !rows.is_explicitly_empty());
         self.failure_coverage.retain(|_, rows| !rows.is_empty());
@@ -1020,8 +1037,8 @@ pub struct StalenessPlan {
     /// These signatures become completed stamps only after a full null-fill.
     #[serde(default)]
     pub pending_fill: SignatureMap,
-    /// Fragments a compaction produced from fresh ones, at their current
-    /// signature: not dirty, and for the seal to record.
+    /// Output fragments whose current signature was established by a rewrite.
+    /// The seal records these signatures together with any entries in `row_dirty`.
     pub inherited: SignatureMap,
 }
 
@@ -1077,169 +1094,259 @@ fn incomplete_certificate(column: &str, reason: impl fmt::Display) -> Error {
     }
 }
 
-/// A version of the log since the stamp that bears on carrying freshness
-/// forward: an append, whose fragments hold no computed value yet, or a
-/// compaction's rewrite groups, consumed and produced fragment ids.
+/// Changes that can carry freshness through the retained history.
 enum Step {
     Append,
-    Compaction(Vec<(Vec<u32>, Vec<u32>)>),
+    Compaction {
+        after: Dataset,
+        groups: Vec<Rewrite>,
+    },
 }
 
-/// The step committed at `version`. A compaction's transaction records a
-/// new fragment before its id is assigned, so produced ids come from the
-/// version's manifest, matched by data file. Every other operation is
-/// skipped: a row-moving update rewrites the rows it moves, so it does not
-/// carry their inputs unchanged.
+struct Rewrite {
+    consumed: Vec<u32>,
+    produced: Vec<u32>,
+    ordered: bool,
+}
+
+impl Rewrite {
+    fn matches(
+        &self,
+        consumed: impl Iterator<Item = u64>,
+        produced: impl Iterator<Item = u64>,
+    ) -> bool {
+        consumed.eq(self.consumed.iter().copied().map(u64::from))
+            && produced.eq(self.produced.iter().copied().map(u64::from))
+    }
+}
+
+/// Only ordered mappings belonging to this rewrite can establish row order.
+/// The transaction does not serialize its FRI entry, so read the entry from
+/// the rewrite's own manifest, before any later trim.
+async fn read_rewrite_order(after: &Dataset, rewrites: &mut [Rewrite]) -> Result<()> {
+    let Some(index) = after.load_index_by_name(FRAG_REUSE_INDEX_NAME).await? else {
+        return Ok(());
+    };
+    match index.index_version {
+        0 => {
+            let details = load_frag_reuse_index_details(after, &index).await?;
+            for rewrite in rewrites {
+                rewrite.ordered = details
+                    .versions
+                    .iter()
+                    .flat_map(|version| &version.groups)
+                    .any(|group| {
+                        rewrite.matches(
+                            group.old_frags.iter().map(|frag| frag.id),
+                            group.new_frags.iter().map(|frag| frag.id),
+                        )
+                    });
+            }
+        }
+        1 => {
+            let Some(details) = index.index_details.as_ref() else {
+                return Ok(());
+            };
+            let ledger = if index.base_id.is_none() {
+                let base = after.indices_dir().join(index.uuid.to_string());
+                FragReuseLedger::decode(index.index_version, details, |file| async move {
+                    let end = file.offset.checked_add(file.size).ok_or_else(|| {
+                        lance_core::Error::corrupt_file_named(
+                            "FRI details",
+                            "external FRI range overflow",
+                        )
+                    })?;
+                    let path = base.join(file.path.as_str());
+                    Ok(after
+                        .object_store(None)
+                        .await?
+                        .open(&path)
+                        .await?
+                        .get_range_u64(file.offset..end)
+                        .await?)
+                })
+                .await?
+            } else if let Some(ledger) =
+                FragReuseLedger::decode_inline(index.index_version, details)?
+            {
+                ledger
+            } else {
+                // An external ledger at another base is not evidence here.
+                return Ok(());
+            };
+            for rewrite in rewrites {
+                let transition = rewrite
+                    .produced
+                    .first()
+                    .and_then(|id| ledger.producer(*id))
+                    .map(|position| &ledger.transitions()[position]);
+                rewrite.ordered = transition.is_some_and(|transition| {
+                    matches!(transition.mapping(), Mapping::OrderedCompaction(_))
+                        && rewrite.matches(
+                            transition.sources().iter().map(|frag| frag.id),
+                            transition.destinations().iter().map(|frag| frag.id),
+                        )
+                });
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// A compaction transaction can name new fragments before their IDs are
+/// assigned. Resolve the committed IDs by the identity of their data files.
 async fn step_at(dataset: &Dataset, version: u64) -> Result<Option<Step>> {
-    let transaction = match dataset.read_transaction_by_version(version).await {
-        Ok(Some(transaction)) => transaction,
-        // A branch or clone holds no manifest before the version it was
-        // taken from; what happened there is unknown, and unknown is stale.
-        Ok(None) | Err(lance_core::Error::DatasetNotFound { .. }) => return Ok(None),
-        Err(error) => return Err(error.into()),
+    let Some(transaction) = retained(dataset.read_transaction_by_version(version).await)?.flatten()
+    else {
+        return Ok(None);
     };
     let groups = match &transaction.operation {
         Operation::Append { .. } => return Ok(Some(Step::Append)),
         Operation::Rewrite { groups, .. } => groups,
         _ => return Ok(None),
     };
-    let at = dataset.checkout_version(version).await?;
-    let bases = Bases::of(&at)?;
+    let Some(after) = retained(dataset.checkout_version(version).await)? else {
+        return Ok(None);
+    };
+    let bases = Bases::of(&after)?;
     let identity = |file: &DataFile| -> Result<(String, String)> {
         Ok((bases.location(file.base_id)?.to_string(), file.path.clone()))
     };
     let mut by_file = BTreeMap::new();
-    for fragment in at.get_fragments() {
+    for fragment in after.get_fragments() {
         for file in &fragment.metadata().files {
             by_file.insert(identity(file)?, fragment.id() as u32);
         }
     }
-    let compactions = groups
-        .iter()
-        .map(|group| {
-            let consumed = group.old_fragments.iter().map(|f| f.id as u32).collect();
-            let produced = group
-                .new_fragments
+    let mut rewrites = Vec::with_capacity(groups.len());
+    for group in groups {
+        let mut produced = Vec::with_capacity(group.new_fragments.len());
+        for fragment in &group.new_fragments {
+            let mut found = None;
+            for file in &fragment.files {
+                if let Some(id) = by_file.get(&identity(file)?) {
+                    found = Some(*id);
+                    break;
+                }
+            }
+            produced.push(found.ok_or_else(|| {
+                invalid(format!(
+                    "a fragment added in version {version} is not in that version's manifest"
+                ))
+            })?);
+        }
+        rewrites.push(Rewrite {
+            consumed: group
+                .old_fragments
                 .iter()
-                .map(|fragment| {
-                    let mut found = None;
-                    for file in &fragment.files {
-                        if let Some(id) = by_file.get(&identity(file)?) {
-                            found = Some(*id);
-                            break;
-                        }
-                    }
-                    found.ok_or_else(|| {
-                            invalid(format!(
-                                "a fragment added in version {version} is not in that version's manifest"
-                            ))
-                        })
-                })
-                .collect::<Result<Vec<u32>>>()?;
-            Ok((consumed, produced))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(Some(Step::Compaction(compactions)))
+                .map(|fragment| fragment.id as u32)
+                .collect(),
+            produced,
+            ordered: false,
+        });
+    }
+    read_rewrite_order(&after, &mut rewrites).await?;
+    Ok(Some(Step::Compaction {
+        after,
+        groups: rewrites,
+    }))
 }
 
-/// Manifests since the stamp, each loaded once.
+fn retained<T>(read: lance_core::Result<T>) -> Result<Option<T>> {
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err(lance_core::Error::DatasetNotFound { .. }) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The window can prefetch while replay still applies steps in version order.
+fn buffered_history<T, F: Future<Output = T>>(
+    versions: RangeInclusive<u64>,
+    read: impl FnMut(u64) -> F,
+) -> impl Stream<Item = T> {
+    stream::iter(versions)
+        .map(read)
+        .buffered(CARRY_FORWARD_READ_CONCURRENCY)
+}
+
+/// Historical manifests loaded during replay, including snapshots that cleanup
+/// removed before this read.
 struct Manifests<'a> {
     dataset: &'a Dataset,
-    loaded: BTreeMap<u64, Dataset>,
+    loaded: BTreeMap<u64, Option<Dataset>>,
 }
 
 impl Manifests<'_> {
-    async fn at(&mut self, version: u64) -> Result<&Dataset> {
-        if !self.loaded.contains_key(&version) {
-            let manifest = self.dataset.checkout_version(version).await?;
-            self.loaded.insert(version, manifest);
+    async fn at(&mut self, version: u64) -> Result<Option<&Dataset>> {
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.loaded.entry(version) {
+            entry.insert(retained(self.dataset.checkout_version(version).await)?);
         }
-        Ok(&self.loaded[&version])
+        Ok(self.loaded[&version].as_ref())
     }
 }
 
-/// Whether a fragment consumed by a compaction was created by an append
-/// since the stamp and its inputs never moved after: `current` is its
-/// signature just before the compaction. LanceDB's writes leave a computed
-/// column null (see `ensure_not_written`), but a raw append need not, so
-/// the rows it contributed to the product are checked to hold no value
-/// (`holds_values_in`) before the product inherits freshness.
-async fn appended_untouched(
+/// Appended rows with no published value still need the normal fill scan.
+/// Check the source directly, before its offsets disappear in a compaction.
+async fn appended_unfilled(
     manifests: &mut Manifests<'_>,
     appends: &[u64],
     fragment_id: u32,
-    current: Option<&String>,
+    current: &str,
+    before: &Dataset,
+    column: &str,
     inputs: &InputFields,
 ) -> Result<bool> {
-    let Some(current) = current else {
-        return Ok(false);
-    };
     for &version in appends.iter().rev() {
-        let Some(born) = signature_of(manifests.at(version).await?, fragment_id, inputs)? else {
+        let Some(at) = manifests.at(version).await? else {
+            return Ok(false);
+        };
+        let Some(born) = signature_of(at, fragment_id, inputs)? else {
             continue;
         };
-        if signature_of(manifests.at(version - 1).await?, fragment_id, inputs)?.is_some() {
-            // Live before this append: born earlier.
+        let Some(previous) = manifests.at(version - 1).await? else {
+            return Ok(false);
+        };
+        if previous.get_fragment(fragment_id as usize).is_some() {
             continue;
         }
-        return Ok(&born == current);
-    }
-    Ok(false)
-}
-
-/// Whether `column` holds a value in any of `ranges`, offsets within the
-/// fragment. Compaction scans its sources in order, so the rows an appended
-/// source contributed sit at known offsets of the product.
-async fn holds_values_in(
-    dataset: &Dataset,
-    fragment_id: u32,
-    column: &str,
-    ranges: &[Range<u64>],
-) -> Result<bool> {
-    let Some(fragment) = dataset.get_fragment(fragment_id as usize) else {
-        return Ok(false);
-    };
-    let mut scanner = dataset.scan();
-    scanner
-        .with_fragments(vec![fragment.metadata().clone()])
-        .with_row_address()
-        .project(&[column])?
-        .filter(&format!(
-            "{} IS NOT NULL",
-            super::refresh::quote_identifier(column)
-        ))?;
-    let mut batches = scanner.try_into_stream().await?;
-    while let Some(batch) = batches.try_next().await? {
-        let addresses = batch
-            .column_by_name(ROW_ADDR)
-            .and_then(|column| column.as_any().downcast_ref::<UInt64Array>())
-            .ok_or_else(|| invalid("row addresses missing from a freshness scan".to_string()))?;
-        if addresses
-            .iter()
-            .flatten()
-            .map(|address| address & 0xFFFF_FFFF)
-            .any(|offset| ranges.iter().any(|range| range.contains(&offset)))
-        {
-            return Ok(true);
+        if born != current {
+            return Ok(false);
         }
+        let Some(fragment) = before.get_fragment(fragment_id as usize) else {
+            return Ok(false);
+        };
+        let schema = ArrowSchema::from(before.schema());
+        let bindings = function_bindings(&schema)?;
+        let assignment = bindings.iter().find_map(|binding| {
+            binding
+                .outputs()
+                .iter()
+                .any(|output| output.output_name == column)
+                .then(|| binding.assignment())
+                .flatten()
+        });
+        let populated =
+            |name: &str| format!("{} IS NOT NULL", super::refresh::quote_identifier(name));
+        let mut filter = populated(column);
+        if let Some(assignment) = assignment {
+            filter.push_str(" OR ");
+            filter.push_str(&populated(&assignment.output_name));
+        }
+        return Ok(fragment.count_rows(Some(&filter)).await? == 0);
     }
     Ok(false)
 }
 
-/// Compaction copies inputs verbatim, so a fragment it produced from
-/// recorded fragments whose inputs had not moved is as fresh as they were,
-/// and a fragment an append created since the stamp, untouched after and
-/// unfilled in the product, changes nothing (`appended_untouched`).
-/// Followed from the version the map was recorded at through every
-/// compaction since, so a chain of them carries too. Returns the produced
-/// fragments' signatures at production; the caller compares each with the
-/// current manifest, which catches anything written to them afterwards.
 #[derive(Default)]
 struct CarriedForward {
     inherited: SignatureMap,
-    dirty_products: HashSet<u32>,
+    row_state: RowStateMap,
 }
 
+/// Replay retained ordered compactions. Every unproven source is dirty, but
+/// its neighbors can still carry their freshness when the row layout is known.
 async fn carried_forward(
     dataset: &Dataset,
     column: &str,
@@ -1256,105 +1363,142 @@ async fn carried_forward(
     if to <= recorded_at || to - recorded_at > MAX_CARRY_FORWARD_VERSIONS {
         return Ok(CarriedForward::default());
     }
-    let mut fresh = stored.clone();
-    let mut inherited = SignatureMap::new();
-    let mut dirty_products = HashSet::new();
-    let mut known_dirty: HashSet<u32> = row_state.keys().copied().collect();
+    let mut carried = CarriedForward::default();
+    let all_dirty = DirtyRows::AllExcept(RoaringBitmap::new());
     let mut appends = Vec::new();
     let mut manifests = Manifests {
         dataset,
         loaded: BTreeMap::new(),
     };
-    for version in (recorded_at + 1)..=to {
-        let compactions = match step_at(dataset, version).await? {
+    let steps = buffered_history((recorded_at + 1)..=to, |version| async move {
+        step_at(dataset, version).await.map(|step| (version, step))
+    });
+    futures::pin_mut!(steps);
+    while let Some((version, step)) = steps.try_next().await? {
+        let (after, groups) = match step {
             None => continue,
             Some(Step::Append) => {
                 appends.push(version);
                 continue;
             }
-            Some(Step::Compaction(compactions)) => compactions,
+            Some(Step::Compaction { after, groups }) => (after, groups),
         };
-        for (consumed, produced) in compactions {
-            let source_dirty = consumed.iter().any(|id| known_dirty.contains(id));
-            // Each source's signature and live rows just before the
-            // compaction; live rows place its contribution in the product.
-            let mut sources = Vec::with_capacity(consumed.len());
-            {
-                let before = manifests.at(version - 1).await?;
-                for id in &consumed {
-                    let live = match before.get_fragment(*id as usize) {
-                        Some(fragment) => fragment.count_rows(None).await? as u64,
-                        None => 0,
-                    };
-                    sources.push((*id, signature_of(before, *id, inputs)?, live));
+        let Some(before) = manifests.at(version - 1).await?.cloned() else {
+            continue;
+        };
+        let before_bases = Bases::of(&before)?;
+        let after_bases = Bases::of(&after)?;
+        'group: for group in groups {
+            let mut dirty = RoaringTreemap::new();
+            let mut clean_group = !group.consumed.is_empty();
+            let mut source_end = 0;
+            for id in group.consumed {
+                let fragment = before.get_fragment(id as usize).ok_or_else(|| {
+                    invalid(format!(
+                        "compaction source fragment {id} is missing before version {version}"
+                    ))
+                })?;
+                let signature =
+                    fragment_input_signature(&before_bases, fragment.metadata(), inputs)?;
+                let recorded = stored.get(&id).or_else(|| carried.inherited.get(&id));
+                let state = if recorded == Some(&signature) {
+                    row_state.get(&id).or_else(|| carried.row_state.get(&id))
+                } else if appended_unfilled(
+                    &mut manifests,
+                    &appends,
+                    id,
+                    &signature,
+                    &before,
+                    column,
+                    inputs,
+                )
+                .await?
+                {
+                    None
+                } else {
+                    Some(&all_dirty)
+                };
+                if !group.ordered {
+                    // A permutation keeps an entirely fresh group fresh. Any
+                    // mixture requires positive evidence of destination order.
+                    clean_group &= state.is_none();
+                    if !clean_group {
+                        continue 'group;
+                    }
+                    continue;
                 }
-            }
-            let mut all_fresh = !consumed.is_empty();
-            let mut appended = Vec::new();
-            let mut offset = 0u64;
-            for (id, current, live) in sources {
-                let recorded = matches!(
-                    (fresh.get(&id), current.as_ref()),
-                    (Some(recorded), Some(current)) if recorded == current
-                );
-                if !recorded {
-                    if appended_untouched(&mut manifests, &appends, id, current.as_ref(), inputs)
+                let start = source_end;
+                source_end += fragment.count_rows(None).await? as u64;
+                if let Some(state) = state {
+                    let deleted = fragment
+                        .get_deletion_vector()
                         .await?
-                    {
-                        appended.push(offset..offset + live);
-                    } else {
-                        all_fresh = false;
-                        break;
+                        .map(|deleted| RoaringBitmap::from(deleted.as_ref()))
+                        .unwrap_or_default();
+                    let physical_rows = fragment.physical_rows().await? as u64;
+                    let live_rank = |offset: u32| {
+                        let offset_u64 = u64::from(offset);
+                        (offset_u64 < physical_rows && !deleted.contains(offset))
+                            .then(|| start + offset_u64 - deleted.rank(offset))
+                    };
+                    match state {
+                        DirtyRows::Rows(offsets) => {
+                            dirty.extend(offsets.iter().filter_map(live_rank))
+                        }
+                        DirtyRows::AllExcept(clean) => {
+                            dirty.insert_range(start..source_end);
+                            for rank in clean.iter().filter_map(live_rank) {
+                                dirty.remove(rank);
+                            }
+                        }
                     }
                 }
-                offset += live;
             }
-            if !all_fresh {
+            if !group.ordered && clean_group {
+                carried
+                    .inherited
+                    .extend(signatures_for(&after, &group.produced, inputs)?);
                 continue;
             }
-            let after = manifests.at(version).await?;
-            // The products in order, each with its share of the appended
-            // rows; a value there was supplied by the append, not computed.
-            let mut base = 0u64;
-            let mut unfilled = true;
-            for id in &produced {
-                let rows = match after.get_fragment(*id as usize) {
-                    Some(fragment) => fragment.count_rows(None).await? as u64,
-                    None => 0,
-                };
-                let local: Vec<Range<u64>> = appended
-                    .iter()
-                    .filter(|range| range.start < base + rows && range.end > base)
-                    .map(|range| range.start.max(base) - base..range.end.min(base + rows) - base)
-                    .collect();
-                if !local.is_empty() && holds_values_in(after, *id, column, &local).await? {
-                    unfilled = false;
-                    break;
+            let mut destination_end = 0;
+            let mut inherited = Vec::with_capacity(group.produced.len());
+            for id in group.produced {
+                let fragment = after
+                    .get_fragment(id as usize)
+                    .expect("resolved by step_at");
+                let start = destination_end;
+                let rows = fragment.physical_rows().await? as u64;
+                destination_end += rows;
+                if fragment.metadata().deletion_file.is_some()
+                    || rows > u64::from(u32::MAX)
+                    || destination_end > source_end
+                {
+                    continue 'group;
                 }
-                base += rows;
+                if dirty.range_cardinality(start..destination_end) == rows {
+                    continue;
+                }
+                let mut offsets = dirty.iter();
+                offsets.advance_to(start);
+                let dirty_rows = offsets
+                    .take_while(|offset| *offset < destination_end)
+                    .map(|offset| (offset - start) as u32)
+                    .collect::<RoaringBitmap>();
+                let signature =
+                    fragment_input_signature(&after_bases, fragment.metadata(), inputs)?;
+                inherited.push((id, signature, dirty_rows));
             }
-            if !unfilled {
-                continue;
-            }
-            for id in &produced {
-                if let Some(signature) = signature_of(after, *id, inputs)? {
-                    fresh.insert(*id, signature.clone());
-                    inherited.insert(*id, signature);
-                    if source_dirty {
-                        inherited.remove(id);
-                        dirty_products.insert(*id);
-                        known_dirty.insert(*id);
-                    } else {
-                        known_dirty.remove(id);
+            if destination_end == source_end {
+                for (id, signature, dirty_rows) in inherited {
+                    carried.inherited.insert(id, signature);
+                    if !dirty_rows.is_empty() {
+                        carried.row_state.insert(id, DirtyRows::Rows(dirty_rows));
                     }
                 }
             }
         }
     }
-    Ok(CarriedForward {
-        inherited,
-        dirty_products,
-    })
+    Ok(carried)
 }
 
 /// Decide what is stale, from the manifest alone.
@@ -1382,7 +1526,7 @@ pub async fn staleness_against(
         }
         StoredFreshnessState::Present { state: stored, .. } => stored,
     };
-    staleness_from_state(dataset, column, definition_version, inputs, stored).await
+    staleness_from_state(dataset, column, definition_version, inputs, &stored).await
 }
 
 async fn staleness_from_state(
@@ -1390,7 +1534,7 @@ async fn staleness_from_state(
     column: &str,
     definition_version: &str,
     inputs: &InputFields,
-    stored: FreshnessState,
+    stored: &FreshnessState,
 ) -> Result<StalenessPlan> {
     let stored_version = field_meta(dataset, column, DEFINITION_VERSION_META_KEY);
     if stored_version.is_some_and(|version| version != definition_version) {
@@ -1409,12 +1553,12 @@ async fn staleness_from_state(
         .iter()
         .any(|fragment| !stored.contains_key(&(fragment.id() as u32)));
     let carried = if unrecorded {
-        carried_forward(dataset, column, &stored, &row_state, inputs).await?
+        carried_forward(dataset, column, stored, row_state, inputs).await?
     } else {
         CarriedForward::default()
     };
     let mut inherited = carried.inherited;
-    let mut dirty = carried.dirty_products;
+    let mut dirty = HashSet::new();
     let mut row_dirty = RowStateMap::new();
     let pending = match field_meta(dataset, column, PENDING_FILL_SIGNATURE_META_KEY) {
         Some(reference) if unrecorded => {
@@ -1436,15 +1580,20 @@ async fn staleness_from_state(
         let id = fragment.id() as u32;
         live.insert(id);
         let current = fragment_input_signature(&bases, fragment.metadata(), inputs)?;
-        if !stored.contains_key(&id) && !dirty.contains(&id) && pending.get(&id) == Some(&current) {
+        if !stored.contains_key(&id) && pending.get(&id) == Some(&current) {
             pending_fill.insert(id, current);
         } else if stored.get(&id).or_else(|| inherited.get(&id)) != Some(&current) {
             dirty.insert(id);
-        } else if let Some(rows) = row_state.get(&id) {
+        } else if let Some(rows) = row_state.get(&id).or_else(|| carried.row_state.get(&id)) {
             row_dirty.insert(id, rows.clone());
         }
     }
-    inherited.retain(|id, _| live.contains(id) && !dirty.contains(id));
+    inherited.retain(|id, _| {
+        live.contains(id)
+            && !stored.contains_key(id)
+            && !dirty.contains(id)
+            && !pending_fill.contains_key(id)
+    });
     row_dirty.retain(|id, _| live.contains(id) && !dirty.contains(id));
     Ok(StalenessPlan {
         recompute_all: false,
@@ -1481,7 +1630,7 @@ pub async fn strict_freshness_against(
         ));
     };
     let staleness =
-        staleness_from_state(dataset, column, definition_version, inputs, stored.clone()).await?;
+        staleness_from_state(dataset, column, definition_version, inputs, &stored).await?;
     if !stored.failure_evidence_recorded {
         return Ok(StrictFreshness::Uncertified { staleness });
     }
@@ -1605,6 +1754,7 @@ async fn record_freshness_impl(
         StoredSignatures::Absent
     );
     let mut entries = SignatureMap::new();
+    let mut inherited = None;
     if let Some((pinned, staleness)) = pinned {
         if absent {
             let all: Vec<u32> = pinned
@@ -1614,11 +1764,15 @@ async fn record_freshness_impl(
                 .collect();
             entries = signatures_for(pinned, &all, inputs)?;
         } else {
-            entries = staleness.inherited.clone();
+            inherited = Some(&staleness.inherited);
         }
     }
     entries.extend(computed);
-    if entries.is_empty() && !absent && failures.is_none_or(FailureEvidence::is_empty) {
+    if entries.is_empty()
+        && inherited.is_none_or(SignatureMap::is_empty)
+        && !absent
+        && failures.is_none_or(FailureEvidence::is_empty)
+    {
         return Ok(FreshnessRecord::default());
     }
     let fragments: Vec<u32> = entries.keys().copied().collect();
@@ -1632,7 +1786,7 @@ async fn record_freshness_impl(
     let scoped_failures = failures
         .map(|failures| failures.for_fragments(&verified_fragments))
         .filter(|failures| !failures.is_empty());
-    let version = write_signatures_impl(
+    let state = merge_signatures(
         latest,
         column,
         definition_version,
@@ -1641,10 +1795,23 @@ async fn record_freshness_impl(
         scoped_failures.as_ref(),
     )
     .await?;
+    let mut carried_count = 0;
+    let mut carried_moved = 0;
+    for (id, signature) in inherited.into_iter().flatten() {
+        if fragments.binary_search(id).is_err() {
+            if state.signatures.get(id) == Some(signature) {
+                carried_count += 1;
+            } else {
+                carried_moved += 1;
+            }
+        }
+    }
+    let write =
+        write_freshness_state(latest, column, definition_version, state, false, None).await?;
     Ok(FreshnessRecord {
-        version: Some(version),
-        recorded,
-        moved: fragments.len() - recorded,
+        version: Some(write.version),
+        recorded: recorded + carried_count,
+        moved: fragments.len() - recorded + carried_moved,
     })
 }
 
@@ -1852,7 +2019,8 @@ pub async fn preserve_function_freshness(
                 continue;
             };
             let stale =
-                staleness_against(&before, column, binding.binding_id(), &old_inputs).await?;
+                staleness_from_state(&before, column, binding.binding_id(), &old_inputs, &state)
+                    .await?;
             if stale.recompute_all
                 || sources.iter().any(|id| {
                     before.get_fragment(*id as usize).is_none() || stale.needs_recompute(*id as u32)
@@ -1860,13 +2028,15 @@ pub async fn preserve_function_freshness(
             {
                 continue;
             }
-            // Advancing recorded_at must also carry unrelated compactions
-            // already proven fresh at the write's source version.
+            // Advance recorded_at with the untouched rewrite products' exact
+            // row state. An input-preserving write can leave those groups alone.
+            let mut inherited = SignatureMap::new();
             for (id, signature) in stale.inherited {
                 if signature_of(dataset, id, &new_inputs)?.as_ref() == Some(&signature) {
-                    state.signatures.insert(id, signature);
+                    inherited.insert(id, signature);
                 }
             }
+            state.inherit(inherited, &stale.row_dirty);
             let needs_fill = matches!(write, FunctionWrite::Merge { num_inserted_rows, .. } if num_inserted_rows > 0)
                 || sources
                     .iter()
@@ -1944,26 +2114,7 @@ pub async fn write_signatures(
     definition_version: &str,
     entries: SignatureMap,
 ) -> Result<u64> {
-    write_signatures_impl(dataset, column, definition_version, None, entries, None).await
-}
-
-async fn write_signatures_impl(
-    dataset: &mut Dataset,
-    column: &str,
-    definition_version: &str,
-    inputs: Option<&InputFields>,
-    entries: SignatureMap,
-    failures: Option<&FailureEvidence>,
-) -> Result<u64> {
-    let state = merge_signatures(
-        dataset,
-        column,
-        definition_version,
-        inputs,
-        entries,
-        failures,
-    )
-    .await?;
+    let state = merge_signatures(dataset, column, definition_version, None, entries, None).await?;
     Ok(
         write_freshness_state(dataset, column, definition_version, state, false, None)
             .await?
@@ -2007,6 +2158,10 @@ async fn merge_signatures(
     };
     if definition_changed {
         state = FreshnessState::default();
+    } else if !state_unreadable && let Some(inputs) = inputs {
+        let plan =
+            staleness_from_state(dataset, column, definition_version, inputs, &state).await?;
+        state.inherit(plan.inherited, &plan.row_dirty);
     }
     let recomputed: HashSet<u32> = entries.keys().copied().collect();
     let signatures_changed = entries
@@ -2439,6 +2594,12 @@ async fn row_repair_state(
             .collect();
         freshness.failure_coverage.clear();
         freshness.failed_rows.clear();
+    } else if !was_absent {
+        // The next stamp becomes the start of history replay. Record all
+        // verified rewrite products, including groups outside this wave.
+        let plan =
+            staleness_from_state(dataset, column, definition_version, inputs, &freshness).await?;
+        freshness.inherit(plan.inherited, &plan.row_dirty);
     }
 
     for (fragment_id, repair) in repairs {
@@ -2784,6 +2945,8 @@ async fn finish_row_repair_impl(
             "row repair dirty intent changed before finalization".to_string(),
         ));
     }
+    let plan = staleness_from_state(dataset, column, definition_version, inputs, &state).await?;
+    state.inherit(plan.inherited, &plan.row_dirty);
     state.basis = token.basis.clone();
     let write = write_freshness_state(
         dataset,
@@ -2850,12 +3013,13 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    use arrow_array::RecordBatchIterator;
+    use arrow_array::{Array, RecordBatchIterator, UInt64Array};
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use lance::dataset::{
         MergeInsertBuilder, MergeInsertWriteMode, NewColumnTransform, WhenMatched, WhenNotMatched,
         WriteMode, WriteParams,
     };
+    use lance_core::ROW_ADDR;
     use lance_file::version::ConcreteFileVersion;
     use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 
@@ -5181,6 +5345,204 @@ mod tests {
         let plan = plan(&dataset).await;
         assert!(plan.dirty.contains(&product), "{plan:?}");
         assert!(!plan.row_dirty.contains_key(&product), "{plan:?}");
+    }
+
+    #[tokio::test]
+    async fn ordered_compaction_carries_live_dirty_ranks_across_destinations_and_repair() {
+        use lance::dataset::UpdateBuilder;
+        use lance::dataset::optimize::{CompactionOptions, compact_files};
+        use lance_core::utils::address::RowAddress;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(dir.path().to_str().unwrap()).await;
+        stamp_all(&mut dataset).await;
+        let definition = definition_version(EXPRESSION);
+        let input_fields = inputs(&dataset);
+        let initially_dirty = BTreeMap::from([
+            (0, RoaringBitmap::from_iter([0, 1, 17, 46])),
+            (1, RoaringBitmap::from_iter([2, 29])),
+        ]);
+        let repairs = initially_dirty
+            .iter()
+            .map(|(&id, rows)| (id, repair(&dataset, id, rows.clone())))
+            .collect();
+        let token = begin_row_repair(
+            &mut dataset,
+            COLUMN,
+            &definition,
+            &input_fields,
+            "initial-intent",
+            &repairs,
+        )
+        .await
+        .unwrap();
+        finish_row_repair(
+            &mut dataset,
+            COLUMN,
+            &definition,
+            &input_fields,
+            &token,
+            &BTreeMap::new(),
+            &initially_dirty,
+            None,
+        )
+        .await
+        .unwrap();
+        let update = UpdateBuilder::new(Arc::new(dataset))
+            .update_where("id IN (1, 4, 78)")
+            .unwrap()
+            .set("value", "value + 100")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        dataset = update.new_dataset.as_ref().clone();
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 60,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let expected = [0, 1, 4, 17, 46, 52, 78, 79];
+        let carried = plan(&dataset).await;
+        assert!(carried.dirty.is_empty(), "{carried:?}");
+        assert!(
+            carried.row_dirty.len() > 1,
+            "expected mixed products on both sides of a boundary: {carried:?}"
+        );
+        let batch = dataset
+            .scan()
+            .project(&["id"])
+            .unwrap()
+            .with_row_address()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::Int32Array>()
+            .unwrap();
+        let addresses = batch
+            .column_by_name(ROW_ADDR)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        let mut actual = Vec::new();
+        for (id, address) in ids.values().iter().zip(addresses.values()) {
+            let address = RowAddress::from(*address);
+            if carried
+                .row_dirty
+                .get(&address.fragment_id())
+                .is_some_and(|rows| {
+                    rows.live_dirty_rows(&RoaringBitmap::from_iter([address.row_offset()]))
+                        .contains(address.row_offset())
+                })
+            {
+                actual.push(*id);
+            }
+        }
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+
+        // A wave completes only one of the dirty rows. Its new sidecar must
+        // retain all other dirty rows and only those rows, across both products.
+        let (&id, DirtyRows::Rows(dirty)) = carried.row_dirty.first_key_value().unwrap() else {
+            panic!("expected individual dirty offsets");
+        };
+        let filled = RoaringBitmap::from_iter([dirty.min().unwrap()]);
+        let repairs = BTreeMap::from([(id, repair(&dataset, id, filled.clone()))]);
+        let mut expected_dirty = carried.row_dirty;
+        expected_dirty.get_mut(&id).unwrap().mark_clean(&filled);
+        let token = begin_row_repair(
+            &mut dataset,
+            COLUMN,
+            &definition,
+            &input_fields,
+            "partial-wave",
+            &repairs,
+        )
+        .await
+        .unwrap();
+        finish_row_repair(
+            &mut dataset,
+            COLUMN,
+            &definition,
+            &input_fields,
+            &token,
+            &BTreeMap::from([(id, filled)]),
+            &BTreeMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let after = plan(&dataset).await;
+        assert!(after.dirty.is_empty(), "{after:?}");
+        assert_eq!(after.row_dirty, expected_dirty);
+        assert!(
+            after.inherited.is_empty(),
+            "inherited state should be persisted: {after:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rewrite_whose_predecessor_was_cleaned_up_is_dirty() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut dataset = table(uri).await;
+        stamp_all(&mut dataset).await;
+        let product = compact(&mut dataset).await;
+        let predecessor = dataset
+            .checkout_version(dataset.version_id() - 1)
+            .await
+            .unwrap();
+        let path = predecessor.manifest_location().path.clone();
+        let store = dataset.object_store(None).await.unwrap();
+        store.delete(&path).await.unwrap();
+        let dataset = Dataset::open(uri).await.unwrap();
+        assert!(matches!(
+            dataset.checkout_version(predecessor.version_id()).await,
+            Err(lance_core::Error::DatasetNotFound { .. })
+        ));
+        assert_eq!(plan(&dataset).await.dirty, HashSet::from([product]));
+    }
+
+    #[tokio::test]
+    async fn history_reads_have_a_bounded_window_and_replay_in_version_order() {
+        use futures::channel::oneshot;
+        use std::cell::RefCell;
+
+        let last = CARRY_FORWARD_READ_CONCURRENCY as u64 + 2;
+        let started = RefCell::new(Vec::new());
+        let (release, first) = oneshot::channel();
+        let mut first = Some(first);
+        let reads = buffered_history(1..=last, |version| {
+            let wait = if version == 1 { first.take() } else { None };
+            let started = &started;
+            async move {
+                started.borrow_mut().push(version);
+                if let Some(wait) = wait {
+                    wait.await.unwrap();
+                }
+                version
+            }
+        });
+        futures::pin_mut!(reads);
+        assert!(futures::poll!(reads.next()).is_pending());
+        assert_eq!(started.borrow().len(), CARRY_FORWARD_READ_CONCURRENCY);
+        release.send(()).unwrap();
+        assert_eq!(
+            reads.collect::<Vec<_>>().await,
+            (1..=last).collect::<Vec<_>>()
+        );
     }
 
     /// Strip the refresh's own keys: a column from before signatures existed.
