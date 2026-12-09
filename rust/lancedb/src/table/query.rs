@@ -772,38 +772,50 @@ async fn resolve_paginated_dataset(
 ) -> Result<Arc<lance::Dataset>> {
     let mut dataset = table.dataset.get().await?;
     if let Some(token) = page_token.filter(|token| !token.is_empty()) {
-        let token_version = lance::dataset::scanner::decode_page_token_snapshot_version(token)
+        let decoded = lance::dataset::scanner::decode_page_token(token)
             .map_err(|err| Error::pagination(err.into()))?;
-        if let Some(token_version) = token_version
-            && table.dataset.time_travel_version().is_none()
-            && dataset.manifest().version != token_version
-        {
-            let target_ref = lance::dataset::refs::Ref::Version(
-                table.dataset.current_branch(),
-                Some(token_version),
-            );
-            dataset = Arc::new(dataset.checkout_version(target_ref).await.map_err(
-                |err| match err {
-                    lance_core::Error::DatasetNotFound { .. } => {
-                        Error::pagination(PaginationError::SnapshotExpired {
-                            version: token_version,
-                            message: err.to_string(),
-                        })
-                    }
-                    other => other.into(),
-                },
-            )?);
+        if let Some(tok) = decoded {
+            let token_version = tok.snapshot_version;
+            if table.dataset.time_travel_version().is_none()
+                && dataset.manifest().version != token_version
+            {
+                let target_ref = lance::dataset::refs::Ref::Version(
+                    table.dataset.current_branch(),
+                    Some(token_version),
+                );
+                dataset =
+                    Arc::new(dataset.checkout_version(target_ref).await.map_err(
+                        |err| match err {
+                            lance_core::Error::DatasetNotFound { .. } => {
+                                Error::pagination(PaginationError::SnapshotExpired {
+                                    version: token_version,
+                                    message: err.to_string(),
+                                })
+                            }
+                            other => other.into(),
+                        },
+                    )?);
+            }
+            let snapshot_version = dataset.manifest().version;
+            let snapshot_id = dataset.snapshot_identity().ok_or_else(|| {
+                Error::pagination_unsupported(
+                    "cursor pagination requires a manifest with a stable snapshot identity",
+                )
+            })?;
+            if tok.snapshot_version != snapshot_version || tok.snapshot_id != snapshot_id.as_str() {
+                return Err(Error::pagination(PaginationError::SnapshotMismatch {
+                    message: format!(
+                        "token snapshot (version={}, id={}) does not match opened dataset (version={}, id={})",
+                        tok.snapshot_version,
+                        tok.snapshot_id,
+                        snapshot_version,
+                        snapshot_id.as_str()
+                    ),
+                }));
+            }
         }
     }
     Ok(dataset)
-}
-
-pub(crate) async fn paginated_snapshot_schema(
-    table: &NativeTable,
-    page_token: &str,
-) -> Result<arrow_schema::SchemaRef> {
-    let dataset = resolve_paginated_dataset(table, Some(page_token)).await?;
-    Ok(Arc::new(dataset.schema().into()))
 }
 
 pub(crate) async fn paginated_output_schema(

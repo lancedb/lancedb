@@ -260,8 +260,57 @@ describe("Cursor pagination", () => {
       ).rejects.toThrow(LanceTimeoutError);
       expect(Date.now() - startResult).toBeLessThan(500);
       releaseSnapshot();
+
+      // Max u32 timeoutMs (0xffffffff) must NOT overflow Node setTimeout into a 1ms timeout.
+      native.querySnapshot = origQuerySnapshot;
+      const hugeTimeoutPage = await table
+        .query()
+        .paginate(2)
+        .toPage({ timeoutMs: 0xffffffff });
+      expect(hugeTimeoutPage.toArray().length).toBe(2);
     } finally {
       native.querySnapshot = origQuerySnapshot;
     }
+
+    // AutoQuery must NOT invoke embedding provider after timeoutMs already expired.
+    const { createAutoQuery } = await import("../lancedb/query");
+    let releaseSlowSnapshot!: () => void;
+    let embeddingCalls = 0;
+    const fakeSchema = await table.schema();
+    fakeSchema.metadata.set("embedding_functions", '[{"name":"fake"}]');
+    // Build an IPC buffer whose schema carries embedding_functions metadata.
+    const arrow = await import("apache-arrow");
+    const fakeArrowTbl = new arrow.Table(fakeSchema, []);
+    const fakeSchemaIpc = Buffer.from(arrow.tableToIPC(fakeArrowTbl, "stream"));
+    const fakeNativeTable = {
+      isNative: () => true,
+      querySnapshot: async () => {
+        await new Promise<void>((resolve) => {
+          releaseSlowSnapshot = resolve;
+        });
+        return {
+          schema: async () => fakeSchemaIpc,
+          query: () => {
+            throw new Error("should not reach query after timeout");
+          },
+        };
+      },
+    };
+    const auto = createAutoQuery(
+      fakeNativeTable as never,
+      "hello",
+      null,
+      async () => {
+        embeddingCalls += 1;
+        return { column: "vector", vector: [1, 0] };
+      },
+    );
+    await expect(auto.paginate(1).toPage({ timeoutMs: 15 })).rejects.toThrow(
+      LanceTimeoutError,
+    );
+    expect(embeddingCalls).toBe(0);
+    releaseSlowSnapshot();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(embeddingCalls).toBe(0);
   });
 });

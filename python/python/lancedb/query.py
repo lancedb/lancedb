@@ -3919,6 +3919,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             ``"bytes"`` returns payload bytes for supported row-addressable blob
             columns and raises for blobs inside lists.
         """
+        self._reject_paginated_terminal()
         return self._to_arrow_with_schema(timeout=timeout, blob_mode=blob_mode)
 
     def _to_arrow_with_schema(
@@ -3928,6 +3929,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         blob_mode: BlobMode = "lazy",
         schema: Optional[pa.Schema] = None,
     ) -> pa.Table:
+        self._reject_paginated_terminal()
         blob_sources, schema = self._prepare_blob_execution(blob_mode, schema=schema)
         if blob_mode != "lazy" and (schema is None or schema_has_blob_field(schema)):
             # Materialize in lazy mode so reranking runs once over the full
@@ -5756,21 +5758,7 @@ class AsyncQueryBase(object):
             return
 
         if schema is None:
-            if self._page_token:
-                if (
-                    self._page_size is None
-                    or self._explicit_limit
-                    or self._explicit_offset
-                    or not self._table._inner._is_native()
-                ):
-                    self._blob_auto_row_id = False
-                    self._blob_paths = ()
-                    return
-                schema = await self._table._inner._paginated_snapshot_schema(
-                    self._page_token
-                )
-            else:
-                schema = await self._table.schema()
+            schema = await self._table.schema()
         if not schema_has_blob_field(schema):
             self._blob_auto_row_id = False
             self._blob_paths = ()
@@ -5971,7 +5959,7 @@ class AsyncQueryBase(object):
                     "total_hits is unavailable for hybrid or reranked queries"
                 )
             return AsyncQueryResult(None, await self.to_batches())
-        if not self._blob_row_id_prepared:
+        if not is_paginated and not self._blob_row_id_prepared:
             await self._maybe_add_blob_row_id()
         return AsyncQueryResult(await self._inner.execute_with_metadata(track, cap))
 
@@ -6190,21 +6178,7 @@ class AsyncQueryBase(object):
         if blob_mode == "lazy" or self._table is None:
             return {}
         if schema is None:
-            if self._page_token:
-                if (
-                    self._page_size is None
-                    or self._explicit_limit
-                    or self._explicit_offset
-                    or not self._table._inner._is_native()
-                ):
-                    self._blob_auto_row_id = False
-                    self._blob_paths = ()
-                    return
-                schema = await self._table._inner._paginated_snapshot_schema(
-                    self._page_token
-                )
-            else:
-                schema = await self._table.schema()
+            schema = await self._table.schema()
         if not schema_has_blob_field(schema):
             return {}
         projection = _inner_query_projection(self._inner)

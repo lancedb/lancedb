@@ -149,11 +149,13 @@ def test_sync_d1_guards_and_error_types(tmp_path):
     with pytest.raises(ValueError):
         table.search().to_page()
 
-    # Legacy non-metadata terminals reject paginated queries (including hybrid).
+    # Legacy non-metadata terminals reject paginated queries (vector & hybrid too).
     with pytest.raises(ValueError, match="to_page"):
         table.search().paginate(2).to_arrow()
     with pytest.raises(ValueError, match="to_page"):
         table.search().paginate(2).to_batches()
+    with pytest.raises(ValueError, match="to_page"):
+        table.search([1.0, 0.0]).paginate(2).to_arrow()
     with pytest.raises(ValueError, match="to_page"):
         table.search(query_type="hybrid").vector([1.0, 0.0]).text("hello").paginate(
             2
@@ -324,7 +326,9 @@ async def test_continuation_schema_stability_and_blob_pandas_guard(tmp_path):
     assert [row["id"] for row in p2.to_list()] == [2]
 
     # 2. Local disk blob table must reject sync and async `to_pandas()` on
-    # paginated queries instead of bypassing into Lance scanner.
+    # paginated queries instead of bypassing into Lance scanner, and its
+    # `output_schema()` must match `to_page().schema` across pages without
+    # injecting an unrequested `_rowid` column.
     with pytest.raises(ValueError, match="to_page"):
         sync_tbl.search().paginate(1).to_pandas()
     async_db = await lancedb.connect_async(tmp_path / "blob_add")
@@ -332,8 +336,17 @@ async def test_continuation_schema_stability_and_blob_pandas_guard(tmp_path):
     with pytest.raises(ValueError, match="to_page"):
         await async_tbl.query().paginate(1).to_pandas()
 
+    blob_q1 = async_tbl.query().paginate(1)
+    blob_out_schema = await blob_q1.output_schema()
+    blob_p1 = await blob_q1.to_page()
+    assert blob_out_schema.names == ["id", "image"]
+    assert blob_p1.schema.names == blob_out_schema.names
+    blob_q2 = async_tbl.query().paginate(1, page_token=blob_p1.next_page_token)
+    blob_p2 = await blob_q2.to_page()
+    assert blob_p2.schema.names == blob_out_schema.names
+
     # 3. Continuation `output_schema()` matches `to_page().schema` after dropping
-    # a column in a newer version.
+    # a column in a newer version, and rejects stale drop+recreate tokens.
     evo_db = await lancedb.connect_async(tmp_path / "schema_evo")
     evo_tbl = await evo_db.create_table(
         "items",
@@ -346,3 +359,9 @@ async def test_continuation_schema_stability_and_blob_pandas_guard(tmp_path):
     assert (await continuation.output_schema()).names == ["id", "oldcol"]
     second = await continuation.to_page()
     assert second.schema.names == ["id", "oldcol"]
+
+    stale_token = first.next_page_token
+    await evo_db.drop_table("items")
+    recreated = await evo_db.create_table("items", data=pa.table({"new_name": [1, 2]}))
+    with pytest.raises(SnapshotMismatchError):
+        await recreated.query().paginate(1, page_token=stale_token).output_schema()

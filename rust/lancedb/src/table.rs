@@ -717,13 +717,6 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
             inspect page.schema from execute_page() or result.schema() from execute_with_metadata()",
         ))
     }
-    /// Resolve the table schema of the snapshot referenced by `page_token`.
-    #[doc(hidden)]
-    async fn paginated_snapshot_schema(&self, _page_token: &str) -> Result<SchemaRef> {
-        Err(Error::pagination_unsupported(
-            "resolving historical snapshot schema from page_token is unavailable on this table",
-        ))
-    }
     /// Explain the plan for a query.
     async fn explain_plan(&self, query: &AnyQuery, verbose: bool) -> Result<String> {
         let plan = self.create_plan(query, Default::default()).await?;
@@ -5183,10 +5176,6 @@ impl BaseTable for NativeTable {
 
     async fn paginated_output_schema(&self, query: &AnyQuery) -> Result<SchemaRef> {
         query::paginated_output_schema(self, query).await
-    }
-
-    async fn paginated_snapshot_schema(&self, page_token: &str) -> Result<SchemaRef> {
-        query::paginated_snapshot_schema(self, page_token).await
     }
 
     async fn analyze_plan(

@@ -561,6 +561,8 @@ function addQueryVectorToNative(
   }
 }
 
+const MAX_NODE_TIMEOUT_MS = 0x7fffffff;
+
 async function awaitWithDeadline<T>(
   promise: Promise<T>,
   deadlineMs: number,
@@ -572,17 +574,30 @@ async function awaitWithDeadline<T>(
     throw new LanceTimeoutError(`Query timeout after ${timeoutMs} ms`);
   }
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let settled = false;
   try {
     return await Promise.race([
       promise,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          void promise.catch(() => undefined);
-          reject(new LanceTimeoutError(`Query timeout after ${timeoutMs} ms`));
-        }, remainingMs);
+        const schedule = () => {
+          if (settled) {
+            return;
+          }
+          const left = deadlineMs - Date.now();
+          if (left <= 0) {
+            void promise.catch(() => undefined);
+            reject(
+              new LanceTimeoutError(`Query timeout after ${timeoutMs} ms`),
+            );
+            return;
+          }
+          timer = setTimeout(schedule, Math.min(left, MAX_NODE_TIMEOUT_MS));
+        };
+        schedule();
       }),
     ]);
   } finally {
+    settled = true;
     if (timer !== undefined) {
       clearTimeout(timer);
     }
@@ -592,6 +607,7 @@ async function awaitWithDeadline<T>(
 type PrepareQuery<T> = (
   trackTotalHits: boolean,
   hasPageToken?: boolean,
+  deadlineMs?: number,
 ) => Promise<T>;
 
 /** Common methods supported by all query types
@@ -676,11 +692,18 @@ export class QueryBase<
    *
    * @hidden
    */
-  protected async getInner(trackTotalHits = false): Promise<NativeQueryType> {
+  protected async getInner(
+    trackTotalHits = false,
+    deadlineMs?: number,
+  ): Promise<NativeQueryType> {
     if (this.deferred) {
       const calls = [...this.deferred.calls];
       const inner = bindErrorTranslator(
-        await this.deferred.prepare(trackTotalHits, this.hasPageToken()),
+        await this.deferred.prepare(
+          trackTotalHits,
+          this.hasPageToken(),
+          deadlineMs,
+        ),
       );
       for (const call of calls) call(inner);
       return inner;
@@ -851,7 +874,11 @@ export class QueryBase<
       timeoutMs !== undefined ? Date.now() + timeoutMs : undefined;
     const query =
       deadlineMs !== undefined
-        ? await awaitWithDeadline(this.getInner(track), deadlineMs, timeoutMs!)
+        ? await awaitWithDeadline(
+            this.getInner(track, deadlineMs),
+            deadlineMs,
+            timeoutMs!,
+          )
         : await this.getInner(track);
     const remainingMs =
       deadlineMs !== undefined
@@ -1193,7 +1220,11 @@ export class StandardQueryBase<
       timeoutMs !== undefined ? Date.now() + timeoutMs : undefined;
     const query =
       deadlineMs !== undefined
-        ? await awaitWithDeadline(this.getInner(track), deadlineMs, timeoutMs!)
+        ? await awaitWithDeadline(
+            this.getInner(track, deadlineMs),
+            deadlineMs,
+            timeoutMs!,
+          )
         : await this.getInner(track);
     const remainingMs =
       deadlineMs !== undefined
@@ -1390,9 +1421,10 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
   /** @hidden */
   protected override async getInner(
     trackTotalHits = false,
+    deadlineMs?: number,
   ): Promise<NativeVectorQuery> {
     if (trackTotalHits) throw unsupportedVectorMetadata();
-    return super.getInner();
+    return super.getInner(false, deadlineMs);
   }
 
   /**
@@ -1760,12 +1792,21 @@ export function createAutoQuery(
   const createInner = async (
     trackTotalHits: boolean,
     hasPageToken = false,
+    deadlineMs?: number,
   ): Promise<NativeQuery | NativeVectorQuery> => {
+    const checkDeadline = () => {
+      if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+        throw new LanceTimeoutError(
+          "Query timeout exceeded during preparation",
+        );
+      }
+    };
     if (trackTotalHits && !table.isNative()) {
       throw new UnsupportedMetadataError(
         "total_hits is unavailable on Enterprise tables",
       );
     }
+    checkDeadline();
     if (hasPageToken) {
       // Continuations must not resolve a fresh latest snapshot or re-route to
       // vector search based on newer schema metadata; keep the table handle's
@@ -1776,6 +1817,7 @@ export function createAutoQuery(
       return inner;
     }
     const route = await snapshotRoute();
+    checkDeadline();
     if (route.embeddingMetadata === undefined) {
       const inner = route.table.query();
       inner.fullTextSearch({ query, columns });
@@ -1801,6 +1843,7 @@ export function createAutoQuery(
       }
       throw error;
     }
+    checkDeadline();
 
     return nearestToEmbedding(route.table.query(), embedding);
   };
@@ -1821,7 +1864,12 @@ export function createEmbeddingQuery(
 ): VectorQuery {
   let embedding: Promise<QueryEmbedding> | undefined;
   return new VectorQuery(
-    async () => {
+    async (_trackTotalHits, _hasPageToken, deadlineMs) => {
+      if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+        throw new LanceTimeoutError(
+          "Query timeout exceeded during preparation",
+        );
+      }
       embedding ??= getEmbedding();
       return nearestToEmbedding(table.query(), await embedding);
     },

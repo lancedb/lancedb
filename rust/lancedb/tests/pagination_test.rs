@@ -448,7 +448,7 @@ async fn test_snapshot_pin_query_mismatch_drop_recreate_and_gc_expired() {
     let err = recreated
         .query()
         .paginate(1)
-        .page_token(old_version_tok)
+        .page_token(old_version_tok.clone())
         .execute_page()
         .await
         .unwrap_err();
@@ -458,6 +458,22 @@ async fn test_snapshot_pin_query_mismatch_drop_recreate_and_gc_expired() {
             Some(PaginationError::SnapshotMismatch { .. })
         ),
         "expected SnapshotMismatch after drop+recreate at same version, got {err:?}"
+    );
+
+    // output_schema() must also validate SnapshotIdentity and reject the stale token.
+    let err = recreated
+        .query()
+        .paginate(1)
+        .page_token(old_version_tok)
+        .output_schema()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.pagination_error(),
+            Some(PaginationError::SnapshotMismatch { .. })
+        ),
+        "expected SnapshotMismatch from output_schema() after drop+recreate, got {err:?}"
     );
 }
 
