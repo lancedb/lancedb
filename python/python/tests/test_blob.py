@@ -1255,6 +1255,79 @@ def test_merge_insert_writes_python_bytes():
     assert blobs.to_pylist() == [b"updated", b"inserted"]
 
 
+@pytest.mark.parametrize("with_ranges", [False, True], ids=["two-field", "four-field"])
+@pytest.mark.parametrize(
+    "source_type",
+    [
+        pytest.param(None, id="python-bytes"),
+        pa.binary(),
+        pa.large_binary(),
+        pa.binary_view(),
+        pa.string(),
+        pa.large_string(),
+        pa.string_view(),
+        pytest.param(pa.struct([("data", pa.large_binary())]), id="data-struct"),
+        pa.null(),
+    ],
+    ids=str,
+)
+def test_partial_merge_insert_coerces_blob_v2(tmp_path, source_type, with_ranges):
+    base_dir, clip, payload = _initial_base_payloads(tmp_path)
+    expected = payload
+    value = payload
+    if source_type in (pa.string(), pa.large_string(), pa.string_view()):
+        value = clip.as_uri()
+    elif source_type is not None and pa.types.is_struct(source_type):
+        value = {"data": payload}
+    elif source_type == pa.null():
+        expected = value = None
+
+    if source_type is None:
+        updates = [{"id": 1, "image": value}, {"id": 2, "image": value}]
+    else:
+        images = pa.array([value, value], type=source_type)
+        view_storage_types = {
+            pa.binary_view(): pa.large_binary(),
+            pa.string_view(): pa.string(),
+        }
+        if source_type in view_storage_types:
+            try:
+                images.cast(view_storage_types[source_type])
+            except pa.ArrowNotImplementedError:
+                pytest.skip(f"PyArrow does not support casting {source_type}")
+        updates = pa.table({"id": [1, 2], "image": images})
+
+    initial = _blob_layout_data([{"id": 1, "image": {"data": b"before"}}], with_ranges)
+    initial = initial.append_column("label", pa.array(["preserved"]))
+    db = lancedb.connect(tmp_path / "db")
+    table = db.create_table(
+        "partial_blob_merge",
+        data=initial,
+        initial_bases=[lancedb.BasePath(path=base_dir.as_uri(), name="source")],
+    )
+    original_schema = table.schema
+    assert isinstance(original_schema.field("image").type, pa.ExtensionType)
+    result = (
+        table.merge_insert("id")
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .execute(updates)
+    )
+
+    assert result.num_updated_rows == 1
+    assert result.num_inserted_rows == 1
+    assert table.schema.equals(original_schema, check_metadata=True)
+    rows = (
+        table.search()
+        .select(["id", "label"])
+        .with_row_id(True)
+        .to_arrow()
+        .sort_by("id")
+    )
+    assert rows["label"].to_pylist() == ["preserved", None]
+    assert table.fetch_blobs("image", rows["_rowid"]).to_pylist() == [expected] * 2
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.parametrize("input_type", ["extension", "struct", "reader"])

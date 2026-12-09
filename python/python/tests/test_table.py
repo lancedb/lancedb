@@ -5167,6 +5167,43 @@ def test_merge_insert_subschema(mem_db: DBConnection, data_format):
     assert table.to_arrow().sort_by("id") == expected
 
 
+@pytest.mark.parametrize(
+    "source, expected",
+    [
+        (None, None),
+        ({"nested": None}, {"nested": None}),
+        ({"nested": {"a": 2}}, {"nested": {"a": 2, "b": "keep"}}),
+    ],
+    ids=["outer-null", "nested-null", "partial-struct"],
+)
+def test_merge_insert_struct_subschema(mem_db: DBConnection, source, expected):
+    nested = pa.field(
+        "nested",
+        pa.struct([("a", pa.int64()), ("b", pa.string())]),
+        metadata={b"custom": b"nested"},
+    )
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            pa.field("info", pa.struct([nested]), metadata={b"custom": b"value"}),
+            ("label", pa.string()),
+        ]
+    )
+    initial = pa.Table.from_pylist(
+        [{"id": 1, "info": {"nested": {"a": 1, "b": "keep"}}, "label": "kept"}],
+        schema=schema,
+    )
+    table = mem_db.create_table("struct_subschema", data=initial)
+    updates = pa.table({"id": [1], "info": [source]})
+
+    result = table.merge_insert("id").when_matched_update_all().execute(updates)
+
+    assert result.num_updated_rows == 1
+    output = table.to_arrow()
+    assert output.schema.equals(schema, check_metadata=True)
+    assert output.to_pylist() == [{"id": 1, "info": expected, "label": "kept"}]
+
+
 def test_repeated_partial_merge_insert_with_scalar_index(mem_db: DBConnection):
     def make_batch(start: int) -> pa.Table:
         return pa.table(

@@ -1355,6 +1355,31 @@ def test_cast_to_target_schema():
     assert output == expected
 
 
+def test_cast_subschema_preserves_struct_metadata_when_narrowing():
+    leaf = pa.field("a", pa.int64(), metadata={b"custom": b"leaf"})
+    nested = pa.field(
+        "nested",
+        pa.struct([leaf, pa.field("b", pa.string())]),
+        metadata={b"custom": b"nested"},
+    )
+    outer = pa.field(
+        "info",
+        pa.struct([nested, pa.field("other", pa.int64())]),
+        metadata={b"custom": b"value"},
+    )
+    target = pa.schema([outer, pa.field("omitted", pa.string())])
+    data = pa.table({"info": [{"nested": {"a": 1}}]})
+
+    result = _cast_to_target_schema(
+        data.to_reader(), target, allow_subschema=True
+    ).read_all()
+
+    narrowed_nested = nested.with_type(pa.struct([leaf]))
+    expected = pa.schema([outer.with_type(pa.struct([narrowed_nested]))])
+    assert result.schema.equals(expected, check_metadata=True)
+    assert result.to_pylist() == data.to_pylist()
+
+
 def test_cast_to_target_schema_coerces_binary_to_blob_v2():
     data = pa.table({"image": pa.array([b"hello", None], type=pa.binary())})
     target = pa.schema([lancedb.blob("image")])
@@ -1402,7 +1427,8 @@ def test_cast_to_target_schema_rejects_unsupported_blob_input(source_type, value
         _cast_to_target_schema(data.to_reader(), target)
 
 
-def test_cast_to_target_schema_coerces_binary_to_metadata_blob_struct():
+@pytest.mark.parametrize("partial", [False, True], ids=["full", "partial"])
+def test_cast_to_target_schema_coerces_binary_to_metadata_blob_struct(partial):
     storage = lancedb.blob("image").type.storage_type
     target = pa.schema(
         [
@@ -1417,8 +1443,12 @@ def test_cast_to_target_schema_coerces_binary_to_metadata_blob_struct():
         ]
     )
     data = pa.table({"image": pa.array([b"hello", None], type=pa.binary())})
+    if partial:
+        target = target.append(pa.field("omitted", pa.string()))
 
-    output = _cast_to_target_schema(data.to_reader(), target).read_all()
+    output = _cast_to_target_schema(
+        data.to_reader(), target, allow_subschema=partial
+    ).read_all()
 
     image = output["image"].chunk(0)
     assert not isinstance(image.type, pa.ExtensionType)
@@ -1426,6 +1456,23 @@ def test_cast_to_target_schema_coerces_binary_to_metadata_blob_struct():
         {"data": b"hello", "uri": None, "position": None, "size": None},
         None,
     ]
+
+
+def test_cast_subschema_preserves_metadata_on_partial_blob_struct():
+    storage = pa.struct(list(lancedb.blob("image").type.storage_type)[:2])
+    metadata = {b"ARROW:extension:name": b"lance.blob.v2"}
+    target = pa.schema(
+        [pa.field("image", storage, metadata=metadata), ("omitted", pa.string())]
+    )
+    data = pa.table({"image": [{"data": b"hello"}]})
+
+    output = _cast_to_target_schema(
+        data.to_reader(), target, allow_subschema=True
+    ).read_all()
+
+    expected = data.schema.field("image").with_metadata(metadata)
+    assert output.schema.equals(pa.schema([expected]), check_metadata=True)
+    assert output.to_pylist() == data.to_pylist()
 
 
 def test_cast_to_target_schema_labels_json_text_with_table_extension_metadata():
