@@ -33,6 +33,18 @@ class NormalizeText(str):
 
 
 @function
+class PrefixText(str):
+    def __new__(cls, **initialization):
+        return super().__new__(cls, "prefix:")
+
+    def __init__(self, strip_whitespace: bool = True):
+        self.strip_whitespace = strip_whitespace
+
+    def __call__(self, text: str) -> str:
+        return self + (text.strip() if self.strip_whitespace else text)
+
+
+@function
 class CountAndClose:
     def __init__(self, marker: str, close_fails: bool = False):
         self.marker = marker
@@ -112,10 +124,23 @@ def test_dry_run_constructs_class_with_no_initialization_fields():
     assert result.values.to_pylist() == ["abc"]
 
 
-def test_dry_run_resolves_nulls_with_an_unavailable_class_signature(tmp_path):
+@pytest.mark.parametrize(
+    "init", [{}, {"strip_whitespace": None}], ids=["missing", "null"]
+)
+def test_dry_run_uses_init_defaults_with_custom_new(init):
+    schema = pa.schema([pa.field("text", pa.string(), nullable=False)])
+    batch = pa.record_batch([pa.array([" AbC "])], schema=schema)
+    result = PrefixText.dry_run(batch, init=init)
+
+    assert result.initialization_error is None
+    assert result.values.to_pylist() == ["prefix:AbC"]
+
+
+@pytest.mark.parametrize("metaclass", ["UnavailableClassSignature", "ForwardingMeta"])
+def test_dry_run_uses_init_defaults_with_a_metaclass(tmp_path, metaclass):
     author = tmp_path / "author.py"
     author.write_text(
-        dedent("""\
+        dedent(f"""\
         from lancedb import function
 
         class UnavailableClassSignature(type):
@@ -123,8 +148,12 @@ def test_dry_run_resolves_nulls_with_an_unavailable_class_signature(tmp_path):
             def __signature__(cls):
                 raise ValueError("class signature is unavailable")
 
+        class ForwardingMeta(type):
+            def __call__(cls, *args, **kwargs):
+                return super().__call__(*args, **kwargs)
+
         @function
-        class AddOffset(metaclass=UnavailableClassSignature):
+        class AddOffset(metaclass={metaclass}):
             def __init__(self, adjustment: int | None, offset: int = 7):
                 self.offset = offset if adjustment is None else offset + adjustment
 
@@ -145,6 +174,7 @@ def test_dry_run_resolves_nulls_with_an_unavailable_class_signature(tmp_path):
 
     all_null = add_offset.dry_run(batch, init={"adjustment": None, "offset": None})
     assert all_null.initialization_error is None
+    assert all_null.batch_error is None
     assert all_null.values.to_pylist() == [17]
 
     nonempty = add_offset.dry_run(batch, init={"adjustment": 1, "offset": 0})

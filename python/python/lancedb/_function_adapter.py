@@ -2641,11 +2641,9 @@ class SourceFunction:
         values = initialization.to_pylist()[0]
         if inspect.isclass(entry):
             if any(value is None for value in values.values()):
-                try:
-                    parameters = inspect.signature(entry).parameters
-                except (TypeError, ValueError):
-                    # The SDK declares initialization fields from __init__.
-                    parameters = inspect.signature(entry.__init__).parameters
+                # The binding schema comes from __init__, even if the class
+                # signature describes __new__ or a metaclass instead.
+                parameters = inspect.signature(entry.__init__).parameters
                 values = {
                     name: value
                     for name, value in values.items()
