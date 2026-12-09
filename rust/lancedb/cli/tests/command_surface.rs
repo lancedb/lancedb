@@ -101,6 +101,35 @@ fn invalid_config_diagnostics_do_not_print_credentials() {
     }
 }
 
+/// Piped SQL that cannot run fails rather than printing usage and exiting 0.
+#[test]
+fn piped_sql_without_an_endpoint_fails() {
+    use std::io::Write;
+    let home = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lancedb"))
+        .env("HOME", home.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"SELECT 1 AS x\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stdout.contains("Usage:"), "{stdout}");
+    assert!(
+        stderr.contains("No Flight SQL endpoint is configured"),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn explicit_sql_requests_require_a_configured_endpoint() {
     for args in [

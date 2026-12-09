@@ -20,7 +20,7 @@ use rustyline::hint::Hinter;
 use rustyline::validate::Validator;
 use rustyline::{Editor, Helper};
 use sqlparser::dialect::{Dialect, GenericDialect};
-use sqlparser::tokenizer::{Location, Token, Tokenizer};
+use sqlparser::tokenizer::{Location, Token, Tokenizer, Whitespace};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -1722,6 +1722,12 @@ impl Dialect for ScriptDialect {
 
 /// Split only on SQL delimiter tokens, retaining the original spelling of each
 /// statement. Tokenize the whole script before executing any of its statements.
+///
+/// A backslash command (`\dt`, `\d table`) that starts where a statement could
+/// start ends at the end of its line or at a `;` on that line, as in the
+/// interactive shell and in psql scripts. Otherwise `\dt` and the SQL on the
+/// next line would be one command, and the metacommand would take the SQL as
+/// its arguments.
 fn split_sql_script(script: &str) -> Result<Vec<&str>> {
     let tokens = Tokenizer::new(&ScriptDialect::default(), script)
         .tokenize_with_location()
@@ -1743,8 +1749,50 @@ fn split_sql_script(script: &str) -> Result<Vec<&str>> {
     let mut commands = Vec::new();
     let mut start = 0;
     let mut has_statement = false;
+    // The byte offset and line of the backslash command being read, if any.
+    let mut metacommand: Option<(usize, u64)> = None;
     for token in tokens {
+        if let Some((meta_start, line)) = metacommand {
+            if token.span.start.line == line {
+                // A block comment or string that starts on the command's line
+                // and continues past it would put the rest of its text back in
+                // play as SQL, so reject the whole script before running any
+                // of it. Newlines and `--` comments end on the next line too.
+                let ends_on_the_line = matches!(
+                    token.token,
+                    Token::Whitespace(Whitespace::Newline | Whitespace::SingleLineComment { .. })
+                ) || token.span.end.line == line;
+                if !ends_on_the_line {
+                    anyhow::bail!(
+                        "A comment or string that starts on the backslash command on line \
+                         {line} must end on that line"
+                    );
+                }
+                if token.token == Token::SemiColon {
+                    let (_, end) = offsets
+                        .find(|(location, _)| *location == token.span.start)
+                        .context("SQL delimiter location is outside the script")?;
+                    commands.push(script[meta_start..end].trim());
+                    start = end + 1;
+                    metacommand = None;
+                }
+                continue;
+            }
+            // The first token on a later line ends the command at its newline.
+            let line_end = script[meta_start..]
+                .find('\n')
+                .map_or(script.len(), |newline| meta_start + newline);
+            commands.push(script[meta_start..line_end].trim());
+            start = (line_end + 1).min(script.len());
+            metacommand = None;
+        }
         match token.token {
+            Token::Backslash if !has_statement => {
+                let (_, offset) = offsets
+                    .find(|(location, _)| *location == token.span.start)
+                    .context("SQL metacommand location is outside the script")?;
+                metacommand = Some((offset, token.span.start.line));
+            }
             Token::SemiColon => {
                 let (_, end) = offsets
                     .find(|(location, _)| *location == token.span.start)
@@ -1759,7 +1807,9 @@ fn split_sql_script(script: &str) -> Result<Vec<&str>> {
             _ => has_statement = true,
         }
     }
-    if has_statement {
+    if let Some((meta_start, _)) = metacommand {
+        commands.push(script[meta_start..].trim());
+    } else if has_statement {
         commands.push(script[start..].trim());
     }
     Ok(commands)
@@ -1807,8 +1857,52 @@ pub async fn run_client_script_with_writer(
 mod tests {
     use super::{
         connect_sql_endpoint, copyable_columns, is_show_jobs, prepare_show_jobs_result,
-        MAX_DISPLAYED_JOB_ROWS,
+        split_sql_script, MAX_DISPLAYED_JOB_ROWS,
     };
+
+    #[test]
+    fn script_backslash_commands_end_at_their_line_or_semicolon() {
+        for (script, expected) in [
+            ("\\dt\nSELECT 1", vec!["\\dt", "SELECT 1"]),
+            (
+                "\\d people\nSELECT 1;\n\\di\n",
+                vec!["\\d people", "SELECT 1", "\\di"],
+            ),
+            ("\\dt; SELECT 1;", vec!["\\dt", "SELECT 1"]),
+            (
+                "SELECT 1; \\dt\nSELECT 2",
+                vec!["SELECT 1", "\\dt", "SELECT 2"],
+            ),
+            ("-- list first\n\\dt\n", vec!["\\dt"]),
+            ("\\dt\n\\di", vec!["\\dt", "\\di"]),
+            // Statements without backslash commands split as before.
+            ("SELECT 1;\nSELECT 2", vec!["SELECT 1", "SELECT 2"]),
+            (
+                "SELECT 'a;b';\nSELECT\n  2",
+                vec!["SELECT 'a;b'", "SELECT\n  2"],
+            ),
+            ("SELECT '\\dt'", vec!["SELECT '\\dt'"]),
+            ("\\dt -- note\nSELECT 1", vec!["\\dt -- note", "SELECT 1"]),
+            (
+                "\\dt /* note */\nSELECT 1",
+                vec!["\\dt /* note */", "SELECT 1"],
+            ),
+        ] {
+            assert_eq!(split_sql_script(script).unwrap(), expected, "{script:?}");
+        }
+        // Text inside a comment or string that crosses the command's line must
+        // never be submitted as SQL.
+        for script in [
+            "\\dt /* note\nDROP TABLE people; -- */ SELECT 1;",
+            "\\d 'people\nDROP TABLE people; --'",
+        ] {
+            let error = split_sql_script(script).unwrap_err().to_string();
+            assert!(
+                error.contains("must end on that line"),
+                "{script:?}: {error}"
+            );
+        }
+    }
     use crate::formatter::{row_count, OutputFormat, QueryResult, ResultFormatter};
     use crate::mocks::test_mocks::MockSqlExecutor;
     use crate::sql_executor::SqlResult;

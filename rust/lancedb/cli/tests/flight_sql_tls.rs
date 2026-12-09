@@ -311,7 +311,19 @@ async fn run_sql_cli_with_service(
     args: &[&str],
     script: Option<&str>,
     http_available: bool,
+    service: StubFlightService,
+) -> (std::process::Output, Vec<String>) {
+    run_sql_cli_with_input(args, script, http_available, service, None).await
+}
+
+/// Like `run_sql_cli_with_service`. The CLI's standard input is empty and not a
+/// terminal unless `stdin` is set.
+async fn run_sql_cli_with_input(
+    args: &[&str],
+    script: Option<&str>,
+    http_available: bool,
     mut service: StubFlightService,
+    stdin: Option<&str>,
 ) -> (std::process::Output, Vec<String>) {
     let queries = Arc::new(Mutex::new(Vec::new()));
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -373,10 +385,16 @@ async fn run_sql_cli_with_service(
     config
         .save_to_path(&dir.path().join(".lancedb/config.toml"))
         .unwrap();
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_lancedb"))
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_lancedb"))
         .args(args)
         .current_dir(dir.path())
-        .stdin(std::process::Stdio::null())
+        .stdin(if stdin.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .env("HOME", dir.path())
         .env("XDG_DATA_HOME", dir.path().join("data"))
         .env("XDG_CONFIG_HOME", dir.path().join("config"))
@@ -388,9 +406,15 @@ async fn run_sql_cli_with_service(
         .env_remove("LANCEDB_CLIENT_KEY")
         .env_remove("AZURE_STORAGE_ACCOUNT_NAME")
         .kill_on_drop(true)
-        .output()
-        .await
+        .spawn()
         .unwrap();
+    if let Some(input) = stdin {
+        use tokio::io::AsyncWriteExt;
+        let mut pipe = child.stdin.take().unwrap();
+        pipe.write_all(input.as_bytes()).await.unwrap();
+        drop(pipe);
+    }
+    let output = child.wait_with_output().await.unwrap();
     sql_server.abort();
     http_server.abort();
     let recorded = queries.lock().unwrap().clone();
@@ -405,22 +429,151 @@ async fn run_sql_file(script: &str) -> (std::process::Output, Vec<String>) {
     .await
 }
 
+/// Without a terminal, the CLI runs standard input as a script instead of
+/// opening the interactive shell; `-f` runs a file the same way.
 #[tokio::test]
-async fn no_subcommand_opens_the_sql_shell() {
-    for args in [vec![], vec!["sql"]] {
-        let (output, queries) = run_sql_cli(&args, None).await;
-        assert!(
-            output.status.success(),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+async fn sql_input_without_a_terminal_runs_as_a_script() {
+    struct Case {
+        name: &'static str,
+        args: &'static [&'static str],
+        file: Option<&'static str>,
+        stdin: &'static str,
+        submitted: &'static [&'static str],
+        succeeds: bool,
+    }
+    let cases = [
+        Case {
+            name: "empty input runs nothing",
+            args: &[],
+            file: None,
+            stdin: "",
+            submitted: &[],
+            succeeds: true,
+        },
+        Case {
+            name: "empty input with sql",
+            args: &["sql"],
+            file: None,
+            stdin: "",
+            submitted: &[],
+            succeeds: true,
+        },
+        Case {
+            name: "final statement without ;",
+            args: &[],
+            file: None,
+            stdin: "SELECT 42\n",
+            submitted: &["SELECT 42"],
+            succeeds: true,
+        },
+        Case {
+            name: "no trailing newline",
+            args: &["sql"],
+            file: None,
+            stdin: "SELECT 42",
+            submitted: &["SELECT 42"],
+            succeeds: true,
+        },
+        Case {
+            name: "several statements",
+            args: &[],
+            file: None,
+            stdin: "SELECT 1;\nSELECT 42\n",
+            submitted: &["SELECT 1", "SELECT 42"],
+            succeeds: true,
+        },
+        Case {
+            name: "-f -",
+            args: &["-f", "-"],
+            file: None,
+            stdin: "SELECT 42\n",
+            submitted: &["SELECT 42"],
+            succeeds: true,
+        },
+        Case {
+            name: "--file -",
+            args: &["sql", "--file", "-"],
+            file: None,
+            stdin: "SELECT 42;",
+            submitted: &["SELECT 42"],
+            succeeds: true,
+        },
+        Case {
+            name: "backslash command then SQL, piped",
+            args: &[],
+            file: None,
+            stdin: "\\dt\nSELECT 42\n",
+            submitted: &["SELECT 42"],
+            succeeds: true,
+        },
+        Case {
+            name: "backslash command then SQL, from a file",
+            args: &["-f", "script.sql"],
+            file: Some("\\dt\nSELECT 42\n"),
+            stdin: "",
+            submitted: &["SELECT 42"],
+            succeeds: true,
+        },
+        Case {
+            name: "a block comment crossing a backslash command's line submits nothing",
+            args: &["-f", "script.sql"],
+            file: Some("\\dt /* note\nDROP TABLE people; -- */ SELECT 1;"),
+            stdin: "",
+            submitted: &[],
+            succeeds: false,
+        },
+        Case {
+            name: "the same script piped submits nothing",
+            args: &[],
+            file: None,
+            stdin: "\\dt /* note\nDROP TABLE people; -- */ SELECT 1;",
+            submitted: &[],
+            succeeds: false,
+        },
+        Case {
+            name: "input that cannot be tokenized submits nothing",
+            args: &[],
+            file: None,
+            stdin: "SELECT 'unterminated\n",
+            submitted: &[],
+            succeeds: false,
+        },
+    ];
+    for Case {
+        name: case,
+        args,
+        file,
+        stdin,
+        submitted: expected,
+        succeeds,
+    } in cases
+    {
+        let mut args = args.to_vec();
+        args.extend(["--format", "json"]);
+        let (output, queries) =
+            run_sql_cli_with_input(&args, file, true, StubFlightService::default(), Some(stdin))
+                .await;
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(stdout.contains("LanceDB CLI v"), "{stdout}");
-        assert!(
-            stdout.contains("Type \\? for help or \\q to quit"),
-            "{stdout}"
-        );
-        assert!(queries.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), succeeds, "{case}: {stderr}");
+        assert_eq!(queries, expected, "{case}");
+        assert!(!stdout.contains("LanceDB CLI v"), "{case}: {stdout}");
+        if succeeds && (args.contains(&"script.sql") || stdin.contains("\\dt")) {
+            assert!(
+                stdout.contains("Did not find any relations."),
+                "{case}: {stdout}"
+            );
+        }
+        if !expected.is_empty() {
+            // --format applies: the last statement prints a JSON array.
+            let rows: serde_json::Value =
+                serde_json::from_str(stdout.trim().lines().last().unwrap()).unwrap();
+            assert_eq!(
+                rows,
+                serde_json::json!([{"answer": ANSWER}]),
+                "{case}: {stdout}"
+            );
+        }
     }
 }
 

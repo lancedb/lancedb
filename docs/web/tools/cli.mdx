@@ -192,9 +192,10 @@ lancedb
 </CodeGroup>
 
 <Note>
-Running `lancedb` opens the SQL shell when the default profile has a Flight SQL
-endpoint. If no endpoint is configured, it prints usage and connection setup
-guidance. Command and file execution also require a configured endpoint.
+Running `lancedb` in a terminal opens the SQL shell when the default profile has
+a Flight SQL endpoint. If no endpoint is configured, it prints usage and
+connection setup guidance. Command, file, and piped execution also require a
+configured endpoint.
 </Note>
 
 To connect to an existing server on localhost, explicitly select the built-in
@@ -237,7 +238,23 @@ lancedb --profile production --file queries.sql
 </CodeGroup>
 
 Quoted strings and comments in SQL files are preserved when statements are
-split. `--command` and `--file` are mutually exclusive.
+split. The last statement doesn't need a trailing semicolon. A backslash command,
+such as `\dt`, ends at the end of its line. `--command` and `--file` are
+mutually exclusive.
+
+When standard input isn't a terminal, the CLI runs it the same way as a file,
+without opening the shell. Use `--file -` to read standard input explicitly:
+
+<CodeGroup>
+```bash Bash icon="terminal"
+lancedb --profile production < queries.sql
+cat queries.sql | lancedb --profile production --file -
+```
+</CodeGroup>
+
+Execution stops at the first failing statement and exits with a nonzero status.
+To open the shell inside a container, allocate a terminal, for example with
+`kubectl exec -it` or `docker exec -it`.
 
 ### Choose an output format
 
