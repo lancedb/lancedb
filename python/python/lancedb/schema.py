@@ -34,16 +34,15 @@ _UINT64_MAX = 0xFFFF_FFFF_FFFF_FFFF
 
 @dataclass(frozen=True)
 class BasePath:
-    """A storage base registered on a table at creation time.
+    """A storage base registered on a table.
 
-    Use with the ``initial_bases`` argument of
-    [create_table][lancedb.db.DBConnection.create_table] to make
-    external blob URIs resolve under a shared prefix: descriptors that fall
-    under ``path`` are stored relative to it instead of as absolute URIs.
+    Use ``initial_bases`` on [create_table][lancedb.db.DBConnection.create_table]
+    or [add_bases][lancedb.table.Table.add_bases] to register a prefix for
+    external blob URIs. Descriptors under a registered non-root prefix store
+    paths relative to that prefix.
 
     This is a lightweight stand-in for ``lance.DatasetBasePath`` that does
-    not require pylance. Both classes, and equivalent dictionaries, are
-    accepted by the create APIs.
+    not require pylance. Both classes and equivalent dictionaries are accepted.
 
     Parameters
     ----------
@@ -55,8 +54,7 @@ class BasePath:
         Optional human-readable name for the base.
     is_dataset_root:
         Whether the base uses the dataset-root layout. Defaults to ``False``.
-        Bases registered here must leave this ``False``: Lance only resolves
-        external blob URIs against non-root bases.
+        Use ``False`` to register a prefix for external blob URIs.
     id:
         Base ID used by scoped storage options such as ``base_<id>.region``.
         ``None`` lets Lance assign a non-zero ID. ``0`` is reserved for
@@ -67,7 +65,8 @@ class BasePath:
         allocation and another supplies an explicit ID; the create fails, the
         table name can remain listed but unopenable, and retrying with distinct
         explicit IDs succeeds. Automatic allocation for every base is
-        supported.
+        supported. Bases listed from a snapshot can report zero when the
+        manifest uses it for a data-file base, such as a shallow clone root.
     """
 
     path: str
@@ -100,6 +99,17 @@ class BasePath:
             raise ValueError("id must be a positive integer")
         if self.id > _UINT32_MAX:
             raise ValueError("id must fit in a 32-bit unsigned integer")
+
+    @classmethod
+    def _from_manifest(
+        cls, path: str, name: Optional[str], is_dataset_root: bool, id: int
+    ) -> "BasePath":
+        base = cls(path, name, is_dataset_root, id or None)
+        if id == 0:
+            # Snapshot metadata can contain base ID zero for data files.
+            # Registration reserves zero, so the public constructor rejects it.
+            object.__setattr__(base, "id", id)
+        return base
 
 
 class _FallbackBlobType(pa.ExtensionType):

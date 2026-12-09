@@ -209,6 +209,11 @@ jobs:
       # Limit concurrent compiler and linker work, as in build-no-lock.
       CARGO_BUILD_JOBS: "2"
     steps:
+      # The all-features test binaries and LocalStack image share the runner disk.
+      # This Linux job does not target Android.
+      - name: Free disk space for Linux tests
+        run: sudo rm -rf /usr/local/lib/android/sdk
+        working-directory: ${{ github.workspace }}
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0

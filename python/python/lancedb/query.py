@@ -23,6 +23,7 @@ from typing import (
     Iterable,
     List,
     Literal,
+    Mapping,
     Optional,
     Protocol,
     Tuple,
@@ -1110,6 +1111,16 @@ def _combine_where(
     existing_sql = existing.to_sql() if existing_is_expr else existing
     new_sql = new.to_sql() if new_is_expr else new
     return f"({existing_sql}) AND ({new_sql})"
+
+
+def _validate_projection_dict(columns: Mapping[str, Union[str, Expr]]) -> None:
+    if not all(isinstance(k, str) for k in columns):
+        raise TypeError("dict keys must be str")
+    if not all(isinstance(v, (str, Expr)) for v in columns.values()):
+        raise TypeError(
+            "dict values must be str or Expr, got "
+            + str({k: type(v) for k, v in columns.items()})
+        )
 
 
 def _projection_to_scanner_kwargs(columns: QueryProjection) -> Dict[str, Any]:
@@ -2758,7 +2769,7 @@ class LanceQueryBuilder(ABC):
             self._offset = offset
         return self
 
-    def select(self, columns: Union[list[str], dict[str, Union[str, Expr]]]) -> Self:
+    def select(self, columns: Union[list[str], Mapping[str, Union[str, Expr]]]) -> Self:
         """Set the columns to return.
 
         Parameters
@@ -2774,7 +2785,10 @@ class LanceQueryBuilder(ABC):
         LanceQueryBuilder
             The LanceQueryBuilder object.
         """
-        if isinstance(columns, list) or isinstance(columns, dict):
+        if isinstance(columns, Mapping):
+            _validate_projection_dict(columns)
+            self._columns = dict(columns)
+        elif isinstance(columns, list):
             self._columns = columns
         else:
             raise ValueError("columns must be a list or a dictionary")
@@ -5536,10 +5550,12 @@ class AsyncQueryBase(object):
             operation=operation,
         )
 
-    def _inherit_fragment_constraints(self, query: Any) -> Any:
-        """Carry a fragment selection across an async query conversion."""
+    def _inherit_query_options(self, query: Any) -> Any:
+        """Carry Python-side query options across an async query conversion."""
         query._fragments = self._fragments
         query._fragment_ids = self._fragment_ids
+        query._with_row_id = self._with_row_id
+        query._with_row_address = self._with_row_address
         return query
 
     def _blob_auto_row_id_enabled(self) -> bool:
@@ -5631,7 +5647,7 @@ class AsyncQueryBase(object):
             return False
         return _query_is_plain_blob_scan(query)
 
-    def select(self, columns: Union[List[str], dict[str, str]]) -> Self:
+    def select(self, columns: Union[List[str], Mapping[str, Union[str, Expr]]]) -> Self:
         """
         Return only the specified columns.
 
@@ -5649,9 +5665,10 @@ class AsyncQueryBase(object):
         simply want "a + b".  This is often seen in the SELECT clause of an SQL query
         (e.g. `SELECT a+b FROM my_table`).
 
-        To create dynamic columns you can pass in a dict[str, str].  A column will be
+        To create dynamic columns you can pass in a dictionary. A column will be
         returned for each entry in the map.  The key provides the name of the column.
-        The value is an SQL string used to specify how the column is calculated.
+        The value is an SQL string or an :class:`~lancedb.expr.Expr` that specifies
+        how the column is calculated.
 
         For example, an SQL query might state `SELECT a + b AS combined, c`.  The
         equivalent input to this method would be `{"combined": "a + b", "c": "c"}`.
@@ -5661,19 +5678,20 @@ class AsyncQueryBase(object):
         """
         if isinstance(columns, list) and all(isinstance(c, str) for c in columns):
             self._inner.select_columns(columns)
-        elif isinstance(columns, dict) and all(isinstance(k, str) for k in columns):
-            if any(isinstance(v, Expr) for v in columns.values()):
-                # At least one value is an Expr — use the type-safe path.
-                from .expr import _coerce
-
-                pairs = [(k, _coerce(v)._inner) for k, v in columns.items()]
-                self._inner.select_expr(pairs)
-            elif all(isinstance(v, str) for v in columns.values()):
-                self._inner.select(list(columns.items()))
+        elif isinstance(columns, Mapping):
+            _validate_projection_dict(columns)
+            if (
+                columns
+                and all(isinstance(v, Expr) for v in columns.values())
+                and hasattr(self._inner, "select_expr")
+            ):
+                self._inner.select_expr([(k, v._inner) for k, v in columns.items()])
             else:
-                raise TypeError(
-                    "dict values must be str or Expr, got "
-                    + str({k: type(v) for k, v in columns.items()})
+                self._inner.select(
+                    [
+                        (k, v.to_sql() if isinstance(v, Expr) else v)
+                        for k, v in columns.items()
+                    ]
                 )
         else:
             raise TypeError("columns must be a list of column names or a dict")
@@ -6782,7 +6800,7 @@ class AsyncQuery(AsyncStandardQuery):
         an additional column `query_index` will be added to the results. This column
         will contain the index of the query vector that the result is nearest to.
         """
-        return self._inherit_fragment_constraints(
+        return self._inherit_query_options(
             AsyncVectorQuery(
                 _dispatch_nearest_to(self._inner, query_vector),
                 self._table,
@@ -6826,7 +6844,7 @@ class AsyncQuery(AsyncStandardQuery):
             columns = []
 
         if isinstance(query, str):
-            return self._inherit_fragment_constraints(
+            return self._inherit_query_options(
                 AsyncFTSQuery(
                     self._inner.nearest_to_text(
                         {
@@ -6839,7 +6857,7 @@ class AsyncQuery(AsyncStandardQuery):
                 )
             )
         # FullTextQuery object
-        return self._inherit_fragment_constraints(
+        return self._inherit_query_options(
             AsyncFTSQuery(self._inner.nearest_to_text({"query": query}), self._table)
         )
 
@@ -6987,7 +7005,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
         will be added to the results.  This column will contain the index of the
         query vector that the result is nearest to.
         """
-        return self._inherit_fragment_constraints(
+        return self._inherit_query_options(
             AsyncHybridQuery(
                 _dispatch_nearest_to(self._inner, query_vector),
                 self._table,
@@ -7421,7 +7439,7 @@ class AsyncVectorQuery(
             columns = []
 
         if isinstance(query, str):
-            return self._inherit_fragment_constraints(
+            return self._inherit_query_options(
                 AsyncHybridQuery(
                     self._inner.nearest_to_text(
                         {
@@ -7434,7 +7452,7 @@ class AsyncVectorQuery(
                 )
             )
         # FullTextQuery object
-        return self._inherit_fragment_constraints(
+        return self._inherit_query_options(
             AsyncHybridQuery(self._inner.nearest_to_text({"query": query}), self._table)
         )
 
@@ -7996,7 +8014,7 @@ class BaseQueryBuilder(object):
     def to_query_object(self) -> Query:
         return self._inner.to_query_object()
 
-    def select(self, columns: Union[List[str], dict[str, str]]) -> Self:
+    def select(self, columns: Union[List[str], Mapping[str, Union[str, Expr]]]) -> Self:
         """
         Return only the specified columns.
 
@@ -8014,9 +8032,10 @@ class BaseQueryBuilder(object):
         simply want "a + b".  This is often seen in the SELECT clause of an SQL query
         (e.g. `SELECT a+b FROM my_table`).
 
-        To create dynamic columns you can pass in a dict[str, str].  A column will be
+        To create dynamic columns you can pass in a dictionary. A column will be
         returned for each entry in the map.  The key provides the name of the column.
-        The value is an SQL string used to specify how the column is calculated.
+        The value is an SQL string or an :class:`~lancedb.expr.Expr` that specifies
+        how the column is calculated.
 
         For example, an SQL query might state `SELECT a + b AS combined, c`.  The
         equivalent input to this method would be `{"combined": "a + b", "c": "c"}`.
