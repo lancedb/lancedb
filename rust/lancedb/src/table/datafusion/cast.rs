@@ -11,7 +11,9 @@ use datafusion::functions::core::{get_field, named_struct};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{DataFusionError, Result as DFResult, ScalarValue};
-use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+use datafusion_expr::{
+    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+};
 use datafusion_physical_expr::ScalarFunctionExpr;
 use datafusion_physical_expr::expressions::{CastExpr, Literal};
 use datafusion_physical_plan::expressions::Column;
@@ -21,6 +23,7 @@ use lance_arrow::json::{ARROW_JSON_EXT_NAME, has_json_fields, is_arrow_json_fiel
 use lance_arrow::{ARROW_EXT_NAME_KEY, FieldExt};
 
 use super::blob_coerce::{coerce_blob_expr, coerce_blob_list_expr};
+use crate::data::list_cast::AlignListCast;
 use crate::{Error, Result};
 
 pub fn cast_to_table_schema(
@@ -102,7 +105,7 @@ pub(super) fn build_field_exprs(
             // `PhysicalExpr::return_field`.
             let target: FieldRef = Arc::new(target);
             let expr = Arc::new(CastExpr::new_with_target_field(
-                input_expr,
+                align_list_cast_input(input_expr, input_field, target.data_type(), &config),
                 target.clone(),
                 None,
             ));
@@ -213,10 +216,32 @@ pub(super) fn build_field_exprs(
             (inp, tbl) if inp == tbl => input_expr,
             // Types differ: cast.
             // safe: false (the default) means overflow/truncation errors surface at execution time.
-            (_, _) if can_cast_types(input_field.data_type(), table_field.data_type()) => Arc::new(
-                CastExpr::new(input_expr, table_field.data_type().clone(), None),
-            )
-                as Arc<dyn PhysicalExpr>,
+            (_, tbl) if can_cast_types(input_field.data_type(), tbl) => {
+                // DataFusion refuses at planning time to cast a nullable struct child to a
+                // non-nullable one, which rejects every list<struct> write whose input was
+                // inferred as nullable (e.g. from Python dicts). Cast to the table type with
+                // nested fields relaxed instead, then restore the declared nullability, which
+                // Arrow checks against the actual values.
+                let relaxed = relax_nested_nullability(tbl);
+                let input_expr = align_list_cast_input(input_expr, input_field, &relaxed, &config);
+                let cast: Arc<dyn PhysicalExpr> =
+                    Arc::new(CastExpr::new(input_expr, relaxed.clone(), None));
+                if &relaxed == tbl {
+                    cast
+                } else {
+                    Arc::new(ScalarFunctionExpr::new(
+                        &format!("restore_nullability({})", table_field.name()),
+                        RESTORE_NULLABILITY_UDF.clone(),
+                        vec![cast],
+                        Arc::new(Field::new(
+                            table_field.name(),
+                            tbl.clone(),
+                            table_field.is_nullable(),
+                        )),
+                        config.clone(),
+                    ))
+                }
+            }
             (inp, tbl) => {
                 return Err(Error::InvalidInput {
                     message: format!(
@@ -238,6 +263,52 @@ pub(super) fn build_field_exprs(
     }
 
     Ok(result)
+}
+
+fn align_list_cast_input(
+    input: Arc<dyn PhysicalExpr>,
+    field: &FieldRef,
+    target: &DataType,
+    config: &Arc<ConfigOptions>,
+) -> Arc<dyn PhysicalExpr> {
+    let Some(alignment) = AlignListCast::new(field.data_type(), target) else {
+        return input;
+    };
+    Arc::new(ScalarFunctionExpr::new(
+        "align_list_cast_input",
+        Arc::new(ScalarUDF::from(AlignListCastUdf {
+            signature: Signature::any(1, Volatility::Immutable),
+            alignment,
+        })),
+        vec![input],
+        field.clone(),
+        config.clone(),
+    ))
+}
+
+#[derive(Debug, Hash, PartialEq, Eq)]
+struct AlignListCastUdf {
+    signature: Signature,
+    alignment: AlignListCast,
+}
+
+impl ScalarUDFImpl for AlignListCastUdf {
+    fn name(&self) -> &str {
+        "align_list_cast_input"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(arg_types[0].clone())
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let array = args.args[0].to_array(args.number_rows)?;
+        Ok(ColumnarValue::Array(self.alignment.prepare(array)?))
+    }
 }
 
 // `named_struct` returns a struct with no null bitmap, and the `get_field` calls feeding it
@@ -314,6 +385,68 @@ impl ScalarUDFImpl for RestoreValidityUdf {
         let (fields, columns, _) = rebuilt.clone().into_parts();
         let restored = StructArray::try_new_with_length(fields, columns, nulls, rows)?;
         Ok(ColumnarValue::Array(Arc::new(restored)))
+    }
+}
+
+/// `data_type` with every field nested inside it marked nullable.
+fn relax_nested_nullability(data_type: &DataType) -> DataType {
+    fn relax_field(field: &FieldRef) -> FieldRef {
+        Arc::new(
+            field
+                .as_ref()
+                .clone()
+                .with_data_type(relax_nested_nullability(field.data_type()))
+                .with_nullable(true),
+        )
+    }
+    match data_type {
+        DataType::Struct(fields) => DataType::Struct(fields.iter().map(relax_field).collect()),
+        DataType::List(item) => DataType::List(relax_field(item)),
+        DataType::LargeList(item) => DataType::LargeList(relax_field(item)),
+        DataType::FixedSizeList(item, size) => DataType::FixedSizeList(relax_field(item), *size),
+        other => other.clone(),
+    }
+}
+
+static RESTORE_NULLABILITY_UDF: LazyLock<Arc<datafusion_expr::ScalarUDF>> = LazyLock::new(|| {
+    Arc::new(datafusion_expr::ScalarUDF::from(
+        RestoreNullabilityUdf::new(),
+    ))
+});
+
+/// Casts its argument to the expression's declared return type, which differs from the
+/// argument only in the nullability of nested fields. Arrow validates the result, so a null
+/// in a non-nullable child (not masked by a null parent) fails at execution time.
+#[derive(Debug, Hash, PartialEq, Eq)]
+struct RestoreNullabilityUdf {
+    signature: Signature,
+}
+
+impl RestoreNullabilityUdf {
+    fn new() -> Self {
+        Self {
+            signature: Signature::any(1, Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for RestoreNullabilityUdf {
+    fn name(&self) -> &str {
+        "restore_nullability"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(arg_types[0].clone())
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let array = args.args[0].to_array(args.number_rows)?;
+        let restored = arrow_cast::cast(&array, args.return_field.data_type())?;
+        Ok(ColumnarValue::Array(restored))
     }
 }
 
@@ -502,9 +635,10 @@ mod tests {
     use std::sync::Arc;
 
     use arrow::buffer::OffsetBuffer;
+    use arrow_array::cast::AsArray;
     use arrow_array::{
-        Array, Float32Array, Float64Array, Int32Array, Int64Array, ListArray, RecordBatch,
-        StringArray, StructArray, UInt32Array, UInt64Array,
+        Array, ArrayRef, Float32Array, Float64Array, Int32Array, Int64Array, ListArray,
+        RecordBatch, StringArray, StructArray, UInt32Array, UInt64Array,
     };
     use arrow_schema::{DataType, Field, FieldRef, Fields, Schema};
     use datafusion::prelude::SessionContext;
@@ -971,6 +1105,82 @@ mod tests {
         assert_eq!(a.values(), &[1, 3]);
     }
 
+    fn list_of_struct_a(a: Int64Array, a_nullable: bool) -> ListArray {
+        let inner: Fields = vec![Field::new("a", DataType::Int64, a_nullable)].into();
+        let len = a.len();
+        let values = StructArray::try_new(inner.clone(), vec![Arc::new(a) as _], None).unwrap();
+        ListArray::try_new(
+            Arc::new(Field::new("item", DataType::Struct(inner), true)),
+            OffsetBuffer::from_lengths(vec![len]),
+            Arc::new(values),
+            None,
+        )
+        .unwrap()
+    }
+
+    fn non_nullable_list_struct_schema() -> Schema {
+        let inner: Fields = vec![Field::new("a", DataType::Int64, false)].into();
+        Schema::new(vec![Field::new(
+            "items",
+            DataType::List(Arc::new(Field::new("item", DataType::Struct(inner), true))),
+            true,
+        )])
+    }
+
+    #[tokio::test]
+    async fn test_list_struct_nullable_child_into_non_nullable() {
+        // Input inferred with a nullable child (as from Python dicts) but holding no nulls.
+        let list = list_of_struct_a(Int64Array::from(vec![1, 2]), true);
+        let input_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "items",
+                list.data_type().clone(),
+                true,
+            )])),
+            vec![Arc::new(list)],
+        )
+        .unwrap();
+        let table_schema = non_nullable_list_struct_schema();
+
+        let plan = plan_from_batch(input_batch).await;
+        let casted = cast_to_table_schema(plan, &table_schema).unwrap();
+        let result = collect(casted).await;
+
+        assert_eq!(result.schema().field(0), table_schema.field(0));
+        let values = result
+            .column(0)
+            .as_list::<i32>()
+            .values()
+            .as_struct()
+            .clone();
+        let a: &Int64Array = values.column(0).as_any().downcast_ref().unwrap();
+        assert_eq!(a.values(), &[1, 2]);
+    }
+
+    #[tokio::test]
+    async fn test_list_struct_null_into_non_nullable_child_errors() {
+        let list = list_of_struct_a(Int64Array::from(vec![Some(1), None]), true);
+        let input_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "items",
+                list.data_type().clone(),
+                true,
+            )])),
+            vec![Arc::new(list)],
+        )
+        .unwrap();
+
+        let plan = plan_from_batch(input_batch).await;
+        let casted = cast_to_table_schema(plan, &non_nullable_list_struct_schema()).unwrap();
+        let ctx = SessionContext::new();
+        let stream = casted.execute(0, ctx.task_ctx()).unwrap();
+        let result: Result<Vec<RecordBatch>, _> = stream.try_collect().await;
+        assert!(
+            result.is_err(),
+            "expected a null in a non-nullable child to fail"
+        );
+    }
+
     /// `arrow.json` input (PyArrow `pa.json_()`, Utf8/LargeUtf8 + extension metadata) against a
     /// `lance.json` table field (LargeBinary + extension metadata) must be passed through
     /// without a cast so that lance-core can perform its own arrow.json → JSONB conversion.
@@ -1140,6 +1350,40 @@ mod tests {
 
         let result = collect(projected).await;
         assert_eq!(result.num_rows(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_sliced_list_cast_preserves_json_values_and_metadata() {
+        use lance_arrow::json::{is_arrow_json_field, json_field};
+
+        let input = RecordBatch::try_from_iter([(
+            "docs",
+            Arc::new(
+                ListArray::new(
+                    Arc::new(Field::new_list_field(DataType::Utf8, true)),
+                    OffsetBuffer::new(vec![0, 1, 2].into()),
+                    Arc::new(StringArray::from(vec![r#"{"k": 1}"#, r#"{"k": 2}"#])),
+                    None,
+                )
+                .slice(1, 1),
+            ) as ArrayRef,
+        )])
+        .unwrap();
+        let schema = Schema::new(vec![Field::new_fixed_size_list(
+            "docs",
+            json_field("item", true),
+            1,
+            true,
+        )]);
+        let projected = cast_to_table_schema(plan_from_batch(input).await, &schema).unwrap();
+        let result = collect(projected).await;
+        let schema = result.schema();
+        let DataType::FixedSizeList(item, 1) = schema.field(0).data_type() else {
+            panic!("expected FixedSizeList of JSON");
+        };
+        assert!(is_arrow_json_field(item));
+        let docs = result.column(0).as_fixed_size_list();
+        assert_eq!(docs.values().as_string::<i32>().value(0), r#"{"k": 2}"#);
     }
 
     #[rstest::rstest]

@@ -412,6 +412,60 @@ def test_base_reranker_multivector_empty_input(deduplicate):
         VectorReranker().rerank_multivector([], None, deduplicate=deduplicate)
 
 
+@pytest.mark.parametrize(
+    "results, message",
+    [
+        ([pa.table({"text": ["a"]})], "'_rowid' is required"),
+        (
+            [pa.table({"_rowid": [1], "text": ["a"]}), pa.table({"text": ["b", "c"]})],
+            "'_rowid' is required",
+        ),
+        (
+            [pa.table({"_rowid": [1, None], "text": ["a", "b"]})],
+            "must not contain nulls",
+        ),
+    ],
+)
+def test_base_reranker_multivector_invalid_row_ids(results, message):
+    class VectorReranker(Reranker):
+        def rerank_hybrid(self, query, vector_results, fts_results):
+            raise AssertionError("should not rerank")
+
+        def rerank_vector(self, query, vector_results):
+            raise AssertionError("should not rerank")
+
+    with pytest.raises(ValueError, match=message):
+        VectorReranker().rerank_multivector(results, None, deduplicate=True)
+
+
+@pytest.mark.parametrize("deduplicate", [False, True])
+def test_base_reranker_multivector_row_ids(deduplicate):
+    class VectorReranker(Reranker):
+        def rerank_hybrid(self, query, vector_results, fts_results):
+            raise NotImplementedError
+
+        def rerank_vector(self, query, vector_results):
+            return vector_results
+
+    results = [pa.table({"_rowid": [1, 2]}), pa.table({"_rowid": [2, 3]})]
+    reranked = VectorReranker().rerank_multivector(results, None, deduplicate)
+    assert reranked["_rowid"].to_pylist() == (
+        [1, 2, 3] if deduplicate else [1, 2, 2, 3]
+    )
+
+
+def test_base_reranker_multivector_without_row_ids():
+    class VectorReranker(Reranker):
+        def rerank_hybrid(self, query, vector_results, fts_results):
+            raise NotImplementedError
+
+        def rerank_vector(self, query, vector_results):
+            return vector_results
+
+    results = [pa.table({"text": ["a", "b"]})]
+    assert VectorReranker().rerank_multivector(results, None).equals(results[0])
+
+
 def test_mrr_reranker_empty_input():
     reranker = MRRReranker()
     with pytest.raises(ValueError, match="must not be empty"):
@@ -1900,3 +1954,220 @@ async def test_rerankers_receive_query_text_async(tmp_path, query, expected):
         .to_arrow()
     )
     assert reranker.queries == [expected, expected]
+
+
+def test_rerankers_tie_break_by_rowid_ascending():
+    # Equal-score ties across RRF, MRR, and LinearCombination (merged & empty-leg)
+    # must always break deterministically by `_rowid` ascending.
+    vec_tbl = pa.table(
+        {
+            "_rowid": pa.array([30, 10], pa.uint64()),
+            "_distance": pa.array([0.2, 0.2], pa.float32()),
+        }
+    )
+    fts_tbl = pa.table(
+        {
+            "_rowid": pa.array([20, 5], pa.uint64()),
+            "_score": pa.array([0.8, 0.8], pa.float32()),
+        }
+    )
+
+    # RRF hybrid: rank 1 ties (30, 20) -> [20, 30]; rank 2 ties (10, 5) -> [5, 10]
+    rrf = RRFReranker(K=60)
+    rrf_out = rrf.rerank_hybrid("q", vec_tbl, fts_tbl)
+    assert rrf_out["_rowid"].to_pylist() == [20, 30, 5, 10]
+    rrf_mv = rrf.rerank_multivector([vec_tbl, fts_tbl])
+    assert rrf_mv["_rowid"].to_pylist() == [20, 30, 5, 10]
+
+    # MRR hybrid & multivector with equal weights: same deterministic tie break
+    mrr = MRRReranker(weight_vector=0.5, weight_fts=0.5)
+    mrr_out = mrr.rerank_hybrid("q", vec_tbl, fts_tbl)
+    assert mrr_out["_rowid"].to_pylist() == [20, 30, 5, 10]
+    mrr_mv = mrr.rerank_multivector([vec_tbl, fts_tbl])
+    assert mrr_mv["_rowid"].to_pylist() == [20, 30, 5, 10]
+
+    # LinearCombination: merged path + both empty-leg early-return paths
+    lin = LinearCombinationReranker(weight=0.5, fill=1.0)
+    lin_merged = lin.rerank_hybrid(
+        "q",
+        pa.table(
+            {
+                "_rowid": pa.array([30, 10], pa.uint64()),
+                "_distance": pa.array([0.2, 0.2], pa.float32()),
+            }
+        ),
+        pa.table(
+            {
+                "_rowid": pa.array([20], pa.uint64()),
+                "_score": pa.array([0.8], pa.float32()),
+            }
+        ),
+    )
+    # Row 20 scores 0.5*0.0 + 0.5*0.8 = 0.4; rows 30 & 10 tie at 0.5*0.8 + 0.5*0.0 = 0.4
+    assert lin_merged["_rowid"].to_pylist() == [10, 20, 30]
+
+    empty_vec = pa.table(
+        {"_rowid": pa.array([], pa.uint64()), "_distance": pa.array([], pa.float32())}
+    )
+    empty_fts = pa.table(
+        {"_rowid": pa.array([], pa.uint64()), "_score": pa.array([], pa.float32())}
+    )
+    lin_fts_only = lin.rerank_hybrid("q", empty_vec, fts_tbl)
+    assert lin_fts_only["_rowid"].to_pylist() == [5, 20]
+    lin_vec_only = lin.rerank_hybrid("q", vec_tbl, empty_fts)
+    assert lin_vec_only["_rowid"].to_pylist() == [10, 30]
+
+
+def test_provider_rerankers_tie_break_by_rowid_ascending(mocker):
+    from types import SimpleNamespace
+    from lancedb.rerankers import (
+        AssetFeedReranker,
+        CohereReranker,
+        JinaReranker,
+        VoyageAIReranker,
+        WatsonxReranker,
+    )
+
+    # 3 rows with reversed _rowid; provider returns top_n=2 with equal scores.
+    tbl = pa.table(
+        {
+            "_rowid": pa.array([30, 10, 20], pa.uint64()),
+            "text": ["doc30", "doc10", "doc20"],
+            "_distance": pa.array([0.1, 0.2, 0.3], pa.float32()),
+        }
+    )
+
+    # Cohere
+    cohere = CohereReranker(api_key="test", top_n=2)
+    cohere_client = mocker.Mock()
+    cohere_client.rerank.return_value = SimpleNamespace(
+        results=[
+            SimpleNamespace(index=0, relevance_score=0.75),  # _rowid 30
+            SimpleNamespace(index=1, relevance_score=0.75),  # _rowid 10
+        ]
+    )
+    cohere.__dict__["_client"] = cohere_client
+    assert cohere.rerank_vector("q", tbl)["_rowid"].to_pylist() == [10, 30]
+
+    # JinaAI
+    jina = JinaReranker(api_key="test", top_n=2)
+    jina_client = mocker.Mock()
+    jina_resp = mocker.Mock()
+    jina_resp.json.return_value = {
+        "results": [
+            {"index": 0, "relevance_score": 0.75},
+            {"index": 1, "relevance_score": 0.75},
+        ]
+    }
+    jina_client.post.return_value = jina_resp
+    jina.__dict__["_client"] = jina_client
+    assert jina.rerank_vector("q", tbl)["_rowid"].to_pylist() == [10, 30]
+
+    # VoyageAI
+    voyage = VoyageAIReranker(model_name="rerank-2", api_key="test", top_n=2)
+    voyage_client = mocker.Mock()
+    voyage_client.rerank.return_value = SimpleNamespace(
+        results=[
+            SimpleNamespace(index=0, relevance_score=0.75),
+            SimpleNamespace(index=1, relevance_score=0.75),
+        ]
+    )
+    voyage.__dict__["_client"] = voyage_client
+    assert voyage.rerank_vector("q", tbl)["_rowid"].to_pylist() == [10, 30]
+
+    # Watsonx
+    watsonx = WatsonxReranker(
+        model_name="test-model",
+        url="https://example.com",
+        api_key="test",
+        project_id="proj",
+        top_n=2,
+    )
+    watsonx_client = mocker.Mock()
+    watsonx_client.generate.return_value = {
+        "results": [
+            {"index": 0, "score": 0.75},
+            {"index": 1, "score": 0.75},
+        ]
+    }
+    watsonx.__dict__["_client"] = watsonx_client
+    assert watsonx.rerank_vector("q", tbl)["_rowid"].to_pylist() == [10, 30]
+
+    # AssetFeed
+    assetfeed = AssetFeedReranker(api_key="test", top_n=2)
+    af_client = mocker.Mock()
+    af_resp = mocker.Mock()
+    af_resp.raise_for_status.return_value = None
+    af_resp.json.return_value = {
+        "results": [
+            {"index": 0, "relevance_score": 0.75},
+            {"index": 1, "relevance_score": 0.75},
+        ]
+    }
+    af_client.post.return_value = af_resp
+    assetfeed.__dict__["_client"] = af_client
+    assert assetfeed.rerank_vector("q", tbl)["_rowid"].to_pylist() == [10, 30]
+
+
+def test_sort_by_relevance_score_without_rowid():
+    from lancedb.rerankers.base import Reranker
+
+    tbl = pa.table(
+        {
+            "text": ["low", "high", "mid"],
+            "_relevance_score": pa.array([0.1, 0.9, 0.5], pa.float32()),
+        }
+    )
+    sorted_tbl = Reranker._sort_by_relevance_score(tbl)
+    assert sorted_tbl["text"].to_pylist() == ["high", "mid", "low"]
+
+
+def test_chained_rerankers_with_duplicate_relevance_score(mocker):
+    from types import SimpleNamespace
+
+    from lancedb.rerankers import (
+        CohereReranker,
+        LinearCombinationReranker,
+        RRFReranker,
+    )
+
+    vec_tbl = pa.table(
+        {
+            "text": ["doc a", "doc b", "doc c"],
+            "_rowid": pa.array([30, 10, 20], pa.uint64()),
+            "_distance": pa.array([0.1, 0.2, 0.3], pa.float32()),
+        }
+    )
+    stage1 = RRFReranker(return_score="all").rerank_vector("q", vec_tbl)
+    assert "_relevance_score" in stage1.column_names
+
+    # Chaining Cohere(return_score="all") onto RRFReranker(return_score="all")
+    # appends a second `_relevance_score`; sorting must use the new stage's score
+    # and break ties by `_rowid` ascending without PyArrow duplicate-name errors.
+    cohere = CohereReranker(api_key="test", top_n=3, return_score="all")
+    cohere_client = mocker.Mock()
+    cohere_client.rerank.return_value = SimpleNamespace(
+        results=[
+            SimpleNamespace(index=0, relevance_score=0.5),
+            SimpleNamespace(index=1, relevance_score=0.5),
+            SimpleNamespace(index=2, relevance_score=0.9),
+        ]
+    )
+    cohere.__dict__["_client"] = cohere_client
+    stage2 = cohere.rerank_vector("q", stage1)
+    # Row 20 has highest stage-2 score (0.9); rows 30 & 10 tie at 0.5 -> [10, 30].
+    assert stage2["_rowid"].to_pylist() == [20, 10, 30]
+    assert stage2.column_names.count("_relevance_score") == 2
+
+    # Empty-leg LinearCombinationReranker with a pre-existing `_relevance_score`.
+    empty_fts = pa.table(
+        {
+            "text": pa.array([], pa.string()),
+            "_rowid": pa.array([], pa.uint64()),
+            "_score": pa.array([], pa.float32()),
+        }
+    )
+    lc = LinearCombinationReranker(weight=0.5, return_score="all")
+    lc_out = lc.rerank_hybrid("q", stage1, empty_fts)
+    assert lc_out.num_rows == 3
+    assert lc_out.column_names.count("_relevance_score") == 2

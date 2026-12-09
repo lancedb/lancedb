@@ -5,6 +5,8 @@ from functools import cached_property
 from typing import TYPE_CHECKING, List, Optional, Union
 import logging
 
+from pydantic import Field
+
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
 from .registry import register
@@ -49,6 +51,10 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
 
     name: str = "text-embedding-ada-002"
     dim: Optional[int] = None
+    # The API takes at most 2048 inputs per request. Data is sent in requests of
+    # this many texts, and `max_concurrency` of them can be in flight at once.
+    # Lower it for deployments with a smaller limit.
+    batch_size: Optional[int] = Field(default=256, gt=0, le=2048)
     base_url: Optional[str] = None
     default_headers: Optional[dict] = None
     organization: Optional[str] = None
@@ -121,7 +127,7 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
 
         openai = attempt_import_or_raise("openai")
 
-        # TODO retry, rate limit, token limit
+        # TODO rate limit, token limit
         def embed_batch(texts_batch, indices_batch):
             kwargs = {
                 "input": texts_batch,
@@ -147,24 +153,35 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
                 embeddings[row_index] = item.embedding
             return embeddings
 
-        def embed_one_or_log(idx, text):
-            # Retry a single rejected input
+        def embed_or_split(texts_batch, indices_batch):
+            # A 400 means the API rejected something in the request: too many
+            # inputs, too many tokens, or one bad input. Split the request in half
+            # until the rejected input is alone, so a single bad input costs a few
+            # requests instead of one request per input.
             try:
-                return embed_batch([text], [idx])
+                return embed_batch(texts_batch, indices_batch)
             except openai.BadRequestError:
-                logging.exception("Bad request for input at index %d: %r", idx, text)
-                return {}
+                if len(texts_batch) == 1:
+                    logging.exception(
+                        "Bad request for input at index %d: %r",
+                        indices_batch[0],
+                        texts_batch[0],
+                    )
+                    return {}
+                middle = len(texts_batch) // 2
+                embeddings = embed_or_split(
+                    texts_batch[:middle], indices_batch[:middle]
+                )
+                embeddings.update(
+                    embed_or_split(texts_batch[middle:], indices_batch[middle:])
+                )
+                return embeddings
 
         try:
-            valid_embeddings = embed_batch(valid_texts, valid_indices)
+            valid_embeddings = embed_or_split(valid_texts, valid_indices)
         except openai.AuthenticationError:
             logging.error("Authentication failed: Invalid API key provided")
             raise
-        except openai.BadRequestError:
-            # Retry each input individually
-            valid_embeddings = {}
-            for idx, text in zip(valid_indices, valid_texts):
-                valid_embeddings.update(embed_one_or_log(idx, text))
         except Exception:
             logging.exception("OpenAI embeddings error")
             raise

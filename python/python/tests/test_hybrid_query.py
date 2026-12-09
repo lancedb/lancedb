@@ -398,6 +398,47 @@ def test_hybrid_query_offset(sync_table: Table):
     assert offset_result["_rowid"].to_pylist() == full["_rowid"].to_pylist()[2:]
 
 
+@pytest.mark.parametrize("kind", ["fts", "reranked_fts", "hybrid"])
+@pytest.mark.parametrize("empty", [False, True])
+def test_sync_ranked_to_batches(tmp_path, kind, empty):
+    table = lancedb.connect(tmp_path).create_table(
+        "docs",
+        pa.table(
+            {
+                "id": [0, 1, 2, 3],
+                "text": [
+                    "dog dog dog",
+                    "dog dog walker",
+                    "dog walker",
+                    "dog walker park town",
+                ],
+                "vector": pa.array(
+                    [[0.0, 0.0], [0.1, 0.0], [0.2, 0.0], [0.3, 0.0]],
+                    type=pa.list_(pa.float32(), 2),
+                ),
+            }
+        ),
+    )
+    table.create_index("text", config=FTS())
+    if kind == "hybrid":
+        query = table.search(query_type="hybrid").vector([0.0, 0.0]).text("dog")
+    else:
+        query = table.search("dog", query_type="fts", fts_columns="text")
+        if kind == "reranked_fts":
+            query = query.rerank(RRFReranker())
+    query = query.where("id >= 4" if empty else "id > 0").select(["id"])
+    query = query.offset(1).limit(2)
+    expected = query.to_arrow()
+
+    reader = query.to_batches(1)
+
+    assert isinstance(reader, pa.RecordBatchReader)
+    batches = list(reader)
+    assert sum(batch.num_rows for batch in batches) == (0 if empty else 2)
+    assert all(batch.num_rows <= 1 for batch in batches)
+    assert pa.Table.from_batches(batches, schema=reader.schema).equals(expected)
+
+
 def test_hybrid_query_top_result_stable_across_limits(tmpdir_factory):
     # Regression test for #4758: the top result of a hybrid search must not
     # depend on `limit`. Each side used to fetch only `limit + offset` rows

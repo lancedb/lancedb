@@ -6753,22 +6753,21 @@ mod tests {
         }
     }
 
-    #[rstest]
-    #[case::string_view(DataType::Utf8View)]
-    #[case::binary_view(DataType::BinaryView)]
-    #[case::nested_view(DataType::Struct(vec![Field::new("value", DataType::Utf8View, true)].into()))]
     #[tokio::test]
-    async fn test_alter_columns_unsupported_type(#[case] data_type: DataType) {
+    async fn test_alter_columns_rejects_unserializable_type_before_request() {
         let table = Table::new_with_handler("my_table", |_| -> http::Response<String> {
             panic!("an unserializable alteration must not reach the server")
         });
+        let data_type = DataType::ListView(Arc::new(Field::new("item", DataType::Int32, true)));
         let err = table
             .alter_columns(&[ColumnAlteration::new("value".into()).cast_to(data_type)])
             .await
             .unwrap_err();
-        assert!(matches!(err, Error::InvalidInput { .. }), "got {err:?}");
-        assert!(err.to_string().contains("value"));
-        assert!(err.to_string().contains("Unsupported type"));
+        let Error::InvalidInput { message } = err else {
+            panic!("expected an invalid input error, got {err:?}");
+        };
+        assert!(message.contains("Cannot serialize data type for column 'value'"));
+        assert!(message.contains("Unsupported type"));
     }
 
     #[rstest]
@@ -6788,7 +6787,7 @@ mod tests {
                 let body = std::str::from_utf8(body).unwrap();
                 let value: serde_json::Value = serde_json::from_str(body).unwrap();
                 let alterations = value.get("alterations").unwrap().as_array().unwrap();
-                assert!(alterations.len() == 2);
+                assert_eq!(alterations.len(), 3);
 
                 let path = alterations[0]["path"].as_str().unwrap();
                 let data_type = alterations[0]["data_type"]["type"].as_str().unwrap();
@@ -6801,6 +6800,20 @@ mod tests {
                 assert_eq!(path, "x");
                 assert!(nullable);
                 assert_eq!(rename, "y");
+
+                assert_eq!(
+                    alterations[2],
+                    json!({
+                        "path": "payload",
+                        "data_type": {
+                            "type": "struct",
+                            "fields": [
+                                {"name": "text", "type": {"type": "string_view"}, "nullable": true},
+                                {"name": "bytes", "type": {"type": "binary_view"}, "nullable": true},
+                            ],
+                        },
+                    })
+                );
 
                 if old_server {
                     http::Response::builder()
@@ -6818,12 +6831,20 @@ mod tests {
             }
         });
 
+        let payload_type = DataType::Struct(
+            vec![
+                Field::new("text", DataType::Utf8View, true),
+                Field::new("bytes", DataType::BinaryView, true),
+            ]
+            .into(),
+        );
         let result = table
             .alter_columns(&[
                 ColumnAlteration::new("b.c".into()).cast_to(DataType::Int32),
                 ColumnAlteration::new("x".into())
                     .rename("y".into())
                     .set_nullable(true),
+                ColumnAlteration::new("payload".into()).cast_to(payload_type),
             ])
             .await
             .unwrap();
@@ -21571,6 +21592,196 @@ mod tests {
                 .all(|b| b["with_row_id"] == serde_json::Value::Bool(true)),
             "no retry should have been attempted"
         );
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_remote_offset_clears_leg_offset_expands_k_and_preserves_snapshot() {
+        const SNAPSHOT_ID: &str =
+            "v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = bodies.clone();
+        let table = Table::new_with_handler("my_table", move |request| {
+            let body = request_body_json(&request);
+            let is_fts = body.get("full_text_query").is_some_and(|v| !v.is_null());
+            recorded.lock().unwrap().push(body);
+            let batch = if is_fts {
+                leg("_score", vec!["a", "b", "c"], true)
+            } else {
+                leg("_distance", vec!["a", "c", "b"], true)
+            };
+            http::Response::builder()
+                .status(200)
+                .header(QUERY_VERSION_HEADER.as_str(), "7")
+                .header(QUERY_SNAPSHOT_HEADER, SNAPSHOT_ID)
+                .body(write_ipc_file(&batch))
+                .unwrap()
+        });
+
+        // Positive limit + positive offset: both legs must clear offset and ask for
+        // k = limit + offset, while the client slices [offset..offset+limit] and
+        // preserves snapshot metadata.
+        let paged = hybrid(&table)
+            .limit(2)
+            .offset(1)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        {
+            let recorded = bodies.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            for body in recorded.iter() {
+                assert_eq!(
+                    body["k"],
+                    serde_json::json!(3),
+                    "expected k=limit+offset: {body}"
+                );
+                assert!(
+                    body.get("offset").is_none_or(serde_json::Value::is_null),
+                    "leg offset must be cleared for positive limit: {body}"
+                );
+            }
+        }
+        assert_eq!(paged[0].num_rows(), 2);
+        assert_eq!(
+            paged[0].schema().metadata().get("lancedb:query_version"),
+            Some(&"7".to_string())
+        );
+        assert_eq!(
+            paged[0].schema().metadata().get("lancedb:query_snapshot"),
+            Some(&SNAPSHOT_ID.to_string())
+        );
+
+        // `offset >= num_rows`: empty batch with preserved schema & snapshot metadata.
+        bodies.lock().unwrap().clear();
+        let past_eof = hybrid(&table)
+            .limit(2)
+            .offset(10)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(past_eof.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
+        assert_eq!(
+            past_eof[0].schema().metadata().get("lancedb:query_version"),
+            Some(&"7".to_string())
+        );
+        assert_eq!(
+            past_eof[0]
+                .schema()
+                .metadata()
+                .get("lancedb:query_snapshot"),
+            Some(&SNAPSHOT_ID.to_string())
+        );
+
+        // Zero-limit baseline preservation on remote request bodies for offset=0 and offset=2.
+        for req_offset in [0usize, 2usize] {
+            bodies.lock().unwrap().clear();
+            let res = hybrid(&table)
+                .limit(0)
+                .offset(req_offset)
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(res.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
+            let recorded = bodies.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            for body in recorded.iter() {
+                assert_eq!(
+                    body["k"],
+                    serde_json::json!(0),
+                    "limit(0) must keep k=0: {body}"
+                );
+                assert_eq!(
+                    body["offset"],
+                    serde_json::json!(req_offset),
+                    "limit(0) must preserve baseline leg offset: {body}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_rte_fallback_offset_and_zero_limit() {
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let table = wal_refusing_table(bodies.clone());
+
+        // RTE fallback with positive limit + offset: retry legs expand k = limit + offset
+        // with offset cleared, and the client returns the sliced row with surrogate stripped.
+        let results = hybrid(&table)
+            .select(Select::columns(&["text"]))
+            .limit(1)
+            .offset(1)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        {
+            let recorded = bodies.lock().unwrap();
+            let asked_pk: Vec<_> = recorded
+                .iter()
+                .filter(|b| b["with_row_id"] != serde_json::Value::Bool(true))
+                .collect();
+            assert_eq!(asked_pk.len(), 2);
+            for body in asked_pk {
+                assert_eq!(
+                    body["k"],
+                    serde_json::json!(2),
+                    "expected k=limit+offset: {body}"
+                );
+                assert!(
+                    body.get("offset").is_none_or(serde_json::Value::is_null),
+                    "expected cleared leg offset: {body}"
+                );
+            }
+        }
+        assert_eq!(results[0].num_rows(), 1);
+        assert!(results[0].column_by_name(ROW_ID).is_none());
+        assert!(results[0].column_by_name("id").is_none());
+        let texts = results[0]["text"].as_string::<i32>();
+        assert_eq!(texts.value(0), "b");
+
+        // RTE fallback with `limit(0)` preserves baseline leg bodies for offset=0 and offset=2.
+        for req_offset in [0usize, 2usize] {
+            bodies.lock().unwrap().clear();
+            let res = hybrid(&table)
+                .select(Select::columns(&["text"]))
+                .limit(0)
+                .offset(req_offset)
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(res.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
+            let recorded = bodies.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            for body in recorded.iter() {
+                assert_eq!(body["k"], serde_json::json!(0));
+                assert_eq!(body["offset"], serde_json::json!(req_offset));
+            }
+        }
+
+        // Explicit `with_row_id()` on RTE with offset still surfaces the refusal error.
+        let err = hybrid(&table)
+            .with_row_id()
+            .limit(1)
+            .offset(1)
+            .execute()
+            .await
+            .err()
+            .expect("explicit _rowid on RTE must fail");
+        assert!(matches!(err, Error::NotSupported { .. }), "{err:?}");
     }
 
     #[tokio::test]
