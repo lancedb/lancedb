@@ -20,7 +20,7 @@ use rustyline::hint::Hinter;
 use rustyline::validate::Validator;
 use rustyline::{Editor, Helper};
 use sqlparser::dialect::{Dialect, GenericDialect};
-use sqlparser::tokenizer::{Location, Token, Tokenizer};
+use sqlparser::tokenizer::{Location, Token, Tokenizer, Whitespace};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -1691,6 +1691,20 @@ fn split_sql_script(script: &str) -> Result<Vec<&str>> {
     for token in tokens {
         if let Some((meta_start, line)) = metacommand {
             if token.span.start.line == line {
+                // A block comment or string that starts on the command's line
+                // and continues past it would put the rest of its text back in
+                // play as SQL, so reject the whole script before running any
+                // of it. Newlines and `--` comments end on the next line too.
+                let ends_on_the_line = matches!(
+                    token.token,
+                    Token::Whitespace(Whitespace::Newline | Whitespace::SingleLineComment { .. })
+                ) || token.span.end.line == line;
+                if !ends_on_the_line {
+                    anyhow::bail!(
+                        "A comment or string that starts on the backslash command on line \
+                         {line} must end on that line"
+                    );
+                }
                 if token.token == Token::SemiColon {
                     let (_, end) = offsets
                         .find(|(location, _)| *location == token.span.start)
@@ -1805,8 +1819,25 @@ mod tests {
                 vec!["SELECT 'a;b'", "SELECT\n  2"],
             ),
             ("SELECT '\\dt'", vec!["SELECT '\\dt'"]),
+            ("\\dt -- note\nSELECT 1", vec!["\\dt -- note", "SELECT 1"]),
+            (
+                "\\dt /* note */\nSELECT 1",
+                vec!["\\dt /* note */", "SELECT 1"],
+            ),
         ] {
             assert_eq!(split_sql_script(script).unwrap(), expected, "{script:?}");
+        }
+        // Text inside a comment or string that crosses the command's line must
+        // never be submitted as SQL.
+        for script in [
+            "\\dt /* note\nDROP TABLE people; -- */ SELECT 1;",
+            "\\d 'people\nDROP TABLE people; --'",
+        ] {
+            let error = split_sql_script(script).unwrap_err().to_string();
+            assert!(
+                error.contains("must end on that line"),
+                "{script:?}: {error}"
+            );
         }
     }
     use crate::formatter::{row_count, OutputFormat, QueryResult, ResultFormatter};

@@ -497,6 +497,22 @@ async fn sql_input_without_a_terminal_runs_as_a_script() {
             succeeds: true,
         },
         Case {
+            name: "a block comment crossing a backslash command's line submits nothing",
+            args: &["-f", "script.sql"],
+            file: Some("\\dt /* note\nDROP TABLE people; -- */ SELECT 1;"),
+            stdin: "",
+            submitted: &[],
+            succeeds: false,
+        },
+        Case {
+            name: "the same script piped submits nothing",
+            args: &[],
+            file: None,
+            stdin: "\\dt /* note\nDROP TABLE people; -- */ SELECT 1;",
+            submitted: &[],
+            succeeds: false,
+        },
+        Case {
             name: "input that cannot be tokenized submits nothing",
             args: &[],
             file: None,
@@ -522,7 +538,7 @@ async fn sql_input_without_a_terminal_runs_as_a_script() {
         assert_eq!(output.status.success(), succeeds, "{case}: {stderr}");
         assert_eq!(queries, expected, "{case}");
         assert!(!stdout.contains("LanceDB CLI v"), "{case}: {stdout}");
-        if args.contains(&"script.sql") || stdin.contains("\\dt") {
+        if succeeds && (args.contains(&"script.sql") || stdin.contains("\\dt")) {
             assert!(
                 stdout.contains("Did not find any relations."),
                 "{case}: {stdout}"
