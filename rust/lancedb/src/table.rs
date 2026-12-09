@@ -4228,6 +4228,31 @@ impl NativeTable {
         Ok(())
     }
 
+    /// Canonicalize local namespace table locations to a `file://` URL so
+    /// `create_from_namespace` (using `declare_table`) and `open_from_namespace`
+    /// (using `describe_table`) produce the same `Dataset::uri()` and
+    /// `SnapshotIdentity`.
+    pub(crate) fn canonicalize_namespace_table_uri(uri: &str) -> String {
+        match url::Url::parse(uri) {
+            Ok(url) if url.scheme() == "file" => url
+                .to_file_path()
+                .ok()
+                .and_then(|path| path.to_str().map(str::to_owned))
+                .and_then(|path| lance_io::object_store::uri_to_url(&path).ok())
+                .map(|canonical| canonical.to_string())
+                .unwrap_or_else(|| url.to_string()),
+            Ok(url) if url.scheme().len() == 1 && cfg!(windows) => {
+                lance_io::object_store::uri_to_url(uri)
+                    .map(|canonical| canonical.to_string())
+                    .unwrap_or_else(|_| uri.to_string())
+            }
+            Ok(_) => uri.to_string(),
+            Err(_) => lance_io::object_store::uri_to_url(uri)
+                .map(|canonical| canonical.to_string())
+                .unwrap_or_else(|_| uri.to_string()),
+        }
+    }
+
     /// Opens an existing Table using a namespace client.
     ///
     /// This method uses `DatasetBuilder::from_namespace` to open the table, which
@@ -4277,50 +4302,107 @@ impl NativeTable {
         let mut table_id = namespace.clone();
         table_id.push(name.to_string());
 
-        // Use DatasetBuilder::from_namespace which automatically fetches location
-        // and storage options from the namespace
-        let mut builder =
-            DatasetBuilder::from_namespace(namespace_client.clone(), table_id.clone())
-                .await
-                .map_err(|e| map_namespace_lance_error(e, name))?;
+        // Fetch table location, storage options, and managed versioning from
+        // the namespace, then canonicalize local file locations so
+        // `open_from_namespace` and `create_from_namespace` agree on
+        // `dataset.uri()` and `SnapshotIdentity`.
+        let response = namespace_client
+            .describe_table(DescribeTableRequest {
+                id: Some(table_id.clone()),
+                vend_credentials: Some(true),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| {
+                map_namespace_lance_error(lance::Error::namespace_source(Box::new(e)), name)
+            })?;
 
-        // A caller-supplied read-params accessor replaces the namespace-backed
-        // accessor in with_read_params. Preserve an explicit provider/accessor;
-        // only layer static caller options onto the live namespace provider so
-        // refresh keeps working and namespace values retain their precedence.
-        if let Some(mut store_options) = params.store_options.take() {
-            if let Some(accessor) = store_options.get_accessor() {
-                if accessor.provider().is_some() {
-                    builder = builder.with_store_params(store_options);
-                } else {
-                    let caller_options = accessor
-                        .initial_storage_options()
-                        .cloned()
-                        .unwrap_or_default();
-                    let namespace_provider: Arc<dyn StorageOptionsProvider> =
-                        Arc::new(LanceNamespaceStorageOptionsProvider::new(
-                            namespace_client.clone(),
-                            table_id,
-                        ));
-                    let provider: Arc<dyn StorageOptionsProvider> =
-                        Arc::new(LayeredStorageOptionsProvider::new(
-                            caller_options.clone(),
-                            namespace_provider,
-                        ));
-                    let accessor = if caller_options.is_empty() {
-                        Arc::new(StorageOptionsAccessor::with_provider(provider))
+        let raw_location = response.location.ok_or_else(|| {
+            map_namespace_lance_error(
+                lance::Error::namespace_source(Box::new(std::io::Error::other(
+                    "Table location not found in namespace response",
+                ))),
+                name,
+            )
+        })?;
+        let table_uri = Self::canonicalize_namespace_table_uri(&raw_location);
+
+        let mut builder = DatasetBuilder::from_uri(&table_uri);
+        if response.managed_versioning == Some(true) {
+            let external_store = LanceNamespaceExternalManifestStore::for_table_uri(
+                namespace_client.clone(),
+                table_id.clone(),
+                &table_uri,
+            )?;
+            let commit_handler: Arc<dyn CommitHandler> = Arc::new(ExternalManifestCommitHandler {
+                external_manifest_store: Arc::new(external_store),
+            });
+            builder = builder.with_commit_handler(commit_handler);
+        }
+
+        let namespace_storage_options = response.storage_options;
+        let namespace_provider: Arc<dyn StorageOptionsProvider> = Arc::new(
+            LanceNamespaceStorageOptionsProvider::new(namespace_client.clone(), table_id),
+        );
+
+        // Preserve an explicit caller provider/accessor; otherwise layer static
+        // caller options onto the live namespace provider so refresh keeps
+        // working and namespace values retain precedence over caller options.
+        let store_options = match params.store_options.take() {
+            Some(mut store_options) => {
+                if let Some(accessor) = store_options.get_accessor() {
+                    if let Some(provider) = accessor.provider().cloned() {
+                        if let Some(ns_opts) = namespace_storage_options.filter(|o| !o.is_empty()) {
+                            let mut merged = accessor
+                                .initial_storage_options()
+                                .cloned()
+                                .unwrap_or_default();
+                            merged.extend(ns_opts);
+                            store_options.storage_options_accessor = Some(Arc::new(
+                                StorageOptionsAccessor::with_initial_and_provider(merged, provider),
+                            ));
+                        }
                     } else {
-                        Arc::new(StorageOptionsAccessor::with_initial_and_provider(
-                            caller_options,
-                            provider,
-                        ))
-                    };
-                    store_options.storage_options_accessor = Some(accessor);
-                    builder = builder.with_store_params(store_options);
+                        let caller_options = accessor
+                            .initial_storage_options()
+                            .cloned()
+                            .unwrap_or_default();
+                        let provider: Arc<dyn StorageOptionsProvider> =
+                            Arc::new(LayeredStorageOptionsProvider::new(
+                                caller_options.clone(),
+                                namespace_provider,
+                            ));
+                        let mut merged = caller_options;
+                        if let Some(ns_opts) = namespace_storage_options {
+                            merged.extend(ns_opts);
+                        }
+                        let accessor = if merged.is_empty() {
+                            Arc::new(StorageOptionsAccessor::with_provider(provider))
+                        } else {
+                            Arc::new(StorageOptionsAccessor::with_initial_and_provider(
+                                merged, provider,
+                            ))
+                        };
+                        store_options.storage_options_accessor = Some(accessor);
+                    }
+                } else if let Some(ns_opts) = namespace_storage_options {
+                    store_options.storage_options_accessor =
+                        Some(Arc::new(StorageOptionsAccessor::with_initial_and_provider(
+                            ns_opts,
+                            namespace_provider,
+                        )));
                 }
-            } else {
-                builder = builder.with_store_params(store_options);
+                Some(store_options)
             }
+            None => namespace_storage_options.map(|ns_opts| ObjectStoreParams {
+                storage_options_accessor: Some(Arc::new(
+                    StorageOptionsAccessor::with_initial_and_provider(ns_opts, namespace_provider),
+                )),
+                ..Default::default()
+            }),
+        };
+        if let Some(store_options) = store_options {
+            builder = builder.with_store_params(store_options);
         }
 
         let dataset = builder
@@ -4631,15 +4713,16 @@ impl NativeTable {
             Some(wrapper) => params.patch_with_store_wrapper(wrapper)?,
             None => params,
         };
+        let uri = Self::canonicalize_namespace_table_uri(uri);
         if write_store_wrapper.is_none() {
             crate::database::listing_staging::maybe_attach_atomic_initial_version_commit_handler(
-                uri,
+                &uri,
                 &mut params,
             )
             .await?;
         }
 
-        let insert_builder = InsertBuilder::new(uri).with_params(&params);
+        let insert_builder = InsertBuilder::new(&uri).with_params(&params);
         let dataset = insert_builder
             .execute_stream(batches)
             .await
@@ -4658,7 +4741,7 @@ impl NativeTable {
             name: name.to_string(),
             namespace,
             id,
-            uri: uri.to_string(),
+            uri,
             dataset: DatasetConsistencyWrapper::new_latest(dataset, read_consistency_interval),
             read_consistency_interval,
             namespace_client: stored_namespace_client,

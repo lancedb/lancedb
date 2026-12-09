@@ -388,3 +388,38 @@ async def test_continuation_schema_stability_and_blob_pandas_guard(tmp_path):
     recreated = await evo_db.create_table("items", data=pa.table({"new_name": [1, 2]}))
     with pytest.raises(SnapshotMismatchError):
         await recreated.query().paginate(1, page_token=stale_token).output_schema()
+
+
+@pytest.mark.parametrize("pushdown", [False, True])
+def test_namespace_reopened_handle_resumes_page_token(tmp_path, pushdown):
+    root = tmp_path / ("pushdown" if pushdown else "plain")
+    root.mkdir()
+    kwargs = {}
+    if pushdown:
+        kwargs["namespace_client_pushdown_operations"] = ["QueryTable"]
+    db = lancedb.connect_namespace("dir", {"root": str(root)}, **kwargs)
+    rows = [{"id": i} for i in range(7)]
+    created = db.create_table("t", rows)
+    reopened = db.open_table("t")
+
+    q1 = created.search()
+    if pushdown:
+        q1 = q1.batch_readahead(1)
+    p1 = q1.paginate(4).to_page()
+    assert p1.to_arrow()["id"].to_pylist() == [0, 1, 2, 3]
+    assert p1.next_page_token is not None
+
+    q2 = reopened.search()
+    if pushdown:
+        q2 = q2.batch_readahead(1)
+    p2 = q2.paginate(4, page_token=p1.next_page_token).to_page()
+    assert p2.to_arrow()["id"].to_pylist() == [4, 5, 6]
+    assert p2.next_page_token is None
+
+    db.drop_table("t")
+    recreated = db.create_table("t", rows)
+    q3 = recreated.search()
+    if pushdown:
+        q3 = q3.batch_readahead(1)
+    with pytest.raises(SnapshotMismatchError):
+        q3.paginate(4, page_token=p1.next_page_token).to_page()

@@ -702,3 +702,78 @@ async fn test_take_query_plan_inspection_and_timeout_guards() {
         .collect();
     assert_eq!(cont_fields, page2_fields);
 }
+
+#[tokio::test]
+async fn test_namespace_reopened_handle_resumes_page_token_and_validates_snapshot() {
+    use crate::connection::NamespaceClientPushdownOperation;
+    use std::collections::HashMap;
+
+    for (subdir, pushdown) in [("plain", false), ("pushdown", true)] {
+        let dir = tempdir().unwrap();
+        let root_path = dir.path().join(subdir).to_str().unwrap().to_string();
+        std::fs::create_dir_all(&root_path).unwrap();
+        let mut properties = HashMap::new();
+        properties.insert("root".to_string(), root_path);
+
+        let mut builder = crate::connect_namespace("dir", properties);
+        if pushdown {
+            builder = builder.pushdown_operation(NamespaceClientPushdownOperation::QueryTable);
+        }
+        let conn = builder.execute().await.unwrap();
+
+        let batch = make_batch(&[0, 1, 2, 3, 4, 5, 6], &["a", "b", "c", "d", "e", "f", "g"]);
+        let created = conn
+            .create_table("items", batch.clone())
+            .execute()
+            .await
+            .unwrap();
+        let reopened = conn.open_table("items").execute().await.unwrap();
+        assert_eq!(
+            created.uri().await.unwrap(),
+            reopened.uri().await.unwrap(),
+            "namespace create and open must agree on canonical table URI (pushdown={pushdown})"
+        );
+
+        let mut opts = QueryExecutionOptions::default();
+        if pushdown {
+            opts.batch_readahead = Some(1);
+        }
+
+        let p1 = created
+            .query()
+            .paginate(4)
+            .execute_page_with_options(opts.clone())
+            .await
+            .unwrap();
+        assert_eq!(collect_ids(&p1.batches), vec![0, 1, 2, 3]);
+        let tok1 = p1.next_page_token.clone().unwrap();
+
+        let p2 = reopened
+            .query()
+            .paginate(4)
+            .page_token(tok1.clone())
+            .execute_page_with_options(opts.clone())
+            .await
+            .unwrap();
+        assert_eq!(collect_ids(&p2.batches), vec![4, 5, 6]);
+        assert!(p2.next_page_token.is_none());
+
+        // Full snapshot identity validation must still reject drop + recreate.
+        conn.drop_table("items", &[]).await.unwrap();
+        let recreated = conn.create_table("items", batch).execute().await.unwrap();
+        let err = recreated
+            .query()
+            .paginate(4)
+            .page_token(tok1)
+            .execute_page_with_options(opts)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.pagination_error(),
+                Some(PaginationError::SnapshotMismatch { .. })
+            ),
+            "expected SnapshotMismatch after drop+recreate (pushdown={pushdown}), got {err:?}"
+        );
+    }
+}

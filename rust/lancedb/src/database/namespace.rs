@@ -533,6 +533,8 @@ impl Database for LanceNamespaceDatabase {
             ));
         }
 
+        let location = NativeTable::canonicalize_namespace_table_uri(&location);
+
         // Set up commit handler when managed_versioning is enabled
         if managed_versioning == Some(true) {
             let external_store = LanceNamespaceExternalManifestStore::for_table_uri(
