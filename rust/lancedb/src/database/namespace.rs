@@ -537,11 +537,18 @@ impl Database for LanceNamespaceDatabase {
 
         // Set up commit handler when managed_versioning is enabled
         if managed_versioning == Some(true) {
-            let external_store = LanceNamespaceExternalManifestStore::for_table_uri(
+            let registry = self
+                .session
+                .as_ref()
+                .map(|s| s.store_registry())
+                .unwrap_or_default();
+            let table_root =
+                lance_io::object_store::ObjectStore::extract_path_from_uri(registry, &location)?;
+            let external_store = LanceNamespaceExternalManifestStore::new(
                 self.namespace.clone(),
                 table_id.clone(),
-                &location,
-            )?;
+                table_root,
+            );
             let commit_handler: Arc<dyn CommitHandler> = Arc::new(ExternalManifestCommitHandler {
                 external_manifest_store: Arc::new(external_store),
             });
@@ -2230,5 +2237,178 @@ mod tests {
         assert!(table_names.contains(&"table1".to_string()));
         assert!(table_names.contains(&"table2".to_string()));
         assert_eq!(table_names.len(), 2);
+    }
+
+    #[derive(Debug)]
+    struct StaticLocationNamespace {
+        location: String,
+        managed_version: Option<lance_namespace::models::TableVersion>,
+    }
+
+    #[async_trait]
+    impl LanceNamespace for StaticLocationNamespace {
+        fn namespace_id(&self) -> String {
+            "static-location".into()
+        }
+
+        async fn describe_table(
+            &self,
+            _request: DescribeTableRequest,
+        ) -> lance_core::Result<lance_namespace::models::DescribeTableResponse> {
+            Ok(lance_namespace::models::DescribeTableResponse {
+                location: Some(self.location.clone()),
+                managed_versioning: self.managed_version.is_some().then_some(true),
+                ..Default::default()
+            })
+        }
+
+        async fn list_table_versions(
+            &self,
+            _request: lance_namespace::models::ListTableVersionsRequest,
+        ) -> lance_core::Result<lance_namespace::models::ListTableVersionsResponse> {
+            Ok(lance_namespace::models::ListTableVersionsResponse {
+                versions: self.managed_version.clone().into_iter().collect(),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_namespace_open_registered_local_branch_preserves_suffix() {
+        let tmp_dir = tempdir().unwrap();
+        let db = crate::connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![0, 1]))]).unwrap();
+        let table = db.create_table("t", batch).execute().await.unwrap();
+        table.create_branch("exp", 1u64).await.unwrap();
+
+        let branch_dir = tmp_dir.path().join("t.lance").join("tree").join("exp");
+        assert!(branch_dir.is_dir());
+        let plain_branch_path = branch_dir.to_str().unwrap().to_string();
+        let file_url_with_slash = format!(
+            "{}/",
+            url::Url::from_file_path(&branch_dir)
+                .unwrap()
+                .as_str()
+                .trim_end_matches('/')
+        );
+
+        for location in [plain_branch_path, file_url_with_slash] {
+            let ns = Arc::new(StaticLocationNamespace {
+                location,
+                managed_version: None,
+            });
+            let db = LanceNamespaceDatabase::from_namespace_client(
+                ns,
+                "static-branch".into(),
+                HashMap::new(),
+                HashMap::new(),
+                None,
+                None,
+                HashSet::new(),
+            );
+            let opened = db
+                .open_table(OpenTableRequest {
+                    name: "exp".into(),
+                    namespace_path: vec![],
+                    index_cache_size: None,
+                    lance_read_params: None,
+                    location: None,
+                    namespace_client: None,
+                    managed_versioning: None,
+                })
+                .await
+                .expect("registered local branch should open without trailing-slash mismatch");
+            let req = crate::table::AnyQuery::Query(crate::query::QueryRequest::default());
+            let batches: Vec<RecordBatch> = opened
+                .query(&req, crate::query::QueryExecutionOptions::default())
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let ids: Vec<i32> = batches
+                .iter()
+                .flat_map(|b| {
+                    b.column_by_name("id")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<Int32Array>()
+                        .unwrap()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            assert_eq!(ids, vec![0, 1]);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_namespace_open_managed_table_uses_session_store_registry() {
+        use lance_io::object_store::ObjectStoreRegistry;
+
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        let mem_provider = registry
+            .get_provider("memory")
+            .expect("default registry should have memory provider");
+        registry.insert("custom-managed", mem_provider);
+        let session = Arc::new(lance::session::Session::new(
+            1024 * 1024,
+            1024 * 1024,
+            registry,
+        ));
+
+        let table_uri = "custom-managed://bucket/events.lance";
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![10, 20]))],
+        )
+        .unwrap();
+        let write_params = lance::dataset::WriteParams {
+            session: Some(session.clone()),
+            ..Default::default()
+        };
+        let reader = arrow_array::RecordBatchIterator::new(vec![Ok(batch)], schema);
+        let written = lance::Dataset::write(reader, table_uri, Some(write_params))
+            .await
+            .unwrap();
+        let version = written.version().version;
+        let manifest_path = written.manifest_location().path.to_string();
+
+        let ns = Arc::new(StaticLocationNamespace {
+            location: table_uri.to_string(),
+            managed_version: Some(lance_namespace::models::TableVersion::new(
+                version as i64,
+                manifest_path,
+            )),
+        });
+        let db = LanceNamespaceDatabase::from_namespace_client(
+            ns,
+            "static-managed".into(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            Some(session),
+            HashSet::new(),
+        );
+        let opened = db
+            .open_table(OpenTableRequest {
+                name: "events".into(),
+                namespace_path: vec![],
+                index_cache_size: None,
+                lance_read_params: None,
+                location: None,
+                namespace_client: None,
+                managed_versioning: None,
+            })
+            .await
+            .expect("managed table with custom session scheme must open via session registry");
+        assert_eq!(opened.count_rows(None).await.unwrap(), 2);
     }
 }

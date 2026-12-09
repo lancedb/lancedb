@@ -4241,28 +4241,41 @@ impl NativeTable {
         Ok(())
     }
 
-    /// Canonicalize local namespace table locations to a `file://` URL so
-    /// `create_from_namespace` (using `declare_table`) and `open_from_namespace`
-    /// (using `describe_table`) produce the same `Dataset::uri()` and
-    /// `SnapshotIdentity`.
+    /// Canonicalize local namespace table locations to a normalized local path
+    /// without a trailing separator so `create_from_namespace` (`declare_table`)
+    /// and `open_from_namespace` (`describe_table`) agree on `Dataset::uri()` and
+    /// `SnapshotIdentity`, while preserving branch suffixes (e.g. `.../tree/<branch>`).
     pub(crate) fn canonicalize_namespace_table_uri(uri: &str) -> String {
+        fn normalize_local_path(path: &std::path::Path) -> Option<String> {
+            let normalized: std::path::PathBuf = path.components().collect();
+            normalized.to_str().map(str::to_owned)
+        }
+
         match url::Url::parse(uri) {
             Ok(url) if url.scheme() == "file" => url
                 .to_file_path()
                 .ok()
-                .and_then(|path| path.to_str().map(str::to_owned))
-                .and_then(|path| lance_io::object_store::uri_to_url(&path).ok())
-                .map(|canonical| canonical.to_string())
-                .unwrap_or_else(|| url.to_string()),
+                .and_then(|path| {
+                    path.to_str()
+                        .and_then(|s| lance_io::object_store::uri_to_url(s).ok())
+                        .and_then(|u| u.to_file_path().ok())
+                        .or(Some(path))
+                })
+                .and_then(|path| normalize_local_path(&path))
+                .unwrap_or_else(|| uri.to_string()),
             Ok(url) if url.scheme().len() == 1 && cfg!(windows) => {
                 lance_io::object_store::uri_to_url(uri)
-                    .map(|canonical| canonical.to_string())
-                    .unwrap_or_else(|_| uri.to_string())
+                    .ok()
+                    .and_then(|u| u.to_file_path().ok())
+                    .and_then(|path| normalize_local_path(&path))
+                    .unwrap_or_else(|| uri.to_string())
             }
             Ok(_) => uri.to_string(),
             Err(_) => lance_io::object_store::uri_to_url(uri)
-                .map(|canonical| canonical.to_string())
-                .unwrap_or_else(|_| uri.to_string()),
+                .ok()
+                .and_then(|u| u.to_file_path().ok())
+                .and_then(|path| normalize_local_path(&path))
+                .unwrap_or_else(|| uri.to_string()),
         }
     }
 
@@ -4341,12 +4354,30 @@ impl NativeTable {
         let table_uri = Self::canonicalize_namespace_table_uri(&raw_location);
 
         let mut builder = DatasetBuilder::from_uri(&table_uri);
-        if response.managed_versioning == Some(true) {
-            let external_store = LanceNamespaceExternalManifestStore::for_table_uri(
+        if response.managed_versioning == Some(true) && params.commit_handler.is_none() {
+            #[allow(deprecated)]
+            let table_root = match params
+                .store_options
+                .as_ref()
+                .and_then(|opts| opts.object_store.as_ref())
+            {
+                Some((_, url)) => object_store::path::Path::from(url.path()),
+                None => {
+                    let registry = params
+                        .session
+                        .as_ref()
+                        .map(|s| s.store_registry())
+                        .unwrap_or_default();
+                    lance_io::object_store::ObjectStore::extract_path_from_uri(
+                        registry, &table_uri,
+                    )?
+                }
+            };
+            let external_store = LanceNamespaceExternalManifestStore::new(
                 namespace_client.clone(),
                 table_id.clone(),
-                &table_uri,
-            )?;
+                table_root,
+            );
             builder = builder.with_commit_handler(Arc::new(ExternalManifestCommitHandler {
                 external_manifest_store: Arc::new(external_store),
             }));
