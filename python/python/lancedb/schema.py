@@ -54,8 +54,7 @@ class BasePath:
         Optional human-readable name for the base.
     is_dataset_root:
         Whether the base uses the dataset-root layout. Defaults to ``False``.
-        Use ``False`` to register a prefix for external blob URIs. Table
-        creation through ``initial_bases`` only accepts non-root bases.
+        Use ``False`` to register a prefix for external blob URIs.
     id:
         Base ID used by scoped storage options such as ``base_<id>.region``.
         ``None`` lets Lance assign a non-zero ID. ``0`` is reserved for
