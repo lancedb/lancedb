@@ -160,6 +160,11 @@ impl NativeTable {
         }
         let index_type = Self::get_index_type_for_field(&field, &opts.index)?;
         let params = Self::make_index_params(&field, opts.index.clone(), index_type)?;
+        if let Index::FTS(fts) = &opts.index
+            && let Some(model) = crate::index::tokenizer_model::Model::for_params(fts)?
+        {
+            model.ensure_async().await?;
+        }
         Ok(Some((column, params, index_type)))
     }
 

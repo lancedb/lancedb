@@ -69,10 +69,12 @@ for batch in dataloader:
 ```
 </CodeGroup>
 
-`load_state_dict()` rejects a checkpoint whose `num_splits` or `shuffle_seed` differs from the new dataset.
-To reproduce the same ordered batches on each rank, use the same table snapshot, `epoch`, `shuffle`,
-`filter`, and other data-selection settings. Keep `world_size`, the loader type, `num_workers`, the batch
-size, and collation the same as in the run that saved the checkpoint.
+`load_state_dict()` validates checkpoint provenance (`checkpoint_version`, base-table identity and version, `table_branch`, `filter`, `columns`, `output_schema_fingerprint`, `num_splits`, `shuffle`, `shuffle_seed`, `epoch`, `shuffle_clump_size`, `plan_mode`, `on_transform_error`, `policy_fingerprint`, and any plan- or packing-specific settings) before updating the dataset cursor. If any field mismatches, `load_state_dict()` raises `ValueError` without modifying the dataset's existing cursor.
+
+For built-in 1-phase plans (`split_random` / `split_sequential`) on an Embedded table, non-data-mutating maintenance versions (such as `table.optimize()` compaction) remain resumable, whereas data mutations (`add`, `delete`, `update`, `overwrite`, or older version checkouts) are rejected. Legacy v1 checkpoints saved without `checkpoint_version` remain backward-compatible: fields present in the legacy dictionary are still validated while newly introduced v2 provenance fields are not required.
+
+To reproduce the same ordered batches on each rank, keep `world_size`, the loader type, `num_workers`, the batch
+size, and collation the same as in the run that saved the checkpoint (or pin them explicitly via `policy_fingerprint`).
 
 Changing `num_workers` changes how splits are grouped. A resumed run can recover the same remaining rows
 but group or order them differently, even when the

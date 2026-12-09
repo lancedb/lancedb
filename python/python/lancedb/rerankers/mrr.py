@@ -108,9 +108,7 @@ class MRRReranker(Reranker):
         combined_results = combined_results.append_column(
             "_relevance_score", pa.array(relevance_scores, type=pa.float32())
         )
-        combined_results = combined_results.sort_by(
-            [("_relevance_score", "descending")]
-        )
+        combined_results = self._sort_by_relevance_score(combined_results)
 
         if self.score == "relevance":
             combined_results = self._keep_relevance_score(combined_results)
@@ -185,7 +183,7 @@ class MRRReranker(Reranker):
         combined = combined.append_column(
             "_relevance_score", pa.array(relevance_scores, type=pa.float32())
         )
-        combined = combined.sort_by([("_relevance_score", "descending")])
+        combined = self._sort_by_relevance_score(combined)
 
         if self.score == "relevance":
             combined = self._keep_relevance_score(combined)

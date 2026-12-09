@@ -39,7 +39,12 @@ import pyarrow as pa
 
 from ..common import DATA
 from lancedb.listing import Listing, NamespaceListing, TableListing
-from ..db import DBConnection, LOOP, _normalize_function_version
+from ..db import (
+    DBConnection,
+    LOOP,
+    _function_input_storage_options,
+    _normalize_function_version,
+)
 from ..functions import FunctionVersion, FunctionDefinition
 from ..graph import EdgeTable, NodeTable, PropertyGraph
 from ..job import AsyncJob, Job
@@ -1051,6 +1056,9 @@ class RemoteDBConnection(DBConnection):
         definition: FunctionDefinition,
         *,
         secrets: Optional[Sequence[EnvVarSecret]] = None,
+        storage_integration: Optional[str] = None,
+        storage_integration_scope: Optional[str] = None,
+        storage_integration_kms_key_arn: Optional[str] = None,
         exist_ok: bool = False,
         namespace_path: Optional[List[str]] = None,
         refresh_lock: bool = False,
@@ -1059,6 +1067,11 @@ class RemoteDBConnection(DBConnection):
             self._conn.create_function_async(
                 definition,
                 secrets=secrets,
+                **_function_input_storage_options(
+                    storage_integration,
+                    storage_integration_scope,
+                    storage_integration_kms_key_arn,
+                ),
                 exist_ok=exist_ok,
                 namespace_path=namespace_path,
                 refresh_lock=refresh_lock,

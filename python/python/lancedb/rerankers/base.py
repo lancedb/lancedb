@@ -8,6 +8,7 @@ from typing import Union, List, TYPE_CHECKING
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
 if TYPE_CHECKING:
     from ..table import LanceVectorQueryBuilder
@@ -206,6 +207,15 @@ class Reranker(ABC):
                 "vector_results should be a list of pa.Table or LanceVectorQueryBuilder"
             )
 
+        if deduplicate:
+            if not all("_rowid" in result.column_names for result in vector_results):
+                raise ValueError(
+                    "'_rowid' is required for deduplication. "
+                    "Add _rowid to search results with `search().with_row_id(True)`"
+                )
+            if any(result["_rowid"].null_count for result in vector_results):
+                raise ValueError("'_rowid' must not contain nulls for deduplication")
+
         combined = pa.concat_tables(vector_results, **self._concat_tables_args)
 
         reranked = self.rerank_vector(query, combined)
@@ -213,12 +223,6 @@ class Reranker(ABC):
         # TODO: Allow custom deduplicators here.
         # currently, this'll just keep the first instance.
         if deduplicate:
-            if "_rowid" not in combined.column_names:
-                raise ValueError(
-                    "'_rowid' is required for deduplication. \
-                    add _rowid to search results like this: \
-                    `search().with_row_id(True)`"
-                )
             reranked = self._deduplicate(reranked)
 
         return reranked
@@ -274,3 +278,25 @@ class Reranker(ABC):
             if "_distance" in combined_results.column_names:
                 combined_results = combined_results.drop_columns(["_distance"])
         return combined_results
+
+    @staticmethod
+    def _sort_by_relevance_score(table: pa.Table) -> pa.Table:
+        """Sort results by newest `_relevance_score` desc, then `_rowid` asc."""
+        if table.num_rows <= 1:
+            return table
+        names = table.column_names
+        # Select the last `_relevance_score` column by index so chained rerankers
+        # (which append a new `_relevance_score` onto a table that already carries
+        # one) sort by this stage's score without duplicate-column lookup errors.
+        score_idx = len(names) - 1 - names[::-1].index("_relevance_score")
+        key_cols = [table.column(score_idx)]
+        key_names = ["_sort_score"]
+        sort_keys = [("_sort_score", "descending")]
+        if "_rowid" in names:
+            row_id_idx = len(names) - 1 - names[::-1].index("_rowid")
+            key_cols.append(table.column(row_id_idx))
+            key_names.append("_sort_rowid")
+            sort_keys.append(("_sort_rowid", "ascending"))
+        sort_table = pa.Table.from_arrays(key_cols, names=key_names)
+        indices = pc.sort_indices(sort_table, sort_keys=sort_keys)
+        return table.take(indices)

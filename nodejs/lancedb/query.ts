@@ -19,7 +19,7 @@ import {
   vectorFromArray,
 } from "./arrow";
 import { isBlobDescriptorField, isBlobField } from "./blob";
-import { bindErrorTranslator } from "./errors";
+import { UnsupportedMetadataError, bindErrorTranslator } from "./errors";
 import { Expr } from "./expr";
 import { type IvfPqOptions } from "./indices";
 import {
@@ -34,6 +34,7 @@ import {
   TakeQuery as NativeTakeQuery,
   VectorQuery as NativeVectorQuery,
 } from "./native";
+import { QueryResult, normalizeTrackTotalHits } from "./query_result";
 import { Reranker } from "./rerankers";
 
 export async function* RecordBatchIterator(
@@ -80,6 +81,28 @@ interface BlobSource {
   output: string;
   path: string[];
   source: string;
+}
+
+// Normalize direct SQL column references for Blob lookup only. Backtick
+// quoting is applied per identifier, and string literals are not column names.
+const SQL_COLUMN_COMPONENT =
+  /`(?:[^`]|``)*`|[\p{ID_Start}_][\p{ID_Continue}$]*/gu;
+const SQL_COLUMN_PATH = new RegExp(
+  `^(?:${SQL_COLUMN_COMPONENT.source})(?:\\s*\\.\\s*(?:${SQL_COLUMN_COMPONENT.source}))*$`,
+  "u",
+);
+
+function blobProjectionSource(sql: string): string {
+  const column = sql.trim();
+  if (!column.includes("`") || !SQL_COLUMN_PATH.test(column)) {
+    return sql;
+  }
+
+  const parts = Array.from(column.matchAll(SQL_COLUMN_COMPONENT), ([part]) =>
+    part.startsWith("`") ? part.slice(1, -1).replaceAll("``", "`") : part,
+  );
+  // The Blob lookup uses dots as separators and cannot distinguish literal dots.
+  return parts.some((part) => part.includes(".")) ? sql : parts.join(".");
 }
 
 function blobSources(
@@ -308,6 +331,166 @@ export interface QueryExecutionOptions {
    * ```
    */
   blobMode?: BlobMode;
+
+  /**
+   * Parse JSON extension columns into native JavaScript objects when calling
+   * {@link QueryBase.toArray}. Defaults to false.
+   *
+   * @example
+   * const defaultRows = await table.query().toArray();
+   * // defaultRows[0].metadata is '{"source":"api"}'
+   *
+   * const parsedRows = await table.query().toArray({ parseJson: true });
+   * // parsedRows[0].metadata is { source: "api" }
+   */
+  parseJson?: boolean;
+}
+
+function isJsonField(field: Field): boolean {
+  const extensionName = field.metadata?.get("ARROW:extension:name");
+  return extensionName === "arrow.json" || extensionName === "lance.json";
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isIterable(value: object): value is Iterable<unknown> {
+  return typeof (value as Iterable<unknown>)[Symbol.iterator] === "function";
+}
+
+function isMapRow(value: unknown): value is Iterable<[unknown, unknown]> {
+  return (
+    isObject(value) && typeof value.toArray === "function" && isIterable(value)
+  );
+}
+
+function isArrowVector(value: unknown): value is Iterable<unknown> {
+  return (
+    isObject(value) &&
+    typeof value.length === "number" &&
+    typeof value.get === "function" &&
+    isIterable(value)
+  );
+}
+
+function isMapEntry(value: unknown): value is [unknown, unknown] {
+  return Array.isArray(value) && value.length === 2;
+}
+
+function containsJsonField(field: Field): boolean {
+  return (
+    isJsonField(field) ||
+    (field.type.children?.some(containsJsonField) ?? false)
+  );
+}
+
+function parseJsonValue(value: unknown, field: Field): unknown {
+  if (value === null || value === undefined) {
+    return value;
+  }
+
+  if (!containsJsonField(field)) {
+    return value;
+  }
+
+  if (isJsonField(field)) {
+    if (typeof value !== "string") {
+      return value;
+    }
+    try {
+      return JSON.parse(value);
+    } catch (error) {
+      if (error instanceof SyntaxError) {
+        return value;
+      }
+      throw error;
+    }
+  }
+
+  const type = field.type;
+  if (DataType.isMap(type)) {
+    const entriesField = type.children?.[0];
+    const entryFields = entriesField?.type.children;
+    if (entryFields?.length !== 2) {
+      return value;
+    }
+    const [keyField, valueField] = entryFields;
+    const parseEntry = (key: unknown, item: unknown): [unknown, unknown] => [
+      parseJsonValue(key, keyField),
+      parseJsonValue(item, valueField),
+    ];
+
+    let entries: unknown[] | undefined;
+    if (value instanceof Map) {
+      entries = Array.from(value.entries());
+    } else if (isMapRow(value)) {
+      entries = Array.from(value);
+    } else if (Array.isArray(value)) {
+      entries = value;
+    }
+
+    if (entries !== undefined) {
+      const parsedEntries: Array<[unknown, unknown]> = [];
+      for (const entry of entries) {
+        if (isMapEntry(entry)) {
+          parsedEntries.push(parseEntry(entry[0], entry[1]));
+        } else if (isObject(entry) && "key" in entry && "value" in entry) {
+          parsedEntries.push(parseEntry(entry.key, entry.value));
+        } else {
+          return value;
+        }
+      }
+      return new Map(parsedEntries);
+    }
+
+    return value;
+  }
+
+  const isList =
+    DataType.isList(type) ||
+    DataType.isFixedSizeList(type) ||
+    // Arrow 15–20 do not expose the LargeList predicate.
+    ("isLargeList" in DataType &&
+      typeof DataType.isLargeList === "function" &&
+      DataType.isLargeList(type));
+  if (isList && type.children?.length === 1) {
+    const childField = type.children[0];
+    if (isArrowVector(value)) {
+      return Array.from(value, (item) => parseJsonValue(item, childField));
+    }
+    if (Array.isArray(value)) {
+      return value.map((item) => parseJsonValue(item, childField));
+    }
+  }
+
+  if (DataType.isStruct(type) && isObject(value)) {
+    const children = new Map(
+      (type.children ?? []).map((child) => [child.name, child]),
+    );
+    return Object.fromEntries(
+      Object.entries(value).map(([name, childValue]) => [
+        name,
+        children.has(name)
+          ? parseJsonValue(childValue, children.get(name)!)
+          : childValue,
+      ]),
+    );
+  }
+
+  return value;
+}
+
+function parseJsonColumns(table: ArrowTable): Array<Record<string, unknown>> {
+  const fields = table.schema.fields;
+  return (table.toArray() as Array<Record<string, unknown>>).map((row) =>
+    Object.fromEntries(
+      Object.entries(row).map(([name, value]) => {
+        const field = fields.find((candidate) => candidate.name === name);
+        return [name, field ? parseJsonValue(value, field) : value];
+      }),
+    ),
+  );
 }
 
 export type AnalyzePlanDistributedMetrics = "aggregate" | "per_worker" | "full";
@@ -354,6 +537,8 @@ function addQueryVectorToNative(
   }
 }
 
+type PrepareQuery<T> = (trackTotalHits: boolean) => Promise<T>;
+
 /** Common methods supported by all query types
  *
  * @see {@link Query}
@@ -366,6 +551,11 @@ export class QueryBase<
 > implements AsyncIterable<RecordBatch>
 {
   protected inner!: NativeQueryType | Promise<NativeQueryType>;
+  /** @hidden */
+  protected readonly deferred?: {
+    prepare: PrepareQuery<NativeQueryType>;
+    calls: Array<(inner: NativeQueryType) => void>;
+  };
 
   /**
    * @hidden
@@ -378,8 +568,11 @@ export class QueryBase<
   protected constructor(
     inner?: NativeQueryType | Promise<NativeQueryType>,
     blobContext?: QueryBlobContext,
+    prepare?: PrepareQuery<NativeQueryType>,
   ) {
-    if (inner !== undefined) {
+    if (prepare) {
+      this.deferred = { prepare, calls: [] };
+    } else if (inner !== undefined) {
       this.setInner(
         inner instanceof Promise ? inner : bindErrorTranslator(inner),
       );
@@ -401,7 +594,9 @@ export class QueryBase<
    * @hidden
    */
   protected doCall(fn: (inner: NativeQueryType) => void) {
-    if (this.inner instanceof Promise) {
+    if (this.deferred) {
+      this.deferred.calls.push(fn);
+    } else if (this.inner instanceof Promise) {
       this.setInner(
         this.inner.then((inner) => {
           const bound = bindErrorTranslator(inner);
@@ -419,7 +614,15 @@ export class QueryBase<
    *
    * @hidden
    */
-  protected async getInner(): Promise<NativeQueryType> {
+  protected async getInner(trackTotalHits = false): Promise<NativeQueryType> {
+    if (this.deferred) {
+      const calls = [...this.deferred.calls];
+      const inner = bindErrorTranslator(
+        await this.deferred.prepare(trackTotalHits),
+      );
+      for (const call of calls) call(inner);
+      return inner;
+    }
     return this.inner;
   }
 
@@ -482,7 +685,7 @@ export class QueryBase<
           sources.push([name, value.inner.columnName() ?? sql]);
         } else if (typeof value === "string") {
           columnTuples.push([name, value]);
-          sources.push([name, value]);
+          sources.push([name, blobProjectionSource(value)]);
         } else {
           throw new TypeError(
             `select() values must be SQL strings or Expr objects, got ${typeof value} for "${name}"`,
@@ -542,6 +745,40 @@ export class QueryBase<
       options?.timeoutMs,
       withRowId,
     );
+  }
+
+  /**
+   * Stream one execution and read its metadata after successful exhaustion.
+   * Tracking is off by default. Set `trackTotalHits` to `true` for an exact count
+   * before offset and limit, or to a positive integer for a capped count.
+   * At the cap, `totalHits.relation` is `"gte"`.
+   *
+   * Embedded supports counts for unfiltered scans, scans with deterministic scalar
+   * filters, and row-level full-text searches for a single term or a positive OR
+   * of terms with supported prefilters. Requesting a count on an Enterprise table
+   * or an unsupported query, such as vector or hybrid search, throws
+   * `UnsupportedMetadataError`.
+   *
+   * Counting can continue after the last data batch. Consume the iterator to EOF
+   * or await `result.finish()` before calling `result.metadata()`.
+   *
+   * @example
+   * const result = await table.query().limit(1).toResult({ trackTotalHits: 100n });
+   * const hits = (await result.finish()).totalHits;
+   */
+  async toResult(options?: {
+    trackTotalHits?: boolean | number | bigint;
+  }): Promise<QueryResult> {
+    for (const field of Object.keys(options ?? {})) {
+      if (field !== "trackTotalHits") {
+        throw new UnsupportedMetadataError(
+          `Unknown query metadata option: ${field}`,
+        );
+      }
+    }
+    const [track, cap] = normalizeTrackTotalHits(options?.trackTotalHits);
+    const query = await this.getInner(track);
+    return new QueryResult(await query.executeWithMetadata(track, cap));
   }
 
   /**
@@ -666,7 +903,7 @@ export class QueryBase<
   // biome-ignore lint/suspicious/noExplicitAny: arrow.toArrow() returns any[]
   async toArray(options?: Partial<QueryExecutionOptions>): Promise<any[]> {
     const tbl = await this.toArrow(options);
-    return tbl.toArray();
+    return options?.parseJson ? parseJsonColumns(tbl) : tbl.toArray();
   }
 
   /**
@@ -752,12 +989,17 @@ export class StandardQueryBase<
   constructor(
     inner?: NativeQueryType | Promise<NativeQueryType>,
     blobContext?: QueryBlobContext,
+    prepare?: PrepareQuery<NativeQueryType>,
   ) {
-    super(inner, blobContext);
+    super(inner, blobContext, prepare);
   }
 
   /**
    * A filter statement to be applied to this query.
+   *
+   * Full-text-only queries apply the filter before retrieving matches. Vector
+   * and hybrid queries also prefilter by default. Call
+   * {@link VectorQuery.postfilter} to filter their candidates after retrieval.
    *
    * The filter may be an SQL query string or an expression built with `col`,
    * which preserves case-sensitive column names. For example:
@@ -775,6 +1017,15 @@ export class StandardQueryBase<
    *
    * Calling this multiple times combines the filters with a logical AND rather
    * than replacing the previous filter.
+   *
+   * @example Filter a full-text search
+   * ```ts
+   * const results = await table
+   *   .search("puppy", "fts")
+   *   .where("category = 'pet'")
+   *   .limit(1)
+   *   .toArray();
+   * ```
    */
   where(predicate: string | Expr): this {
     this.doCall((inner: NativeQueryType) => {
@@ -871,13 +1122,22 @@ export class StandardQueryBase<
   }
 
   /**
-   * Skip searching un-indexed data. This can make search faster, but will miss
-   * any data that is not yet indexed.
+   * Control whether this query skips unindexed data. Skipping it can make
+   * search faster at the cost of missing rows that have not been indexed yet.
    *
-   * Use {@link Table#optimize} to index all un-indexed data.
+   * Without a call to this method, Enterprise uses the deployment default
+   * and Embedded allows searching unindexed data. Use {@link Table#optimize}
+   * to index unindexed data.
+   *
+   * @param enabled - Pass `false` to allow searching unindexed data.
+   * Defaults to `true` when called without an argument.
+   * @example
+   * ```ts
+   * const results = await table.vectorSearch(vector).fastSearch(false).toArray();
+   * ```
    */
-  fastSearch(): this {
-    this.doCall((inner: NativeQueryType) => inner.fastSearch());
+  fastSearch(enabled?: boolean): this {
+    this.doCall((inner) => inner.fastSearch(enabled));
     return this;
   }
 
@@ -927,10 +1187,25 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * @hidden
    */
   constructor(
-    inner: NativeVectorQuery | Promise<NativeVectorQuery>,
+    inner:
+      | NativeVectorQuery
+      | Promise<NativeVectorQuery>
+      | PrepareQuery<NativeVectorQuery>,
     blobContext?: QueryBlobContext,
   ) {
-    super(inner, blobContext);
+    super(
+      typeof inner === "function" ? undefined : inner,
+      blobContext,
+      typeof inner === "function" ? inner : undefined,
+    );
+  }
+
+  /** @hidden */
+  protected override async getInner(
+    trackTotalHits = false,
+  ): Promise<NativeVectorQuery> {
+    if (trackTotalHits) throw unsupportedVectorMetadata();
+    return super.getInner();
   }
 
   /**
@@ -1149,24 +1424,17 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
   }
 
   /**
-   * If this is called then filtering will happen after the vector search instead of
-   * before.
+   * Apply the filter after retrieving search candidates. For a hybrid query,
+   * this filters both the vector and full-text candidates before reranking.
    *
-   * By default filtering will be performed before the vector search.  This is how
-   * filtering is typically understood to work.  This prefilter step does add some
-   * additional latency.  Creating a scalar index on the filter column(s) can
-   * often improve this latency.  However, sometimes a filter is too complex or scalar
-   * indices cannot be applied to the column.  In these cases postfiltering can be
-   * used instead of prefiltering to improve latency.
+   * Vector and hybrid queries prefilter by default. A scalar index on the
+   * filter columns can reduce prefiltering latency. Postfiltering can help when
+   * the predicate is too complex for a scalar index or the column cannot be indexed.
    *
-   * Post filtering applies the filter to the results of the vector search.  This means
-   * we only run the filter on a much smaller set of data.  However, it can cause the
-   * query to return fewer than `limit` results (or even no results) if none of the nearest
-   * results match the filter.
-   *
-   * Post filtering happens during the "refine stage" (described in more detail in
-   * @see {@link VectorQuery#refineFactor}).  This means that setting a higher refine
-   * factor can often help restore some of the results lost by post filtering.
+   * Postfiltering can return fewer than `limit` results, including zero, when
+   * the top candidates fail the filter. For vector search, this filtering
+   * happens during the refine stage, so increasing {@link VectorQuery.refineFactor}
+   * can help recover matches.
    */
   postfilter(): VectorQuery {
     this.doVectorCall((inner) => inner.postfilter());
@@ -1206,7 +1474,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
         (value) => ({ status: "fulfilled" as const, value }),
         (reason) => ({ status: "rejected" as const, reason }),
       );
-      const res = (async () => {
+      const prepare = async () => {
         const inner = await this.getInner();
         const outcome = await settledVector;
         if (outcome.status === "rejected") {
@@ -1214,8 +1482,13 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
         }
         addQueryVectorToNative(inner, outcome.value);
         return inner;
-      })();
-      return new VectorQuery(res, this.blobContext);
+      };
+      // A string vector search may still need to call an embedding provider.
+      // Keep that work behind the terminal operation even for batch queries.
+      return new VectorQuery(
+        this.deferred ? prepare : prepare(),
+        this.blobContext,
+      );
     } else {
       this.doVectorCall((inner) => addQueryVectorToNative(inner, vector));
       return this;
@@ -1297,7 +1570,14 @@ export function createAutoQuery(
     };
   };
 
-  const createInner = async (): Promise<NativeQuery | NativeVectorQuery> => {
+  const createInner = async (
+    trackTotalHits: boolean,
+  ): Promise<NativeQuery | NativeVectorQuery> => {
+    if (trackTotalHits && !table.isNative()) {
+      throw new UnsupportedMetadataError(
+        "total_hits is unavailable on Enterprise tables",
+      );
+    }
     const route = await snapshotRoute();
     if (route.embeddingMetadata === undefined) {
       const inner = route.table.query();
@@ -1305,6 +1585,7 @@ export function createAutoQuery(
       return inner;
     }
 
+    if (trackTotalHits) throw unsupportedVectorMetadata();
     const metadata = route.embeddingMetadata;
     if (cachedPreparation?.metadata !== metadata) {
       cachedPreparation = {
@@ -1328,6 +1609,27 @@ export function createAutoQuery(
   };
 
   return new AutoQuery(createInner, { table, withRowId: false });
+}
+
+function unsupportedVectorMetadata(): UnsupportedMetadataError {
+  return new UnsupportedMetadataError(
+    "total_hits is unavailable for vector search",
+  );
+}
+
+/** @hidden */
+export function createEmbeddingQuery(
+  table: NativeTable,
+  getVector: () => Promise<Awaited<IntoVector>>,
+): VectorQuery {
+  let vector: Promise<Awaited<IntoVector>> | undefined;
+  return new VectorQuery(
+    async () => {
+      vector ??= getVector();
+      return nearestToNative(table.query(), await vector);
+    },
+    { table, withRowId: false },
+  );
 }
 
 /**
@@ -1367,37 +1669,12 @@ export class TakeQuery extends QueryBase<NativeTakeQuery> {
 export class AutoQuery extends StandardQueryBase<
   NativeQuery | NativeVectorQuery
 > {
-  private readonly calls: Array<
-    (inner: NativeQuery | NativeVectorQuery) => void
-  > = [];
-
   /** @hidden */
   constructor(
-    private readonly createInner: () => Promise<
-      NativeQuery | NativeVectorQuery
-    >,
+    createInner: PrepareQuery<NativeQuery | NativeVectorQuery>,
     blobContext?: QueryBlobContext,
   ) {
-    super(undefined, blobContext);
-  }
-
-  /** @hidden */
-  protected override doCall(
-    fn: (inner: NativeQuery | NativeVectorQuery) => void,
-  ) {
-    this.calls.push(fn);
-  }
-
-  /** @hidden */
-  protected override async getInner(): Promise<
-    NativeQuery | NativeVectorQuery
-  > {
-    const calls = [...this.calls];
-    const inner = await this.createInner();
-    for (const call of calls) {
-      call(inner);
-    }
-    return inner;
+    super(undefined, blobContext, createInner);
   }
 }
 

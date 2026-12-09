@@ -47,7 +47,7 @@ import {
 } from '/snippets/search.mdx';
 
 import { PyVectorSearch, TsVectorSearchBody, TsVectorSearchTail } from '/snippets/search_examples.mdx';
-import { RsExampleBody as RsVectorSearchBody, RsExampleTail as RsVectorSearchTail } from '/snippets/search_vector_search.mdx';
+import { RsExampleBody, RsExampleTail } from '/snippets/search_vector_search.mdx';
 import { PyVectorIndexAuto, PyVectorIndexSearchEffort, PyVectorIndexFixedProbes } from '/snippets/indexing.mdx';
 
 Vector search finds similar items by comparing their embeddings: numerical
@@ -84,7 +84,7 @@ an embedding model. The temporary table is removed when the program finishes.
 {TsVectorSearchBody + "\n" + TsVectorSearchTail}
 </CodeBlock>
 <CodeBlock filename="Rust" language="rust" icon="rust">
-{RsVectorSearchBody + "\n" + RsVectorSearchTail}
+{RsExampleBody + "\n" + RsExampleTail}
 </CodeBlock>
 </CodeGroup>
 
@@ -522,11 +522,18 @@ associate each row with the corresponding input vector.
 
 ### Include or skip unindexed rows {#search-with-asynchronous-indexing}
 
-To optimize for speed over completeness, enable the `fast_search` flag in your query to skip searching unindexed data.
+Embedded searches indexed vectors and visible unindexed rows by default.
+Enterprise uses the server's fast search setting when you omit `fast_search`.
+Enabling `fast_search` skips the scan of unindexed rows, which can reduce query
+time and omit recent records.
 
-By default, search includes both indexed vectors and unindexed rows visible to
-the query. LanceDB scans the unindexed rows directly. `fast_search` skips that
-scan, which can reduce query time but omit recent records.
+In Python, use `table.search(query_vector, fast_search=False)` to include
+unindexed rows when an Enterprise deployment enables fast search by default.
+In TypeScript, use `table.vectorSearch(queryVector).fastSearch(false)` for
+the same per-query override.
+In Rust, bring the extension trait into scope with
+`use lancedb::query::fast_search::FastSearchExt;`, then call
+`table.query().nearest_to(query_vector)?.with_fast_search(false)`.
 
 <CodeGroup>
 <CodeBlock filename="Python" language="python" icon="python">

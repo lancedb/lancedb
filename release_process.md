@@ -181,6 +181,15 @@ the publishing job replaces assets with matching names on an existing release.
 Verify beta releases remain marked as prereleases and do not take the latest
 release designation.
 
+### Cargo CLI package
+
+On stable tags, **Cargo Publish** publishes the Rust SDK (`lancedb`) and then
+tests the CLI crate (`lancedb-cli`) against that exact SDK version on
+crates.io. The test unpacks the `.crate` outside the workspace, runs
+`cargo install --locked` in a temporary install directory, and checks
+`lancedb --version` and `lancedb profile list`. Publishing the CLI crate is a
+separate release step.
+
 ### Python CLI wheels
 
 When **GitHub Release** finishes, **CLI Python wheels** runs from `main` for the
@@ -218,7 +227,7 @@ After the three wheel tests and the Intel macOS source install pass, a member of
 the tag and install results and approves the `pypi-cli` deployment in the workflow run.
 The upload job publishes the tested wheels and source archive and verifies their SHA-256 digests
 against PyPI. If an upload stops partway, rerun the failed job in the same run
-to finish uploading the original wheels. To verify the public install:
+to finish uploading the original wheels and source archive. To verify the public install:
 
 ```sh
 uvx --from lancedb-tools==0.42.0 lancedb --version

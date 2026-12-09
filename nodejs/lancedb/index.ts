@@ -150,6 +150,14 @@ export type {
 } from "./profiling";
 
 export {
+  QueryResult,
+  QueryMetadata,
+  TotalHits,
+  MetadataPendingError,
+  MetadataCancelledError,
+} from "./query_result";
+
+export {
   AutoQuery,
   ExecutableQuery,
   Query,
@@ -178,6 +186,7 @@ export {
   IndexOptions,
   IvfPqOptions,
   IvfRqOptions,
+  IvfSqOptions,
   IvfFlatOptions,
   HnswPqOptions,
   HnswSqOptions,
@@ -189,6 +198,7 @@ export {
 
 export {
   Table,
+  StagedWrite,
   TableDelta,
   TableDeltaReader,
   TableDeltaTransaction,
@@ -212,6 +222,7 @@ export {
   OptimizeOptions,
   CompactionOptions,
   PrewarmDataOptions,
+  OptimizeIndicesOptions,
   Version,
   WriteProgress,
   FtsToken,
@@ -282,6 +293,7 @@ export {
   NotAComputedColumnError,
   NotAMaterializedViewError,
   NotSupportedError,
+  UnsupportedMetadataError,
   ObjectStoreError,
   OtherError,
   RetryError,

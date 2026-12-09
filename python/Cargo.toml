@@ -1,6 +1,6 @@
 [package]
 name = "lancedb-python"
-version = "0.43.0-beta.0"
+version = "0.43.0-beta.5"
 publish = false
 edition.workspace = true
 description = "Python bindings for LanceDB"
@@ -25,6 +25,7 @@ datafusion-common.workspace = true
 datafusion-ffi.workspace = true
 lance-core.workspace = true
 lance-arrow.workspace = true
+lance-index.workspace = true
 lance-namespace.workspace = true
 lance-namespace-impls.workspace = true
 lance-io.workspace = true

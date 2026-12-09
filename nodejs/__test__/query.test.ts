@@ -3,7 +3,13 @@
 
 import * as tmp from "tmp";
 
-import { type Table, connect } from "../lancedb";
+import {
+  MetadataCancelledError,
+  MetadataPendingError,
+  type Table,
+  UnsupportedMetadataError,
+  connect,
+} from "../lancedb";
 import {
   Field,
   FixedSizeList,
@@ -387,6 +393,13 @@ describe("Query empty results", () => {
       "searchable text",
     );
     expect(result.schema.metadata.get("source")).toBe("empty-query-regression");
+  });
+
+  it("restores the Embedded flat vector scan when fast search is disabled", async () => {
+    const query = table.vectorSearch([1, 2]).bypassVectorIndex().fastSearch();
+    expect(await query.toArray()).toEqual([]);
+    const rows = await query.fastSearch(false).toArray();
+    expect(rows.map((row) => row.id)).toEqual([1n]);
   });
 
   it("preserves the score column for full-text search with no matches", async () => {
@@ -808,4 +821,76 @@ describe("IVF search effort", () => {
       table.vectorSearch(vector).fullTextSearch("dog").searchEffort(effort),
     ).toThrow("search_effort must be finite and in [0, 1]");
   });
+});
+
+describe("Query result metadata", () => {
+  let dir: tmp.DirResult;
+  let table: Table;
+
+  beforeEach(async () => {
+    dir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connect(dir.name);
+    table = await db.createTable("docs", [
+      { id: 1, text: "cat", vector: [0, 0] },
+      { id: 2, text: "cat dog", vector: [0, 1] },
+      { id: 3, text: "dog", vector: [1, 0] },
+    ]);
+  });
+
+  afterEach(() => dir.removeCallback());
+
+  it("keeps metadata pending until EOF and retains it after close", async () => {
+    const result = await table
+      .query()
+      .limit(1)
+      .toResult({ trackTotalHits: true });
+    expect((await result.batches.next()).value.numRows).toEqual(1);
+    expect(() => result.metadata()).toThrow(MetadataPendingError);
+    expect(await result.finish()).toEqual({
+      totalHits: { value: 3n, relation: "eq" },
+    });
+    await result.close();
+    expect(result.metadata().totalHits?.value).toEqual(3n);
+    expect(await (await table.query().toResult()).finish()).toEqual({});
+  });
+
+  it("preserves ranking with a capped count and cancels on break", async () => {
+    await table.createIndex("text", { config: Index.fts() });
+    const query = table.query().fullTextSearch("cat dog").limit(1);
+    const capped = await query.toResult({ trackTotalHits: 2n });
+    expect(await capped.finish()).toEqual({
+      totalHits: { value: 2n, relation: "gte" },
+    });
+    const early = await query.toResult({ trackTotalHits: true });
+    for await (const batch of early.batches) {
+      expect(batch.numRows).toEqual(1);
+      break;
+    }
+    expect(() => early.metadata()).toThrow(MetadataCancelledError);
+    await expect(
+      table.vectorSearch([0, 0]).toResult({ trackTotalHits: true }),
+    ).rejects.toThrow(UnsupportedMetadataError);
+  });
+
+  it("normalizes threshold boundaries and accepts the largest u64", async () => {
+    const query = table.query().limit(1);
+    for (const [cap, value, relation] of [
+      [2n, 2n, "gte"],
+      [3, 3n, "gte"],
+      [4n, 3n, "eq"],
+      [(1n << 64n) - 1n, 3n, "eq"],
+    ] as const) {
+      const result = await query.toResult({ trackTotalHits: cap });
+      expect((await result.finish()).totalHits).toEqual({ value, relation });
+    }
+  });
+
+  it.each([0n, -1, 0.5, Number.MAX_SAFE_INTEGER + 1, 1n << 64n])(
+    "rejects invalid cap %s",
+    async (cap) => {
+      await expect(
+        table.query().toResult({ trackTotalHits: cap }),
+      ).rejects.toThrow(RangeError);
+    },
+  );
 });

@@ -678,6 +678,51 @@ mod tests {
         assert_eq!(server.queries.lock().unwrap().len(), 1);
     }
 
+    #[tokio::test]
+    async fn metadata_preserves_response_interruption_after_a_batch() {
+        use crate::query::{MetadataAccessError, MetadataRequest};
+        let server = serve().await;
+        let messages = id_messages();
+        server.reply([
+            Reply::Head(Some(ARROW_STREAM_CONTENT_TYPE)),
+            Reply::Chunk(messages[..2].concat()),
+            Reply::Abort,
+        ]);
+        let mut result = server
+            .table
+            .query()
+            .execute_with_metadata(Default::default(), MetadataRequest::new())
+            .await
+            .unwrap();
+        assert_eq!(ids(&result.try_next().await.unwrap().unwrap()), [0]);
+        assert!(matches!(
+            result.metadata(),
+            Err(MetadataAccessError::Pending)
+        ));
+        let error = result.try_next().await.unwrap_err();
+        result.close();
+        let Err(MetadataAccessError::Failed(cause)) = result.metadata() else {
+            panic!("expected terminal failure");
+        };
+        let queries = server.queries.lock().unwrap();
+        assert_eq!(queries.len(), 1);
+        for error in [&error, cause.as_ref()] {
+            let Error::ResponseInterrupted {
+                request_id,
+                batches,
+                rows,
+                table_version,
+                source,
+            } = error
+            else {
+                panic!("unexpected error {error:?}");
+            };
+            assert_eq!(request_id, &queries[0]["x-request-id"]);
+            assert_eq!((*batches, *rows, *table_version), (1, 1, Some(7)));
+            assert!(source.is::<reqwest::Error>());
+        }
+    }
+
     /// Vector queries run through a DataFusion plan, which must keep the error's type.
     #[tokio::test]
     async fn vector_query_keeps_the_interruption_type() {

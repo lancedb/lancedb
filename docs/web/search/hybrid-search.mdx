@@ -11,7 +11,7 @@ availability:
 import { PyConnectEnterprisePlaceholders, TsConnectEnterprisePlaceholders } from '/snippets/connection.mdx';
 
 import { PyHybridSearch, TsHybridSearchBody, TsHybridSearchTail } from '/snippets/search_examples.mdx';
-import { RsExampleBody as RsHybridSearchBody, RsExampleTail as RsHybridSearchTail } from '/snippets/search_hybrid_search.mdx';
+import { RsExampleBody, RsExampleTail } from '/snippets/search_hybrid_search.mdx';
 
 Hybrid search combines vector similarity with keyword matching. It is useful
 when a query needs both: for example, finding products with a particular model
@@ -43,7 +43,7 @@ and removes it when finished.
 {TsHybridSearchBody + "\n" + TsHybridSearchTail}
 </CodeBlock>
 <CodeBlock filename="Rust" language="rust" icon="rust">
-{RsHybridSearchBody + "\n" + RsHybridSearchTail}
+{RsExampleBody + "\n" + RsExampleTail}
 </CodeBlock>
 </CodeGroup>
 
@@ -67,6 +67,7 @@ Run the steps for your chosen language in order, choosing one connection option.
 
 <CodeGroup>
 ```python Python icon="python"
+import lancedb
 from lancedb.index import FTS
 from lancedb.rerankers import RRFReranker
 from lancedb.embeddings import get_registry
@@ -202,6 +203,7 @@ await table.waitForIndex(["text_idx"], 300);
 ### 7\. Set Reranker [Optional] {#7-set-reranker-optional}
 RRF is the default. The examples below configure it explicitly. Other
 rerankers and their language support are described in [Reranking](/reranking).
+If you skip this step, omit the `.rerank(reranker)` call in the next step.
 
 <CodeGroup>
 ```python Python icon="python"
@@ -291,7 +293,11 @@ controls how many fused results are returned (default 10). Custom and model
 rerankers keep receiving `limit + offset` candidates per side, so raise
 `limit()` if you want them to score a wider window. An async hybrid query with
 `limit(0)` raises a `ValueError` before any search runs, with or without an
-offset. The Rust and TypeScript APIs retain their existing candidate limits.
+offset. In the Rust and TypeScript APIs, with a positive `limit()` and
+`offset()`, each side fetches `limit + offset` candidates before reranking and
+slices `[offset..offset + limit]` afterward (without a 50-row floor); equal
+candidate windows yield matching slices, while changing `limit + offset` can
+still change the ranking.
 
 ### Returning row IDs {#returning-row-ids}
 

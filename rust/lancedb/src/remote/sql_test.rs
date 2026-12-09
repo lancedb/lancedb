@@ -2655,14 +2655,14 @@ fn normalizes_supported_uris() {
 #[test]
 fn derives_plaintext_endpoint_from_host_override() {
     assert_eq!(
-        resolve_sql_host_override(Some("http://localhost:10024"), None).unwrap(),
+        resolve_sql_host_override(Some("http://localhost:10024"), None, "").unwrap(),
         SqlTarget {
             uri: "http://localhost:10025".to_string(),
             tls: false,
         }
     );
     assert_eq!(
-        resolve_sql_host_override(Some("http://localhost:80"), None).unwrap(),
+        resolve_sql_host_override(Some("http://localhost:80"), None, "").unwrap(),
         SqlTarget {
             uri: "http://localhost:81".to_string(),
             tls: false,
@@ -2675,7 +2675,7 @@ fn rejects_unsafe_or_ambiguous_endpoints() {
     assert!(normalize_sql_host_override("ftp://localhost").is_err());
     assert!(normalize_sql_host_override("grpc://user@localhost").is_err());
     assert!(normalize_sql_host_override("grpc://localhost/path").is_err());
-    assert!(resolve_sql_host_override(Some("https://localhost"), None).is_err());
+    assert!(resolve_sql_host_override(Some("https://localhost"), None, "").is_err());
 }
 
 #[test]
@@ -5668,7 +5668,19 @@ async fn sql_read_timeout_is_per_query_and_cancels_deferred_execution() {
     let (client, _shutdown) = start_sql_service(service, ClientConfig::default()).await;
     let mut request = ExecuteQueryRequest::new("SELECT slow get");
     request.options.read_timeout = Some(Duration::from_millis(100));
-    let query = client.execute(request).await.unwrap();
+
+    // A blocking task keeps Tokio's paused clock from auto-advancing while
+    // Flight submission waits on loopback I/O.
+    tokio::time::pause();
+    let submission_client = client.clone();
+    let query = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(submission_client.execute(request))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    tokio::time::resume();
+
     let error = collect_result(&query).await.unwrap_err();
     assert!(
         error.to_string().contains("SQL result read timed out"),

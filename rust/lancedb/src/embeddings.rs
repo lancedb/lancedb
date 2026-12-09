@@ -50,6 +50,30 @@ pub trait EmbeddingFunction: std::fmt::Debug + Send + Sync {
     /// This should **always** match the output of the `embed` function
     fn dest_type(&self) -> Result<Cow<'_, DataType>>;
     /// Compute the embeddings for the source column in the database
+    ///
+    /// # Concurrency
+    ///
+    /// When data is added to a table, this is called once per input batch,
+    /// and calls for several batches can be in flight at the same time. The
+    /// number of concurrent batches is capped by Lance's compute concurrency
+    /// (`lance_core::utils::tokio::get_num_compute_intensive_cpus`), which
+    /// can be lowered with the `LANCE_CPU_THREADS` environment variable.
+    /// `write_parallelism` does not limit this stage, because embeddings are
+    /// computed before the input is split across write partitions. Results are
+    /// written in input order. When a table has several embedding columns, the
+    /// columns of one batch are also computed concurrently.
+    ///
+    /// Implementations must therefore be safe to call concurrently. Up to that
+    /// many input batches can be held in memory while their embeddings are
+    /// computed; for wide batches or rate-limited providers, use smaller
+    /// batches or a lower `LANCE_CPU_THREADS`.
+    ///
+    /// # Timeouts and retries
+    ///
+    /// LanceDB applies no timeout or retry around this call. An implementation
+    /// that calls a remote provider owns its request timeouts, retries and
+    /// rate limiting. If a call fails, the write fails, and calls for up to
+    /// that many later batches may already have been made.
     fn compute_source_embeddings(&self, source: Arc<dyn Array>) -> Result<Arc<dyn Array>>;
     /// Compute the embeddings for a given user query
     fn compute_query_embeddings(&self, input: Arc<dyn Array>) -> Result<Arc<dyn Array>>;

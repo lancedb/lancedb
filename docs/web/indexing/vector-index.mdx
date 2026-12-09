@@ -242,10 +242,6 @@ Specify `vector_column_name` if you have multiple vector columns or non-default 
     </CodeBlock>
 </CodeGroup>
 
-<Note>
-TypeScript currently doesn't support `IvfSq` (IVF with Scalar Quantization).
-</Note>
-
 For a vector field nested inside a struct, pass its full dotted path as `vector_column_name` (e.g. `image.embedding`). The same path is used at query time and is what `list_indices()` reports under `columns`. See [Selecting the vector column](/search/vector-search#selecting-the-vector-column) for the full path syntax.
 
 <CodeGroup>
@@ -290,6 +286,11 @@ To wait until all data is indexed, specify the `wait_timeout` parameter, or call
 It waits for the named index to exist and for `index_stats(...)` to report `num_unindexed_rows == 0`.
 In the embedded library the index is built before `create_index()` returns.
 </Note>
+
+For LanceDB Embedded in Python, pass a synchronous callback such as
+`progress=print` to `create_index()` to see when each stage starts, reports work,
+and finishes. Each event includes the stage name and any available counts. The
+index is ready when `create_index()` returns successfully.
 
 <Note>
 Rows appended after an initial index build remain outside the index until refreshed manually (Embedded) or automatically (Enterprise). Normal

@@ -166,7 +166,7 @@ def test_text_source_embeddings_accept_empty_batch(inputs):
 
 @pytest.mark.parametrize(
     "inputs",
-    [["text", 42], np.array(["text", None]), np.array([["first", "second"]])],
+    [["text", 42], np.array([["first", "second"]])],
 )
 def test_text_source_embeddings_reject_non_text_batch_entries(inputs):
     from lancedb.embeddings.voyageai import VoyageAIEmbeddingFunction
@@ -179,3 +179,77 @@ def test_text_source_embeddings_reject_non_text_batch_entries(inputs):
         func.compute_source_embeddings(inputs)
     client.tokenize.assert_not_called()
     client.embed.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "inputs",
+    [
+        ["first", None, "second"],
+        np.array(["first", None, "second"]),
+        pa.array(["first", None, "second"]),
+        pa.chunked_array([["first"], [None, "second"]]),
+    ],
+    ids=["list", "numpy", "arrow", "chunked-arrow"],
+)
+def test_text_source_embeddings_skip_null_rows(inputs):
+    from lancedb.embeddings.voyageai import VoyageAIEmbeddingFunction
+
+    client = MagicMock()
+    client.tokenize.return_value = [[1], [2]]
+    client.embed.return_value.embeddings = [[0.1, 0.2], [0.3, 0.4]]
+    VoyageAIEmbeddingFunction.client = client
+    func = get_registry().get("voyageai").create(name="voyage-3")
+
+    assert func.compute_source_embeddings(inputs) == [[0.1, 0.2], None, [0.3, 0.4]]
+    client.embed.assert_called_once_with(
+        texts=["first", "second"], model="voyage-3", input_type="document"
+    )
+
+
+def test_source_embeddings_all_null_rows_send_no_request():
+    from lancedb.embeddings.voyageai import VoyageAIEmbeddingFunction
+
+    client = MagicMock()
+    VoyageAIEmbeddingFunction.client = client
+    func = get_registry().get("voyageai").create(name="voyage-3")
+
+    embeddings = func.compute_source_embeddings(pa.array([None, None], pa.string()))
+
+    assert embeddings == [None, None]
+    client.tokenize.assert_not_called()
+    client.embed.assert_not_called()
+
+
+def test_multimodal_source_embeddings_skip_null_rows():
+    from lancedb.embeddings.voyageai import VoyageAIEmbeddingFunction
+
+    client = MagicMock()
+    client.tokenize.return_value = [[1]]
+    client.multimodal_embed.return_value.embeddings = [[0.5, 0.5]]
+    VoyageAIEmbeddingFunction.client = client
+    func = get_registry().get("voyageai").create(name="voyage-multimodal-3")
+
+    embeddings = func.compute_source_embeddings(pa.array(["first", None]))
+
+    assert embeddings == [[0.5, 0.5], None]
+    client.multimodal_embed.assert_called_once()
+
+
+def test_contextual_source_embeddings_send_each_row_as_its_own_document():
+    from lancedb.embeddings.voyageai import VoyageAIEmbeddingFunction
+
+    client = MagicMock()
+    client.tokenize.return_value = [[1], [2]]
+    client.contextualized_embed.return_value.results = [
+        MagicMock(embeddings=[[0.1, 0.2]]),
+        MagicMock(embeddings=[[0.3, 0.4]]),
+    ]
+    VoyageAIEmbeddingFunction.client = client
+    func = get_registry().get("voyageai").create(name="voyage-context-3")
+
+    embeddings = func.compute_source_embeddings(["first", "second"])
+
+    assert embeddings == [[0.1, 0.2], [0.3, 0.4]]
+    client.contextualized_embed.assert_called_once_with(
+        inputs=[["first"], ["second"]], model="voyage-context-3", input_type="document"
+    )

@@ -1,20 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
-import { Data, Schema, fromDataToBuffer } from "./arrow";
+import { Data, Schema, fromDataToBuffer, tableFromIPC } from "./arrow";
 import { MergeResult, NativeMergeInsertBuilder } from "./native";
 
 /** A builder used to create and run a merge insert operation */
 export class MergeInsertBuilder {
   #native: NativeMergeInsertBuilder;
-  #schema: Schema | Promise<Schema>;
+  #schema: Schema | Promise<Schema> | undefined;
+  #schemaBytes?: Promise<Buffer>;
 
   /** Construct a MergeInsertBuilder. __Internal use only.__ */
   constructor(
     native: NativeMergeInsertBuilder,
-    schema: Schema | Promise<Schema>,
+    schema: Schema | Promise<Schema> | undefined,
+    schemaBytes?: Promise<Buffer>,
   ) {
     this.#native = native;
     this.#schema = schema;
+    this.#schemaBytes = schemaBytes;
   }
 
   /**
@@ -43,6 +46,7 @@ export class MergeInsertBuilder {
     return new MergeInsertBuilder(
       this.#native.whenMatchedUpdateAll(options?.where),
       this.#schema,
+      this.#schemaBytes,
     );
   }
   /**
@@ -53,6 +57,7 @@ export class MergeInsertBuilder {
     return new MergeInsertBuilder(
       this.#native.whenNotMatchedInsertAll(),
       this.#schema,
+      this.#schemaBytes,
     );
   }
   /**
@@ -68,6 +73,7 @@ export class MergeInsertBuilder {
     return new MergeInsertBuilder(
       this.#native.whenNotMatchedBySourceDelete(options?.where),
       this.#schema,
+      this.#schemaBytes,
     );
   }
 
@@ -94,8 +100,8 @@ export class MergeInsertBuilder {
    * alone is not a memory safeguard. Do not treat `false` as a general-purpose
    * row-rewrite switch.
    *
-   * See [How merge insert executes](https://docs.lancedb.com/ingestion/merge-insert#how-merge-insert-executes)
-   * for the performance and index-coverage tradeoffs.
+   * See [Lance merge insert write modes](https://docs.rs/lance/latest/lance/dataset/write/merge_insert/enum.MergeInsertWriteMode.html)
+   * for the tradeoffs between rewriting rows and rewriting columns.
    *
    * @param useIndex - Whether to allow index use for the merge. Defaults to `true`.
    */
@@ -103,6 +109,7 @@ export class MergeInsertBuilder {
     return new MergeInsertBuilder(
       this.#native.useIndex(useIndex),
       this.#schema,
+      this.#schemaBytes,
     );
   }
   /**
@@ -116,7 +123,11 @@ export class MergeInsertBuilder {
    * RTE write spec. `false` forces the standard write path even when a spec is set.
    */
   useRTE(enable: boolean): MergeInsertBuilder {
-    return new MergeInsertBuilder(this.#native.useRTE(enable), this.#schema);
+    return new MergeInsertBuilder(
+      this.#native.useRTE(enable),
+      this.#schema,
+      this.#schemaBytes,
+    );
   }
   /**
    * Controls how an LSM merge checks that its input targets a single shard.
@@ -134,6 +145,7 @@ export class MergeInsertBuilder {
     return new MergeInsertBuilder(
       this.#native.validateSingleShard(validateSingleShard),
       this.#schema,
+      this.#schemaBytes,
     );
   }
   /**
@@ -154,19 +166,30 @@ export class MergeInsertBuilder {
       throw new Error("retries must be an integer between 0 and 255");
     }
     let schema: Schema;
-    if (this.#schema instanceof Promise) {
+    let schemaTrusted = false;
+    if (this.#schemaBytes !== undefined) {
+      schema = tableFromIPC(await this.#schemaBytes).schema;
+      schemaTrusted = true;
+    } else if (this.#schema instanceof Promise) {
       schema = await this.#schema;
       this.#schema = schema; // In case of future calls
-    } else {
+    } else if (this.#schema !== undefined) {
       schema = this.#schema;
+    } else {
+      throw new Error("MergeInsertBuilder requires a schema");
     }
 
-    if (execOptions?.timeoutMs !== undefined) {
-      this.#native.setTimeout(execOptions.timeoutMs);
-    }
-
-    const buffer = await fromDataToBuffer(data, undefined, schema);
-    return await this.#native.execute(buffer, execOptions?.retries);
+    const buffer = await fromDataToBuffer(
+      data,
+      undefined,
+      schema,
+      schemaTrusted ? { schemaTrusted: true } : undefined,
+    );
+    return await this.#native.execute(
+      buffer,
+      execOptions?.retries,
+      execOptions?.timeoutMs,
+    );
   }
 }
 

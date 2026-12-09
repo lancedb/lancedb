@@ -61,6 +61,10 @@ const MAX_SQL_MESSAGE_SIZE: usize = 1024 * 1024 * 1024;
 const SQL_JOB_ID_METADATA_KEY: &str = "x-lancedb-sql-job-id";
 const TERMINAL_QUERY_RETENTION: Duration = Duration::from_secs(300);
 const ABANDONED_QUERY_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
+const FUNCTION_SQL_ENDPOINT_HINT: &str = "\nFunction registration requires Flight SQL. \
+    If your cluster publishes a Flight SQL endpoint, pass its URI as sql_host_override \
+    and verify that your client can reach it. If no endpoint is published, check the \
+    Public SQL or PrivateLink SQL setting for your network.";
 
 #[derive(Clone)]
 pub(super) struct SqlClient {
@@ -68,9 +72,16 @@ pub(super) struct SqlClient {
     queries: Arc<QueryRegistry>,
 }
 
-pub(super) struct SubmittedQuery {
-    pub(super) query: Query,
-    pub(super) materialized_view_job_handle_supported: bool,
+struct SubmittedQuery {
+    query: Query,
+    materialized_view_job_handle_supported: bool,
+}
+
+#[derive(Clone, Copy)]
+enum SqlSubmission {
+    Query,
+    FunctionRegistration,
+    MaterializedViewJob,
 }
 
 #[derive(Clone)]
@@ -84,6 +95,7 @@ struct SqlClientInner {
     client: Arc<OnceCell<SqlConnection>>,
     deadline: Option<tokio::time::Instant>,
     cancel_on_drop: bool,
+    endpoint_hint: &'static str,
 }
 
 struct SqlConnection {
@@ -222,6 +234,7 @@ impl SqlClient {
                 client: Arc::new(OnceCell::new()),
                 deadline: None,
                 cancel_on_drop: false,
+                endpoint_hint: "",
             }),
             queries: Arc::new(QueryRegistry::new()),
         }
@@ -278,17 +291,20 @@ impl SqlClient {
 
     pub(super) async fn execute(&self, request: ExecuteQueryRequest) -> Result<Query> {
         Ok(self
-            .execute_with_materialized_view_job_handle(request, false)
+            .execute_with_submission(request, SqlSubmission::Query)
             .await?
             .query)
     }
 
-    pub(super) async fn execute_with_materialized_view_job_handle(
+    async fn execute_with_submission(
         &self,
         request: ExecuteQueryRequest,
-        materialized_view_job_handle: bool,
+        submission: SqlSubmission,
     ) -> Result<SubmittedQuery> {
         let mut client = self.inner.as_ref().clone();
+        if matches!(submission, SqlSubmission::FunctionRegistration) {
+            client.endpoint_hint = FUNCTION_SQL_ENDPOINT_HINT;
+        }
         client.deadline = request
             .options
             .timeout
@@ -319,7 +335,7 @@ impl SqlClient {
                 &request.query,
                 request.parameters,
                 &request.default_namespace_path,
-                materialized_view_job_handle,
+                matches!(submission, SqlSubmission::MaterializedViewJob),
             )
             .await?;
             let stream::OpenedSubmission {
@@ -717,8 +733,11 @@ impl SqlClientInner {
                 let target = resolve_sql_host_override(
                     self.host_override.as_deref(),
                     self.sql_host_override.as_deref(),
+                    self.endpoint_hint,
                 )?;
-                let channel = connect_channel(&target, &self.client_config, request_id).await?;
+                let channel =
+                    connect_channel(&target, &self.client_config, request_id, self.endpoint_hint)
+                        .await?;
                 let client = FlightServiceClient::new(channel.clone())
                     .max_decoding_message_size(MAX_SQL_MESSAGE_SIZE);
                 Ok::<_, Error>(SqlConnection { channel, client })
@@ -1728,27 +1747,33 @@ struct SqlTarget {
 fn resolve_sql_host_override(
     host_override: Option<&str>,
     sql_host_override: Option<&str>,
+    endpoint_hint: &str,
 ) -> Result<SqlTarget> {
     if let Some(uri) = sql_host_override {
         return normalize_sql_host_override(uri);
     }
     let host_override = host_override.ok_or_else(|| Error::InvalidInput {
-        message: "sql_host_override is required when the SQL service endpoint cannot be derived from host_override".to_string(),
+        message: format!(
+            "sql_host_override is required when the SQL service endpoint cannot be derived from host_override{endpoint_hint}"
+        ),
     })?;
     let parsed = url::Url::parse(host_override).map_err(|err| Error::InvalidInput {
         message: format!("Invalid host_override: {err}"),
     })?;
     if parsed.scheme() != "http" {
         return Err(Error::InvalidInput {
-            message: "sql_host_override is required for TLS or non-HTTP host overrides".to_string(),
+            message: format!(
+                "sql_host_override is required for TLS or non-HTTP host overrides{endpoint_hint}"
+            ),
         });
     }
     validate_endpoint_url(&parsed, "host_override")?;
     let port = match parsed.port().or(explicit_port(host_override)) {
         Some(u16::MAX) => {
             return Err(Error::InvalidInput {
-                message: "sql_host_override is required when host_override uses port 65535"
-                    .to_string(),
+                message: format!(
+                    "sql_host_override is required when host_override uses port 65535{endpoint_hint}"
+                ),
             });
         }
         Some(port) => port + 1,
@@ -1842,6 +1867,7 @@ async fn connect_channel(
     target: &SqlTarget,
     config: &ClientConfig,
     request_id: &str,
+    endpoint_hint: &str,
 ) -> Result<Channel> {
     let connect_timeout = resolve_timeout(
         config.timeout_config.connect_timeout,
@@ -1859,7 +1885,12 @@ async fn connect_channel(
     }
     tokio::time::timeout(connect_timeout, endpoint.connect())
         .await
-        .map_err(|_| sql_error(request_id, "SQL connection timed out"))?
+        .map_err(|_| {
+            sql_error(
+                request_id,
+                format!("SQL connection timed out{endpoint_hint}"),
+            )
+        })?
         .map_err(|err| {
             // tonic's Display only says "transport error"; preserve the source chain
             // so callers can distinguish DNS, refused connections, and TLS failures.
@@ -1870,6 +1901,7 @@ async fn connect_channel(
                 message.push_str(&error.to_string());
                 source = error.source();
             }
+            message.push_str(endpoint_hint);
             sql_error(request_id, message)
         })
 }

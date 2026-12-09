@@ -7,13 +7,17 @@ from __future__ import annotations
 
 import io
 import operator
-import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional, Union
 
 import pyarrow as pa
 
+from ._table_snapshot import (
+    QUERY_SNAPSHOT_METADATA_KEY,
+    QUERY_VERSION_METADATA_KEY,
+    _query_snapshot_metadata,
+)
 from .expr import Expr
 from .schema import (
     blob_column_paths,
@@ -32,8 +36,6 @@ BLOB_MODE_TO_HANDLING = {
 }
 
 ROW_ID_FIELD_NAME = "_lance_row_id"
-QUERY_VERSION_METADATA_KEY = b"lancedb:query_version"
-QUERY_SNAPSHOT_METADATA_KEY = b"lancedb:query_snapshot"
 
 FetchBlobsSync = Callable[[str, list[int]], pa.Array | pa.ChunkedArray]
 FetchBlobsAsync = Callable[[str, list[int]], Awaitable[pa.Array | pa.ChunkedArray]]
@@ -49,22 +51,21 @@ def _remote_blob_snapshot(
     schema: pa.Schema, *, operation: str = "blob_mode='bytes'"
 ) -> tuple[int, str]:
     """Validate the snapshot metadata a remote query attaches to its result."""
-    value = (schema.metadata or {}).get(QUERY_VERSION_METADATA_KEY, b"")
-    if not value.isdigit() or not 0 < int(value) < 2**64:
+    version, identity = _query_snapshot_metadata(schema)
+    if version is None:
         raise NotImplementedError(
             f"{operation} requires a stable table snapshot: the query response "
             "has a missing, invalid, or inconsistent x-lancedb-query-version header. "
             "Upgrade the server and use a table without Realtime/MemWAL, or use "
             "blob_mode='descriptions'."
         )
-    identity = (schema.metadata or {}).get(QUERY_SNAPSHOT_METADATA_KEY, b"")
-    if not re.fullmatch(rb"v1:[0-9a-f]{64}", identity):
+    if identity is None:
         raise NotImplementedError(
             f"{operation} requires a trustworthy query snapshot identity: "
             "missing or unsupported x-lancedb-query-snapshot. Upgrade the server "
             "on every serving node, or use blob_mode='descriptions'."
         )
-    return int(value), identity.decode("ascii")
+    return version, identity
 
 
 @dataclass(frozen=True)
@@ -96,7 +97,7 @@ def _normalize_blob_descriptor(value):
 
 
 class BlobFile(io.RawIOBase):
-    """Seekable lazy handle from :meth:`~lancedb.table.Table.fetch_blob_files`.
+    """Seekable lazy handle for one blob value.
 
     Bytes load on ``read``, ``read1``, ``read_range``, or ``read_ranges``, not
     when the handle is opened. Range reads leave the cursor unchanged. Use

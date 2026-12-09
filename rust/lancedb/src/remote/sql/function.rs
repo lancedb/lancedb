@@ -2,14 +2,14 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 use super::{
-    SqlClient,
+    SqlClient, SqlSubmission,
     materialized_view::quote_identifier,
     objects::{definition, description, literal, string_lists, strings},
 };
 use crate::{
     database::ExecuteQueryRequest,
     error::{Error, Result},
-    function::{FunctionRegistrationRequest, FunctionVersion},
+    function::{FunctionRegistrationRequest, FunctionResultStability, FunctionVersion},
     job::Job,
     listing::{ListingOptions, ListingPage},
     utils::{validate_function_name, validate_namespace},
@@ -59,6 +59,7 @@ impl SqlClient {
         &self,
         request: FunctionRegistrationRequest,
         namespace: &[String],
+        result_stability: Option<FunctionResultStability>,
     ) -> Result<Job<FunctionVersion>> {
         request.validate()?;
         validate_function_name(&request.name)?;
@@ -72,21 +73,27 @@ impl SqlClient {
         let mut body = serde_json::to_value(request).map_err(|error| Error::Runtime {
             message: error.to_string(),
         })?;
-        body.as_object_mut().unwrap().remove("name");
-        body.as_object_mut().unwrap().remove("exist_ok");
-        self.object_job(
-            ExecuteQueryRequest {
-                query: format!(
-                    "CREATE FUNCTION{if_not_exists} {name} FROM {}",
-                    literal(&body.to_string())
-                ),
-                default_namespace_path: namespace.to_vec(),
-                parameters: None,
-                options: Default::default(),
-            },
-            definition,
-        )
-        .await
+        let fields = body.as_object_mut().unwrap();
+        fields.remove("name");
+        fields.remove("exist_ok");
+        if let Some(stability) = result_stability {
+            fields.insert("result_stability".into(), serde_json::json!(stability));
+        }
+        let submitted = self
+            .execute_with_submission(
+                ExecuteQueryRequest {
+                    query: format!(
+                        "CREATE FUNCTION{if_not_exists} {name} FROM {}",
+                        literal(&body.to_string())
+                    ),
+                    default_namespace_path: namespace.to_vec(),
+                    parameters: None,
+                    options: Default::default(),
+                },
+                SqlSubmission::FunctionRegistration,
+            )
+            .await?;
+        Ok(Self::object_job_from_query(submitted.query, definition))
     }
     pub(in crate::remote) async fn describe_function(
         &self,

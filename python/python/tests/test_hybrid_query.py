@@ -15,7 +15,7 @@ import pyarrow.compute as pc
 import pytest
 import pytest_asyncio
 
-from lancedb.index import BTree, FTS, IvfPq
+from lancedb.index import BTree, FTS, IvfFlat, IvfPq
 from lancedb.table import AsyncTable, Table
 
 
@@ -396,6 +396,47 @@ def test_hybrid_query_offset(sync_table: Table):
         .to_arrow()
     )
     assert offset_result["_rowid"].to_pylist() == full["_rowid"].to_pylist()[2:]
+
+
+@pytest.mark.parametrize("kind", ["fts", "reranked_fts", "hybrid"])
+@pytest.mark.parametrize("empty", [False, True])
+def test_sync_ranked_to_batches(tmp_path, kind, empty):
+    table = lancedb.connect(tmp_path).create_table(
+        "docs",
+        pa.table(
+            {
+                "id": [0, 1, 2, 3],
+                "text": [
+                    "dog dog dog",
+                    "dog dog walker",
+                    "dog walker",
+                    "dog walker park town",
+                ],
+                "vector": pa.array(
+                    [[0.0, 0.0], [0.1, 0.0], [0.2, 0.0], [0.3, 0.0]],
+                    type=pa.list_(pa.float32(), 2),
+                ),
+            }
+        ),
+    )
+    table.create_index("text", config=FTS())
+    if kind == "hybrid":
+        query = table.search(query_type="hybrid").vector([0.0, 0.0]).text("dog")
+    else:
+        query = table.search("dog", query_type="fts", fts_columns="text")
+        if kind == "reranked_fts":
+            query = query.rerank(RRFReranker())
+    query = query.where("id >= 4" if empty else "id > 0").select(["id"])
+    query = query.offset(1).limit(2)
+    expected = query.to_arrow()
+
+    reader = query.to_batches(1)
+
+    assert isinstance(reader, pa.RecordBatchReader)
+    batches = list(reader)
+    assert sum(batch.num_rows for batch in batches) == (0 if empty else 2)
+    assert all(batch.num_rows <= 1 for batch in batches)
+    assert pa.Table.from_batches(batches, schema=reader.schema).equals(expected)
 
 
 def test_hybrid_query_top_result_stable_across_limits(tmpdir_factory):
@@ -1120,3 +1161,43 @@ async def test_async_hybrid_query_default_rrf_candidate_window(tmpdir_factory):
         )
     assert len(result) == 1
     assert seen == [(50, 50)]
+
+
+@pytest.fixture
+def table_with_unindexed_rows(tmpdir_factory) -> Table:
+    tmp_path = str(tmpdir_factory.mktemp("data"))
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "test",
+        [{"id": i, "text": "dog", "vector": [0.1 * i, 0.1 * i]} for i in range(1, 11)],
+    )
+    table.create_index("vector", config=IvfFlat(num_partitions=1))
+    table.create_index("text", config=FTS(with_position=False))
+    # Rows added after indexing are unindexed, and match both legs best.
+    table.add(
+        [{"id": 100 + i, "text": "dog dog", "vector": [0.0, 0.0]} for i in range(3)]
+    )
+    return table
+
+
+@pytest.mark.parametrize("use_kwarg", [True, False])
+def test_hybrid_query_fast_search(table_with_unindexed_rows: Table, use_kwarg: bool):
+    table = table_with_unindexed_rows
+
+    def query(**kwargs):
+        return (
+            table.search(query_type="hybrid", **kwargs)
+            .vector([0.0, 0.0])
+            .text("dog")
+            .limit(20)
+        )
+
+    ids = query().to_arrow()["id"].to_pylist()
+    assert {100, 101, 102} <= set(ids)
+
+    if use_kwarg:
+        fast = query(fast_search=True)
+    else:
+        fast = query().fast_search()
+    ids = fast.to_arrow()["id"].to_pylist()
+    assert sorted(ids) == list(range(1, 11))

@@ -19,6 +19,8 @@ class AssetFeedReranker(Reranker):
     Reranks the results using the AssetFeed rerank API.
     https://assetfeed.com/models/reranker
 
+    Rows with null values in ``column`` are omitted from the reranked results.
+
     Parameters
     ----------
     model_name : str, default "assetfeed/assetfeed-rerank-v1"
@@ -68,6 +70,9 @@ class AssetFeedReranker(Reranker):
         return session
 
     def _rerank(self, result_set: pa.Table, query: str):
+        if len(result_set) > 0 and result_set[self.column].null_count:
+            # AssetFeed result indices refer to the documents actually sent.
+            result_set = result_set.filter(result_set[self.column].is_valid())
         result_set = self._handle_empty_results(result_set)
         if len(result_set) == 0:
             return result_set
@@ -91,9 +96,10 @@ class AssetFeedReranker(Reranker):
             *[(item["index"], item["relevance_score"]) for item in results]
         )
         result_set = result_set.take(list(indices))
-        return result_set.append_column(
+        result_set = result_set.append_column(
             "_relevance_score", pa.array(scores, type=pa.float32())
         )
+        return self._sort_by_relevance_score(result_set)
 
     def rerank_hybrid(
         self,

@@ -2,6 +2,10 @@
 
 export const PyAddFromDataset = "import pyarrow as pa\nimport pyarrow.parquet as pq\n\ndata_path = \"input.parquet\"\npq.write_table(pa.table({\"id\": [1, 2], \"name\": [\"Alice\", \"Bob\"]}), data_path)\nimport pyarrow.dataset as ds\n\ndataset = ds.dataset(data_path, format=\"parquet\")\ntable = db.create_table(\"my_table\", schema=dataset.schema, mode=\"overwrite\")\ntable.add(dataset)\n\nprint(\"Rows:\", table.count_rows())\n";
 
+export const PyAddFromRecordBatchReader = "from pyarrow import RecordBatchReader\n\nreader = RecordBatchReader.from_batches(table.schema, batches)\nresult = table.add(reader)\nprint(\"Committed version\", result.version)\n";
+
+export const PyAddFromRecordBatchReaderAsync = "from pyarrow import RecordBatchReader\n\nreader = RecordBatchReader.from_batches(await table.schema(), batches)\nresult = await table.add(reader)\nprint(\"Committed version\", result.version)\n";
+
 export const PyAddProgress = "from tempfile import TemporaryDirectory\n\nimport lancedb\n\ndef report_progress(progress):\n    print(f\"Rows written: {progress['output_rows']}\")\n\nwith TemporaryDirectory(prefix=\"lancedb-ingestion-\") as uri:\n    db = lancedb.connect(uri)\n    table = db.create_table(\"users\", [{\"id\": 1, \"name\": \"Alice\"}])\n    table.add(\n        [{\"id\": 2, \"name\": \"Bob\"}, {\"id\": 3, \"name\": \"Charlie\"}],\n        progress=report_progress,\n    )\n    rows = sorted(table.search().to_list(), key=lambda row: row[\"id\"])\n    print(\"After insertion:\", rows)\n";
 
 export const PyAppendRows = "from tempfile import TemporaryDirectory\n\nimport lancedb\n\nwith TemporaryDirectory(prefix=\"lancedb-ingestion-\") as uri:\n    db = lancedb.connect(uri)\n    table = db.create_table(\"users\", [{\"id\": 1, \"name\": \"Alice\"}])\n    table.add([{\"id\": 2, \"name\": \"Bob\"}, {\"id\": 3, \"name\": \"Charlie\"}])\n    rows = sorted(table.search().to_list(), key=lambda row: row[\"id\"])\n    print(rows)\n";
