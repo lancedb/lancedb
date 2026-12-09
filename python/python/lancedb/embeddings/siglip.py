@@ -4,7 +4,7 @@
 import concurrent.futures
 import io
 import os
-from typing import TYPE_CHECKING, List, Union
+from typing import TYPE_CHECKING, List, Optional, Union
 import urllib.parse as urlparse
 import warnings
 
@@ -97,7 +97,7 @@ class SigLipEmbeddings(EmbeddingFunction):
 
     def compute_source_embeddings(
         self, images: IMAGES, *args, **kwargs
-    ) -> List[np.ndarray]:
+    ) -> List[Optional[np.ndarray]]:
         images = self.sanitize_input(images)
         embeddings = []
 
@@ -107,13 +107,21 @@ class SigLipEmbeddings(EmbeddingFunction):
             embeddings.extend(self._parallel_get(batch))
         return embeddings
 
-    def _parallel_get(self, images: Union[List[str], List[bytes]]) -> List[np.ndarray]:
+    def _parallel_get(
+        self, images: Union[List[str], List[bytes]]
+    ) -> List[Optional[np.ndarray]]:
         with concurrent.futures.ThreadPoolExecutor() as executor:
+            # A null row has no embedding; don't try to load it as an image.
             futures = [
-                executor.submit(self.generate_image_embedding, image)
+                None
+                if image is None
+                else executor.submit(self.generate_image_embedding, image)
                 for image in images
             ]
-            return [f.result() for f in tqdm(futures, desc="SigLIP Embedding")]
+            return [
+                None if f is None else f.result()
+                for f in tqdm(futures, desc="SigLIP Embedding")
+            ]
 
     def generate_image_embedding(
         self, image: Union[str, bytes, "PIL.Image.Image"]

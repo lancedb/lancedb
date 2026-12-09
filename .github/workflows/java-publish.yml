@@ -18,6 +18,12 @@ on:
   pull_request:
     paths:
       - .github/workflows/java-publish.yml
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing LanceDB release tag, e.g. v0.42.1"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -31,17 +37,64 @@ jobs:
       run:
         working-directory: ./java
     steps:
+      - name: Select release tag
+        if: github.event_name != 'pull_request'
+        id: release
+        working-directory: .
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == 'workflow_dispatch' ]]; then
+            tag=$INPUT_TAG
+          else
+            tag=$GITHUB_REF_NAME
+          fi
+          version='v[0-9]+\.[0-9]+\.[0-9]+'
+          if [[ "$tag" =~ ^$version$ ]]; then
+            registry=ossrh
+          elif [[ "$tag" =~ ^$version-beta\.[0-9]+$ ]]; then
+            registry=fury
+          else
+            echo 'Expected a LanceDB release tag such as v0.42.1 or v0.42.0-beta.38.' >&2
+            exit 1
+          fi
+          echo "ref=refs/tags/$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+          echo "registry=$registry" >> "$GITHUB_OUTPUT"
       - name: Checkout repository
         uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event_name == 'push' && github.sha || steps.release.outputs.ref }}
+      - name: Verify Maven versions match the release tag
+        if: github.event_name != 'pull_request'
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+
+          ns = {"": "http://maven.apache.org/POM/4.0.0"}
+          expected = os.environ["RELEASE_VERSION"]
+          parent = ET.parse("pom.xml").getroot()
+          core = ET.parse("lancedb-core/pom.xml").getroot()
+          parent_version = parent.findtext("version", namespaces=ns)
+          core_parent_version = core.findtext("parent/version", namespaces=ns)
+          core_version = core.findtext("version", default=core_parent_version, namespaces=ns)
+          if (parent_version, core_parent_version, core_version) != (expected,) * 3:
+              raise SystemExit(f"Both Maven projects must match release version {expected}.")
+          PY
       - name: Set up Java 8
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 8
           cache: "maven"
-          server-id: ossrh
-          server-username: SONATYPE_USER
-          server-password: SONATYPE_TOKEN
+          # Betas go to Fury and stable releases to Maven Central, which limits
+          # how many releases an organization may publish each month.
+          server-id: ${{ steps.release.outputs.registry == 'fury' && 'fury' || 'ossrh' }}
+          server-username: ${{ steps.release.outputs.registry == 'fury' && 'FURY_TOKEN' || 'SONATYPE_USER' }}
+          server-password: ${{ steps.release.outputs.registry == 'fury' && 'FURY_PASSWORD' || 'SONATYPE_TOKEN' }}
           gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
           gpg-passphrase: MAVEN_GPG_PASSPHRASE
       - name: Set git config
@@ -52,8 +105,16 @@ jobs:
         if: github.event_name == 'pull_request'
         run: |
           ./mvnw --batch-mode -DskipTests package -pl lancedb-core -am
-      - name: Publish
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publish to Fury
+        if: steps.release.outputs.registry == 'fury'
+        run: |
+          ./mvnw --batch-mode -DskipTests deploy -pl lancedb-core -am -P deploy-to-fury
+        env:
+          FURY_TOKEN: ${{ secrets.FURY_TOKEN }}
+          # Fury authenticates with the token as the username; the password is ignored.
+          FURY_PASSWORD: NOPASS
+      - name: Publish to Maven Central
+        if: steps.release.outputs.registry == 'ossrh'
         run: |
           echo "use-agent" >> ~/.gnupg/gpg.conf
           echo "pinentry-mode loopback" >> ~/.gnupg/gpg.conf
@@ -68,7 +129,7 @@ jobs:
     name: Report Workflow Failure
     runs-on: ubuntu-latest
     needs: [publish]
-    if: always() && failure() && startsWith(github.ref, 'refs/tags/v')
+    if: always() && failure() && github.event_name == 'push'
     permissions:
       contents: read
       issues: write

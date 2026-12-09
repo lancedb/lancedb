@@ -18,16 +18,23 @@ class CohereReranker(Reranker):
     Reranks the results using the Cohere Rerank API.
     https://docs.cohere.com/docs/rerank-guide
 
+    Rows with null values in ``column`` are omitted from the reranked results.
+
     Parameters
     ----------
-    model_name : str, default "rerank-english-v2.0"
-        The name of the cross encoder model to use. Available cohere models are:
-        - rerank-english-v2.0
-        - rerank-multilingual-v2.0
+    model_name : str, default "rerank-english-v3.0"
+        The name of the Cohere Rerank model to use, for example
+        rerank-english-v3.0 or rerank-multilingual-v3.0. See
+        https://docs.cohere.com/docs/rerank for the current list.
     column : str, default "text"
         The name of the column to use as input to the cross encoder model.
-    top_n : str, default None
+    top_n : int, default None
         The number of results to return. If None, will return all results.
+    return_score : str, default "relevance"
+        Options are "relevance" or "all".
+    api_key : str, default None
+        The API key to use. If None, will use the COHERE_API_KEY environment
+        variable.
     """
 
     def __init__(
@@ -62,9 +69,11 @@ class CohereReranker(Reranker):
                 "COHERE_API_KEY not set. Either set it in your environment or \
                 pass it as `api_key` argument to the CohereReranker."
             )
-        return cohere.Client(os.environ.get("COHERE_API_KEY") or self.api_key)
+        return cohere.Client(self.api_key or os.environ.get("COHERE_API_KEY"))
 
     def _rerank(self, result_set: pa.Table, query: str):
+        if len(result_set) > 0 and result_set[self.column].null_count:
+            result_set = result_set.filter(result_set[self.column].is_valid())
         result_set = self._handle_empty_results(result_set)
         if len(result_set) == 0:
             return result_set
@@ -86,6 +95,7 @@ class CohereReranker(Reranker):
         result_set = result_set.append_column(
             "_relevance_score", pa.array(scores, type=pa.float32())
         )
+        result_set = self._sort_by_relevance_score(result_set)
 
         return result_set
 

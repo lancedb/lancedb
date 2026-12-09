@@ -3,7 +3,7 @@
 
 import { Float, Float32 } from "../arrow";
 import { EmbeddingFunction } from "./embedding_function";
-import { register } from "./registry";
+import { registerBuiltIn } from "./registry";
 
 export type XenovaTransformerOptions = {
   /** The wasm compatible model to use */
@@ -21,7 +21,12 @@ export type XenovaTransformerOptions = {
    * you may need to manually specify this if using a model that doesn't have a 'hidden_size' in the config.
    * */
   ndims?: number;
-  /** Options for the tokenizer */
+  /**
+   * Options for the tokenizer
+   *
+   * Texts longer than the tokenizer's maximum length are truncated unless
+   * `truncation` is set to `false`.
+   */
   tokenizerOptions?: {
     textPair?: string | string[];
     padding?: boolean | "max_length";
@@ -31,14 +36,15 @@ export type XenovaTransformerOptions = {
   };
 };
 
-@register("huggingface")
 export class TransformersEmbeddingFunction extends EmbeddingFunction<
   string,
   Partial<XenovaTransformerOptions>
 > {
   #model?: import("@huggingface/transformers").PreTrainedModel;
   #tokenizer?: import("@huggingface/transformers").PreTrainedTokenizer;
+  #meanPooling?: typeof import("@huggingface/transformers").mean_pooling;
   #modelName: XenovaTransformerOptions["model"];
+  #tokenizerName: string;
   #initialized = false;
   #tokenizerOptions: XenovaTransformerOptions["tokenizerOptions"];
   #ndims?: number;
@@ -54,15 +60,17 @@ export class TransformersEmbeddingFunction extends EmbeddingFunction<
     const modelName = options?.model ?? "Xenova/all-MiniLM-L6-v2";
     this.#tokenizerOptions = {
       padding: true,
+      truncation: true,
       ...options.tokenizerOptions,
     };
 
     this.#ndims = options.ndims;
     this.#modelName = modelName;
+    this.#tokenizerName = options.tokenizer ?? modelName;
   }
 
   async init() {
-    let transformers;
+    let transformers: typeof import("@huggingface/transformers");
     try {
       // SAFETY:
       // since typescript transpiles `import` to `require`, we need to do this in an unsafe way
@@ -87,13 +95,14 @@ export class TransformersEmbeddingFunction extends EmbeddingFunction<
     }
     try {
       this.#tokenizer = await transformers.AutoTokenizer.from_pretrained(
-        this.#modelName,
+        this.#tokenizerName,
       );
     } catch (e) {
       throw new Error(
-        `error loading tokenizer for ${this.#modelName}. Make sure you are using a wasm compatible model:\nReason: ${e}`,
+        `error loading tokenizer ${this.#tokenizerName}. Make sure you are using a wasm compatible model:\nReason: ${e}`,
       );
     }
+    this.#meanPooling = transformers.mean_pooling;
     this.#initialized = true;
   }
 
@@ -132,15 +141,26 @@ export class TransformersEmbeddingFunction extends EmbeddingFunction<
     const model = this.#model!;
 
     const inputs = await tokenizer(data, this.#tokenizerOptions);
-    let tokens = await model.forward(inputs);
-    tokens = tokens[Object.keys(tokens)[0]];
+    const attentionMask = inputs.attention_mask;
+    const [batchSize, tokenCount] = attentionMask.dims;
+    for (let index = 0; index < batchSize; index++) {
+      const offset = index * tokenCount;
+      if (
+        !attentionMask.data.slice(offset, offset + tokenCount).some(Boolean)
+      ) {
+        throw new Error(
+          `Transformers embedding input at index ${index} has no valid tokens`,
+        );
+      }
+    }
 
-    const [nItems, nTokens] = tokens.dims;
-
-    tokens = tensorDiv(tokens.sum(1), nTokens);
+    const outputs = await model.forward(inputs);
+    const tokens = outputs[Object.keys(outputs)[0]];
+    const pooled = this.#meanPooling!(tokens, attentionMask);
+    const [nItems] = pooled.dims;
 
     // TODO: support other data types
-    const tokenData = tokens.data;
+    const tokenData = pooled.data;
     const stride = this.ndims();
 
     const embeddings = [];
@@ -158,12 +178,4 @@ export class TransformersEmbeddingFunction extends EmbeddingFunction<
   }
 }
 
-const tensorDiv = (
-  src: import("@huggingface/transformers").Tensor,
-  divBy: number,
-) => {
-  for (let i = 0; i < src.data.length; ++i) {
-    src.data[i] /= divBy;
-  }
-  return src;
-};
+registerBuiltIn("huggingface", TransformersEmbeddingFunction);

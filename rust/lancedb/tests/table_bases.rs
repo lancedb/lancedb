@@ -6,7 +6,7 @@ use std::sync::Arc;
 use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use lance::dataset::{WriteMode, WriteParams};
-use lancedb::{Result, TableBase, connect, connect_namespace, table::WriteOptions};
+use lancedb::{BasePath, Result, connect, connect_namespace, table::WriteOptions};
 use tempfile::tempdir;
 use url::Url;
 
@@ -33,17 +33,9 @@ async fn test_add_bases_accepts_named_and_dataset_root_entries() -> Result<()> {
     std::fs::create_dir_all(&parent).unwrap();
 
     table
-        .add_bases([
-            TableBase {
-                path: file_uri(&media),
-                name: Some("media".into()),
-                is_dataset_root: false,
-            },
-            TableBase {
-                path: file_uri(&parent),
-                name: Some("parent".into()),
-                is_dataset_root: true,
-            },
+        .add_bases(vec![
+            BasePath::new(0, file_uri(&media), Some("media".into()), false),
+            BasePath::new(0, file_uri(&parent), Some("parent".into()), true),
         ])
         .await
 }
@@ -60,7 +52,10 @@ async fn test_add_bases_accepts_two_unnamed_paths() -> Result<()> {
     std::fs::create_dir_all(&media).unwrap();
     std::fs::create_dir_all(&other).unwrap();
     table
-        .add_bases([&file_uri(&media), &file_uri(&other)])
+        .add_bases(vec![
+            BasePath::new(0, file_uri(&media), None, false),
+            BasePath::new(0, file_uri(&other), None, false),
+        ])
         .await
 }
 
@@ -74,7 +69,9 @@ async fn test_add_bases_write_and_read_through_registered_base() -> Result<()> {
     let media = tmp.path().join("media");
     std::fs::create_dir_all(&media).unwrap();
     let media_uri = file_uri(&media);
-    table.add_bases([&media_uri]).await?;
+    table
+        .add_bases(vec![BasePath::new(0, media_uri.clone(), None, false)])
+        .await?;
 
     let batch = RecordBatch::try_new(
         empty_schema(),
@@ -131,7 +128,9 @@ async fn test_memory_add_bases_accepts_a_file_uri() -> Result<()> {
     let table = db.create_empty_table("t", empty_schema()).execute().await?;
     let media = tmp.path().join("media");
     std::fs::create_dir_all(&media).unwrap();
-    table.add_bases([file_uri(&media)]).await
+    table
+        .add_bases(vec![BasePath::new(0, file_uri(&media), None, false)])
+        .await
 }
 
 #[tokio::test]
@@ -143,5 +142,7 @@ async fn test_namespace_add_bases_accepts_a_file_uri() -> Result<()> {
     let table = db.create_empty_table("t", empty_schema()).execute().await?;
     let media = tmp.path().join("media");
     std::fs::create_dir_all(&media).unwrap();
-    table.add_bases([file_uri(&media)]).await
+    table
+        .add_bases(vec![BasePath::new(0, file_uri(&media), None, false)])
+        .await
 }

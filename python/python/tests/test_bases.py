@@ -17,10 +17,8 @@ def test_add_bases_accepts_named_and_dataset_root(tmp_path):
     table = db.create_table("photos", schema=schema)
     table.add_bases(
         [
-            lancedb.TableBase(path=media.as_uri(), name="media", is_dataset_root=False),
-            lancedb.TableBase(
-                path=parent.as_uri(), name="parent", is_dataset_root=True
-            ),
+            lancedb.BasePath(path=media.as_uri(), name="media"),
+            lancedb.BasePath(path=parent.as_uri(), name="parent", is_dataset_root=True),
         ]
     )
 
@@ -36,12 +34,11 @@ def test_add_bases_accepts_two_unnamed_paths(tmp_path):
     table.add_bases([media.as_uri(), other.as_uri()])
 
 
-def test_add_bases_rejects_dict_input(tmp_path):
+def test_add_bases_accepts_a_mapping(tmp_path):
     db = lancedb.connect(tmp_path / "db")
     schema = pa.schema([pa.field("id", pa.int64())])
     table = db.create_table("photos", schema=schema)
-    with pytest.raises(TypeError, match="TableBase"):
-        table.add_bases({"path": "s3://bucket/media/"})
+    table.add_bases({"path": "s3://bucket/media/", "name": "media"})
 
 
 @pytest.mark.asyncio

@@ -1,22 +1,182 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow_array::RecordBatchReader;
-use futures::future::Either;
-use futures::{FutureExt, TryFutureExt};
+use arrow_array::RecordBatch;
+use arrow_schema::{DataType, Fields};
+use datafusion_catalog::TableProvider;
+use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
+use futures::{StreamExt, TryStreamExt};
 use lance::dataset::{
     MergeInsertBuilder as LanceMergeInsertBuilder, WhenMatched, WhenNotMatchedBySource,
 };
+use lance_datafusion::utils::StreamingWriteSource;
 use serde::{Deserialize, Serialize};
 
+use crate::data::scannable::{IntoScannable, Scannable};
 use crate::error::{Error, Result};
 
 use super::{BaseTable, NativeTable};
 
 pub(crate) mod lsm;
+
+pub const DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES: usize = 64 * 1024 * 1024;
+
+enum PreparedMergeSource {
+    Provider(Arc<dyn TableProvider>),
+    Batches(Vec<RecordBatch>),
+    Stream(datafusion_execution::SendableRecordBatchStream),
+}
+
+#[derive(Debug)]
+struct MergeCastProvider {
+    inner: Arc<dyn TableProvider>,
+    table_schema: arrow_schema::SchemaRef,
+    output_schema: arrow_schema::SchemaRef,
+}
+
+impl MergeCastProvider {
+    fn try_new(
+        inner: Arc<dyn TableProvider>,
+        table_schema: arrow_schema::SchemaRef,
+    ) -> Result<Self> {
+        let source_schema = inner.schema();
+        validate_merge_source_fields(source_schema.fields(), table_schema.fields(), "")?;
+        let empty = Arc::new(datafusion_physical_plan::empty::EmptyExec::new(
+            source_schema,
+        ));
+        let output_schema =
+            super::datafusion::cast::cast_to_table_schema(empty, &table_schema)?.schema();
+        Ok(Self {
+            inner,
+            table_schema,
+            output_schema,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl TableProvider for MergeCastProvider {
+    fn schema(&self) -> arrow_schema::SchemaRef {
+        self.output_schema.clone()
+    }
+
+    fn table_type(&self) -> datafusion_expr::TableType {
+        self.inner.table_type()
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn datafusion_catalog::Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[datafusion_expr::Expr],
+        limit: Option<usize>,
+    ) -> datafusion_common::Result<Arc<dyn datafusion_physical_plan::ExecutionPlan>> {
+        let plan = self.inner.scan(state, None, filters, limit).await?;
+        let plan = super::datafusion::cast::cast_to_table_schema(plan, &self.table_schema)
+            .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
+        super::datafusion::scannable_exec::apply_projection(plan, projection)
+    }
+}
+
+fn wrap_prepared_source_with_cast(
+    prepared: PreparedMergeSource,
+    table_schema: arrow_schema::SchemaRef,
+) -> Result<PreparedMergeSource> {
+    match prepared {
+        PreparedMergeSource::Provider(provider) => Ok(PreparedMergeSource::Provider(Arc::new(
+            MergeCastProvider::try_new(provider, table_schema)?,
+        ))),
+        PreparedMergeSource::Batches(batches) => {
+            let provider = Arc::new(super::datafusion::scannable_exec::ScannableProvider::new(
+                Box::new(batches),
+            ));
+            Ok(PreparedMergeSource::Provider(Arc::new(
+                MergeCastProvider::try_new(provider, table_schema)?,
+            )))
+        }
+        PreparedMergeSource::Stream(stream) => {
+            let plan = Arc::new(lance_datafusion::exec::OneShotExec::new(stream));
+            let plan = super::datafusion::cast::cast_to_table_schema(plan, &table_schema)?;
+            Ok(PreparedMergeSource::Stream(
+                datafusion_physical_plan::execute_stream(
+                    plan,
+                    Arc::new(datafusion_execution::TaskContext::default()),
+                )?,
+            ))
+        }
+    }
+}
+
+async fn prepare_merge_source(
+    mut source: Box<dyn Scannable>,
+    threshold_bytes: usize,
+) -> Result<PreparedMergeSource> {
+    if source.rescannable() {
+        return Ok(PreparedMergeSource::Provider(Arc::new(
+            super::datafusion::scannable_exec::ScannableProvider::new(source),
+        )));
+    }
+
+    let schema = source.schema();
+    let mut stream = source.scan_as_stream();
+    let mut prefix = Vec::new();
+    let mut bytes = 0usize;
+    while let Some(batch) = stream.try_next().await? {
+        bytes = bytes.saturating_add(batch.get_array_memory_size());
+        prefix.push(batch);
+        if bytes > threshold_bytes {
+            let remaining = stream.map(|batch| {
+                batch.map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))
+            });
+            let chained = futures::stream::iter(
+                prefix
+                    .into_iter()
+                    .map(Ok::<RecordBatch, datafusion_common::DataFusionError>),
+            )
+            .chain(remaining);
+            let stream = Box::pin(RecordBatchStreamAdapter::new(schema, chained));
+            return Ok(PreparedMergeSource::Stream(stream));
+        }
+    }
+    let mut batches = prefix;
+    if batches.is_empty() {
+        // Lance's batch provider needs a schema-bearing batch for an empty source.
+        batches.push(RecordBatch::new_empty(schema));
+    }
+    Ok(PreparedMergeSource::Batches(batches))
+}
+
+async fn run_with_deadline<F, T, E>(deadline: Option<tokio::time::Instant>, future: F) -> Result<T>
+where
+    F: std::future::Future<Output = std::result::Result<T, E>>,
+    Error: From<E>,
+{
+    match deadline {
+        Some(deadline) => match tokio::time::timeout_at(deadline, future).await {
+            Ok(result) => result.map_err(Error::from),
+            Err(_) => Err(Error::Runtime {
+                message: "merge insert timed out".to_string(),
+            }),
+        },
+        None => future.await.map_err(Error::from),
+    }
+}
+
+async fn execute_prepared_merge_source(
+    job: lance::dataset::MergeInsertJob,
+    prepared: PreparedMergeSource,
+    _native_conflict_retries_enabled: bool,
+) -> lance::Result<(Arc<lance::Dataset>, lance::dataset::MergeStats)> {
+    match prepared {
+        PreparedMergeSource::Provider(provider) => job.execute_provider(provider).await,
+        PreparedMergeSource::Batches(batches) => job.execute_batches(batches).await,
+        PreparedMergeSource::Stream(stream) => job.execute(stream).await,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct MergeResult {
@@ -44,7 +204,7 @@ pub struct MergeResult {
     /// Total number of rows written.
     ///
     /// On the standard `merge_insert` path this equals
-    /// `num_inserted_rows + num_updated_rows`. On the MemWAL LSM write path the
+    /// `num_inserted_rows + num_updated_rows`. On the RTE write path the
     /// insert/update breakdown is not known until compaction; in that mode
     /// `num_inserted_rows`, `num_updated_rows`, `num_deleted_rows`, `version`
     /// and `num_attempts` are all `0` and this field holds the total number of
@@ -72,9 +232,11 @@ pub struct MergeInsertBuilder {
     pub(crate) when_not_matched_by_source_delete: bool,
     pub(crate) when_not_matched_by_source_delete_filt: Option<MergeFilter>,
     pub(crate) timeout: Option<Duration>,
+    pub(crate) retries: Option<u8>,
     pub(crate) use_index: bool,
-    pub(crate) use_lsm: Option<bool>,
+    pub(crate) use_rte: Option<bool>,
     pub(crate) validate_single_shard: bool,
+    pub(crate) source_collect_threshold_bytes: usize,
 }
 
 impl MergeInsertBuilder {
@@ -88,10 +250,25 @@ impl MergeInsertBuilder {
             when_not_matched_by_source_delete: false,
             when_not_matched_by_source_delete_filt: None,
             timeout: None,
+            retries: None,
             use_index: true,
-            use_lsm: None,
+            use_rte: None,
             validate_single_shard: true,
+            source_collect_threshold_bytes: DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
         }
+    }
+
+    pub(super) fn with_default_source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
+        self.source_collect_threshold_bytes = bytes;
+        self
+    }
+
+    /// Override the remote transport retry budget for this operation. `0`
+    /// disables retries. Ambiguous write results are never replayed. This is
+    /// independent of local transaction conflict retries.
+    pub fn retries(&mut self, retries: u8) -> &mut Self {
+        self.retries = Some(retries);
+        self
     }
 
     /// Rows that exist in both the source table (new data) and
@@ -103,7 +280,7 @@ impl MergeInsertBuilder {
     /// but that behavior is subject to change.
     ///
     /// An optional condition may be specified.  If it is, then only
-    /// matched rows that satisfy the condtion will be updated.  Any
+    /// matched rows that satisfy the condition will be updated.  Any
     /// rows that do not satisfy the condition will be left as they
     /// are.  Failing to satisfy the condition does not cause a
     /// "matched row" to become a "not matched" row.
@@ -174,45 +351,67 @@ impl MergeInsertBuilder {
         self
     }
 
-    /// Controls whether to use indexes for the merge operation.
+    /// Controls the join and write strategy for the merge operation.
     ///
-    /// When set to `true` (the default), the operation will use an index if available
-    /// on the join key for improved performance. When set to `false`, it forces a full
-    /// table scan even if an index exists. This can be useful for benchmarking or when
-    /// the query optimizer chooses a suboptimal path.
+    /// When `true` (the default), the operation can use scalar indexes on the join
+    /// keys when the operation supports the indexed path and all join keys have
+    /// usable indexes. When a partial-column update actually takes this path, it
+    /// patches the supplied non-key columns, rewriting those columns for every row
+    /// in each fragment containing a match.
     ///
-    /// If not set, defaults to `true` (use index if available).
+    /// An indexed partial update preserves index coverage on the join keys, but
+    /// indexes on the rewritten non-key columns, including vector indexes, lose
+    /// coverage in the patched fragments. Newly written rows, including inserted
+    /// rows and full-row replacements, are not covered by existing indexes until the
+    /// indexes are optimized.
+    ///
+    /// When `false`, the operation performs a full-scan join and rewrites matched rows
+    /// by deleting and appending them. This can also happen with `true`, for example
+    /// when a join key lacks a usable index or a partial-column update includes a
+    /// blob column. Any full-scan plan can materialize the entire target table on the
+    /// hash-join build side and exhaust the server on large tables. The default flag
+    /// alone is not a memory safeguard. Do not treat `false` as a general-purpose
+    /// row-rewrite switch.
+    ///
+    /// See [Lance merge insert write modes](https://docs.rs/lance/latest/lance/dataset/write/merge_insert/enum.MergeInsertWriteMode.html)
+    /// for the tradeoffs between rewriting rows and rewriting columns.
     pub fn use_index(&mut self, use_index: bool) -> &mut Self {
         self.use_index = use_index;
         self
     }
 
-    /// Control MemWAL routing for this `merge_insert`.
+    /// Control RTE routing for this `merge_insert`.
     ///
     /// By default (unset), a `merge_insert` on a table with an
-    /// [`LsmWriteSpec`](super::LsmWriteSpec) installed is routed through Lance's
-    /// MemWAL shard writer; a table without one uses the standard path.
+    /// [`RTEWriteSpec`](super::RTEWriteSpec) installed is routed through Lance's
+    /// RTE shard writer; a table without one uses the standard path.
     ///
-    /// - `use_lsm(true)` forces MemWAL routing and errors if the table has no
-    ///   LSM write spec.
-    /// - `use_lsm(false)` forces the standard write path even when a spec is set.
-    pub fn use_lsm(&mut self, enable: bool) -> &mut Self {
-        self.use_lsm = Some(enable);
+    /// - `use_rte(true)` forces RTE routing and errors if the table has no
+    ///   RTE write spec.
+    /// - `use_rte(false)` forces the standard write path even when a spec is set.
+    pub fn use_rte(&mut self, enable: bool) -> &mut Self {
+        self.use_rte = Some(enable);
         self
     }
 
     /// Controls how an LSM `merge_insert` checks that its input targets a
     /// single shard.
     ///
-    /// When a table has an LSM write spec, every row in a `merge_insert` call
+    /// When a table has an RTE write spec, every row in a `merge_insert` call
     /// must route to the same shard. When `true` (the default), every row is
     /// inspected to verify this. When `false`, only the first row is inspected
     /// and the shard it routes to is used for the whole input — a faster path
     /// for callers that have already pre-sharded their input.
     ///
-    /// Has no effect on tables without an LSM write spec.
+    /// Has no effect on tables without an RTE write spec.
     pub fn validate_single_shard(&mut self, validate_single_shard: bool) -> &mut Self {
         self.validate_single_shard = validate_single_shard;
+        self
+    }
+
+    /// Override the non-rescannable merge source collection threshold.
+    pub fn source_collect_threshold_bytes(&mut self, bytes: usize) -> &mut Self {
+        self.source_collect_threshold_bytes = bytes;
         self
     }
 
@@ -220,8 +419,113 @@ impl MergeInsertBuilder {
     ///
     /// Returns version and statistics about the merge operation including the number of rows
     /// inserted, updated, and deleted.
-    pub async fn execute(self, new_data: Box<dyn RecordBatchReader + Send>) -> Result<MergeResult> {
-        self.table.clone().merge_insert(self, new_data).await
+    pub async fn execute(mut self, new_data: impl IntoScannable) -> Result<MergeResult> {
+        self.canonicalize_filters()?;
+        self.table
+            .clone()
+            .merge_insert(self, new_data.into_scannable())
+            .await
+    }
+
+    pub(crate) fn canonicalize_filters(&mut self) -> Result<()> {
+        self.when_matched_update_all_filt =
+            canonicalize_merge_filter(self.when_matched_update_all_filt.take())?;
+        self.when_not_matched_by_source_delete_filt =
+            canonicalize_merge_filter(self.when_not_matched_by_source_delete_filt.take())?;
+        Ok(())
+    }
+
+    /// The source columns a matched row writes: every column but the join
+    /// keys, which a match leaves equal. Function inputs stay writable; the
+    /// merge records their changed signatures so the next refresh recomputes
+    /// the affected rows. Computed outputs and assignment columns remain
+    /// protected by the direct-write guard. An insert-only merge writes none;
+    /// its new rows get Function outputs from the next refresh.
+    pub(crate) fn matched_source_columns(&self, source: &Fields) -> Vec<String> {
+        if !self.when_matched_update_all {
+            return Vec::new();
+        }
+        source
+            .iter()
+            .filter(|field| !self.on.iter().any(|key| key == field.name()))
+            .map(|field| field.name().clone())
+            .collect()
+    }
+}
+
+fn canonicalize_merge_filter(filter: Option<MergeFilter>) -> Result<Option<MergeFilter>> {
+    filter
+        .map(|filter| match filter {
+            MergeFilter::Sql(predicate) => {
+                crate::expr::canonicalize_sql_predicate(&predicate).map(MergeFilter::Sql)
+            }
+            filter @ MergeFilter::Expr(_) => Ok(filter),
+        })
+        .transpose()
+}
+
+// The JSON projection iterates target fields, so reject unknown source fields
+// before it can erase them. Missing and reordered fields remain valid merge
+// inputs; type compatibility is still checked by the cast and Lance writer.
+pub(crate) fn validate_merge_source_fields(
+    input: &Fields,
+    target: &Fields,
+    parent: &str,
+) -> Result<()> {
+    let mut names = HashSet::with_capacity(input.len());
+    for field in input {
+        let path = if parent.is_empty() {
+            field.name().clone()
+        } else {
+            format!("{parent}.{}", field.name())
+        };
+        if !names.insert(field.name()) {
+            return Err(Error::InvalidInput {
+                message: format!("merge source field '{path}' is specified more than once"),
+            });
+        }
+        let target_field = target
+            .iter()
+            .find(|candidate| candidate.name() == field.name())
+            .ok_or_else(|| Error::InvalidInput {
+                message: format!("merge source field '{path}' is not present in the table schema"),
+            })?;
+        if !crate::blob::is_blob(target_field) {
+            validate_merge_source_type(field.data_type(), target_field.data_type(), &path)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_merge_source_type(input: &DataType, target: &DataType, path: &str) -> Result<()> {
+    match (input, target) {
+        (DataType::Struct(input), DataType::Struct(target)) => {
+            validate_merge_source_fields(input, target, path)
+        }
+        (
+            DataType::List(input)
+            | DataType::LargeList(input)
+            | DataType::FixedSizeList(input, _)
+            | DataType::ListView(input)
+            | DataType::LargeListView(input),
+            DataType::List(target)
+            | DataType::LargeList(target)
+            | DataType::FixedSizeList(target, _)
+            | DataType::ListView(target)
+            | DataType::LargeListView(target),
+        )
+        | (DataType::Map(input, _), DataType::Map(target, _)) => {
+            // Collection items carry extension metadata just like named fields.
+            // Blob coercion, rather than struct validation, checks range narrowing.
+            if crate::blob::is_blob(target) {
+                Ok(())
+            } else {
+                validate_merge_source_type(input.data_type(), target.data_type(), path)
+            }
+        }
+        (DataType::Dictionary(_, input), _) => validate_merge_source_type(input, target, path),
+        (_, DataType::Dictionary(_, target)) => validate_merge_source_type(input, target, path),
+        _ => Ok(()),
     }
 }
 
@@ -230,13 +534,39 @@ impl MergeInsertBuilder {
 /// This logic was moved from NativeTable::merge_insert to keep table.rs clean.
 pub(crate) async fn execute_merge_insert(
     table: &NativeTable,
-    params: MergeInsertBuilder,
-    new_data: Box<dyn RecordBatchReader + Send>,
+    mut params: MergeInsertBuilder,
+    new_data: Box<dyn Scannable>,
 ) -> Result<MergeResult> {
+    params.canonicalize_filters()?;
+    let schema = table.schema().await?;
+    let matched_columns = params.matched_source_columns(new_data.schema().fields());
+    super::computed_columns::ensure_not_written(
+        schema.as_ref(),
+        matched_columns.iter().map(String::as_str),
+    )?;
     match lsm::lsm_dispatch_decision(table, &params).await? {
         lsm::LsmDispatch::Lsm(plan) => {
+            // Preserve the existing LSM source preprocessing and execution path.
+            let source = if crate::blob::has_blob_columns(&schema)
+                || schema
+                    .fields()
+                    .iter()
+                    .any(|field| lance_arrow::json::has_json_fields(field))
+            {
+                validate_merge_source_fields(new_data.schema().fields(), schema.fields(), "")?;
+                let plan = Arc::new(super::datafusion::scannable_exec::ScannableExec::new(
+                    new_data, None,
+                ));
+                let plan = super::datafusion::cast::cast_to_table_schema(plan, &schema)?;
+                datafusion_physical_plan::execute_stream(
+                    plan,
+                    Arc::new(datafusion_execution::TaskContext::default()),
+                )?
+            } else {
+                new_data.into_stream()
+            };
             let future =
-                lsm::execute_lsm_merge_insert(table, plan, params.validate_single_shard, new_data);
+                lsm::execute_lsm_merge_insert(table, plan, params.validate_single_shard, source);
             return match params.timeout {
                 Some(timeout) => match tokio::time::timeout(timeout, future).await {
                     Ok(result) => result,
@@ -250,7 +580,31 @@ pub(crate) async fn execute_merge_insert(
         lsm::LsmDispatch::Standard => {}
     }
 
+    let source_schema = new_data.schema();
+    let needs_cast = crate::blob::has_blob_columns(&schema)
+        || schema
+            .fields()
+            .iter()
+            .any(|field| lance_arrow::json::has_json_fields(field));
+    if needs_cast {
+        validate_merge_source_fields(source_schema.fields(), schema.fields(), "")?;
+    }
+    let deadline = params
+        .timeout
+        .map(|timeout| tokio::time::Instant::now() + timeout);
+    let prepared = run_with_deadline(
+        deadline,
+        prepare_merge_source(new_data, params.source_collect_threshold_bytes),
+    )
+    .await?;
+    let prepared = if needs_cast {
+        wrap_prepared_source_with_cast(prepared, schema.clone())?
+    } else {
+        prepared
+    };
+
     let dataset = table.dataset.get().await?;
+    let on = params.on.clone();
     let mut builder = LanceMergeInsertBuilder::try_new(dataset.clone(), params.on)?;
     match (
         params.when_matched_update_all,
@@ -284,25 +638,43 @@ pub(crate) async fn execute_merge_insert(
     }
     builder.use_index(params.use_index);
 
-    let future = if let Some(timeout) = params.timeout {
-        let future = builder
-            .retry_timeout(timeout)
-            .try_build()?
-            .execute_reader(new_data);
-        Either::Left(tokio::time::timeout(timeout, future).map(|res| match res {
-            Ok(Ok((new_dataset, stats))) => Ok((new_dataset, stats)),
-            Ok(Err(e)) => Err(e.into()),
-            Err(_) => Err(Error::Runtime {
+    let mut job = builder;
+    let remaining_timeout =
+        deadline.map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()));
+    if let Some(remaining) = remaining_timeout {
+        if remaining.is_zero() {
+            return Err(Error::Runtime {
                 message: "merge insert timed out".to_string(),
-            }),
-        }))
-    } else {
-        let job = builder.try_build()?;
-        Either::Right(job.execute_reader(new_data).map_err(|e| e.into()))
-    };
-    let (new_dataset, stats) = future.await?;
+            });
+        }
+        job.retry_timeout(remaining);
+    }
+    // `params.retries` only configures remote HTTP transport retries; native
+    // Lance conflict retries are governed by the Lance builder's conflict retry
+    // budget and `retry_timeout`.
+    let native_conflict_retries_enabled =
+        !matches!(params.timeout, Some(timeout) if timeout.is_zero());
+    if !native_conflict_retries_enabled {
+        job.conflict_retries(0);
+    }
+    let job = job.try_build()?;
+    let execute = execute_prepared_merge_source(job, prepared, native_conflict_retries_enabled);
+    let (new_dataset, stats) = run_with_deadline(deadline, execute).await?;
+    let mut new_dataset = new_dataset.as_ref().clone();
+    if let Err(error) = super::freshness::preserve_function_freshness(
+        &mut new_dataset,
+        super::freshness::FunctionWrite::Merge {
+            source_schema: &source_schema,
+            on: &on,
+            num_inserted_rows: stats.num_inserted_rows,
+        },
+    )
+    .await
+    {
+        log::warn!("merge committed but Function freshness could not be preserved: {error}");
+    }
     let version = new_dataset.manifest().version;
-    table.dataset.update(new_dataset.as_ref().clone());
+    table.dataset.update(new_dataset);
     Ok(MergeResult {
         version,
         num_updated_rows: stats.num_updated_rows,
@@ -317,12 +689,194 @@ pub(crate) async fn execute_merge_insert(
 mod tests {
     use arrow_array::builder::FixedSizeBinaryBuilder;
     use arrow_array::{
-        Int32Array, RecordBatch, RecordBatchIterator, RecordBatchReader, StringArray, UInt64Array,
+        FixedSizeListArray, Int32Array, NullArray, RecordBatch, RecordBatchIterator,
+        RecordBatchReader, StringArray, UInt32Array, UInt64Array,
     };
     use arrow_schema::{DataType, Field, Schema};
     use std::sync::Arc;
 
     use crate::connect;
+    use crate::query::ExecutableQuery;
+
+    #[rstest::rstest]
+    #[case(None)]
+    #[case(Some("struct"))]
+    #[case(Some("list"))]
+    #[case(Some("large_list"))]
+    #[case(Some("fixed_size_list"))]
+    #[case(Some("map"))]
+    #[tokio::test]
+    async fn merge_json_rejects_ambiguous_source_fields(
+        #[case] nested: Option<&str>,
+        #[values(false, true)] duplicate: bool,
+    ) {
+        let mut target = vec![
+            Field::new("id", DataType::Int32, false),
+            lance_arrow::json::json_field("payload", true),
+        ];
+        let mut input = vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("payload", DataType::Utf8, true),
+        ];
+        let mut columns: Vec<Arc<dyn arrow_array::Array>> = vec![
+            Arc::new(Int32Array::from(vec![1])),
+            Arc::new(StringArray::from(vec![r#"{"x":1}"#])),
+        ];
+        if let Some(nested) = nested {
+            let wrap = |children: Vec<Field>| {
+                let structure = DataType::Struct(children.into());
+                let item = Arc::new(Field::new("item", structure.clone(), true));
+                match nested {
+                    "struct" => structure,
+                    "list" => DataType::List(item),
+                    "large_list" => DataType::LargeList(item),
+                    "fixed_size_list" => DataType::FixedSizeList(item, 2),
+                    "map" => DataType::Map(
+                        Arc::new(Field::new(
+                            "entries",
+                            DataType::Struct(
+                                vec![
+                                    Field::new("key", DataType::Utf8, false),
+                                    Field::new("value", structure, true),
+                                ]
+                                .into(),
+                            ),
+                            false,
+                        )),
+                        false,
+                    ),
+                    _ => unreachable!(),
+                }
+            };
+            let known = Field::new("value", DataType::Int32, true);
+            let unexpected = if duplicate { "value" } else { "extra" };
+            let target_type = wrap(vec![known.clone()]);
+            let input_type = wrap(vec![known, Field::new(unexpected, DataType::Int32, true)]);
+            columns.push(arrow_array::new_null_array(&input_type, 1));
+            target.push(Field::new("details", target_type, true));
+            input.push(Field::new("details", input_type, true));
+        } else {
+            let unexpected = if duplicate { "id" } else { "extra" };
+            input.push(Field::new(unexpected, DataType::Int32, true));
+            columns.push(Arc::new(Int32Array::from(vec![99])));
+        }
+        let db = connect("memory://").execute().await.unwrap();
+        let table = db
+            .create_empty_table("ambiguous_json", Arc::new(Schema::new(target)))
+            .execute()
+            .await
+            .unwrap();
+        let version = table.version().await.unwrap();
+        let schema = Arc::new(Schema::new(input));
+        let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+        let mut merge = table.merge_insert(&["id"]);
+        merge.when_not_matched_insert_all();
+        let error = merge
+            .execute(Box::new(RecordBatchIterator::new(vec![Ok(batch)], schema)))
+            .await
+            .expect_err("JSON alignment must not drop source fields");
+        let expected = if duplicate {
+            "more than once"
+        } else {
+            "not present"
+        };
+        assert!(error.to_string().contains(expected), "{error}");
+        assert_eq!(table.version().await.unwrap(), version);
+        assert_eq!(table.count_rows(None).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn merge_json_preserves_empty_extension_metadata() {
+        use crate::query::{ExecutableQuery, QueryBase, Select};
+        use futures::TryStreamExt;
+        let mut stored_json = lance_arrow::json::json_field("payload", true);
+        let mut metadata = stored_json.metadata().clone();
+        metadata.insert(lance_arrow::ARROW_EXT_META_KEY.into(), String::new());
+        stored_json = stored_json.with_metadata(metadata);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            stored_json,
+        ]));
+        let db = connect("memory://").execute().await.unwrap();
+        let table = db
+            .create_empty_table("json_merge_metadata", schema)
+            .execute()
+            .await
+            .unwrap();
+        let input_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("payload", DataType::Utf8, true).with_metadata(
+                std::collections::HashMap::from([(
+                    lance_arrow::ARROW_EXT_NAME_KEY.into(),
+                    lance_arrow::json::ARROW_JSON_EXT_NAME.into(),
+                )]),
+            ),
+        ]));
+        let seed = RecordBatch::try_new(
+            input_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(StringArray::from(vec![r#"{"old":true}"#])),
+            ],
+        )
+        .unwrap();
+        table.add(seed).execute().await.unwrap();
+        let batch = RecordBatch::try_new(
+            input_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec![
+                    r#"{"updated":true}"#,
+                    r#"{"inserted":true}"#,
+                ])),
+            ],
+        )
+        .unwrap();
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let result = merge
+            .execute(Box::new(RecordBatchIterator::new(
+                vec![Ok(batch)],
+                input_schema,
+            )))
+            .await
+            .unwrap();
+        assert_eq!(result.num_updated_rows, 1);
+        assert_eq!(result.num_inserted_rows, 1);
+        let output = table
+            .query()
+            .select(Select::columns(&["payload"]))
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let values = output
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap()
+                    .iter()
+            })
+            .flatten()
+            .collect::<Vec<_>>();
+        assert_eq!(values.len(), 2);
+        assert!(
+            values
+                .iter()
+                .any(|v| serde_json::from_str::<serde_json::Value>(v).unwrap()["updated"] == true)
+        );
+        assert!(
+            values
+                .iter()
+                .any(|v| serde_json::from_str::<serde_json::Value>(v).unwrap()["inserted"] == true)
+        );
+    }
 
     fn merge_insert_test_batches(offset: i32, age: i32) -> Box<dyn RecordBatchReader + Send> {
         let schema = Arc::new(Schema::new(vec![
@@ -525,6 +1079,1049 @@ mod tests {
         assert_eq!(result.num_deleted_rows, 5);
         assert_eq!(table.count_rows(None).await.unwrap(), 5);
     }
+
+    #[tokio::test]
+    async fn test_merge_insert_fixed_size_list_above_u32_child_count() {
+        // Arrow's FixedSizeList take kernel uses u32 child indices. Previously,
+        // delete-by-source materialized the target payload in a full outer join,
+        // causing the final list below to overflow those indices and panic.
+        // A Null child keeps this boundary test small in memory.
+        const LIST_SIZE: i32 = 65_536;
+        const ROW_COUNT: usize = (u32::MAX as usize / LIST_SIZE as usize) + 1;
+        const BATCH_SIZE: usize = 8_192;
+
+        let item = Arc::new(Field::new("item", DataType::Null, true));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::UInt32, false),
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(item.clone(), LIST_SIZE),
+                false,
+            ),
+        ]));
+        let batch = |start: usize, len: usize| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(UInt32Array::from_iter_values(
+                        start as u32..(start + len) as u32,
+                    )),
+                    Arc::new(FixedSizeListArray::new(
+                        item.clone(),
+                        LIST_SIZE,
+                        Arc::new(NullArray::new(len * LIST_SIZE as usize)),
+                        None,
+                    )),
+                ],
+            )
+            .unwrap()
+        };
+
+        let target_batches = (0..ROW_COUNT)
+            .step_by(BATCH_SIZE)
+            .map(|start| {
+                let len = (ROW_COUNT - start).min(BATCH_SIZE);
+                Ok(batch(start, len))
+            })
+            .collect::<Vec<_>>();
+        let target_data: Box<dyn RecordBatchReader + Send> =
+            Box::new(RecordBatchIterator::new(target_batches, schema.clone()));
+        let conn = connect("memory://").execute().await.unwrap();
+        let table = conn
+            .create_table("fixed_size_list_overflow", target_data)
+            .execute()
+            .await
+            .unwrap();
+
+        let source = batch(ROW_COUNT - 1, 1);
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_by_source_delete(None);
+        let result = merge
+            .execute(Box::new(RecordBatchIterator::new([Ok(source)], schema)))
+            .await
+            .unwrap();
+
+        assert_eq!(result.num_updated_rows, 1);
+        assert_eq!(result.num_deleted_rows, (ROW_COUNT - 1) as u64);
+        assert_eq!(table.count_rows(None).await.unwrap(), 1);
+    }
+
+    fn reader(batch: RecordBatch) -> Box<dyn RecordBatchReader + Send> {
+        let schema = batch.schema();
+        Box::new(RecordBatchIterator::new(vec![Ok(batch)], schema))
+    }
+
+    /// Inserting rows through a merge is an append: the new rows' Function
+    /// outputs come from the next refresh, so a binding does not refuse it.
+    #[tokio::test]
+    async fn merge_insert_only_is_allowed_on_a_function_table() {
+        let table = crate::table::computed_columns::test_support::bound_table_from(
+            arrow_array::record_batch!(
+                ("id", Int32, [1]),
+                ("note", Utf8, ["n"]),
+                ("title", Utf8, ["a"]),
+                ("body", Utf8, ["b"]),
+                ("search_text", Utf8, ["a b"]),
+                ("search_token_count", Int64, [2])
+            )
+            .unwrap(),
+        )
+        .await;
+        let mut merge = table.merge_insert(&["id"]);
+        merge.when_not_matched_insert_all();
+        let result = merge
+            .execute(reader(
+                arrow_array::record_batch!(
+                    ("id", Int32, [2]),
+                    ("note", Utf8, ["m"]),
+                    ("title", Utf8, ["c"]),
+                    ("body", Utf8, ["d"])
+                )
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(result.num_inserted_rows, 1);
+        assert_eq!(table.count_rows(None).await.unwrap(), 2);
+    }
+
+    /// A matched row takes every non-key source column. Function inputs are
+    /// writable and become stale for the next refresh; computed outputs stay
+    /// protected, and a mixed input/output source is rejected before commit.
+    #[tokio::test]
+    async fn merge_update_allows_function_inputs_but_protects_outputs() {
+        let table = crate::table::computed_columns::test_support::bound_table_from(
+            arrow_array::record_batch!(
+                ("id", Int32, [1]),
+                ("note", Utf8, ["n"]),
+                ("title", Utf8, ["a"]),
+                ("body", Utf8, ["b"]),
+                ("search_text", Utf8, ["a b"]),
+                ("search_token_count", Int64, [2])
+            )
+            .unwrap(),
+        )
+        .await;
+        let mut merge = table.merge_insert(&["id"]);
+        merge.when_matched_update_all(None);
+        let result = merge
+            .execute(reader(
+                arrow_array::record_batch!(("id", Int32, [1]), ("note", Utf8, ["m"])).unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(result.num_updated_rows, 1);
+
+        let mut merge = table.merge_insert(&["id"]);
+        merge.when_matched_update_all(None);
+        let result = merge
+            .execute(reader(
+                arrow_array::record_batch!(("id", Int32, [1]), ("title", Utf8, ["z"])).unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(result.num_updated_rows, 1);
+        assert_eq!(
+            table
+                .count_rows(Some("title = 'z' AND search_text = 'a b'".into()))
+                .await
+                .unwrap(),
+            1
+        );
+
+        let version = table.version().await.unwrap();
+        for source in [
+            arrow_array::record_batch!(("id", Int32, [1]), ("search_text", Utf8, ["uncomputed"]))
+                .unwrap(),
+            arrow_array::record_batch!(
+                ("id", Int32, [1]),
+                ("title", Utf8, ["must not commit"]),
+                ("search_text", Utf8, ["uncomputed"])
+            )
+            .unwrap(),
+        ] {
+            let mut merge = table.merge_insert(&["id"]);
+            merge.when_matched_update_all(None);
+            let err = merge.execute(reader(source)).await.unwrap_err();
+            assert!(
+                matches!(&err, crate::Error::InvalidInput { message }
+                    if message.contains("is computed")
+                        && message.contains("cannot be written directly")),
+                "{err:?}"
+            );
+            assert_eq!(table.version().await.unwrap(), version);
+            assert_eq!(
+                table.count_rows(Some("title = 'z'".into())).await.unwrap(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_source_collect_threshold_defaults_and_propagates() {
+        assert_eq!(
+            super::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
+            64 * 1024 * 1024
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+
+        let default_conn = connect(uri).execute().await.unwrap();
+        assert_eq!(
+            default_conn.source_collect_threshold_bytes(),
+            64 * 1024 * 1024
+        );
+        let default_table = default_conn
+            .create_empty_table("default_tbl", schema.clone())
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(
+            default_table.source_collect_threshold_bytes(),
+            64 * 1024 * 1024
+        );
+        assert_eq!(
+            default_table
+                .merge_insert(&["id"])
+                .source_collect_threshold_bytes,
+            64 * 1024 * 1024
+        );
+
+        let custom_conn = connect(uri)
+            .source_collect_threshold_bytes(1024)
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(custom_conn.source_collect_threshold_bytes(), 1024);
+
+        let created = custom_conn
+            .create_empty_table("custom_tbl", schema)
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(created.source_collect_threshold_bytes(), 1024);
+        assert_eq!(
+            created.merge_insert(&["id"]).source_collect_threshold_bytes,
+            1024
+        );
+
+        let opened = custom_conn
+            .open_table("custom_tbl")
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(opened.source_collect_threshold_bytes(), 1024);
+        assert_eq!(
+            opened.merge_insert(&["id"]).source_collect_threshold_bytes,
+            1024
+        );
+
+        let branched = opened.create_branch("exp", 1).await.unwrap();
+        assert_eq!(branched.source_collect_threshold_bytes(), 1024);
+        let checked_out = opened.checkout_branch("exp", None).await.unwrap();
+        assert_eq!(checked_out.source_collect_threshold_bytes(), 1024);
+
+        let mut builder = opened.merge_insert(&["id"]);
+        builder.source_collect_threshold_bytes(256);
+        assert_eq!(builder.source_collect_threshold_bytes, 256);
+    }
+
+    #[tokio::test]
+    async fn prepare_merge_source_spill_reports_inexact_prefix_statistics_and_replays_all_batches()
+    {
+        use futures::TryStreamExt;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let b1 = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![1, 2]))])
+            .unwrap();
+        let b2 = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![3, 4, 5]))],
+        )
+        .unwrap();
+        let b3 = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![6, 7, 8, 9]))],
+        )
+        .unwrap();
+
+        let threshold = b1.get_array_memory_size();
+        let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            vec![Ok(b1), Ok(b2), Ok(b3)],
+            schema.clone(),
+        ));
+        let prepared = super::prepare_merge_source(Box::new(reader), threshold)
+            .await
+            .unwrap();
+
+        let super::PreparedMergeSource::Stream(stream) = prepared else {
+            panic!("expected PreparedMergeSource::Stream");
+        };
+
+        assert_eq!(stream.schema(), schema);
+        let batches: Vec<_> = stream.try_collect().await.unwrap();
+        let ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch["id"]
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    }
+
+    #[rstest::rstest]
+    #[case(true)]
+    #[case(false)]
+    #[tokio::test]
+    async fn spill_merge_insert_succeeds_with_native_conflict_retries_enabled_and_disabled(
+        #[case] native_conflict_retries_enabled: bool,
+    ) {
+        use futures::TryStreamExt;
+        use lance::dataset::{MergeInsertBuilder as LanceMergeInsertBuilder, WhenMatched};
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("val", DataType::Int32, false),
+        ]));
+        let initial = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int32Array::from(vec![10, 20])),
+            ],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("spill_modes", initial)
+            .execute()
+            .await
+            .unwrap();
+        let native = table.as_native().unwrap();
+        let dataset = native.dataset.get().await.unwrap();
+
+        let b1 = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![2, 3])),
+                Arc::new(Int32Array::from(vec![200, 300])),
+            ],
+        )
+        .unwrap();
+        let b2 = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![4])),
+                Arc::new(Int32Array::from(vec![400])),
+            ],
+        )
+        .unwrap();
+        let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            vec![Ok(b1), Ok(b2)],
+            schema.clone(),
+        ));
+
+        let prepared = super::prepare_merge_source(Box::new(reader), 1)
+            .await
+            .unwrap();
+        assert!(matches!(prepared, super::PreparedMergeSource::Stream(_)));
+
+        let mut builder =
+            LanceMergeInsertBuilder::try_new(dataset, vec!["id".to_string()]).unwrap();
+        builder
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(lance::dataset::WhenNotMatched::InsertAll);
+        if !native_conflict_retries_enabled {
+            builder.conflict_retries(0);
+        }
+        let job = builder.try_build().unwrap();
+
+        let (new_dataset, stats) =
+            super::execute_prepared_merge_source(job, prepared, native_conflict_retries_enabled)
+                .await
+                .unwrap();
+        assert_eq!(stats.num_updated_rows, 1);
+        assert_eq!(stats.num_inserted_rows, 2);
+        native.dataset.update(new_dataset.as_ref().clone());
+
+        let rows: Vec<_> = table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let total_rows: usize = rows.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total_rows, 4);
+    }
+
+    #[tokio::test]
+    async fn merge_insert_spill_respects_retries_zero_without_disabling_native_execution() {
+        use futures::TryStreamExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .source_collect_threshold_bytes(1)
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("val", DataType::Int32, false),
+        ]));
+        let initial = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(Int32Array::from(vec![10])),
+            ],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("spill_retries_zero", initial)
+            .execute()
+            .await
+            .unwrap();
+
+        let b1 = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int32Array::from(vec![100, 200])),
+            ],
+        )
+        .unwrap();
+        let reader: Box<dyn RecordBatchReader + Send> =
+            Box::new(RecordBatchIterator::new(vec![Ok(b1)], schema));
+
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .retries(0)
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let result = merge.execute(reader).await.unwrap();
+        assert_eq!(result.num_updated_rows, 1);
+        assert_eq!(result.num_inserted_rows, 1);
+
+        let rows: Vec<_> = table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let total_rows: usize = rows.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total_rows, 2);
+    }
+
+    #[tokio::test]
+    async fn merge_cast_provider_casts_on_every_scan_and_preserves_stats_and_schema() {
+        use datafusion::execution::context::SessionContext;
+        use datafusion_catalog::TableProvider;
+        use datafusion_common::stats::Precision;
+        use datafusion_physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+        use futures::TryStreamExt;
+
+        let table_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            lance_arrow::json::json_field("payload", true),
+        ]));
+        let source_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("payload", DataType::Utf8, true),
+        ]));
+
+        let b1 = RecordBatch::try_new(
+            source_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec![r#"{"a":1}"#, r#"{"a":2}"#])),
+            ],
+        )
+        .unwrap();
+        let b2 = RecordBatch::try_new(
+            source_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![3])),
+                Arc::new(StringArray::from(vec![r#"{"a":3}"#])),
+            ],
+        )
+        .unwrap();
+
+        let ctx = SessionContext::new();
+
+        let rescannable = Arc::new(
+            crate::table::datafusion::scannable_exec::ScannableProvider::new(Box::new(vec![
+                b1.clone(),
+                b2.clone(),
+            ])),
+        );
+        let cast_provider =
+            super::MergeCastProvider::try_new(rescannable, table_schema.clone()).unwrap();
+        assert!(lance_arrow::json::is_arrow_json_field(
+            cast_provider.schema().field_with_name("payload").unwrap()
+        ));
+        for _ in 0..2 {
+            let plan = cast_provider
+                .scan(&ctx.state(), None, &[], None)
+                .await
+                .unwrap();
+            assert_eq!(plan.schema(), cast_provider.schema());
+            let stats = StatisticsContext::new()
+                .compute(&*plan, &StatisticsArgs::new())
+                .unwrap();
+            assert_eq!(stats.num_rows, Precision::Exact(3));
+            let rows: Vec<_> = plan
+                .execute(0, ctx.task_ctx())
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let total: usize = rows.iter().map(|b| b.num_rows()).sum();
+            assert_eq!(total, 3);
+        }
+
+        let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            vec![Ok(b1.clone()), Ok(b2.clone())],
+            source_schema.clone(),
+        ));
+        let threshold = b1.get_array_memory_size().saturating_sub(1);
+        let prepared = super::prepare_merge_source(Box::new(reader), threshold)
+            .await
+            .unwrap();
+        let prepared =
+            super::wrap_prepared_source_with_cast(prepared, table_schema.clone()).unwrap();
+        let super::PreparedMergeSource::Stream(stream) = prepared else {
+            panic!("expected PreparedMergeSource::Stream");
+        };
+        assert!(lance_arrow::json::is_arrow_json_field(
+            stream.schema().field_with_name("payload").unwrap()
+        ));
+        let rows: Vec<_> = stream.try_collect().await.unwrap();
+        let total: usize = rows.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total, 3);
+
+        let empty_reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            Vec::<std::result::Result<RecordBatch, arrow_schema::ArrowError>>::new(),
+            source_schema,
+        ));
+        let empty_prepared = super::prepare_merge_source(Box::new(empty_reader), 1024)
+            .await
+            .unwrap();
+        let empty_prepared =
+            super::wrap_prepared_source_with_cast(empty_prepared, table_schema).unwrap();
+        let super::PreparedMergeSource::Provider(empty_provider) = empty_prepared else {
+            panic!("expected PreparedMergeSource::Provider");
+        };
+        let empty_plan = empty_provider
+            .scan(&ctx.state(), None, &[], None)
+            .await
+            .unwrap();
+        let empty_stats = StatisticsContext::new()
+            .compute(&*empty_plan, &StatisticsArgs::new())
+            .unwrap();
+        assert_eq!(empty_stats.num_rows, Precision::Exact(0));
+    }
+
+    #[tokio::test]
+    async fn merge_insert_json_and_blob_end_to_end_rescannable_and_spill() {
+        use futures::TryStreamExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .source_collect_threshold_bytes(1)
+            .execute()
+            .await
+            .unwrap();
+        let table_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            lance_arrow::json::json_field("payload", true),
+            crate::blob::blob("raw", true),
+        ]));
+        let table = conn
+            .create_empty_table("json_blob_merge", table_schema)
+            .execute()
+            .await
+            .unwrap();
+
+        let source_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("payload", DataType::Utf8, true),
+            Field::new("raw", DataType::LargeBinary, true),
+        ]));
+
+        let b1 = RecordBatch::try_new(
+            source_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(StringArray::from(vec![r#"{"k":1}"#])),
+                Arc::new(arrow_array::LargeBinaryArray::from(vec![Some(
+                    b"hello".as_slice(),
+                )])),
+            ],
+        )
+        .unwrap();
+
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let res = merge.execute(vec![b1]).await.unwrap();
+        assert_eq!(res.num_inserted_rows, 1);
+
+        let b2 = RecordBatch::try_new(
+            source_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec![r#"{"k":10}"#, r#"{"k":20}"#])),
+                Arc::new(arrow_array::LargeBinaryArray::from(vec![
+                    Some(b"updated".as_slice()),
+                    Some(b"world".as_slice()),
+                ])),
+            ],
+        )
+        .unwrap();
+        let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            vec![Ok(b2)],
+            source_schema.clone(),
+        ));
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let res = merge.execute(reader).await.unwrap();
+        assert_eq!(res.num_updated_rows, 1);
+        assert_eq!(res.num_inserted_rows, 1);
+
+        let empty_reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            Vec::<std::result::Result<RecordBatch, arrow_schema::ArrowError>>::new(),
+            source_schema,
+        ));
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let res = merge.execute(empty_reader).await.unwrap();
+        assert_eq!(res.num_inserted_rows, 0);
+        assert_eq!(res.num_updated_rows, 0);
+
+        let rows: Vec<_> = table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let total: usize = rows.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total, 2);
+    }
+
+    #[tokio::test]
+    async fn gate5360_delete_missing_rescannable_reordered_source() {
+        use futures::TryStreamExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let target_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("val", DataType::Int32, false),
+        ]));
+        let initial = RecordBatch::try_new(
+            target_schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int32Array::from(vec![10, 20])),
+            ],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("reordered_delete_missing", initial)
+            .execute()
+            .await
+            .unwrap();
+
+        let source_schema = Arc::new(Schema::new(vec![
+            Field::new("val", DataType::Int32, false),
+            Field::new("id", DataType::Int32, false),
+        ]));
+        let source = RecordBatch::try_new(
+            source_schema,
+            vec![
+                Arc::new(Int32Array::from(vec![10])),
+                Arc::new(Int32Array::from(vec![1])),
+            ],
+        )
+        .unwrap();
+
+        let mut merge = table.merge_insert(&["id"]);
+        merge.when_not_matched_by_source_delete(None);
+        let res = merge.execute(vec![source]).await.unwrap();
+        assert_eq!(res.num_deleted_rows, 1);
+
+        let rows: Vec<_> = table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let ids: Vec<i32> = rows
+            .iter()
+            .flat_map(|b| {
+                b["id"]
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(ids, vec![1]);
+        assert_eq!(table.count_rows(None).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn merge_insert_timeout_covers_slow_non_rescannable_source_preparation() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("val", DataType::Int32, false),
+        ]));
+        let initial = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(Int32Array::from(vec![10])),
+            ],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("slow_prep_timeout", initial)
+            .execute()
+            .await
+            .unwrap();
+        let version_before = table.version().await.unwrap();
+
+        let slow_schema = schema.clone();
+        let stream: crate::arrow::SendableRecordBatchStream =
+            Box::pin(crate::arrow::SimpleRecordBatchStream {
+                schema: slow_schema.clone(),
+                stream: futures::stream::once(async move {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    RecordBatch::try_new(
+                        slow_schema,
+                        vec![
+                            Arc::new(Int32Array::from(vec![2])),
+                            Arc::new(Int32Array::from(vec![20])),
+                        ],
+                    )
+                    .map_err(crate::Error::from)
+                }),
+            });
+
+        let start = Instant::now();
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .timeout(Duration::from_millis(80))
+            .when_not_matched_insert_all();
+        let err = merge.execute(stream).await.unwrap_err();
+        let elapsed = start.elapsed();
+
+        assert!(
+            matches!(&err, crate::Error::Runtime { message } if message == "merge insert timed out"),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "expected timeout during preparation, took {elapsed:?}"
+        );
+        assert_eq!(table.version().await.unwrap(), version_before);
+        assert_eq!(table.count_rows(None).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn merge_insert_timeout_execution_receives_only_remaining_budget_after_preparation() {
+        use futures::StreamExt;
+        use std::time::{Duration, Instant};
+
+        let budget = Duration::from_millis(180);
+        let deadline = tokio::time::Instant::now() + budget;
+        let prep_sleep = Duration::from_millis(100);
+        super::run_with_deadline(Some(deadline), async move {
+            tokio::time::sleep(prep_sleep).await;
+            Ok::<_, crate::Error>(())
+        })
+        .await
+        .unwrap();
+
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            remaining < Duration::from_millis(120),
+            "remaining budget {remaining:?} should reflect elapsed preparation time"
+        );
+
+        let exec_start = Instant::now();
+        let err = super::run_with_deadline(Some(deadline), async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            Ok::<_, crate::Error>(())
+        })
+        .await
+        .unwrap_err();
+        let exec_elapsed = exec_start.elapsed();
+        assert!(
+            matches!(&err, crate::Error::Runtime { message } if message == "merge insert timed out"),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            exec_elapsed < Duration::from_millis(130),
+            "execution should only get remaining budget (~80ms), took {exec_elapsed:?}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .source_collect_threshold_bytes(1)
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("val", DataType::Int32, false),
+        ]));
+        let initial = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(Int32Array::from(vec![10])),
+            ],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("spill_exec_timeout", initial)
+            .execute()
+            .await
+            .unwrap();
+
+        let b1 = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![2])),
+                Arc::new(Int32Array::from(vec![20])),
+            ],
+        )
+        .unwrap();
+        let slow_schema = schema.clone();
+        let stream: crate::arrow::SendableRecordBatchStream =
+            Box::pin(crate::arrow::SimpleRecordBatchStream {
+                schema,
+                stream: futures::stream::iter([Ok(b1)]).chain(futures::stream::once(async move {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    RecordBatch::try_new(
+                        slow_schema,
+                        vec![
+                            Arc::new(Int32Array::from(vec![3])),
+                            Arc::new(Int32Array::from(vec![30])),
+                        ],
+                    )
+                    .map_err(crate::Error::from)
+                })),
+            });
+
+        let start = Instant::now();
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .timeout(Duration::from_millis(100))
+            .when_not_matched_insert_all();
+        let err = merge.execute(stream).await.unwrap_err();
+        let elapsed = start.elapsed();
+
+        assert!(
+            matches!(&err, crate::Error::Runtime { message } if message == "merge insert timed out"),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "expected execution timeout from remaining budget, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_insert_completes_within_configured_timeout() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("val", DataType::Int32, false),
+        ]));
+        let initial = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(Int32Array::from(vec![10])),
+            ],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("within_timeout", initial)
+            .execute()
+            .await
+            .unwrap();
+
+        let source = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int32Array::from(vec![100, 200])),
+            ],
+        )
+        .unwrap();
+        let reader: Box<dyn RecordBatchReader + Send> =
+            Box::new(RecordBatchIterator::new(vec![Ok(source)], schema));
+
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .timeout(Duration::from_secs(5))
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let res = merge.execute(reader).await.unwrap();
+        assert_eq!(res.num_updated_rows, 1);
+        assert_eq!(res.num_inserted_rows, 1);
+        assert_eq!(table.count_rows(None).await.unwrap(), 2);
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn gate5360_spill_honors_disk_quota() {
+        struct EnvGuard {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: serialized via #[serial_test::serial]
+                unsafe {
+                    match &self.prev {
+                        Some(v) => std::env::set_var(self.key, v),
+                        None => std::env::remove_var(self.key),
+                    }
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .source_collect_threshold_bytes(1)
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("payload", DataType::LargeBinary, false),
+        ]));
+        let initial = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(arrow_array::LargeBinaryArray::from(vec![
+                    b"a".as_slice(),
+                    b"b".as_slice(),
+                ])),
+            ],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("spill_quota", initial)
+            .execute()
+            .await
+            .unwrap();
+
+        // Exceed both source_collect_threshold_bytes (1 byte) and Lance's 100 MiB
+        // in-memory replay buffer so source replay must spill to Lance's disk manager.
+        let chunk = vec![7u8; 2 * 1024 * 1024];
+        let make_reader = || -> Box<dyn RecordBatchReader + Send> {
+            let batches = (0..55).map(|i| {
+                let id = if i == 0 { 1 } else { i + 2 };
+                Ok(RecordBatch::try_new(
+                    schema.clone(),
+                    vec![
+                        Arc::new(Int32Array::from(vec![id])),
+                        Arc::new(arrow_array::LargeBinaryArray::from(vec![chunk.as_slice()])),
+                    ],
+                )
+                .unwrap())
+            });
+            Box::new(RecordBatchIterator::new(
+                batches.collect::<Vec<_>>(),
+                schema.clone(),
+            ))
+        };
+
+        let prev = std::env::var_os("LANCE_MAX_TEMP_DIRECTORY_SIZE");
+        unsafe {
+            std::env::set_var("LANCE_MAX_TEMP_DIRECTORY_SIZE", "1");
+        }
+        let guard = EnvGuard {
+            key: "LANCE_MAX_TEMP_DIRECTORY_SIZE",
+            prev,
+        };
+
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let err = merge.execute(make_reader()).await.unwrap_err();
+        let err_msg = err.to_string().to_lowercase();
+        assert!(
+            err_msg.contains("limit")
+                || err_msg.contains("spill")
+                || err_msg.contains("temp")
+                || err_msg.contains("disk"),
+            "expected spill-limit error, got: {err}"
+        );
+        drop(guard);
+
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let res = merge.execute(make_reader()).await.unwrap();
+        assert_eq!(res.num_updated_rows, 1);
+        assert_eq!(res.num_inserted_rows, 54);
+        assert_eq!(table.count_rows(None).await.unwrap(), 56);
+    }
 }
 
 #[cfg(test)]
@@ -539,7 +2136,8 @@ mod lsm_tests {
 
     use crate::connect;
     use crate::error::Error;
-    use crate::table::{LsmWriteSpec, Table};
+    use crate::query::ExecutableQuery;
+    use crate::table::{RTEWriteSpec, Table};
 
     /// A reader of `[id: Int64, value: Int64]` rows; `value` is `0..n`.
     fn id_value_reader(ids: Vec<i64>) -> Box<dyn RecordBatchReader + Send> {
@@ -623,7 +2221,7 @@ mod lsm_tests {
         let table = id_value_table(&dir).await;
         // num_buckets = 1: every row routes to the single bucket.
         table
-            .set_lsm_write_spec(LsmWriteSpec::bucket("id", 1))
+            .enable_rte(RTEWriteSpec::bucket("id", 1))
             .await
             .unwrap();
 
@@ -637,7 +2235,7 @@ mod lsm_tests {
             .await
             .unwrap();
 
-        // LSM path: rows go to the MemWAL, the breakdown is unknown until
+        // LSM path: rows go to the RTE, the breakdown is unknown until
         // compaction, so only `num_rows` is populated.
         assert_eq!(result.num_rows, 3);
         assert_eq!(result.version, 0);
@@ -649,10 +2247,7 @@ mod lsm_tests {
     async fn lsm_merge_insert_unsharded() {
         let dir = tempdir().unwrap();
         let table = id_value_table(&dir).await;
-        table
-            .set_lsm_write_spec(LsmWriteSpec::unsharded())
-            .await
-            .unwrap();
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
 
         let mut builder = table.merge_insert(&["id"]);
         builder
@@ -663,6 +2258,141 @@ mod lsm_tests {
             .await
             .unwrap();
         assert_eq!(result.num_rows, 4);
+    }
+
+    #[tokio::test]
+    async fn lsm_merge_insert_validates_nested_json_before_writing() {
+        use arrow_array::{Array, ArrayRef, LargeBinaryArray, ListArray, NullArray, StructArray};
+        use arrow_buffer::OffsetBuffer;
+        use arrow_schema::FieldRef;
+        use lance_arrow::json::{JsonArray, json_field};
+
+        fn docs_batch(ids: Vec<i64>, fields: Vec<(FieldRef, ArrayRef)>) -> RecordBatch {
+            let docs = StructArray::from(fields);
+            let docs_item = Arc::new(Field::new_list_field(docs.data_type().clone(), true));
+            let offsets = OffsetBuffer::from_lengths(std::iter::repeat_n(1, ids.len()));
+            let docs = ListArray::new(docs_item, offsets, Arc::new(docs), None);
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("docs", docs.data_type().clone(), true),
+            ]));
+            RecordBatch::try_new(
+                schema,
+                vec![Arc::new(Int64Array::from(ids)), Arc::new(docs)],
+            )
+            .unwrap()
+        }
+
+        let jsonb = |values: &[Option<&str>]| -> ArrayRef {
+            Arc::new(
+                JsonArray::try_from_iter(values.iter().copied())
+                    .unwrap()
+                    .into_inner(),
+            )
+        };
+        let a = Arc::new(json_field("a", true));
+        let b = Arc::new(json_field("b", true));
+        let seed = docs_batch(
+            vec![1],
+            vec![
+                (a, jsonb(&[Some(r#"{"k":0}"#)])),
+                (b.clone(), jsonb(&[Some(r#"{"k":0}"#)])),
+            ],
+        );
+        let dir = tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let db = connect(uri).execute().await.unwrap();
+        let table = db.create_table("t", seed).execute().await.unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+
+        let a = Arc::new(Field::new("a", DataType::Utf8, true));
+        let source = docs_batch(
+            vec![1, 2],
+            vec![
+                (
+                    a.clone(),
+                    Arc::new(StringArray::from(vec![r#"{"k":9}"#, r#"{"k":10}"#])),
+                ),
+                (
+                    Arc::new(Field::new("b", DataType::LargeBinary, true)),
+                    Arc::new(LargeBinaryArray::from(vec![
+                        br#"{"k":9}"#.as_slice(),
+                        br#"{"k":10}"#.as_slice(),
+                    ])),
+                ),
+            ],
+        );
+        let reader = |batch: RecordBatch| -> Box<dyn RecordBatchReader + Send> {
+            let schema = batch.schema();
+            Box::new(RecordBatchIterator::new([Ok(batch)], schema))
+        };
+        let upsert = |table: &Table| {
+            let mut merge = table.merge_insert(&["id"]);
+            merge
+                .when_matched_update_all(None)
+                .when_not_matched_insert_all();
+            merge
+        };
+        let error = upsert(&table)
+            .execute(reader(source))
+            .await
+            .expect_err("an unmarked binary JSON leaf must be refused");
+        assert!(
+            matches!(&error, Error::InvalidInput { message } if message.contains("field 'b' requires JSON text")),
+            "{error}"
+        );
+
+        table.close_rte_writers().await.unwrap();
+        let reopened = connect(uri)
+            .execute()
+            .await
+            .unwrap()
+            .open_table("t")
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(
+            collect_ids(reopened.query().execute().await.unwrap()).await,
+            vec![1]
+        );
+        let original = reopened.query()
+            .only_if("json_extract(get_field(docs[1], 'a'), '$.k') = '0' AND json_extract(get_field(docs[1], 'b'), '$.k') = '0'")
+            .execute().await.unwrap();
+        assert_eq!(collect_ids(original).await, vec![1]);
+
+        let valid = docs_batch(
+            vec![1],
+            vec![
+                (a.clone(), Arc::new(StringArray::from(vec![r#"{"k":9}"#]))),
+                (b, jsonb(&[Some(r#"{"k":8}"#)])),
+            ],
+        );
+        let null = docs_batch(
+            vec![2],
+            vec![
+                (a, Arc::new(StringArray::from(vec![r#"{"k":10}"#]))),
+                (
+                    Arc::new(Field::new("b", DataType::Null, true)),
+                    Arc::new(NullArray::new(1)),
+                ),
+            ],
+        );
+        for batch in [valid, null] {
+            let result = upsert(&reopened).execute(reader(batch)).await.unwrap();
+            assert_eq!(result.num_rows, 1);
+            assert_eq!(result.version, 0);
+        }
+        reopened.close_rte_writers().await.unwrap();
+        let reopened = db.open_table("t").execute().await.unwrap();
+        let mixed = reopened.query()
+            .only_if("json_extract(get_field(docs[1], 'a'), '$.k') = '9' AND json_extract(get_field(docs[1], 'b'), '$.k') = '8'")
+            .execute().await.unwrap();
+        assert_eq!(collect_ids(mixed).await, vec![1]);
+        let with_null = reopened.query()
+            .only_if("get_field(docs[1], 'b') IS NULL AND json_extract(get_field(docs[1], 'a'), '$.k') = '10'")
+            .execute().await.unwrap();
+        assert_eq!(collect_ids(with_null).await, vec![2]);
     }
 
     #[tokio::test]
@@ -679,7 +2409,7 @@ mod lsm_tests {
             .unwrap();
         table.set_unenforced_primary_key(["id"]).await.unwrap();
         table
-            .set_lsm_write_spec(LsmWriteSpec::identity("region"))
+            .enable_rte(RTEWriteSpec::identity("region"))
             .await
             .unwrap();
 
@@ -696,18 +2426,18 @@ mod lsm_tests {
     }
 
     #[tokio::test]
-    async fn lsm_merge_insert_use_lsm_false_falls_back() {
+    async fn lsm_merge_insert_use_rte_false_falls_back() {
         let dir = tempdir().unwrap();
         let table = id_value_table(&dir).await;
         table
-            .set_lsm_write_spec(LsmWriteSpec::bucket("id", 1))
+            .enable_rte(RTEWriteSpec::bucket("id", 1))
             .await
             .unwrap();
 
-        // use_lsm(false) opts out: the standard path runs and commits even though
+        // use_rte(false) opts out: the standard path runs and commits even though
         // a spec is installed.
         let mut builder = table.merge_insert(&["id"]);
-        builder.when_not_matched_insert_all().use_lsm(false);
+        builder.when_not_matched_insert_all().use_rte(false);
         let result = builder
             .execute(id_value_reader(vec![3, 4, 5]))
             .await
@@ -718,17 +2448,17 @@ mod lsm_tests {
     }
 
     #[tokio::test]
-    async fn lsm_merge_insert_use_lsm_true_without_spec_errors() {
+    async fn lsm_merge_insert_use_rte_true_without_spec_errors() {
         let dir = tempdir().unwrap();
         let table = id_value_table(&dir).await;
 
-        // use_lsm(true) demands MemWAL routing; without a write spec it errors
+        // use_rte(true) demands RTE routing; without a write spec it errors
         // rather than silently falling back to the standard path.
         let mut builder = table.merge_insert(&["id"]);
         builder
             .when_matched_update_all(None)
             .when_not_matched_insert_all()
-            .use_lsm(true);
+            .use_rte(true);
         let err = builder
             .execute(id_value_reader(vec![3, 4, 5]))
             .await
@@ -741,7 +2471,7 @@ mod lsm_tests {
         let dir = tempdir().unwrap();
         let table = id_value_table(&dir).await;
         table
-            .set_lsm_write_spec(LsmWriteSpec::bucket("id", 1))
+            .enable_rte(RTEWriteSpec::bucket("id", 1))
             .await
             .unwrap();
 
@@ -758,7 +2488,7 @@ mod lsm_tests {
         let dir = tempdir().unwrap();
         let table = id_value_table(&dir).await;
         table
-            .set_lsm_write_spec(LsmWriteSpec::bucket("id", 1))
+            .enable_rte(RTEWriteSpec::bucket("id", 1))
             .await
             .unwrap();
 
@@ -774,7 +2504,7 @@ mod lsm_tests {
         let dir = tempdir().unwrap();
         let table = id_value_table(&dir).await;
         table
-            .set_lsm_write_spec(LsmWriteSpec::bucket("id", 1))
+            .enable_rte(RTEWriteSpec::bucket("id", 1))
             .await
             .unwrap();
 
@@ -784,7 +2514,7 @@ mod lsm_tests {
             .when_not_matched_insert_all();
         builder.execute(id_value_reader(vec![7, 8])).await.unwrap();
 
-        table.close_lsm_writers().await.unwrap();
+        table.close_rte_writers().await.unwrap();
 
         // The writer reopens lazily on the next merge_insert.
         let mut builder = table.merge_insert(&[]);
@@ -809,7 +2539,7 @@ mod lsm_tests {
             .unwrap();
         table.set_unenforced_primary_key(["id"]).await.unwrap();
         table
-            .set_lsm_write_spec(LsmWriteSpec::identity("region"))
+            .enable_rte(RTEWriteSpec::identity("region"))
             .await
             .unwrap();
 
@@ -846,10 +2576,10 @@ mod lsm_tests {
     #[tokio::test]
     async fn lsm_merge_insert_no_spec_uses_standard_path() {
         let dir = tempdir().unwrap();
-        // id_value_table sets a primary key but no LSM write spec.
+        // id_value_table sets a primary key but no RTE write spec.
         let table = id_value_table(&dir).await;
 
-        // Without a spec, a default merge_insert (use_lsm unset) simply uses
+        // Without a spec, a default merge_insert (use_rte unset) simply uses
         // the standard path and commits — no opt-out required, no error.
         let mut builder = table.merge_insert(&["id"]);
         builder
@@ -877,7 +2607,7 @@ mod lsm_tests {
             .unwrap();
         table.set_unenforced_primary_key(["id"]).await.unwrap();
         table
-            .set_lsm_write_spec(LsmWriteSpec::identity("region"))
+            .enable_rte(RTEWriteSpec::identity("region"))
             .await
             .unwrap();
 
@@ -903,7 +2633,7 @@ mod lsm_tests {
         assert!(matches!(err, Error::InvalidInput { .. }), "got {err:?}");
 
         // After closing the writer, a different shard can be written.
-        table.close_lsm_writers().await.unwrap();
+        table.close_rte_writers().await.unwrap();
         let mut builder = table.merge_insert(&[]);
         builder
             .when_matched_update_all(None)
@@ -915,11 +2645,11 @@ mod lsm_tests {
     }
 
     // ---------------------------------------------------------------------
-    // LSM read path
+    // RTE read path
     // ---------------------------------------------------------------------
 
     use crate::arrow::SendableRecordBatchStream;
-    use crate::query::{ExecutableQuery, QueryBase};
+    use crate::query::QueryBase;
     use arrow::array::AsArray;
     use arrow::datatypes::Int64Type;
     use futures::TryStreamExt;
@@ -945,6 +2675,21 @@ mod lsm_tests {
         rows
     }
 
+    async fn collect_ids(stream: SendableRecordBatchStream) -> Vec<i64> {
+        let batches: Vec<_> = stream.try_collect().await.unwrap();
+        batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column_by_name("id")
+                    .unwrap()
+                    .as_primitive::<Int64Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect()
+    }
+
     /// Upsert `ids` (value = 0..n) through the LSM `merge_insert` path.
     async fn lsm_upsert(table: &Table, ids: Vec<i64>) {
         let mut builder = table.merge_insert(&[]);
@@ -958,10 +2703,7 @@ mod lsm_tests {
     async fn lsm_read_sees_active_memtable() {
         let dir = tempdir().unwrap();
         let table = id_value_table(&dir).await; // base: ids 1,2,3 (value 0,1,2)
-        table
-            .set_lsm_write_spec(LsmWriteSpec::unsharded())
-            .await
-            .unwrap();
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
 
         // Insert ids 4,5 into the active memtable (not committed to base).
         lsm_upsert(&table, vec![4, 5]).await;
@@ -974,8 +2716,8 @@ mod lsm_tests {
             vec![1, 2, 3, 4, 5]
         );
 
-        // use_lsm(false) bypasses the MemWAL and reads the base table only.
-        let base_only = table.query().use_lsm(false).execute().await.unwrap();
+        // use_rte(false) bypasses the RTE and reads the base table only.
+        let base_only = table.query().use_rte(false).execute().await.unwrap();
         let rows = collect_id_value(base_only).await;
         assert_eq!(
             rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
@@ -983,14 +2725,201 @@ mod lsm_tests {
         );
     }
 
+    /// Another process re-initializing the MemWAL retires this process's
+    /// cached writer: its rows are not read, and the next write opens a
+    /// writer for the new MemWAL.
+    ///
+    /// `disable_rte` refuses while the writer holds rows, so the MemWAL index
+    /// is dropped through Lance directly, standing in for a write that lands
+    /// after that check. The writer's rows are lost to the base table either
+    /// way; what this pins is that they are not served from a directory the
+    /// index no longer names.
+    #[tokio::test]
+    async fn lsm_writer_of_a_retired_mem_wal_is_replaced() {
+        use lance::index::DatasetIndexExt;
+
+        let dir = tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let conn = connect(uri)
+            .read_consistency_interval(std::time::Duration::ZERO)
+            .execute()
+            .await
+            .unwrap();
+        let table = conn
+            .create_table("t", id_value_reader(vec![1, 2, 3]))
+            .execute()
+            .await
+            .unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+        lsm_upsert(&table, vec![4, 5]).await;
+        let retired_dir_id = mem_wal_dir_id(&table).await;
+
+        let mut dataset = lance::Dataset::open(&table.uri().await.unwrap())
+            .await
+            .unwrap();
+        dataset
+            .drop_index(lance_index::mem_wal::MEM_WAL_INDEX_NAME)
+            .await
+            .unwrap();
+        let other = connect(uri)
+            .execute()
+            .await
+            .unwrap()
+            .open_table("t")
+            .execute()
+            .await
+            .unwrap();
+        other.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+        let dir_id = mem_wal_dir_id(&table).await;
+        assert_ne!(dir_id, retired_dir_id);
+
+        let ids = || async {
+            let rows = collect_id_value(table.query().execute().await.unwrap()).await;
+            rows.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
+        };
+        assert_eq!(ids().await, vec![1, 2, 3]);
+
+        lsm_upsert(&table, vec![6]).await;
+        assert_eq!(ids().await, vec![1, 2, 3, 6]);
+        let native = table.as_native().unwrap();
+        assert!(
+            native
+                .dataset
+                .shard_writer()
+                .read_snapshot(&dir_id)
+                .await
+                .unwrap()
+                .is_some(),
+            "the write opened a writer for the new MemWAL"
+        );
+    }
+
+    /// `disable_rte` refuses while the MemWAL holds rows the base table does
+    /// not, since a MemWAL installed later would not read them.
+    #[tokio::test]
+    async fn lsm_disable_is_refused_while_rows_are_unmerged() {
+        let dir = tempdir().unwrap();
+        let table = id_value_table(&dir).await;
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+        lsm_upsert(&table, vec![4, 5]).await;
+
+        let err = table.disable_rte().await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("not been merged into the base table"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            table.get_rte_spec().await.unwrap(),
+            Some(RTEWriteSpec::unsharded())
+        );
+        let rows = collect_id_value(table.query().execute().await.unwrap()).await;
+        assert_eq!(
+            rows.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5]
+        );
+    }
+
+    /// Rows another process's writer has acknowledged but not flushed are in
+    /// its WAL only, and still refuse `disable_rte`.
+    #[tokio::test]
+    async fn lsm_disable_is_refused_while_another_writer_holds_rows() {
+        let dir = tempdir().unwrap();
+        let table = id_value_table(&dir).await;
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+        lsm_upsert(&table, vec![4, 5]).await;
+
+        let other = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap()
+            .open_table("t")
+            .execute()
+            .await
+            .unwrap();
+        let err = other.disable_rte().await.unwrap_err();
+        assert!(
+            err.to_string().contains("0 SSTable(s) not merged")
+                && !err.to_string().contains(" 0 WAL entry(ies) not flushed"),
+            "unexpected error: {err}"
+        );
+        let rows = collect_id_value(table.query().execute().await.unwrap()).await;
+        assert_eq!(
+            rows.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5]
+        );
+    }
+
+    #[tokio::test]
+    async fn base_table_adapter_use_rte_false_scans_the_base_only() {
+        use crate::table::datafusion::BaseTableAdapter;
+        use datafusion::prelude::SessionContext;
+
+        let dir = tempdir().unwrap();
+        let table = id_value_table(&dir).await; // base: ids 1,2,3
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+        // Ids 4,5 land in the active memtable, not the base table.
+        lsm_upsert(&table, vec![4, 5]).await;
+
+        let adapter = BaseTableAdapter::try_new(table.base_table().clone())
+            .await
+            .unwrap()
+            .with_use_rte(Some(false));
+        let ctx = SessionContext::new();
+        ctx.register_table("base_only", Arc::new(adapter)).unwrap();
+        let batches = ctx
+            .sql("SELECT id FROM base_only")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let mut ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec![1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn query_snapshot_preserves_lsm_read_semantics() {
+        let dir = tempdir().unwrap();
+        let table = id_value_table(&dir).await;
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+        lsm_upsert(&table, vec![4, 5]).await;
+
+        let snapshot = table.query_snapshot().await.unwrap();
+        let rows = collect_id_value(snapshot.query().execute().await.unwrap()).await;
+        assert_eq!(
+            rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5]
+        );
+    }
+
+    #[tokio::test]
+    async fn query_snapshot_preserves_time_travel_lsm_guard() {
+        let dir = tempdir().unwrap();
+        let table = id_value_table(&dir).await;
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+        lsm_upsert(&table, vec![4]).await;
+
+        let version = table.version().await.unwrap();
+        table.checkout(version).await.unwrap();
+        let direct_error = table.query().execute().await.err().unwrap();
+        assert!(matches!(direct_error, Error::NotSupported { .. }));
+
+        let snapshot = table.query_snapshot().await.unwrap();
+        let snapshot_error = snapshot.query().execute().await.err().unwrap();
+        assert!(matches!(snapshot_error, Error::NotSupported { .. }));
+    }
+
     #[tokio::test]
     async fn lsm_read_dedup_newest_wins() {
         let dir = tempdir().unwrap();
         let table = id_value_table(&dir).await; // base: id 2 -> value 1
-        table
-            .set_lsm_write_spec(LsmWriteSpec::unsharded())
-            .await
-            .unwrap();
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
 
         // Upsert ids 2,3,4 with values 0,1,2. id 2 and 3 shadow the base rows.
         lsm_upsert(&table, vec![2, 3, 4]).await;
@@ -1005,10 +2934,7 @@ mod lsm_tests {
     async fn lsm_read_point_lookup_filter() {
         let dir = tempdir().unwrap();
         let table = id_value_table(&dir).await;
-        table
-            .set_lsm_write_spec(LsmWriteSpec::unsharded())
-            .await
-            .unwrap();
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
         lsm_upsert(&table, vec![2, 3, 4]).await; // id 2 -> value 0 (shadows base)
 
         let lsm = table.query().only_if("id = 2").execute().await.unwrap();
@@ -1021,14 +2947,14 @@ mod lsm_tests {
         let dir = tempdir().unwrap();
         let table = id_value_table(&dir).await;
         table
-            .set_lsm_write_spec(LsmWriteSpec::bucket("id", 8))
+            .enable_rte(RTEWriteSpec::bucket("id", 8))
             .await
             .unwrap();
 
-        // Two single-row upserts that route to (likely) different buckets; each
+        // Two single-row upserts that route to (likely) different shards; each
         // closes the writer so the next opens a fresh shard.
         lsm_upsert(&table, vec![10]).await;
-        table.close_lsm_writers().await.unwrap();
+        table.close_rte_writers().await.unwrap();
         lsm_upsert(&table, vec![11]).await;
 
         let lsm = table.query().execute().await.unwrap();
@@ -1042,15 +2968,12 @@ mod lsm_tests {
     async fn lsm_read_after_close_sees_flushed() {
         let dir = tempdir().unwrap();
         let table = id_value_table(&dir).await;
-        table
-            .set_lsm_write_spec(LsmWriteSpec::unsharded())
-            .await
-            .unwrap();
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
         lsm_upsert(&table, vec![4, 5]).await;
         // close flushes the active memtable to an on-disk generation and drops
         // the cached writer; the read must still see those rows via the shard
         // manifest snapshot.
-        table.close_lsm_writers().await.unwrap();
+        table.close_rte_writers().await.unwrap();
 
         let lsm = table.query().execute().await.unwrap();
         let ids: Vec<i64> = collect_id_value(lsm)
@@ -1064,11 +2987,11 @@ mod lsm_tests {
     #[tokio::test]
     async fn lsm_read_without_spec_reads_base() {
         let dir = tempdir().unwrap();
-        let table = id_value_table(&dir).await; // no LSM write spec
+        let table = id_value_table(&dir).await; // no RTE write spec
 
         // With no spec installed there is nothing to route: the default read and
-        // an explicit use_lsm(false) both read the base table without error.
-        for query in [table.query(), table.query().use_lsm(false)] {
+        // an explicit use_rte(false) both read the base table without error.
+        for query in [table.query(), table.query().use_rte(false)] {
             let rows = collect_id_value(query.execute().await.unwrap()).await;
             assert_eq!(
                 rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
@@ -1078,16 +3001,13 @@ mod lsm_tests {
     }
 
     #[tokio::test]
-    async fn lsm_read_unsupported_shape_errors_without_use_lsm_false() {
+    async fn lsm_read_unsupported_shape_errors_without_use_rte_false() {
         let dir = tempdir().unwrap();
         let table = id_value_table(&dir).await;
-        table
-            .set_lsm_write_spec(LsmWriteSpec::unsharded())
-            .await
-            .unwrap();
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
         lsm_upsert(&table, vec![4]).await;
 
-        // `with_row_id` is a shape the LSM scanner cannot honor. On a MemWAL
+        // `with_row_id` is a shape the LSM scanner cannot honor. On an RTE
         // table the default (auto-routed) read hard-errors rather than silently
         // reading a stale base-only result that would exclude un-compacted row 4.
         let err = table
@@ -1096,15 +3016,15 @@ mod lsm_tests {
             .execute()
             .await
             .err()
-            .expect("unsupported shape on a MemWAL table must error");
+            .expect("unsupported shape on an RTE table must error");
         assert!(matches!(err, Error::NotSupported { .. }), "got {err:?}");
 
-        // use_lsm(false) is the escape hatch: it reads the base table only.
+        // use_rte(false) is the escape hatch: it reads the base table only.
         let rows = collect_id_value(
             table
                 .query()
                 .with_row_id()
-                .use_lsm(false)
+                .use_rte(false)
                 .execute()
                 .await
                 .unwrap(),
@@ -1114,6 +3034,30 @@ mod lsm_tests {
             rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
             vec![1, 2, 3]
         );
+    }
+
+    /// A table with `id`/`text` and a primary key, ready for an RTE write spec.
+    async fn lsm_text_table(dir: &tempfile::TempDir) -> crate::Table {
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let table = conn
+            .create_table("t", id_text_reader(vec![(1, "alpha")]))
+            .execute()
+            .await
+            .unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table
+    }
+
+    /// Upsert `rows` through the RTE write path.
+    async fn upsert_text(table: &crate::Table, rows: Vec<(i64, &str)>) {
+        let mut builder = table.merge_insert(&[]);
+        builder
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        builder.execute(id_text_reader(rows)).await.unwrap();
     }
 
     /// A reader of `[id: Int64, text: Utf8]` rows.
@@ -1133,6 +3077,156 @@ mod lsm_tests {
         )
         .unwrap();
         Box::new(RecordBatchIterator::new(vec![Ok(batch)], schema))
+    }
+
+    /// Under the default set, an index created while a writer is open reaches
+    /// that writer.
+    ///
+    /// The default maintains every index the table has, so creating one changes
+    /// what the table maintains without anyone touching the spec. A writer left
+    /// on its old configs would keep building MemTables the new index does not
+    /// cover.
+    #[tokio::test]
+    async fn lsm_default_set_picks_up_an_index_created_while_writing() {
+        use crate::index::Index;
+        use lance_index::scalar::FullTextSearchQuery;
+
+        let dir = tempdir().unwrap();
+        let table = lsm_text_table(&dir).await;
+        // The default set, on a table with no FTS index yet.
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+
+        // Opens the writer, whose MemTable carries no FTS index.
+        upsert_text(&table, vec![(99, "zebra")]).await;
+
+        // Created with the writer still open and never reopened.
+        table
+            .create_index(&["text"], Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        upsert_text(&table, vec![(100, "zebra stripes")]).await;
+
+        let query = FullTextSearchQuery::new("stripes".to_string())
+            .with_column("text".to_string())
+            .unwrap();
+        let batches = table
+            .query()
+            .full_text_search(query)
+            .execute()
+            .await
+            .expect("the created index reached the open writer")
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let found: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(found, 1, "the row written after create_index must be found");
+    }
+
+    /// A spec is replaced by unsetting it and setting the new one.
+    ///
+    /// The writer the next write opens builds its MemTables from the new set.
+    /// Unsetting is refused while the MemWAL holds unmerged rows (see
+    /// `lsm_disable_is_refused_while_rows_are_unmerged`), so nothing is
+    /// written before the replacement.
+    #[tokio::test]
+    async fn lsm_spec_is_replaced_by_unsetting_it_first() {
+        use crate::index::Index;
+        use lance_index::scalar::FullTextSearchQuery;
+
+        let dir = tempdir().unwrap();
+        let table = lsm_text_table(&dir).await;
+        table
+            .create_index(&["text"], Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+        let fts_index = table.list_indices().await.unwrap()[0].name.clone();
+
+        // Installed maintaining nothing.
+        table
+            .enable_rte(RTEWriteSpec::unsharded().with_maintained_indexes(Vec::new()))
+            .await
+            .unwrap();
+
+        // Setting over an installed spec is refused; unset, then set.
+        let err = table
+            .enable_rte(RTEWriteSpec::unsharded().with_maintained_indexes(vec![fts_index.clone()]))
+            .await
+            .expect_err("an installed spec cannot be set over");
+        assert!(
+            err.to_string().contains("already set"),
+            "unexpected error: {err}"
+        );
+        table.disable_rte().await.unwrap();
+        table
+            .enable_rte(RTEWriteSpec::unsharded().with_maintained_indexes(vec![fts_index]))
+            .await
+            .unwrap();
+
+        // A row written after the replacement is answered by the index the new
+        // writer maintains.
+        upsert_text(&table, vec![(100, "zebra stripes")]).await;
+
+        let query = FullTextSearchQuery::new("stripes".to_string())
+            .with_column("text".to_string())
+            .unwrap();
+        let batches = table
+            .query()
+            .full_text_search(query)
+            .execute()
+            .await
+            .expect("the replaced spec maintains the index")
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let found: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(
+            found, 1,
+            "the row written after the replacement must be found"
+        );
+    }
+
+    /// A row written before the index exists is searchable once it does.
+    ///
+    /// The MemTable holding it was built without the index. Creating the index
+    /// replaces the writer's configs, which freezes that MemTable and waits for
+    /// its flush, so no resident MemTable is left that cannot answer the read.
+    #[tokio::test]
+    async fn lsm_a_row_written_before_the_index_is_searchable_after_it() {
+        use crate::index::Index;
+        use lance_index::scalar::FullTextSearchQuery;
+
+        let dir = tempdir().unwrap();
+        let table = lsm_text_table(&dir).await;
+        // No index yet, and the default set: maintain whatever the table has.
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+
+        // Opens the writer, whose MemTable therefore carries no FTS index.
+        upsert_text(&table, vec![(99, "zebra")]).await;
+
+        // Built afterwards: the spec now resolves to it, the MemTable does not.
+        table
+            .create_index(&["text"], Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let query = FullTextSearchQuery::new("zebra".to_string())
+            .with_column("text".to_string())
+            .unwrap();
+        let batches = table
+            .query()
+            .full_text_search(query)
+            .execute()
+            .await
+            .expect("no resident MemTable is left that cannot answer")
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let found: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(found, 1, "the row written before the index must be found");
     }
 
     #[tokio::test]
@@ -1161,7 +3255,7 @@ mod lsm_tests {
             .unwrap();
         let fts_index = table.list_indices().await.unwrap()[0].name.clone();
         table
-            .set_lsm_write_spec(LsmWriteSpec::unsharded().with_maintained_indexes(vec![fts_index]))
+            .enable_rte(RTEWriteSpec::unsharded().with_maintained_indexes(vec![fts_index]))
             .await
             .unwrap();
 
@@ -1195,12 +3289,16 @@ mod lsm_tests {
         assert_eq!(rows, 1, "LSM FTS must still see base rows");
     }
 
-    #[tokio::test]
-    async fn lsm_read_vector_search() {
+    /// A table whose vector index the LSM maintains: base rows filled with
+    /// their id, and one memtable row filled with 1000, nearest to `[1000; 8]`.
+    /// `registry` replaces the table's memtable kinds.
+    async fn lsm_vector_table(
+        dir: &std::path::Path,
+        registry: Option<lance::dataset::mem_wal::MemIndexRegistry>,
+    ) -> Table {
         use crate::index::Index;
         use crate::index::vector::IvfPqIndexBuilder;
         use arrow::array::{FixedSizeListBuilder, Float32Builder};
-        use arrow::datatypes::Int64Type;
 
         const DIM: i32 = 8;
         const N: i64 = 256;
@@ -1229,12 +3327,7 @@ mod lsm_tests {
             .unwrap()
         };
 
-        let dir = tempdir().unwrap();
-        let conn = connect(dir.path().to_str().unwrap())
-            .execute()
-            .await
-            .unwrap();
-        // Base rows fill each vector with its own id (0..256); all far from 1000.
+        let conn = connect(dir.to_str().unwrap()).execute().await.unwrap();
         let base = make_batch((0..N).map(|i| (i, i as f32)).collect());
         let base_reader: Box<dyn RecordBatchReader + Send> =
             Box::new(RecordBatchIterator::new(vec![Ok(base)], schema.clone()));
@@ -1245,20 +3338,22 @@ mod lsm_tests {
                 &["vec"],
                 Index::IvfPq(
                     IvfPqIndexBuilder::default()
-                        .num_partitions(1)
+                        .num_partitions(8)
                         .num_sub_vectors(2),
                 ),
             )
             .execute()
             .await
             .unwrap();
+        if let Some(registry) = registry {
+            table.as_native().unwrap().set_mem_index_registry(registry);
+        }
         let vec_index = table.list_indices().await.unwrap()[0].name.clone();
         table
-            .set_lsm_write_spec(LsmWriteSpec::unsharded().with_maintained_indexes(vec![vec_index]))
+            .enable_rte(RTEWriteSpec::unsharded().with_maintained_indexes(vec![vec_index]))
             .await
             .unwrap();
 
-        // Insert a vector (filled with 1000) that is nearest to the query.
         let mut builder = table.merge_insert(&[]);
         builder
             .when_matched_update_all(None)
@@ -1268,32 +3363,828 @@ mod lsm_tests {
             schema.clone(),
         ));
         builder.execute(insert_reader).await.unwrap();
+        table
+    }
 
-        // KNN near [1000; DIM]: the default (auto-routed) read surfaces the
-        // memtable row.
-        let stream = table
+    /// The ids of the nearest row to `[1000; 8]` through the default read.
+    async fn nearest_ids(table: &Table) -> Vec<i64> {
+        let query = table.query().nearest_to(&[1000.0_f32; 8]).unwrap().limit(1);
+        collect_ids(query.execute().await.unwrap()).await
+    }
+
+    #[tokio::test]
+    async fn lsm_read_vector_search() {
+        let dir = tempdir().unwrap();
+        let table = lsm_vector_table(dir.path(), None).await;
+        assert_eq!(
+            nearest_ids(&table).await,
+            vec![9999],
+            "LSM vector search must rank the memtable row first"
+        );
+
+        let base_query = table
+            .query()
+            .nearest_to(&[0.0_f32; 8])
+            .unwrap()
+            .only_if("id = 255")
+            .limit(1);
+        for query in [
+            base_query.clone(),
+            base_query.clone().nprobes(8).unwrap(),
+            base_query.clone().minimum_nprobes(8).unwrap(),
+            base_query.clone().maximum_nprobes(Some(8)).unwrap(),
+            base_query
+                .nprobes(1)
+                .unwrap()
+                .maximum_nprobes(None)
+                .unwrap(),
+        ] {
+            let ids = collect_ids(query.execute().await.unwrap()).await;
+            assert_eq!(ids, vec![255]);
+        }
+    }
+
+    /// The built-in vector plugin, except that its index answers no search.
+    #[derive(Debug)]
+    struct AnswersNothing;
+
+    #[derive(Debug)]
+    struct AnswersNothingIndex(Arc<dyn lance::dataset::mem_wal::index::MemIndex>);
+
+    fn vector_plugin() -> Arc<dyn lance::dataset::mem_wal::index::MemIndexPlugin> {
+        Arc::new(lance::dataset::mem_wal::index::HnswMemIndexPlugin)
+    }
+
+    #[async_trait::async_trait]
+    impl lance::dataset::mem_wal::index::MemIndexPlugin for AnswersNothing {
+        fn name(&self) -> &str {
+            "AnswersNothing"
+        }
+        fn details_message(&self) -> &str {
+            "VectorIndexDetails"
+        }
+        fn flush_index_type(&self) -> lance_index::IndexType {
+            vector_plugin().flush_index_type()
+        }
+        fn training_criteria(&self) -> lance_index::scalar::registry::TrainingCriteria {
+            vector_plugin().training_criteria()
+        }
+        async fn resolve(
+            &self,
+            ctx: &lance::dataset::mem_wal::index::ResolveContext<'_>,
+        ) -> lance_core::Result<lance::dataset::mem_wal::index::ResolvedIndex> {
+            vector_plugin().resolve(ctx).await
+        }
+        fn validate(
+            &self,
+            ctx: &lance::dataset::mem_wal::index::MemIndexBuildContext<'_>,
+        ) -> lance_core::Result<()> {
+            vector_plugin().validate(ctx)
+        }
+        fn create(
+            &self,
+            ctx: &lance::dataset::mem_wal::index::MemIndexBuildContext<'_>,
+        ) -> lance_core::Result<Arc<dyn lance::dataset::mem_wal::index::MemIndex>> {
+            Ok(Arc::new(AnswersNothingIndex(vector_plugin().create(ctx)?)))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl lance::dataset::mem_wal::index::MemIndex for AnswersNothingIndex {
+        fn columns(&self) -> &[String] {
+            self.0.columns()
+        }
+        fn can_answer(&self, _query: &dyn lance::dataset::mem_wal::index::MemQuery) -> bool {
+            false
+        }
+        fn insert(&self, batch: &RecordBatch, row_offset: u64) -> lance_core::Result<()> {
+            self.0.insert(batch, row_offset)
+        }
+        fn insert_batches(
+            &self,
+            batches: &[lance::dataset::mem_wal::memtable::batch_store::StoredBatch],
+        ) -> lance_core::Result<()> {
+            self.0.insert_batches(batches)
+        }
+        fn resident_bytes(&self) -> usize {
+            self.0.resident_bytes()
+        }
+        fn search(
+            &self,
+            _query: &dyn lance::dataset::mem_wal::index::MemQuery,
+            _ctx: &lance::dataset::mem_wal::index::SearchContext,
+        ) -> lance_core::Result<Option<lance::dataset::mem_wal::index::MemMatches>> {
+            Ok(None)
+        }
+        async fn flush(
+            &self,
+            ctx: &lance::dataset::mem_wal::index::FlushContext<'_>,
+        ) -> lance_core::Result<lance::dataset::mem_wal::index::FlushOutcome> {
+            self.0.flush(ctx).await
+        }
+    }
+
+    /// A resident memtable whose vector index answers nothing still serves an
+    /// LSM vector search: Lance compares every row instead.
+    #[tokio::test]
+    async fn lsm_vector_search_compares_every_row_when_no_resident_index_answers() {
+        let dir = tempdir().unwrap();
+        let mut registry = lance::dataset::mem_wal::MemIndexRegistry::default();
+        registry.replace_plugin(Arc::new(AnswersNothing)).unwrap();
+        let table = lsm_vector_table(dir.path(), Some(registry)).await;
+        assert_eq!(nearest_ids(&table).await, vec![9999]);
+
+        // The second page starts after the memtable row.
+        let page = table
             .query()
             .nearest_to(&[1000.0_f32; 8])
+            .unwrap()
+            .limit(2)
+            .offset(1);
+        assert_eq!(
+            collect_ids(page.execute().await.unwrap()).await,
+            vec![255, 254]
+        );
+    }
+
+    /// Claims the base table's bitmap index and keeps it as a B-tree.
+    #[derive(Debug)]
+    struct BitmapAsBTree;
+
+    #[derive(Debug)]
+    struct BitmapAsBTreeIndex(lance::dataset::mem_wal::index::BTreeMemIndex);
+
+    fn btree_plugin() -> Arc<dyn lance::dataset::mem_wal::index::MemIndexPlugin> {
+        lance::dataset::mem_wal::MemIndexRegistry::default()
+            .plugin_for_details_url("/lance.table.BTreeIndexDetails")
+            .unwrap()
+            .clone()
+    }
+
+    #[async_trait::async_trait]
+    impl lance::dataset::mem_wal::index::MemIndexPlugin for BitmapAsBTree {
+        fn name(&self) -> &str {
+            "BitmapAsBTree"
+        }
+        fn details_message(&self) -> &str {
+            "BitmapIndexDetails"
+        }
+        fn flush_index_type(&self) -> lance_index::IndexType {
+            lance_index::IndexType::Bitmap
+        }
+        fn training_criteria(&self) -> lance_index::scalar::registry::TrainingCriteria {
+            use lance_index::scalar::registry::{TrainingCriteria, TrainingOrdering};
+            TrainingCriteria::new(TrainingOrdering::Values).with_row_addr()
+        }
+        fn validate(
+            &self,
+            ctx: &lance::dataset::mem_wal::index::MemIndexBuildContext<'_>,
+        ) -> lance_core::Result<()> {
+            btree_plugin().validate(ctx)
+        }
+        fn create(
+            &self,
+            ctx: &lance::dataset::mem_wal::index::MemIndexBuildContext<'_>,
+        ) -> lance_core::Result<Arc<dyn lance::dataset::mem_wal::index::MemIndex>> {
+            let (column, field_id) = ctx.single_column()?;
+            Ok(Arc::new(BitmapAsBTreeIndex(
+                lance::dataset::mem_wal::index::BTreeMemIndex::new(field_id, column.to_string()),
+            )))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl lance::dataset::mem_wal::index::MemIndex for BitmapAsBTreeIndex {
+        fn columns(&self) -> &[String] {
+            self.0.columns()
+        }
+        fn can_answer(&self, query: &dyn lance::dataset::mem_wal::index::MemQuery) -> bool {
+            self.0.can_answer(query)
+        }
+        fn insert(&self, batch: &RecordBatch, row_offset: u64) -> lance_core::Result<()> {
+            self.0.insert(batch, row_offset)
+        }
+        fn resident_bytes(&self) -> usize {
+            self.0.resident_bytes()
+        }
+        fn search(
+            &self,
+            query: &dyn lance::dataset::mem_wal::index::MemQuery,
+            ctx: &lance::dataset::mem_wal::index::SearchContext,
+        ) -> lance_core::Result<Option<lance::dataset::mem_wal::index::MemMatches>> {
+            self.0.search(query, ctx)
+        }
+        async fn flush(
+            &self,
+            ctx: &lance::dataset::mem_wal::index::FlushContext<'_>,
+        ) -> lance_core::Result<lance::dataset::mem_wal::index::FlushOutcome> {
+            Ok(lance::dataset::mem_wal::index::FlushOutcome::from_batches(
+                self.0.to_training_batches(ctx.batch_size)?,
+            ))
+        }
+    }
+
+    /// A kind Lance has no memtable index for is refused when named until the
+    /// table's registry maintains it; then it is maintained, flushed into each
+    /// SSTable, and answers searches on the SSTables.
+    #[tokio::test]
+    async fn lsm_maintains_an_index_kind_from_the_tables_registry() {
+        let dir = tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let table = conn
+            .create_table("t", id_region_reader(vec![(1, "us"), (2, "eu"), (3, "us")]))
+            .execute()
+            .await
+            .unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table
+            .create_index(&["region"], crate::index::Index::Bitmap(Default::default()))
+            .name("region_bitmap".to_string())
+            .execute()
+            .await
+            .unwrap();
+        let spec =
+            || RTEWriteSpec::unsharded().with_maintained_indexes(vec!["region_bitmap".to_string()]);
+
+        let refused = table.enable_rte(spec()).await.unwrap_err();
+        assert!(
+            refused.to_string().contains("region_bitmap")
+                && refused
+                    .to_string()
+                    .contains("no registered plugin maintains"),
+            "{refused:?}"
+        );
+
+        let registry = lance::dataset::mem_wal::MemIndexRegistry::default()
+            .with_plugin(Arc::new(BitmapAsBTree))
+            .unwrap();
+        table.as_native().unwrap().set_mem_index_registry(registry);
+        table.enable_rte(spec()).await.unwrap();
+
+        // The registry is not stored with the table.
+        let other = conn.open_table("t").execute().await.unwrap();
+        let mut builder = other.merge_insert(&["id"]);
+        builder
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let refused = builder
+            .execute(id_region_reader(vec![(20, "us")]))
+            .await
+            .unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("no registered plugin maintains"),
+            "{refused:?}"
+        );
+
+        let mut builder = table.merge_insert(&["id"]);
+        builder
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        builder
+            .execute(id_region_reader(vec![
+                (10, "fresh"),
+                (11, "fresh"),
+                (12, "eu"),
+            ]))
+            .await
+            .unwrap();
+
+        let fresh = || async {
+            let query = table.query().only_if("region = 'fresh'");
+            let mut ids = collect_ids(query.execute().await.unwrap()).await;
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(fresh().await, vec![10, 11]);
+        let (_, _, memtables) = table
+            .as_native()
+            .unwrap()
+            .dataset
+            .shard_writer()
+            .read_snapshot(&mem_wal_dir_id(&table).await)
+            .await
+            .unwrap()
+            .expect("the merge opened a writer");
+        let active = memtables.expect("the writer keeps memtables").active;
+        assert!(
+            active
+                .index_store
+                .index_names()
+                .contains(&"region_bitmap".to_string()),
+            "the memtable maintains the plugin's index: {:?}",
+            active.index_store.index_names()
+        );
+
+        table.close_rte_writers().await.unwrap();
+        assert_eq!(fresh().await, vec![10, 11]);
+        assert_sstables_answer_through_region_bitmap(&table, vec![10, 11]).await;
+    }
+
+    /// The `dir_id` of the table's current MemWAL, read from storage.
+    async fn mem_wal_dir_id(table: &Table) -> String {
+        use lance::dataset::mem_wal::DatasetMemWalExt;
+
+        lance::Dataset::open(&table.uri().await.unwrap())
+            .await
+            .unwrap()
+            .mem_wal_index_details()
+            .await
+            .unwrap()
+            .expect("the table has a MemWAL")
+            .dir_id
+    }
+
+    /// The SSTables each shard's manifest publishes.
+    async fn published_sstables(table: &Table) -> Vec<lance::Dataset> {
+        use lance::dataset::mem_wal::ShardManifestStore;
+
+        let uri = table.uri().await.unwrap();
+        let (store, base) = lance_io::object_store::ObjectStore::from_uri(&uri)
+            .await
+            .unwrap();
+        let dir_id = mem_wal_dir_id(table).await;
+        let mem_wal = std::path::Path::new(&uri)
+            .join(lance::dataset::mem_wal::util::mem_wal_dir_name(&dir_id));
+        let mut sstables = Vec::new();
+        for shard in std::fs::read_dir(&mem_wal).unwrap() {
+            let Ok(shard_id) = shard.unwrap().file_name().to_string_lossy().parse() else {
+                continue;
+            };
+            let manifest = ShardManifestStore::new(store.clone(), &base, &dir_id, shard_id, 2)
+                .latest()
+                .await
+                .unwrap()
+                .expect("a shard directory has a manifest");
+            for sstable in manifest.sstables {
+                let path = mem_wal.join(shard_id.to_string()).join(&sstable.path);
+                sstables.push(lance::Dataset::open(path.to_str().unwrap()).await.unwrap());
+            }
+        }
+        sstables
+    }
+
+    /// Every published SSTable carries `region_bitmap` as a bitmap index on
+    /// `region`, and a search for `region = 'fresh'` on it uses that index.
+    async fn assert_sstables_answer_through_region_bitmap(table: &Table, fresh: Vec<i64>) {
+        use lance::index::DatasetIndexExt;
+
+        let sstables = published_sstables(table).await;
+        assert!(
+            !sstables.is_empty(),
+            "closing the writer flushed an SSTable"
+        );
+        let mut found = Vec::new();
+        for sstable in sstables {
+            let region = sstable.schema().field("region").unwrap().id;
+            let indices = sstable.load_indices().await.unwrap();
+            let index = indices
+                .iter()
+                .find(|index| index.name == "region_bitmap")
+                .expect("the SSTable carries the index the plugin trained");
+            assert_eq!(index.fields, vec![region]);
+            assert!(
+                index
+                    .index_details
+                    .as_ref()
+                    .is_some_and(|details| details.type_url.ends_with("BitmapIndexDetails")),
+                "{:?}",
+                index.index_details
+            );
+
+            let mut scan = sstable.scan();
+            scan.filter("region = 'fresh'").unwrap();
+            let plan = scan.explain_plan(false).await.unwrap();
+            assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+            let batch = scan.try_into_batch().await.unwrap();
+            found.extend(
+                batch["id"]
+                    .as_primitive::<Int64Type>()
+                    .values()
+                    .iter()
+                    .copied(),
+            );
+        }
+        found.sort_unstable();
+        assert_eq!(found, fresh);
+    }
+
+    /// Under the default set, a kind only the registry maintains is picked up
+    /// when its index is created after the writer opened, and the table's
+    /// clones share the registry.
+    #[tokio::test]
+    async fn lsm_default_set_maintains_a_registry_kind_created_while_writing() {
+        let dir = tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let table = conn
+            .create_table("t", id_region_reader(vec![(1, "us"), (2, "eu")]))
+            .execute()
+            .await
+            .unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        let registry = lance::dataset::mem_wal::MemIndexRegistry::default()
+            .with_plugin(Arc::new(BitmapAsBTree))
+            .unwrap();
+        table.as_native().unwrap().set_mem_index_registry(registry);
+        let clone = table.clone();
+        assert!(
+            clone
+                .as_native()
+                .unwrap()
+                .mem_index_registry()
+                .plugin_for_details_url("/lance.table.BitmapIndexDetails")
+                .is_some(),
+            "a clone shares the handle's registry"
+        );
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+
+        let upsert = |rows: Vec<(i64, &'static str)>| {
+            let table = table.clone();
+            async move {
+                let mut builder = table.merge_insert(&["id"]);
+                builder
+                    .when_matched_update_all(None)
+                    .when_not_matched_insert_all();
+                builder.execute(id_region_reader(rows)).await.unwrap();
+            }
+        };
+        // Opens the writer before the table has a bitmap index.
+        upsert(vec![(3, "us")]).await;
+        table
+            .create_index(&["region"], crate::index::Index::Bitmap(Default::default()))
+            .name("region_bitmap".to_string())
+            .execute()
+            .await
+            .unwrap();
+        upsert(vec![(10, "fresh"), (11, "fresh")]).await;
+
+        let (_, _, memtables) = table
+            .as_native()
+            .unwrap()
+            .dataset
+            .shard_writer()
+            .read_snapshot(&mem_wal_dir_id(&table).await)
+            .await
+            .unwrap()
+            .expect("the merge opened a writer");
+        let active = memtables.expect("the writer keeps memtables").active;
+        assert!(
+            active
+                .index_store
+                .index_names()
+                .contains(&"region_bitmap".to_string()),
+            "the open writer picked up the new index: {:?}",
+            active.index_store.index_names()
+        );
+
+        table.close_rte_writers().await.unwrap();
+        // Only the SSTable written after the index exists carries it.
+        let sstables = published_sstables(&table).await;
+        let mut carrying = 0;
+        for sstable in &sstables {
+            use lance::index::DatasetIndexExt;
+            if sstable
+                .load_indices()
+                .await
+                .unwrap()
+                .iter()
+                .any(|index| index.name == "region_bitmap")
+            {
+                carrying += 1;
+            }
+        }
+        assert!(
+            carrying >= 1,
+            "{} SSTables, none carry the index",
+            sstables.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn lsm_cosine_distance_scale_and_mixed_tier_ordering() {
+        use arrow::array::{
+            FixedSizeListArray, FixedSizeListBuilder, Float32Array, Float32Builder,
+        };
+        use arrow::datatypes::Float32Type;
+
+        use crate::index::Index;
+        use crate::index::vector::IvfPqIndexBuilder;
+        use datafusion_physical_plan::{ExecutionPlan, displayable};
+        use lance::io::exec::ANNIvfSubIndexExec;
+        use std::any::Any;
+
+        const DIM: usize = 8;
+        const N: usize = 256;
+
+        fn normalized_vector(state: &mut u64) -> Vec<f32> {
+            let mut vector = (0..DIM)
+                .map(|_| {
+                    *state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1);
+                    ((*state >> 32) as u32 as f32 / u32::MAX as f32) * 2.0 - 1.0
+                })
+                .collect::<Vec<_>>();
+            let norm = vector.iter().map(|value| value * value).sum::<f32>().sqrt();
+            vector.iter_mut().for_each(|value| *value /= norm);
+            vector
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(
+                "vec",
+                DataType::FixedSizeList(
+                    Arc::new(Field::new("item", DataType::Float32, true)),
+                    DIM as i32,
+                ),
+                false,
+            ),
+        ]));
+        let make_batch = |rows: Vec<(i64, Vec<f32>)>| {
+            let ids = rows.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+            let mut vectors = FixedSizeListBuilder::new(Float32Builder::new(), DIM as i32);
+            for (_, vector) in &rows {
+                vectors.values().append_slice(vector);
+                vectors.append(true);
+            }
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int64Array::from(ids)), Arc::new(vectors.finish())],
+            )
+            .unwrap()
+        };
+        let first_result = |batches: &[RecordBatch]| {
+            let batch = &batches[0];
+            let id = batch["id"].as_primitive::<Int64Type>().value(0);
+            let distance = batch["_distance"].as_primitive::<Float32Type>().value(0);
+            (id, distance)
+        };
+
+        let mut state = 42;
+        let base_rows = (0..N)
+            .map(|id| (id as i64, normalized_vector(&mut state)))
+            .collect::<Vec<_>>();
+        let query = normalized_vector(&mut state);
+
+        let dir = tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let base = make_batch(base_rows.clone());
+        let reader: Box<dyn RecordBatchReader + Send> =
+            Box::new(RecordBatchIterator::new(vec![Ok(base)], schema.clone()));
+        let table = conn
+            .create_table("cosine_lsm", reader)
+            .execute()
+            .await
+            .unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table
+            .create_index(
+                &["vec"],
+                Index::IvfPq(
+                    IvfPqIndexBuilder::default()
+                        .distance_type(crate::DistanceType::Cosine)
+                        .num_partitions(1)
+                        .num_sub_vectors(1),
+                ),
+            )
+            .name("vec_cosine".to_string())
+            .execute()
+            .await
+            .unwrap();
+        table
+            .enable_rte(
+                RTEWriteSpec::unsharded().with_maintained_indexes(vec!["vec_cosine".to_string()]),
+            )
+            .await
+            .unwrap();
+
+        let base_only = table
+            .query()
+            .nearest_to(query.as_slice())
+            .unwrap()
+            .limit(1)
+            .use_rte(false)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let (base_id, public_distance) = first_result(&base_only);
+
+        let lsm = table
+            .query()
+            .nearest_to(query.as_slice())
             .unwrap()
             .limit(1)
             .execute()
             .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
             .unwrap();
-        let batches: Vec<_> = stream.try_collect().await.unwrap();
-        let ids: Vec<i64> = batches
+        let (lsm_id, lsm_distance) = first_result(&lsm);
+        assert_eq!(lsm_id, base_id);
+        assert!(
+            (lsm_distance - public_distance).abs() < 1e-5,
+            "LSM cosine distance {lsm_distance} did not use the public scale {public_distance}"
+        );
+
+        // Add an exact memtable result whose distance lies between the public ANN
+        // score and its doubled internal score. Correctly normalized plans still
+        // rank the ANN row first; mixed units would incorrectly rank this row first.
+        assert!(public_distance > 0.0 && public_distance < 4.0 / 3.0);
+        let memtable_distance = public_distance * 1.5;
+        let cosine_similarity = 1.0 - memtable_distance;
+        let mut orthogonal = normalized_vector(&mut state);
+        let projection = orthogonal
             .iter()
-            .flat_map(|b| {
-                b.column_by_name("id")
-                    .unwrap()
-                    .as_primitive::<Int64Type>()
-                    .values()
-                    .to_vec()
+            .zip(&query)
+            .map(|(left, right)| left * right)
+            .sum::<f32>();
+        for (value, query_value) in orthogonal.iter_mut().zip(&query) {
+            *value -= projection * query_value;
+        }
+        let norm = orthogonal
+            .iter()
+            .map(|value| value * value)
+            .sum::<f32>()
+            .sqrt();
+        orthogonal.iter_mut().for_each(|value| *value /= norm);
+        let sine = (1.0 - cosine_similarity * cosine_similarity).sqrt();
+        let memtable_vector = query
+            .iter()
+            .zip(&orthogonal)
+            .map(|(query_value, orthogonal_value)| {
+                cosine_similarity * query_value + sine * orthogonal_value
             })
-            .collect();
+            .collect::<Vec<_>>();
+
+        let mut merge = table.merge_insert(&[]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let memtable = make_batch(vec![(N as i64, memtable_vector)]);
+        merge
+            .execute(Box::new(RecordBatchIterator::new(
+                vec![Ok(memtable)],
+                schema.clone(),
+            )))
+            .await
+            .unwrap();
+
+        let mixed = table
+            .query()
+            .nearest_to(query.as_slice())
+            .unwrap()
+            .limit(1)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let (mixed_id, mixed_distance) = first_result(&mixed);
         assert_eq!(
-            ids,
-            vec![9999],
-            "LSM vector search must rank the memtable row first"
+            mixed_id, base_id,
+            "mixed LSM tiers must compare ANN and exact distances in public units"
+        );
+        assert!((mixed_distance - public_distance).abs() < 1e-5);
+
+        // Re-ingest every base row so the flushed SSTable generation owns a
+        // complete copy of the dataset. ANN ranking of the rebuilt index is an
+        // independent approximation, so exact row parity with the base scan is
+        // not guaranteed.
+        let mut merge = table.merge_insert(&[]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let upsert_batch = make_batch(base_rows.clone());
+        merge
+            .execute(Box::new(RecordBatchIterator::new(
+                vec![Ok(upsert_batch)],
+                schema.clone(),
+            )))
+            .await
+            .unwrap();
+        assert!(
+            base_rows.iter().any(|(id, _)| *id == base_id),
+            "upsert source must still contain the nearest base row"
+        );
+
+        table.close_rte_writers().await.unwrap();
+        let sstables = published_sstables(&table).await;
+        assert_eq!(sstables.len(), 1, "expected one published SSTable");
+        assert_eq!(
+            sstables[0].count_rows(None).await.unwrap(),
+            N + 1,
+            "published SSTable must contain the complete replacement fixture"
+        );
+
+        // The public query sets no explicit refine factor. Because the upsert
+        // rewrote every base id, a newer generation exists, so the engine must
+        // auto-refine ANN results over the published SSTable.
+        let public_query = table.query().nearest_to(query.as_slice()).unwrap().limit(1);
+
+        fn collect_ann_nodes<'a>(
+            node: &'a dyn ExecutionPlan,
+            target_uri: &str,
+            out: &mut Vec<&'a ANNIvfSubIndexExec>,
+        ) {
+            // Local datasets may report their path with a different separator on Windows.
+            if let Some(ann) = (node as &dyn Any).downcast_ref::<ANNIvfSubIndexExec>()
+                && std::path::Path::new(ann.dataset().uri()) == std::path::Path::new(target_uri)
+            {
+                out.push(ann);
+            }
+            for child in node.children() {
+                collect_ann_nodes(child.as_ref(), target_uri, out);
+            }
+        }
+
+        let plan = public_query
+            .create_plan(crate::query::QueryExecutionOptions::default())
+            .await
+            .unwrap();
+        let mut ann_nodes = Vec::new();
+        collect_ann_nodes(plan.as_ref(), sstables[0].uri(), &mut ann_nodes);
+        assert!(
+            !ann_nodes.is_empty(),
+            "public plan must contain an ANN sub-index over the published SSTable"
+        );
+        assert_eq!(
+            ann_nodes[0].query().refine_factor,
+            Some(1),
+            "engine must auto-refine the SSTable ANN results"
+        );
+        println!(
+            "RTE LSM public query plan:\n{}",
+            displayable(plan.as_ref()).indent(true)
+        );
+
+        // Execute the same public query.
+        let published = public_query
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let (published_id, published_distance) = first_result(&published);
+        assert!(
+            (0_i64..=N as i64).contains(&published_id),
+            "SSTable result id {published_id} must belong to the complete 0..={N} replacement fixture"
+        );
+
+        // The maintained ANN index may rank near-tied rows differently than
+        // the base scan, so the durable contract is distance correctness: the
+        // auto-refined result carries its own stored vector, and the query
+        // returns the analytical cosine distance of that exact vector.
+        let expected_distance = {
+            let published_vec = published[0]["vec"]
+                .as_any()
+                .downcast_ref::<FixedSizeListArray>()
+                .unwrap()
+                .values()
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .unwrap();
+            // The query is a unit vector, so cosine distance is 1 - cos(q, v).
+            let dot = (0..DIM)
+                .map(|index| query[index] * published_vec.value(index))
+                .sum::<f32>();
+            let norm = (0..DIM)
+                .map(|index| published_vec.value(index) * published_vec.value(index))
+                .sum::<f32>()
+                .sqrt();
+            1.0 - dot / norm
+        };
+        assert!(
+            expected_distance > 0.0 && expected_distance.is_finite(),
+            "independent cosine oracle is degenerate: {expected_distance}"
+        );
+        assert!(
+            (published_distance - expected_distance).abs() < 1e-5,
+            "SSTable ANN distance {published_distance} must match the analytical cosine distance {expected_distance} of its returned vector"
+        );
+        println!(
+            "sstable_uri={} ann_nodes={} refine_factor={:?} observed_distance={} expected_cosine={}",
+            sstables[0].uri(),
+            ann_nodes.len(),
+            ann_nodes[0].query().refine_factor,
+            published_distance,
+            expected_distance,
         );
     }
 }

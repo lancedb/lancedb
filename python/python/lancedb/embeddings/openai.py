@@ -5,6 +5,8 @@ from functools import cached_property
 from typing import TYPE_CHECKING, List, Optional, Union
 import logging
 
+from pydantic import Field
+
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
 from .registry import register
@@ -36,20 +38,32 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
     embedding_function = openai.create(
         name="<ollama-embedding-model-name>",
         base_url="http://localhost:11434",
+        dim=768,  # the model's embedding dimension; required for unlisted names
         )
     ```
 
+    For Azure OpenAI, set `use_azure=True` and use the deployment name as
+    `name`. Supply either `azure_endpoint` for a resource URL (with or without a
+    trailing slash) or `base_url` for a gateway or deployment API base. The
+    SDK reads `AZURE_OPENAI_ENDPOINT` when neither URL is set and
+    `OPENAI_API_VERSION` when `api_version` is unset.
     """
 
     name: str = "text-embedding-ada-002"
     dim: Optional[int] = None
+    # The API takes at most 2048 inputs per request. Data is sent in requests of
+    # this many texts, and `max_concurrency` of them can be in flight at once.
+    # Lower it for deployments with a smaller limit.
+    batch_size: Optional[int] = Field(default=256, gt=0, le=2048)
     base_url: Optional[str] = None
     default_headers: Optional[dict] = None
     organization: Optional[str] = None
     api_key: Optional[str] = None
 
-    # Set true to use Azure OpenAI API
+    # Azure OpenAI client options
     use_azure: bool = False
+    azure_endpoint: Optional[str] = None
+    api_version: Optional[str] = None
 
     def ndims(self):
         return self._ndims
@@ -57,6 +71,12 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
     @staticmethod
     def sensitive_keys():
         return ["api_key"]
+
+    def endpoints(self) -> List[str]:
+        urls = [self.base_url] if self.base_url else []
+        if self.use_azure and self.azure_endpoint:
+            urls.append(self.azure_endpoint)
+        return urls
 
     @staticmethod
     def model_names():
@@ -74,8 +94,15 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
             return self.dim or 3072
         elif self.name == "text-embedding-3-small":
             return self.dim or 1536
+        elif self.dim:
+            # A name not listed above, e.g. a model served behind an
+            # OpenAI-compatible `base_url`: `dim` is its embedding size
+            return self.dim
         else:
-            raise ValueError(f"Unknown model name {self.name}")
+            raise ValueError(
+                f"Unknown model name {self.name}: set `dim` to the model's "
+                "embedding dimension"
+            )
 
     def generate_embeddings(
         self, texts: Union[List[str], "np.ndarray"]
@@ -88,8 +115,6 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
         texts: list[str] or np.ndarray (of str)
             The texts to embed
         """
-        openai = attempt_import_or_raise("openai")
-
         valid_texts = []
         valid_indices = []
         for idx, text in enumerate(texts):
@@ -97,25 +122,66 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
                 valid_texts.append(text)
                 valid_indices.append(idx)
 
-        # TODO retry, rate limit, token limit
-        try:
+        if not valid_texts:
+            return [None] * len(texts)
+
+        openai = attempt_import_or_raise("openai")
+
+        # TODO rate limit, token limit
+        def embed_batch(texts_batch, indices_batch):
             kwargs = {
-                "input": valid_texts,
+                "input": texts_batch,
                 "model": self.name,
             }
-            if self.name != "text-embedding-ada-002":
-                kwargs["dimensions"] = self.dim
+            if self.name != "text-embedding-ada-002" and self.dim is not None:
+                # Older OpenAI SDKs only accept dimensions through extra_body.
+                kwargs["extra_body"] = {"dimensions": self.dim}
 
             rs = self._openai_client.embeddings.create(**kwargs)
-            valid_embeddings = {
-                idx: v.embedding for v, idx in zip(rs.data, valid_indices)
-            }
+            embeddings = {}
+            for item in rs.data:
+                index = item.index
+                if type(index) is not int or not 0 <= index < len(indices_batch):
+                    raise ValueError(
+                        f"OpenAI returned an invalid embedding index: {index!r}"
+                    )
+                row_index = indices_batch[index]
+                if row_index in embeddings:
+                    raise ValueError(
+                        f"OpenAI returned a duplicate embedding index: {index}"
+                    )
+                embeddings[row_index] = item.embedding
+            return embeddings
+
+        def embed_or_split(texts_batch, indices_batch):
+            # A 400 means the API rejected something in the request: too many
+            # inputs, too many tokens, or one bad input. Split the request in half
+            # until the rejected input is alone, so a single bad input costs a few
+            # requests instead of one request per input.
+            try:
+                return embed_batch(texts_batch, indices_batch)
+            except openai.BadRequestError:
+                if len(texts_batch) == 1:
+                    logging.exception(
+                        "Bad request for input at index %d: %r",
+                        indices_batch[0],
+                        texts_batch[0],
+                    )
+                    return {}
+                middle = len(texts_batch) // 2
+                embeddings = embed_or_split(
+                    texts_batch[:middle], indices_batch[:middle]
+                )
+                embeddings.update(
+                    embed_or_split(texts_batch[middle:], indices_batch[middle:])
+                )
+                return embeddings
+
+        try:
+            valid_embeddings = embed_or_split(valid_texts, valid_indices)
         except openai.AuthenticationError:
             logging.error("Authentication failed: Invalid API key provided")
             raise
-        except openai.BadRequestError:
-            logging.exception("Bad request: %s", texts)
-            return [None] * len(texts)
         except Exception:
             logging.exception("OpenAI embeddings error")
             raise
@@ -135,6 +201,11 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
             kwargs["api_key"] = self.api_key
 
         if self.use_azure:
+            if self.azure_endpoint:
+                # Older OpenAI SDKs append /openai directly to this URL.
+                kwargs["azure_endpoint"] = self.azure_endpoint.rstrip("/")
+            if self.api_version is not None:
+                kwargs["api_version"] = self.api_version
             return openai.AzureOpenAI(**kwargs)
         else:
             return openai.OpenAI(**kwargs)
