@@ -10276,3 +10276,38 @@ def test_remote_pyarrow_adapter_ignores_readahead_hints():
         adapter = PyarrowDatasetAdapter(table)
         out = adapter.head(2, batch_readahead=1, fragment_readahead=1)
         assert out["id"].to_pylist() == [1, 2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_api", [True, False], ids=["sync", "async"])
+async def test_remote_output_schema_preserves_http_error_without_bounds(sync_api):
+    request_id_holder = {"request_id": None}
+    base_handler = query_test_handler(
+        lambda body: pa.table({"id": [1], "text": ["hello"]}),
+        server_version=Version("0.2.0"),
+    )
+
+    def forbidden_query_handler(request):
+        if "/query/" in request.path:
+            request_id_holder["request_id"] = request.headers["x-request-id"]
+            request.send_response(403)
+            request.send_header("Content-Type", "text/plain")
+            request.end_headers()
+            request.wfile.write(b"forbidden")
+            return
+        return base_handler(request)
+
+    if sync_api:
+        with mock_lancedb_connection(forbidden_query_handler) as db:
+            table = db.open_table("test")
+            with pytest.raises(HttpError) as exc_info:
+                table.search().output_schema()
+            assert exc_info.value.status_code == 403
+            assert exc_info.value.request_id == request_id_holder["request_id"]
+    else:
+        async with mock_lancedb_connection_async(forbidden_query_handler) as db:
+            table = await db.open_table("test")
+            with pytest.raises(HttpError) as exc_info:
+                await table.query().output_schema()
+            assert exc_info.value.status_code == 403
+            assert exc_info.value.request_id == request_id_holder["request_id"]

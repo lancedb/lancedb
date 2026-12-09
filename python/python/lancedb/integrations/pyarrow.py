@@ -95,9 +95,9 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
             return False
         return True
 
-    def _apply_readahead_hints(self, query: Any) -> Any:
+    def _apply_readahead_hints(self, query: Any) -> tuple[Any, bool]:
         if self.batch_readahead is None and self.fragment_readahead is None:
-            return query
+            return query, False
         if not self._can_forward_readahead_hints():
             if self.batch_readahead is not None:
                 logging.debug(
@@ -109,12 +109,28 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
                     "ignoring fragment_readahead on remote, RTE, or "
                     "QueryTable pushdown table"
                 )
-            return query
+            return query, False
         if self.batch_readahead is not None:
             query = query.batch_readahead(max(1, int(self.batch_readahead)))
         if self.fragment_readahead is not None:
             query = query.fragment_readahead(max(1, int(self.fragment_readahead)))
-        return query
+        return query, True
+
+    def _to_batches_with_readahead_fallback(self, query: Any) -> pa.RecordBatchReader:
+        query, applied_hints = self._apply_readahead_hints(query)
+        try:
+            return query.to_batches(batch_size=self.batch_size)
+        except NotImplementedError as err:
+            # If another writer concurrently enabled RTE between our pre-check
+            # and query planning, drop optional PyArrow readahead hints and
+            # retry on the RTE scanner instead of failing an otherwise valid read.
+            if applied_hints and "MemWAL LSM / RTE" in str(err):
+                logging.debug(
+                    "ignoring readahead hints after concurrent RTE enable: %s", err
+                )
+                query = query.batch_readahead(None).fragment_readahead(None)
+                return query.to_batches(batch_size=self.batch_size)
+            raise
 
     def count_rows(self):
         """Count matching rows.
@@ -177,8 +193,7 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
             query = query.select(self.columns)
         if self.filter is not None:
             query = query.where(self.filter, prefilter=True)
-        query = self._apply_readahead_hints(query)
-        return query.to_batches(batch_size=self.batch_size)
+        return self._to_batches_with_readahead_fallback(query)
 
     def _to_reader_with_expression(self, *, limit: Optional[int] = None):
         # LanceDB filters are SQL strings, but engines such as DuckDB push down
@@ -192,7 +207,6 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
             query = query.limit(None)
         else:
             query = query.limit(self.table.count_rows())
-        query = self._apply_readahead_hints(query)
         from_batches_kwargs: dict[str, Any] = {
             "columns": self.columns,
             "filter": self.filter,
@@ -204,7 +218,7 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
         if self.fragment_readahead is not None:
             from_batches_kwargs["fragment_readahead"] = self.fragment_readahead
         scanner = pa.dataset.Scanner.from_batches(
-            query.to_batches(batch_size=self.batch_size),
+            self._to_batches_with_readahead_fallback(query),
             **from_batches_kwargs,
         )
         if limit is None:

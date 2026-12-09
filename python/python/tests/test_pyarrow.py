@@ -151,3 +151,38 @@ def test_dataset_adapter_readahead_ignored_on_rte_table(tmp_path):
     adapter = PyarrowDatasetAdapter(tbl)
     out = adapter.to_table(batch_readahead=1, fragment_readahead=1)
     assert sorted(out["id"].to_pylist()) == [1, 2]
+
+
+def test_dataset_adapter_readahead_survives_concurrent_rte_enable(
+    tmp_path, monkeypatch
+):
+    from datetime import timedelta
+    from lancedb._lancedb import RTEWriteSpec
+
+    conn = lancedb.connect(tmp_path, read_consistency_interval=timedelta(0))
+    schema = pa.schema(
+        [pa.field("id", pa.int64(), nullable=False), pa.field("val", pa.string())]
+    )
+    tbl = conn.create_table(
+        "rte_race_pyarrow",
+        pa.table({"id": [1, 2, 3], "val": ["a", "b", "c"]}, schema=schema),
+    )
+    tbl.set_unenforced_primary_key(["id"])
+
+    scanner = PyarrowDatasetAdapter(tbl).scanner(
+        batch_readahead=1, fragment_readahead=1
+    )
+    orig_can_forward = scanner._can_forward_readahead_hints
+
+    def enable_rte_after_hint_check():
+        can_forward = orig_can_forward()
+        assert can_forward is True
+        writer = conn.open_table("rte_race_pyarrow")
+        writer.enable_rte(RTEWriteSpec.unsharded())
+        return can_forward
+
+    monkeypatch.setattr(
+        scanner, "_can_forward_readahead_hints", enable_rte_after_hint_check
+    )
+    out = scanner.to_table()
+    assert sorted(out["id"].to_pylist()) == [1, 2, 3]

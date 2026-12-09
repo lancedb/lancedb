@@ -44,7 +44,7 @@ use pyo3::pyfunction;
 use pyo3::pymethods;
 use pyo3::types::PyList;
 use pyo3::types::{PyDict, PyString};
-use pyo3::{Borrowed, FromPyObject, exceptions::PyNotImplementedError, exceptions::PyRuntimeError};
+use pyo3::{Borrowed, FromPyObject, exceptions::PyRuntimeError};
 use pyo3::{PyErr, pyclass};
 use pyo3::{exceptions::PyValueError, intern};
 
@@ -102,14 +102,6 @@ impl ScanMemoryOptions {
         }
         self.batch_size_bytes = size;
         Ok(())
-    }
-}
-
-fn plan_error_to_py(err: lancedb::Error) -> PyErr {
-    match err {
-        lancedb::Error::NotSupported { .. } => PyNotImplementedError::new_err(err.to_string()),
-        lancedb::Error::InvalidInput { .. } => PyValueError::new_err(err.to_string()),
-        other => PyRuntimeError::new_err(other.to_string()),
     }
 }
 
@@ -965,10 +957,7 @@ impl Query {
         future_into_py(self_.py(), async move {
             let mut opts = QueryExecutionOptions::default();
             scan_memory.apply_to(&mut opts);
-            let schema = inner
-                .output_schema_with_options(opts)
-                .await
-                .map_err(plan_error_to_py)?;
+            let schema = inner.output_schema_with_options(opts).await.infer_error()?;
             Python::attach(|py| schema.to_pyarrow(py).map(|obj| obj.unbind()))
         })
     }
@@ -1069,7 +1058,7 @@ impl Query {
             inner
                 .explain_plan_with_options(verbose, options)
                 .await
-                .map_err(plan_error_to_py)
+                .infer_error()
         })
     }
 
@@ -1081,10 +1070,7 @@ impl Query {
         let inner = self_.inner.clone();
         let options = analyze_plan_options(distributed_metrics.as_deref(), self_.scan_memory)?;
         future_into_py(self_.py(), async move {
-            inner
-                .analyze_plan_with_options(options)
-                .await
-                .map_err(plan_error_to_py)
+            inner.analyze_plan_with_options(options).await.infer_error()
         })
     }
 
@@ -1158,10 +1144,7 @@ impl TakeQuery {
         future_into_py(self_.py(), async move {
             let mut opts = QueryExecutionOptions::default();
             scan_memory.apply_to(&mut opts);
-            let schema = inner
-                .output_schema_with_options(opts)
-                .await
-                .map_err(plan_error_to_py)?;
+            let schema = inner.output_schema_with_options(opts).await.infer_error()?;
             Python::attach(|py| schema.to_pyarrow(py).map(|obj| obj.unbind()))
         })
     }
@@ -1231,7 +1214,7 @@ impl TakeQuery {
             inner
                 .explain_plan_with_options(verbose, options)
                 .await
-                .map_err(plan_error_to_py)
+                .infer_error()
         })
     }
 
@@ -1243,10 +1226,7 @@ impl TakeQuery {
         let inner = self_.inner.clone();
         let options = analyze_plan_options(distributed_metrics.as_deref(), self_.scan_memory)?;
         future_into_py(self_.py(), async move {
-            inner
-                .analyze_plan_with_options(options)
-                .await
-                .map_err(plan_error_to_py)
+            inner.analyze_plan_with_options(options).await.infer_error()
         })
     }
 
@@ -1366,10 +1346,7 @@ impl FTSQuery {
         future_into_py(self_.py(), async move {
             let mut opts = QueryExecutionOptions::default();
             scan_memory.apply_to(&mut opts);
-            let schema = inner
-                .output_schema_with_options(opts)
-                .await
-                .map_err(plan_error_to_py)?;
+            let schema = inner.output_schema_with_options(opts).await.infer_error()?;
             Python::attach(|py| schema.to_pyarrow(py).map(|obj| obj.unbind()))
         })
     }
@@ -1503,7 +1480,7 @@ impl FTSQuery {
             inner
                 .explain_plan_with_options(verbose, options)
                 .await
-                .map_err(plan_error_to_py)
+                .infer_error()
         })
     }
 
@@ -1518,10 +1495,7 @@ impl FTSQuery {
             .full_text_search(self_.fts_query_for_execution());
         let options = analyze_plan_options(distributed_metrics.as_deref(), self_.scan_memory)?;
         future_into_py(self_.py(), async move {
-            inner
-                .analyze_plan_with_options(options)
-                .await
-                .map_err(plan_error_to_py)
+            inner.analyze_plan_with_options(options).await.infer_error()
         })
     }
 
@@ -1726,10 +1700,7 @@ impl VectorQuery {
         future_into_py(self_.py(), async move {
             let mut opts = QueryExecutionOptions::default();
             scan_memory.apply_to(&mut opts);
-            let schema = inner
-                .output_schema_with_options(opts)
-                .await
-                .map_err(plan_error_to_py)?;
+            let schema = inner.output_schema_with_options(opts).await.infer_error()?;
             Python::attach(|py| schema.to_pyarrow(py).map(|obj| obj.unbind()))
         })
     }
@@ -1807,7 +1778,7 @@ impl VectorQuery {
             inner
                 .explain_plan_with_options(verbose, options)
                 .await
-                .map_err(plan_error_to_py)
+                .infer_error()
         })
     }
 
@@ -1819,10 +1790,7 @@ impl VectorQuery {
         let inner = self_.inner.clone();
         let options = analyze_plan_options(distributed_metrics.as_deref(), self_.scan_memory)?;
         future_into_py(self_.py(), async move {
-            inner
-                .analyze_plan_with_options(options)
-                .await
-                .map_err(plan_error_to_py)
+            inner.analyze_plan_with_options(options).await.infer_error()
         })
     }
 
