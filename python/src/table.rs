@@ -1812,7 +1812,7 @@ impl Table {
             if !callback.bind(self_.py()).is_callable() {
                 return Err(PyTypeError::new_err("progress must be a callable"));
             }
-            op = op.progress(Arc::new(PyIndexBuildProgress(callback)));
+            op = op.progress(Arc::new(PyIndexBuildProgress::new(callback)));
         }
 
         future_into_py(self_.py(), async move {

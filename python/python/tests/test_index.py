@@ -106,12 +106,22 @@ async def test_create_index_progress(some_table: AsyncTable, tmp_path, async_api
     updates = [event for event in events if event["event"] == "progress"]
     completes = [event for event in events if event["event"] == "complete"]
     assert starts and updates and completes
-    assert any(event["unit"] for event in starts)
     assert all(event["unit"] != "" for event in events)
-    assert any(event["completed"] > 0 for event in updates)
     assert [event["stage"] for event in starts] == [
         event["stage"] for event in completes
     ]
+
+    training = [event for event in events if event["stage"] == "train_ivf"]
+    assert len(training) >= 3
+    start, *updates, complete = training
+    assert start["event"] == "start"
+    assert start["completed"] == 0
+    assert start["total"] > 0
+    assert all(event["total"] == start["total"] for event in training)
+    assert all(event["unit"] == "iterations" for event in training)
+    assert all(event["event"] == "progress" for event in updates)
+    assert complete["event"] == "complete"
+    assert complete["completed"] == updates[-1]["completed"] > 0
     assert [index.name for index in await some_table.list_indices()] == ["vector_idx"]
 
 

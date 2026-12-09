@@ -2511,8 +2511,10 @@ class Table(ABC):
             A synchronous callback for LanceDB Embedded index builds. Each event
             is a dict with ``event`` ("start", "progress", or "complete"), ``stage``,
             ``completed``, ``total``, and ``unit``. Unavailable counts and units
-            are ``None``. The callback runs on the indexing worker. Exceptions
-            from the callback are logged, and the build continues.
+            are ``None``. Updates and completion keep the stage's known total
+            and unit. Completion includes its most recently reported count.
+            The callback runs on the indexing worker. Exceptions from the
+            callback are logged, and the build continues.
 
         Notes
         -----
