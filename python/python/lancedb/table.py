@@ -9616,10 +9616,21 @@ class AsyncTable:
             return take_query
 
         async_query = self.query()
-        if query.limit is not None:
+        is_paginated = (
+            query.page_size is not None
+            or query.page_token is not None
+            or query.max_results is not None
+        )
+        if query.limit is not None and (not is_paginated or query._explicit_limit):
             async_query = async_query.limit(query.limit)
-        if query.offset is not None:
+        if query.offset is not None and (not is_paginated or query._explicit_offset):
             async_query = async_query.offset(query.offset)
+        if query.page_size is not None:
+            async_query = async_query.paginate(query.page_size)
+        if query.page_token is not None:
+            async_query = async_query.page_token(query.page_token)
+        if query.max_results is not None:
+            async_query = async_query.max_results(query.max_results)
         if query.columns:
             columns = query.columns
             if isinstance(columns, list) and columns and isinstance(columns[0], tuple):
@@ -9687,10 +9698,11 @@ class AsyncTable:
         if query.with_row_address and isinstance(async_query, AsyncQuery):
             async_query = async_query.with_row_address()
 
-        if query.ordered is False and isinstance(
-            async_query, (AsyncFTSQuery, AsyncVectorQuery)
-        ):
-            async_query.ordered_results(False)
+        if query.ordered is False:
+            if isinstance(async_query, (AsyncFTSQuery, AsyncVectorQuery)):
+                async_query.ordered_results(False)
+            elif is_paginated and isinstance(async_query, AsyncQuery):
+                async_query._inner.ordered_results(False)
         return async_query
 
     async def _execute_query(

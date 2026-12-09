@@ -997,6 +997,8 @@ with table.search().where("year >= 2020").limit(10).to_result(track_total_hits=1
 
 ::: lancedb.query_result.QueryResult
 
+::: lancedb.query_result.QueryPage
+
 ::: lancedb.query_result.QueryMetadata
 
 ::: lancedb.query_result.TotalHits
@@ -1393,6 +1395,18 @@ generic HTTP/SQL exceptions with their transport status and current request ID.
 ::: lancedb.exceptions.JobFailedError
 
 ::: lancedb.exceptions.JobCancelledError
+
+::: lancedb.exceptions.PaginationError
+
+::: lancedb.exceptions.InvalidPageTokenError
+
+::: lancedb.exceptions.SnapshotExpiredError
+
+::: lancedb.exceptions.SnapshotMismatchError
+
+::: lancedb.exceptions.QueryMismatchError
+
+::: lancedb.exceptions.PaginationUnsupportedError
 
 ## Integrations
 

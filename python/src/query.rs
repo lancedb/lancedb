@@ -719,6 +719,22 @@ impl Query {
         self.inner = self.inner.clone().offset(offset as usize);
     }
 
+    pub fn paginate(&mut self, page_size: usize) {
+        self.inner = self.inner.clone().paginate(page_size);
+    }
+
+    pub fn page_token(&mut self, token: String) {
+        self.inner = self.inner.clone().page_token(token);
+    }
+
+    pub fn max_results(&mut self, max_results: usize) {
+        self.inner = self.inner.clone().max_results(max_results);
+    }
+
+    pub fn ordered_results(&mut self, ordered: bool) {
+        self.inner = self.inner.clone().ordered_results(ordered);
+    }
+
     #[pyo3(signature = (enabled=None))]
     pub fn fast_search(&mut self, enabled: Option<bool>) {
         self.inner
@@ -1127,6 +1143,18 @@ impl FTSQuery {
         self.inner = self.inner.clone().offset(offset as usize);
     }
 
+    pub fn paginate(&mut self, page_size: usize) {
+        self.inner = self.inner.clone().paginate(page_size);
+    }
+
+    pub fn page_token(&mut self, token: String) {
+        self.inner = self.inner.clone().page_token(token);
+    }
+
+    pub fn max_results(&mut self, max_results: usize) {
+        self.inner = self.inner.clone().max_results(max_results);
+    }
+
     pub fn order_by(&mut self, ordering: Option<Vec<PyColumnOrdering>>) -> PyResult<()> {
         let ordering =
             ordering.map(|ordering| ordering.into_iter().map(ColumnOrdering::from).collect());
@@ -1388,6 +1416,18 @@ impl VectorQuery {
         self.inner = self.inner.clone().offset(offset as usize);
     }
 
+    pub fn paginate(&mut self, page_size: usize) {
+        self.inner = self.inner.clone().paginate(page_size);
+    }
+
+    pub fn page_token(&mut self, token: String) {
+        self.inner = self.inner.clone().page_token(token);
+    }
+
+    pub fn max_results(&mut self, max_results: usize) {
+        self.inner = self.inner.clone().max_results(max_results);
+    }
+
     pub fn order_by(&mut self, ordering: Option<Vec<PyColumnOrdering>>) -> PyResult<()> {
         let ordering =
             ordering.map(|ordering| ordering.into_iter().map(ColumnOrdering::from).collect());
@@ -1633,6 +1673,21 @@ impl HybridQuery {
     pub fn offset(&mut self, offset: u32) {
         self.inner_vec.offset(offset);
         self.inner_fts.offset(offset);
+    }
+
+    pub fn paginate(&mut self, page_size: usize) {
+        self.inner_vec.paginate(page_size);
+        self.inner_fts.paginate(page_size);
+    }
+
+    pub fn page_token(&mut self, token: String) {
+        self.inner_vec.page_token(token.clone());
+        self.inner_fts.page_token(token);
+    }
+
+    pub fn max_results(&mut self, max_results: usize) {
+        self.inner_vec.max_results(max_results);
+        self.inner_fts.max_results(max_results);
     }
 
     pub fn order_by(&mut self, ordering: Option<Vec<PyColumnOrdering>>) -> PyResult<()> {

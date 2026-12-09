@@ -52,8 +52,8 @@ from . import __version__
 from .arrow import AsyncRecordBatchReader
 from .dependencies import pandas as pd
 from .embeddings.registry import _embedding_for_column
-from .exceptions import UnsupportedMetadata
-from .query_result import AsyncQueryResult, QueryResult, _track_total_hits
+from .exceptions import PaginationUnsupportedError, UnsupportedMetadata
+from .query_result import AsyncQueryResult, QueryPage, QueryResult, _track_total_hits
 from .expr import Expr
 from .rerankers.base import Reranker
 from .rerankers.rrf import RRFReranker
@@ -986,6 +986,10 @@ def _result_tracking(value: bool | int, table: Any) -> tuple[bool, int | None]:
 
 def _validate_result_scan(query: LanceQueryBuilder | AsyncQueryBase) -> None:
     if query._fragments is not None or query._fragment_ids is not None:
+        if query._has_pagination():
+            raise PaginationUnsupportedError(
+                "cursor pagination does not support fragment selection"
+            )
         raise UnsupportedMetadata("to_result does not support fragment selection")
     if query._with_row_address and (
         not isinstance(query, (LanceEmptyQueryBuilder, AsyncQuery))
@@ -1996,6 +2000,11 @@ class Query(pydantic.BaseModel):
     # embedded table instead of using QueryTable pushdown.
     _force_local_namespace: bool = pydantic.PrivateAttr(default=False)
 
+    # Internal: tracks whether limit()/offset() was called explicitly by the user
+    # (independent of implicit defaults like _limit = 10 on search builders).
+    _explicit_limit: bool = pydantic.PrivateAttr(default=False)
+    _explicit_offset: bool = pydantic.PrivateAttr(default=False)
+
     # The name of the vector column to use for vector search.
     vector_column: Optional[str] = None
 
@@ -2104,6 +2113,11 @@ class Query(pydantic.BaseModel):
     # Tri-state storage-order requirement: None preserves the backend default,
     # True requires manifest order, False allows an unordered scan.
     scan_in_order: Optional[bool] = None
+
+    # Cursor-based snapshot pagination parameters.
+    page_size: Optional[int] = None
+    page_token: Optional[str] = None
+    max_results: Optional[int] = None
 
     @classmethod
     def from_inner(cls, req: PyQueryRequest) -> Self:
@@ -2357,6 +2371,33 @@ class LanceQueryBuilder(ABC):
         self._bypass_vector_index = None
         self._order_by = None
         self._scan_in_order = None
+        self._page_size = None
+        self._page_token = None
+        self._max_results = None
+        self._explicit_limit = False
+        self._explicit_offset = False
+
+    def _has_pagination(self) -> bool:
+        return (
+            self._page_size is not None
+            or self._page_token is not None
+            or self._max_results is not None
+        )
+
+    def _reject_paginated_terminal(self) -> None:
+        if self._has_pagination():
+            raise ValueError(
+                "paginated queries require to_page() or to_result() "
+                "to receive next_page_token"
+            )
+
+    def _attach_pagination(self, query: Query) -> Query:
+        query.page_size = self._page_size
+        query.page_token = self._page_token
+        query.max_results = self._max_results
+        query._explicit_limit = self._explicit_limit
+        query._explicit_offset = self._explicit_offset
+        return query
 
     @deprecation.deprecated(
         deprecated_in="0.3.1",
@@ -2473,6 +2514,7 @@ class LanceQueryBuilder(ABC):
         track, _ = _result_tracking(track_total_hits, self._table)
 
         _validate_result_scan(self)
+        is_paginated = self._has_pagination()
         if isinstance(self, LanceFtsQueryBuilder) and self._explicit_zero_limit:
             # All result paths, including Python reranking and namespace pushdown,
             # need the empty page. Keep legacy terminals on this builder reusable.
@@ -2482,6 +2524,20 @@ class LanceQueryBuilder(ABC):
             isinstance(self, LanceHybridQueryBuilder)
             or getattr(self, "_reranker", None) is not None
         ):
+            if is_paginated:
+                if self._page_size is None:
+                    raise ValueError(
+                        "page_token() and max_results() require "
+                        "paginate(page_size) to be configured"
+                    )
+                if self._explicit_limit or self._explicit_offset:
+                    raise ValueError(
+                        "paginate() cannot be combined with explicit limit() or "
+                        "offset(); use max_results() for a total cap"
+                    )
+                raise PaginationUnsupportedError(
+                    "hybrid and reranked queries do not support cursor pagination"
+                )
             if track:
                 raise UnsupportedMetadata(
                     "total_hits is unavailable for hybrid or rerank"
@@ -2495,6 +2551,10 @@ class LanceQueryBuilder(ABC):
         if isinstance(
             self._table, LanceTable
         ) and self._table._uses_python_query_pushdown(request):
+            if is_paginated:
+                raise PaginationUnsupportedError(
+                    "namespace query pushdown does not support cursor pagination"
+                )
             if track:
                 raise UnsupportedMetadata(
                     "total_hits is unavailable for namespace pushdown"
@@ -2516,6 +2576,24 @@ class LanceQueryBuilder(ABC):
             self._table._ensure_no_legacy_fts_index()
         query = self._table._table._sync_query_to_async(request)
         return QueryResult(LOOP.run(query.to_result(track_total_hits=track_total_hits)))
+
+    def to_page(self, *, track_total_hits: bool | int = False) -> QueryPage:
+        """Execute one page of a cursor-paginated query.
+
+        Requires :meth:`paginate` to be configured on the query.
+        """
+        if not self._has_pagination():
+            raise ValueError("to_page() requires paginate(page_size) to be configured")
+        with self.to_result(track_total_hits=track_total_hits) as result:
+            batches = list(result)
+            schema = result._schema()
+            metadata = result.metadata()
+        return QueryPage(
+            batches=batches,
+            schema=schema,
+            next_page_token=metadata.next_page_token,
+            metadata=metadata,
+        )
 
     @abstractmethod
     def to_arrow(
@@ -2746,8 +2824,11 @@ class LanceQueryBuilder(ABC):
                 raise ValueError("Limit is required for ANN/KNN queries")
             else:
                 self._limit = None
+                if limit is not None:
+                    self._explicit_limit = True
         else:
             self._limit = limit
+            self._explicit_limit = True
         return self
 
     def offset(self, offset: int) -> Self:
@@ -2765,8 +2846,55 @@ class LanceQueryBuilder(ABC):
         """
         if offset is None or offset <= 0:
             self._offset = 0
+            if offset is not None:
+                self._explicit_offset = True
         else:
             self._offset = offset
+            self._explicit_offset = True
+        return self
+
+    def paginate(
+        self,
+        page_size: int,
+        *,
+        page_token: Optional[str] = None,
+        max_results: Optional[int] = None,
+    ) -> Self:
+        """Enable snapshot-bound cursor pagination.
+
+        Execute paginated queries with :meth:`to_page` or :meth:`to_result`.
+        Cannot be combined with explicit :meth:`limit` or :meth:`offset`;
+        use ``max_results`` or :meth:`max_results` for a total cap across pages.
+        """
+        if (
+            isinstance(page_size, bool)
+            or not isinstance(page_size, int)
+            or page_size <= 0
+        ):
+            raise ValueError("page_size must be a positive integer")
+        self._page_size = page_size
+        if page_token is not None:
+            self.page_token(page_token)
+        if max_results is not None:
+            self.max_results(max_results)
+        return self
+
+    def page_token(self, token: Optional[str]) -> Self:
+        """Resume a cursor-paginated query from the previous page's token."""
+        if token is not None and not isinstance(token, str):
+            raise TypeError("page_token must be a str or None")
+        self._page_token = token
+        return self
+
+    def max_results(self, max_results: int) -> Self:
+        """Cap the total number of rows emitted across all pages."""
+        if (
+            isinstance(max_results, bool)
+            or not isinstance(max_results, int)
+            or max_results < 0
+        ):
+            raise ValueError("max_results must be a non-negative integer")
+        self._max_results = max_results
         return self
 
     def select(self, columns: Union[list[str], Mapping[str, Union[str, Expr]]]) -> Self:
@@ -3895,7 +4023,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         # Preserve the local-execution requirement when converting to a Query.
         if self._force_local_namespace:
             query._force_local_namespace = True
-        return query
+        return self._attach_pagination(query)
 
     def to_query_object(self) -> Query:
         """
@@ -3968,6 +4096,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         -------
         pa.RecordBatchReader
         """
+        self._reject_paginated_terminal()
         blob_sources, schema = self._prepare_blob_execution(blob_mode)
         return self._to_batches_prepared(
             batch_size=batch_size,
@@ -4225,28 +4354,30 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         return self
 
     def to_query_object(self) -> Query:
-        return Query(
-            columns=self._columns,
-            filter=self._where,
-            limit=self._limit,
-            postfilter=self._postfilter,
-            with_row_id=self._with_row_id,
-            with_row_address=self._with_row_address,
-            fragments=self._fragments,
-            fragment_ids=self._fragment_ids,
-            use_rte=self._use_rte,
-            full_text_query=FullTextSearchQuery(
-                query=self._query_with_phrase_semantics(),
-                columns=self._fts_columns,
-                wand_factor=self._wand_factor,
-                operator=self._operator,
-            ),
-            offset=self._offset,
-            fast_search=self._fast_search,
-            ordered=False
-            if not self._ordered_results and self._reranker is None
-            else None,
-            order_by=self._order_by,
+        return self._attach_pagination(
+            Query(
+                columns=self._columns,
+                filter=self._where,
+                limit=self._limit,
+                postfilter=self._postfilter,
+                with_row_id=self._with_row_id,
+                with_row_address=self._with_row_address,
+                fragments=self._fragments,
+                fragment_ids=self._fragment_ids,
+                use_rte=self._use_rte,
+                full_text_query=FullTextSearchQuery(
+                    query=self._query_with_phrase_semantics(),
+                    columns=self._fts_columns,
+                    wand_factor=self._wand_factor,
+                    operator=self._operator,
+                ),
+                offset=self._offset,
+                fast_search=self._fast_search,
+                ordered=False
+                if not self._ordered_results and self._reranker is None
+                else None,
+                order_by=self._order_by,
+            )
         )
 
     def output_schema(self) -> pa.Schema:
@@ -4263,6 +4394,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         timeout: Optional[timedelta] = None,
         blob_mode: BlobMode = "lazy",
     ) -> pa.Table:
+        self._reject_paginated_terminal()
         return self._to_arrow_with_schema(timeout=timeout, blob_mode=blob_mode)
 
     def _to_arrow_with_schema(
@@ -4405,6 +4537,7 @@ class LanceEmptyQueryBuilder(LanceQueryBuilder):
         """
         if limit == 0:
             self._limit = 0
+            self._explicit_limit = True
             return self
         return super().limit(limit)
 
@@ -4414,6 +4547,7 @@ class LanceEmptyQueryBuilder(LanceQueryBuilder):
         timeout: Optional[timedelta] = None,
         blob_mode: BlobMode = "lazy",
     ) -> pa.Table:
+        self._reject_paginated_terminal()
         return self._to_arrow_with_schema(timeout=timeout, blob_mode=blob_mode)
 
     def _to_arrow_with_schema(
@@ -4423,6 +4557,7 @@ class LanceEmptyQueryBuilder(LanceQueryBuilder):
         blob_mode: BlobMode = "lazy",
         schema: Optional[pa.Schema] = None,
     ) -> pa.Table:
+        self._reject_paginated_terminal()
         blob_sources, schema = self._prepare_blob_execution(blob_mode, schema=schema)
         if blob_mode == "bytes" and blob_sources:
             return self._to_batches_prepared(
@@ -4505,19 +4640,21 @@ class LanceEmptyQueryBuilder(LanceQueryBuilder):
         return self
 
     def to_query_object(self) -> Query:
-        return Query(
-            columns=self._columns,
-            filter=self._where,
-            limit=self._limit,
-            with_row_id=self._with_row_id,
-            with_row_address=self._with_row_address,
-            fragments=self._fragments,
-            fragment_ids=self._fragment_ids,
-            use_rte=self._use_rte,
-            offset=self._offset,
-            order_by=self._order_by,
-            scan_in_order=self._scan_in_order,
-            fast_search=self._fast_search,
+        return self._attach_pagination(
+            Query(
+                columns=self._columns,
+                filter=self._where,
+                limit=self._limit,
+                with_row_id=self._with_row_id,
+                with_row_address=self._with_row_address,
+                fragments=self._fragments,
+                fragment_ids=self._fragment_ids,
+                use_rte=self._use_rte,
+                offset=self._offset,
+                order_by=self._order_by,
+                scan_in_order=self._scan_in_order,
+                fast_search=self._fast_search,
+            )
         )
 
     def output_schema(self) -> pa.Schema:
@@ -4532,6 +4669,7 @@ class LanceEmptyQueryBuilder(LanceQueryBuilder):
         *,
         blob_mode: BlobMode = "lazy",
     ) -> pa.RecordBatchReader:
+        self._reject_paginated_terminal()
         blob_sources, schema = self._prepare_blob_execution(blob_mode)
         return self._to_batches_prepared(
             batch_size=batch_size,
@@ -4705,6 +4843,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         timeout: Optional[timedelta] = None,
         blob_mode: BlobMode = "lazy",
     ) -> pa.Table:
+        self._reject_paginated_terminal()
         return self._to_arrow_with_schema(timeout=timeout, blob_mode=blob_mode)
 
     def _to_arrow_with_schema(
@@ -4714,6 +4853,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         blob_mode: BlobMode = "lazy",
         schema: Optional[pa.Schema] = None,
     ) -> pa.Table:
+        self._reject_paginated_terminal()
         blob_sources, schema = self._prepare_blob_execution(blob_mode, schema=schema)
         results = self._rank_hybrid(timeout=timeout, schema=schema)
         return self._finish_hybrid_results(
@@ -5525,6 +5665,25 @@ class AsyncQueryBase(object):
         self._blob_paths: tuple[str, ...] = ()
         # Set by the sync table path, which has already prepared blob row ids.
         self._blob_row_id_prepared = False
+        self._page_size: Optional[int] = None
+        self._page_token: Optional[str] = None
+        self._max_results: Optional[int] = None
+        self._explicit_limit = False
+        self._explicit_offset = False
+
+    def _has_pagination(self) -> bool:
+        return (
+            self._page_size is not None
+            or self._page_token is not None
+            or self._max_results is not None
+        )
+
+    def _reject_paginated_terminal(self) -> None:
+        if self._has_pagination():
+            raise ValueError(
+                "paginated queries require to_page() or to_result() "
+                "to receive next_page_token"
+            )
 
     def to_query_object(self) -> Query:
         """
@@ -5753,10 +5912,25 @@ class AsyncQueryBase(object):
         """
         track, cap = _result_tracking(track_total_hits, self._table)
         _validate_result_scan(self)
+        is_paginated = self._has_pagination()
         if (
             isinstance(self, AsyncHybridQuery)
             or getattr(self, "_reranker", None) is not None
         ):
+            if is_paginated:
+                if self._page_size is None:
+                    raise ValueError(
+                        "page_token() and max_results() require "
+                        "paginate(page_size) to be configured"
+                    )
+                if self._explicit_limit or self._explicit_offset:
+                    raise ValueError(
+                        "paginate() cannot be combined with explicit limit() or "
+                        "offset(); use max_results() for a total cap"
+                    )
+                raise PaginationUnsupportedError(
+                    "hybrid and reranked queries do not support cursor pagination"
+                )
             if track:
                 raise UnsupportedMetadata(
                     "total_hits is unavailable for hybrid or reranked queries"
@@ -5765,6 +5939,24 @@ class AsyncQueryBase(object):
         if not self._blob_row_id_prepared:
             await self._maybe_add_blob_row_id()
         return AsyncQueryResult(await self._inner.execute_with_metadata(track, cap))
+
+    async def to_page(self, *, track_total_hits: bool | int = False) -> QueryPage:
+        """Execute one page of a cursor-paginated query.
+
+        Requires :meth:`paginate` to be configured on the query.
+        """
+        if not self._has_pagination():
+            raise ValueError("to_page() requires paginate(page_size) to be configured")
+        async with await self.to_result(track_total_hits=track_total_hits) as result:
+            batches = [batch async for batch in result]
+            schema = result._schema()
+            metadata = result.metadata()
+        return QueryPage(
+            batches=batches,
+            schema=schema,
+            next_page_token=metadata.next_page_token,
+            metadata=metadata,
+        )
 
     async def to_batches(
         self,
@@ -5872,6 +6064,7 @@ class AsyncQueryBase(object):
         schema: Optional[pa.Schema] = None,
     ) -> pa.Table:
         """Execute with the native eager collector used by ``to_arrow``."""
+        self._reject_paginated_terminal()
         self._ensure_fragment_constraints_supported("to_arrow()")
         if not self._blob_row_id_prepared:
             await self._maybe_add_blob_row_id(schema=schema)
@@ -5884,6 +6077,7 @@ class AsyncQueryBase(object):
         timeout: Optional[timedelta] = None,
     ) -> pa.Table:
         """Execute with the synchronous native eager collector."""
+        self._reject_paginated_terminal()
         self._ensure_fragment_constraints_supported("to_arrow()")
         if not self._blob_row_id_prepared:
             self._maybe_add_blob_row_id_sync()
@@ -5899,6 +6093,7 @@ class AsyncQueryBase(object):
         schema: Optional[pa.Schema] = None,
         prepare_blob_row_id: bool = True,
     ) -> AsyncRecordBatchReader:
+        self._reject_paginated_terminal()
         self._ensure_fragment_constraints_supported("to_batches()")
         if (
             blob_sources
@@ -6542,6 +6737,7 @@ class AsyncStandardQuery(AsyncQueryBase):
         By default, a plain search has no limit.  If this method is not
         called then every valid row from the table will be returned.
         """
+        self._explicit_limit = True
         self._inner.limit(limit)
         return self
 
@@ -6554,7 +6750,56 @@ class AsyncStandardQuery(AsyncQueryBase):
         offset: int
             The offset to start fetching results from.
         """
+        self._explicit_offset = True
         self._inner.offset(offset)
+        return self
+
+    def paginate(
+        self,
+        page_size: int,
+        *,
+        page_token: Optional[str] = None,
+        max_results: Optional[int] = None,
+    ) -> Self:
+        """Enable snapshot-bound cursor pagination.
+
+        Execute paginated queries with :meth:`to_page` or :meth:`to_result`.
+        Cannot be combined with explicit :meth:`limit` or :meth:`offset`;
+        use ``max_results`` or :meth:`max_results` for a total cap across pages.
+        """
+        if (
+            isinstance(page_size, bool)
+            or not isinstance(page_size, int)
+            or page_size <= 0
+        ):
+            raise ValueError("page_size must be a positive integer")
+        self._page_size = page_size
+        self._inner.paginate(page_size)
+        if page_token is not None:
+            self.page_token(page_token)
+        if max_results is not None:
+            self.max_results(max_results)
+        return self
+
+    def page_token(self, token: Optional[str]) -> Self:
+        """Resume a cursor-paginated query from the previous page's token."""
+        if token is not None and not isinstance(token, str):
+            raise TypeError("page_token must be a str or None")
+        self._page_token = token
+        if token is not None:
+            self._inner.page_token(token)
+        return self
+
+    def max_results(self, max_results: int) -> Self:
+        """Cap the total number of rows emitted across all pages."""
+        if (
+            isinstance(max_results, bool)
+            or not isinstance(max_results, int)
+            or max_results < 0
+        ):
+            raise ValueError("max_results must be a non-negative integer")
+        self._max_results = max_results
+        self._inner.max_results(max_results)
         return self
 
     def order_by(self, ordering: _OrderingInput = None) -> Self:

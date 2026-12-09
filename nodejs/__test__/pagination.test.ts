@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The LanceDB Authors
+
+import * as tmp from "tmp";
+
+import {
+  InvalidInputError,
+  MetadataCancelledError,
+  MetadataPendingError,
+  PaginationError,
+  QueryPage,
+  type Table,
+  connect,
+} from "../lancedb";
+
+describe("Cursor pagination", () => {
+  let tmpDir: tmp.DirResult;
+  let table: Table;
+
+  beforeEach(async () => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connect(tmpDir.name);
+    table = await db.createTable("items", [
+      { id: 10, label: "a", score: 30, vector: [1.0, 0.0] },
+      { id: 20, label: "b", score: 10, vector: [0.0, 1.0] },
+      { id: 30, label: "c", score: 20, vector: [1.0, 1.0] },
+    ]);
+  });
+
+  afterEach(() => {
+    tmpDir.removeCallback();
+  });
+
+  it("emits nextPageToken on pages 1-2, undefined on page 3, and none on cancellation with default trackTotalHits", async () => {
+    let token: string | undefined;
+    const seenIds: number[] = [];
+    const tokens: Array<string | undefined> = [];
+
+    for (let i = 0; i < 3; i++) {
+      const query = table
+        .query()
+        .paginate(1, token ? { pageToken: token } : {});
+      const result = await query.toResult();
+      expect(() => result.metadata()).toThrow(MetadataPendingError);
+      for await (const batch of result) {
+        const col = batch.getChild("id");
+        for (let row = 0; row < batch.numRows; row++) {
+          seenIds.push(Number(col?.get(row)));
+        }
+      }
+      const meta = result.metadata();
+      expect(meta.totalHits).toBeUndefined();
+      tokens.push(meta.nextPageToken);
+      token = meta.nextPageToken;
+    }
+
+    expect(seenIds).toEqual([10, 20, 30]);
+    expect(tokens[0]).toBeDefined();
+    expect(tokens[1]).toBeDefined();
+    expect(tokens[2]).toBeUndefined();
+
+    // Early close/return must NOT publish nextPageToken.
+    const cancelled = await table.query().paginate(1).toResult();
+    await cancelled.return();
+    expect(() => cancelled.metadata()).toThrow(MetadataCancelledError);
+  });
+
+  it("supports toPage with ORDER BY, maxResults, totalHits, and empty-page schema preservation", async () => {
+    const p1 = await table
+      .query()
+      .orderBy({ columnName: "score", ascending: true })
+      .select(["id", "score"])
+      .paginate(1, { maxResults: 2 })
+      .toPage({ trackTotalHits: true });
+    expect(p1).toBeInstanceOf(QueryPage);
+    expect(p1.hasMore).toBe(true);
+    expect(p1.nextPageToken).toBeDefined();
+    expect(p1.metadata.totalHits).toEqual({ value: 3n, relation: "eq" });
+    expect(p1.toArray().map((row) => row.id)).toEqual([20]);
+    expect(p1.toArrow().numRows).toBe(1);
+
+    const p2 = await table
+      .query()
+      .orderBy({ columnName: "score", ascending: true })
+      .select(["id"])
+      .paginate(2)
+      .pageToken(p1.nextPageToken!)
+      .maxResults(2)
+      .toPage();
+    expect(p2.hasMore).toBe(false);
+    expect(p2.nextPageToken).toBeUndefined();
+    expect(p2.toArray().map((row) => row.id)).toEqual([30]);
+    expect(p2.schema.fields.map((f) => f.name)).toEqual(["id"]);
+
+    const empty = await table.query().where("id > 999").paginate(2).toPage();
+    expect(empty.hasMore).toBe(false);
+    expect(empty.nextPageToken).toBeUndefined();
+    expect(empty.toArray()).toEqual([]);
+    expect(empty.toArrow().schema.fields.map((f) => f.name)).toContain("id");
+  });
+
+  it("enforces D1 limit/offset mutual exclusion, terminal guards, and typed PaginationError codes", async () => {
+    await expect(table.query().limit(10).paginate(2).toPage()).rejects.toThrow(
+      InvalidInputError,
+    );
+    await expect(table.query().paginate(2).limit(0).toPage()).rejects.toThrow(
+      InvalidInputError,
+    );
+    await expect(table.query().offset(0).paginate(2).toPage()).rejects.toThrow(
+      InvalidInputError,
+    );
+    await expect(table.query().paginate(2).offset(0).toPage()).rejects.toThrow(
+      InvalidInputError,
+    );
+    await expect(table.query().toPage()).rejects.toThrow(InvalidInputError);
+    await expect(table.query().paginate(2).toArray()).rejects.toThrow(
+      InvalidInputError,
+    );
+    await expect(table.query().paginate(2).toArrow()).rejects.toThrow(
+      InvalidInputError,
+    );
+
+    // Vector search pagination fails closed with typed PaginationError("unsupported").
+    try {
+      await table.vectorSearch([1.0, 0.0]).paginate(2).toPage();
+      throw new Error("expected PaginationError");
+    } catch (error) {
+      expect(error).toBeInstanceOf(PaginationError);
+      expect((error as PaginationError).code).toBe("unsupported");
+    }
+
+    // Snapshot pin across concurrent write + query mismatch + invalid token.
+    const p1 = await table.query().paginate(2).toPage();
+    await table.add([{ id: 40, label: "d", score: 40, vector: [0.5, 0.5] }]);
+    const p2 = await table
+      .query()
+      .paginate(2, { pageToken: p1.nextPageToken })
+      .toPage();
+    expect(p2.toArray().map((row) => row.id)).toEqual([30]);
+    expect(p2.hasMore).toBe(false);
+
+    try {
+      await table
+        .query()
+        .where("id > 0")
+        .paginate(2, { pageToken: p1.nextPageToken })
+        .toPage();
+      throw new Error("expected PaginationError");
+    } catch (error) {
+      expect(error).toBeInstanceOf(PaginationError);
+      expect((error as PaginationError).code).toBe("query_mismatch");
+    }
+
+    try {
+      await table.query().paginate(2, { pageToken: "bad-token" }).toPage();
+      throw new Error("expected PaginationError");
+    } catch (error) {
+      expect(error).toBeInstanceOf(PaginationError);
+      expect((error as PaginationError).code).toBe("invalid_token");
+    }
+  });
+});

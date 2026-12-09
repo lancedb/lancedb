@@ -76,6 +76,9 @@ fn error_payload(err: &LanceError) -> String {
 fn error_code(err: &LanceError) -> &'static str {
     match err {
         err if err.unsupported_metadata().is_some() => "UnsupportedMetadata",
+        err if err.pagination_error().is_some() => {
+            err.pagination_error().expect("checked is_some").code()
+        }
         LanceError::InvalidTableName { .. } => "InvalidTableName",
         LanceError::InvalidInput { .. } => "InvalidInput",
         LanceError::TableNotFound { .. } => "TableNotFound",
@@ -116,6 +119,12 @@ fn error_code(err: &LanceError) -> &'static str {
 }
 
 fn insert_fields(err: &LanceError, meta: &mut Map<String, Value>) {
+    if let Some(lancedb::query::PaginationError::SnapshotExpired { version, .. }) =
+        err.pagination_error()
+    {
+        meta.insert("snapshotVersion".to_owned(), json!(version));
+        return;
+    }
     match err {
         LanceError::InvalidTableName { name, .. } | LanceError::TableAlreadyExists { name } => {
             meta.insert("tableName".to_owned(), json!(name));

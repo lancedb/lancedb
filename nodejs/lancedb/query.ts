@@ -19,7 +19,11 @@ import {
   vectorFromArray,
 } from "./arrow";
 import { isBlobDescriptorField, isBlobField } from "./blob";
-import { UnsupportedMetadataError, bindErrorTranslator } from "./errors";
+import {
+  InvalidInputError,
+  UnsupportedMetadataError,
+  bindErrorTranslator,
+} from "./errors";
 import { Expr } from "./expr";
 import { type IvfPqOptions } from "./indices";
 import {
@@ -34,7 +38,11 @@ import {
   TakeQuery as NativeTakeQuery,
   VectorQuery as NativeVectorQuery,
 } from "./native";
-import { QueryResult, normalizeTrackTotalHits } from "./query_result";
+import {
+  QueryPage,
+  QueryResult,
+  normalizeTrackTotalHits,
+} from "./query_result";
 import { Reranker } from "./rerankers";
 
 export async function* RecordBatchIterator(
@@ -783,17 +791,23 @@ export class QueryBase<
    */
   async toResult(options?: {
     trackTotalHits?: boolean | number | bigint;
+    timeoutMs?: number;
   }): Promise<QueryResult> {
     for (const field of Object.keys(options ?? {})) {
-      if (field !== "trackTotalHits") {
+      if (field !== "trackTotalHits" && field !== "timeoutMs") {
         throw new UnsupportedMetadataError(
           `Unknown query metadata option: ${field}`,
         );
       }
     }
     const [track, cap] = normalizeTrackTotalHits(options?.trackTotalHits);
+    if (options?.timeoutMs !== undefined) {
+      validateU32Integer(options.timeoutMs, "timeoutMs");
+    }
     const query = await this.getInner(track);
-    return new QueryResult(await query.executeWithMetadata(track, cap));
+    return new QueryResult(
+      await query.executeWithMetadata(track, cap, options?.timeoutMs),
+    );
   }
 
   /**
@@ -1084,6 +1098,89 @@ export class StandardQueryBase<
         inner.fullTextSearch({ query: query.inner });
       }
     });
+    return this;
+  }
+
+  /**
+   * @hidden
+   */
+  protected isPaginated = false;
+
+  /**
+   * @hidden
+   */
+  markPaginated(paginated: boolean): void {
+    this.isPaginated = paginated;
+  }
+
+  /**
+   * Execute one page of a cursor-paginated query.
+   *
+   * Requires {@link StandardQueryBase#paginate} to be configured on the query.
+   */
+  async toPage(options?: {
+    trackTotalHits?: boolean | number | bigint;
+    timeoutMs?: number;
+  }): Promise<QueryPage> {
+    if (!this.isPaginated) {
+      throw new InvalidInputError(
+        "toPage() requires paginate(pageSize) to be configured",
+      );
+    }
+    const result = await this.toResult(options);
+    const batches: RecordBatch[] = [];
+    try {
+      for await (const batch of result) {
+        batches.push(batch);
+      }
+      return new QueryPage(batches, result.schema(), result.metadata());
+    } finally {
+      await result.close();
+    }
+  }
+
+  /**
+   * Enable snapshot-bound cursor pagination returning at most `pageSize` rows per page.
+   *
+   * Execute paginated queries with {@link toPage} or {@link toResult}.
+   * Cannot be combined with explicit {@link limit} or {@link offset};
+   * use `options.maxResults` or {@link maxResults} for a total cap across pages.
+   */
+  paginate(
+    pageSize: number,
+    options?: { pageToken?: string; maxResults?: number },
+  ): this {
+    validateU32Integer(pageSize, "pageSize");
+    if (pageSize <= 0) {
+      throw new InvalidInputError("pageSize must be greater than 0");
+    }
+    this.isPaginated = true;
+    this.doCall((inner: NativeQueryType) => inner.paginate(pageSize));
+    if (options?.pageToken !== undefined) {
+      this.pageToken(options.pageToken);
+    }
+    if (options?.maxResults !== undefined) {
+      this.maxResults(options.maxResults);
+    }
+    return this;
+  }
+
+  /**
+   * Resume a cursor-paginated query from the previous page's opaque token.
+   */
+  pageToken(token: string): this {
+    this.isPaginated = true;
+    this.doCall((inner: NativeQueryType) => inner.pageToken(token));
+    return this;
+  }
+
+  /**
+   * Cap the total number of rows emitted across all pages.
+   */
+  maxResults(maxResults: number): this {
+    validateU32Integer(maxResults, "maxResults");
+    this.isPaginated = true;
+    this.doCall((inner: NativeQueryType) => inner.maxResults(maxResults));
     return this;
   }
 
@@ -1746,19 +1843,25 @@ export class Query extends StandardQueryBase<NativeQuery> {
    */
   nearestTo(vector: IntoVector): VectorQuery {
     const inner = this.inner;
+    let vectorQuery: VectorQuery;
     if (inner instanceof Promise) {
       const nativeQuery = inner.then(async (resolvedInner) =>
         nearestToNative(resolvedInner, await vector),
       );
-      return new VectorQuery(nativeQuery, this.blobContext);
-    }
-    if (vector instanceof Promise) {
-      return new VectorQuery(
+      vectorQuery = new VectorQuery(nativeQuery, this.blobContext);
+    } else if (vector instanceof Promise) {
+      vectorQuery = new VectorQuery(
         vector.then((resolvedVector) => nearestToNative(inner, resolvedVector)),
         this.blobContext,
       );
+    } else {
+      vectorQuery = new VectorQuery(
+        nearestToNative(inner, vector),
+        this.blobContext,
+      );
     }
-    return new VectorQuery(nearestToNative(inner, vector), this.blobContext);
+    vectorQuery.markPaginated(this.isPaginated);
+    return vectorQuery;
   }
 
   nearestToText(query: string | FullTextQuery, columns?: string[]): Query {

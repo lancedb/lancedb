@@ -683,6 +683,29 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
         query: &AnyQuery,
         options: QueryExecutionOptions,
     ) -> Result<DatasetRecordBatchStream>;
+    /// Execute a query and publish final metadata (including cursor pagination
+    /// tokens and optional `total_hits`) at clean stream EOF.
+    #[doc(hidden)]
+    async fn query_with_metadata(
+        &self,
+        query: &AnyQuery,
+        options: QueryExecutionOptions,
+        fields: crate::query::MetadataRequest,
+    ) -> Result<crate::query::QueryResult> {
+        if query.base().pagination.is_some() {
+            return Err(Error::pagination_unsupported(
+                "this table does not support cursor pagination",
+            ));
+        }
+        if fields.total_hits != crate::query::TrackTotalHits::Off {
+            return Err(Error::metadata_unsupported(
+                "this table does not support total_hits",
+            ));
+        }
+        Ok(crate::query::QueryResult::from_batches(
+            self.query(query, options).await?.into(),
+        ))
+    }
     /// Explain the plan for a query.
     async fn explain_plan(&self, query: &AnyQuery, verbose: bool) -> Result<String> {
         let plan = self.create_plan(query, Default::default()).await?;
@@ -5109,6 +5132,35 @@ impl BaseTable for NativeTable {
         options: QueryExecutionOptions,
     ) -> Result<DatasetRecordBatchStream> {
         query::execute_query(self, query, options).await
+    }
+
+    async fn query_with_metadata(
+        &self,
+        query: &AnyQuery,
+        options: QueryExecutionOptions,
+        fields: crate::query::MetadataRequest,
+    ) -> Result<crate::query::QueryResult> {
+        match query {
+            AnyQuery::Query(request) => {
+                query::execute_with_metadata(self, request, options, fields).await
+            }
+            AnyQuery::VectorQuery(_) => {
+                if query.base().pagination.is_some() {
+                    let _ = crate::query::validate_pagination_request(query)?;
+                    return Err(Error::pagination_unsupported(
+                        "vector and hybrid search cursor pagination is not supported",
+                    ));
+                }
+                if fields.total_hits != crate::query::TrackTotalHits::Off {
+                    return Err(Error::metadata_unsupported(
+                        "this query does not support total_hits",
+                    ));
+                }
+                Ok(crate::query::QueryResult::from_batches(
+                    query::execute_query(self, query, options).await?.into(),
+                ))
+            }
+        }
     }
 
     async fn analyze_plan(

@@ -60,10 +60,13 @@ mod hybrid;
 mod metadata;
 #[doc(hidden)]
 pub mod metadata_reader;
+mod pagination;
 pub use lance::dataset::scanner::{
     HitRelation, MetadataRequest, QueryMetadata, TotalHits, TrackTotalHits,
 };
 pub use metadata::{MetadataAccessError, MetadataHandle, QueryResult, UnsupportedMetadata};
+pub use pagination::{PaginationError, QueryPage};
+pub(crate) use pagination::{PaginationRequest, collect_query_page, validate_pagination_request};
 pub(crate) mod wal_fusion; // WAL-PK-FUSION: delete with the module.
 
 pub(crate) const DEFAULT_TOP_K: usize = 10;
@@ -618,6 +621,49 @@ pub trait QueryBase {
     /// `use_rte(false)` is set, because a base-only read would silently
     /// exclude un-compacted RTE data.
     fn use_rte(self, enable: bool) -> Self;
+
+    /// Enable snapshot-bound cursor pagination returning at most `page_size` rows per page.
+    ///
+    /// Execute paginated queries with [`ExecutableQuery::execute_page`] or
+    /// [`ExecutableQuery::execute_with_metadata`] to receive [`QueryMetadata::next_page_token`].
+    /// Cannot be combined with explicit [`QueryBase::limit`] or [`QueryBase::offset`];
+    /// use [`QueryBase::max_results`] to cap total rows across pages.
+    fn paginate(mut self, page_size: usize) -> Self
+    where
+        Self: HasQuery + Sized,
+    {
+        self.mut_query()
+            .pagination
+            .get_or_insert_default()
+            .page_size = Some(page_size);
+        self
+    }
+
+    /// Resume a cursor-paginated query from an opaque token returned by the previous page.
+    ///
+    /// Passing an empty string starts from the first page.
+    fn page_token(mut self, token: impl Into<String>) -> Self
+    where
+        Self: HasQuery + Sized,
+    {
+        self.mut_query()
+            .pagination
+            .get_or_insert_default()
+            .page_token = Some(token.into());
+        self
+    }
+
+    /// Cap the total number of rows emitted across all pages of a paginated query.
+    fn max_results(mut self, max_results: usize) -> Self
+    where
+        Self: HasQuery + Sized,
+    {
+        self.mut_query()
+            .pagination
+            .get_or_insert_default()
+            .max_results = Some(max_results);
+        self
+    }
 }
 
 pub trait HasQuery {
@@ -626,12 +672,16 @@ pub trait HasQuery {
 
 impl<T: HasQuery> QueryBase for T {
     fn limit(mut self, limit: usize) -> Self {
-        self.mut_query().limit = Some(limit);
+        let query = self.mut_query();
+        query.limit = Some(limit);
+        query.explicit_limit = true;
         self
     }
 
     fn offset(mut self, offset: usize) -> Self {
-        self.mut_query().offset = Some(offset);
+        let query = self.mut_query();
+        query.offset = Some(offset);
+        query.explicit_offset = true;
         self
     }
 
@@ -870,6 +920,27 @@ pub trait ExecutableQuery {
         }
     }
 
+    /// Execute one page of a cursor-paginated query with default execution options.
+    ///
+    /// Requires [`QueryBase::paginate`] to be configured on the query.
+    fn execute_page(&self) -> impl Future<Output = Result<QueryPage>> + Send {
+        self.execute_page_with_options(
+            QueryExecutionOptions::default().with_optional_max_batch_length(None),
+        )
+    }
+
+    /// Execute one page of a cursor-paginated query with explicit execution options.
+    ///
+    /// Requires [`QueryBase::paginate`] to be configured on the query.
+    fn execute_page_with_options(
+        &self,
+        _options: QueryExecutionOptions,
+    ) -> impl Future<Output = Result<QueryPage>> + Send {
+        std::future::ready(Err(Error::pagination_unsupported(
+            "this query implementation does not support cursor pagination",
+        )))
+    }
+
     /// Explain the plan for a query
     ///
     /// This will create a string representation of the plan that will be used to
@@ -1070,6 +1141,17 @@ pub struct QueryRequest {
     ///   write spec.
     /// - `Some(false)` reads only the base table, bypassing the RTE.
     pub use_rte: Option<bool>,
+
+    /// Cursor pagination settings configured via [`QueryBase::paginate`],
+    /// [`QueryBase::page_token`], and [`QueryBase::max_results`].
+    pub(crate) pagination: Option<PaginationRequest>,
+
+    /// Whether [`QueryBase::limit`] was explicitly called by the caller (distinct
+    /// from implicit `DEFAULT_TOP_K` set by `full_text_search()` / `nearest_to()`).
+    pub(crate) explicit_limit: bool,
+
+    /// Whether [`QueryBase::offset`] was explicitly called by the caller.
+    pub(crate) explicit_offset: bool,
 }
 
 #[derive(Clone)]
@@ -1109,6 +1191,9 @@ impl Default for QueryRequest {
             ordered_results: true,
             scan_in_order: None,
             use_rte: None,
+            pagination: None,
+            explicit_limit: false,
+            explicit_offset: false,
         }
     }
 }
@@ -1423,6 +1508,11 @@ impl ExecutableQuery for Query {
         &self,
         options: QueryExecutionOptions,
     ) -> Result<SendableRecordBatchStream> {
+        if self.request.pagination.is_some() {
+            return Err(Error::InvalidInput {
+                message: "paginated queries require execute_page() or execute_with_metadata() to receive next_page_token".to_string(),
+            });
+        }
         if let Some(rerank) = self.single_search_rerank() {
             let candidates =
                 self.inner_execute_with_options(options.without_output_batch_length_limit());
@@ -1447,16 +1537,26 @@ impl ExecutableQuery for Query {
         options: QueryExecutionOptions,
         fields: MetadataRequest,
     ) -> Result<QueryResult> {
-        if fields.total_hits == TrackTotalHits::Off {
+        if self.request.pagination.is_none() && fields.total_hits == TrackTotalHits::Off {
             return Ok(QueryResult::from_batches(
                 self.execute_with_options(options).await?,
             ));
         }
-        let table = self
-            .parent
-            .as_native()
-            .ok_or_else(|| Error::metadata_unsupported("this table does not support total_hits"))?;
-        crate::table::query::execute_with_metadata(table, &self.request, options, fields).await
+        self.parent
+            .query_with_metadata(&AnyQuery::Query(self.request.clone()), options, fields)
+            .await
+    }
+
+    async fn execute_page_with_options(&self, options: QueryExecutionOptions) -> Result<QueryPage> {
+        if self.request.pagination.is_none() {
+            return Err(Error::InvalidInput {
+                message: "execute_page() requires paginate(page_size) to be configured".to_string(),
+            });
+        }
+        let result = self
+            .execute_with_metadata(options, MetadataRequest::new())
+            .await?;
+        collect_query_page(result).await
     }
 
     async fn explain_plan(&self, verbose: bool) -> Result<String> {
@@ -2322,6 +2422,11 @@ impl ExecutableQuery for VectorQuery {
         &self,
         options: QueryExecutionOptions,
     ) -> Result<SendableRecordBatchStream> {
+        if self.request.base.pagination.is_some() {
+            return Err(Error::InvalidInput {
+                message: "paginated queries require execute_page() or execute_with_metadata() to receive next_page_token".to_string(),
+            });
+        }
         if self.request.base.full_text_search.is_some() {
             let hybrid_result = async move { self.execute_hybrid(options).await }
                 .boxed()
@@ -2335,6 +2440,39 @@ impl ExecutableQuery for VectorQuery {
             return rerank.execute(candidates, options).await;
         }
         self.inner_execute_with_options(options).await
+    }
+
+    async fn execute_with_metadata(
+        &self,
+        options: QueryExecutionOptions,
+        fields: MetadataRequest,
+    ) -> Result<QueryResult> {
+        if self.request.base.pagination.is_some() {
+            let _ = validate_pagination_request(&AnyQuery::VectorQuery(self.request.clone()))?;
+            return Err(Error::pagination_unsupported(
+                "vector and hybrid search cursor pagination is not supported",
+            ));
+        }
+        if fields.total_hits != TrackTotalHits::Off {
+            return Err(Error::metadata_unsupported(
+                "this query does not support total_hits",
+            ));
+        }
+        Ok(QueryResult::from_batches(
+            self.execute_with_options(options).await?,
+        ))
+    }
+
+    async fn execute_page_with_options(&self, options: QueryExecutionOptions) -> Result<QueryPage> {
+        if self.request.base.pagination.is_none() {
+            return Err(Error::InvalidInput {
+                message: "execute_page() requires paginate(page_size) to be configured".to_string(),
+            });
+        }
+        let result = self
+            .execute_with_metadata(options, MetadataRequest::new())
+            .await?;
+        collect_query_page(result).await
     }
 
     async fn output_schema(&self) -> Result<SchemaRef> {

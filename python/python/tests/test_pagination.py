@@ -1,0 +1,256 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright The LanceDB Authors
+
+import pyarrow as pa
+import pytest
+
+import lancedb
+from lancedb.exceptions import (
+    InvalidPageTokenError,
+    MetadataCancelled,
+    MetadataPending,
+    PaginationUnsupportedError,
+    QueryMismatchError,
+    SnapshotMismatchError,
+)
+from lancedb.query_result import QueryMetadata, QueryPage, TotalHits
+
+
+def test_query_metadata_one_arg_backward_compat():
+    meta = QueryMetadata(TotalHits(5, "eq"))
+    assert meta.total_hits == TotalHits(5, "eq")
+    assert meta.next_page_token is None
+
+
+def test_sync_three_row_default_options_tokens_and_cancellation(tmp_path):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "items",
+        data=[
+            {"id": 10, "label": "a"},
+            {"id": 20, "label": "b"},
+            {"id": 30, "label": "c"},
+        ],
+    )
+
+    # Default track_total_hits=False via to_result() must publish tokens on Pages 1-2
+    # and None on Page 3.
+    token = None
+    seen_ids = []
+    tokens = []
+    for _ in range(3):
+        query = table.search().paginate(1, page_token=token)
+        with query.to_result() as result:
+            with pytest.raises(MetadataPending):
+                result.metadata()
+            for batch in result:
+                seen_ids.extend(batch.column("id").to_pylist())
+            meta = result.metadata()
+            assert meta.total_hits is None
+            tokens.append(meta.next_page_token)
+            token = meta.next_page_token
+
+    assert seen_ids == [10, 20, 30]
+    assert tokens[0] is not None
+    assert tokens[1] is not None
+    assert tokens[2] is None
+
+    # Cancelling before EOF must NOT publish next_page_token.
+    result = table.search().paginate(1).to_result()
+    result.close()
+    with pytest.raises(MetadataCancelled):
+        result.metadata()
+
+
+def test_sync_to_page_order_by_max_results_and_total_hits(tmp_path):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "scored",
+        data=[
+            {"id": 1, "score": 30},
+            {"id": 2, "score": None},
+            {"id": 3, "score": 10},
+            {"id": 4, "score": 20},
+            {"id": 5, "score": None},
+        ],
+    )
+
+    p1 = (
+        table.search()
+        .order_by([("score", "asc")])
+        .select(["id"])
+        .paginate(2, max_results=4)
+        .to_page(track_total_hits=True)
+    )
+    assert isinstance(p1, QueryPage)
+    assert len(p1) == 2
+    assert p1.has_more is True
+    assert p1.next_page_token is not None
+    assert p1.metadata.total_hits == TotalHits(5, "eq")
+    assert [row["id"] for row in p1.to_list()] == [3, 4]
+    assert p1.to_arrow().num_rows == 2
+    assert len(p1.to_pandas()) == 2
+
+    # Page 2 changes page_size and projection while keeping max_results=4.
+    p2 = (
+        table.search()
+        .order_by([("score", "asc")])
+        .select(["id", "score"])
+        .paginate(3, page_token=p1.next_page_token, max_results=4)
+        .to_page()
+    )
+    assert len(p2) == 2
+    assert p2.has_more is False
+    assert p2.next_page_token is None
+    assert [row["id"] for row in p2.to_list()] == [1, 2]
+    assert set(p2.schema.names) == {"id", "score"}
+
+    # Empty page preserves schema cleanly.
+    empty = table.search().where("id > 999").paginate(2).to_page()
+    assert len(empty) == 0
+    assert empty.has_more is False
+    assert empty.next_page_token is None
+    assert empty.to_arrow().schema.names == ["id", "score"]
+    assert empty.to_list() == []
+
+
+def test_sync_d1_guards_and_error_types(tmp_path):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "items",
+        data=[
+            {"id": 1, "text": "hello", "vector": [1.0, 0.0]},
+            {"id": 2, "text": "world", "vector": [0.0, 1.0]},
+            {"id": 3, "text": "hello world", "vector": [1.0, 1.0]},
+        ],
+    )
+
+    # Explicit limit(0), limit(10), offset(0) rejected in both call orders.
+    for query in [
+        table.search().limit(0).paginate(2),
+        table.search().paginate(2).limit(0),
+        table.search().limit(10).paginate(2),
+        table.search().paginate(2).limit(10),
+        table.search().offset(0).paginate(2),
+        table.search().paginate(2).offset(0),
+        table.search().page_token("lpt1.abc"),
+        table.search().max_results(5),
+    ]:
+        with pytest.raises(ValueError):
+            query.to_page()
+
+    # Invalid page_size values rejected immediately.
+    with pytest.raises(ValueError):
+        table.search().paginate(0)
+    with pytest.raises(ValueError):
+        table.search().paginate(-1)
+
+    # to_page() without paginate() rejected.
+    with pytest.raises(ValueError):
+        table.search().to_page()
+
+    # Legacy non-metadata terminals reject paginated queries.
+    with pytest.raises(ValueError, match="to_page"):
+        table.search().paginate(2).to_arrow()
+    with pytest.raises(ValueError, match="to_page"):
+        table.search().paginate(2).to_batches()
+
+    # Vector and hybrid search fail closed with PaginationUnsupportedError.
+    with pytest.raises(PaginationUnsupportedError):
+        table.search([1.0, 0.0]).paginate(2).to_page()
+    with pytest.raises(PaginationUnsupportedError):
+        table.search(query_type="hybrid").vector([1.0, 0.0]).text("hello").paginate(
+            2
+        ).to_page()
+
+    # Namespace query pushdown fails closed with PaginationUnsupportedError.
+    orig_pushdown = table._uses_python_query_pushdown
+    try:
+        table._uses_python_query_pushdown = lambda _req: True
+        with pytest.raises(PaginationUnsupportedError, match="namespace"):
+            table.search().paginate(2).to_page()
+    finally:
+        table._uses_python_query_pushdown = orig_pushdown
+
+    # Snapshot pinning across concurrent write, QueryMismatchError, and
+    # InvalidPageTokenError.
+    p1 = table.search().paginate(2).to_page()
+    table.add([{"id": 4, "text": "extra", "vector": [0.5, 0.5]}])
+    p2 = table.search().paginate(2, page_token=p1.next_page_token).to_page()
+    assert [row["id"] for row in p2.to_list()] == [3]
+    assert p2.has_more is False
+
+    with pytest.raises(QueryMismatchError):
+        table.search().where("id > 0").paginate(
+            2, page_token=p1.next_page_token
+        ).to_page()
+
+    with pytest.raises(InvalidPageTokenError):
+        table.search().paginate(2, page_token="not-a-valid-token").to_page()
+
+    # Drop + recreate at same version triggers SnapshotMismatchError.
+    old_version = table.version
+    old_token = table.search().paginate(1).to_page().next_page_token
+    db.drop_table("items")
+    recreated = db.create_table(
+        "items", data=[{"id": 100, "text": "new", "vector": [0.0, 0.0]}]
+    )
+    while recreated.version < old_version:
+        recreated.add([{"id": 200, "text": "more", "vector": [1.0, 1.0]}])
+    with pytest.raises(SnapshotMismatchError):
+        recreated.search().paginate(1, page_token=old_token).to_page()
+
+
+@pytest.mark.asyncio
+async def test_async_three_row_default_options_tokens_cancellation_and_to_page(
+    tmp_path,
+):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table(
+        "items",
+        data=pa.table({"id": [10, 20, 30], "label": ["a", "b", "c"]}),
+    )
+
+    token = None
+    seen_ids = []
+    tokens = []
+    for _ in range(3):
+        query = table.query().paginate(1, page_token=token)
+        async with await query.to_result() as result:
+            with pytest.raises(MetadataPending):
+                result.metadata()
+            async for batch in result:
+                seen_ids.extend(batch.column("id").to_pylist())
+            meta = result.metadata()
+            assert meta.total_hits is None
+            tokens.append(meta.next_page_token)
+            token = meta.next_page_token
+
+    assert seen_ids == [10, 20, 30]
+    assert tokens[0] is not None
+    assert tokens[1] is not None
+    assert tokens[2] is None
+
+    # Early close must NOT publish next_page_token.
+    result = await table.query().paginate(1).to_result()
+    await result.close()
+    with pytest.raises(MetadataCancelled):
+        result.metadata()
+
+    # Async to_page() + to_arrow() rejection + D1 checks.
+    p1 = await table.query().paginate(2).to_page(track_total_hits=True)
+    assert len(p1) == 2
+    assert p1.has_more is True
+    assert p1.metadata.total_hits == TotalHits(3, "eq")
+    p2 = await table.query().paginate(2).page_token(p1.next_page_token).to_page()
+    assert len(p2) == 1
+    assert p2.has_more is False
+
+    with pytest.raises(ValueError, match="to_page"):
+        await table.query().paginate(2).to_arrow()
+    with pytest.raises(ValueError):
+        await table.query().limit(10).paginate(2).to_page()
+    with pytest.raises(ValueError):
+        await table.query().paginate(2).offset(0).to_page()
+    with pytest.raises(PaginationUnsupportedError):
+        await table.query().nearest_to([1.0, 0.0]).paginate(2).to_page()

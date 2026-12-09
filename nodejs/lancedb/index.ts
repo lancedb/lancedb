@@ -150,6 +150,7 @@ export type {
 } from "./profiling";
 
 export {
+  QueryPage,
   QueryResult,
   QueryMetadata,
   TotalHits,
@@ -296,6 +297,7 @@ export {
   UnsupportedMetadataError,
   ObjectStoreError,
   OtherError,
+  PaginationError,
   RetryError,
   SchemaError,
   SqlError,
@@ -306,7 +308,7 @@ export {
   isAlreadyExistsError,
   isLanceError,
 } from "./errors";
-export type { LanceErrorOptions } from "./errors";
+export type { LanceErrorOptions, PaginationErrorCode } from "./errors";
 export { IntoSql, packBits } from "./util";
 export { Expr, col, lit, litBool, litInt, func } from "./expr";
 export type { ExprLike } from "./expr";

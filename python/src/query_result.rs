@@ -60,6 +60,18 @@ impl NativeQueryResult {
             .map(|hits| (hits.value, hits.relation.as_str())))
     }
 
+    fn next_page_token(&self) -> PyResult<Option<String>> {
+        let metadata = self
+            .0
+            .metadata()
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(metadata.next_page_token.clone())
+    }
+
+    fn schema(&self, py: Python<'_>) -> PyResult<pyo3::Py<PyAny>> {
+        self.0.schema().to_pyarrow(py).map(Bound::unbind)
+    }
+
     fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let reader = self.0.clone();
         future_into_py(py, async move {
