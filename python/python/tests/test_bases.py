@@ -12,8 +12,11 @@ def test_add_bases_accepts_named_and_dataset_root(tmp_path):
     parent = tmp_path / "parent"
     media.mkdir()
     parent.mkdir()
+    payload = b"sample blob"
+    photo = media / "photo.bin"
+    photo.write_bytes(payload)
     db = lancedb.connect(tmp_path / "db")
-    schema = pa.schema([pa.field("id", pa.int64())])
+    schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("image")])
     table = db.create_table("photos", schema=schema)
     table.add_bases(
         [
@@ -21,6 +24,16 @@ def test_add_bases_accepts_named_and_dataset_root(tmp_path):
             lancedb.BasePath(path=parent.as_uri(), name="parent", is_dataset_root=True),
         ]
     )
+    table.add(
+        pa.RecordBatch.from_arrays(
+            [pa.array([1], pa.int64()), lancedb.blob_uri_array([photo.as_uri()])],
+            schema=schema,
+        )
+    )
+
+    reopened = db.open_table("photos")
+    hits = reopened.search().with_row_id(True).to_arrow()
+    assert reopened.fetch_blobs("image", hits).to_pylist() == [payload]
 
 
 def test_add_bases_accepts_two_unnamed_paths(tmp_path):

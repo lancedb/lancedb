@@ -6,7 +6,7 @@ use std::sync::Arc;
 use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use lance::dataset::{WriteMode, WriteParams};
-use lancedb::{BasePath, Result, connect, connect_namespace, table::WriteOptions};
+use lancedb::{BasePath, Error, Result, connect, connect_namespace, table::WriteOptions};
 use tempfile::tempdir;
 use url::Url;
 
@@ -84,6 +84,36 @@ async fn test_add_bases_accepts_two_unnamed_paths() -> Result<()> {
             BasePath::new(0, file_uri(&other), None, false),
         ])
         .await
+}
+
+#[tokio::test]
+async fn test_add_bases_rejects_empty_path_without_committing() -> Result<()> {
+    let tmp = tempdir().unwrap();
+    let db = connect(tmp.path().join("db").to_str().unwrap())
+        .execute()
+        .await?;
+    let table = db.create_empty_table("t", empty_schema()).execute().await?;
+    let initial_version = table.version().await?;
+    let media = tmp.path().join("media");
+    std::fs::create_dir(&media).unwrap();
+
+    let error = table
+        .add_bases(vec![
+            BasePath::new(0, file_uri(&media), Some("media".into()), false),
+            BasePath::new(0, String::new(), None, false),
+        ])
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        Error::InvalidInput { message } if message.contains("path must not be empty")
+    ));
+
+    let reopened = db.open_table("t").execute().await?;
+    assert_eq!(reopened.version().await?, initial_version);
+    let dataset = reopened.dataset().unwrap().get().await?;
+    assert!(dataset.manifest().base_paths.is_empty());
+    Ok(())
 }
 
 #[tokio::test]

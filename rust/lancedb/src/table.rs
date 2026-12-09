@@ -1634,9 +1634,9 @@ impl Table {
 
     /// Register additional storage bases on the latest version of an Embedded table.
     ///
-    /// Use a non-root base to register a prefix for external blob URIs. Lance
-    /// assigns an ID when the input base's ID is zero. Passing no bases is a
-    /// no-op on an Embedded table.
+    /// Use a non-root base to register a prefix for external blob URIs. Each
+    /// base must have a nonempty path. Lance assigns an ID when the input
+    /// base's ID is zero. Passing no bases is a no-op on an Embedded table.
     ///
     /// ```
     /// # use lancedb::{BasePath, Result, Table};
@@ -5214,6 +5214,11 @@ impl BaseTable for NativeTable {
     async fn add_bases(&self, bases: Vec<BasePath>) -> Result<()> {
         if bases.is_empty() {
             return self.dataset.ensure_mutable();
+        }
+        if bases.iter().any(|base| base.path.is_empty()) {
+            return Err(Error::InvalidInput {
+                message: "Storage base path must not be empty".into(),
+            });
         }
         let dataset = self.dataset.writable_dataset().await?;
         let updated = dataset.add_bases(bases, None).await?;
