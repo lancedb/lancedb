@@ -2600,6 +2600,7 @@ async def test_remote_refresh_async_returns_typed_terminal_result(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_table", [True, False])
 async def test_resume_refresh_returns_typed_successor(async_table):
+    job_read_paths = []
     terminal = {
         "rows_assigned": 12,
         "rows_failed": 0,
@@ -2616,8 +2617,15 @@ async def test_resume_refresh_returns_typed_successor(async_table):
         elif request.path == "/v1/table/test/resume_refresh":
             assert body == {"job_id": "failed"}
             response = {"job_id": "successor"}
+        elif request.path == "/v1/jobs/wait":
+            assert body["job_id"] == "successor"
+            job_read_paths.append(request.path)
+            request.send_response(404)
+            request.end_headers()
+            return
         elif request.path == "/v1/jobs/describe":
             assert body["job_id"] == "successor"
+            job_read_paths.append(request.path)
             response = {
                 "job_id": "successor",
                 "job_type": "function_refresh",
@@ -2642,6 +2650,7 @@ async def test_resume_refresh_returns_typed_successor(async_table):
             job = table.resume_refresh("failed")
             result = job.wait(timeout=timedelta(seconds=30))
 
+    assert job_read_paths == ["/v1/jobs/wait", "/v1/jobs/describe"]
     assert job.id() == "successor"
     assert isinstance(result, lancedb.RefreshColumnResult)
     assert result.model_dump(exclude_defaults=True) == terminal
