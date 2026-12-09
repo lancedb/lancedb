@@ -532,7 +532,11 @@ type QueryEmbedding = {
 
 function nearestToEmbedding(inner: NativeQuery, embedding: QueryEmbedding) {
   const query = nearestToNative(inner, embedding.vector);
-  query.column(embedding.column);
+  const { column } = embedding;
+  // Embedding metadata stores a literal name, while column() accepts field paths.
+  query.column(
+    /[.`]/.test(column) ? `\`${column.replaceAll("`", "``")}\`` : column,
+  );
   return query;
 }
 
