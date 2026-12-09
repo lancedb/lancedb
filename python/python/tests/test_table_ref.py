@@ -453,7 +453,7 @@ def test_table_ref_rejects_fields_ignored_by_selected_kind(
 
 
 def test_table_ref_enterprise_capture_and_reopen_pinned_text_table():
-    field = pa.field("training text.v1", pa.string())
+    field = pa.field("training text", pa.string())
     server = _SnapshotServer(field)
     server.publish_version(2, range(100, 110))
     with mock_remote_table(server) as table:
