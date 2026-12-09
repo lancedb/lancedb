@@ -1390,11 +1390,15 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * use.  See @see {@link IvfPqOptions.distanceType} for more details on the different
    * distance metrics available.
    *
-   * Note: if there is a vector index then the distance type used MUST match the distance
-   * type used to train the vector index.  If this is not done then the results will be
-   * invalid.
+   * On an Embedded base-table search, Lance selects the first index trained
+   * with the requested metric. Ordinary queries can fall back to an exact
+   * scan. With `fastSearch` and index use enabled, the query fails if some
+   * vector index covers current fragments on the column but the selected index
+   * is missing or has no coverage. If no vector index covers current
+   * fragments, fast search returns no rows.
    *
-   * By default "l2" is used.
+   * Omit the metric to select the first index candidate. Set `fastSearch(false)`
+   * to allow an exact scan with a metric the column supports.
    */
   distanceType(
     distanceType: Required<IvfPqOptions>["distanceType"],
@@ -1457,13 +1461,12 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
   }
 
   /**
-   * If this is called then any vector index is skipped
+   * Skip the vector index.
    *
-   * An exhaustive (flat) search will be performed.  The query vector will
-   * be compared to every vector in the table.  At high scales this can be
-   * expensive.  However, this is often still useful.  For example, skipping
-   * the vector index can give you ground truth results which you can use to
-   * calculate your recall to select an appropriate value for nprobes.
+   * On an Embedded base-table search, disable `fastSearch` to scan eligible
+   * vectors exhaustively. With fast search enabled, bypassing the index
+   * returns no rows. An exact scan can provide ground truth for measuring
+   * index recall.
    */
   bypassVectorIndex(): VectorQuery {
     this.doVectorCall((inner) => inner.bypassVectorIndex());
