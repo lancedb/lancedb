@@ -4284,6 +4284,36 @@ impl NativeTable {
         }
     }
 
+    fn map_create_insert_error(name: &str, err: lance::Error) -> Error {
+        if matches!(err, lance::Error::DatasetAlreadyExists { .. }) {
+            return Error::TableAlreadyExists {
+                name: name.to_string(),
+            };
+        }
+        // In Lance v16.0.0-beta.11+, when a local CommitHandler returns
+        // `CommitError::OtherError(DatasetAlreadyExists)` after another writer
+        // committed version 1 under the opposite manifest naming scheme (V1 vs V2),
+        // `verify_commit_outcome` sees a scheme mismatch and wraps the handler's
+        // `DatasetAlreadyExists` inside `CommitStatusUnknownError`. Unwrap only
+        // when the underlying source is explicitly `DatasetAlreadyExists` so
+        // genuinely ambiguous I/O failures remain `CommitStatusUnknownError`.
+        if err.is_commit_status_unknown() {
+            let mut source: Option<&(dyn std::error::Error + 'static)> =
+                std::error::Error::source(&err);
+            while let Some(cur) = source {
+                if let Some(lance_err) = cur.downcast_ref::<lance::Error>()
+                    && matches!(lance_err, lance::Error::DatasetAlreadyExists { .. })
+                {
+                    return Error::TableAlreadyExists {
+                        name: name.to_string(),
+                    };
+                }
+                source = cur.source();
+            }
+        }
+        err.into()
+    }
+
     /// Creates a new Table
     ///
     /// # Arguments
@@ -4322,21 +4352,23 @@ impl NativeTable {
             ..Default::default()
         });
         // patch the params if we have a write store wrapper
-        let params = match write_store_wrapper.clone() {
+        let mut params = match write_store_wrapper.clone() {
             Some(wrapper) => params.patch_with_store_wrapper(wrapper)?,
             None => params,
         };
+        if write_store_wrapper.is_none() {
+            crate::database::listing_staging::maybe_attach_atomic_initial_version_commit_handler(
+                uri,
+                &mut params,
+            )
+            .await?;
+        }
 
         let insert_builder = InsertBuilder::new(uri).with_params(&params);
         let dataset = insert_builder
             .execute_stream(batches)
             .await
-            .map_err(|e| match e {
-                lance::Error::DatasetAlreadyExists { .. } => Error::TableAlreadyExists {
-                    name: name.to_string(),
-                },
-                e => e.into(),
-            })?;
+            .map_err(|e| Self::map_create_insert_error(name, e))?;
 
         let id = Self::build_id(&namespace, name);
 
@@ -4476,21 +4508,23 @@ impl NativeTable {
         store_params.storage_options_accessor = Some(accessor);
 
         // Patch the params if we have a write store wrapper
-        let params = match write_store_wrapper.clone() {
+        let mut params = match write_store_wrapper.clone() {
             Some(wrapper) => params.patch_with_store_wrapper(wrapper)?,
             None => params,
         };
+        if write_store_wrapper.is_none() {
+            crate::database::listing_staging::maybe_attach_atomic_initial_version_commit_handler(
+                uri,
+                &mut params,
+            )
+            .await?;
+        }
 
         let insert_builder = InsertBuilder::new(uri).with_params(&params);
         let dataset = insert_builder
             .execute_stream(batches)
             .await
-            .map_err(|e| match e {
-                lance::Error::DatasetAlreadyExists { .. } => Error::TableAlreadyExists {
-                    name: name.to_string(),
-                },
-                e => e.into(),
-            })?;
+            .map_err(|e| Self::map_create_insert_error(name, e))?;
 
         let id = Self::build_id(&namespace, name);
 

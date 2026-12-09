@@ -14,7 +14,7 @@ Add the following dependency to your `pom.xml`:
 <dependency>
     <groupId>com.lancedb</groupId>
     <artifactId>lancedb-core</artifactId>
-    <version>0.43.0-beta.4</version>
+    <version>0.43.0-beta.5</version>
 </dependency>
 ```
 
@@ -54,6 +54,19 @@ LanceNamespace namespaceClient = LanceDbNamespaceClientBuilder.newBuilder()
 | `endpoint(String)` | Custom endpoint URL for LanceDB Enterprise deployments | No |
 | `region(String)` | LanceDB Cloud (legacy) region (default: "us-east-1") | No |
 | `config(String, String)` | Additional configuration parameters | No |
+
+The namespace client returned by `build()` retries typed namespace throttling
+(error code 21) on reads and writes. Reads also retry typed service unavailable
+(error code 17, including HTTP 503, connection failures, and timeouts) and
+internal errors whose messages report an unparsed HTTP 429. All other errors
+return after the first attempt. In particular, the message alone cannot establish
+whether the server applied a write.
+
+A call can make up to four attempts, with base waits of 250 ms, 500 ms, and
+1000 ms plus up to 250 ms of jitter per wait. JNI passes the exception message
+without `Retry-After`, so namespace calls use these delays. Credential refresh
+and namespace commits through the native `Dataset.open` handle bypass this
+policy. The separate RTE client keeps its own 429/503 retry budget.
 
 ### Opening a Table with Vended Credentials
 

@@ -719,12 +719,11 @@ impl Query {
         self.inner = self.inner.clone().offset(offset as usize);
     }
 
-    pub fn fast_search(&mut self) {
-        self.inner = self.inner.clone().fast_search();
-    }
-
-    pub fn _disable_fast_search(&mut self) {
-        self.inner.mut_query().set_fast_search(false);
+    #[pyo3(signature = (enabled=None))]
+    pub fn fast_search(&mut self, enabled: Option<bool>) {
+        self.inner
+            .mut_query()
+            .set_fast_search(enabled.unwrap_or(true));
     }
 
     pub fn use_rte(&mut self, enable: bool) {
@@ -1135,8 +1134,11 @@ impl FTSQuery {
         Ok(())
     }
 
-    pub fn fast_search(&mut self) {
-        self.inner = self.inner.clone().fast_search();
+    #[pyo3(signature = (enabled=None))]
+    pub fn fast_search(&mut self, enabled: Option<bool>) {
+        self.inner
+            .mut_query()
+            .set_fast_search(enabled.unwrap_or(true));
     }
 
     pub fn use_rte(&mut self, enable: bool) {
@@ -1393,8 +1395,11 @@ impl VectorQuery {
         Ok(())
     }
 
-    pub fn fast_search(&mut self) {
-        self.inner = self.inner.clone().fast_search();
+    #[pyo3(signature = (enabled=None))]
+    pub fn fast_search(&mut self, enabled: Option<bool>) {
+        self.inner
+            .mut_query()
+            .set_fast_search(enabled.unwrap_or(true));
     }
 
     pub fn use_rte(&mut self, enable: bool) {
@@ -1636,9 +1641,10 @@ impl HybridQuery {
         Ok(())
     }
 
-    pub fn fast_search(&mut self) {
-        self.inner_vec.fast_search();
-        self.inner_fts.fast_search();
+    #[pyo3(signature = (enabled=None))]
+    pub fn fast_search(&mut self, enabled: Option<bool>) {
+        self.inner_vec.fast_search(enabled);
+        self.inner_fts.fast_search(enabled);
     }
 
     pub fn with_row_id(&mut self) {

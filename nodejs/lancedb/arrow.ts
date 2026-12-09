@@ -827,7 +827,7 @@ export function makeArrowTableInternal(
     finalColumns[field.name] = transposeData(data, field, [], trusted);
   }
 
-  return new ArrowTable(inferredSchema, finalColumns);
+  return tableFromNamedColumns(inferredSchema, finalColumns);
 }
 
 function validateBlobSchema(schema: Schema): void {
@@ -1878,6 +1878,26 @@ export async function fromTableToStreamBuffer(
 }
 
 /**
+ * Build an Arrow table from named vectors without reordering their values.
+ */
+function tableFromNamedColumns(
+  schema: Schema,
+  columns: Record<string, Vector>,
+): ArrowTable {
+  // Arrow pairs an explicit schema with vectors in JavaScript property order,
+  // which moves integer-like names before other names. Only take that fast
+  // path if it already agrees with the schema.
+  const names = Object.keys(columns);
+  if (
+    names.length === schema.fields.length &&
+    names.every((name, index) => name === schema.fields[index].name)
+  ) {
+    return new ArrowTable(schema, columns);
+  }
+  return alignTable(new ArrowTable(columns), schema);
+}
+
+/**
  * Reorder the columns in `batch` so that they agree with the field order in `schema`
  */
 function alignBatch(batch: RecordBatch, schema: Schema): RecordBatch {
@@ -2247,8 +2267,7 @@ function alignTableToSchema(
     }
   }
 
-  // Create new table with aligned schema and columns
-  return new ArrowTable(targetSchema, alignedColumns);
+  return tableFromNamedColumns(targetSchema, alignedColumns);
 }
 
 function createNullVector(field: Field, numRows: number): Vector {

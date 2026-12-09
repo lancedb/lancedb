@@ -31,7 +31,7 @@ class VoyageAIReranker(Reranker):
     top_n : int, default None
         The number of results to return. If None, will return all results.
     return_score : str, default "relevance"
-        options are "relevance" or "all". Only "relevance" is supported for now.
+        options are "relevance" or "all".
     api_key : str, default None
         The API key to use. If None, will use the VOYAGE_API_KEY environment variable.
     truncation : Optional[bool], default True
@@ -96,6 +96,7 @@ class VoyageAIReranker(Reranker):
         result_set = result_set.append_column(
             "_relevance_score", pa.array(scores, type=pa.float32())
         )
+        result_set = self._sort_by_relevance_score(result_set)
 
         return result_set
 

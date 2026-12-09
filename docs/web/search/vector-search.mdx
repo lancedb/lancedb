@@ -47,7 +47,7 @@ import {
 } from '/snippets/search.mdx';
 
 import { PyVectorSearch, TsVectorSearchBody, TsVectorSearchTail } from '/snippets/search_examples.mdx';
-import { RsExampleBody as RsVectorSearchBody, RsExampleTail as RsVectorSearchTail } from '/snippets/search_vector_search.mdx';
+import { RsExampleBody, RsExampleTail } from '/snippets/search_vector_search.mdx';
 import { PyVectorIndexAuto, PyVectorIndexSearchEffort, PyVectorIndexFixedProbes } from '/snippets/indexing.mdx';
 
 Vector search finds similar items by comparing their embeddings: numerical
@@ -84,7 +84,7 @@ an embedding model. The temporary table is removed when the program finishes.
 {TsVectorSearchBody + "\n" + TsVectorSearchTail}
 </CodeBlock>
 <CodeBlock filename="Rust" language="rust" icon="rust">
-{RsVectorSearchBody + "\n" + RsVectorSearchTail}
+{RsExampleBody + "\n" + RsExampleTail}
 </CodeBlock>
 </CodeGroup>
 

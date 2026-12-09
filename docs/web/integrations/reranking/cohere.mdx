@@ -46,7 +46,7 @@ You can specify the type of scores you want the reranker to return. The followin
 |`return_score`| Status | Description |
 | --- | --- | --- |
 | `relevance` | ✅ Supported | Results only have the `_relevance_score` column |
-| `all` | ❌ Not Supported | Results have vector(`_distance`) and FTS(`score`) along with Hybrid Search score(`_relevance_score`) |
+| `all` | ✅ Supported | Results have vector(`_distance`) and FTS(`_score`) along with Hybrid Search score(`_relevance_score`) |
 
 ### Vector Search {#vector-search}
 |`return_score`| Status | Description |
@@ -58,4 +58,4 @@ You can specify the type of scores you want the reranker to return. The followin
 |`return_score`| Status | Description |
 | --- | --- | --- |
 | `relevance` | ✅ Supported | Results only have the `_relevance_score` column |
-| `all` | ✅ Supported | Results have FTS(`score`) along with Hybrid Search score(`_relevance_score`) |
+| `all` | ✅ Supported | Results have FTS(`_score`) along with Hybrid Search score(`_relevance_score`) |
