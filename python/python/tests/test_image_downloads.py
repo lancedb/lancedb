@@ -6,9 +6,9 @@ import io
 import ntpath
 import os
 import ssl
+import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 from urllib.error import HTTPError
@@ -31,6 +31,36 @@ def image_bytes():
     buffer = io.BytesIO()
     Image.new("RGB", (4, 4), color="red").save(buffer, format="PNG")
     return buffer.getvalue()
+
+
+@pytest.fixture(scope="module")
+def tls_files(tmp_path_factory):
+    directory = tmp_path_factory.mktemp("image-server-tls")
+    cert = directory / "cert.pem"
+    key = directory / "key.pem"
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return cert, key
 
 
 @pytest.fixture
@@ -118,9 +148,7 @@ def image_server(image_bytes, request, monkeypatch):
     if scheme == "https":
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
-        context.load_cert_chain(
-            Path(__file__).parent / "fixtures/image-download-test.pem"
-        )
+        context.load_cert_chain(*request.getfixturevalue("tls_files"))
         server.socket = context.wrap_socket(server.socket, server_side=True)
     thread = threading.Thread(
         target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
@@ -177,7 +205,7 @@ def test_download_does_not_drain_redirect_bodies(image_server, image_bytes):
 @pytest.mark.parametrize("ca_variable", ["REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"])
 @pytest.mark.parametrize("ca_kind", ["file", "directory"])
 def test_colpali_honors_ca_bundle(
-    image_server, ca_variable, ca_kind, monkeypatch, tmp_path
+    image_server, ca_variable, ca_kind, monkeypatch, tmp_path, tls_files
 ):
     url, _ = image_server
     for name in (
@@ -192,13 +220,16 @@ def test_colpali_honors_ca_bundle(
         url_retrieve(url + "/image")
     assert isinstance(exc.value.__cause__.reason, ssl.SSLCertVerificationError)
 
-    certificate = Path(__file__).parent / "fixtures/image-download-test.pem"
+    certificate, _ = tls_files
     ca_bundle = certificate
     if ca_kind == "directory":
         ca_bundle = tmp_path / "ca"
         ca_bundle.mkdir()
-        # Precomputed OpenSSL subject hash for the fixed test certificate.
-        (ca_bundle / "3b610858.0").write_bytes(certificate.read_bytes())
+        subject_hash = subprocess.check_output(
+            ["openssl", "x509", "-in", str(certificate), "-noout", "-subject_hash"],
+            text=True,
+        ).strip()
+        (ca_bundle / f"{subject_hash}.0").write_bytes(certificate.read_bytes())
     monkeypatch.setenv(ca_variable, str(ca_bundle))
     if ca_variable == "REQUESTS_CA_BUNDLE":
         # Requests gives its own variable precedence over the cURL fallback.
@@ -216,12 +247,12 @@ def test_colpali_honors_ca_bundle(
 
 
 @pytest.mark.parametrize("image_server", ["http", "https"], indirect=True)
-def test_colpali_redirect_cookies_are_scoped_to_one_download(image_server, monkeypatch):
+def test_colpali_redirect_cookies_are_scoped_to_one_download(
+    image_server, monkeypatch, tls_files
+):
     url, requests = image_server
-    monkeypatch.setenv(
-        "REQUESTS_CA_BUNDLE",
-        str(Path(__file__).parent / "fixtures/image-download-test.pem"),
-    )
+    certificate, _ = tls_files
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(certificate))
     provider = ColPaliEmbeddings.model_construct()
     with prepare_image(provider, url + "/redirect-cookie") as image:
         assert image.size == (4, 4)
