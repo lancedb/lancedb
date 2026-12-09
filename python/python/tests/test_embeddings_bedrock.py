@@ -4,8 +4,10 @@
 import base64
 import io
 import json
+from datetime import datetime, timedelta, timezone
 
 import boto3
+from botocore.awsrequest import AWSResponse
 from botocore.response import StreamingBody
 from botocore.stub import ANY, Stubber
 from PIL import Image, UnidentifiedImageError
@@ -32,12 +34,14 @@ def bedrock_runtime(monkeypatch):
     return runtime
 
 
-def stub_embedding(stub, model_id, response):
+def stub_embedding(stub, model_id, response, truncated=False):
     data = json.dumps(response).encode("utf-8")
+    # A truncated body keeps the full length, so read() raises IncompleteReadError.
+    body = io.BytesIO(data[: len(data) // 2] if truncated else data)
     stub.add_response(
         "invoke_model",
         {
-            "body": StreamingBody(io.BytesIO(data), len(data)),
+            "body": StreamingBody(body, len(data)),
             "contentType": "application/json",
         },
         {
@@ -272,7 +276,7 @@ def test_bedrock_image_rejects_credential_settings(tmp_path, mocker, field, valu
     session.assert_not_called()
 
 
-def test_bedrock_text_restores_credential_settings(tmp_path, mocker):
+def test_bedrock_text_restores_credential_settings(tmp_path, mocker, monkeypatch):
     registry = get_registry()
     model = registry.get("bedrock-text").create(
         profile_name="text-profile",
@@ -289,28 +293,48 @@ def test_bedrock_text_restores_credential_settings(tmp_path, mocker):
     restored = registry.parse_functions(db.open_table("texts").schema.metadata)[
         "vector"
     ].function
-    session = mocker.patch.object(boto3, "Session")
-    client = session.return_value.client
-    sts = mocker.Mock()
-    runtime = mocker.Mock()
-    client.side_effect = [sts, runtime]
-    sts.assume_role.return_value = {
-        "Credentials": {
-            "AccessKeyId": "stub-key",
-            "SecretAccessKey": "stub-secret",
-            "SessionToken": "stub-token",
-        }
-    }
+    config = tmp_path / "aws_config"
+    config.write_text("[profile text-profile]\n")
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
 
-    assert restored.client is runtime
-    session.assert_called_once_with(
-        region_name=model.region, profile_name="text-profile"
-    )
-    sts.assume_role.assert_called_once_with(
+    # Credentials this close to expiring are renewed before the next request.
+    expiration = datetime.now(timezone.utc) + timedelta(minutes=1)
+    sts = mocker.Mock()
+    sts.assume_role.side_effect = [
+        {
+            "Credentials": {
+                "AccessKeyId": "stub-key",
+                "SecretAccessKey": "stub-secret",
+                "SessionToken": token,
+                "Expiration": expiration,
+            }
+        }
+        for token in ("token-1", "token-2")
+    ]
+    tokens = []
+
+    def respond(request, **kwargs):
+        tokens.append(request.headers["X-Amz-Security-Token"])
+        return AWSResponse(request.url, 200, {}, io.BytesIO(b'{"embedding": [1.0]}'))
+
+    create_client = boto3.Session.client
+
+    def client(session, service_name, **kwargs):
+        assert session.profile_name == "text-profile"
+        if service_name == "sts":
+            return sts
+        runtime = create_client(session, service_name, **kwargs)
+        runtime.meta.events.register("before-send.bedrock-runtime", respond)
+        return runtime
+
+    monkeypatch.setattr(boto3.Session, "client", client)
+
+    assert restored.compute_source_embeddings(["a", "b"]) == [[1.0], [1.0]]
+    assert tokens == [b"token-1", b"token-2"]
+    sts.assume_role.assert_called_with(
         RoleArn="arn:aws:iam::123456789012:role/TextRole",
         RoleSessionName="text-session",
     )
-    assert client.call_args.kwargs["aws_session_token"] == "stub-token"
 
 
 def test_bedrock_text_cohere_v3(bedrock_runtime, mocker):
@@ -330,6 +354,35 @@ def test_bedrock_text_cohere_v3(bedrock_runtime, mocker):
         {"texts": ["document"], "input_type": "search_document"},
         {"texts": ["query"], "input_type": "search_query"},
     ]
+
+
+def test_bedrock_text_retries_each_request(bedrock_runtime, mocker):
+    sleep = mocker.patch("lancedb.embeddings.utils.time.sleep")
+    model_id = "amazon.titan-embed-text-v2:0"
+    model = get_registry().get("bedrock-text").create(name=model_id, max_retries=1)
+    invoke = mocker.spy(bedrock_runtime, "invoke_model")
+    with Stubber(bedrock_runtime) as stub:
+        stub_embedding(stub, model_id, {"embedding": [1.0]}, truncated=True)
+        stub_embedding(stub, model_id, {"embedding": [1.0]})
+        stub.add_client_error(
+            "invoke_model",
+            service_error_code="ThrottlingException",
+            http_status_code=429,
+        )
+        stub_embedding(stub, model_id, {"embedding": [2.0]})
+        stub.add_client_error(
+            "invoke_model",
+            service_error_code="ValidationException",
+            http_status_code=400,
+        )
+        assert model.compute_source_embeddings_with_retry(["a", "b"]) == [[1.0], [2.0]]
+        with pytest.raises(ValueError, match="ValidationException"):
+            model.compute_query_embeddings_with_retry("c")
+        stub.assert_no_pending_responses()
+
+    assert sleep.call_count == 2
+    bodies = [json.loads(call.kwargs["body"]) for call in invoke.call_args_list]
+    assert [body["inputText"] for body in bodies] == ["a", "a", "b", "b", "c"]
 
 
 class _EmptyRejectingBedrockClient:

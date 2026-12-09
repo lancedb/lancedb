@@ -39,11 +39,6 @@ impl NativeMergeInsertBuilder {
     }
 
     #[napi]
-    pub fn set_timeout(&mut self, timeout: u32) {
-        self.inner.timeout(Duration::from_millis(timeout as u64));
-    }
-
-    #[napi]
     pub fn use_index(&self, use_index: bool) -> Self {
         let mut this = self.clone();
         this.inner.use_index(use_index);
@@ -65,10 +60,18 @@ impl NativeMergeInsertBuilder {
     }
 
     #[napi(catch_unwind)]
-    pub async fn execute(&self, buf: Buffer, retries: Option<u32>) -> napi::Result<MergeResult> {
+    pub async fn execute(
+        &self,
+        buf: Buffer,
+        retries: Option<u32>,
+        timeout_ms: Option<u32>,
+    ) -> napi::Result<MergeResult> {
         let data = ipc_file_to_batches(buf.to_vec()).map_err(|e| convert_error(&e))?;
 
         let mut this = self.clone();
+        if let Some(timeout_ms) = timeout_ms {
+            this.inner.timeout(Duration::from_millis(timeout_ms as u64));
+        }
         if let Some(retries) = retries {
             let retries = u8::try_from(retries)
                 .map_err(|_| napi::Error::from_reason("retries must be between 0 and 255"))?;

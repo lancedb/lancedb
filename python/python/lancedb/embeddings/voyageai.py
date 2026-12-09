@@ -320,7 +320,7 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
 
     def compute_source_embeddings(
         self, inputs: Union[TEXT, IMAGES], *args, **kwargs
-    ) -> List[np.array]:
+    ) -> List[Union[np.array, None]]:
         """
         Compute the embeddings for the inputs
 
@@ -332,8 +332,35 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
 
         Returns
         -------
-            List[np.array]: the list of embeddings
+            List[np.array]: the list of embeddings, with None for each null input
         """
+        if isinstance(inputs, pa.ChunkedArray):
+            inputs = inputs.combine_chunks()
+        if isinstance(inputs, pa.Array):
+            inputs = inputs.to_pylist()
+        if not isinstance(inputs, (list, np.ndarray)) or all(
+            value is not None for value in inputs
+        ):
+            return self._compute_source_embeddings(inputs, *args, **kwargs)
+
+        present = [i for i, value in enumerate(inputs) if value is not None]
+        embeddings: List[Union[np.array, None]] = [None] * len(inputs)
+        if present:
+            computed = self._compute_source_embeddings(
+                [inputs[i] for i in present], *args, **kwargs
+            )
+            if len(computed) != len(present):
+                raise ValueError(
+                    f"{type(self).__name__} returned {len(computed)} embeddings "
+                    f"for {len(present)} inputs"
+                )
+            for i, embedding in zip(present, computed):
+                embeddings[i] = embedding
+        return embeddings
+
+    def _compute_source_embeddings(
+        self, inputs: Union[TEXT, IMAGES], *args, **kwargs
+    ) -> List[np.array]:
         client = VoyageAIEmbeddingFunction._get_client()
 
         # For multimodal models, check if inputs contain images
@@ -444,10 +471,15 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
         elif self._is_contextual_model(self.name):
 
             def embed_batch(batch: List[str]) -> List[np.array]:
+                # Texts in one inner list are embedded as chunks of the same document.
+                # Rows can come from any document, so each gets its own list.
                 result = client.contextualized_embed(
-                    inputs=[batch], model=self.name, input_type=input_type, **kwargs
+                    inputs=[[text] for text in batch],
+                    model=self.name,
+                    input_type=input_type,
+                    **kwargs,
                 )
-                return result.results[0].embeddings
+                return [document.embeddings[0] for document in result.results]
 
             return embed_batch
 

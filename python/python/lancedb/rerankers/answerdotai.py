@@ -20,7 +20,7 @@ class AnswerdotaiRerankers(Reranker):
     ----------
     model_type : str, default "colbert"
         The type of the model to use.
-    model_name : str, default "rerank-english-v2.0"
+    model_name : str, default "answerdotai/answerai-colbert-small-v1"
         The name of the model to use from the given model type.
     column : str, default "text"
         The name of the column to use as input to the cross encoder model.
@@ -89,21 +89,19 @@ class AnswerdotaiRerankers(Reranker):
         combined_results = self._rerank(combined_results, query)
         if self.score == "relevance":
             combined_results = self._keep_relevance_score(combined_results)
-        combined_results = combined_results.sort_by(
-            [("_relevance_score", "descending")]
-        )
+        combined_results = self._sort_by_relevance_score(combined_results)
         return combined_results
 
     def rerank_vector(self, query: str, vector_results: pa.Table):
         vector_results = self._rerank(vector_results, query)
         if self.score == "relevance":
             vector_results = vector_results.drop_columns(["_distance"])
-        vector_results = vector_results.sort_by([("_relevance_score", "descending")])
+        vector_results = self._sort_by_relevance_score(vector_results)
         return vector_results
 
     def rerank_fts(self, query: str, fts_results: pa.Table):
         fts_results = self._rerank(fts_results, query)
         if self.score == "relevance":
             fts_results = fts_results.drop_columns(["_score"])
-        fts_results = fts_results.sort_by([("_relevance_score", "descending")])
+        fts_results = self._sort_by_relevance_score(fts_results)
         return fts_results

@@ -12,6 +12,7 @@ use std::sync::Arc;
 use crate::arrow::{
     SendableRecordBatchStream, SendableRecordBatchStreamExt, SimpleRecordBatchStream,
 };
+use crate::data::list_cast::cast_with_aligned_lists;
 use crate::embeddings::{
     EmbeddingDefinition, EmbeddingFunction, EmbeddingRegistry, compute_embeddings_for_batch,
     compute_output_schema,
@@ -419,6 +420,7 @@ pub struct WithEmbeddingsScannable {
     inner: Box<dyn Scannable>,
     embeddings: Vec<(EmbeddingDefinition, Arc<dyn EmbeddingFunction>)>,
     output_schema: SchemaRef,
+    max_concurrent_batches: usize,
 }
 
 impl WithEmbeddingsScannable {
@@ -462,6 +464,9 @@ impl WithEmbeddingsScannable {
             inner,
             embeddings,
             output_schema,
+            // Embeddings are computed before the input is split across write
+            // partitions, so this is sized like the partition cap.
+            max_concurrent_batches: lance_core::utils::tokio::get_num_compute_intensive_cpus(),
         })
     }
 }
@@ -476,8 +481,9 @@ impl Scannable for WithEmbeddingsScannable {
         let embeddings = self.embeddings.clone();
         let output_schema = self.output_schema.clone();
         let stream_schema = output_schema.clone();
+        let max_concurrent_batches = self.max_concurrent_batches;
 
-        let mapped_stream = inner_stream.then(move |batch_result| {
+        let mapped_stream = inner_stream.map(move |batch_result| {
             let embeddings = embeddings.clone();
             let output_schema = output_schema.clone();
             async move {
@@ -512,14 +518,15 @@ impl Scannable for WithEmbeddingsScannable {
                         if col.data_type() == target_type {
                             Ok(col.clone())
                         } else {
-                            arrow_cast::cast(col, target_type).map_err(Error::from)
+                            cast_with_aligned_lists(col, target_type).map_err(Error::from)
                         }
                     })
                     .collect::<Result<_>>()?;
                 let result = RecordBatch::try_new(output_schema, columns)?;
                 Ok(result)
             }
-        });
+        })
+        .buffered(max_concurrent_batches);
 
         Box::pin(SimpleRecordBatchStream {
             schema: stream_schema,
@@ -1344,6 +1351,124 @@ mod tests {
                 matches!(&err, Error::InvalidInput { message } if message.contains("score")),
                 "expected InvalidInput about missing 'score' column, got: {err:?}"
             );
+        }
+
+        /// Embeds a Utf8 column after waiting until `wait_for` calls are in
+        /// flight (or a deadline passes), recording the peak concurrency seen.
+        /// Calls for the row `"0"` also sleep, so a reordering stream would
+        /// emit that batch last.
+        #[derive(Debug)]
+        struct ConcurrencyProbe {
+            wait_for: usize,
+            in_flight: std::sync::atomic::AtomicUsize,
+            peak: std::sync::atomic::AtomicUsize,
+        }
+
+        impl ConcurrencyProbe {
+            fn new(wait_for: usize) -> Self {
+                Self {
+                    wait_for,
+                    in_flight: Default::default(),
+                    peak: Default::default(),
+                }
+            }
+
+            fn peak(&self) -> usize {
+                self.peak.load(std::sync::atomic::Ordering::SeqCst)
+            }
+        }
+
+        impl EmbeddingFunction for ConcurrencyProbe {
+            fn name(&self) -> &str {
+                "probe"
+            }
+
+            fn source_type(&self) -> Result<std::borrow::Cow<'_, DataType>> {
+                Ok(std::borrow::Cow::Owned(DataType::Utf8))
+            }
+
+            fn dest_type(&self) -> Result<std::borrow::Cow<'_, DataType>> {
+                Ok(std::borrow::Cow::Owned(
+                    MockEmbed::new("probe", 2).dest_type()?.into_owned(),
+                ))
+            }
+
+            fn compute_source_embeddings(&self, source: ArrayRef) -> Result<ArrayRef> {
+                use std::sync::atomic::Ordering::SeqCst;
+                use std::time::{Duration, Instant};
+
+                let now = self.in_flight.fetch_add(1, SeqCst) + 1;
+                self.peak.fetch_max(now, SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while self.in_flight.load(SeqCst) < self.wait_for && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let first = source.as_any().downcast_ref::<StringArray>().unwrap();
+                if first.value(0) == "0" {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                self.in_flight.fetch_sub(1, SeqCst);
+                MockEmbed::new("probe", 2).compute_source_embeddings(source)
+            }
+
+            fn compute_query_embeddings(&self, _input: ArrayRef) -> Result<ArrayRef> {
+                unimplemented!()
+            }
+        }
+
+        fn probe_scannable(
+            probe: Arc<ConcurrencyProbe>,
+            num_batches: usize,
+            max_concurrent_batches: usize,
+        ) -> WithEmbeddingsScannable {
+            let schema = Arc::new(Schema::new(vec![Field::new("text", DataType::Utf8, false)]));
+            let batches: Vec<RecordBatch> = (0..num_batches)
+                .map(|i| {
+                    RecordBatch::try_new(
+                        schema.clone(),
+                        vec![Arc::new(StringArray::from(vec![i.to_string()])) as ArrayRef],
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let embedding_def = EmbeddingDefinition::new("text", "probe", Some("text_vec"));
+            let mut scannable =
+                WithEmbeddingsScannable::try_new(Box::new(batches), vec![(embedding_def, probe)])
+                    .unwrap();
+            scannable.max_concurrent_batches = max_concurrent_batches;
+            scannable
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_with_embeddings_scannable_embeds_batches_concurrently() {
+            let probe = Arc::new(ConcurrencyProbe::new(2));
+            let mut scannable = probe_scannable(probe.clone(), 4, 2);
+
+            let results: Vec<RecordBatch> = scannable.scan_as_stream().try_collect().await.unwrap();
+
+            assert_eq!(results.len(), 4);
+            assert_eq!(probe.peak(), 2);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_with_embeddings_scannable_keeps_batch_order() {
+            let probe = Arc::new(ConcurrencyProbe::new(1));
+            let mut scannable = probe_scannable(probe.clone(), 4, 4);
+
+            let results: Vec<RecordBatch> = scannable.scan_as_stream().try_collect().await.unwrap();
+
+            let texts: Vec<String> = results
+                .iter()
+                .map(|batch| {
+                    let col = batch.column_by_name("text").unwrap();
+                    col.as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap()
+                        .value(0)
+                        .to_string()
+                })
+                .collect();
+            assert_eq!(texts, ["0", "1", "2", "3"]);
         }
 
         #[tokio::test]

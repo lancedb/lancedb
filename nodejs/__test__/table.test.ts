@@ -26,6 +26,7 @@ import {
   blob,
   connect,
   isBlobField,
+  makeJsonField,
   tokenize,
 } from "../lancedb";
 import {
@@ -37,6 +38,7 @@ import {
   Int32,
   Int64,
   List,
+  Map_,
   Schema,
   SchemaLike,
   Struct,
@@ -918,6 +920,34 @@ const hostArrowSupportsViewTypes =
       { text: "t1", "1": "one1", n: 1 },
       { text: "t2", "1": "one2", n: 2 },
     ]);
+    tmpDir.removeCallback();
+  },
+);
+
+(hostArrowSupportsViewTypes ? it : it.skip)(
+  "parses JSON values in LargeList columns only when requested",
+  async () => {
+    const tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connect(tmpDir.name);
+    const jsonItem = new latestArrow.Field(
+      "item",
+      new latestArrow.Utf8(),
+      true,
+      new Map([["ARROW:extension:name", "arrow.json"]]),
+    );
+    const schema = new latestArrow.Schema([
+      new latestArrow.Field("items", new latestArrow.LargeList(jsonItem), true),
+    ]);
+    const table = await db.createEmptyTable("json_large_list", schema);
+    await table.add([{ items: ['{"value":1}', null] }]);
+
+    const [defaultRow] = await table.query().toArray();
+    expect(defaultRow.items.toArray()).toEqual(['{"value":1}', null]);
+
+    const [parsedRow] = await table.query().toArray({ parseJson: true });
+    expect(parsedRow.items).toEqual([{ value: 1 }, null]);
+
+    db.close();
     tmpDir.removeCallback();
   },
 );
@@ -6548,15 +6578,10 @@ describe("when creating an empty table", () => {
   it("can add and query JSON data", async () => {
     const schema = new Schema([
       new Field("id", new Int32(), true),
-      new Field(
-        "meta",
-        new Utf8(),
-        true,
-        new Map([["ARROW:extension:name", "arrow.json"]]),
-      ),
+      makeJsonField("meta"),
     ]);
     const table = await con.createEmptyTable("json", schema);
-    const meta = JSON.stringify({ x: 1 });
+    const meta = JSON.stringify({ nested: { value: 1 } });
 
     await table.add([{ id: 1, meta }]);
 
@@ -6564,6 +6589,103 @@ describe("when creating an empty table", () => {
     expect(rows).toHaveLength(1);
     expect(rows[0].id).toBe(1);
     expect(rows[0].meta).toBe(meta);
+
+    const parsedRows = await table.query().toArray({ parseJson: true });
+    expect(parsedRows).toEqual([{ id: 1, meta: { nested: { value: 1 } } }]);
+  });
+
+  it("parses JSON fields inside structs on the host Arrow version", async () => {
+    const schema = new Schema([
+      new Field(
+        "nested",
+        new Struct([makeJsonField("payload"), new Field("label", new Utf8())]),
+      ),
+    ]);
+    const table = await con.createEmptyTable("json_struct", schema);
+    const json = '{"value":1}';
+    await table.add([{ nested: { payload: json, label: json } }]);
+
+    const [raw] = await table.query().toArray({ parseJson: false });
+    expect(raw.nested.payload).toBe(json);
+    const [parsed] = await table.query().toArray({ parseJson: true });
+    expect(parsed.nested).toEqual({ payload: { value: 1 }, label: json });
+  });
+
+  it("preserves non-JSON maps when parsing JSON columns", async () => {
+    const schema = new Schema([
+      new Field(
+        "attributes",
+        new Map_<Utf8, Utf8>(
+          new Field(
+            "entries",
+            new Struct<{ key: Utf8; value: Utf8 }>([
+              new Field("key", new Utf8(), false),
+              new Field("value", new Utf8(), true),
+            ]),
+            false,
+          ),
+        ),
+      ),
+    ]);
+    const table = await con.createEmptyTable("map", schema);
+    await table.add([{ attributes: new Map([["key", "value"]]) }]);
+
+    const defaultRows = await table.query().toArray();
+    const rows = await table.query().toArray({ parseJson: true });
+    expect(rows[0].attributes.toArray()).toEqual(
+      defaultRows[0].attributes.toArray(),
+    );
+  });
+
+  it("parses JSON values inside map columns", async () => {
+    const schema = new Schema([
+      new Field(
+        "attributes",
+        new Map_<Utf8, Utf8>(
+          new Field(
+            "entries",
+            new Struct<{ key: Utf8; value: Utf8 }>([
+              new Field("key", new Utf8(), false),
+              makeJsonField("value"),
+            ]),
+            false,
+          ),
+        ),
+      ),
+    ]);
+    const table = await con.createEmptyTable("json_map", schema);
+    await table.add([{ attributes: new Map([["key", '{"nested":true}']]) }]);
+
+    const [defaultRow] = await table.query().toArray();
+    expect(defaultRow.attributes.toArray()).toEqual(['{"nested":true}']);
+
+    const [parsedRow] = await table.query().toArray({ parseJson: true });
+    expect(parsedRow.attributes).toBeInstanceOf(Map);
+    expect(parsedRow.attributes.get("key")).toEqual({ nested: true });
+  });
+
+  it("preserves vectors and parses JSON values nested in lists", async () => {
+    const schema = new Schema([
+      new Field(
+        "vector",
+        new FixedSizeList(2, new Field("item", new Float32())),
+      ),
+      new Field("items", new List(makeJsonField("item"))),
+      makeJsonField("metadata"),
+    ]);
+    const table = await con.createEmptyTable("json_with_vector", schema);
+    await table.add([
+      {
+        vector: [1, 2],
+        items: ['{"nested":true}'],
+        metadata: '{"value":1}',
+      },
+    ]);
+
+    const [row] = await table.query().toArray({ parseJson: true });
+    expect(row.metadata).toEqual({ value: 1 });
+    expect(row.vector.toArray()).toEqual(new Float32Array([1, 2]));
+    expect(row.items).toEqual([{ nested: true }]);
   });
 
   it("can create an empty table from schema that specifies field types by name", async () => {
@@ -7266,5 +7388,161 @@ describe("Enterprise table overrides", () => {
       db.close();
       tmpDir.removeCallback();
     }
+  });
+});
+
+describe("vector write-path checks", () => {
+  let tmpDir: tmp.DirResult;
+  beforeEach(() => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+  });
+  afterEach(() => {
+    tmpDir.removeCallback();
+  });
+
+  const expectFloat32BitsEqual = (
+    actual: ArrayLike<number>,
+    expected: number[],
+  ) => {
+    const a = Float32Array.from(actual);
+    const e = Float32Array.from(expected);
+    expect(a.length).toBe(e.length);
+    expect(new Uint32Array(a.buffer)).toEqual(new Uint32Array(e.buffer));
+  };
+
+  it("adds rows with a null vector on a nullable vector field and reads valid rows bit-identical", async () => {
+    const db = await connect(tmpDir.name);
+    const schema = new Schema([
+      new Field("id", new Int32(), false),
+      new Field(
+        "vector",
+        new FixedSizeList(4, new Field("item", new Float32(), true)),
+        true,
+      ),
+    ]);
+    const table = await db.createEmptyTable("nullable_vectors", schema);
+    const v1 = [1.5, -0, 1e-45, 3.4e38];
+    const v3 = [-2.25, 0.125, 42.5, 0];
+    await table.add([
+      { id: 1, vector: v1 },
+      { id: 2, vector: null },
+      { id: 3, vector: v3 },
+    ]);
+
+    expect(await table.countRows("vector IS NULL")).toBe(1);
+    const rows = (await table.query().toArray()).sort((a, b) => a.id - b.id);
+    expect(rows).toHaveLength(3);
+    expectFloat32BitsEqual(rows[0].vector, v1);
+    expect(rows[1].vector).toBeNull();
+    expectFloat32BitsEqual(rows[2].vector, v3);
+
+    table.close();
+    db.close();
+  });
+
+  it("adds a null-free 1536-d batch and reads rows back bit-identical", async () => {
+    const db = await connect(tmpDir.name);
+    const dim = 1536;
+    const schema = new Schema([
+      new Field("id", new Int32(), false),
+      new Field(
+        "vector",
+        new FixedSizeList(dim, new Field("item", new Float32(), true)),
+        true,
+      ),
+    ]);
+    const table = await db.createEmptyTable("wide_vectors", schema);
+    const batch = Array.from({ length: 16 }, (_, r) => ({
+      id: r,
+      vector: Array.from(
+        { length: dim },
+        (_, j) => Math.sin(r * 17 + j * 0.1) * 10,
+      ),
+    }));
+    await table.add(batch);
+
+    const rows = (await table.query().toArray()).sort((a, b) => a.id - b.id);
+    expect(rows).toHaveLength(batch.length);
+    for (let i = 0; i < batch.length; i++) {
+      expectFloat32BitsEqual(rows[i].vector, batch[i].vector);
+    }
+
+    table.close();
+    db.close();
+  });
+
+  it("rejects a Float32Array with intrinsic length 1 and own length 2 via Rust NaN validation", async () => {
+    const db = await connect(tmpDir.name);
+    const schema = new Schema([
+      new Field("id", new Int32(), false),
+      new Field(
+        "vector",
+        new FixedSizeList(2, new Field("item", new Float32(), true)),
+        true,
+      ),
+    ]);
+    const table = await db.createEmptyTable("short_typed", schema);
+    const shortRow = new Float32Array([1.5]);
+    Object.defineProperty(shortRow, "length", { value: 2 });
+
+    await expect(table.add([{ id: 1, vector: shortRow }])).rejects.toThrow(
+      /NaN or null/i,
+    );
+
+    table.close();
+    db.close();
+  });
+
+  it("stores dense null elements through createTable and mergeInsert", async () => {
+    const db = await connect(tmpDir.name);
+    const dim = 8;
+    const denseVec = [0.125, -0.5, 1.25, -2.5, -0, 3.75, -0.0625, 42.5];
+    const makeRows = (idOffset: number) => [
+      ...Array.from({ length: 64 }, (_, i) => ({
+        id: idOffset + i,
+        vector: new Array(dim).fill(null) as (number | null)[],
+      })),
+      { id: idOffset + 64, vector: denseVec },
+    ];
+
+    const verifyStored = async (table: Table, idOffset: number) => {
+      const arrowTbl = await table.query().toArrow();
+      const idCol = arrowTbl.getChild("id")!;
+      const vecCol = arrowTbl.getChild("vector")!;
+      const byId = new Map<number, number>();
+      for (let i = 0; i < arrowTbl.numRows; i++) {
+        byId.set(Number(idCol.get(i)), i);
+      }
+      for (let i = 0; i < 64; i++) {
+        const rowIdx = byId.get(idOffset + i)!;
+        const vec = vecCol.get(rowIdx)!;
+        expect(vec.length).toBe(dim);
+        for (let j = 0; j < dim; j++) {
+          expect(vec.get(j)).toBeNull();
+        }
+      }
+      const denseIdx = byId.get(idOffset + 64)!;
+      expectFloat32BitsEqual(vecCol.get(denseIdx)!, denseVec);
+    };
+
+    // 1. Embedded createTable (inferred vector column)
+    const created = await db.createTable("dense_null_create", makeRows(0));
+    expect(await created.countRows()).toBe(65);
+    await verifyStored(created, 0);
+
+    // 2. Embedded mergeInsert into an existing table
+    const merged = await db.createTable("dense_null_merge", [
+      { id: 0, vector: denseVec },
+    ]);
+    await merged
+      .mergeInsert("id")
+      .whenNotMatchedInsertAll()
+      .execute(makeRows(100));
+    expect(await merged.countRows()).toBe(66);
+    await verifyStored(merged, 100);
+
+    created.close();
+    merged.close();
+    db.close();
   });
 });

@@ -28,16 +28,21 @@ class _BedrockEmbeddingFunction(EmbeddingFunction):
     model_config = ConfigDict(ignored_types=(cached_property,))
 
     def _invoke_model(self, body: str, *, max_retries: int = 0) -> dict:
-        invoke = self.client.invoke_model
+        invoke_model = self.client.invoke_model
+
+        # Read the body inside the retry too: a response cut off mid-body
+        # fails in read(), after invoke_model() has returned.
+        def invoke(**kwargs):
+            return json.loads(invoke_model(**kwargs)["body"].read())
+
         if max_retries > 0:
             invoke = retry_with_exponential_backoff(invoke, max_retries=max_retries)
-        response = invoke(
+        return invoke(
             body=body,
             modelId=self.name,
             accept="application/json",
             contentType="application/json",
         )
-        return json.loads(response["body"].read())
 
     @cached_property
     def client(self):
@@ -45,7 +50,7 @@ class _BedrockEmbeddingFunction(EmbeddingFunction):
         boto3 = attempt_import_or_raise("boto3")
         return self._runtime_client(boto3.Session())
 
-    def _runtime_client(self, session, **credentials):
+    def _runtime_client(self, session):
         botocore = attempt_import_or_raise("botocore")
         retry_config = botocore.config.Config(
             region_name=self.region,
@@ -56,7 +61,6 @@ class _BedrockEmbeddingFunction(EmbeddingFunction):
             service_name="bedrock-runtime",
             config=retry_config,
             region_name=self.region,
-            **credentials,
         )
 
 
@@ -122,17 +126,28 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
         if not self.assumed_role:
             return self._runtime_client(session)
 
+        botocore = attempt_import_or_raise("botocore")
         sts = session.client("sts")
-        credentials = sts.assume_role(
-            RoleArn=self.assumed_role,
-            RoleSessionName=self.role_session_name,
-        )["Credentials"]
-        return self._runtime_client(
-            session,
-            aws_access_key_id=credentials["AccessKeyId"],
-            aws_secret_access_key=credentials["SecretAccessKey"],
-            aws_session_token=credentials["SessionToken"],
+
+        def assume_role():
+            credentials = sts.assume_role(
+                RoleArn=self.assumed_role,
+                RoleSessionName=self.role_session_name,
+            )["Credentials"]
+            return {
+                "access_key": credentials["AccessKeyId"],
+                "secret_key": credentials["SecretAccessKey"],
+                "token": credentials["SessionToken"],
+                "expiry_time": credentials["Expiration"].isoformat(),
+            }
+
+        # The role's credentials expire, after an hour by default. botocore calls
+        # assume_role again before that, so the cached client keeps working.
+        role_session = botocore.session.Session(profile=self.profile_name)
+        role_session._credentials = botocore.credentials.DeferredRefreshableCredentials(
+            refresh_using=assume_role, method="sts-assume-role"
         )
+        return self._runtime_client(boto3.Session(botocore_session=role_session))
 
     def ndims(self):
         # return len(self._generate_embedding("test"))
@@ -163,6 +178,23 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
 
         return self.generate_embeddings(texts, **kwargs)
 
+    # Retry each Bedrock request rather than the whole call, so a transient
+    # failure doesn't resend the texts before it. The retry sees the boto3 error
+    # before it is wrapped, so permanent errors (HTTP 4xx) are raised at once.
+    def compute_source_embeddings_with_retry(
+        self, texts: TEXT, *args, **kwargs
+    ) -> List[List[float]]:
+        return self.compute_source_embeddings(
+            texts, *args, max_retries=self.max_retries, **kwargs
+        )
+
+    def compute_query_embeddings_with_retry(
+        self, query: str, *args, **kwargs
+    ) -> List[List[float]]:
+        return self.compute_source_embeddings(
+            query, input_type=self.query_input_type, max_retries=self.max_retries
+        )
+
     def generate_embeddings(
         self, texts: Union[List[str], np.ndarray], *args, **kwargs
     ) -> List[List[float]]:
@@ -189,7 +221,9 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
             results.append(response)
         return results
 
-    def _generate_embedding(self, text: str, *args, **kwargs) -> List[float]:
+    def _generate_embedding(
+        self, text: str, *args, max_retries: int = 0, **kwargs
+    ) -> List[float]:
         """
         Get the embeddings for the given texts
 
@@ -215,7 +249,7 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
         body = json.dumps(input_body)
 
         try:
-            response_body = self._invoke_model(body)
+            response_body = self._invoke_model(body, max_retries=max_retries)
             if provider == "cohere":
                 return response_body.get("embeddings")[0]
             else:

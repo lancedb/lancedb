@@ -11,6 +11,8 @@ LanceDB registers the OpenAI embeddings function in the registry by default, as 
 |---|---|---|---|
 | `name` | `str` | `"text-embedding-ada-002"` | The name of the model. |
 | `dim` | `int` |  Model default   | Requested output dimensions for models that support shortening embeddings. Required for model names other than the OpenAI ones listed by `model_names()` (for example a model served behind an OpenAI-compatible `base_url`), where it is the model's embedding dimension. Use `func.ndims()` when defining the vector field. |
+| `batch_size` | `int` | `256` | Texts sent in one request when you add data. The API accepts at most 2048; use a lower value for a deployment with a smaller limit. If the API rejects a request, LanceDB splits it in half until it finds the rejected text. That text gets no embedding, and `on_bad_vectors` decides what happens to its row: the default `"error"` raises, and `"null"` stores a null vector. |
+| `max_concurrency` | `int` | `1` | Requests in flight at once when you add data. Raise it to ingest faster if your rate limits allow it. |
 | `base_url` | `str` | SDK default | Custom API base for OpenAI-compatible services, Azure gateways, and deployment-scoped Azure URLs. |
 | `use_azure` | `bool` | `False` | Use the Azure OpenAI client. |
 | `azure_endpoint` | `str` | `AZURE_OPENAI_ENDPOINT` | Azure resource root when `use_azure=True`. Set either `azure_endpoint` or `base_url`. |

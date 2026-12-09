@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import math
 import sys
 from abc import ABC, abstractmethod
@@ -14,6 +15,7 @@ from copy import copy
 from datetime import timedelta
 from enum import Enum
 from itertools import islice
+from operator import index as _as_index
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -56,6 +58,7 @@ from .rerankers.base import Reranker
 from .rerankers.rrf import RRFReranker
 from .rerankers.util import check_reranker_result
 from .schema import (
+    _is_json_field,
     blob_column_paths,
     is_blob_like_field,
     schema_has_blob_field,
@@ -105,6 +108,63 @@ if TYPE_CHECKING:
     from .table import AsyncTable, Table
 
 T = TypeVar("T", bound="LanceModel")
+
+
+def _parse_json_value(value: Any, field: pa.Field) -> Any:
+    if value is None:
+        return None
+
+    if _is_json_field(field):
+        if not isinstance(value, str):
+            return value
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return value
+
+    if pa.types.is_struct(field.type) and isinstance(value, dict):
+        child_fields = {child.name: child for child in field.type}
+        return {
+            name: _parse_json_value(child_value, child_fields[name])
+            if name in child_fields
+            else child_value
+            for name, child_value in value.items()
+        }
+
+    if (
+        pa.types.is_list(field.type)
+        or pa.types.is_large_list(field.type)
+        or pa.types.is_fixed_size_list(field.type)
+    ) and isinstance(value, list):
+        return [_parse_json_value(item, field.type.value_field) for item in value]
+
+    if pa.types.is_map(field.type) and isinstance(value, list):
+        entries = []
+        for entry in value:
+            if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                return value
+            key, item = entry
+            entries.append(
+                (
+                    _parse_json_value(key, field.type.key_field),
+                    _parse_json_value(item, field.type.item_field),
+                )
+            )
+        return entries
+
+    return value
+
+
+def _to_pylist(table: pa.Table, parse_json: bool) -> List[dict]:
+    rows = table.to_pylist()
+    if not parse_json:
+        return rows
+
+    fields = list(table.schema)
+    return [
+        {field.name: _parse_json_value(row[field.name], field) for field in fields}
+        for row in rows
+    ]
 
 
 def _top_level_alias_key(alias: Any) -> str | None:
@@ -235,7 +295,7 @@ def _rows_to_models(model: type[T], rows: List[dict]) -> List[T]:
 
 
 AnalyzePlanDistributedMetrics = Literal["aggregate", "per_worker", "full"]
-_SYNC_VECTOR_QUERY_TYPES = (list, tuple, np.ndarray, pa.Array, pa.ChunkedArray)
+_VECTOR_QUERY_TYPES = (list, tuple, np.ndarray, pa.Array, pa.ChunkedArray)
 _NESTED_VECTOR_ELEMENT_TYPES = (list, tuple, np.ndarray, pa.Array, pa.ChunkedArray)
 
 
@@ -1918,6 +1978,9 @@ class Query(pydantic.BaseModel):
     # Internal: the sync query layer already prepared blob row ids.
     _blob_row_id_prepared: bool = pydantic.PrivateAttr(default=False)
 
+    # Internal: stream unreranked FTS through the synchronous batch terminal.
+    _stream_fts_batches: bool = pydantic.PrivateAttr(default=False)
+
     # Internal: forces namespace-backed queries to execute against the local
     # embedded table instead of using QueryTable pushdown.
     _force_local_namespace: bool = pydantic.PrivateAttr(default=False)
@@ -2089,6 +2152,29 @@ class Query(pydantic.BaseModel):
     model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
 
 
+def _normalize_ranked_batch_size(batch_size: Optional[int]) -> Optional[int]:
+    if batch_size is None:
+        return None
+    batch_size = _as_index(batch_size)
+    if not 0 <= batch_size <= 2**32 - 1:
+        raise OverflowError("batch_size must fit in an unsigned 32-bit integer")
+    return batch_size
+
+
+def _cap_namespace_batches(
+    reader: pa.RecordBatchReader, batch_size: int
+) -> pa.RecordBatchReader:
+    def batches():
+        for batch in reader:
+            if batch.num_rows <= batch_size:
+                yield batch
+                continue
+            for offset in range(0, batch.num_rows, batch_size):
+                yield batch.slice(offset, batch_size)
+
+    return pa.RecordBatchReader.from_batches(reader.schema, batches())
+
+
 class LanceQueryBuilder(ABC):
     """An abstract query builder. Subclasses are defined for vector search,
     full text search, hybrid, and plain SQL filtering.
@@ -2192,7 +2278,7 @@ class LanceQueryBuilder(ABC):
                 fast_search=fast_search,
             ).operator(operator)
 
-        if isinstance(query, _SYNC_VECTOR_QUERY_TYPES):
+        if isinstance(query, _VECTOR_QUERY_TYPES):
             query = _query_vector_to_arrow(query, reject_empty=True)
         else:
             raise TypeError(f"Unsupported query type: {type(query)}")
@@ -2215,7 +2301,7 @@ class LanceQueryBuilder(ABC):
             query = cls._query_to_vector(table, query, vector_column_name)
             return query, query_type
         elif query_type == "auto":
-            if isinstance(query, _SYNC_VECTOR_QUERY_TYPES):
+            if isinstance(query, _VECTOR_QUERY_TYPES):
                 return query, "vector"
             if vector_column_name is not None:
                 conf = _embedding_for_column(
@@ -2232,7 +2318,7 @@ class LanceQueryBuilder(ABC):
 
     @classmethod
     def _query_to_vector(cls, table, query, vector_column_name):
-        if isinstance(query, _SYNC_VECTOR_QUERY_TYPES):
+        if isinstance(query, _VECTOR_QUERY_TYPES):
             return query
         conf = _embedding_for_column(table.embedding_functions, vector_column_name)
         if conf is not None:
@@ -2502,6 +2588,7 @@ class LanceQueryBuilder(ABC):
         *,
         timeout: Optional[timedelta] = None,
         blob_mode: BlobMode = "lazy",
+        parse_json: bool = False,
     ) -> List[dict]:
         """
         Execute the query and return the results as a list of dictionaries.
@@ -2517,9 +2604,27 @@ class LanceQueryBuilder(ABC):
             If None, wait indefinitely.
         blob_mode: str, default "lazy"
             Passed through to :meth:`to_arrow`.
+        parse_json: bool
+            If True, parse values in JSON columns into native Python objects.
+            Defaults to False, returning JSON values as strings.
+
+        Examples
+        --------
+        >>> import lancedb
+        >>> import pyarrow as pa
+        >>> metadata = {b"ARROW:extension:name": b"arrow.json"}
+        >>> field = pa.field("metadata", pa.string(), metadata=metadata)
+        >>> db = lancedb.connect("memory://")
+        >>> table = db.create_table(
+        ...     "json_to_list", [{"metadata": '{"source":"api"}'}],
+        ...     schema=pa.schema([field]),
+        ... )
+        >>> query = table.search()
+        >>> assert query.to_list() == [{"metadata": '{"source":"api"}'}]
+        >>> assert query.to_list(parse_json=True) == [{"metadata": {"source": "api"}}]
         """
         validate_blob_mode(blob_mode)
-        return self._to_arrow_in_mode(timeout, blob_mode).to_pylist()
+        return _to_pylist(self._to_arrow_in_mode(timeout, blob_mode), parse_json)
 
     def _uses_builtin_to_arrow(self) -> bool:
         return (
@@ -2773,6 +2878,28 @@ class LanceQueryBuilder(ABC):
             # Lazy results hide automatic row ids inside projected blob columns.
             return blob_v2_projection_sources(schema, self._columns), schema
         return self._validated_blob_sources(blob_mode, schema), schema
+
+    def _prepare_ranked_batch_execution(
+        self, blob_mode: BlobMode
+    ) -> tuple[Self, dict[str, str], Optional[pa.Schema]]:
+        validate_blob_mode(blob_mode)
+        query = copy(self)
+        table = query._table
+        schema = table.schema
+        if (
+            blob_mode == "bytes"
+            and not _is_remote_query_table(table)
+            and blob_v2_projection_sources(schema, query._columns)
+            and _supports_blob_fetch(
+                table._table, getattr(table, "_pushdown_operations", ())
+            )
+        ):
+            # A caller can move the original handle while consuming the reader.
+            # Run the search and later row-id lookups against one snapshot.
+            query._table = table._pin_current_snapshot()
+            schema = query._table.schema
+        sources, schema = query._prepare_blob_execution(blob_mode, schema=schema)
+        return query, sources, schema
 
     def _to_batches_prepared(
         self,
@@ -3922,17 +4049,27 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         self._bypass_vector_index = True
         return self
 
-    def fast_search(self) -> LanceVectorQueryBuilder:
+    def fast_search(self, enabled: bool = True) -> LanceVectorQueryBuilder:
         """
-        Skip a flat search of unindexed data. This will improve
-        search performance but search results will not include unindexed data.
+        Control whether this query skips unindexed data.
+
+        Skipping unindexed data (``True``) can improve search performance, but
+        results will not include rows that have not been indexed yet. Pass
+        ``False`` to include unindexed rows when an Enterprise deployment
+        enables fast search by default.
+
+        Parameters
+        ----------
+        enabled : bool, default True
+            ``True`` searches only indexed data. ``False`` includes unindexed
+            rows.
 
         Returns
         -------
         LanceVectorQueryBuilder
             The LanceVectorQueryBuilder object.
         """
-        self._fast_search = True
+        self._fast_search = enabled
         return self
 
 
@@ -4050,17 +4187,27 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             f"got {type(query).__name__}"
         )
 
-    def fast_search(self) -> LanceFtsQueryBuilder:
+    def fast_search(self, enabled: bool = True) -> LanceFtsQueryBuilder:
         """
-        Skip a flat search of unindexed data. This will improve
-        search performance but search results will not include unindexed data.
+        Control whether this query skips unindexed data.
+
+        Skipping unindexed data (``True``) can improve search performance, but
+        results will not include rows that have not been indexed yet. Pass
+        ``False`` to include unindexed rows when an Enterprise deployment
+        enables fast search by default.
+
+        Parameters
+        ----------
+        enabled : bool, default True
+            ``True`` searches only indexed data. ``False`` includes unindexed
+            rows.
 
         Returns
         -------
         LanceFtsQueryBuilder
             The LanceFtsQueryBuilder object.
         """
-        self._fast_search = True
+        self._fast_search = enabled
         return self
 
     def to_query_object(self) -> Query:
@@ -4115,6 +4262,27 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         self._table._ensure_no_legacy_fts_index()
 
         self._ensure_fragment_constraints_supported("to_arrow()")
+        results = self._collect_fts_results(
+            timeout=timeout,
+            blob_mode=blob_mode,
+            blob_sources=blob_sources,
+            schema=schema,
+        )
+        return self._finalize_blob_query_table(
+            results,
+            blob_mode=blob_mode,
+            blob_sources=blob_sources,
+            schema=schema,
+        )
+
+    def _collect_fts_results(
+        self,
+        *,
+        timeout: Optional[timedelta],
+        blob_mode: BlobMode,
+        blob_sources: dict[str, str],
+        schema: Optional[pa.Schema],
+    ) -> pa.Table:
         query = self._query_for_scan(blob_sources, schema)
         if blob_mode == "lazy" or (
             schema is not None and not schema_has_blob_field(schema)
@@ -4127,12 +4295,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             results = self._reranker.rerank_fts(_fts_query_text(self._query), results)
             check_reranker_result(results)
             results = _merge_query_snapshot(results, source)
-        return self._finalize_blob_query_table(
-            results,
-            blob_mode=blob_mode,
-            blob_sources=blob_sources,
-            schema=schema,
-        )
+        return results
 
     def to_batches(
         self,
@@ -4141,8 +4304,40 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         timeout: Optional[timedelta] = None,
         *,
         blob_mode: BlobMode = "lazy",
-    ):
-        raise NotImplementedError("to_batches on an FTS query")
+    ) -> pa.RecordBatchReader:
+        """Return full-text search results as an Arrow RecordBatchReader.
+
+        Plain FTS reads from the query stream. With a reranker, LanceDB ranks
+        all candidates before returning the reader. Blob payloads in
+        ``"bytes"`` mode are fetched as each batch is read.
+
+        See [LanceQueryBuilder.to_batches][lancedb.query.LanceQueryBuilder.to_batches]
+        for batch sizing, query timeouts, and blob modes.
+        """
+        batch_size = _normalize_ranked_batch_size(batch_size)
+        builder, sources, schema = self._prepare_ranked_batch_execution(blob_mode)
+        builder._table._ensure_no_legacy_fts_index()
+        builder._ensure_fragment_constraints_supported("to_batches()")
+        if builder._reranker is not None:
+            results = builder._collect_fts_results(
+                timeout=timeout,
+                blob_mode=blob_mode,
+                blob_sources=sources,
+                schema=schema,
+            )
+            reader = results.to_reader(max_chunksize=batch_size or None)
+        else:
+            query = builder._query_for_scan(sources, schema)
+            query._stream_fts_batches = True
+            reader = builder._execute_query_prepared(
+                query, batch_size=batch_size, timeout=timeout
+            )
+            if batch_size and "QueryTable" in getattr(
+                builder._table, "_pushdown_operations", ()
+            ):
+                # QueryTable returns IPC using the server's batch sizing.
+                reader = _cap_namespace_batches(reader, batch_size)
+        return builder._batches_in_mode(reader, blob_mode, sources, schema)
 
     def rerank(self, reranker: Reranker) -> LanceFtsQueryBuilder:
         """Rerank the results using the specified reranker.
@@ -4165,6 +4360,29 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
 
 class LanceEmptyQueryBuilder(LanceQueryBuilder):
     _fast_search: Optional[bool] = None
+
+    def fast_search(self, enabled: bool = True) -> Self:
+        """
+        Control whether this query skips unindexed data.
+
+        Skipping unindexed data (``True``) can improve search performance, but
+        results will not include rows that have not been indexed yet. Pass
+        ``False`` to include unindexed rows when an Enterprise deployment
+        enables fast search by default.
+
+        Parameters
+        ----------
+        enabled : bool, default True
+            ``True`` searches only indexed data. ``False`` includes unindexed
+            rows.
+
+        Returns
+        -------
+        LanceEmptyQueryBuilder
+            The LanceEmptyQueryBuilder object.
+        """
+        self._fast_search = enabled
+        return self
 
     def limit(self, limit: Union[int, None]) -> Self:
         """Set the maximum rows for a plain scan. Zero returns no rows.
@@ -4403,7 +4621,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         vector_query = vector if vector is not None else query
         # Accept the same containers as the vector search path, which
         # normalizes them in `LanceQueryBuilder.create`.
-        if isinstance(vector_query, _SYNC_VECTOR_QUERY_TYPES):
+        if isinstance(vector_query, _VECTOR_QUERY_TYPES):
             _validate_query_vector(vector_query)
             vector_query = _query_vector_to_arrow(vector_query, reject_empty=True)
         elif not isinstance(vector_query, str):
@@ -4483,14 +4701,17 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         schema: Optional[pa.Schema] = None,
     ) -> pa.Table:
         blob_sources, schema = self._prepare_blob_execution(blob_mode, schema=schema)
-        # WAL-PK-FUSION: without the fallback, this body is `_run_hybrid`'s.
+        results = self._rank_hybrid(timeout=timeout, schema=schema)
+        return self._finish_hybrid_results(
+            results, blob_mode=blob_mode, blob_sources=blob_sources, schema=schema
+        )
+
+    def _rank_hybrid(
+        self, *, timeout: Optional[timedelta], schema: Optional[pa.Schema]
+    ) -> pa.Table:
+        # WAL-PK-FUSION: without the fallback, call _run_hybrid directly.
         return _wal_hybrid.with_pk_fallback(
-            lambda: self._run_hybrid(
-                timeout=timeout,
-                blob_mode=blob_mode,
-                blob_sources=blob_sources,
-                schema=schema,
-            ),
+            lambda: self._run_hybrid(timeout=timeout, schema=schema),
             self._table,
             fused=lambda: self._pk_fusion is not None,
             caller_requested_row_id=self._caller_requested_row_id,
@@ -4500,8 +4721,6 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         self,
         *,
         timeout: Optional[timedelta] = None,
-        blob_mode: BlobMode,
-        blob_sources: dict[str, str],
         schema: Optional[pa.Schema],
     ) -> pa.Table:
         self._create_query_builders(schema=schema)
@@ -4551,13 +4770,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             with_row_ids=True,
             offset=self._offset,
         )
-        results = _merge_query_snapshot(results, fts_results, vector_results)
-        return self._finish_hybrid_results(
-            results,
-            blob_mode=blob_mode,
-            blob_sources=blob_sources,
-            schema=schema,
-        )
+        return _merge_query_snapshot(results, fts_results, vector_results)
 
     def _finish_hybrid_results(
         self,
@@ -4698,8 +4911,29 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         timeout: Optional[timedelta] = None,
         *,
         blob_mode: BlobMode = "lazy",
-    ):
-        raise NotImplementedError("to_batches not yet supported on a hybrid query")
+    ) -> pa.RecordBatchReader:
+        """Return hybrid search results as an Arrow RecordBatchReader.
+
+        LanceDB collects and ranks candidates from both searches before
+        returning the reader. Blob payloads in ``"bytes"`` mode are fetched as each
+        batch is read.
+
+        See [LanceQueryBuilder.to_batches][lancedb.query.LanceQueryBuilder.to_batches]
+        for batch sizing, query timeouts, and blob modes.
+        """
+        batch_size = _normalize_ranked_batch_size(batch_size)
+        builder, sources, schema = self._prepare_ranked_batch_execution(blob_mode)
+        results = builder._rank_hybrid(timeout=timeout, schema=schema)
+        if builder._pk_fusion is not None:
+            results = builder._pk_fusion.strip(results)
+        elif (
+            blob_mode == "lazy"
+            and not builder._scan_needs_row_id(schema)
+            and "_rowid" in results.column_names
+        ):
+            results = results.drop(["_rowid"])
+        reader = results.to_reader(max_chunksize=batch_size or None)
+        return builder._batches_in_mode(reader, blob_mode, sources, schema)
 
     @staticmethod
     def _rank(results: pa.Table, column: str, ascending: bool = True):
@@ -5037,18 +5271,28 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         self._bypass_vector_index = True
         return self
 
-    def fast_search(self) -> LanceHybridQueryBuilder:
+    def fast_search(self, enabled: bool = True) -> LanceHybridQueryBuilder:
         """
-        Skip a flat search of unindexed data in both the vector and the full
-        text search. This will improve search performance but search results
-        will not include unindexed data.
+        Control whether this query skips unindexed data in both the vector and
+        the full text search.
+
+        Skipping unindexed data (``True``) can improve search performance, but
+        results will not include rows that have not been indexed yet. Pass
+        ``False`` to include unindexed rows when an Enterprise deployment
+        enables fast search by default.
+
+        Parameters
+        ----------
+        enabled : bool, default True
+            ``True`` searches only indexed data. ``False`` includes unindexed
+            rows.
 
         Returns
         -------
         LanceHybridQueryBuilder
             The LanceHybridQueryBuilder object.
         """
-        self._fast_search = True
+        self._fast_search = enabled
         return self
 
     def explain_plan(self, verbose: Optional[bool] = False) -> str:
@@ -5864,6 +6108,7 @@ class AsyncQueryBase(object):
         timeout: Optional[timedelta] = None,
         *,
         blob_mode: BlobMode = "lazy",
+        parse_json: bool = False,
     ) -> List[dict]:
         """
         Execute the query and return the results as a list of dictionaries.
@@ -5880,8 +6125,32 @@ class AsyncQueryBase(object):
             complete within the specified time, an error will be raised.
         blob_mode: str, default "lazy"
             Passed through to :meth:`to_arrow`.
+        parse_json: bool
+            If True, parse values in JSON columns into native Python objects.
+            Defaults to False, returning JSON values as strings.
+
+        Examples
+        --------
+        >>> import asyncio
+        >>> import lancedb
+        >>> import pyarrow as pa
+        >>> async def example():
+        ...     metadata = {b"ARROW:extension:name": b"arrow.json"}
+        ...     field = pa.field("metadata", pa.string(), metadata=metadata)
+        ...     db = await lancedb.connect_async("memory://")
+        ...     table = await db.create_table(
+        ...         "json_to_list", [{"metadata": '{"source":"api"}'}],
+        ...         schema=pa.schema([field]),
+        ...     )
+        ...     query = table.query()
+        ...     assert await query.to_list() == [{"metadata": '{"source":"api"}'}]
+        ...     parsed = await query.to_list(parse_json=True)
+        ...     assert parsed == [{"metadata": {"source": "api"}}]
+        >>> asyncio.run(example())
         """
-        return (await self.to_arrow(timeout=timeout, blob_mode=blob_mode)).to_pylist()
+        return _to_pylist(
+            await self.to_arrow(timeout=timeout, blob_mode=blob_mode), parse_json
+        )
 
     async def to_pandas(
         self,
@@ -6302,18 +6571,25 @@ class AsyncStandardQuery(AsyncQueryBase):
             self._inner.order_by([o.model_dump() for o in normalized])
         return self
 
-    def fast_search(self) -> Self:
+    def fast_search(self, enabled: bool = True) -> Self:
         """
-        Skip searching un-indexed data.
+        Control whether this query skips unindexed data.
 
-        This can make queries faster, but will miss any data that has not been
-        indexed.
+        Skipping unindexed data (``True``) can make queries faster, but will miss
+        any data that has not been indexed. Pass ``False`` to include unindexed
+        rows when an Enterprise deployment enables fast search by default.
 
         !!! tip
             You can add new data into an existing index by calling
             [AsyncTable.optimize][lancedb.table.AsyncTable.optimize].
+
+        Parameters
+        ----------
+        enabled : bool, default True
+            ``True`` searches only indexed data. ``False`` includes unindexed
+            rows.
         """
-        self._inner.fast_search()
+        self._inner.fast_search(enabled)
         return self
 
     def use_rte(self, enable: bool) -> Self:
@@ -6777,6 +7053,31 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
             results = self._reranker.rerank_fts(self._reranker_query_text(), results)
             results = _merge_query_snapshot(results, source)
         return AsyncRecordBatchReader(results, max_batch_length=max_batch_length)
+
+    async def _stream_batches(
+        self,
+        *,
+        max_batch_length: Optional[int],
+        timeout: Optional[timedelta],
+    ) -> AsyncRecordBatchReader:
+        """Execute an unreranked FTS request for the synchronous batch terminal."""
+        try:
+            reader = await super()._execute_batches(
+                max_batch_length=max_batch_length, timeout=timeout
+            )
+        except Exception as error:
+            _add_fts_position_error_note(error)
+            raise
+
+        async def batches():
+            try:
+                async for batch in reader:
+                    yield batch
+            except Exception as error:
+                _add_fts_position_error_note(error)
+                raise
+
+        return AsyncRecordBatchReader._from_batches(reader.schema, batches())
 
     async def _can_fetch_plain_legacy_blobs(self, blob_mode: BlobMode) -> bool:
         return False
@@ -7863,6 +8164,7 @@ class BaseQueryBuilder(object):
         timeout: Optional[timedelta] = None,
         *,
         blob_mode: BlobMode = "lazy",
+        parse_json: bool = False,
     ) -> List[dict]:
         """
         Execute the query and return the results as a list of dictionaries.
@@ -7879,8 +8181,28 @@ class BaseQueryBuilder(object):
             complete within the specified time, an error will be raised.
         blob_mode: str, default "lazy"
             Passed through to :meth:`to_arrow`.
+        parse_json: bool
+            If True, parse values in JSON columns into native Python objects.
+            Defaults to False, returning JSON values as strings.
+
+        Examples
+        --------
+        >>> import lancedb
+        >>> import pyarrow as pa
+        >>> metadata = {b"ARROW:extension:name": b"arrow.json"}
+        >>> field = pa.field("metadata", pa.string(), metadata=metadata)
+        >>> db = lancedb.connect("memory://")
+        >>> table = db.create_table(
+        ...     "json_to_list", [{"metadata": '{"source":"api"}'}],
+        ...     schema=pa.schema([field]),
+        ... )
+        >>> query = table.take_offsets([0])
+        >>> assert query.to_list() == [{"metadata": '{"source":"api"}'}]
+        >>> assert query.to_list(parse_json=True) == [{"metadata": {"source": "api"}}]
         """
-        return LOOP.run(self._inner.to_list(timeout, blob_mode=blob_mode))
+        return LOOP.run(
+            self._inner.to_list(timeout, blob_mode=blob_mode, parse_json=parse_json)
+        )
 
     def to_pandas(
         self,

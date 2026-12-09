@@ -18,7 +18,7 @@ import copy
 import pyarrow as pa
 import lancedb
 from lance_namespace.errors import NamespaceNotEmptyError, TableNotFoundError
-from lance_namespace import DescribeTableResponse
+from lance_namespace import DeclareTableResponse, DescribeTableResponse
 from utils import start_server_thread
 from lancedb.listing import AsyncListing, Listing
 from lancedb.index import FTS
@@ -131,6 +131,60 @@ def test_declared_namespace_pickle_keeps_caller_options_after_refresh(tmp_path):
         options = current.latest_storage_options()
         assert options["caller_only"] == "keep"
         assert options["vended"] == "fresh"
+
+
+@pytest.mark.parametrize("entrypoint", ["create", "open"])
+def test_namespace_to_lance_preserves_storage_options_and_refresh(tmp_path, entrypoint):
+    pytest.importorskip("lance")
+    location = str(tmp_path / "physical.lance")
+    namespace_path = ["analytics", "nested"]
+    table_id = namespace_path + ["events"]
+
+    class VendingNamespace(LanceNamespace):
+        options = {"sdk_vended": "old"}
+
+        def namespace_id(self):
+            return f"to-lance-refresh:{location}"
+
+        def declare_table(self, request):
+            assert request.model_dump()["id"] == table_id
+            return DeclareTableResponse(location=location, storage_options=self.options)
+
+        def describe_table(self, request):
+            assert request.model_dump()["id"] == table_id
+            return DescribeTableResponse(
+                location=location, storage_options=self.options
+            )
+
+    namespace = VendingNamespace()
+    db = LanceNamespaceDBConnection(
+        namespace, storage_options={"block_size": "4096", "client_max_retries": "2"}
+    )
+    table_options = {"block_size": "8192", "vended": "caller"}
+    if entrypoint == "create":
+        table = db.create_table(
+            "events",
+            [{"id": 1}],
+            namespace_path=namespace_path,
+            storage_options=table_options,
+        )
+    else:
+        lancedb.connect(tmp_path).create_table("physical", [{"id": 1}])
+        table = db.open_table(
+            "events", namespace_path=namespace_path, storage_options=table_options
+        )
+
+    namespace.options = {"vended": "expired", "expires_at_millis": "1"}
+    dataset = table.to_lance()
+    options = dataset.initial_storage_options
+    assert options["block_size"] == "8192"
+    assert options["client_max_retries"] == "2"
+    assert options["vended"] == "expired"
+    assert "sdk_vended" not in options
+
+    namespace.options = {"vended": "refreshed"}
+    assert dataset.latest_storage_options()["vended"] == "refreshed"
+    assert dataset.to_table()["id"].to_pylist() == [1]
 
 
 def test_table_pickle_allows_declared_namespace_without_properties(tmp_path):
@@ -2087,6 +2141,37 @@ def test_query_result_uses_custom_namespace_route(tmp_path):
         with pytest.raises(UnsupportedMetadata):
             builder.to_result(track_total_hits=True)
     assert len(namespace.requests) == 3
+
+
+@pytest.mark.parametrize(("batch_size", "expected_sizes"), [(0, [5]), (2, [2, 2, 1])])
+def test_sync_fts_batches_preserve_namespace_pushdown(
+    tmp_path, batch_size, expected_sizes
+):
+    lancedb.connect(tmp_path).create_table("t", data=[{"id": 1, "text": "dog"}])
+    expected = pa.table({"id": [5, 2, 3, 1, 4]})
+    requests = []
+
+    class QueryNamespace(LanceNamespace):
+        def namespace_id(self):
+            return f"fts-batches:{tmp_path}"
+
+        def describe_table(self, request):
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+        def query_table(self, request):
+            requests.append(request)
+            return _ipc_file(expected)
+
+    table = LanceNamespaceDBConnection(
+        QueryNamespace(), namespace_client_pushdown_operations=["QueryTable"]
+    ).open_table("t")
+    reader = table.search("dog", query_type="fts").select(["id"]).to_batches(batch_size)
+    batches = list(reader)
+
+    assert len(requests) == 1
+    assert requests[0].full_text_query is not None
+    assert [batch.num_rows for batch in batches] == expected_sizes
+    assert pa.Table.from_batches(batches, schema=reader.schema).equals(expected)
 
 
 def test_python_namespace_attribute_access(tmp_path):

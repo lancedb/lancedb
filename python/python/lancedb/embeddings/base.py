@@ -3,6 +3,8 @@
 
 from abc import ABC, abstractmethod
 import copy
+from concurrent.futures import ThreadPoolExecutor, wait
+import threading
 from typing import List, Optional, Tuple, Union
 
 from lancedb.util import add_note
@@ -11,6 +13,30 @@ import pyarrow as pa
 from pydantic import BaseModel, Field, PrivateAttr
 
 from .utils import TEXT, retry_with_exponential_backoff
+
+
+def _slice_bounds(inputs, batch_size: Optional[int]) -> Optional[List[Tuple[int, int]]]:
+    """
+    The `(start, stop)` rows of each slice of `inputs`, or None when `inputs`
+    should be passed on whole: no `batch_size`, an input that cannot be sliced
+    (a single string, say), or one that already fits in a slice.
+    """
+    if batch_size is None or not isinstance(
+        inputs, (pa.Array, pa.ChunkedArray, list, tuple, np.ndarray)
+    ):
+        return None
+    if isinstance(inputs, np.ndarray) and inputs.ndim == 0:
+        return None
+    num_rows = len(inputs)
+    if num_rows <= batch_size:
+        return None
+    return [(i, min(i + batch_size, num_rows)) for i in range(0, num_rows, batch_size)]
+
+
+def _slice(inputs, start: int, stop: int):
+    if isinstance(inputs, (pa.Array, pa.ChunkedArray)):
+        return inputs.slice(start, stop - start)
+    return inputs[start:stop]
 
 
 class UntrustedEmbeddingConfigError(PermissionError):
@@ -43,6 +69,15 @@ class EmbeddingFunction(BaseModel, ABC):
     # attempts. Permanent errors (HTTP 4xx other than 408/409/429) are never retried.
     # Setting 0 disables retries.
     max_retries: int = 7
+    # Largest number of inputs passed to one `compute_source_embeddings` call when
+    # the source column of data being written is embedded. A longer input is split
+    # into slices of this size, each slice is retried on its own (so a failure does
+    # not redo slices that already finished) and the results are joined in input
+    # order. None passes the whole input in one call.
+    batch_size: Optional[int] = Field(default=None, gt=0)
+    # Number of slices embedded at the same time, each on its own thread. Above 1,
+    # `compute_source_embeddings` must be safe to call from several threads.
+    max_concurrency: int = Field(default=1, ge=1)
     _ndims: int = PrivateAttr()
     _original_args: dict = PrivateAttr()
 
@@ -231,14 +266,65 @@ class EmbeddingFunction(BaseModel, ABC):
     ) -> list[Union[np.array, None]]:
         """Compute the embeddings for the source column in the database with retries.
 
+        When `batch_size` is set, the first argument (the inputs) is split into
+        slices of at most that many rows. Each slice is its own
+        `compute_source_embeddings` call with its own retries, so a transient error
+        never repeats work that already succeeded. Up to `max_concurrency` slices run
+        at the same time, and the results are returned in input order.
+
         Returns
         -------
         A list of embeddings for each input. The embedding of each input can be None
         when the embedding is not valid.
         """
-        return retry_with_exponential_backoff(
+        compute = retry_with_exponential_backoff(
             self.compute_source_embeddings, max_retries=self.max_retries
-        )(*args, **kwargs)
+        )
+        bounds = _slice_bounds(args[0], self.batch_size) if args else None
+        if bounds is None:
+            return compute(*args, **kwargs)
+        inputs, rest = args[0], args[1:]
+
+        def embed_slice(start: int, stop: int) -> list:
+            embeddings = list(compute(_slice(inputs, start, stop), *rest, **kwargs))
+            if len(embeddings) != stop - start:
+                raise ValueError(
+                    f"{type(self).__name__} returned {len(embeddings)} embeddings "
+                    f"for {stop - start} inputs"
+                )
+            return embeddings
+
+        results: list = []
+        workers = min(self.max_concurrency, len(bounds))
+        if workers <= 1:
+            for start, stop in bounds:
+                results.extend(embed_slice(start, stop))
+            return results
+        failed = threading.Event()
+
+        def run(start: int, stop: int) -> Optional[list]:
+            if failed.is_set():
+                # A slice already failed, so the call will raise: send nothing more.
+                return None
+            try:
+                return embed_slice(start, stop)
+            except BaseException:
+                failed.set()
+                raise
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(run, start, stop) for start, stop in bounds]
+            try:
+                wait(futures)
+            except BaseException:
+                failed.set()
+                for future in futures:
+                    future.cancel()
+                raise
+        for future in futures:
+            if future.exception() is not None:
+                future.result()  # raises the first failure in input order
+        return [embedding for future in futures for embedding in future.result()]
 
     def sanitize_input(self, texts: TEXT) -> Union[List[str], np.ndarray]:
         """
@@ -323,7 +409,22 @@ class TextEmbeddingFunction(EmbeddingFunction):
         self, texts: TEXT, *args, **kwargs
     ) -> list[Union[np.array, None]]:
         texts = self.sanitize_input(texts)
-        return self.generate_embeddings(texts)
+        # A null text has no embedding. Pass only real texts to the function so none
+        # of them has to deal with null, then put None back in its place.
+        present = [i for i, text in enumerate(texts) if text is not None]
+        if len(present) == len(texts):
+            return self.generate_embeddings(texts)
+        embeddings = [None] * len(texts)
+        if present:
+            generated = self.generate_embeddings([texts[i] for i in present])
+            if len(generated) != len(present):
+                raise ValueError(
+                    f"{type(self).__name__} returned {len(generated)} embeddings "
+                    f"for {len(present)} inputs"
+                )
+            for i, embedding in zip(present, generated):
+                embeddings[i] = embedding
+        return embeddings
 
     @abstractmethod
     def generate_embeddings(

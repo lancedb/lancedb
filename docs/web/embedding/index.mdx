@@ -91,8 +91,17 @@ to `OpenAIEmbeddingFunction::new_with_model` in Rust.
 | --- | --- | --- | --- |
 | Model | `name="text-embedding-3-small"` | `{ model: "text-embedding-3-small" }` | `new_with_model(api_key, "text-embedding-3-small")` |
 | Retry count | `max_retries=7` | Provider/client-specific | Provider/client-specific |
+| Batching | `batch_size=256`, `max_concurrency=4` | Provider/client-specific | Provider/client-specific |
 | API key | `api_key="..."`, environment variables, or `$var:` | `apiKey: "..."`, environment variables, or `$var:` | Constructor argument or environment variable |
 | Device | Provider-specific, for example `device="cuda"` | Provider-specific | Provider-specific |
+
+In Python, the source column is passed to the embedding function in slices of `batch_size` rows. Without
+`batch_size`, each incoming batch is one call; the OpenAI function defaults to 256 rows per request. Each slice
+is retried on its own, so a transient error does not repeat slices that already finished. Set `max_concurrency`
+above 1 to embed that many slices at the same time on separate threads. Use it only with providers whose client
+is safe to call from several threads and whose rate limits allow parallel requests. NVIDIA, AssetFeed, Cohere with
+a custom `base_url`, and Bedrock image models batch and retry on their own, so these two settings do not apply to
+them.
 
 When ingesting data with an embedding definition, LanceDB only computes the vector column if that
 column is missing from the incoming batch or present but entirely null. If you provide any non-null

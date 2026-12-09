@@ -73,9 +73,10 @@ Current supported type conversions:
 | `float`              | `pyarrow.float64`  |
 | `bool`              | `pyarrow.bool`    |
 | `str`               | `pyarrow.utf8()`    |
-| `list`              | `pyarrow.List`    |
+| `list`, `Sequence[T]` | `pyarrow.List`    |
+| `set[T]`, `frozenset[T]` | `pyarrow.List`, written in sorted order when the elements can be ordered; `T` cannot be a model |
 | `BaseModel`         | `pyarrow.Struct`    |
-| `dict[K, V]`, `Dict[K, V]` | `pyarrow.Map(K, V)`; keys must be typed and cannot be `Optional` |
+| `dict[K, V]`, `Dict[K, V]`, `Mapping[K, V]` | `pyarrow.Map(K, V)`; keys must be typed and cannot be `Optional` |
 | `Vector(n)`         | `pyarrow.FixedSizeList(float32, n)` |
 | `Literal["a", "b"]` | the Arrow type of its values, here `pyarrow.utf8()`; every value must have the same type |
 | `Literal["a", None]` | the same type, nullable, like `Optional[Literal["a"]]` |
