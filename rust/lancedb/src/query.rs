@@ -55,6 +55,7 @@ use crate::{
     table::AnyQuery,
 };
 
+pub mod fast_search;
 mod hybrid;
 mod metadata;
 #[doc(hidden)]
@@ -635,8 +636,7 @@ impl<T: HasQuery> QueryBase for T {
     }
 
     fn only_if(mut self, filter: impl AsRef<str>) -> Self {
-        self.mut_query()
-            .add_filter(QueryFilter::Sql(filter.as_ref().to_string()));
+        self.mut_query().add_sql_filter(filter.as_ref());
         self
     }
 
@@ -659,7 +659,7 @@ impl<T: HasQuery> QueryBase for T {
     }
 
     fn fast_search(mut self) -> Self {
-        self.mut_query().fast_search = true;
+        self.mut_query().set_fast_search(true);
         self
     }
 
@@ -984,6 +984,14 @@ pub struct QueryRequest {
     /// Apply filter to the returned rows.
     pub filter: Option<QueryFilter>,
 
+    /// Tracks the SQL string most recently canonicalized by [`Self::add_sql_filter`],
+    /// [`Self::add_filter`], or [`crate::table::AnyQuery::canonicalize_in_place`].
+    /// Because `filter` is public, dispatch checks exact string equality against
+    /// this value so direct construction or in-place mutation of `filter` can never
+    /// bypass canonicalization, while cloning `QueryRequest` only bumps an `Arc`
+    /// refcount.
+    pub(crate) canonicalized_sql: Option<Arc<str>>,
+
     /// An error recorded while combining repeated filters that could not be
     /// composed (see [`QueryRequest::add_filter`]). It is surfaced when the
     /// query is executed via [`QueryRequest::check_filter`]. We defer the error
@@ -1008,6 +1016,10 @@ pub struct QueryRequest {
     ///
     /// By default, this is false.
     pub fast_search: bool,
+
+    // A public fast_search value of false also represents the legacy default.
+    // Track when the caller explicitly wants to override an Enterprise default.
+    pub(crate) fast_search_explicitly_disabled: bool,
 
     /// If set to true, the query will return the `_rowid` meta column.
     ///
@@ -1079,12 +1091,14 @@ impl Default for QueryRequest {
             take_row_ids: None,
             preserve_order: false,
             filter: None,
+            canonicalized_sql: None,
             filter_error: None,
             database: None,
             prepared_subquery: None,
             full_text_search: None,
             select: Select::All,
             fast_search: false,
+            fast_search_explicitly_disabled: false,
             with_row_id: false,
             with_row_address: false,
             prefilter: true,
@@ -1100,8 +1114,38 @@ impl Default for QueryRequest {
 }
 
 impl QueryRequest {
+    /// Set the fast-search option for SDK bindings.
+    #[doc(hidden)]
+    pub fn set_fast_search(&mut self, enabled: bool) {
+        self.fast_search = enabled;
+        self.fast_search_explicitly_disabled = !enabled;
+    }
+
+    /// Get the explicit fast-search option for SDK bindings and REST requests.
+    #[doc(hidden)]
+    pub fn fast_search_override(&self) -> Option<bool> {
+        if self.fast_search {
+            Some(true)
+        } else {
+            self.fast_search_explicitly_disabled.then_some(false)
+        }
+    }
+
     pub(crate) fn has_take(&self) -> bool {
         self.take_offsets.is_some() || self.take_row_ids.is_some()
+    }
+
+    pub(crate) fn add_sql_filter(&mut self, filter: &str) {
+        self.prepared_subquery = None;
+        let canonical = match crate::expr::canonicalize_sql_predicate(filter) {
+            Ok(filter) => filter,
+            Err(err) => {
+                self.canonicalized_sql = None;
+                self.filter_error = Some(err.to_string());
+                return;
+            }
+        };
+        self.combine_canonical_filter(QueryFilter::Sql(canonical));
     }
 
     /// Add a filter, combining it with any existing filter using a logical AND.
@@ -1110,19 +1154,38 @@ impl QueryRequest {
     /// use different representations) the error is recorded and surfaced later
     /// by [`Self::check_filter`].
     pub(crate) fn add_filter(&mut self, new: QueryFilter) {
-        self.prepared_subquery = None;
-        let new = match new {
-            QueryFilter::Sql(filter) => match crate::expr::canonicalize_sql_predicate(&filter) {
-                Ok(filter) => QueryFilter::Sql(filter),
-                Err(err) => {
-                    self.filter_error = Some(err.to_string());
-                    return;
-                }
-            },
-            other => other,
+        match new {
+            QueryFilter::Sql(filter) => self.add_sql_filter(&filter),
+            other => {
+                self.prepared_subquery = None;
+                self.combine_canonical_filter(other);
+            }
+        }
+    }
+
+    fn combine_canonical_filter(&mut self, new: QueryFilter) {
+        let existing_is_canonical_sql = matches!(
+            &self.filter,
+            Some(QueryFilter::Sql(sql))
+                if self.canonicalized_sql.as_deref() == Some(sql.as_str())
+        );
+        self.canonicalized_sql = None;
+
+        let existing = self.filter.take();
+        // In PredicateDialect (GenericDialect), `--` is the only single-line
+        // comment delimiter that could swallow the surrounding `)` in
+        // `({lhs}) AND ({rhs})` and alter tokenization of a subsequent clause.
+        // When neither side contains `--` and both sides are already canonical
+        // SQL, the parenthesized conjunction is guaranteed canonical as-is.
+        let can_mark_canonical = match (&existing, &new) {
+            (None, QueryFilter::Sql(_)) => true,
+            (Some(QueryFilter::Sql(lhs)), QueryFilter::Sql(rhs)) => {
+                existing_is_canonical_sql && !lhs.contains("--") && !rhs.contains("--")
+            }
+            _ => false,
         };
 
-        self.filter = Some(match self.filter.take() {
+        self.filter = Some(match existing {
             None => new,
             Some(existing) => match and_filters(existing, new) {
                 Ok(combined) => combined,
@@ -1135,6 +1198,10 @@ impl QueryRequest {
                 }
             },
         });
+
+        if can_mark_canonical && let Some(QueryFilter::Sql(sql)) = &self.filter {
+            self.canonicalized_sql = Some(Arc::from(sql.as_str()));
+        }
     }
 
     /// Return an error if combining filters failed (see [`Self::add_filter`]).
@@ -1546,6 +1613,43 @@ impl VectorQueryRequest {
             ..Default::default()
         }
     }
+
+    pub(crate) fn with_single_query_vector(&self, query_vector: Arc<dyn Array>) -> Self {
+        let Self {
+            base,
+            column,
+            query_vector: _,
+            nprobes,
+            minimum_nprobes,
+            maximum_nprobes,
+            search_effort,
+            query_parallelism,
+            lower_bound,
+            upper_bound,
+            ef,
+            refine_factor,
+            distance_type,
+            approx_mode,
+            use_index,
+        } = self;
+        Self {
+            base: base.clone(),
+            column: column.clone(),
+            query_vector: vec![query_vector],
+            nprobes: *nprobes,
+            minimum_nprobes: *minimum_nprobes,
+            maximum_nprobes: *maximum_nprobes,
+            search_effort: *search_effort,
+            query_parallelism: *query_parallelism,
+            lower_bound: *lower_bound,
+            upper_bound: *upper_bound,
+            ef: *ef,
+            refine_factor: *refine_factor,
+            distance_type: *distance_type,
+            approx_mode: *approx_mode,
+            use_index: *use_index,
+        }
+    }
 }
 
 /// A builder for vector searches
@@ -1940,11 +2044,26 @@ impl VectorQuery {
             }
         }
 
+        let limit = self.request.base.limit.unwrap_or(DEFAULT_TOP_K);
+        let offset = self.request.base.offset.unwrap_or(0);
         // RRF and custom rerankers consume each leg in rank order.
         fts_query.request.ordered_results = true;
         vector_query.request.base.ordered_results = true;
         vector_query.request.base.full_text_search = None;
         vector_query.request.base.reranker = None;
+        // For positive limits, offset must be applied after fusion/reranking rather
+        // than pushed into each leg independently (which would drop each leg's top
+        // `offset` candidates before fusion). Keep `limit == 0` untouched so every
+        // backend preserves its existing zero-limit behavior across offsets.
+        if limit > 0 {
+            fts_query.request.offset = None;
+            vector_query.request.base.offset = None;
+            if offset > 0 {
+                let sub_query_limit = limit.saturating_add(offset);
+                fts_query.request.limit = Some(sub_query_limit);
+                vector_query.request.base.limit = Some(sub_query_limit);
+            }
+        }
         vector_query
             .share_subquery_filter_with(&mut fts_query)
             .await?;
@@ -2029,9 +2148,27 @@ impl VectorQuery {
             }
         }
 
-        let limit = self.request.base.limit.unwrap_or(DEFAULT_TOP_K);
-        if results.num_rows() > limit {
-            results = results.slice(0, limit);
+        let start = if limit == 0 {
+            0
+        } else {
+            offset.min(results.num_rows())
+        };
+        let len = (results.num_rows() - start).min(limit);
+        if len == 0 {
+            // Construct a fresh empty batch with the exact schema & metadata
+            // so discarded rerank window buffers are released immediately.
+            results = RecordBatch::new_empty(results.schema());
+        } else if start > 0 || results.num_rows() > len {
+            if results.num_columns() == 0 {
+                results = results.slice(start, len);
+            } else {
+                // Compact the sliced page so deep pagination releases discarded
+                // window buffers across all Arrow layouts (including `Utf8View`,
+                // `BinaryView`, `Dictionary`, `ListView`, and nested columns).
+                results = crate::dataloader::permutation::sort::compact_batch_sliced(
+                    &results.slice(start, len),
+                )?;
+            }
         }
 
         // WAL-PK-FUSION: without the fallback, keep only the `None` arm.
@@ -4352,6 +4489,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_fast_search_override_respects_public_field() {
+        let mut request = QueryRequest::default();
+        assert_eq!(request.fast_search_override(), None);
+
+        request.fast_search = true;
+        assert_eq!(request.fast_search_override(), Some(true));
+        request.fast_search = false;
+        assert_eq!(request.fast_search_override(), None);
+
+        request.set_fast_search(false);
+        assert!(!request.fast_search);
+        assert_eq!(request.fast_search_override(), Some(false));
+        request.fast_search = true;
+        assert_eq!(request.fast_search_override(), Some(true));
+
+        request.set_fast_search(true);
+        request.fast_search = false;
+        assert_eq!(request.fast_search_override(), None);
+    }
+
     #[tokio::test]
     async fn test_fast_search_plan() {
         let tmp_dir = tempdir().unwrap();
@@ -4627,6 +4785,825 @@ mod tests {
         assert_eq!(texts.value(1), "dog");
         let scores = batch["_relevance_score"].as_primitive::<Float32Type>();
         assert_eq!(scores.values().as_ref(), &[1.0 / 61.0, 1.0 / 62.0]);
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_search_offset_matches_same_window_slice_and_handles_edges() {
+        #[derive(Debug)]
+        struct ExtraColReranker;
+
+        #[async_trait::async_trait]
+        impl Reranker for ExtraColReranker {
+            async fn rerank_hybrid(
+                &self,
+                query: &str,
+                vector_results: RecordBatch,
+                fts_results: RecordBatch,
+            ) -> Result<RecordBatch> {
+                let batch = RRFReranker::default()
+                    .rerank_hybrid(query, vector_results, fts_results)
+                    .await?;
+                let tag = StringArray::from(vec!["custom"; batch.num_rows()]);
+                Ok(batch.try_with_column(
+                    ArrowField::new("reranker_tag", DataType::Utf8, false),
+                    Arc::new(tag),
+                )?)
+            }
+        }
+
+        let tmp_dir = tempdir().unwrap();
+        let conn = connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let dims = 2;
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("text", DataType::Utf8, false),
+            ArrowField::new(
+                "vector",
+                DataType::FixedSizeList(
+                    Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                    dims,
+                ),
+                false,
+            ),
+        ]));
+
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4, 5])),
+                Arc::new(StringArray::from(vec![
+                    "alpha beta",
+                    "alpha alpha",
+                    "alpha gamma",
+                    "alpha delta",
+                    "alpha epsilon",
+                    "alpha zeta",
+                ])),
+                Arc::new(
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                        vec![
+                            Some(vec![Some(0.0), Some(0.0)]),
+                            Some(vec![Some(1.0), Some(0.0)]),
+                            Some(vec![Some(2.0), Some(0.0)]),
+                            Some(vec![Some(3.0), Some(0.0)]),
+                            Some(vec![Some(4.0), Some(0.0)]),
+                            Some(vec![Some(5.0), Some(0.0)]),
+                        ],
+                        dims,
+                    ),
+                ),
+            ],
+        )
+        .unwrap();
+
+        let table = conn
+            .create_table("hybrid_offset", batch)
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["text"], crate::index::Index::FTS(Default::default()))
+            .replace(true)
+            .execute()
+            .await
+            .unwrap();
+
+        // Same-window oracle: `.limit(2).offset(2)` must match rows `[2..4]` of
+        // `.limit(4).offset(0)` (same candidate window `limit + offset = 4`).
+        let full_window = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(&[0.0, 0.0])
+            .unwrap()
+            .with_row_id()
+            .limit(4)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let full_window = concat_batches(&full_window[0].schema(), &full_window).unwrap();
+        assert_eq!(full_window.num_rows(), 4);
+
+        let paged = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(&[0.0, 0.0])
+            .unwrap()
+            .with_row_id()
+            .limit(2)
+            .offset(2)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let paged = concat_batches(&paged[0].schema(), &paged).unwrap();
+        let expected = full_window.slice(2, 2);
+        assert_eq!(paged.num_rows(), 2);
+        assert_eq!(
+            paged["id"].as_primitive::<Int32Type>().values(),
+            expected["id"].as_primitive::<Int32Type>().values()
+        );
+        assert_eq!(
+            paged["_relevance_score"]
+                .as_primitive::<Float32Type>()
+                .values(),
+            expected["_relevance_score"]
+                .as_primitive::<Float32Type>()
+                .values()
+        );
+
+        // `offset >= num_rows` returns an empty batch preserving output schema and
+        // custom reranker columns.
+        let past_eof = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(&[0.0, 0.0])
+            .unwrap()
+            .rerank(Arc::new(ExtraColReranker))
+            .limit(2)
+            .offset(100)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(past_eof.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
+        assert!(
+            past_eof[0]
+                .schema()
+                .column_with_name("reranker_tag")
+                .is_some()
+        );
+        assert!(
+            past_eof[0]
+                .schema()
+                .column_with_name("_relevance_score")
+                .is_some()
+        );
+
+        // Zero-limit baseline preservation on native tables:
+        // - `limit(0)` / `limit(0).offset(0)` rejects `k = 0` with "k must be positive".
+        // - `limit(0).offset(2)` preserves the baseline empty batch with valid schema.
+        let err_zero_no_offset = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(&[0.0, 0.0])
+            .unwrap()
+            .limit(0)
+            .execute()
+            .await
+            .err()
+            .expect("limit(0) without positive offset must reject k = 0");
+        assert!(
+            matches!(&err_zero_no_offset, Error::InvalidInput { message } if message.contains("k must be positive")),
+            "unexpected error for limit(0): {err_zero_no_offset:?}"
+        );
+
+        let err_zero_offset_zero = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(&[0.0, 0.0])
+            .unwrap()
+            .limit(0)
+            .offset(0)
+            .execute()
+            .await
+            .err()
+            .expect("limit(0).offset(0) must reject k = 0");
+        assert!(
+            matches!(&err_zero_offset_zero, Error::InvalidInput { message } if message.contains("k must be positive")),
+            "unexpected error for limit(0).offset(0): {err_zero_offset_zero:?}"
+        );
+
+        let zero_with_offset = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(&[0.0, 0.0])
+            .unwrap()
+            .limit(0)
+            .offset(2)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            zero_with_offset.iter().map(|b| b.num_rows()).sum::<usize>(),
+            0
+        );
+        assert!(
+            zero_with_offset[0]
+                .schema()
+                .column_with_name("_relevance_score")
+                .is_some()
+        );
+
+        // Deep-pagination memory footprint regression: slicing a small page from
+        // a wide-vector rerank window must not retain the discarded rows' backing
+        // buffers (nor may an EOF empty page retain the window).
+        let dim = 768usize;
+        let wide_rows = 128usize;
+        let wide_schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("text", DataType::Utf8, false),
+            ArrowField::new(
+                "vector",
+                DataType::FixedSizeList(
+                    Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                    dim as i32,
+                ),
+                true,
+            ),
+        ]));
+        let wide_batch = RecordBatch::try_new(
+            wide_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..wide_rows as i32)),
+                Arc::new(StringArray::from(vec!["alpha beta"; wide_rows])),
+                Arc::new(
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                        (0..wide_rows).map(|r| {
+                            Some(
+                                (0..dim)
+                                    .map(|c| Some(if c == 0 { r as f32 } else { 0.0 }))
+                                    .collect::<Vec<_>>(),
+                            )
+                        }),
+                        dim as i32,
+                    ),
+                ),
+            ],
+        )
+        .unwrap();
+        let wide_table = conn
+            .create_table("hybrid_offset_memory_test", wide_batch)
+            .execute()
+            .await
+            .unwrap();
+        wide_table
+            .create_index(&["text"], Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let query_vec = vec![0.0_f32; dim];
+        let full_window = wide_table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(query_vec.as_slice())
+            .unwrap()
+            .limit(124)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let full_window_bytes: usize = full_window
+            .iter()
+            .map(RecordBatch::get_array_memory_size)
+            .sum();
+
+        let deep_page = wide_table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(query_vec.as_slice())
+            .unwrap()
+            .limit(4)
+            .offset(120)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(deep_page.iter().map(|b| b.num_rows()).sum::<usize>(), 4);
+        let deep_page_bytes: usize = deep_page
+            .iter()
+            .map(RecordBatch::get_array_memory_size)
+            .sum();
+        assert!(
+            deep_page_bytes * 4 < full_window_bytes,
+            "deep page ({deep_page_bytes} B) must not retain full window ({full_window_bytes} B)"
+        );
+
+        let eof_wide = wide_table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(query_vec.as_slice())
+            .unwrap()
+            .limit(4)
+            .offset(500)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(eof_wide.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
+        assert!(eof_wide[0].schema().column_with_name("vector").is_some());
+        let eof_wide_bytes: usize = eof_wide
+            .iter()
+            .map(RecordBatch::get_array_memory_size)
+            .sum();
+        assert!(
+            eof_wide_bytes < 4096,
+            "EOF empty page ({eof_wide_bytes} B) must not retain rerank window buffers"
+        );
+
+        // End-to-end custom hybrid reranker returning shared-buffer & edge-layout
+        // Arrow columns (`Utf8View`, `ListView<Utf8View>`, ordered
+        // `Dictionary<UInt16, Utf8>` with reversed keys, zero-field `Struct<>`,
+        // and zero-width `FixedSizeList<Float32, 0>`):
+        // deep pagination (and `offset == 0` truncation) must preserve values,
+        // ordered dictionary category order, empty-struct/zero-width lengths,
+        // and schema while compacting away unreferenced buffers and entries.
+        #[derive(Debug)]
+        struct WideViewDictReranker;
+
+        #[async_trait::async_trait]
+        impl Reranker for WideViewDictReranker {
+            async fn rerank_hybrid(
+                &self,
+                query: &str,
+                vector_results: RecordBatch,
+                fts_results: RecordBatch,
+            ) -> Result<RecordBatch> {
+                use arrow_array::types::Int32Type;
+                use arrow_array::{
+                    ArrayRef, DictionaryArray, ListViewArray, StringViewArray, StructArray,
+                    UInt16Array,
+                };
+                use arrow_buffer::ScalarBuffer;
+                use arrow_schema::Fields;
+
+                let base = RRFReranker::default()
+                    .rerank_hybrid(query, vector_results, fts_results)
+                    .await?;
+                let n = base.num_rows();
+                let ids = base["id"].as_primitive::<Int32Type>();
+                let pad = "x".repeat(1024);
+                let view_vals: Vec<String> = (0..n)
+                    .map(|i| format!("view-{:04}-{pad}", ids.value(i)))
+                    .collect();
+                let lv_vals: Vec<String> = (0..n)
+                    .map(|i| format!("lv-{:04}-{pad}", ids.value(i)))
+                    .collect();
+                // Ordered dictionary of 128 tiers (`tier-0000` < `tier-0001` < ...),
+                // referenced in REVERSED key order (`127 - i`) so page rows reference
+                // higher category indices before lower ones.
+                let dict_vals: Vec<String> = (0..128usize)
+                    .map(|k| format!("tier-{k:04}-{pad}"))
+                    .collect();
+                let view_col: ArrayRef = Arc::new(StringViewArray::from_iter_values(
+                    view_vals.iter().map(String::as_str),
+                ));
+                let lv_field = Arc::new(ArrowField::new("item", DataType::Utf8View, false));
+                let lv_child: ArrayRef = Arc::new(StringViewArray::from_iter_values(
+                    lv_vals.iter().map(String::as_str),
+                ));
+                let lv_offsets = ScalarBuffer::from_iter(0..n as i32);
+                let lv_sizes = ScalarBuffer::from(vec![1i32; n]);
+                let lv_col: ArrayRef = Arc::new(
+                    ListViewArray::try_new(lv_field.clone(), lv_offsets, lv_sizes, lv_child, None)
+                        .expect("valid ListView<Utf8View>"),
+                );
+                let dict_keys = UInt16Array::from_iter_values((0..n).map(|i| (127 - i) as u16));
+                let dict_values: ArrayRef = Arc::new(StringArray::from(dict_vals));
+                let dict_col: ArrayRef = Arc::new(
+                    DictionaryArray::try_new(dict_keys, dict_values)
+                        .expect("valid dictionary array"),
+                );
+                let empty_struct_col: ArrayRef = Arc::new(
+                    StructArray::try_new_with_length(Fields::empty(), vec![], None, n)
+                        .expect("valid empty struct array"),
+                );
+                let zero_fsl_field = Arc::new(ArrowField::new("item", DataType::Float32, true));
+                let zero_fsl_col: ArrayRef = Arc::new(
+                    FixedSizeListArray::try_new_with_length(
+                        zero_fsl_field.clone(),
+                        0,
+                        Arc::new(Float32Array::from(Vec::<f32>::new())),
+                        None,
+                        n,
+                    )
+                    .expect("valid zero-width FixedSizeListArray"),
+                );
+
+                let batch = base.try_with_column(
+                    ArrowField::new("summary_view", DataType::Utf8View, false),
+                    view_col,
+                )?;
+                let batch = batch.try_with_column(
+                    ArrowField::new("tags_list_view", DataType::ListView(lv_field), false),
+                    lv_col,
+                )?;
+                let batch = batch.try_with_column(
+                    ArrowField::new(
+                        "category_dict",
+                        DataType::Dictionary(Box::new(DataType::UInt16), Box::new(DataType::Utf8)),
+                        false,
+                    )
+                    .with_dict_is_ordered(true),
+                    dict_col,
+                )?;
+                let batch = batch.try_with_column(
+                    ArrowField::new("empty_meta", DataType::Struct(Fields::empty()), false),
+                    empty_struct_col,
+                )?;
+                Ok(batch.try_with_column(
+                    ArrowField::new(
+                        "empty_fsl",
+                        DataType::FixedSizeList(zero_fsl_field, 0),
+                        false,
+                    ),
+                    zero_fsl_col,
+                )?)
+            }
+        }
+
+        let vd_full = wide_table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(query_vec.as_slice())
+            .unwrap()
+            .rerank(Arc::new(WideViewDictReranker))
+            .limit(122)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let vd_full_batch = concat_batches(&vd_full[0].schema(), &vd_full).unwrap();
+        let vd_full_bytes: usize = vd_full.iter().map(RecordBatch::get_array_memory_size).sum();
+
+        // Also check `offset == 0` truncation with empty struct & zero-width FSL.
+        let vd_head = wide_table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(query_vec.as_slice())
+            .unwrap()
+            .rerank(Arc::new(WideViewDictReranker))
+            .limit(2)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let vd_head_batch = concat_batches(&vd_head[0].schema(), &vd_head).unwrap();
+        assert_eq!(vd_head_batch.num_rows(), 2);
+        assert_eq!(vd_head_batch["empty_meta"].len(), 2);
+        assert_eq!(vd_head_batch["empty_fsl"].len(), 2);
+
+        let vd_page = wide_table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(query_vec.as_slice())
+            .unwrap()
+            .rerank(Arc::new(WideViewDictReranker))
+            .limit(2)
+            .offset(120)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let vd_page_batch = concat_batches(&vd_page[0].schema(), &vd_page).unwrap();
+        assert_eq!(vd_page_batch.num_rows(), 2);
+        assert_eq!(vd_page_batch.schema(), vd_full_batch.schema());
+        assert_eq!(
+            vd_page_batch
+                .schema()
+                .field_with_name("category_dict")
+                .unwrap()
+                .dict_is_ordered(),
+            Some(true)
+        );
+        assert_eq!(vd_page_batch["empty_meta"].len(), 2);
+        assert_eq!(vd_page_batch["empty_fsl"].len(), 2);
+
+        let expected_ids: Vec<i32> = vd_full_batch["id"]
+            .as_primitive::<arrow_array::types::Int32Type>()
+            .values()[120..122]
+            .to_vec();
+        let actual_ids: Vec<i32> = vd_page_batch["id"]
+            .as_primitive::<arrow_array::types::Int32Type>()
+            .values()
+            .to_vec();
+        assert_eq!(actual_ids, expected_ids);
+
+        let view_col = vd_page_batch["summary_view"]
+            .as_any()
+            .downcast_ref::<arrow_array::StringViewArray>()
+            .expect("summary_view must stay Utf8View");
+        let lv_col = vd_page_batch["tags_list_view"]
+            .as_any()
+            .downcast_ref::<arrow_array::ListViewArray>()
+            .expect("tags_list_view must stay ListView<Utf8View>");
+        let lv_child = lv_col
+            .values()
+            .as_any()
+            .downcast_ref::<arrow_array::StringViewArray>()
+            .expect("tags_list_view child must stay Utf8View");
+        let dict_col = vd_page_batch["category_dict"]
+            .as_any()
+            .downcast_ref::<arrow_array::DictionaryArray<arrow_array::types::UInt16Type>>()
+            .expect("category_dict must stay Dictionary<UInt16, Utf8>");
+        let dict_strs = dict_col
+            .values()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("dictionary values must be Utf8");
+        let pad = "x".repeat(1024);
+        for (row, id) in expected_ids.iter().enumerate() {
+            assert_eq!(view_col.value(row), format!("view-{id:04}-{pad}"));
+            let lv_item = lv_col.value(row);
+            let lv_item_view = lv_item
+                .as_any()
+                .downcast_ref::<arrow_array::StringViewArray>()
+                .unwrap();
+            assert_eq!(lv_item_view.len(), 1);
+            assert_eq!(lv_item_view.value(0), format!("lv-{id:04}-{pad}"));
+            let key = dict_col.keys().value(row) as usize;
+            let expected_tier = 127 - (120 + row);
+            assert_eq!(
+                dict_strs.value(key),
+                format!("tier-{expected_tier:04}-{pad}")
+            );
+        }
+        // Ordered dictionary must keep ascending category order (`tier-0006` < `tier-0007`),
+        // so row 0 (tier 7) maps to key 1 and row 1 (tier 6) maps to key 0.
+        assert_eq!(dict_strs.len(), 2);
+        assert!(
+            dict_strs.value(0) < dict_strs.value(1),
+            "ordered dictionary values must preserve ascending category order"
+        );
+        assert_eq!(dict_col.keys().values().as_ref(), &[1u16, 0u16]);
+
+        let vd_page_bytes: usize = vd_page.iter().map(RecordBatch::get_array_memory_size).sum();
+        assert!(
+            vd_page_bytes * 4 < vd_full_bytes,
+            "Utf8View/ListView/Dictionary deep page ({vd_page_bytes} B) must not retain full window ({vd_full_bytes} B)"
+        );
+        assert!(
+            view_col.get_array_memory_size() < 8 * 1024,
+            "compacted 2-row Utf8View ({} B) must not retain 122 KiB of discarded strings",
+            view_col.get_array_memory_size()
+        );
+        assert!(
+            lv_child.get_array_memory_size() < 8 * 1024,
+            "compacted 2-row ListView<Utf8View> child ({} B) must not retain 122 KiB of discarded strings",
+            lv_child.get_array_memory_size()
+        );
+        assert!(
+            dict_col.get_array_memory_size() < 8 * 1024,
+            "compacted 2-row Dictionary ({} B) must not retain 122 KiB of discarded entries",
+            dict_col.get_array_memory_size()
+        );
+
+        // Regression tests for Gate 2 R4 compaction edge cases:
+        // 1. Shared `ListView<Binary>` spans (2,048 rows referencing the SAME
+        //    1 MiB payload must NOT expand to 2 GiB / OffsetOverflowError).
+        // 2. Nested `ListView<FixedSizeList<Float32, 0>>` single-row slice must
+        //    retain length 1 without hitting Arrow's zero-width `take` bug.
+        // 3. 64-bit `Dictionary<UInt64, Null>` with key `1u64 << 32` into
+        //    `NullArray::new((1usize << 32) + 1)` must compact without u32 narrowing panic.
+        #[derive(Debug)]
+        struct EdgeCompactionReranker;
+
+        #[async_trait::async_trait]
+        impl Reranker for EdgeCompactionReranker {
+            async fn rerank_hybrid(
+                &self,
+                query: &str,
+                vector_results: RecordBatch,
+                fts_results: RecordBatch,
+            ) -> Result<RecordBatch> {
+                use arrow_array::{
+                    ArrayRef, BinaryArray, DictionaryArray, ListViewArray, NullArray,
+                };
+                use arrow_buffer::ScalarBuffer;
+
+                let base = RRFReranker::default()
+                    .rerank_hybrid(query, vector_results, fts_results)
+                    .await?;
+                let n = base.num_rows();
+
+                // 1. Shared ListView<Binary>: every row shares index 0 (16 KiB),
+                //    while index 1 holds an unreferenced 16 KiB payload.
+                let bin_field = Arc::new(ArrowField::new("item", DataType::Binary, false));
+                let shared_payload = vec![0xABu8; 16 * 1024];
+                let unused_payload = vec![0xCDu8; 16 * 1024];
+                let bin_child: ArrayRef = Arc::new(BinaryArray::from_iter_values([
+                    shared_payload.as_slice(),
+                    unused_payload.as_slice(),
+                ]));
+                let shared_lv: ArrayRef = Arc::new(
+                    ListViewArray::try_new(
+                        bin_field.clone(),
+                        ScalarBuffer::from(vec![0i32; n]),
+                        ScalarBuffer::from(vec![1i32; n]),
+                        bin_child,
+                        None,
+                    )
+                    .expect("valid shared ListView<Binary>"),
+                );
+
+                // 2. Nested ListView<FixedSizeList<Float32, 0>>: each row holds
+                //    one valid empty vector.
+                let fsl0_item = Arc::new(ArrowField::new("item", DataType::Float32, true));
+                let fsl0_type = DataType::FixedSizeList(fsl0_item.clone(), 0);
+                let fsl0_child: ArrayRef = Arc::new(
+                    FixedSizeListArray::try_new_with_length(
+                        fsl0_item,
+                        0,
+                        Arc::new(Float32Array::from(Vec::<f32>::new())),
+                        None,
+                        n,
+                    )
+                    .expect("valid child zero-width FixedSizeList"),
+                );
+                let lv_fsl0_field = Arc::new(ArrowField::new("item", fsl0_type, false));
+                let lv_fsl0: ArrayRef = Arc::new(
+                    ListViewArray::try_new(
+                        lv_fsl0_field.clone(),
+                        ScalarBuffer::from_iter(0..n as i32),
+                        ScalarBuffer::from(vec![1i32; n]),
+                        fsl0_child,
+                        None,
+                    )
+                    .expect("valid ListView<FixedSizeList<Float32, 0>>"),
+                );
+
+                // 3. 64-bit Dictionary<UInt64, Null> with key `1u64 << 32` (on 64-bit platforms).
+                let big_key = if usize::BITS >= 64 { 1u64 << 32 } else { 1u64 };
+                let big_nulls: ArrayRef = Arc::new(NullArray::new((big_key as usize) + 1));
+                let big_dict: ArrayRef = Arc::new(
+                    DictionaryArray::try_new(UInt64Array::from(vec![big_key; n]), big_nulls)
+                        .expect("valid 64-bit Dictionary<UInt64, Null>"),
+                );
+
+                let batch = base.try_with_column(
+                    ArrowField::new("shared_lv_bin", DataType::ListView(bin_field), false),
+                    shared_lv,
+                )?;
+                let batch = batch.try_with_column(
+                    ArrowField::new("nested_lv_fsl0", DataType::ListView(lv_fsl0_field), false),
+                    lv_fsl0,
+                )?;
+                Ok(batch.try_with_column(
+                    ArrowField::new(
+                        "big_u64_dict",
+                        DataType::Dictionary(Box::new(DataType::UInt64), Box::new(DataType::Null)),
+                        false,
+                    ),
+                    big_dict,
+                )?)
+            }
+        }
+
+        // Single-row deep page exercises all three edge cases end-to-end.
+        let edge_one = wide_table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(query_vec.as_slice())
+            .unwrap()
+            .rerank(Arc::new(EdgeCompactionReranker))
+            .limit(1)
+            .offset(120)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let edge_one_batch = concat_batches(&edge_one[0].schema(), &edge_one).unwrap();
+        assert_eq!(edge_one_batch.num_rows(), 1);
+        let shared_lv_one = edge_one_batch["shared_lv_bin"]
+            .as_any()
+            .downcast_ref::<arrow_array::ListViewArray>()
+            .unwrap();
+        assert_eq!(shared_lv_one.values().len(), 1);
+        let nested_lv_one = edge_one_batch["nested_lv_fsl0"]
+            .as_any()
+            .downcast_ref::<arrow_array::ListViewArray>()
+            .unwrap();
+        assert_eq!(nested_lv_one.len(), 1);
+        assert_eq!(nested_lv_one.value(0).len(), 1);
+        let big_dict_one = edge_one_batch["big_u64_dict"]
+            .as_any()
+            .downcast_ref::<arrow_array::DictionaryArray<arrow_array::types::UInt64Type>>()
+            .unwrap();
+        assert_eq!(big_dict_one.values().len(), 1);
+        assert_eq!(big_dict_one.keys().value(0), 0);
+
+        // Multi-row shared ListView<Binary> page preserves span sharing (values.len() == 1).
+        let edge_many = wide_table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(query_vec.as_slice())
+            .unwrap()
+            .rerank(Arc::new(EdgeCompactionReranker))
+            .limit(64)
+            .offset(60)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let edge_many_batch = concat_batches(&edge_many[0].schema(), &edge_many).unwrap();
+        assert_eq!(edge_many_batch.num_rows(), 64);
+        let shared_lv_many = edge_many_batch["shared_lv_bin"]
+            .as_any()
+            .downcast_ref::<arrow_array::ListViewArray>()
+            .unwrap();
+        assert_eq!(
+            shared_lv_many.values().len(),
+            1,
+            "64 rows sharing one ListView<Binary> element must preserve span sharing"
+        );
+        assert!(
+            shared_lv_many.values().get_array_memory_size() < 24 * 1024,
+            "shared 16 KiB child must not be duplicated per row (got {} B)",
+            shared_lv_many.values().get_array_memory_size()
+        );
+
+        // Direct 2,048-row × 1 MiB shared ListView<Binary> compaction must not
+        // overflow i32 Binary offsets (would be 2 GiB if expanded per row).
+        {
+            use arrow_array::{ArrayRef, BinaryArray, ListViewArray};
+            use arrow_buffer::ScalarBuffer;
+
+            let one_mib = vec![0x55u8; 1024 * 1024];
+            let bin_child: ArrayRef = Arc::new(BinaryArray::from_iter_values([one_mib.as_slice()]));
+            let bin_field = Arc::new(ArrowField::new("item", DataType::Binary, false));
+            let shared_2048 = ListViewArray::try_new(
+                bin_field,
+                ScalarBuffer::from(vec![0i32; 2048]),
+                ScalarBuffer::from(vec![1i32; 2048]),
+                bin_child,
+                None,
+            )
+            .unwrap();
+            let compacted =
+                crate::dataloader::permutation::sort::compact_array_sliced(&shared_2048).unwrap();
+            let compacted_lv = compacted.as_any().downcast_ref::<ListViewArray>().unwrap();
+            assert_eq!(compacted_lv.len(), 2048);
+            assert_eq!(compacted_lv.values().len(), 1);
+        }
+
+        // Documented growing-window caveat: across DIFFERENT candidate windows
+        // (window 1 vs window 2), RRF scores can shift when a row enters both legs
+        // at rank 2 (vec=[1,2], fts=[3,2]).
+        let id_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            ROW_ID,
+            DataType::UInt64,
+            false,
+        )]));
+        let vec_w1 = RecordBatch::try_new(
+            id_schema.clone(),
+            vec![Arc::new(UInt64Array::from(vec![1]))],
+        )
+        .unwrap();
+        let fts_w1 = RecordBatch::try_new(
+            id_schema.clone(),
+            vec![Arc::new(UInt64Array::from(vec![3]))],
+        )
+        .unwrap();
+        let vec_w2 = RecordBatch::try_new(
+            id_schema.clone(),
+            vec![Arc::new(UInt64Array::from(vec![1, 2]))],
+        )
+        .unwrap();
+        let fts_w2 =
+            RecordBatch::try_new(id_schema, vec![Arc::new(UInt64Array::from(vec![3, 2]))]).unwrap();
+        let rrf = RRFReranker::default();
+        let p1 = rrf
+            .rerank_hybrid("", vec_w1, fts_w1)
+            .await
+            .unwrap()
+            .slice(0, 1);
+        let p2 = rrf
+            .rerank_hybrid("", vec_w2, fts_w2)
+            .await
+            .unwrap()
+            .slice(1, 1);
+        assert_eq!(p1[ROW_ID].as_primitive::<UInt64Type>().value(0), 1);
+        assert_eq!(p2[ROW_ID].as_primitive::<UInt64Type>().value(0), 1);
     }
 
     #[tokio::test]

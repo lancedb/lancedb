@@ -43,7 +43,10 @@ import {
   runWithSignal,
   toNativeBlobDescriptor,
 } from "./blob";
-import { EmbeddingFunctionConfig, getRegistry } from "./embedding/registry";
+import {
+  type ResolvedEmbeddingFunctionConfig,
+  getRegistry,
+} from "./embedding/registry";
 import { bindErrorTranslator } from "./errors";
 import {
   type FunctionErrorRowsOptions,
@@ -63,6 +66,7 @@ import {
   AddColumnsSql,
   AddResult,
   AlterColumnsResult,
+  type BasePath,
   DeleteResult,
   DropColumnsResult,
   FunctionErrors,
@@ -185,6 +189,7 @@ import {
 import { sanitizeSchema, sanitizeType } from "./sanitize";
 import { QueryParameters, toParameterBuffer } from "./sql";
 import { IntoSql, toSQL } from "./util";
+export type { BasePath } from "./native";
 export { IndexConfig } from "./native";
 export {
   TableShardStats,
@@ -350,6 +355,24 @@ export interface OptimizeOptions {
    * dataset could be put into a corrupted state.
    */
   deleteUnverified: boolean;
+}
+
+/** Settings for index maintenance on LanceDB Embedded. */
+export interface OptimizeIndicesOptions {
+  /** Number of recent segments to merge, from 0 to 4294967295. Zero requests a new delta segment. Omit to let Lance select how to merge segments. */
+  numIndicesToMerge?: number;
+  /** Allow IVF partition rebalancing with an explicit merge count. Defaults to false. */
+  enablePartitionRebalancing?: boolean;
+  /** Names of the indices to update. Omit to update all indices. */
+  indexNames?: string[];
+  /** Retrain vector indices on the current data. Defaults to false. */
+  retrain?: boolean;
+  /** Positive safe-integer row limit for packing fragments into build tasks. Unbounded by default. */
+  maxRowsPerTask?: number;
+  /** Positive safe-integer row limit for packing output segments. Unbounded by default. */
+  maxRowsPerSegment?: number;
+  /** Positive safe-integer physical row budget for merging at least two complete vector index segments, starting with the newest. Unset by default. */
+  maxRowsToConsolidate?: number;
 }
 
 export interface Version {
@@ -585,7 +608,12 @@ export abstract class Table {
   }
 
   /**
-   * Update existing records in the Table
+   * Update existing records in the table.
+   *
+   * Direct column values also accept signed 64-bit `bigint` and
+   * `Float32Array` with finite elements. For example, pass the result of
+   * `toArray()` on an Arrow Float32 vector.
+   *
    * @param opts.values The values to update. The keys are the column names and the values
    * are the values to set.
    * @returns {Promise<UpdateResult>} A promise that resolves to an object containing
@@ -597,7 +625,9 @@ export abstract class Table {
    */
   abstract update(
     opts: {
-      values: Map<string, IntoSql> | Record<string, IntoSql>;
+      values:
+        | Map<string, IntoSql | bigint | Float32Array>
+        | Record<string, IntoSql | bigint | Float32Array>;
     } & Partial<UpdateOptions>,
   ): Promise<UpdateResult>;
   /**
@@ -922,6 +952,38 @@ export abstract class Table {
    * Blobs inside lists are omitted because a row ID does not identify an element.
    */
   abstract blobColumns(): Promise<string[]>;
+
+  /**
+   * Register additional storage bases on the latest version of an Embedded table.
+   * A URI string registers a non-root base with no name.
+   *
+   * @example
+   * ```typescript
+   * await table.addBases("s3://bucket/media/");
+   * ```
+   */
+  async addBases(
+    _bases: string | BasePath | (string | BasePath)[],
+  ): Promise<void> {
+    throw new Error(
+      "Registering table bases is not supported on this table type",
+    );
+  }
+
+  /**
+   * List registered bases with their IDs in the current Embedded checkout.
+   * Ordering is unspecified.
+   *
+   * @example
+   * ```typescript
+   * for (const base of await table.listBases()) {
+   *   console.log(base.id, base.path);
+   * }
+   * ```
+   */
+  async listBases(): Promise<BasePath[]> {
+    throw new Error("Listing table bases is not supported on this table type");
+  }
 
   /**
    * Bytes for `column` at row IDs from {@link Query.withRowId}.
@@ -1743,18 +1805,28 @@ export abstract class Table {
    * {@link Table.waitForIndex} to wait until an index is ready.
    */
   abstract listIndices(): Promise<IndexConfig[]>;
+
+  /**
+   * Run index maintenance on a LanceDB Embedded table.
+   *
+   * The returned promise rejects if the backend does not support explicit index maintenance.
+   *
+   * @example
+   * await table.optimizeIndices({ indexNames: ["id_idx"] });
+   */
+  async optimizeIndices(_options?: OptimizeIndicesOptions): Promise<void> {
+    throw new Error("optimizeIndices is not supported on this table type");
+  }
+
   /**
    * Tokenize a full-text search query using the tokenizer configured on an FTS index.
    *
    * Specify exactly one of `column` or `indexName`.
    *
-   * Model-backed tokenizers such as `jieba/*` and `lindera/*` are rebuilt in
-   * the client process from index metadata. In LanceDB Enterprise, this means the
-   * same tokenizer model files must also exist locally (under
-   * `LANCE_LANGUAGE_MODEL_HOME`) and must match the files the server uses. A
-   * mismatch cannot be detected: the returned tokens may differ from what the
-   * server's index produces. If the model files are missing, an error naming
-   * the tokenizer is raised.
+   * Tokenization runs on the client. Supported Jieba and Lindera dictionaries
+   * are downloaded on first use and reused offline. For an Enterprise index,
+   * the client dictionary must match the server's dictionary. To use a
+   * preinstalled dictionary, set `LANCE_LANGUAGE_MODEL_HOME`.
    */
   abstract tokenize(
     query: string,
@@ -1784,7 +1856,11 @@ export abstract class Table {
    */
   abstract indexStats(name: string): Promise<IndexStatistics | undefined>;
 
-  /** Returns table and fragment statistics
+  /** Returns table and fragment statistics.
+   *
+   * In LanceDB Enterprise, statistics for a checked-out version require
+   * server support for versioned table statistics. Older servers return
+   * statistics for the latest version of the selected branch.
    *
    * @returns {TableStatistics} The table and fragment statistics
    *
@@ -1845,7 +1921,7 @@ export class LocalTable extends Table {
 
   private async getEmbeddingFunctions(
     inner: _NativeTable = this.inner,
-  ): Promise<Map<string, EmbeddingFunctionConfig>> {
+  ): Promise<Map<string, ResolvedEmbeddingFunctionConfig>> {
     const schemaBuf = await inner.schema();
     const schema = tableFromIPC(schemaBuf).schema;
     const registry = getRegistry();
@@ -1869,7 +1945,7 @@ export class LocalTable extends Table {
       throw new Error("retries must be an integer between 0 and 255");
     }
     const mode = options?.mode ?? "append";
-    const buffer = await addDataToBuffer(data, mode, () => this.schema());
+    const buffer = await addDataToBuffer(data, mode, () => this.inner.schema());
     // Wrap the user callback so a thrown error doesn't surface as an
     // unhandled exception (the callback fires from a napi threadsafe
     // function — exceptions there crash the process).
@@ -1912,7 +1988,9 @@ export class LocalTable extends Table {
     optsOrUpdates:
       | (Map<string, string> | Record<string, string>)
       | ({
-          values: Map<string, IntoSql> | Record<string, IntoSql>;
+          values:
+            | Map<string, IntoSql | bigint | Float32Array>
+            | Record<string, IntoSql | bigint | Float32Array>;
         } & Partial<UpdateOptions>)
       | ({
           valuesSql: Map<string, string> | Record<string, string>;
@@ -2074,6 +2152,19 @@ export class LocalTable extends Table {
     return this.inner.blobColumns();
   }
 
+  async addBases(
+    bases: string | BasePath | (string | BasePath)[],
+  ): Promise<void> {
+    const entries = Array.isArray(bases) ? bases : [bases];
+    return this.inner.addBases(
+      entries.map((base) => (typeof base === "string" ? { path: base } : base)),
+    );
+  }
+
+  listBases(): Promise<BasePath[]> {
+    return this.inner.listBases();
+  }
+
   async fetchBlobs(
     column: string,
     rowIds: readonly (bigint | number)[],
@@ -2167,27 +2258,29 @@ export class LocalTable extends Table {
           new Map([["embedding_functions", metadata]]),
         );
         // TODO: Support multiple embedding functions
-        const embeddingFunc: EmbeddingFunctionConfig | undefined = functions
-          .values()
-          .next().value;
+        const embeddingFunc = functions.values().next().value;
         // The route only calls this callback when embedding metadata exists.
         // parseFunctions either yields a provider or reports malformed metadata.
         if (!embeddingFunc)
           throw new Error("Invalid embedding function metadata");
-        return await embeddingFunc.function.computeQueryEmbeddings(query);
+        return {
+          column: embeddingFunc.vectorColumn,
+          vector: await embeddingFunc.function.computeQueryEmbeddings(query),
+        };
       });
     }
 
     return createEmbeddingQuery(this.inner, async () => {
       const functions = await this.getEmbeddingFunctions();
       // TODO: Support multiple embedding functions
-      const embeddingFunc: EmbeddingFunctionConfig | undefined = functions
-        .values()
-        .next().value;
+      const embeddingFunc = functions.values().next().value;
       if (!embeddingFunc) {
         throw new Error("No embedding functions are defined in the table");
       }
-      return await embeddingFunc.function.computeQueryEmbeddings(query);
+      return {
+        column: embeddingFunc.vectorColumn,
+        vector: await embeddingFunc.function.computeQueryEmbeddings(query),
+      };
     });
   }
 
@@ -2560,6 +2653,18 @@ export class LocalTable extends Table {
     );
   }
 
+  async optimizeIndices(options?: OptimizeIndicesOptions): Promise<void> {
+    await this.inner.optimizeIndices(
+      options?.numIndicesToMerge,
+      options?.enablePartitionRebalancing,
+      options?.indexNames,
+      options?.retrain,
+      options?.maxRowsPerTask,
+      options?.maxRowsPerSegment,
+      options?.maxRowsToConsolidate,
+    );
+  }
+
   async listIndices(): Promise<IndexConfig[]> {
     return await this.inner.listIndices();
   }
@@ -2605,7 +2710,11 @@ export class LocalTable extends Table {
 
   mergeInsert(on: string | string[]): MergeInsertBuilder {
     on = Array.isArray(on) ? on : [on];
-    return new MergeInsertBuilder(this.inner.mergeInsert(on), this.schema());
+    return new MergeInsertBuilder(
+      this.inner.mergeInsert(on),
+      undefined,
+      this.inner.schema(),
+    );
   }
 
   /**
@@ -2771,13 +2880,13 @@ export interface CreateBranchOptions {
 async function addDataToBuffer(
   data: Data,
   mode: AddDataOptions["mode"],
-  inputSchema: () => Promise<Schema>,
+  inputSchemaBytes: () => Promise<Buffer>,
 ): Promise<Buffer> {
-  const schema =
-    mode === "overwrite" && isArrowTable(data)
-      ? sanitizeSchema(data.schema)
-      : await inputSchema();
-  return fromDataToBuffer(data, undefined, schema);
+  if (mode === "overwrite" && isArrowTable(data)) {
+    return fromDataToBuffer(data, undefined, sanitizeSchema(data.schema));
+  }
+  const schema = tableFromIPC(await inputSchemaBytes()).schema;
+  return fromDataToBuffer(data, undefined, schema, { schemaTrusted: true });
 }
 
 /**
@@ -2810,9 +2919,9 @@ export class StagedWrite {
    * nested field metadata are supported.
    */
   async add(data: Data, options?: { idempotencyKey?: string }): Promise<void> {
-    const buffer = await addDataToBuffer(data, this.#inner.mode, async () => {
-      return tableFromIPC(await this.#inner.inputSchema()).schema;
-    });
+    const buffer = await addDataToBuffer(data, this.#inner.mode, () =>
+      this.#inner.inputSchema(),
+    );
     await this.#inner.add(buffer, options?.idempotencyKey);
   }
 

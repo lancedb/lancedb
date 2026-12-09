@@ -7,6 +7,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 
 use lancedb::ipc::{ipc_file_to_batches, ipc_file_to_schema};
+use lancedb::table::OptimizeOptions as IndexOptimizeOptions;
 use lancedb::table::{
     AddDataMode, ColumnAlteration as LanceColumnAlteration, DeltaRef as LanceDbDeltaRef,
     FieldMetadataUpdate as LanceFieldMetadataUpdate, FtsToken as LanceDbFtsToken,
@@ -631,6 +632,42 @@ impl Table {
     #[napi(catch_unwind)]
     pub async fn blob_columns(&self) -> napi::Result<Vec<String>> {
         self.inner_ref()?.blob_columns().await.default_error()
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn add_bases(&self, bases: Vec<BasePath>) -> napi::Result<()> {
+        let bases = bases
+            .into_iter()
+            .map(|base| {
+                if base.id == Some(0) {
+                    return Err(napi::Error::new(
+                        napi::Status::InvalidArg,
+                        "Base ID zero is reserved. Omit id to let Lance assign one.",
+                    ));
+                }
+                Ok(lancedb::BasePath::new(
+                    base.id.unwrap_or_default(),
+                    base.path,
+                    base.name,
+                    base.is_dataset_root.unwrap_or_default(),
+                ))
+            })
+            .collect::<napi::Result<Vec<_>>>()?;
+        self.inner_ref()?.add_bases(bases).await.default_error()
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn list_bases(&self) -> napi::Result<Vec<BasePath>> {
+        let bases = self.inner_ref()?.list_bases().await.default_error()?;
+        Ok(bases
+            .into_iter()
+            .map(|base| BasePath {
+                path: base.path,
+                name: base.name,
+                is_dataset_root: Some(base.is_dataset_root),
+                id: Some(base.id),
+            })
+            .collect())
     }
 
     #[napi(catch_unwind)]
@@ -1335,6 +1372,47 @@ impl Table {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[napi(catch_unwind)]
+    pub async fn optimize_indices(
+        &self,
+        num_indices_to_merge: Option<f64>,
+        enable_partition_rebalancing: Option<bool>,
+        index_names: Option<Vec<String>>,
+        retrain: Option<bool>,
+        max_rows_per_task: Option<f64>,
+        max_rows_per_segment: Option<f64>,
+        max_rows_to_consolidate: Option<f64>,
+    ) -> napi::Result<()> {
+        let inner = self.inner_ref()?;
+        let mut options = IndexOptimizeOptions::default();
+        if let Some(value) = num_indices_to_merge {
+            if value.fract() != 0.0 || !(0.0..=f64::from(u32::MAX)).contains(&value) {
+                return Err(napi::Error::from_reason(
+                    "numIndicesToMerge must be a safe integer between 0 and 4294967295",
+                ));
+            }
+            options.num_indices_to_merge = Some(value as usize);
+        }
+        if let Some(enable_partition_rebalancing) = enable_partition_rebalancing {
+            options.enable_partition_rebalancing = enable_partition_rebalancing;
+        }
+        options.index_names = index_names;
+        if let Some(retrain) = retrain {
+            options.retrain = retrain;
+        }
+        options.max_rows_per_task = max_rows_per_task
+            .map(|value| positive_safe_integer(value, "maxRowsPerTask"))
+            .transpose()?;
+        options.max_rows_per_segment = max_rows_per_segment
+            .map(|value| positive_safe_integer(value, "maxRowsPerSegment"))
+            .transpose()?;
+        options.max_rows_to_consolidate = max_rows_to_consolidate
+            .map(|value| positive_safe_integer(value, "maxRowsToConsolidate"))
+            .transpose()?;
+        inner.optimize_indices(options).await.default_error()
+    }
+
     #[napi(catch_unwind)]
     pub async fn list_indices(&self) -> napi::Result<Vec<IndexConfig>> {
         Ok(self
@@ -1406,6 +1484,19 @@ impl Table {
             .await
             .default_error()
     }
+}
+
+/// A storage base registered on a table.
+#[napi(object)]
+pub struct BasePath {
+    /// Full URI of the base.
+    pub path: String,
+    /// Optional alias.
+    pub name: Option<String>,
+    /// Whether the URI points to a dataset root. Defaults to false.
+    pub is_dataset_root: Option<bool>,
+    /// The base ID. Omit it when registering a base to let Lance assign one.
+    pub id: Option<u32>,
 }
 
 #[napi(object)]

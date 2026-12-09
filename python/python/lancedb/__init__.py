@@ -55,6 +55,10 @@ from .functions import (
     FunctionApplication as FunctionApplication,
     FunctionBinding as FunctionBinding,
     FunctionDefinition as FunctionDefinition,
+    FunctionDryRunEnvironment as FunctionDryRunEnvironment,
+    FunctionDryRunError as FunctionDryRunError,
+    FunctionDryRunResult as FunctionDryRunResult,
+    FunctionDryRunRowError as FunctionDryRunRowError,
     FunctionEnvironment as FunctionEnvironment,
     FunctionRegistrationRequest as FunctionRegistrationRequest,
     FunctionRetryPolicy as FunctionRetryPolicy,
@@ -399,6 +403,10 @@ def tokenize(
     applies: False for ``code`` and ``ngram``, True otherwise. ``analyzer`` and the
     code flags (``split_identifiers``, ``split_on_numerics``, ``preserve_original``
     and ``index_operators``) behave as they do on :class:`lancedb.index.FTS`.
+
+    Supported Jieba and Lindera dictionaries are downloaded on first use and
+    reused offline. Set ``LANCE_LANGUAGE_MODEL_HOME`` to select a preinstalled
+    dictionary and disable downloads. See [FTS][lancedb.index.FTS].
 
     Examples
     --------

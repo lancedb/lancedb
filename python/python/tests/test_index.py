@@ -27,6 +27,7 @@ from lancedb.index import (
     ZoneMap,
     RTree,
     ScalarPlugin,
+    BloomFilter,
     HnswPq,
     HnswSq,
     HnswFlat,
@@ -88,6 +89,60 @@ async def binary_table(db_async):
             ]
         ),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_api", [False, True], ids=["sync", "async"])
+async def test_create_index_progress(some_table: AsyncTable, tmp_path, async_api):
+    events = []
+    config = IvfFlat(num_partitions=2)
+    if async_api:
+        await some_table.create_index("vector", config=config, progress=events.append)
+    else:
+        table = lancedb.connect(tmp_path).open_table(some_table.name)
+        table.create_index("vector", config=config, progress=events.append)
+
+    starts = [event for event in events if event["event"] == "start"]
+    updates = [event for event in events if event["event"] == "progress"]
+    completes = [event for event in events if event["event"] == "complete"]
+    assert starts and updates and completes
+    assert all(event["unit"] != "" for event in events)
+    assert [event["stage"] for event in starts] == [
+        event["stage"] for event in completes
+    ]
+
+    training = [event for event in events if event["stage"] == "train_ivf"]
+    assert len(training) >= 3
+    start, *updates, complete = training
+    assert start["event"] == "start"
+    assert start["completed"] == 0
+    assert start["total"] > 0
+    assert all(event["total"] == start["total"] for event in training)
+    assert all(event["unit"] == "iterations" for event in training)
+    assert all(event["event"] == "progress" for event in updates)
+    assert complete["event"] == "complete"
+    assert complete["completed"] == updates[-1]["completed"] > 0
+    assert [index.name for index in await some_table.list_indices()] == ["vector_idx"]
+
+
+@pytest.mark.asyncio
+async def test_create_index_progress_requires_callable(some_table: AsyncTable):
+    with pytest.raises(TypeError, match="progress must be a callable"):
+        await some_table.create_index("id", config=BTree(), progress=True)
+    assert await some_table.list_indices() == []
+
+
+@pytest.mark.asyncio
+async def test_create_index_progress_callback_error(some_table: AsyncTable):
+    events = []
+
+    def fail_progress(event):
+        events.append(event)
+        raise RuntimeError("observer failed")
+
+    await some_table.create_index("id", config=BTree(), progress=fail_progress)
+    assert events
+    assert [index.name for index in await some_table.list_indices()] == ["id_idx"]
 
 
 @pytest.mark.asyncio
@@ -815,6 +870,41 @@ async def test_scalar_plugin_errors_reach_the_caller(db_async):
 
 
 @pytest.mark.asyncio
+async def test_create_bloomfilter_index(db_async):
+    # BloomFilter indexes accelerate equality and IN filters on high-cardinality
+    # columns by skipping blocks that cannot contain a queried value. A Bloom
+    # filter never reports a false negative, so results are unchanged.
+    data = pa.table({"id": list(range(100)), "value": list(range(100))})
+    table = await db_async.create_table("bloomfilter_table", data)
+    await table.create_index("value", config=BloomFilter())
+
+    indices = await table.list_indices()
+    assert len(indices) == 1
+    assert indices[0].index_type == "BloomFilter"
+    assert indices[0].columns == ["value"]
+
+    result = await table.query().where("value = 42").to_arrow()
+    assert result["id"].to_pylist() == [42]
+
+
+@pytest.mark.asyncio
+async def test_create_bloomfilter_index_with_params(db_async):
+    # number_of_items and probability are forwarded to Lance's builder.
+    data = pa.table({"id": list(range(100)), "value": list(range(100))})
+    table = await db_async.create_table("bloomfilter_params_table", data)
+    await table.create_index(
+        "value", config=BloomFilter(number_of_items=4096, probability=0.01)
+    )
+
+    indices = await table.list_indices()
+    assert len(indices) == 1
+    assert indices[0].index_type == "BloomFilter"
+
+    result = await table.query().where("value = 7").to_arrow()
+    assert result["id"].to_pylist() == [7]
+
+
+@pytest.mark.asyncio
 async def test_create_bitmap_index(some_table: AsyncTable):
     await some_table.create_index("id", config=Bitmap())
     await some_table.create_index("is_active", config=Bitmap())
@@ -1128,6 +1218,7 @@ def test_index_statistics_index_type_lists_all_supported_values():
         "NGRAM",
         "ZONEMAP",
         "RTREE",
+        "BLOOM_FILTER",
     }
 
     assert (

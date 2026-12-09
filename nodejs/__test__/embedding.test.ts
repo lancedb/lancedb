@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import { vectorFromArray as pinnedVectorFromArray } from "apache-arrow";
 import * as tmp from "tmp";
 
 import { connect } from "../lancedb";
 import {
+  Bool,
   Field,
   FixedSizeList,
   Float,
@@ -15,6 +17,7 @@ import {
   Schema,
   Table,
   Utf8,
+  convertToTable,
   fromDataToBuffer,
   makeArrowTable,
   tableFromIPC,
@@ -22,6 +25,7 @@ import {
 } from "../lancedb/arrow";
 import { EmbeddingFunction, LanceSchema } from "../lancedb/embedding";
 import { getRegistry, register } from "../lancedb/embedding/registry";
+import type { VectorQuery } from "../lancedb/query";
 
 const testOpenAIInteg = process.env.OPENAI_API_KEY == null ? test.skip : test;
 
@@ -76,6 +80,73 @@ describe("embedding functions", () => {
     const vector0 = JSON.parse(JSON.stringify(arr[0].vector));
     expect(vector0).toEqual([1, 2, 3]);
   });
+
+  it.each(["embedding", "`alternate`"])(
+    "searches the column %s bound to the query embedding function",
+    async (vectorColumn) => {
+      @register()
+      class TwoDimensionalEmbedding extends EmbeddingFunction<string> {
+        ndims() {
+          return 2;
+        }
+
+        embeddingDataType() {
+          return new Float32();
+        }
+
+        async computeSourceEmbeddings(values: string[]) {
+          return values.map((text) => (text === "target" ? [0, 0] : [10, 10]));
+        }
+
+        async computeQueryEmbeddings(text: string) {
+          return text === "wrong dimension" ? [0, 0, 0] : [0, 0];
+        }
+      }
+
+      const model = new TwoDimensionalEmbedding();
+      const schema = LanceSchema({
+        id: new Int32(),
+        text: model.sourceField(new Utf8()),
+        [vectorColumn]: model.vectorField(),
+        other: new FixedSizeList(3, new Field("item", new Float32(), true)),
+        alternate: new FixedSizeList(2, new Field("item", new Float32(), true)),
+      });
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable(
+        "bound_embedding",
+        [
+          { id: 1, text: "target", other: [10, 10, 10], alternate: [10, 10] },
+          { id: 2, text: "other", other: [0, 0, 0], alternate: [0, 0] },
+        ],
+        { schema },
+      );
+
+      for (const mode of ["auto", "vector"]) {
+        const rows = await table
+          .search("target", mode)
+          .select(["id"])
+          .limit(1)
+          .toArray();
+        expect(rows.map((row) => row.id)).toEqual([1]);
+
+        await expect(
+          table
+            .search("wrong dimension", mode)
+            .select(["id"])
+            .limit(1)
+            .toArray(),
+        ).rejects.toThrow(/query dim\(3\).*vector dim\(2\)/);
+      }
+
+      const explicit = table.search("wrong dimension", "vector") as VectorQuery;
+      const override = await explicit
+        .column("other")
+        .select(["id"])
+        .limit(1)
+        .toArray();
+      expect(override.map((row) => row.id)).toEqual([2]);
+    },
+  );
 
   it("should be able to append and upsert using embedding function", async () => {
     @register()
@@ -696,5 +767,299 @@ describe("embedding functions", () => {
     expect(
       [...parsed.values()].map(({ vectorColumn }) => vectorColumn).sort(),
     ).toEqual(["vector_a", "vector_b"]);
+  });
+
+  describe("provider vector boundary regressions", () => {
+    type Mode = "dense" | "missingRow" | "sparseRow" | "missingElement";
+    let mode: Mode = "dense";
+
+    const oracleTypeErrorMessage = (rows: unknown[]): string => {
+      const type = new FixedSizeList(2, new Field("item", new Float32(), true));
+      try {
+        pinnedVectorFromArray([...rows, [0, 0]], type);
+      } catch (err) {
+        expect(err).toBeInstanceOf(TypeError);
+        return (err as Error).message;
+      }
+      throw new Error("Expected pinned vectorFromArray oracle to throw");
+    };
+
+    const makeSwitchableProvider = () => {
+      class SwitchableEmbedding extends EmbeddingFunction<string> {
+        ndims() {
+          return 2;
+        }
+        embeddingDataType(): Float {
+          return new Float32();
+        }
+        async computeSourceEmbeddings(_values: string[]) {
+          if (mode === "dense") {
+            return [
+              [1, 2],
+              [3, 4],
+            ];
+          }
+          if (mode === "missingRow") {
+            return [[1, 2], undefined] as unknown as number[][];
+          }
+          if (mode === "sparseRow") {
+            const out = new Array(2);
+            out[0] = [1, 2];
+            return out as number[][];
+          }
+          return [
+            [1, 2],
+            [3, undefined],
+          ] as unknown as number[][];
+        }
+      }
+      return SwitchableEmbedding;
+    };
+
+    const makeExtraYieldProvider = () => {
+      class ExtraYieldEmbedding extends EmbeddingFunction<boolean> {
+        ndims() {
+          return 2;
+        }
+        embeddingDataType(): Float {
+          return new Float32();
+        }
+        async computeSourceEmbeddings(values: boolean[]) {
+          expect(values.length).toBe(2);
+          const out: number[][] = [
+            [1, 2],
+            [3, 4],
+          ];
+          out[Symbol.iterator] = function* () {
+            yield [1, 2];
+            yield [3, 4];
+            yield [5, 6];
+          };
+          return out;
+        }
+      }
+      return ExtraYieldEmbedding;
+    };
+
+    it("preserves applyEmbeddings behavior across dense, missing/sparse row, and missing element", async () => {
+      const SwitchableEmbedding = makeSwitchableProvider();
+      const fn = new SwitchableEmbedding();
+      const schema = new Schema([
+        new Field("id", new Int32(), false),
+        new Field("text", new Utf8(), true),
+        new Field(
+          "vector",
+          new FixedSizeList(2, new Field("item", new Float32(), true)),
+          true,
+        ),
+      ]);
+      const config = {
+        sourceColumn: "text",
+        vectorColumn: "vector",
+        function: fn,
+      };
+      const rows = [
+        { id: 1, text: "a" },
+        { id: 2, text: "b" },
+      ];
+
+      mode = "dense";
+      const dense = await convertToTable(rows, config, { schema });
+      expect(dense.getChild("vector")!.nullCount).toBe(0);
+
+      for (const badMode of ["missingRow", "sparseRow"] as const) {
+        mode = badMode;
+        const sample =
+          badMode === "missingRow"
+            ? [[1, 2], undefined]
+            : (() => {
+                const a = new Array(2);
+                a[0] = [1, 2];
+                return a;
+              })();
+        const expectedMsg = oracleTypeErrorMessage(sample);
+        let caught: unknown;
+        try {
+          await convertToTable(rows, config, { schema });
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(TypeError);
+        expect((caught as Error).message).toBe(expectedMsg);
+      }
+
+      mode = "missingElement";
+      const missingElem = await convertToTable(rows, config, { schema });
+      const vec = missingElem.getChild("vector")!;
+      expect(vec.nullCount).toBe(0);
+      expect(vec.data[0].children[0].nullCount).toBe(0);
+      expect(Number.isNaN(vec.get(1)!.get(1))).toBe(true);
+    });
+
+    it("preserves applyEmbeddingsFromMetadata behavior across dense, missing/sparse row, and missing element", async () => {
+      const SwitchableEmbedding = makeSwitchableProvider();
+      getRegistry().register("switchable_meta_embed")(SwitchableEmbedding);
+      const fn = new SwitchableEmbedding();
+      const schema = LanceSchema({
+        id: new Int32(),
+        text: fn.sourceField(new Utf8()),
+        vector: fn.vectorField(),
+      });
+      expect(schema.fields.find((f) => f.name === "vector")!.nullable).toBe(
+        true,
+      );
+      const rows = [
+        { id: 1, text: "a" },
+        { id: 2, text: "b" },
+      ];
+
+      mode = "dense";
+      const denseBuf = await fromDataToBuffer(rows, undefined, schema);
+      const dense = tableFromIPC(denseBuf);
+      expect(dense.getChild("vector")!.nullCount).toBe(0);
+
+      for (const badMode of ["missingRow", "sparseRow"] as const) {
+        mode = badMode;
+        const sample =
+          badMode === "missingRow"
+            ? [[1, 2], undefined]
+            : (() => {
+                const a = new Array(2);
+                a[0] = [1, 2];
+                return a;
+              })();
+        const expectedMsg = oracleTypeErrorMessage(sample);
+        let caught: unknown;
+        try {
+          await fromDataToBuffer(rows, undefined, schema);
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(TypeError);
+        expect((caught as Error).message).toBe(expectedMsg);
+      }
+
+      mode = "missingElement";
+      const missingBuf = await fromDataToBuffer(rows, undefined, schema);
+      const missing = tableFromIPC(missingBuf);
+      const vec = missing.getChild("vector")!;
+      expect(vec.nullCount).toBe(0);
+      expect(vec.data[0].children[0].nullCount).toBe(0);
+      expect(Number.isNaN(vec.get(1)!.get(1))).toBe(true);
+    });
+
+    it("clips provider arrays to data.length across applyEmbeddings, metadata, and createTable", async () => {
+      const ExtraYieldEmbedding = makeExtraYieldProvider();
+      getRegistry().register("extra_yield_embed")(ExtraYieldEmbedding);
+      const fn = new ExtraYieldEmbedding();
+      const rows = [
+        { id: 1, flag: true },
+        { id: 2, flag: false },
+      ];
+
+      const schema = new Schema([
+        new Field("id", new Int32(), false),
+        new Field("flag", new Bool(), true),
+        new Field(
+          "vector",
+          new FixedSizeList(2, new Field("item", new Float32(), true)),
+          true,
+        ),
+      ]);
+      const config = {
+        sourceColumn: "flag",
+        vectorColumn: "vector",
+        function: fn,
+      };
+
+      const checkNoExtraRow = (tbl: Table) => {
+        expect(tbl.numRows).toBe(2);
+        const flagCol = tbl.getChild("flag")!;
+        const vecCol = tbl.getChild("vector")!;
+        for (let i = 0; i < tbl.numRows; i++) {
+          expect(flagCol.get(i) === null && vecCol.get(i) !== null).toBe(false);
+        }
+      };
+
+      // 1. applyEmbeddings via convertToTable
+      const tbl1 = await convertToTable(rows, config, { schema });
+      checkNoExtraRow(tbl1);
+
+      // 2. applyEmbeddingsFromMetadata via fromDataToBuffer
+      const metaSchema = LanceSchema({
+        id: new Int32(),
+        flag: fn.sourceField(new Bool()),
+        vector: fn.vectorField(),
+      });
+      const buf2 = await fromDataToBuffer(rows, undefined, metaSchema);
+      checkNoExtraRow(tableFromIPC(buf2));
+
+      // 3. End-to-end Embedded createTable
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable("extra_yield", rows, {
+        embeddingFunction: config,
+      });
+      expect(await table.countRows()).toBe(2);
+      const stored = await table.query().toArray();
+      expect(stored).toHaveLength(2);
+      for (const row of stored) {
+        expect(row.flag === null && row.vector !== null).toBe(false);
+      }
+      table.close();
+      db.close();
+    });
+
+    it("rejects missingRow and missingElement end-to-end on Embedded add without changing table state", async () => {
+      const SwitchableEmbedding = makeSwitchableProvider();
+      getRegistry().register("switchable_e2e_embed")(SwitchableEmbedding);
+      const fn = new SwitchableEmbedding();
+      const schema = LanceSchema({
+        id: new Int32(),
+        text: fn.sourceField(new Utf8()),
+        vector: fn.vectorField(),
+      });
+
+      const db = await connect(tmpDir.name);
+      mode = "dense";
+      const table = await db.createTable(
+        "embed_e2e",
+        [
+          { id: 1, text: "init1" },
+          { id: 2, text: "init2" },
+        ],
+        { schema },
+      );
+      const versionBefore = await table.version();
+      const countBefore = await table.countRows();
+
+      mode = "missingRow";
+      const expectedMissingRowMsg = oracleTypeErrorMessage([[1, 2], undefined]);
+      let caughtMissingRow: unknown;
+      try {
+        await table.add([
+          { id: 3, text: "a" },
+          { id: 4, text: "b" },
+        ]);
+      } catch (err) {
+        caughtMissingRow = err;
+      }
+      expect(caughtMissingRow).toBeInstanceOf(TypeError);
+      expect((caughtMissingRow as Error).message).toBe(expectedMissingRowMsg);
+      expect(await table.version()).toBe(versionBefore);
+      expect(await table.countRows()).toBe(countBefore);
+
+      mode = "missingElement";
+      await expect(
+        table.add([
+          { id: 3, text: "a" },
+          { id: 4, text: "b" },
+        ]),
+      ).rejects.toThrow("Vector column contains NaN or null values");
+      expect(await table.version()).toBe(versionBefore);
+      expect(await table.countRows()).toBe(countBefore);
+
+      table.close();
+      db.close();
+    });
   });
 });

@@ -1,0 +1,324 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The LanceDB Authors
+
+use std::sync::Arc;
+
+use arrow_array::cast::AsArray;
+use arrow_array::{
+    Array, ArrayRef, FixedSizeListArray, GenericListArray, MapArray, OffsetSizeTrait, StructArray,
+};
+use arrow_schema::{ArrowError, DataType, Fields};
+use lance_arrow::list::ListArrayExt;
+
+/// Prepare arrays for Arrow 59's List/LargeList to FixedSizeList cast. It reads
+/// from child index zero even when the input's first offset is nonzero.
+/// Remove this workaround when the Arrow pin includes arrow-rs #11065.
+#[derive(Debug, Hash, PartialEq, Eq)]
+pub enum AlignListCast {
+    List(Option<Box<Self>>),
+    FixedSizeList(Box<Self>),
+    Struct(Vec<(usize, Self)>),
+    Map(Vec<(usize, Self)>),
+    Dictionary(Box<Self>),
+}
+
+impl AlignListCast {
+    pub(crate) fn new(from: &DataType, to: &DataType) -> Option<Self> {
+        use DataType::*;
+
+        if from == to {
+            return None;
+        }
+
+        match (from, to) {
+            (Dictionary(_, from), Dictionary(_, to)) => {
+                Some(Self::Dictionary(Box::new(Self::new(from, to)?)))
+            }
+            (Dictionary(_, values), to) => Some(Self::Dictionary(Box::new(Self::new(values, to)?))),
+            (List(from) | LargeList(from), FixedSizeList(to, _)) => Some(Self::List(
+                Self::new(from.data_type(), to.data_type()).map(Box::new),
+            )),
+            (
+                List(from) | LargeList(from),
+                List(to) | LargeList(to) | ListView(to) | LargeListView(to),
+            ) => Some(Self::List(Some(Box::new(Self::new(
+                from.data_type(),
+                to.data_type(),
+            )?)))),
+            (
+                FixedSizeList(from, _),
+                List(to) | LargeList(to) | ListView(to) | LargeListView(to),
+            ) => Some(Self::FixedSizeList(Box::new(Self::new(
+                from.data_type(),
+                to.data_type(),
+            )?))),
+            (FixedSizeList(from, from_size), FixedSizeList(to, to_size)) => {
+                if from_size != to_size {
+                    return None;
+                }
+                Some(Self::FixedSizeList(Box::new(Self::new(
+                    from.data_type(),
+                    to.data_type(),
+                )?)))
+            }
+            (FixedSizeList(from, 1), to) => Some(Self::FixedSizeList(Box::new(Self::new(
+                from.data_type(),
+                to,
+            )?))),
+            // When casting a list view to List/LargeList/FixedSizeList, Arrow
+            // already materializes the selected child entries before casting them.
+            (List(_) | LargeList(_) | ListView(_) | LargeListView(_), _) => None,
+            (
+                from,
+                List(to) | LargeList(to) | ListView(to) | LargeListView(to) | FixedSizeList(to, 1),
+            ) => Self::new(from, to.data_type()),
+            (Struct(from), Struct(to)) => {
+                // Match Arrow's struct cast by name, with a positional fallback.
+                let same_order = from.len() == to.len()
+                    && from.iter().zip(to).all(|(a, b)| a.name() == b.name());
+                let by_name = if same_order {
+                    None
+                } else {
+                    to.iter()
+                        .map(|field| from.find(field.name()).map(|(i, _)| i))
+                        .collect::<Option<Vec<_>>>()
+                };
+                let children = match by_name {
+                    Some(indices) => indices
+                        .into_iter()
+                        .zip(to)
+                        .filter_map(|(i, field)| {
+                            Some((i, Self::new(from[i].data_type(), field.data_type())?))
+                        })
+                        .collect(),
+                    None => Self::positional_children(from, to),
+                };
+                (!children.is_empty()).then_some(Self::Struct(children))
+            }
+            (Map(from, from_sorted), Map(to, to_sorted)) if from_sorted == to_sorted => {
+                let (Struct(from), Struct(to)) = (from.data_type(), to.data_type()) else {
+                    return None;
+                };
+                let children = Self::positional_children(from, to);
+                (!children.is_empty()).then_some(Self::Map(children))
+            }
+            _ => None,
+        }
+    }
+
+    fn positional_children(from: &Fields, to: &Fields) -> Vec<(usize, Self)> {
+        from.iter()
+            .zip(to)
+            .enumerate()
+            .filter_map(|(i, (from, to))| Some((i, Self::new(from.data_type(), to.data_type())?)))
+            .collect()
+    }
+
+    pub(crate) fn prepare(&self, array: ArrayRef) -> Result<ArrayRef, ArrowError> {
+        match self {
+            Self::List(child) => match array.data_type() {
+                DataType::List(_) => Self::prepare_list::<i32>(array, child.as_deref()),
+                DataType::LargeList(_) => Self::prepare_list::<i64>(array, child.as_deref()),
+                _ => unreachable!("list cast was planned against the input type"),
+            },
+            Self::FixedSizeList(child) => {
+                let list = array.as_fixed_size_list();
+                let values = child.prepare(list.values().clone())?;
+                if Arc::ptr_eq(&values, list.values()) {
+                    return Ok(array);
+                }
+                let (field, size, _, nulls) = list.clone().into_parts();
+                Ok(Arc::new(FixedSizeListArray::try_new_with_length(
+                    field,
+                    size,
+                    values,
+                    nulls,
+                    list.len(),
+                )?))
+            }
+            Self::Struct(children) => {
+                let Some(prepared) = Self::prepare_struct(array.as_struct(), children)? else {
+                    return Ok(array);
+                };
+                Ok(Arc::new(prepared))
+            }
+            Self::Map(children) => {
+                let map = array.as_map();
+                let Some(entries) = Self::prepare_struct(map.entries(), children)? else {
+                    return Ok(array);
+                };
+                let (field, offsets, _, nulls, sorted) = map.clone().into_parts();
+                Ok(Arc::new(MapArray::try_new(
+                    field, offsets, entries, nulls, sorted,
+                )?))
+            }
+            Self::Dictionary(child) => {
+                let dictionary = array.as_any_dictionary();
+                let values = child.prepare(dictionary.values().clone())?;
+                if Arc::ptr_eq(&values, dictionary.values()) {
+                    return Ok(array);
+                }
+                Ok(dictionary.with_values(values))
+            }
+        }
+    }
+
+    fn prepare_list<O: OffsetSizeTrait>(
+        array: ArrayRef,
+        child: Option<&Self>,
+    ) -> Result<ArrayRef, ArrowError> {
+        let list = array.as_list::<O>();
+        let offsets = list.offsets();
+        // A nested Arrow cast can read the entire child, including a hidden suffix
+        // even if the first offset is zero. Limit it to the list's visible window.
+        let trim = offsets[0].as_usize() != 0
+            || (child.is_some() && offsets.last().unwrap().as_usize() != list.values().len());
+        let values = if trim {
+            list.trimmed_values()
+        } else {
+            list.values().clone()
+        };
+        let values = match child {
+            Some(child) => child.prepare(values)?,
+            None => values,
+        };
+        if !trim && Arc::ptr_eq(&values, list.values()) {
+            return Ok(array);
+        }
+        let (field, _, _, nulls) = list.clone().into_parts();
+        Ok(Arc::new(GenericListArray::<O>::try_new(
+            field,
+            list.trimmed_offsets(),
+            values,
+            nulls,
+        )?))
+    }
+
+    fn prepare_struct(
+        array: &StructArray,
+        children: &[(usize, Self)],
+    ) -> Result<Option<StructArray>, ArrowError> {
+        let mut columns: Option<Vec<ArrayRef>> = None;
+        for (index, child) in children {
+            let original = columns
+                .as_ref()
+                .map_or_else(|| array.column(*index), |columns| &columns[*index]);
+            let prepared = child.prepare(original.clone())?;
+            if !Arc::ptr_eq(&prepared, original) {
+                columns.get_or_insert_with(|| array.columns().to_vec())[*index] = prepared;
+            }
+        }
+        columns
+            .map(|columns| {
+                StructArray::try_new_with_length(
+                    array.fields().clone(),
+                    columns,
+                    array.nulls().cloned(),
+                    array.len(),
+                )
+            })
+            .transpose()
+    }
+}
+
+/// Run the existing Arrow cast with its default (safe) options.
+pub fn cast_with_aligned_lists(array: &ArrayRef, to: &DataType) -> Result<ArrayRef, ArrowError> {
+    let Some(alignment) = AlignListCast::new(array.data_type(), to) else {
+        return arrow_cast::cast(array.as_ref(), to);
+    };
+    let prepared = alignment.prepare(array.clone())?;
+    arrow_cast::cast(prepared.as_ref(), to)
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::types::{Float32Type, Int8Type};
+    use arrow_array::{DictionaryArray, Int8Array, LargeListArray, StringArray};
+    use arrow_buffer::OffsetBuffer;
+    use arrow_schema::Field;
+
+    use super::*;
+
+    fn sliced_vectors() -> ArrayRef {
+        Arc::new(
+            LargeListArray::from_iter_primitive::<Float32Type, _, _>([
+                Some([Some(1.0), Some(2.0)]),
+                Some([Some(3.0), Some(4.0)]),
+                Some([Some(5.0), Some(6.0)]),
+            ])
+            .slice(1, 2),
+        )
+    }
+
+    fn fixed_vector_type() -> DataType {
+        DataType::FixedSizeList(Arc::new(Field::new_list_field(DataType::Float32, true)), 2)
+    }
+
+    #[test]
+    fn cast_sliced_dictionary_values() {
+        let array: ArrayRef = Arc::new(DictionaryArray::<Int8Type>::new(
+            Int8Array::from(vec![1, 0]),
+            sliced_vectors(),
+        ));
+        let result = cast_with_aligned_lists(&array, &fixed_vector_type()).unwrap();
+        let values = result
+            .as_fixed_size_list()
+            .values()
+            .as_primitive::<Float32Type>();
+        assert_eq!(values.values().as_ref(), &[5.0, 6.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn cast_sliced_map_values_by_position() {
+        let vectors = sliced_vectors();
+        let key = Field::new("key", DataType::Utf8, false);
+        let fields: Fields = vec![
+            key.clone(),
+            Field::new("value", vectors.data_type().clone(), true),
+        ]
+        .into();
+        let entries_field = Arc::new(Field::new(
+            "entries",
+            DataType::Struct(fields.clone()),
+            false,
+        ));
+        let entries = StructArray::new(
+            fields,
+            vec![Arc::new(StringArray::from(vec!["a", "b"])), vectors],
+            None,
+        );
+        let array: ArrayRef = Arc::new(MapArray::new(
+            entries_field,
+            OffsetBuffer::new(vec![0, 2].into()),
+            entries,
+            None,
+            false,
+        ));
+        let target = DataType::Map(
+            Arc::new(Field::new(
+                "entries",
+                DataType::Struct(
+                    vec![
+                        key.with_name("label"),
+                        Field::new("embedding", fixed_vector_type(), true),
+                    ]
+                    .into(),
+                ),
+                false,
+            )),
+            false,
+        );
+
+        let result = cast_with_aligned_lists(&array, &target).unwrap();
+        let map = result.as_map();
+        assert_eq!(map.data_type(), &target);
+        assert_eq!(map.value_offsets(), &[0, 2]);
+        assert_eq!(map.keys().as_string::<i32>().value(1), "b");
+        let values = map
+            .values()
+            .as_fixed_size_list()
+            .values()
+            .as_primitive::<Float32Type>();
+        assert_eq!(values.values().as_ref(), &[3.0, 4.0, 5.0, 6.0]);
+    }
+}

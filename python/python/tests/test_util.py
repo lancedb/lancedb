@@ -12,6 +12,7 @@ from typing import Optional
 from lancedb.conftest import MockTextEmbeddingFunction
 from lancedb.embeddings.base import EmbeddingFunctionConfig
 from lancedb.embeddings.registry import EmbeddingFunctionRegistry
+from lancedb.index import FTS
 from lancedb.table import (
     _append_vector_columns,
     _cast_to_target_schema,
@@ -34,6 +35,7 @@ from lancedb.util import (
     get_uri_location,
     get_uri_scheme,
     inf_vector_column_query,
+    infer_vector_column_name,
     join_uri,
     value_to_sql,
 )
@@ -536,6 +538,114 @@ def test_append_vector_columns():
     )
     assert output.schema == expected_schema
     assert output["vector"].null_count == 0
+
+
+@pytest.fixture
+def generated_vector_schema(monkeypatch):
+    def make_schema(vector_type, embeddings):
+        monkeypatch.setattr(MockTextEmbeddingFunction, "ndims", lambda self: 3)
+        monkeypatch.setattr(
+            MockTextEmbeddingFunction,
+            "compute_source_embeddings",
+            lambda self, source: embeddings,
+        )
+        config = EmbeddingFunctionConfig(
+            source_column="text",
+            vector_column="vector",
+            function=MockTextEmbeddingFunction.create(),
+        )
+        metadata = EmbeddingFunctionRegistry.get_instance().get_table_metadata([config])
+        return pa.schema(
+            {"text": pa.string(), "vector": vector_type}, metadata=metadata
+        )
+
+    return make_schema
+
+
+@pytest.mark.parametrize("outer_list", [pa.list_, pa.large_list])
+@pytest.mark.parametrize("existing_column", [False, True])
+def test_append_generated_multivectors(
+    generated_vector_schema, outer_list, existing_column
+):
+    tokens = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0], [10.0, 11.0, 12.0]]
+    embeddings = [
+        tokens[:1],
+        tokens[:3],
+        None,
+        [],
+        [np.array(token, dtype=np.float32) for token in tokens],
+        np.array(tokens[2:], dtype=np.float32),
+        np.empty((0, 3), dtype=np.float32),
+    ]
+    vector_type = outer_list(pa.list_(pa.float32(), 3))
+    schema = generated_vector_schema(vector_type, embeddings)
+    data = pa.table({"text": [str(i) for i in range(len(embeddings))]})
+    if existing_column:
+        data = data.append_column("vector", pa.nulls(len(embeddings), type=vector_type))
+
+    output = _sanitize_data(
+        data, target_schema=schema, on_bad_vectors="error"
+    ).read_all()
+
+    assert output.schema.field("vector").type == vector_type
+    assert output["text"].equals(data["text"])
+    assert output["vector"].to_pylist() == [
+        tokens[:1],
+        tokens[:3],
+        None,
+        [],
+        tokens,
+        tokens[2:],
+        [],
+    ]
+
+
+@pytest.mark.parametrize("outer_list", [pa.list_, pa.large_list])
+def test_append_generated_multivectors_with_bad_shapes(
+    generated_vector_schema, outer_list
+):
+    token = [1.0, 2.0, 3.0]
+    embeddings = [
+        [token, [1.0], token],
+        [[1.0, 2.0, 3.0, 4.0]],
+        [token, None, token],
+        token,
+        np.array(token, dtype=np.float32),
+        np.ones((2, 3, 1), dtype=np.float32),
+        [np.ones((3, 1), dtype=np.float32)],
+        np.empty((0, 2), dtype=np.float32),
+        [token],
+    ]
+    schema = generated_vector_schema(outer_list(pa.list_(pa.float32(), 3)), embeddings)
+    data = pa.table({"text": [str(i) for i in range(len(embeddings))]})
+
+    output = _sanitize_data(
+        data, target_schema=schema, on_bad_vectors="error"
+    ).read_all()
+
+    assert output["text"].equals(data["text"])
+    assert output["vector"].to_pylist() == [None] * (len(embeddings) - 1) + [[token]]
+
+
+@pytest.mark.parametrize(
+    ("vector_type", "invalid_vector"),
+    [
+        (pa.list_(pa.float32(), 3), [None] * 3),
+        (pa.list_(pa.uint8(), 3), None),
+        (pa.list_(pa.int32(), 3), None),
+        (pa.list_(pa.float32()), [None] * 3),
+    ],
+)
+def test_append_generated_single_vectors(
+    generated_vector_schema, vector_type, invalid_vector
+):
+    schema = generated_vector_schema(vector_type, [[1, 2, 3], [1, 2], None])
+    data = pa.table({"text": ["valid", "wrong width", "missing"]})
+
+    output = _append_vector_columns(data.to_reader(), schema).read_all()
+
+    assert output.schema.field("vector").type == vector_type
+    assert output["vector"].to_pylist() == [[1, 2, 3], invalid_vector, invalid_vector]
 
 
 @pytest.mark.parametrize("on_bad_vectors", ["error", "drop", "fill", "null"])
@@ -1245,6 +1355,31 @@ def test_cast_to_target_schema():
     assert output == expected
 
 
+def test_cast_subschema_preserves_struct_metadata_when_narrowing():
+    leaf = pa.field("a", pa.int64(), metadata={b"custom": b"leaf"})
+    nested = pa.field(
+        "nested",
+        pa.struct([leaf, pa.field("b", pa.string())]),
+        metadata={b"custom": b"nested"},
+    )
+    outer = pa.field(
+        "info",
+        pa.struct([nested, pa.field("other", pa.int64())]),
+        metadata={b"custom": b"value"},
+    )
+    target = pa.schema([outer, pa.field("omitted", pa.string())])
+    data = pa.table({"info": [{"nested": {"a": 1}}]})
+
+    result = _cast_to_target_schema(
+        data.to_reader(), target, allow_subschema=True
+    ).read_all()
+
+    narrowed_nested = nested.with_type(pa.struct([leaf]))
+    expected = pa.schema([outer.with_type(pa.struct([narrowed_nested]))])
+    assert result.schema.equals(expected, check_metadata=True)
+    assert result.to_pylist() == data.to_pylist()
+
+
 def test_cast_to_target_schema_coerces_binary_to_blob_v2():
     data = pa.table({"image": pa.array([b"hello", None], type=pa.binary())})
     target = pa.schema([lancedb.blob("image")])
@@ -1292,7 +1427,8 @@ def test_cast_to_target_schema_rejects_unsupported_blob_input(source_type, value
         _cast_to_target_schema(data.to_reader(), target)
 
 
-def test_cast_to_target_schema_coerces_binary_to_metadata_blob_struct():
+@pytest.mark.parametrize("partial", [False, True], ids=["full", "partial"])
+def test_cast_to_target_schema_coerces_binary_to_metadata_blob_struct(partial):
     storage = lancedb.blob("image").type.storage_type
     target = pa.schema(
         [
@@ -1307,8 +1443,12 @@ def test_cast_to_target_schema_coerces_binary_to_metadata_blob_struct():
         ]
     )
     data = pa.table({"image": pa.array([b"hello", None], type=pa.binary())})
+    if partial:
+        target = target.append(pa.field("omitted", pa.string()))
 
-    output = _cast_to_target_schema(data.to_reader(), target).read_all()
+    output = _cast_to_target_schema(
+        data.to_reader(), target, allow_subschema=partial
+    ).read_all()
 
     image = output["image"].chunk(0)
     assert not isinstance(image.type, pa.ExtensionType)
@@ -1316,6 +1456,23 @@ def test_cast_to_target_schema_coerces_binary_to_metadata_blob_struct():
         {"data": b"hello", "uri": None, "position": None, "size": None},
         None,
     ]
+
+
+def test_cast_subschema_preserves_metadata_on_partial_blob_struct():
+    storage = pa.struct(list(lancedb.blob("image").type.storage_type)[:2])
+    metadata = {b"ARROW:extension:name": b"lance.blob.v2"}
+    target = pa.schema(
+        [pa.field("image", storage, metadata=metadata), ("omitted", pa.string())]
+    )
+    data = pa.table({"image": [{"data": b"hello"}]})
+
+    output = _cast_to_target_schema(
+        data.to_reader(), target, allow_subschema=True
+    ).read_all()
+
+    expected = data.schema.field("image").with_metadata(metadata)
+    assert output.schema.equals(pa.schema([expected]), check_metadata=True)
+    assert output.to_pylist() == data.to_pylist()
 
 
 def test_cast_to_target_schema_labels_json_text_with_table_extension_metadata():
@@ -1565,3 +1722,101 @@ def test_inf_vector_column_query_dim_mismatch_with_multiple_columns():
 
     with pytest.raises(ValueError, match="more than one vector column"):
         inf_vector_column_query(schema, dim=99)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_api", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("vector_count", [0, 1, 2])
+async def test_auto_string_query_runs_fts_without_embeddings(
+    tmp_path, monkeypatch, async_api, vector_count
+):
+    columns = {"id": [1, 2], "text": ["quick brown fox", "lazy dog"]}
+    for dim in range(2, 2 + vector_count):
+        columns[f"vec_{dim}"] = pa.array([[1.0] * dim] * 2, pa.list_(pa.float32(), dim))
+    table = lancedb.connect(tmp_path).create_table("documents", pa.table(columns))
+    table.create_index("text", config=FTS())
+
+    if async_api:
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.open_table("documents")
+
+        async def unexpected_list_indices(self):
+            pytest.fail("Automatic FTS without embeddings should not list indices")
+
+        monkeypatch.setattr(type(table), "list_indices", unexpected_list_indices)
+        rows = await (await table.search("fox")).to_list()
+    else:
+        rows = table.search("fox").to_list()
+    assert [row["id"] for row in rows] == [1]
+
+
+@pytest.mark.parametrize("column", ["gone", "text"])
+def test_auto_string_query_ignores_stale_embedding_metadata(column):
+    config = EmbeddingFunctionConfig(
+        source_column="text",
+        vector_column=column,
+        function=MockTextEmbeddingFunction.create(),
+    )
+    schema = pa.schema(
+        [
+            pa.field("text", pa.string()),
+            pa.field("va", pa.list_(pa.float32(), 2)),
+            pa.field("vb", pa.list_(pa.float32(), 3)),
+        ],
+        metadata=EmbeddingFunctionRegistry.get_instance().get_table_metadata([config]),
+    )
+    assert infer_vector_column_name(schema, "auto", "fox", None) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_api", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "vector_columns, embedded_columns",
+    [
+        pytest.param(["vec`1"], ["vec`1"], id="single-vector"),
+        pytest.param(["vec-1", "vec-2"], ["vec-1"], id="one-configured"),
+        pytest.param(["vec-1", "vec-2"], ["vec-1", "vec-2"], id="both-configured"),
+    ],
+)
+async def test_auto_string_query_with_literal_vector_columns(
+    tmp_path, async_api, vector_columns, embedded_columns
+):
+    func = MockTextEmbeddingFunction.create()
+    configs = [
+        EmbeddingFunctionConfig(source_column="text", vector_column=name, function=func)
+        for name in embedded_columns
+    ]
+    columns = {"id": [1, 2], "text": ["puppy dogs", "kitten cat"]}
+    vectors = pa.array(
+        func.generate_embeddings(columns["text"]), pa.list_(pa.float32(), func.ndims())
+    )
+    columns[vector_columns[0]] = vectors
+    for name in vector_columns[1:]:
+        columns[name] = vectors.take([1, 0])
+    table = lancedb.connect(tmp_path).create_table(
+        "documents", pa.table(columns), embedding_functions=configs
+    )
+
+    query = "puppy dogs"
+    ambiguous = len(vector_columns) > 1
+    if async_api:
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.open_table("documents")
+        if ambiguous:
+            with pytest.raises(ValueError, match="more than one vector column"):
+                await table.search(query)
+        builder = await table.search(
+            query, vector_column_name="vec-1" if ambiguous else None
+        )
+        rows = await builder.limit(1).to_list()
+    else:
+        if ambiguous:
+            with pytest.raises(ValueError, match="more than one vector column"):
+                table.search(query)
+        rows = (
+            table.search(query, vector_column_name="vec-1" if ambiguous else None)
+            .limit(1)
+            .to_list()
+        )
+    assert rows[0]["id"] == 1
+    assert rows[0]["_distance"] == pytest.approx(0.0)

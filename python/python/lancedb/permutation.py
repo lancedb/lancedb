@@ -1291,21 +1291,23 @@ class Permutation:
             new_selection[column_map.get(name, name)] = value
         return self._with_selection(new_selection)
 
-    def select_columns(self, columns: list[str]) -> "Permutation":
+    def select_columns(self, columns: list[str] | dict[str, str]) -> "Permutation":
         """
         Select the given columns from the permutation
 
-        This method refines the current selection, potentially removing columns.  It
-        will not add back columns that were previously removed.
+        A list selects names from the current output, including renamed or
+        computed columns. A dictionary replaces the projection and maps output
+        names to SQL expressions over the base table. The reader evaluates the
+        expressions before applying the Python transform or output format.
 
-        If any of the columns do not exist then an error will be raised.
-
-        This does not introduce a post-processing step.  It simply reduces the amount
-        of data we read.
+        For example, ``perm.select_columns({"total": "price * quantity"})``
+        reads the calculated sales total.
         """
         assert columns is not None, "columns is required"
         if len(columns) == 0:
             raise ValueError("Must select at least one column")
+        if isinstance(columns, dict):
+            return self._with_selection(columns.copy())
 
         new_selection = {}
         for name in columns:
@@ -1472,6 +1474,9 @@ class Permutation:
 
         The transform is a callable that will be invoked with each record batch.  The
         return value will be used as the batch for iteration.
+
+        To evaluate SQL expressions before the callback, pass a dictionary to
+        [select_columns][lancedb.permutation.Permutation.select_columns].
 
         Note: transforms are not invoked in parallel.  This method is not a good place
         for expensive operations such as image decoding.

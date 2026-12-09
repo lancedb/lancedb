@@ -41,7 +41,7 @@ use lance_index::scalar::inverted::query::collect_query_tokens;
 use lance_namespace::LanceNamespace;
 use lance_namespace::error::NamespaceError;
 use lance_namespace::models::DescribeTableRequest;
-use lance_table::format::Manifest;
+use lance_table::format::{BasePath, Manifest};
 use lance_table::io::commit::CommitHandler;
 use lance_table::io::commit::ManifestNamingScheme;
 use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
@@ -568,7 +568,16 @@ pub struct FtsToken {
 /// This does not require a table or FTS index. Use
 /// [`crate::index::scalar::FtsIndexBuilder`] to supply the same tokenizer
 /// options used when creating an FTS index.
+/// The first use of a supported Jieba or Lindera tokenizer installs its default
+/// dictionary. Set `LANCE_LANGUAGE_MODEL_HOME` to use your own model files.
 pub fn tokenize(query: &str, params: &InvertedIndexParams) -> Result<Vec<FtsToken>> {
+    if let Some(model) = crate::index::tokenizer_model::Model::for_params(params)? {
+        model.ensure()?;
+    }
+    tokenize_with_params(query, params)
+}
+
+fn tokenize_with_params(query: &str, params: &InvertedIndexParams) -> Result<Vec<FtsToken>> {
     let mut tokenizer = params.build().map_err(|err| Error::InvalidInput {
         message: format!("Failed to build tokenizer: {}", err),
     })?;
@@ -910,6 +919,20 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
             message: "blob_columns is not supported on this table type".into(),
         })
     }
+    /// Register additional storage bases for this table.
+    async fn add_bases(&self, _bases: Vec<BasePath>) -> Result<()> {
+        Err(Error::NotSupported {
+            message: "Registering table bases is only supported in LanceDB Embedded".into(),
+        })
+    }
+
+    /// List registered storage bases for the current checkout.
+    async fn list_bases(&self) -> Result<Vec<BasePath>> {
+        Err(Error::NotSupported {
+            message: "Listing table bases is only supported in LanceDB Embedded".into(),
+        })
+    }
+
     /// Bind a remote payload reader to an identity from its producing query.
     async fn query_snapshot_with_identity(
         &self,
@@ -1607,6 +1630,42 @@ impl Table {
     /// Returns [`Error::NotSupported`] on table types without blob support.
     pub async fn blob_columns(&self) -> Result<Vec<String>> {
         self.inner.blob_columns().await
+    }
+
+    /// Register additional storage bases on the latest version of an Embedded table.
+    ///
+    /// Use a non-root base to register a prefix for external blob URIs. Each
+    /// base must have a nonempty path. Lance assigns an ID when the input
+    /// base's ID is zero. Passing no bases is a no-op on an Embedded table.
+    ///
+    /// ```
+    /// # use lancedb::{BasePath, Result, Table};
+    /// # async fn register(table: &Table) -> Result<()> {
+    /// let base = BasePath::new(0, "s3://bucket/media/".into(), None, false);
+    /// table.add_bases(vec![base]).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn add_bases(&self, bases: Vec<BasePath>) -> Result<()> {
+        self.inner.add_bases(bases).await
+    }
+
+    /// List the storage bases registered in the current checkout of an Embedded table.
+    ///
+    /// The result includes the IDs stored in the current version's manifest.
+    /// Ordering is unspecified.
+    ///
+    /// ```
+    /// # use lancedb::{Result, Table};
+    /// # async fn list(table: &Table) -> Result<()> {
+    /// for base in table.list_bases().await? {
+    ///     println!("{}: {}", base.id, base.path);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn list_bases(&self) -> Result<Vec<BasePath>> {
+        self.inner.list_bases().await
     }
 
     /// Materialize blob bytes for the given row ids.
@@ -3327,6 +3386,25 @@ impl Table {
         self.inner.list_versions().await
     }
 
+    /// Run the index maintenance stage of [`Self::optimize`].
+    ///
+    /// See [`OptimizeOptions`] for selecting indices, merging segments, and retraining.
+    /// LanceDB Enterprise returns [`Error::NotSupported`] for this action.
+    ///
+    /// ```
+    /// use lancedb::{Table, table::OptimizeOptions};
+    /// # async fn update_index(table: &Table) -> lancedb::Result<()> {
+    /// let mut options = OptimizeOptions::default();
+    /// options.index_names = Some(vec!["id_idx".into()]);
+    /// table.optimize_indices(options).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn optimize_indices(&self, options: OptimizeOptions) -> Result<()> {
+        self.optimize(OptimizeAction::Index(options)).await?;
+        Ok(())
+    }
+
     /// List all indices that have been created with [`Self::create_index`].
     ///
     /// On older remote servers, indices named `.`, `..` or the empty string are
@@ -3338,13 +3416,10 @@ impl Table {
 
     /// Tokenize a full-text search query using the tokenizer configured on an FTS index.
     ///
-    /// Model-backed tokenizers such as `jieba/*` and `lindera/*` are rebuilt in
-    /// the client process from index metadata. In LanceDB Enterprise, this means the
-    /// same tokenizer model files must also exist locally, and must match the
-    /// files the server uses: the client cannot detect a mismatch, so it may
-    /// return tokens the server's index never produces. If the model files are
-    /// missing, this returns an error naming the tokenizer and
-    /// `LANCE_LANGUAGE_MODEL_HOME`.
+    /// This runs on the client and downloads supported Jieba and Lindera dictionaries
+    /// on first use. For an Enterprise index, the client dictionary must match the
+    /// server's dictionary. Set `LANCE_LANGUAGE_MODEL_HOME` to use preinstalled
+    /// model files and disable downloads.
     pub async fn tokenize(&self, query: &str, index_name: &str) -> Result<Vec<FtsToken>> {
         let indices = self.inner.list_indices().await?;
         let matches = indices
@@ -3369,17 +3444,14 @@ impl Table {
                 message: format!("Index '{}' is not a full text search index", index_name),
             });
         }
-        self.tokenize_with_index(query, index, index_name)
+        self.tokenize_with_index(query, index, index_name).await
     }
 
     /// Tokenize a full-text search query using the tokenizer configured on the
     /// FTS index for a column.
     ///
-    /// The column must have exactly one FTS index. Model-backed tokenizers such
-    /// as `jieba/*` and `lindera/*` are rebuilt in the client process from
-    /// index metadata. In LanceDB Enterprise, this means the same tokenizer model
-    /// files must also exist locally, and must match the files the server uses
-    /// (see [`Self::tokenize`]).
+    /// The column must have exactly one FTS index. See [`Self::tokenize`] for
+    /// client dictionary setup and Enterprise requirements.
     pub async fn tokenize_with_column(&self, query: &str, column: &str) -> Result<Vec<FtsToken>> {
         let schema = self.inner.schema().await?;
         let (column, _) = resolve_arrow_field_path(schema.as_ref(), column)?;
@@ -3411,7 +3483,7 @@ impl Table {
         self.tokenize(query, &index.name).await
     }
 
-    fn tokenize_with_index(
+    async fn tokenize_with_index(
         &self,
         query: &str,
         index: &IndexConfig,
@@ -3435,24 +3507,26 @@ impl Table {
                 ),
             }
         })?;
-        let model_backed_tokenizer = serde_json::from_str::<serde_json::Value>(details)
-            .ok()
-            .and_then(|details| {
-                let tokenizer = details.get("base_tokenizer")?.as_str()?.to_string();
-                (tokenizer.starts_with("jieba/") || tokenizer.starts_with("lindera/"))
-                    .then_some(tokenizer)
-            });
-        tokenize(query, &params).map_err(|err| match err {
+        let tokenizer = lance_index::pbold::InvertedIndexDetails::try_from(&params)?
+            .base_tokenizer
+            .unwrap_or_default();
+        if let Some(model) = crate::index::tokenizer_model::Model::for_name(&tokenizer) {
+            model.ensure_async().await?;
+        }
+        tokenize_with_params(query, &params).map_err(|err| match err {
             Error::InvalidInput { message } => {
                 let mut message = format!(
                     "{} for full text search index '{}' for {}",
                     message, index.name, selector_description
                 );
-                if let Some(tokenizer) = model_backed_tokenizer {
+                if tokenizer == "jieba"
+                    || tokenizer.starts_with("jieba/")
+                    || tokenizer.starts_with("lindera/")
+                {
                     message.push_str(&format!(
                         ". tokenize() runs on the client: the '{}' tokenizer is rebuilt \
                          in this process from the index metadata, so its model files must \
-                         be available under LANCE_LANGUAGE_MODEL_HOME and, for remote \
+                         be available under LANCE_LANGUAGE_MODEL_HOME and, for Enterprise \
                          tables, match the files the server uses",
                         tokenizer
                     ));
@@ -3706,7 +3780,11 @@ impl Table {
         self.inner.current_branch()
     }
 
-    /// Retrieve statistics on the table
+    /// Retrieve table and fragment statistics.
+    ///
+    /// In LanceDB Enterprise, statistics for a checked-out version require
+    /// server support for versioned table statistics. Older servers return
+    /// statistics for the latest version of the selected branch.
     pub async fn stats(&self) -> Result<TableStatistics> {
         self.inner.stats().await
     }
@@ -4268,6 +4346,36 @@ impl NativeTable {
         }
     }
 
+    fn map_create_insert_error(name: &str, err: lance::Error) -> Error {
+        if matches!(err, lance::Error::DatasetAlreadyExists { .. }) {
+            return Error::TableAlreadyExists {
+                name: name.to_string(),
+            };
+        }
+        // In Lance v16.0.0-beta.11+, when a local CommitHandler returns
+        // `CommitError::OtherError(DatasetAlreadyExists)` after another writer
+        // committed version 1 under the opposite manifest naming scheme (V1 vs V2),
+        // `verify_commit_outcome` sees a scheme mismatch and wraps the handler's
+        // `DatasetAlreadyExists` inside `CommitStatusUnknownError`. Unwrap only
+        // when the underlying source is explicitly `DatasetAlreadyExists` so
+        // genuinely ambiguous I/O failures remain `CommitStatusUnknownError`.
+        if err.is_commit_status_unknown() {
+            let mut source: Option<&(dyn std::error::Error + 'static)> =
+                std::error::Error::source(&err);
+            while let Some(cur) = source {
+                if let Some(lance_err) = cur.downcast_ref::<lance::Error>()
+                    && matches!(lance_err, lance::Error::DatasetAlreadyExists { .. })
+                {
+                    return Error::TableAlreadyExists {
+                        name: name.to_string(),
+                    };
+                }
+                source = cur.source();
+            }
+        }
+        err.into()
+    }
+
     /// Creates a new Table
     ///
     /// # Arguments
@@ -4306,21 +4414,23 @@ impl NativeTable {
             ..Default::default()
         });
         // patch the params if we have a write store wrapper
-        let params = match write_store_wrapper.clone() {
+        let mut params = match write_store_wrapper.clone() {
             Some(wrapper) => params.patch_with_store_wrapper(wrapper)?,
             None => params,
         };
+        if write_store_wrapper.is_none() {
+            crate::database::listing_staging::maybe_attach_atomic_initial_version_commit_handler(
+                uri,
+                &mut params,
+            )
+            .await?;
+        }
 
         let insert_builder = InsertBuilder::new(uri).with_params(&params);
         let dataset = insert_builder
             .execute_stream(batches)
             .await
-            .map_err(|e| match e {
-                lance::Error::DatasetAlreadyExists { .. } => Error::TableAlreadyExists {
-                    name: name.to_string(),
-                },
-                e => e.into(),
-            })?;
+            .map_err(|e| Self::map_create_insert_error(name, e))?;
 
         let id = Self::build_id(&namespace, name);
 
@@ -4460,21 +4570,23 @@ impl NativeTable {
         store_params.storage_options_accessor = Some(accessor);
 
         // Patch the params if we have a write store wrapper
-        let params = match write_store_wrapper.clone() {
+        let mut params = match write_store_wrapper.clone() {
             Some(wrapper) => params.patch_with_store_wrapper(wrapper)?,
             None => params,
         };
+        if write_store_wrapper.is_none() {
+            crate::database::listing_staging::maybe_attach_atomic_initial_version_commit_handler(
+                uri,
+                &mut params,
+            )
+            .await?;
+        }
 
         let insert_builder = InsertBuilder::new(uri).with_params(&params);
         let dataset = insert_builder
             .execute_stream(batches)
             .await
-            .map_err(|e| match e {
-                lance::Error::DatasetAlreadyExists { .. } => Error::TableAlreadyExists {
-                    name: name.to_string(),
-                },
-                e => e.into(),
-            })?;
+            .map_err(|e| Self::map_create_insert_error(name, e))?;
 
         let id = Self::build_id(&namespace, name);
 
@@ -4973,8 +5085,12 @@ impl BaseTable for NativeTable {
             let exec = insert_exec.clone();
             let ctx = task_ctx.clone();
             let tracker = tracker_for_tasks.clone();
+            // Register the partition before it is scheduled: a partition that is
+            // queued but never polled still counts as an unfinished writer, so
+            // completion cannot fire while it is pending.
+            let guard = tracker.as_ref().map(|t| t.track_task());
             handles.push(tokio::spawn(async move {
-                let _guard = tracker.as_ref().map(|t| t.track_task());
+                let _guard = guard;
                 let mut stream = exec
                     .execute(partition, ctx)
                     .map_err(|e| -> Error { e.into() })?;
@@ -5105,6 +5221,26 @@ impl BaseTable for NativeTable {
     async fn blob_columns(&self) -> Result<Vec<String>> {
         let schema = self.schema().await?;
         Ok(crate::blob::blob_column_names(schema.as_ref()))
+    }
+
+    async fn add_bases(&self, bases: Vec<BasePath>) -> Result<()> {
+        if bases.is_empty() {
+            return self.dataset.ensure_mutable();
+        }
+        if bases.iter().any(|base| base.path.is_empty()) {
+            return Err(Error::InvalidInput {
+                message: "Storage base path must not be empty".into(),
+            });
+        }
+        let dataset = self.dataset.writable_dataset().await?;
+        let updated = dataset.add_bases(bases, None).await?;
+        self.dataset.update(updated);
+        Ok(())
+    }
+
+    async fn list_bases(&self) -> Result<Vec<BasePath>> {
+        let dataset = self.dataset.get().await?;
+        Ok(dataset.manifest().base_paths.values().cloned().collect())
     }
 
     async fn fetch_blobs(&self, column: &str, row_ids: &[u64]) -> Result<LargeBinaryArray> {

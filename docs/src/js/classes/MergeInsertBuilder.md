@@ -13,7 +13,10 @@ A builder used to create and run a merge insert operation
 ### new MergeInsertBuilder()
 
 ```ts
-new MergeInsertBuilder(native, schema): MergeInsertBuilder
+new MergeInsertBuilder(
+   native,
+   schema,
+   schemaBytes?): MergeInsertBuilder
 ```
 
 Construct a MergeInsertBuilder. __Internal use only.__
@@ -22,7 +25,9 @@ Construct a MergeInsertBuilder. __Internal use only.__
 
 * **native**: `NativeMergeInsertBuilder`
 
-* **schema**: `Schema`&lt;`any`&gt; \| `Promise`&lt;`Schema`&lt;`any`&gt;&gt;
+* **schema**: `undefined` \| `Schema`&lt;`any`&gt; \| `Promise`&lt;`Schema`&lt;`any`&gt;&gt;
+
+* **schemaBytes?**: `Promise`&lt;`Buffer`&gt;
 
 #### Returns
 
@@ -80,8 +85,8 @@ hash-join build side and exhaust the server on large tables. The default flag
 alone is not a memory safeguard. Do not treat `false` as a general-purpose
 row-rewrite switch.
 
-See [How merge insert executes](https://docs.lancedb.com/ingestion/merge-insert#how-merge-insert-executes)
-for the performance and index-coverage tradeoffs.
+See [Lance merge insert write modes](https://docs.rs/lance/latest/lance/dataset/write/merge_insert/enum.MergeInsertWriteMode.html)
+for the tradeoffs between rewriting rows and rewriting columns.
 
 #### Parameters
 

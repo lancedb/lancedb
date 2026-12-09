@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import copy
 from datetime import timedelta
 from typing import TYPE_CHECKING, List, Optional, Union
 
@@ -122,8 +123,8 @@ class LanceMergeInsertBuilder(object):
         The default flag alone is not a memory safeguard. Do not treat ``False`` as
         a general-purpose row-rewrite switch.
 
-        See [How merge insert executes](https://docs.lancedb.com/ingestion/merge-insert#how-merge-insert-executes)
-        for the performance and index-coverage tradeoffs.
+        See [Lance merge insert write modes](https://docs.rs/lance/latest/lance/dataset/write/merge_insert/enum.MergeInsertWriteMode.html)
+        for the tradeoffs between rewriting rows and rewriting columns.
 
         Parameters
         ----------
@@ -231,8 +232,8 @@ class LanceMergeInsertBuilder(object):
         MergeInsertResult
             version: the new version number of the table after doing merge insert.
         """
-        if timeout is not None:
-            self._timeout = timeout
+        merge = copy.copy(self)
+        merge._timeout = timeout
         return self._table._do_merge(
-            self, new_data, on_bad_vectors, fill_value, retries=retries
+            merge, new_data, on_bad_vectors, fill_value, retries=retries
         )

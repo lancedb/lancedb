@@ -186,6 +186,7 @@ export {
   IndexOptions,
   IvfPqOptions,
   IvfRqOptions,
+  IvfSqOptions,
   IvfFlatOptions,
   HnswPqOptions,
   HnswSqOptions,
@@ -195,6 +196,7 @@ export {
   BaseTokenizer,
 } from "./indices";
 
+export type { BasePath } from "./table";
 export {
   Table,
   StagedWrite,
@@ -221,6 +223,7 @@ export {
   OptimizeOptions,
   CompactionOptions,
   PrewarmDataOptions,
+  OptimizeIndicesOptions,
   Version,
   WriteProgress,
   FtsToken,

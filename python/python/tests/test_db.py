@@ -1283,6 +1283,17 @@ def test_local_namespace_operations(tmp_path):
     assert db.list_namespaces().namespaces == []
 
 
+def test_local_sync_namespace_exists(tmp_path):
+    db = lancedb.connect(tmp_path)
+
+    assert db.namespace_exists([]) is True
+    assert db.namespace_exists(["existing"]) is False
+    db.create_namespace(["existing"])
+    assert db.namespace_exists(["existing"]) is True
+    db.drop_namespace(["existing"])
+    assert db.namespace_exists(["existing"]) is False
+
+
 @pytest.mark.asyncio
 async def test_local_async_namespace_exists(tmp_path):
     db = await lancedb.connect_async(tmp_path)
@@ -1385,6 +1396,10 @@ def test_clone_table_latest_version(tmp_path):
     # Clone the table (should get latest version with 3 rows)
     source_uri = os.path.join(tmp_path, "source.lance")
     cloned_table = db.clone_table("cloned", source_uri)
+
+    (source_base,) = cloned_table.list_bases()
+    assert source_base.id == 0
+    assert source_base.is_dataset_root
 
     # Verify cloned table has all 3 rows
     assert cloned_table.count_rows() == 3

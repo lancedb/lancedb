@@ -331,6 +331,166 @@ export interface QueryExecutionOptions {
    * ```
    */
   blobMode?: BlobMode;
+
+  /**
+   * Parse JSON extension columns into native JavaScript objects when calling
+   * {@link QueryBase.toArray}. Defaults to false.
+   *
+   * @example
+   * const defaultRows = await table.query().toArray();
+   * // defaultRows[0].metadata is '{"source":"api"}'
+   *
+   * const parsedRows = await table.query().toArray({ parseJson: true });
+   * // parsedRows[0].metadata is { source: "api" }
+   */
+  parseJson?: boolean;
+}
+
+function isJsonField(field: Field): boolean {
+  const extensionName = field.metadata?.get("ARROW:extension:name");
+  return extensionName === "arrow.json" || extensionName === "lance.json";
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isIterable(value: object): value is Iterable<unknown> {
+  return typeof (value as Iterable<unknown>)[Symbol.iterator] === "function";
+}
+
+function isMapRow(value: unknown): value is Iterable<[unknown, unknown]> {
+  return (
+    isObject(value) && typeof value.toArray === "function" && isIterable(value)
+  );
+}
+
+function isArrowVector(value: unknown): value is Iterable<unknown> {
+  return (
+    isObject(value) &&
+    typeof value.length === "number" &&
+    typeof value.get === "function" &&
+    isIterable(value)
+  );
+}
+
+function isMapEntry(value: unknown): value is [unknown, unknown] {
+  return Array.isArray(value) && value.length === 2;
+}
+
+function containsJsonField(field: Field): boolean {
+  return (
+    isJsonField(field) ||
+    (field.type.children?.some(containsJsonField) ?? false)
+  );
+}
+
+function parseJsonValue(value: unknown, field: Field): unknown {
+  if (value === null || value === undefined) {
+    return value;
+  }
+
+  if (!containsJsonField(field)) {
+    return value;
+  }
+
+  if (isJsonField(field)) {
+    if (typeof value !== "string") {
+      return value;
+    }
+    try {
+      return JSON.parse(value);
+    } catch (error) {
+      if (error instanceof SyntaxError) {
+        return value;
+      }
+      throw error;
+    }
+  }
+
+  const type = field.type;
+  if (DataType.isMap(type)) {
+    const entriesField = type.children?.[0];
+    const entryFields = entriesField?.type.children;
+    if (entryFields?.length !== 2) {
+      return value;
+    }
+    const [keyField, valueField] = entryFields;
+    const parseEntry = (key: unknown, item: unknown): [unknown, unknown] => [
+      parseJsonValue(key, keyField),
+      parseJsonValue(item, valueField),
+    ];
+
+    let entries: unknown[] | undefined;
+    if (value instanceof Map) {
+      entries = Array.from(value.entries());
+    } else if (isMapRow(value)) {
+      entries = Array.from(value);
+    } else if (Array.isArray(value)) {
+      entries = value;
+    }
+
+    if (entries !== undefined) {
+      const parsedEntries: Array<[unknown, unknown]> = [];
+      for (const entry of entries) {
+        if (isMapEntry(entry)) {
+          parsedEntries.push(parseEntry(entry[0], entry[1]));
+        } else if (isObject(entry) && "key" in entry && "value" in entry) {
+          parsedEntries.push(parseEntry(entry.key, entry.value));
+        } else {
+          return value;
+        }
+      }
+      return new Map(parsedEntries);
+    }
+
+    return value;
+  }
+
+  const isList =
+    DataType.isList(type) ||
+    DataType.isFixedSizeList(type) ||
+    // Arrow 15–20 do not expose the LargeList predicate.
+    ("isLargeList" in DataType &&
+      typeof DataType.isLargeList === "function" &&
+      DataType.isLargeList(type));
+  if (isList && type.children?.length === 1) {
+    const childField = type.children[0];
+    if (isArrowVector(value)) {
+      return Array.from(value, (item) => parseJsonValue(item, childField));
+    }
+    if (Array.isArray(value)) {
+      return value.map((item) => parseJsonValue(item, childField));
+    }
+  }
+
+  if (DataType.isStruct(type) && isObject(value)) {
+    const children = new Map(
+      (type.children ?? []).map((child) => [child.name, child]),
+    );
+    return Object.fromEntries(
+      Object.entries(value).map(([name, childValue]) => [
+        name,
+        children.has(name)
+          ? parseJsonValue(childValue, children.get(name)!)
+          : childValue,
+      ]),
+    );
+  }
+
+  return value;
+}
+
+function parseJsonColumns(table: ArrowTable): Array<Record<string, unknown>> {
+  const fields = table.schema.fields;
+  return (table.toArray() as Array<Record<string, unknown>>).map((row) =>
+    Object.fromEntries(
+      Object.entries(row).map(([name, value]) => {
+        const field = fields.find((candidate) => candidate.name === name);
+        return [name, field ? parseJsonValue(value, field) : value];
+      }),
+    ),
+  );
 }
 
 export type AnalyzePlanDistributedMetrics = "aggregate" | "per_worker" | "full";
@@ -363,6 +523,21 @@ function nearestToNative(
     return inner.nearestToRaw(raw.data, raw.dtype);
   }
   return inner.nearestTo(Float32Array.from(vector as number[]));
+}
+
+type QueryEmbedding = {
+  column: string;
+  vector: Awaited<IntoVector>;
+};
+
+function nearestToEmbedding(inner: NativeQuery, embedding: QueryEmbedding) {
+  const query = nearestToNative(inner, embedding.vector);
+  const { column } = embedding;
+  // Embedding metadata stores a literal name, while column() accepts field paths.
+  query.column(
+    /[.`]/.test(column) ? `\`${column.replaceAll("`", "``")}\`` : column,
+  );
+  return query;
 }
 
 function addQueryVectorToNative(
@@ -743,7 +918,7 @@ export class QueryBase<
   // biome-ignore lint/suspicious/noExplicitAny: arrow.toArrow() returns any[]
   async toArray(options?: Partial<QueryExecutionOptions>): Promise<any[]> {
     const tbl = await this.toArrow(options);
-    return tbl.toArray();
+    return options?.parseJson ? parseJsonColumns(tbl) : tbl.toArray();
   }
 
   /**
@@ -962,13 +1137,22 @@ export class StandardQueryBase<
   }
 
   /**
-   * Skip searching un-indexed data. This can make search faster, but will miss
-   * any data that is not yet indexed.
+   * Control whether this query skips unindexed data. Skipping it can make
+   * search faster at the cost of missing rows that have not been indexed yet.
    *
-   * Use {@link Table#optimize} to index all un-indexed data.
+   * Without a call to this method, Enterprise uses the deployment default
+   * and Embedded allows searching unindexed data. Use {@link Table#optimize}
+   * to index unindexed data.
+   *
+   * @param enabled - Pass `false` to allow searching unindexed data.
+   * Defaults to `true` when called without an argument.
+   * @example
+   * ```ts
+   * const results = await table.vectorSearch(vector).fastSearch(false).toArray();
+   * ```
    */
-  fastSearch(): this {
-    this.doCall((inner: NativeQueryType) => inner.fastSearch());
+  fastSearch(enabled?: boolean): this {
+    this.doCall((inner) => inner.fastSearch(enabled));
     return this;
   }
 
@@ -1379,7 +1563,7 @@ export function createAutoQuery(
   table: NativeTable,
   query: string,
   columns: string[] | null,
-  getVector: (metadata: string) => Promise<Awaited<IntoVector>>,
+  getEmbedding: (metadata: string) => Promise<QueryEmbedding>,
 ): AutoQuery {
   type RouteSnapshot = {
     table: NativeTable;
@@ -1387,7 +1571,7 @@ export function createAutoQuery(
   };
   type CachedPreparation = {
     metadata: string;
-    vector: Promise<Awaited<IntoVector>>;
+    embedding: Promise<QueryEmbedding>;
   };
 
   let cachedPreparation: CachedPreparation | undefined;
@@ -1421,14 +1605,14 @@ export function createAutoQuery(
     if (cachedPreparation?.metadata !== metadata) {
       cachedPreparation = {
         metadata,
-        vector: Promise.resolve().then(() => getVector(metadata)),
+        embedding: Promise.resolve().then(() => getEmbedding(metadata)),
       };
     }
 
     const preparation = cachedPreparation;
-    let vector: Awaited<IntoVector>;
+    let embedding: QueryEmbedding;
     try {
-      vector = await preparation.vector;
+      embedding = await preparation.embedding;
     } catch (error) {
       if (cachedPreparation === preparation) {
         cachedPreparation = undefined;
@@ -1436,7 +1620,7 @@ export function createAutoQuery(
       throw error;
     }
 
-    return nearestToNative(route.table.query(), vector);
+    return nearestToEmbedding(route.table.query(), embedding);
   };
 
   return new AutoQuery(createInner, { table, withRowId: false });
@@ -1451,13 +1635,13 @@ function unsupportedVectorMetadata(): UnsupportedMetadataError {
 /** @hidden */
 export function createEmbeddingQuery(
   table: NativeTable,
-  getVector: () => Promise<Awaited<IntoVector>>,
+  getEmbedding: () => Promise<QueryEmbedding>,
 ): VectorQuery {
-  let vector: Promise<Awaited<IntoVector>> | undefined;
+  let embedding: Promise<QueryEmbedding> | undefined;
   return new VectorQuery(
     async () => {
-      vector ??= getVector();
-      return nearestToNative(table.query(), await vector);
+      embedding ??= getEmbedding();
+      return nearestToEmbedding(table.query(), await embedding);
     },
     { table, withRowId: false },
   );

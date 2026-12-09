@@ -15,12 +15,15 @@ use arrow_array::{Int32Array, RecordBatch};
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
 use arrow_flight::sql::{Any, CommandStatementQuery};
+use arrow_flight::utils::batches_to_flight_data;
 use arrow_flight::{
     Action, ActionType, Criteria, Empty, FlightData, FlightDescriptor, FlightEndpoint, FlightInfo,
     HandshakeRequest, HandshakeResponse, PollInfo, PutResult, SchemaResult, Ticket,
 };
 use arrow_schema::{DataType, Field, Schema};
+use axum::http::{HeaderMap, StatusCode};
 use futures::{Stream, TryStreamExt};
+use lancedb_cli::dml_result::{DmlOperation, DmlResult};
 use lancedb_cli::server_config::TlsOptions;
 use lancedb_cli::sql_executor::SdkSqlExecutor as FlightSqlExecutor;
 use lancedb_cli::sql_executor::{SqlQueryExecutor, SqlResult};
@@ -33,12 +36,14 @@ use tonic::{Request, Response, Status, Streaming};
 
 /// The single column the stub server returns, asserted by the tests.
 const ANSWER: i32 = 42;
+const PROFILE_AZURE_ACCOUNT: &str = "cli-profile-account";
 
 /// tonic's server-side TLS needs a process-level rustls crypto provider; unlike
 /// the client path it has no built-in fallback.
 fn init_crypto_provider() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
+        #[allow(deprecated, reason = "Use the same TLS provider as the CLI")]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }
@@ -50,6 +55,7 @@ type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'stati
 #[derive(Clone, Default)]
 struct StubFlightService {
     queries: Option<Arc<Mutex<Vec<String>>>>,
+    result_frames: Option<Vec<Result<FlightData, Status>>>,
 }
 
 /// The SDK wraps a Flight SQL command in a ticket's field 2.
@@ -93,6 +99,16 @@ impl FlightService for StubFlightService {
         request: Request<Ticket>,
     ) -> Result<Response<Self::DoGetStream>, Status> {
         if let Some(queries) = &self.queries {
+            if request
+                .metadata()
+                .get("x-azure-storage-account-name")
+                .and_then(|v| v.to_str().ok())
+                != Some(PROFILE_AZURE_ACCOUNT)
+            {
+                return Err(Status::invalid_argument(
+                    "missing configured Azure storage account",
+                ));
+            }
             let ticket = CommandTicket::decode(request.into_inner().ticket).unwrap();
             let command = Any::decode(ticket.command.as_slice())
                 .unwrap()
@@ -100,6 +116,11 @@ impl FlightService for StubFlightService {
                 .unwrap()
                 .unwrap();
             queries.lock().unwrap().push(command.query);
+        }
+        if let Some(frames) = &self.result_frames {
+            return Ok(Response::new(Box::pin(futures::stream::iter(
+                frames.clone(),
+            ))));
         }
         let batch = Self::batch();
         let stream = FlightDataEncoderBuilder::new()
@@ -263,11 +284,21 @@ fn write_pem(dir: &tempfile::TempDir, name: &str, contents: &str) -> String {
 /// Exercise argument parsing, file reading, script execution, and SQL transport.
 /// The stub records SQL without executing it against a database.
 async fn run_sql_cli(args: &[&str], script: Option<&str>) -> (std::process::Output, Vec<String>) {
+    run_sql_cli_with_options(args, script, true, None).await
+}
+
+async fn run_sql_cli_with_options(
+    args: &[&str],
+    script: Option<&str>,
+    http_available: bool,
+    result_frames: Option<Vec<Result<FlightData, Status>>>,
+) -> (std::process::Output, Vec<String>) {
     let queries = Arc::new(Mutex::new(Vec::new()));
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let sql_endpoint = format!("http://{}", listener.local_addr().unwrap());
     let service = StubFlightService {
         queries: Some(queries.clone()),
+        result_frames,
     };
     let sql_server = tokio::spawn(async move {
         Server::builder()
@@ -278,8 +309,26 @@ async fn run_sql_cli(args: &[&str], script: Option<&str>) -> (std::process::Outp
     });
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let http_endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let app =
-        axum::Router::new().fallback(|| async { axum::Json(serde_json::json!({"tables": []})) });
+    let app = axum::Router::new()
+        .route(
+            "/v1/table/widgets/describe/",
+            axum::routing::post(|headers: HeaderMap| async move {
+                if headers
+                    .get("x-azure-storage-account-name")
+                    .and_then(|value| value.to_str().ok())
+                    != Some(PROFILE_AZURE_ACCOUNT)
+                {
+                    return Err((StatusCode::BAD_REQUEST, "missing configured Azure storage account"));
+                }
+                Ok(axum::Json(serde_json::json!({
+                    "version": 1,
+                    "schema": {
+                        "fields": [{"name": "widget_id", "type": {"type": "int32"}, "nullable": false}]
+                    }
+                })))
+            }),
+        )
+        .fallback(|| async { axum::Json(serde_json::json!({"tables": []})) });
     let http_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
     let dir = tempfile::tempdir().unwrap();
@@ -292,9 +341,14 @@ async fn run_sql_cli(args: &[&str], script: Option<&str>) -> (std::process::Outp
         "test",
         lancedb_cli::server_config::Profile {
             sql_server_url: Some(sql_endpoint),
-            http_server_url: Some(http_endpoint),
+            http_server_url: Some(if http_available {
+                http_endpoint
+            } else {
+                "http://127.0.0.1:1".into()
+            }),
             database: Some("test".into()),
             api_key: Some("test-key".into()),
+            azure_storage_account_name: Some(PROFILE_AZURE_ACCOUNT.into()),
             ..Default::default()
         },
     );
@@ -315,6 +369,7 @@ async fn run_sql_cli(args: &[&str], script: Option<&str>) -> (std::process::Outp
         .env_remove("LANCEDB_CA_CERT")
         .env_remove("LANCEDB_CLIENT_CERT")
         .env_remove("LANCEDB_CLIENT_KEY")
+        .env_remove("AZURE_STORAGE_ACCOUNT_NAME")
         .output()
         .await
         .unwrap();
@@ -376,6 +431,132 @@ async fn sql_options_work_with_and_without_the_subcommand() {
         );
         assert_eq!(queries, ["SELECT 'semi;colon'"]);
     }
+}
+
+#[tokio::test]
+async fn empty_flight_sql_results_match_the_output_format() {
+    let batch = StubFlightService::batch();
+    let schema = batch.schema();
+    for (query, batches, frame_count) in [
+        ("SELECT 42 WHERE 1 = 0", vec![], 1),
+        ("SHOW JOBS", vec![batch.slice(0, 0)], 2),
+    ] {
+        // FlightDataEncoderBuilder skips zero-row batches. Encode the explicit
+        // zero-row batch separately from the schema-only response.
+        let frames = batches_to_flight_data(&schema, batches).unwrap();
+        assert_eq!(frames.len(), frame_count);
+        for (format, expected) in [
+            ("table", " answer\n--------\n(0 rows)\n"),
+            ("csv", "answer\n"),
+            ("json", "[]\n"),
+            ("ndjson", ""),
+        ] {
+            let args = ["sql", "--command", query, "--format", format];
+            let (output, queries) = run_sql_cli_with_options(
+                &args,
+                None,
+                true,
+                Some(frames.iter().cloned().map(Ok).collect()),
+            )
+            .await;
+            assert!(output.status.success(), "{args:?}: {:?}", output.stderr);
+            assert_eq!(queries, [query]);
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                expected,
+                "{args:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn nonempty_flight_sql_results_and_dml_keep_their_output() {
+    for (format, expected) in [
+        ("table", " answer\n--------\n     42\n(1 row)\n"),
+        ("csv", "answer\n42\n"),
+        ("json", "[{\"answer\":42}]\n"),
+        ("ndjson", "{\"answer\":42}\n"),
+    ] {
+        let args = ["sql", "--command", "SELECT 42", "--format", format];
+        let (output, _) = run_sql_cli(&args, None).await;
+        assert!(output.status.success(), "{args:?}: {:?}", output.stderr);
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            expected,
+            "{args:?}"
+        );
+    }
+
+    let dml = DmlResult::new("example", DmlOperation::Delete, 0, 4).to_record_batch();
+    let frames = batches_to_flight_data(&dml.schema(), vec![dml]).unwrap();
+    let (output, _) = run_sql_cli_with_options(
+        &["sql", "--command", "DELETE FROM example WHERE id = 42"],
+        None,
+        true,
+        Some(frames.into_iter().map(Ok).collect()),
+    )
+    .await;
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(output.stdout, b"DELETE 0 row(s), version 4\n");
+}
+
+#[tokio::test]
+async fn flight_sql_stream_errors_do_not_print_a_result() {
+    let batch = StubFlightService::batch();
+    let schema = batch.schema();
+    for batches in [vec![], vec![batch]] {
+        let mut frames: Vec<_> = batches_to_flight_data(&schema, batches)
+            .unwrap()
+            .into_iter()
+            .map(Ok)
+            .collect();
+        frames.push(Err(Status::internal("Flight result interrupted")));
+        let (output, _) = run_sql_cli_with_options(
+            &["sql", "--command", "SELECT 42", "--format", "json"],
+            None,
+            true,
+            Some(frames),
+        )
+        .await;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Flight result interrupted"));
+    }
+}
+
+#[tokio::test]
+async fn sql_command_and_file_run_with_http_unreachable() {
+    for (args, script) in [
+        (vec!["sql", "-c", "SELECT 42", "--format", "json"], None),
+        (
+            vec!["sql", "-f", "script.sql", "--format", "json"],
+            Some("SELECT 42;"),
+        ),
+    ] {
+        let (output, queries) = run_sql_cli_with_options(&args, script, false, None).await;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(queries, ["SELECT 42"]);
+        let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(rows, serde_json::json!([{"answer": ANSWER}]));
+    }
+}
+
+#[tokio::test]
+async fn describe_metacommand_forwards_the_profile_azure_account() {
+    let (output, queries) = run_sql_cli(&["sql", "-c", r"\d widgets"], None).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("widget_id"), "{stdout}");
+    assert!(queries.is_empty());
 }
 
 #[tokio::test]

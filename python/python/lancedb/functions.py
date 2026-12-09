@@ -42,6 +42,7 @@ from typing import (
     Optional,
     TYPE_CHECKING,
     Union,
+    cast,
     get_args,
     get_origin,
     get_type_hints,
@@ -60,6 +61,13 @@ from pydantic import (
     model_validator,
 )
 
+from ._function_dry_run import (
+    FunctionDryRunEnvironment,
+    FunctionDryRunError,
+    FunctionDryRunResult,
+    FunctionDryRunRowError,
+    _dry_run,
+)
 from .schema import blob as _blob_field
 from .schema import is_blob_v2_field as _is_blob_v2_field
 from ._blob_reader import BlobReader
@@ -73,6 +81,8 @@ _UInt32 = conint(strict=True, ge=0, le=2**32 - 1)
 _PositiveUInt32 = conint(strict=True, ge=1, le=2**32 - 1)
 _UInt64 = conint(strict=True, ge=0, le=2**64 - 1)
 _PositiveUInt64 = conint(strict=True, ge=1, le=2**64 - 1)
+_FunctionResultStability = Literal["per_call", "input_and_context"]
+_UNSET_RESULT_STABILITY = object()
 
 
 def _validate_gpu_wire_marker(value: Any) -> bool:
@@ -803,6 +813,9 @@ class FunctionVersion(_RemoteValue):
     version also requires matching the source and all other registration inputs,
     including signature, Secret bindings, models, and execution controls.
 
+    ``input_storage`` describes the Storage Integration and effective input
+    scope pinned at registration. Unbound versions have no input storage.
+
     ``gpu_class`` records the default GPU pool for this Function version.
     Column/MV creation and refresh can override it independently of the
     per-worker ``gpu_count`` in the requested runtime.
@@ -834,6 +847,7 @@ class FunctionVersion(_RemoteValue):
     runtime_digest: Optional[str] = None
     signature: FunctionSignature
     secret_bindings: tuple[SecretBinding, ...] = ()
+    input_storage: Optional[Mapping[str, Any]] = None
     created_at_millis: int
     metadata: Mapping[str, str]
     disabled: bool
@@ -1041,7 +1055,11 @@ class FunctionRegistrationRequest(_RemoteValue):
     total_gpu_count: Optional[_UInt32] = None
     row_timeout_seconds: Optional[float] = None
     retry_policy: Optional[FunctionRetryPolicy] = None
+    result_stability: Optional[_FunctionResultStability] = None
     secret_bindings: tuple[SecretBinding, ...] = ()
+    storage_integration: Optional[str] = None
+    storage_integration_scope: Optional[str] = None
+    storage_integration_kms_key_arn: Optional[str] = None
     models: tuple[HuggingFaceModel, ...] = ()
     refresh_lock: bool = False
 
@@ -1082,6 +1100,13 @@ class FunctionRegistrationRequest(_RemoteValue):
         """Encode the authored request for Function registration."""
         self._require_authored_runtime(self.runtime)
         return super().to_canonical_json()
+
+    def _with_input_storage(
+        self, options: Mapping[str, str]
+    ) -> FunctionRegistrationRequest:
+        if not options:
+            return self
+        return self._copy(update=options)
 
     def with_refresh_lock(self, refresh_lock: bool) -> FunctionRegistrationRequest:
         """Return this request with the registration-time refresh action set."""
@@ -3499,6 +3524,7 @@ class FunctionDefinition:
         max_concurrency: Optional[int] = None,
         row_timeout_seconds: Optional[float] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
+        result_stability: Optional[_FunctionResultStability] = None,
         gpu: Optional[bool] = None,
         gpu_class: Optional[str] = None,
         gpu_count: Optional[int] = None,
@@ -3672,6 +3698,7 @@ class FunctionDefinition:
             total_gpu_count=total_gpu_count,
             row_timeout_seconds=row_timeout_seconds,
             retry_policy=retry_policy,
+            result_stability=result_stability,
             models=models,
         )
         # A class's own __dict__ holds its methods; copying it would shadow
@@ -3749,6 +3776,52 @@ class FunctionDefinition:
         )
         return self._request._copy(update={"secret_bindings": resolved})
 
+    def dry_run(
+        self,
+        batch: pa.RecordBatch,
+        *,
+        init: Mapping[str, Any] | None = None,
+        error_policy: Literal["fail", "skip"] = "fail",
+    ) -> FunctionDryRunResult:
+        """Run one batch through the packaged CPU Function before registration.
+
+        The batch must match the declared Arrow input names, types and
+        nullability. ``init`` contains literal class initialization arguments.
+        The subprocess uses the current Python interpreter and its installed
+        dependencies. Pass source helpers with ``code=`` so the artifact can
+        import them inside the subprocess. The subprocess runs with your local
+        permissions. Use it with Function code you trust.
+
+        Use ``error_policy="skip"`` to collect row diagnostics and keep the other
+        results. With ``"fail"``, a terminal batch error can identify the failing
+        row. Initialization, batch and close failures are available separately
+        in the result. Offsets start at zero. With ``[1203, None, None]`` and
+        ``failed_rows == (2,)``, the second input returned NULL and the third
+        input failed.
+
+        With ``error_policy="skip"`` and the default retry behavior, a
+        vectorized Function can rerun on smaller batches when a returned value
+        fails validation. Valid rows whose results depend on batch size can
+        change during replay. For this returned-value validation case,
+        declaring ``retry_policy=FunctionRetryPolicy(max_attempts=1)`` keeps
+        the valid values from the first batch call.
+
+        Examples
+        --------
+        >>> import lancedb
+        >>> import pyarrow as pa
+        >>> @lancedb.function
+        ... def parse_count(text: str | None) -> int | None:
+        ...     return None if text is None else int(text) + 3
+        >>> batch = pa.record_batch({"text": ["1200", None, "bad"]})
+        >>> result = parse_count.dry_run(batch, error_policy="skip")
+        >>> result.values.to_pylist()
+        [1203, None, None]
+        >>> result.failed_rows
+        (2,)
+        """
+        return _dry_run(self.registration_request, batch, init, error_policy)
+
     def __call__(self, *args, **kwargs):
         from lancedb.expr import Expr
 
@@ -3781,6 +3854,7 @@ def function(
     max_concurrency: Optional[int] = None,
     row_timeout_seconds: Optional[float] = None,
     retry_policy: Optional[FunctionRetryPolicy] = None,
+    result_stability: _FunctionResultStability = ...,
     gpu: Optional[bool] = None,
     gpu_class: Optional[str] = None,
     gpu_count: Optional[int] = None,
@@ -3809,6 +3883,9 @@ def function(
     max_concurrency: Optional[int] = None,
     row_timeout_seconds: Optional[float] = None,
     retry_policy: Optional[FunctionRetryPolicy] = None,
+    result_stability: _FunctionResultStability = cast(
+        _FunctionResultStability, _UNSET_RESULT_STABILITY
+    ),
     gpu: Optional[bool] = None,
     gpu_class: Optional[str] = None,
     gpu_count: Optional[int] = None,
@@ -4037,6 +4114,11 @@ def function(
         and backoff. A refresh may override this default. Retrying a partial
         call must be safe; completed calls are not repeated. For batch Functions,
         skip after exhaustion applies to the whole failed call.
+    result_stability : {"per_call", "input_and_context"}, optional
+        Defaults to ``"per_call"``. Use ``"input_and_context"`` only when
+        repeated calls with the same inputs and execution context produce
+        the same results. Enterprise refresh recovery can recompute work
+        for Functions with this declaration and no side effects.
     gpu : bool, optional
         Enable GPU execution. Defaults to CPU execution.
     gpu_class : str, optional
@@ -4178,6 +4260,17 @@ def function(
     ``blob_mode="bytes"`` cannot fetch payloads inside lists.
     """
 
+    # Keep omitted declarations out of existing registration requests.
+    declared_stability = None
+    if result_stability is not _UNSET_RESULT_STABILITY:
+        if not isinstance(result_stability, str) or result_stability not in get_args(
+            _FunctionResultStability
+        ):
+            raise ValueError(
+                "result_stability must be 'per_call' or 'input_and_context'"
+            )
+        declared_stability = result_stability
+
     def decorate(target: Any) -> FunctionDefinition:
         return FunctionDefinition(
             target,
@@ -4191,6 +4284,7 @@ def function(
             max_concurrency=max_concurrency,
             row_timeout_seconds=row_timeout_seconds,
             retry_policy=retry_policy,
+            result_stability=declared_stability,
             gpu=gpu,
             gpu_class=gpu_class,
             gpu_count=gpu_count,
@@ -4219,6 +4313,10 @@ __all__ = [
     "FunctionArtifactContent",
     "FunctionArtifactRequest",
     "FunctionBinding",
+    "FunctionDryRunEnvironment",
+    "FunctionDryRunError",
+    "FunctionDryRunResult",
+    "FunctionDryRunRowError",
     "FunctionEnvironment",
     "FunctionOutput",
     "FunctionParameter",

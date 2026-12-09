@@ -771,6 +771,14 @@ with BlobReader(read_range, len(payload)) as reader:
 
 ::: lancedb.functions.FunctionDefinition
 
+::: lancedb.functions.FunctionDryRunResult
+
+::: lancedb.functions.FunctionDryRunRowError
+
+::: lancedb.functions.FunctionDryRunError
+
+::: lancedb.functions.FunctionDryRunEnvironment
+
 ::: lancedb.secrets.EnvVarSecret
 
 ::: lancedb.secrets.SecretInfo
@@ -1388,6 +1396,16 @@ generic HTTP/SQL exceptions with their transport status and current request ID.
 
 ## Integrations
 
+::: lancedb.integrations.TableRef
+
+### Weights & Biases
+
+Install the integration with `pip install "lancedb[wandb]"`.
+
+::: lancedb.integrations.wandb.log_input
+
+::: lancedb.integrations.wandb.open_input
+
 ## Pydantic
 
 ::: lancedb.pydantic.pydantic_to_schema
@@ -1426,6 +1444,16 @@ when using elastic training or checkpoints. Fill mode preserves split lengths
 and sample positions.
 
 ::: lancedb.streaming.StreamingDataLoader
+
+::: lancedb.streaming.BatchLatencyObservation
+
+::: lancedb.streaming.LatencyDistribution
+
+::: lancedb.streaming.StageLatencySummary
+
+::: lancedb.streaming.LatencySummary
+
+::: lancedb.streaming.summarize_latency_observations
 
 ::: lancedb.permutation.permutation_builder
 

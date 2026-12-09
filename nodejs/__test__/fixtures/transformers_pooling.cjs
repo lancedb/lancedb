@@ -51,6 +51,8 @@ async function main() {
       unk_token: "[UNK]",
       // biome-ignore lint/style/useNamingConvention: tokenizer configuration schema.
       pad_token: "[PAD]",
+      // biome-ignore lint/style/useNamingConvention: tokenizer configuration schema.
+      model_max_length: 2,
     },
   );
   transformers.AutoTokenizer.from_pretrained = async () => tokenizer;
@@ -81,6 +83,11 @@ async function main() {
   assert.deepEqual(individual, [1, 5]);
   assert.deepEqual(
     await embedding.computeSourceEmbeddings(["short", "long longer"]),
+    [individual, [4, 8]],
+  );
+  // Tokens past the tokenizer's maximum length must not reach the model.
+  assert.deepEqual(
+    await embedding.computeSourceEmbeddings(["short", "long longer short"]),
     [individual, [4, 8]],
   );
 

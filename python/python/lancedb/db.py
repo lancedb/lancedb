@@ -143,6 +143,20 @@ def _view_description(
     )
 
 
+def _function_input_storage_options(
+    integration: Optional[str], scope: Optional[str], kms_key_arn: Optional[str]
+) -> Dict[str, str]:
+    return {
+        name: value
+        for name, value in (
+            ("storage_integration", integration),
+            ("storage_integration_scope", scope),
+            ("storage_integration_kms_key_arn", kms_key_arn),
+        )
+        if value is not None
+    }
+
+
 def _normalize_function_version(version: Optional[Union[int, str]]) -> Optional[str]:
     if version is None:
         return None
@@ -1103,6 +1117,9 @@ class DBConnection(EnforceOverrides):
         definition: FunctionDefinition,
         *,
         secrets: Optional[Sequence[EnvVarSecret]] = None,
+        storage_integration: Optional[str] = None,
+        storage_integration_scope: Optional[str] = None,
+        storage_integration_kms_key_arn: Optional[str] = None,
         exist_ok: bool = False,
         namespace_path: Optional[List[str]] = None,
         refresh_lock: bool = False,
@@ -1126,6 +1143,15 @@ class DBConnection(EnforceOverrides):
             Function needs, each naming a Secret and the environment variable
             its value arrives in. The Function's source is unchanged by this;
             it reads the variable the way it already did.
+        storage_integration : str, optional
+            One AWS role Storage Integration supplying read-only Function input
+            objects through the AWS default credential chain.
+        storage_integration_scope : str, optional
+            A narrower S3 directory URI ending in `/` or an exact object URI.
+            Required for a catch-all integration. A concrete bucket or
+            directory is inherited when this argument is omitted.
+        storage_integration_kms_key_arn : str, optional
+            One AWS KMS key for reading SSE-KMS input objects.
         namespace_path : list of str, optional
             The namespace holding the Function. None or an empty list is the
             root namespace.
@@ -1159,6 +1185,11 @@ class DBConnection(EnforceOverrides):
         job = self.create_function_async(
             definition,
             secrets=secrets,
+            **_function_input_storage_options(
+                storage_integration,
+                storage_integration_scope,
+                storage_integration_kms_key_arn,
+            ),
             exist_ok=exist_ok,
             namespace_path=namespace_path,
             refresh_lock=refresh_lock,
@@ -1172,6 +1203,9 @@ class DBConnection(EnforceOverrides):
         definition: FunctionDefinition,
         *,
         secrets: Optional[Sequence[EnvVarSecret]] = None,
+        storage_integration: Optional[str] = None,
+        storage_integration_scope: Optional[str] = None,
+        storage_integration_kms_key_arn: Optional[str] = None,
         exist_ok: bool = False,
         namespace_path: Optional[List[str]] = None,
         refresh_lock: bool = False,
@@ -1189,7 +1223,9 @@ class DBConnection(EnforceOverrides):
         ``refresh_lock`` asks the server to resolve a fresh environment lock
         instead of reusing the published version's lock. Waiting on the job
         emits the server's resolved-environment warnings as Python warnings;
-        reading the same version later does not repeat them.
+        reading the same version later does not repeat them. The Storage
+        Integration arguments have the same meaning as in
+        [create_function][lancedb.db.DBConnection.create_function].
         """
         raise NotImplementedError(
             _append_doc_url(
@@ -2130,6 +2166,10 @@ class LanceDBConnection(DBConnection):
         return LOOP.run(self._conn.describe_namespace(namespace_path=namespace_path))
 
     @override
+    def namespace_exists(self, namespace_id: List[str]) -> bool:
+        return LOOP.run(self._conn.namespace_exists(namespace_id))
+
+    @override
     def table_exists(self, table_id: List[str]) -> bool:
         return LOOP.run(self._conn.table_exists(table_id))
 
@@ -2663,6 +2703,9 @@ class LanceDBConnection(DBConnection):
         definition: FunctionDefinition,
         *,
         secrets: Optional[Sequence[EnvVarSecret]] = None,
+        storage_integration: Optional[str] = None,
+        storage_integration_scope: Optional[str] = None,
+        storage_integration_kms_key_arn: Optional[str] = None,
         exist_ok: bool = False,
         namespace_path: Optional[List[str]] = None,
         refresh_lock: bool = False,
@@ -2671,6 +2714,11 @@ class LanceDBConnection(DBConnection):
             self._conn.create_function_async(
                 definition,
                 secrets=secrets,
+                **_function_input_storage_options(
+                    storage_integration,
+                    storage_integration_scope,
+                    storage_integration_kms_key_arn,
+                ),
                 exist_ok=exist_ok,
                 namespace_path=namespace_path,
                 refresh_lock=refresh_lock,
@@ -4136,6 +4184,9 @@ class AsyncConnection(object):
         definition: FunctionDefinition,
         *,
         secrets: Optional[Sequence[EnvVarSecret]] = None,
+        storage_integration: Optional[str] = None,
+        storage_integration_scope: Optional[str] = None,
+        storage_integration_kms_key_arn: Optional[str] = None,
         exist_ok: bool = False,
         namespace_path: Optional[List[str]] = None,
         refresh_lock: bool = False,
@@ -4147,7 +4198,9 @@ class AsyncConnection(object):
 
         The server-side job builds the OCI image, then registers the completed
         artifact. The returned job has type ``query`` and the SQL query UUID as
-        its ID. Waiting on it returns the immutable Function version.
+        its ID. Waiting on it returns the immutable Function version. See
+        [create_function][lancedb.db.DBConnection.create_function] for the
+        Storage Integration arguments.
         ``secrets`` is a sequence of
         [EnvVarSecret][lancedb.secrets.EnvVarSecret], each naming a Secret and
         the environment variable its value arrives in. ``namespace_path`` is
@@ -4158,7 +4211,16 @@ class AsyncConnection(object):
         """
         if not isinstance(definition, FunctionDefinition):
             raise TypeError("create_function_async requires a @function definition")
-        request = definition.bind_secrets(secrets).with_refresh_lock(refresh_lock)
+        storage = _function_input_storage_options(
+            storage_integration,
+            storage_integration_scope,
+            storage_integration_kms_key_arn,
+        )
+        request = (
+            definition.bind_secrets(secrets)
+            .with_refresh_lock(refresh_lock)
+            ._with_input_storage(storage)
+        )
         inner = await self._inner.create_function_async(
             request.to_canonical_json(), namespace_path, exist_ok=exist_ok
         )

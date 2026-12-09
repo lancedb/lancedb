@@ -11,9 +11,9 @@ use crate::sync_stream::SyncRecordBatchStream;
 use crate::util::parse_distance_type;
 use crate::{arrow::RecordBatchStream, util::PyLanceDB};
 use crate::{error::PythonErrorExt, index::class_name};
-use arrow::array::Array;
-use arrow::array::ArrayData;
-use arrow::array::make_array;
+use arrow::array::{Array, ArrayData, ArrayRef, AsArray, make_array};
+use arrow::compute::{CastOptions, cast_with_options};
+use arrow::datatypes::DataType;
 use arrow::pyarrow::FromPyArrow;
 use arrow::pyarrow::IntoPyArrow;
 use arrow::pyarrow::ToPyArrow;
@@ -433,6 +433,7 @@ impl From<AnyQuery> for PyQueryRequest {
     fn from(query: AnyQuery) -> Self {
         match query {
             AnyQuery::Query(query_request) => Self {
+                fast_search: query_request.fast_search_override(),
                 limit: query_request.limit,
                 offset: query_request.offset,
                 take_offsets: query_request.take_offsets,
@@ -449,7 +450,6 @@ impl From<AnyQuery> for PyQueryRequest {
                     .and_then(|fts| fts.wand_factor),
                 select_source_columns: PySelect::source_columns(&query_request.select),
                 select: PySelect(query_request.select),
-                fast_search: Some(query_request.fast_search),
                 with_row_id: Some(query_request.with_row_id),
                 use_rte: query_request.use_rte,
                 column: None,
@@ -474,6 +474,7 @@ impl From<AnyQuery> for PyQueryRequest {
                 ordered_results: query_request.ordered_results,
             },
             AnyQuery::VectorQuery(vector_query) => Self {
+                fast_search: vector_query.base.fast_search_override(),
                 limit: vector_query.base.limit,
                 offset: vector_query.base.offset,
                 take_offsets: vector_query.base.take_offsets,
@@ -492,7 +493,6 @@ impl From<AnyQuery> for PyQueryRequest {
                     .and_then(|fts| fts.wand_factor),
                 select_source_columns: PySelect::source_columns(&vector_query.base.select),
                 select: PySelect(vector_query.base.select),
-                fast_search: Some(vector_query.base.fast_search),
                 with_row_id: Some(vector_query.base.with_row_id),
                 use_rte: vector_query.base.use_rte,
                 column: vector_query.column,
@@ -595,6 +595,87 @@ impl<'py> IntoPyObject<'py> for PyQueryFilter {
     }
 }
 
+fn ensure_non_null_query_vector(array: &dyn Array) -> PyResult<()> {
+    if array.null_count() > 0 {
+        return Err(PyValueError::new_err(
+            "Invalid input, Query vectors must be non-null",
+        ));
+    }
+    Ok(())
+}
+
+fn prepare_query_vector(array: ArrayRef) -> PyResult<ArrayRef> {
+    ensure_non_null_query_vector(array.as_ref())?;
+    if array.data_type() == &DataType::Float32 {
+        return Ok(array);
+    }
+    let options = CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    let casted = cast_with_options(array.as_ref(), &DataType::Float32, &options).map_err(|e| {
+        PyValueError::new_err(format!(
+            "Invalid input, failed to create query vector, the input data type was {:?} \
+                 but the expected data type was Float32.  Attempt to cast yielded: {}",
+            array.data_type(),
+            e
+        ))
+    })?;
+    ensure_non_null_query_vector(casted.as_ref())?;
+    Ok(casted)
+}
+
+fn import_query_vectors(vector: Bound<'_, PyAny>) -> PyResult<Vec<ArrayRef>> {
+    let data: ArrayData = ArrayData::from_pyarrow_bound(&vector)?;
+    let array = make_array(data);
+    if let Some(fsl) = array.as_fixed_size_list_opt() {
+        let len = fsl.len();
+        let dim = usize::try_from(fsl.value_length()).unwrap_or(0);
+        if len == 0 || dim == 0 {
+            return Err(PyValueError::new_err("Query vector must not be empty"));
+        }
+        if fsl.null_count() > 0 {
+            return Err(PyValueError::new_err(
+                "Invalid input, Query vectors must be non-null",
+            ));
+        }
+        // Verified in arrow-array 59.3.2 (`FixedSizeListArray::from(ArrayData)`):
+        // `fsl.values()` is already sliced to `[offset * dim .. (offset + len) * dim]`.
+        let total = len
+            .checked_mul(dim)
+            .ok_or_else(|| PyValueError::new_err("Query vector size overflow"))?;
+        let prepared = prepare_query_vector(fsl.values().slice(0, total))?;
+        return Ok((0..len).map(|i| prepared.slice(i * dim, dim)).collect());
+    }
+    Ok(vec![array])
+}
+
+fn import_query_vector_list(vectors: Vec<Bound<'_, PyAny>>) -> PyResult<Vec<ArrayRef>> {
+    if vectors.is_empty() {
+        return Err(PyValueError::new_err("Query vector must not be empty"));
+    }
+    vectors
+        .into_iter()
+        .map(|v| ArrayData::from_pyarrow_bound(&v).map(make_array))
+        .collect()
+}
+
+fn build_vector_query(base: LanceDbQuery, vectors: Vec<ArrayRef>) -> PyResult<VectorQuery> {
+    let mut iter = vectors.into_iter();
+    let first = iter
+        .next()
+        .ok_or_else(|| PyValueError::new_err("Query vector must not be empty"))?;
+    let mut inner = base
+        .nearest_to(prepare_query_vector(first)?)
+        .infer_error()?;
+    for vec in iter {
+        inner = inner
+            .add_query_vector(prepare_query_vector(vec)?)
+            .infer_error()?;
+    }
+    Ok(VectorQuery { inner })
+}
+
 #[pyclass]
 pub struct Query {
     inner: LanceDbQuery,
@@ -638,8 +719,11 @@ impl Query {
         self.inner = self.inner.clone().offset(offset as usize);
     }
 
-    pub fn fast_search(&mut self) {
-        self.inner = self.inner.clone().fast_search();
+    #[pyo3(signature = (enabled=None))]
+    pub fn fast_search(&mut self, enabled: Option<bool>) {
+        self.inner
+            .mut_query()
+            .set_fast_search(enabled.unwrap_or(true));
     }
 
     pub fn use_rte(&mut self, enable: bool) {
@@ -659,10 +743,13 @@ impl Query {
     }
 
     pub fn nearest_to(&mut self, vector: Bound<'_, PyAny>) -> PyResult<VectorQuery> {
-        let data: ArrayData = ArrayData::from_pyarrow_bound(&vector)?;
-        let array = make_array(data);
-        let inner = self.inner.clone().nearest_to(array).infer_error()?;
-        Ok(VectorQuery { inner })
+        let vectors = import_query_vectors(vector)?;
+        build_vector_query(self.inner.clone(), vectors)
+    }
+
+    pub fn nearest_to_many(&mut self, vectors: Vec<Bound<'_, PyAny>>) -> PyResult<VectorQuery> {
+        let arrays = import_query_vector_list(vectors)?;
+        build_vector_query(self.inner.clone(), arrays)
     }
 
     pub fn nearest_to_text(&mut self, query: Bound<'_, PyDict>) -> PyResult<FTSQuery> {
@@ -858,6 +945,10 @@ impl Query {
     pub fn to_query_request(&self) -> PyQueryRequest {
         PyQueryRequest::from(AnyQuery::Query(self.inner.clone().into_request()))
     }
+
+    pub fn _projection(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        query_request_projection(py, &self.inner.current_request().select)
+    }
 }
 
 #[pyclass]
@@ -974,6 +1065,10 @@ impl TakeQuery {
     pub fn to_query_request(&self) -> PyQueryRequest {
         PyQueryRequest::from(AnyQuery::Query(self.inner.clone().into_request()))
     }
+
+    pub fn _projection(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        query_request_projection(py, &self.inner.current_request().select)
+    }
 }
 
 #[pyclass(from_py_object)]
@@ -1039,8 +1134,11 @@ impl FTSQuery {
         Ok(())
     }
 
-    pub fn fast_search(&mut self) {
-        self.inner = self.inner.clone().fast_search();
+    #[pyo3(signature = (enabled=None))]
+    pub fn fast_search(&mut self, enabled: Option<bool>) {
+        self.inner
+            .mut_query()
+            .set_fast_search(enabled.unwrap_or(true));
     }
 
     pub fn use_rte(&mut self, enable: bool) {
@@ -1161,7 +1259,17 @@ impl FTSQuery {
     }
 
     pub fn nearest_to(&mut self, vector: Bound<'_, PyAny>) -> PyResult<HybridQuery> {
-        let vector_query = Query::new(self.inner.clone()).nearest_to(vector)?;
+        let vectors = import_query_vectors(vector)?;
+        let vector_query = build_vector_query(self.inner.clone(), vectors)?;
+        Ok(HybridQuery {
+            inner_fts: self.clone(),
+            inner_vec: vector_query,
+        })
+    }
+
+    pub fn nearest_to_many(&mut self, vectors: Vec<Bound<'_, PyAny>>) -> PyResult<HybridQuery> {
+        let arrays = import_query_vector_list(vectors)?;
+        let vector_query = build_vector_query(self.inner.clone(), arrays)?;
         Ok(HybridQuery {
             inner_fts: self.clone(),
             inner_vec: vector_query,
@@ -1217,6 +1325,18 @@ impl FTSQuery {
         req.full_text_search = Some(self.fts_query.clone());
         PyQueryRequest::from(AnyQuery::Query(req))
     }
+
+    pub fn _projection(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        query_request_projection(py, &self.inner.current_request().select)
+    }
+
+    pub fn _reranker_query_text(&self) -> String {
+        fts_query_reranker_text(&self.fts_query.query)
+    }
+
+    pub fn _has_sql_subquery_filter(&self) -> PyResult<bool> {
+        query_request_has_sql_subquery_filter(self.inner.current_request().filter.as_ref())
+    }
 }
 
 #[pyclass(from_py_object)]
@@ -1241,7 +1361,7 @@ impl VectorQuery {
 
     pub fn add_query_vector(&mut self, vector: Bound<'_, PyAny>) -> PyResult<()> {
         let data: ArrayData = ArrayData::from_pyarrow_bound(&vector)?;
-        let array = make_array(data);
+        let array = prepare_query_vector(make_array(data))?;
         self.inner = self.inner.clone().add_query_vector(array).infer_error()?;
         Ok(())
     }
@@ -1275,8 +1395,11 @@ impl VectorQuery {
         Ok(())
     }
 
-    pub fn fast_search(&mut self) {
-        self.inner = self.inner.clone().fast_search();
+    #[pyo3(signature = (enabled=None))]
+    pub fn fast_search(&mut self, enabled: Option<bool>) {
+        self.inner
+            .mut_query()
+            .set_fast_search(enabled.unwrap_or(true));
     }
 
     pub fn use_rte(&mut self, enable: bool) {
@@ -1454,6 +1577,19 @@ impl VectorQuery {
     pub fn to_query_request(&self) -> PyQueryRequest {
         PyQueryRequest::from(AnyQuery::VectorQuery(self.inner.clone().into_request()))
     }
+
+    pub fn _projection(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        query_request_projection(py, &self.inner.current_request().base.select)
+    }
+
+    pub fn _multivector_meta(&self) -> Option<(Option<String>, usize)> {
+        let req = self.inner.current_request();
+        if req.query_vector.len() > 1 {
+            Some((req.column.clone(), req.query_vector[0].len()))
+        } else {
+            None
+        }
+    }
 }
 
 #[pyclass]
@@ -1505,9 +1641,10 @@ impl HybridQuery {
         Ok(())
     }
 
-    pub fn fast_search(&mut self) {
-        self.inner_vec.fast_search();
-        self.inner_fts.fast_search();
+    #[pyo3(signature = (enabled=None))]
+    pub fn fast_search(&mut self, enabled: Option<bool>) {
+        self.inner_vec.fast_search(enabled);
+        self.inner_fts.fast_search(enabled);
     }
 
     pub fn with_row_id(&mut self) {
@@ -1622,9 +1759,29 @@ impl HybridQuery {
         req.ef = vec_req.ef;
         req.approx_mode = vec_req.approx_mode;
         req.refine_factor = vec_req.refine_factor;
+        req.bypass_vector_index = vec_req.bypass_vector_index.filter(|&bypass| bypass);
         req.lower_bound = vec_req.lower_bound;
         req.upper_bound = vec_req.upper_bound;
         req
+    }
+
+    pub fn _projection(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        query_request_projection(py, &self.inner_fts.inner.current_request().select)
+    }
+
+    pub fn _select(&self) -> PySelect {
+        PySelect(self.inner_fts.inner.current_request().select.clone())
+    }
+
+    pub fn _limit_offset(&self) -> (Option<usize>, usize) {
+        hybrid_limit_offset(
+            self.inner_fts.inner.current_request(),
+            &self.inner_vec.inner.current_request().base,
+        )
+    }
+
+    pub fn _use_rte(&self) -> Option<bool> {
+        self.inner_fts.inner.current_request().use_rte
     }
 }
 
@@ -1657,6 +1814,77 @@ pub fn fts_query_to_json(query_obj: &Bound<'_, PyAny>) -> PyResult<String> {
     })
 }
 
+fn query_request_projection(py: Python<'_>, select: &Select) -> PyResult<Py<PyAny>> {
+    match select {
+        Select::All => Ok(py.None()),
+        Select::Columns(columns) => Ok(columns.into_pyobject(py)?.into_any().unbind()),
+        Select::Dynamic(columns) => Ok(columns.into_pyobject(py)?.into_any().unbind()),
+        Select::Expr(pairs) => {
+            if let Some(source_cols) = PySelect::source_columns(select)
+                && !source_cols.is_empty()
+            {
+                return Ok(source_cols.into_pyobject(py)?.into_any().unbind());
+            }
+            let sql_pairs: PyResult<Vec<(&str, String)>> = pairs
+                .iter()
+                .map(|(name, expr)| {
+                    lancedb::expr::expr_to_sql_string(expr)
+                        .map(|sql| (name.as_str(), sql))
+                        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+                })
+                .collect();
+            Ok(sql_pairs?.into_pyobject(py)?.into_any().unbind())
+        }
+    }
+}
+
+fn query_request_has_sql_subquery_filter(filter: Option<&QueryFilter>) -> PyResult<bool> {
+    match filter {
+        Some(QueryFilter::Sql(sql)) => Ok(lancedb::table::query::uses_sql_subquery_filter(sql)),
+        Some(QueryFilter::Datafusion(expr)) => {
+            let sql = lancedb::expr::expr_to_sql_string(expr)
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            Ok(lancedb::table::query::uses_sql_subquery_filter(&sql))
+        }
+        Some(QueryFilter::Substrait(_)) | None => Ok(false),
+    }
+}
+
+fn fts_query_reranker_text(query: &FtsQuery) -> String {
+    match query {
+        FtsQuery::Match(q) => q.terms.clone(),
+        FtsQuery::Phrase(q) => format!("\"{}\"", q.terms),
+        FtsQuery::Boost(q) => fts_query_reranker_text(&q.positive),
+        FtsQuery::MultiMatch(q) => q
+            .match_queries
+            .first()
+            .map(|m| m.terms.clone())
+            .unwrap_or_default(),
+        FtsQuery::CombinedFields(q) => q.terms().to_string(),
+        FtsQuery::Boolean(q) => q
+            .must
+            .iter()
+            .chain(q.should.iter())
+            .map(fts_query_reranker_text)
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
+}
+
+fn hybrid_limit_offset(
+    fts_req: &lancedb::query::QueryRequest,
+    vec_req: &lancedb::query::QueryRequest,
+) -> (Option<usize>, usize) {
+    let limit = fts_req.limit.or(vec_req.limit);
+    let offset = fts_req
+        .offset
+        .filter(|&o| o != 0)
+        .or(vec_req.offset)
+        .unwrap_or(0);
+    (limit, offset)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1671,5 +1899,122 @@ mod tests {
 
         assert_eq!(original_fts_query.wand_factor, Some(0.8));
         assert_eq!(count_fts_query.wand_factor, None);
+    }
+
+    #[test]
+    fn test_hybrid_limit_offset_precedence() {
+        let mut fts = lancedb::query::QueryRequest::default();
+        let mut vec = lancedb::query::QueryRequest::default();
+        assert_eq!(hybrid_limit_offset(&fts, &vec), (None, 0));
+
+        fts.limit = Some(0);
+        vec.limit = Some(10);
+        assert_eq!(hybrid_limit_offset(&fts, &vec), (Some(0), 0));
+
+        fts.limit = None;
+        vec.limit = Some(0);
+        assert_eq!(hybrid_limit_offset(&fts, &vec), (Some(0), 0));
+
+        fts.offset = Some(0);
+        vec.offset = Some(5);
+        assert_eq!(hybrid_limit_offset(&fts, &vec), (Some(0), 5));
+
+        fts.offset = Some(3);
+        vec.offset = Some(5);
+        assert_eq!(hybrid_limit_offset(&fts, &vec), (Some(0), 3));
+    }
+
+    #[test]
+    fn test_query_request_has_sql_subquery_filter_variants() {
+        assert!(!query_request_has_sql_subquery_filter(None).unwrap());
+
+        let plain_sql = QueryFilter::Sql("id > 1".to_string());
+        assert!(!query_request_has_sql_subquery_filter(Some(&plain_sql)).unwrap());
+
+        let subquery_sql = QueryFilter::Sql("id IN (SELECT id FROM t)".to_string());
+        assert!(query_request_has_sql_subquery_filter(Some(&subquery_sql)).unwrap());
+
+        let df_filter = QueryFilter::Datafusion(lancedb::expr::col("id").gt(lancedb::expr::lit(1)));
+        assert!(!query_request_has_sql_subquery_filter(Some(&df_filter)).unwrap());
+
+        let substrait_filter = QueryFilter::Substrait(Arc::from([1u8, 2, 3]));
+        assert!(!query_request_has_sql_subquery_filter(Some(&substrait_filter)).unwrap());
+    }
+
+    #[test]
+    fn test_fts_query_reranker_text_variants() {
+        assert_eq!(
+            fts_query_reranker_text(&FtsQuery::Match(MatchQuery::new("hello world".to_string()))),
+            "hello world"
+        );
+        assert_eq!(
+            fts_query_reranker_text(&FtsQuery::Phrase(PhraseQuery::new(
+                "exact phrase".to_string()
+            ))),
+            "\"exact phrase\""
+        );
+
+        let boost = FtsQuery::Boost(BoostQuery::new(
+            MatchQuery::new("positive terms".to_string()).into(),
+            MatchQuery::new("negative terms".to_string()).into(),
+            Some(0.5),
+        ));
+        assert_eq!(fts_query_reranker_text(&boost), "positive terms");
+
+        let multi_match =
+            MultiMatchQuery::try_new("multi terms".to_string(), vec!["text".into()]).unwrap();
+        assert_eq!(
+            fts_query_reranker_text(&FtsQuery::MultiMatch(multi_match)),
+            "multi terms"
+        );
+
+        let mut empty_mm = MultiMatchQuery::try_new("hello".into(), vec!["text".into()]).unwrap();
+        empty_mm.match_queries.clear();
+        assert_eq!(fts_query_reranker_text(&FtsQuery::MultiMatch(empty_mm)), "");
+
+        let combined = CombinedFieldsQuery::try_new(
+            "combined terms".to_string(),
+            vec!["title".into(), "body".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            fts_query_reranker_text(&FtsQuery::CombinedFields(combined)),
+            "combined terms"
+        );
+
+        let nested_boolean = FtsQuery::Boolean(BooleanQuery::new(vec![
+            (
+                Occur::Should,
+                PhraseQuery::new("should phrase".to_string()).into(),
+            ),
+            (Occur::Must, MatchQuery::new("must one".to_string()).into()),
+            (
+                Occur::MustNot,
+                MatchQuery::new("excluded".to_string()).into(),
+            ),
+            (Occur::Must, MatchQuery::new(String::new()).into()),
+            (
+                Occur::Should,
+                BooleanQuery::new(vec![
+                    (
+                        Occur::Must,
+                        MatchQuery::new("nested must".to_string()).into(),
+                    ),
+                    (
+                        Occur::Should,
+                        MatchQuery::new("nested should".to_string()).into(),
+                    ),
+                    (
+                        Occur::MustNot,
+                        MatchQuery::new("nested excluded".to_string()).into(),
+                    ),
+                ])
+                .into(),
+            ),
+        ]));
+        assert_eq!(
+            fts_query_reranker_text(&nested_boolean),
+            "must one \"should phrase\" nested must nested should"
+        );
     }
 }
