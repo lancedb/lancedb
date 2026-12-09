@@ -88,6 +88,50 @@ async def test_async_hybrid_query_with_row_ids(table: AsyncTable):
     assert result["_rowid"].to_pylist() == [3, 0]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "build_query",
+    [
+        pytest.param(
+            lambda table, vector, text: (
+                table.query().with_row_id().nearest_to(vector).nearest_to_text(text)
+            ),
+            id="row-id-before-vector",
+        ),
+        pytest.param(
+            lambda table, vector, text: (
+                table.vector_search(vector).with_row_id().nearest_to_text(text)
+            ),
+            id="row-id-after-vector-search",
+        ),
+        pytest.param(
+            lambda table, vector, text: (
+                table.query().nearest_to_text(text).with_row_id().nearest_to(vector)
+            ),
+            id="row-id-after-text-search",
+        ),
+    ],
+)
+async def test_async_hybrid_query_preserves_row_id_request(
+    table: AsyncTable, build_query
+):
+    vector = [0.0, 0.4]
+    text = "dog"
+    expected = await (
+        table.query()
+        .nearest_to(vector)
+        .nearest_to_text(text)
+        .limit(2)
+        .with_row_id()
+        .to_arrow()
+    )
+    result = await build_query(table, vector, text).limit(2).to_arrow()
+
+    assert "_rowid" in result.column_names
+    assert result["_rowid"].equals(expected["_rowid"])
+    assert result["text"].equals(expected["text"])
+
+
 def test_hybrid_rerank_return_score_all_omits_unrequested_rowid(sync_table: Table):
     reranker = RRFReranker(return_score="all")
 

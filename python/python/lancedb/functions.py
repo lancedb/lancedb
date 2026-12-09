@@ -61,6 +61,13 @@ from pydantic import (
     model_validator,
 )
 
+from ._function_dry_run import (
+    FunctionDryRunEnvironment,
+    FunctionDryRunError,
+    FunctionDryRunResult,
+    FunctionDryRunRowError,
+    _dry_run,
+)
 from .schema import blob as _blob_field
 from .schema import is_blob_v2_field as _is_blob_v2_field
 from ._blob_reader import BlobReader
@@ -3769,6 +3776,52 @@ class FunctionDefinition:
         )
         return self._request._copy(update={"secret_bindings": resolved})
 
+    def dry_run(
+        self,
+        batch: pa.RecordBatch,
+        *,
+        init: Mapping[str, Any] | None = None,
+        error_policy: Literal["fail", "skip"] = "fail",
+    ) -> FunctionDryRunResult:
+        """Run one batch through the packaged CPU Function before registration.
+
+        The batch must match the declared Arrow input names, types and
+        nullability. ``init`` contains literal class initialization arguments.
+        The subprocess uses the current Python interpreter and its installed
+        dependencies. Pass source helpers with ``code=`` so the artifact can
+        import them inside the subprocess. The subprocess runs with your local
+        permissions. Use it with Function code you trust.
+
+        Use ``error_policy="skip"`` to collect row diagnostics and keep the other
+        results. With ``"fail"``, a terminal batch error can identify the failing
+        row. Initialization, batch and close failures are available separately
+        in the result. Offsets start at zero. With ``[1203, None, None]`` and
+        ``failed_rows == (2,)``, the second input returned NULL and the third
+        input failed.
+
+        With ``error_policy="skip"`` and the default retry behavior, a
+        vectorized Function can rerun on smaller batches when a returned value
+        fails validation. Valid rows whose results depend on batch size can
+        change during replay. For this returned-value validation case,
+        declaring ``retry_policy=FunctionRetryPolicy(max_attempts=1)`` keeps
+        the valid values from the first batch call.
+
+        Examples
+        --------
+        >>> import lancedb
+        >>> import pyarrow as pa
+        >>> @lancedb.function
+        ... def parse_count(text: str | None) -> int | None:
+        ...     return None if text is None else int(text) + 3
+        >>> batch = pa.record_batch({"text": ["1200", None, "bad"]})
+        >>> result = parse_count.dry_run(batch, error_policy="skip")
+        >>> result.values.to_pylist()
+        [1203, None, None]
+        >>> result.failed_rows
+        (2,)
+        """
+        return _dry_run(self.registration_request, batch, init, error_policy)
+
     def __call__(self, *args, **kwargs):
         from lancedb.expr import Expr
 
@@ -4260,6 +4313,10 @@ __all__ = [
     "FunctionArtifactContent",
     "FunctionArtifactRequest",
     "FunctionBinding",
+    "FunctionDryRunEnvironment",
+    "FunctionDryRunError",
+    "FunctionDryRunResult",
+    "FunctionDryRunRowError",
     "FunctionEnvironment",
     "FunctionOutput",
     "FunctionParameter",
