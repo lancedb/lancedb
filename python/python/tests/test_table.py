@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, localcontext
 from time import sleep
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Any, List
 from unittest.mock import MagicMock, patch
 
@@ -889,6 +889,35 @@ def test_add(mem_db: DBConnection):
     _add(table, schema)
 
 
+def test_add_recordbatch_list(mem_db: DBConnection):
+    table = mem_db.create_table("test", [{"id": 0}])
+    batch1 = pa.record_batch({"id": [1]})
+    batch2 = pa.record_batch({"id": [2, 3]})
+
+    table.add([batch1, batch2])
+
+    assert table.to_arrow() == pa.table({"id": [0, 1, 2, 3]})
+
+
+def test_add_arrow_table_batches(mem_db: DBConnection):
+    data = pa.table({"id": [1, 2]})
+    table = mem_db.create_table("test", schema=data.schema)
+
+    table.add(data.to_batches())
+
+    assert table.to_arrow() == data
+
+
+def test_add_zero_row_recordbatch_list(mem_db: DBConnection):
+    data = pa.table({"id": [1]})
+    table = mem_db.create_table("test", data)
+    batch = data.to_batches()[0].slice(0, 0)
+
+    table.add([batch])
+
+    assert table.to_arrow() == data
+
+
 @pytest.mark.parametrize("list_type", [pa.list_, pa.large_list])
 def test_add_preserves_sliced_vector_alignment(mem_db: DBConnection, list_type):
     vector_type = pa.list_(pa.float32(), 2)
@@ -1295,6 +1324,17 @@ async def test_add_async(mem_db_async: AsyncConnection):
     )
     assert add_res.version == 2
     assert await table.count_rows() == 3
+
+
+@pytest.mark.asyncio
+async def test_add_recordbatch_list_async(mem_db_async: AsyncConnection):
+    table = await mem_db_async.create_table("test", [{"id": 0}])
+    batch1 = pa.record_batch({"id": [1]})
+    batch2 = pa.record_batch({"id": [2, 3]})
+
+    await table.add([batch1, batch2])
+
+    assert await table.to_arrow() == pa.table({"id": [0, 1, 2, 3]})
 
 
 def test_add_overwrite_infers_vector_schema(mem_db: DBConnection):
@@ -2931,6 +2971,7 @@ def test_create_index_method(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     # Test with target_partition_size
@@ -2957,6 +2998,7 @@ def test_create_index_method(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     # target_partition_size has a default value,
@@ -2982,6 +3024,7 @@ def test_create_index_method(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     table.create_index(
@@ -2999,6 +3042,7 @@ def test_create_index_method(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     table.create_index(
@@ -3020,6 +3064,7 @@ def test_create_index_method(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     table.create_index(
@@ -3041,6 +3086,7 @@ def test_create_index_method(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
 
@@ -3149,6 +3195,28 @@ def test_create_index_cuda_failure_suggests_cpu(
     to_lance.return_value.create_index.assert_not_called()
 
 
+def test_accelerated_index_progress_callback(mem_db: DBConnection, monkeypatch):
+    table = mem_db.create_table("test", [{"vector": [1.0, 2.0]}])
+    dataset = MagicMock()
+    monkeypatch.setattr(table, "to_lance", lambda: dataset)
+    monkeypatch.setattr(table_module, "_validate_index_accelerator", lambda _: None)
+    events = []
+
+    table.create_index(
+        "vector", config=IvfPq(accelerator="cuda"), progress=events.append
+    )
+    payload = {
+        "event": "progress",
+        "stage": "shuffle",
+        "completed": 8,
+        "total": 10,
+        "unit": "rows",
+    }
+    callback = dataset.create_index.call_args.kwargs["progress_callback"]
+    callback(SimpleNamespace(**payload))
+    assert events == [payload]
+
+
 @patch("lancedb.table.AsyncTable.create_index")
 def test_create_index_name_and_train_parameters(
     mock_create_index, mem_db: DBConnection
@@ -3173,6 +3241,7 @@ def test_create_index_name_and_train_parameters(
         name="my_custom_index",
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     # Test with train=False
@@ -3185,6 +3254,7 @@ def test_create_index_name_and_train_parameters(
         name=None,
         train=False,
         exist_ok=False,
+        progress=None,
     )
 
     # Test with both name and train
@@ -3197,6 +3267,7 @@ def test_create_index_name_and_train_parameters(
         name="my_index_name",
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
 
@@ -3251,6 +3322,7 @@ def test_create_index_column_first_with_legacy_params(
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
 
@@ -3300,6 +3372,7 @@ def test_create_index_new_api(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     # Scalar index via new API
@@ -3312,6 +3385,7 @@ def test_create_index_new_api(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     # FTS index via new API
@@ -3324,6 +3398,7 @@ def test_create_index_new_api(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
 

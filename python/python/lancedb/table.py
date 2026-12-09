@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import deprecation
 import warnings
 from abc import ABC, abstractmethod
@@ -137,6 +138,7 @@ from .util import (
 )
 from .index import lang_mapping
 from .schema import (
+    BasePath,
     _field_extension_name,
     _is_json_field,
     _restore_blob_extensions,
@@ -223,7 +225,31 @@ def _validate_index_accelerator(accelerator: Any) -> None:
         raise RuntimeError(_CUDA_UNAVAILABLE_MESSAGE) from err
 
 
-def _create_accelerated_index(dataset, *, exist_ok=False, name=None, **options):
+def _create_accelerated_index(
+    dataset, *, exist_ok=False, name=None, progress=None, **options
+):
+    if progress is not None:
+        if not callable(progress):
+            raise TypeError("progress must be a callable")
+
+        def report(event):
+            try:
+                progress(
+                    {
+                        "event": event.event,
+                        "stage": event.stage,
+                        "completed": event.completed,
+                        "total": event.total,
+                        "unit": event.unit or None,
+                    }
+                )
+            except Exception:
+                logging.getLogger(__name__).warning(
+                    "Index progress callback failed", exc_info=True
+                )
+
+        options["progress_callback"] = report
+
     if exist_ok:
         parts = _parse_field_path(options["column"])
         default_name = ".".join(parts)
@@ -2167,6 +2193,13 @@ class Table(ABC):
     def to_pandas(self, blob_mode: BlobMode = "lazy", **kwargs) -> "pandas.DataFrame":
         """Return the table as a pandas DataFrame.
 
+        This method raises ``NotImplementedError`` on LanceDB Enterprise tables.
+        Use ``table.search().limit(100).to_pandas()`` to read at most 100 rows,
+        or ``table.head(5).to_pandas()`` for a preview.
+        Query ``to_pandas()`` collects the entire result in memory.
+        For larger results, iterate over ``table.search().to_batches()``
+        and convert each batch with ``batch.to_pandas()``.
+
         Parameters
         ----------
         blob_mode: str, default "lazy"
@@ -2184,6 +2217,12 @@ class Table(ABC):
     @abstractmethod
     def to_arrow(self, *, blob_mode: BlobMode = "lazy") -> pa.Table:
         """Return the table as a pyarrow Table.
+
+        This method raises ``NotImplementedError`` on LanceDB Enterprise tables.
+        Use ``table.search().limit(100).to_arrow()`` to read at most 100 rows,
+        or ``table.head(5)`` for a preview.
+        Query ``to_arrow()`` collects the entire result in memory.
+        For larger results, iterate over ``table.search().to_batches()``.
 
         Parameters
         ----------
@@ -2451,6 +2490,7 @@ class Table(ABC):
         name: Optional[str] = ...,
         exist_ok: bool = ...,
         train: bool = ...,
+        progress: Optional[Callable[[dict[str, Any]], None]] = ...,
     ) -> None: ...
 
     # Legacy API overload (deprecated)
@@ -2478,6 +2518,7 @@ class Table(ABC):
         exist_ok: bool = ...,
         train: bool = ...,
         target_partition_size: Optional[int] = ...,
+        progress: Optional[Callable[[dict[str, Any]], None]] = ...,
     ) -> None: ...
 
     def create_index(
@@ -2510,6 +2551,7 @@ class Table(ABC):
         exist_ok: bool = False,
         train: bool = True,
         target_partition_size: Optional[int] = None,
+        progress: Optional[Callable[[dict[str, Any]], None]] = None,
     ):
         """Create an index on a column.
 
@@ -2542,6 +2584,14 @@ class Table(ABC):
             Custom name for the index.
         train : bool, default True
             Whether to train the index with existing data.
+        progress : callable, optional
+            A synchronous callback for LanceDB Embedded index builds. Each event
+            is a dict with ``event`` ("start", "progress", or "complete"), ``stage``,
+            ``completed``, ``total``, and ``unit``. Unavailable counts and units
+            are ``None``. Updates and completion keep the stage's known total
+            and unit. Completion includes its most recently reported count.
+            The callback runs on the indexing worker. Exceptions from the
+            callback are logged, and the build continues.
 
         Notes
         -----
@@ -2573,6 +2623,9 @@ class Table(ABC):
         ... )
         >>> table.create_index("category", config=BTree())  # doctest: +SKIP
         >>> table.create_index("content", config=FTS())  # doctest: +SKIP
+        >>> table.create_index(  # doctest: +SKIP
+        ...     "vector", config=IvfFlat(), progress=print
+        ... )
 
         Legacy API (deprecated):
 
@@ -3572,6 +3625,36 @@ class Table(ABC):
         Struct-nested blobs use dotted paths. Blobs inside lists are omitted
         because a row id does not identify an individual list element.
         """
+
+    def add_bases(self, bases: Any) -> None:
+        """Register storage bases on the latest version of an Embedded table.
+
+        Accepts one base or a sequence of bases. A URI string registers a
+        non-root base with no name. ``BasePath`` objects, equivalent dictionaries,
+        and ``lance.DatasetBasePath`` objects can specify a name or dataset-root
+        layout. Lance assigns IDs for bases supplied without an ID.
+
+        Examples
+        --------
+        >>> table.add_bases("s3://bucket/media/")  # doctest: +SKIP
+        """
+        raise NotImplementedError(
+            "Registering table bases is only supported in LanceDB Embedded"
+        )
+
+    def list_bases(self) -> list[BasePath]:
+        """List registered bases and their IDs in the current Embedded checkout.
+
+        The result reflects the current snapshot. Ordering is unspecified.
+
+        ```python
+        for base in table.list_bases():
+            print(base.id, base.path)
+        ```
+        """
+        raise NotImplementedError(
+            "Listing table bases is only supported in LanceDB Embedded"
+        )
 
     @abstractmethod
     def fetch_blobs(
@@ -5668,6 +5751,12 @@ class LanceTable(Table):
     def blob_columns(self) -> list[str]:
         return LOOP.run(self._table.blob_columns())
 
+    def add_bases(self, bases: Any) -> None:
+        return LOOP.run(self._table.add_bases(bases))
+
+    def list_bases(self) -> list[BasePath]:
+        return LOOP.run(self._table.list_bases())
+
     def fetch_blobs(
         self,
         column: str,
@@ -6041,6 +6130,7 @@ class LanceTable(Table):
         name: Optional[str] = ...,
         exist_ok: bool = ...,
         train: bool = ...,
+        progress: Optional[Callable[[dict[str, Any]], None]] = ...,
     ) -> None: ...
 
     # Legacy API overload (deprecated)
@@ -6068,6 +6158,7 @@ class LanceTable(Table):
         exist_ok: bool = ...,
         train: bool = ...,
         target_partition_size: Optional[int] = ...,
+        progress: Optional[Callable[[dict[str, Any]], None]] = ...,
     ) -> None: ...
 
     def create_index(
@@ -6100,6 +6191,7 @@ class LanceTable(Table):
         exist_ok: bool = False,
         train: bool = True,
         target_partition_size: Optional[int] = None,
+        progress: Optional[Callable[[dict[str, Any]], None]] = None,
     ):
         """Create an index on a column.
 
@@ -6131,6 +6223,10 @@ class LanceTable(Table):
             Custom name for the index.
         train : bool, default True
             Whether to train the index with existing data.
+        progress : callable, optional
+            A synchronous callback for LanceDB Embedded index builds. See
+            [Table.create_index][lancedb.table.Table.create_index] for the event
+            fields and callback behavior.
 
         Examples
         --------
@@ -6204,6 +6300,7 @@ class LanceTable(Table):
                 dataset = self.to_lance()
                 _create_accelerated_index(
                     dataset,
+                    progress=progress,
                     exist_ok=exist_ok,
                     name=name,
                     column=column,
@@ -6250,6 +6347,7 @@ class LanceTable(Table):
 
                     _create_accelerated_index(
                         dataset,
+                        progress=progress,
                         exist_ok=exist_ok,
                         name=name,
                         column=column,
@@ -6278,6 +6376,7 @@ class LanceTable(Table):
                 wait_timeout=wait_timeout,
                 name=name,
                 train=train,
+                progress=progress,
             )
         )
 
@@ -8762,6 +8861,7 @@ class AsyncTable:
         name: Optional[str] = None,
         exist_ok: bool = False,
         train: bool = True,
+        progress: Optional[Callable[[dict[str, Any]], None]] = None,
     ):
         """Create an index to speed up queries
 
@@ -8797,6 +8897,10 @@ class AsyncTable:
         train: bool, default True
             Whether to train the index with existing data. Vector indices always train
             with existing data.
+        progress: callable, optional
+            A synchronous callback for LanceDB Embedded index builds. See
+            [Table.create_index][lancedb.table.Table.create_index] for the event
+            fields and callback behavior.
 
         Notes
         -----
@@ -8856,6 +8960,7 @@ class AsyncTable:
                 wait_timeout=wait_timeout,
                 name=name,
                 train=train,
+                progress=progress,
             )
         except (ValueError, RuntimeError) as e:
             if isinstance(config, FTS):
@@ -11042,6 +11147,31 @@ class AsyncTable:
 
     async def blob_columns(self) -> list[str]:
         return await self._inner.blob_columns()
+
+    async def add_bases(self, bases: Any) -> None:
+        """Register storage bases on the latest version of an Embedded table.
+
+        See [Table.add_bases][lancedb.table.Table.add_bases] for accepted inputs.
+        """
+        if isinstance(bases, str) or not isinstance(bases, Sequence):
+            bases = [bases]
+        await self._inner.add_bases(
+            [BasePath(path=base) if isinstance(base, str) else base for base in bases]
+        )
+
+    async def list_bases(self) -> list[BasePath]:
+        """List registered bases and their IDs in the current Embedded checkout.
+
+        Ordering is unspecified.
+
+        ```python
+        for base in await table.list_bases():
+            print(base.id, base.path)
+        ```
+        """
+        return [
+            BasePath._from_manifest(*entry) for entry in await self._inner.list_bases()
+        ]
 
     async def fetch_blobs(
         self,

@@ -287,6 +287,11 @@ It waits for the named index to exist and for `index_stats(...)` to report `num_
 In the embedded library the index is built before `create_index()` returns.
 </Note>
 
+For LanceDB Embedded in Python, pass a synchronous callback such as
+`progress=print` to `create_index()` to see when each stage starts, reports work,
+and finishes. Each event includes the stage name and any available counts. The
+index is ready when `create_index()` returns successfully.
+
 <Note>
 Rows appended after an initial index build remain outside the index until refreshed manually (Embedded) or automatically (Enterprise). Normal
 search still checks those unindexed rows with a slower fallback path; `fast_search()` skips that
