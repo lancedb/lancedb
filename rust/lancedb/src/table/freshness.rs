@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::io::{Cursor, Read};
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 
 use arrow_schema::{DataType, Schema as ArrowSchema};
 use futures::{Stream, StreamExt, TryStreamExt, stream};
@@ -110,8 +110,9 @@ pub type FailureRows = BTreeMap<u32, RoaringBitmap>;
 
 /// Evidence for rows whose latest Function outcome is known.
 ///
-/// `known_rows` includes both successful and failed observations.
-/// `failed_rows` is the failure subset. A missing row is unknown, not clean.
+/// `known_rows` includes observed outcomes and rows known to have no failure
+/// under the current signature, such as rows whose prior input basis changed.
+/// `failed_rows` is the failure subset. A missing row has no failure evidence.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FailureEvidence {
     pub known_rows: FailureRows,
@@ -164,7 +165,7 @@ impl FailureEvidence {
 struct FreshnessState {
     signatures: SignatureMap,
     row_state: RowStateMap,
-    /// Physical offsets with an exact current-generation outcome.
+    /// Physical offsets with a known current-generation failure status.
     failure_coverage: FailureRows,
     /// The failed subset of `failure_coverage`.
     failed_rows: FailureRows,
@@ -177,12 +178,23 @@ struct FreshnessState {
 }
 
 impl FreshnessState {
-    fn inherit(&mut self, signatures: SignatureMap, row_state: &RowStateMap) {
+    fn inherit(
+        &mut self,
+        signatures: SignatureMap,
+        mut row_state: RowStateMap,
+        mut failures: FailureEvidence,
+    ) {
         for (id, signature) in signatures {
             if let std::collections::btree_map::Entry::Vacant(entry) = self.signatures.entry(id) {
                 entry.insert(signature);
-                if let Some(rows) = row_state.get(&id) {
-                    self.row_state.insert(id, rows.clone());
+                if let Some(rows) = row_state.remove(&id) {
+                    self.row_state.insert(id, rows);
+                }
+                if let Some(rows) = failures.known_rows.remove(&id) {
+                    self.failure_coverage.insert(id, rows);
+                }
+                if let Some(rows) = failures.failed_rows.remove(&id) {
+                    self.failed_rows.insert(id, rows);
                 }
             }
         }
@@ -1098,7 +1110,7 @@ fn incomplete_certificate(column: &str, reason: impl fmt::Display) -> Error {
 enum Step {
     Append,
     Compaction {
-        after: Dataset,
+        after: Box<Dataset>,
         groups: Vec<Rewrite>,
     },
 }
@@ -1248,7 +1260,7 @@ async fn step_at(dataset: &Dataset, version: u64) -> Result<Option<Step>> {
     }
     read_rewrite_order(&after, &mut rewrites).await?;
     Ok(Some(Step::Compaction {
-        after,
+        after: Box::new(after),
         groups: rewrites,
     }))
 }
@@ -1343,6 +1355,21 @@ async fn appended_unfilled(
 struct CarriedForward {
     inherited: SignatureMap,
     row_state: RowStateMap,
+    failures: FailureEvidence,
+}
+
+fn offsets_in_destination(ranks: &RoaringTreemap, range: Range<u64>) -> RoaringBitmap {
+    if ranks.range_cardinality(range.clone()) == range.end - range.start {
+        let mut offsets = RoaringBitmap::new();
+        offsets.insert_range(0..(range.end - range.start) as u32);
+        return offsets;
+    }
+    let mut offsets = ranks.iter();
+    offsets.advance_to(range.start);
+    offsets
+        .take_while(|offset| *offset < range.end)
+        .map(|offset| (offset - range.start) as u32)
+        .collect()
 }
 
 /// Replay retained ordered compactions. Every unproven source is dirty, but
@@ -1350,8 +1377,7 @@ struct CarriedForward {
 async fn carried_forward(
     dataset: &Dataset,
     column: &str,
-    stored: &SignatureMap,
-    row_state: &RowStateMap,
+    stored: &FreshnessState,
     inputs: &InputFields,
 ) -> Result<CarriedForward> {
     let Some(recorded_at) = field_meta(dataset, column, RECORDED_AT_VERSION_META_KEY)
@@ -1364,7 +1390,6 @@ async fn carried_forward(
         return Ok(CarriedForward::default());
     }
     let mut carried = CarriedForward::default();
-    let all_dirty = DirtyRows::AllExcept(RoaringBitmap::new());
     let mut appends = Vec::new();
     let mut manifests = Manifests {
         dataset,
@@ -1393,6 +1418,8 @@ async fn carried_forward(
                 continue;
             }
             let mut dirty = RoaringTreemap::new();
+            let mut known = RoaringTreemap::new();
+            let mut failed = RoaringTreemap::new();
             let mut source_end = 0;
             for id in group.consumed {
                 let fragment = before.get_fragment(id as usize).ok_or_else(|| {
@@ -1402,50 +1429,80 @@ async fn carried_forward(
                 })?;
                 let signature =
                     fragment_input_signature(&before_bases, fragment.metadata(), inputs)?;
-                let recorded = stored.get(&id).or_else(|| carried.inherited.get(&id));
-                let state = if recorded == Some(&signature) {
-                    row_state.get(&id).or_else(|| carried.row_state.get(&id))
-                } else if appended_unfilled(
-                    &mut manifests,
-                    &appends,
-                    id,
-                    &signature,
-                    &before,
-                    column,
-                    inputs,
-                )
-                .await?
-                {
-                    None
-                } else {
-                    Some(&all_dirty)
-                };
+                let recorded = stored
+                    .signatures
+                    .get(&id)
+                    .or_else(|| carried.inherited.get(&id));
+                let current = recorded == Some(&signature);
+                let unfilled = !current
+                    && appended_unfilled(
+                        &mut manifests,
+                        &appends,
+                        id,
+                        &signature,
+                        &before,
+                        column,
+                        inputs,
+                    )
+                    .await?;
+                let state = stored
+                    .row_state
+                    .get(&id)
+                    .or_else(|| carried.row_state.get(&id));
                 if !group.ordered {
                     // A permutation keeps an entirely fresh group fresh. Any
                     // mixture requires positive evidence of destination order.
-                    if state.is_some() {
+                    if !(unfilled || current && state.is_none()) {
                         continue 'group;
                     }
                     continue;
                 }
                 let start = source_end;
                 source_end += fragment.count_rows(None).await? as u64;
-                if let Some(state) = state {
-                    if matches!(state, DirtyRows::AllExcept(clean) if clean.is_empty()) {
+                if !current {
+                    // Previous failures describe another input generation.
+                    // These rows start with no failure in the current one.
+                    known.insert_range(start..source_end);
+                    if !unfilled {
                         dirty.insert_range(start..source_end);
+                    }
+                    continue;
+                }
+                let covered = stored
+                    .failure_coverage
+                    .get(&id)
+                    .or_else(|| carried.failures.known_rows.get(&id));
+                let failures = stored
+                    .failed_rows
+                    .get(&id)
+                    .or_else(|| carried.failures.failed_rows.get(&id));
+                if state.is_none() && covered.is_none() {
+                    continue;
+                }
+                let physical_rows = fragment.physical_rows().await? as u64;
+                let covered_all = covered.is_some_and(|covered| {
+                    covered.len() == physical_rows
+                        && covered
+                            .max()
+                            .is_some_and(|offset| u64::from(offset) < physical_rows)
+                });
+                if covered_all {
+                    known.insert_range(start..source_end);
+                    if state.is_none() && failures.is_none() {
                         continue;
                     }
-                    let deleted = fragment
-                        .get_deletion_vector()
-                        .await?
-                        .map(|deleted| RoaringBitmap::from(deleted.as_ref()))
-                        .unwrap_or_default();
-                    let physical_rows = fragment.physical_rows().await? as u64;
-                    let live_rank = |offset: u32| {
-                        let offset_u64 = u64::from(offset);
-                        (offset_u64 < physical_rows && !deleted.contains(offset))
-                            .then(|| start + offset_u64 - deleted.rank(offset))
-                    };
+                }
+                let deleted = fragment
+                    .get_deletion_vector()
+                    .await?
+                    .map(|deleted| RoaringBitmap::from(deleted.as_ref()))
+                    .unwrap_or_default();
+                let live_rank = |offset: u32| {
+                    let offset_u64 = u64::from(offset);
+                    (offset_u64 < physical_rows && !deleted.contains(offset))
+                        .then(|| start + offset_u64 - deleted.rank(offset))
+                };
+                if let Some(state) = state {
                     match state {
                         DirtyRows::Rows(offsets) => {
                             dirty.extend(offsets.iter().filter_map(live_rank))
@@ -1457,6 +1514,12 @@ async fn carried_forward(
                             }
                         }
                     }
+                }
+                if !covered_all && let Some(covered) = covered {
+                    known.extend(covered.iter().filter_map(live_rank));
+                }
+                if let Some(failures) = failures {
+                    failed.extend(failures.iter().filter_map(live_rank));
                 }
             }
             if !group.ordered {
@@ -1480,25 +1543,26 @@ async fn carried_forward(
                 {
                     continue 'group;
                 }
-                if dirty.range_cardinality(start..destination_end) == rows {
-                    continue;
-                }
-                let mut offsets = dirty.iter();
-                offsets.advance_to(start);
-                let dirty_rows = offsets
-                    .take_while(|offset| *offset < destination_end)
-                    .map(|offset| (offset - start) as u32)
-                    .collect::<RoaringBitmap>();
                 let signature =
                     fragment_input_signature(&after_bases, fragment.metadata(), inputs)?;
-                inherited.push((id, signature, dirty_rows));
+                inherited.push((id, signature, start..destination_end));
             }
-            if destination_end == source_end {
-                for (id, signature, dirty_rows) in inherited {
-                    carried.inherited.insert(id, signature);
-                    if !dirty_rows.is_empty() {
-                        carried.row_state.insert(id, DirtyRows::Rows(dirty_rows));
-                    }
+            if destination_end != source_end {
+                continue;
+            }
+            for (id, signature, range) in inherited {
+                carried.inherited.insert(id, signature);
+                let dirty_rows = offsets_in_destination(&dirty, range.clone());
+                if !dirty_rows.is_empty() {
+                    carried.row_state.insert(id, DirtyRows::Rows(dirty_rows));
+                }
+                let known_rows = offsets_in_destination(&known, range.clone());
+                if !known_rows.is_empty() {
+                    carried.failures.known_rows.insert(id, known_rows);
+                }
+                let failed_rows = offsets_in_destination(&failed, range);
+                if !failed_rows.is_empty() {
+                    carried.failures.failed_rows.insert(id, failed_rows);
                 }
             }
         }
@@ -1531,38 +1595,50 @@ pub async fn staleness_against(
         }
         StoredFreshnessState::Present { state: stored, .. } => stored,
     };
-    staleness_from_state(dataset, column, definition_version, inputs, &stored).await
+    Ok(
+        staleness_from_state(dataset, column, definition_version, inputs, &stored)
+            .await?
+            .0,
+    )
 }
 
+/// Evaluate freshness with the outcome evidence translated to inherited fragments.
 async fn staleness_from_state(
     dataset: &Dataset,
     column: &str,
     definition_version: &str,
     inputs: &InputFields,
     stored: &FreshnessState,
-) -> Result<StalenessPlan> {
+) -> Result<(StalenessPlan, FailureEvidence)> {
     let stored_version = field_meta(dataset, column, DEFINITION_VERSION_META_KEY);
     if stored_version.is_some_and(|version| version != definition_version) {
-        return Ok(StalenessPlan {
-            recompute_all: true,
-            ..Default::default()
-        });
+        return Ok((
+            StalenessPlan {
+                recompute_all: true,
+                ..Default::default()
+            },
+            FailureEvidence::default(),
+        ));
     }
+    let unrecorded = dataset
+        .get_fragments()
+        .iter()
+        .any(|fragment| !stored.signatures.contains_key(&(fragment.id() as u32)));
+    let carried = if unrecorded {
+        carried_forward(dataset, column, stored, inputs).await?
+    } else {
+        CarriedForward::default()
+    };
+    let CarriedForward {
+        mut inherited,
+        row_state: carried_rows,
+        mut failures,
+    } = carried;
     let FreshnessState {
         signatures: stored,
         row_state,
         ..
     } = stored;
-    let unrecorded = dataset
-        .get_fragments()
-        .iter()
-        .any(|fragment| !stored.contains_key(&(fragment.id() as u32)));
-    let carried = if unrecorded {
-        carried_forward(dataset, column, stored, row_state, inputs).await?
-    } else {
-        CarriedForward::default()
-    };
-    let mut inherited = carried.inherited;
     let mut dirty = HashSet::new();
     let mut row_dirty = RowStateMap::new();
     let pending = match field_meta(dataset, column, PENDING_FILL_SIGNATURE_META_KEY) {
@@ -1589,7 +1665,7 @@ async fn staleness_from_state(
             pending_fill.insert(id, current);
         } else if stored.get(&id).or_else(|| inherited.get(&id)) != Some(&current) {
             dirty.insert(id);
-        } else if let Some(rows) = row_state.get(&id).or_else(|| carried.row_state.get(&id)) {
+        } else if let Some(rows) = row_state.get(&id).or_else(|| carried_rows.get(&id)) {
             row_dirty.insert(id, rows.clone());
         }
     }
@@ -1600,13 +1676,22 @@ async fn staleness_from_state(
             && !pending_fill.contains_key(id)
     });
     row_dirty.retain(|id, _| live.contains(id) && !dirty.contains(id));
-    Ok(StalenessPlan {
-        recompute_all: false,
-        dirty,
-        row_dirty,
-        pending_fill,
-        inherited,
-    })
+    failures
+        .known_rows
+        .retain(|id, _| inherited.contains_key(id));
+    failures
+        .failed_rows
+        .retain(|id, _| inherited.contains_key(id));
+    Ok((
+        StalenessPlan {
+            recompute_all: false,
+            dirty,
+            row_dirty,
+            pending_fill,
+            inherited,
+        },
+        failures,
+    ))
 }
 
 /// Read exact status evidence without the planner's conservative fallback.
@@ -1634,7 +1719,7 @@ pub async fn strict_freshness_against(
             "the recorded definition is missing",
         ));
     };
-    let staleness =
+    let (staleness, mut failures) =
         staleness_from_state(dataset, column, definition_version, inputs, &stored).await?;
     if !stored.failure_evidence_recorded {
         return Ok(StrictFreshness::Uncertified { staleness });
@@ -1645,7 +1730,6 @@ pub async fn strict_freshness_against(
             failures: FailureEvidence::default(),
         });
     }
-    let mut failures = FailureEvidence::default();
     for fragment in dataset.get_fragments() {
         let fragment_id = fragment.id() as u32;
         let current = signature_of(dataset, fragment_id, inputs)?.ok_or_else(|| {
@@ -2023,7 +2107,7 @@ pub async fn preserve_function_freshness(
             else {
                 continue;
             };
-            let stale =
+            let (stale, failures) =
                 staleness_from_state(&before, column, binding.binding_id(), &old_inputs, &state)
                     .await?;
             if stale.recompute_all
@@ -2041,7 +2125,7 @@ pub async fn preserve_function_freshness(
                     inherited.insert(id, signature);
                 }
             }
-            state.inherit(inherited, &stale.row_dirty);
+            state.inherit(inherited, stale.row_dirty, failures);
             let needs_fill = matches!(write, FunctionWrite::Merge { num_inserted_rows, .. } if num_inserted_rows > 0)
                 || sources
                     .iter()
@@ -2164,9 +2248,9 @@ async fn merge_signatures(
     if definition_changed {
         state = FreshnessState::default();
     } else if !state_unreadable && let Some(inputs) = inputs {
-        let plan =
+        let (plan, inherited_failures) =
             staleness_from_state(dataset, column, definition_version, inputs, &state).await?;
-        state.inherit(plan.inherited, &plan.row_dirty);
+        state.inherit(plan.inherited, plan.row_dirty, inherited_failures);
     }
     let recomputed: HashSet<u32> = entries.keys().copied().collect();
     let signatures_changed = entries
@@ -2602,9 +2686,9 @@ async fn row_repair_state(
     } else if !was_absent {
         // The next stamp becomes the start of history replay. Record all
         // verified rewrite products, including groups outside this wave.
-        let plan =
+        let (plan, failures) =
             staleness_from_state(dataset, column, definition_version, inputs, &freshness).await?;
-        freshness.inherit(plan.inherited, &plan.row_dirty);
+        freshness.inherit(plan.inherited, plan.row_dirty, failures);
     }
 
     for (fragment_id, repair) in repairs {
@@ -2950,8 +3034,9 @@ async fn finish_row_repair_impl(
             "row repair dirty intent changed before finalization".to_string(),
         ));
     }
-    let plan = staleness_from_state(dataset, column, definition_version, inputs, &state).await?;
-    state.inherit(plan.inherited, &plan.row_dirty);
+    let (plan, failures) =
+        staleness_from_state(dataset, column, definition_version, inputs, &state).await?;
+    state.inherit(plan.inherited, plan.row_dirty, failures);
     state.basis = token.basis.clone();
     let write = write_freshness_state(
         dataset,
@@ -5355,7 +5440,10 @@ mod tests {
     #[tokio::test]
     async fn ordered_compaction_carries_live_dirty_ranks_across_destinations_and_repair() {
         use lance::dataset::UpdateBuilder;
-        use lance::dataset::optimize::{CompactionOptions, compact_files};
+        use lance::dataset::index::DatasetIndexRemapperOptions;
+        use lance::dataset::optimize::{
+            CompactionOptions, CompactionTask, TaskData, commit_compaction,
+        };
         use lance_core::utils::address::RowAddress;
 
         let dir = tempfile::tempdir().unwrap();
@@ -5381,7 +5469,11 @@ mod tests {
         )
         .await
         .unwrap();
-        finish_row_repair(
+        let prior_outcomes = FailureEvidence {
+            known_rows: initially_dirty.clone(),
+            failed_rows: BTreeMap::from([(0, RoaringBitmap::from_iter([1, 46]))]),
+        };
+        finish_row_repair_with_failures(
             &mut dataset,
             COLUMN,
             &definition,
@@ -5389,6 +5481,7 @@ mod tests {
             &token,
             &BTreeMap::new(),
             &initially_dirty,
+            &prior_outcomes,
             None,
         )
         .await
@@ -5404,19 +5497,35 @@ mod tests {
             .await
             .unwrap();
         dataset = update.new_dataset.as_ref().clone();
-        compact_files(
+        let options = CompactionOptions {
+            target_rows_per_fragment: 50,
+            defer_index_remap: true,
+            ..Default::default()
+        };
+        let task = CompactionTask {
+            task: TaskData::rewrite_fragments(dataset.manifest().fragments.as_ref().clone()),
+            read_version: dataset.version_id(),
+            options: options.clone(),
+        };
+        let rewrite = task.execute(&dataset).await.unwrap();
+        commit_compaction(
             &mut dataset,
-            CompactionOptions {
-                target_rows_per_fragment: 60,
-                defer_index_remap: true,
-                ..Default::default()
-            },
-            None,
+            vec![rewrite],
+            Arc::new(DatasetIndexRemapperOptions::default()),
+            &options,
         )
         .await
         .unwrap();
         let expected = [0, 1, 4, 17, 46, 52, 78, 79];
-        let carried = plan(&dataset).await;
+        let StrictFreshness::Certified {
+            staleness: carried,
+            failures,
+        } = strict_freshness_against(&dataset, COLUMN, &definition, &input_fields)
+            .await
+            .unwrap()
+        else {
+            panic!("expected current failure evidence");
+        };
         assert!(carried.dirty.is_empty(), "{carried:?}");
         assert!(
             carried.row_dirty.len() > 1,
@@ -5442,8 +5551,16 @@ mod tests {
             .downcast_ref::<UInt64Array>()
             .unwrap();
         let mut actual = Vec::new();
+        let mut failed = Vec::new();
         for (id, address) in ids.values().iter().zip(addresses.values()) {
             let address = RowAddress::from(*address);
+            if failures
+                .failed_rows
+                .get(&address.fragment_id())
+                .is_some_and(|rows| rows.contains(address.row_offset()))
+            {
+                failed.push(*id);
+            }
             if carried
                 .row_dirty
                 .get(&address.fragment_id())
@@ -5457,6 +5574,11 @@ mod tests {
         }
         actual.sort_unstable();
         assert_eq!(actual, expected);
+        assert_eq!(
+            failed,
+            [46],
+            "a rewritten row loses its former failure outcome"
+        );
 
         // A wave completes only one of the dirty rows. Its new sidecar must
         // retain all other dirty rows and only those rows, across both products.
@@ -5489,9 +5611,18 @@ mod tests {
         )
         .await
         .unwrap();
-        let after = plan(&dataset).await;
+        let StrictFreshness::Certified {
+            staleness: after,
+            failures: after_failures,
+        } = strict_freshness_against(&dataset, COLUMN, &definition, &input_fields)
+            .await
+            .unwrap()
+        else {
+            panic!("expected retained failure evidence");
+        };
         assert!(after.dirty.is_empty(), "{after:?}");
         assert_eq!(after.row_dirty, expected_dirty);
+        assert_eq!(after_failures.failed_rows, failures.failed_rows);
         assert!(
             after.inherited.is_empty(),
             "inherited state should be persisted: {after:?}"
