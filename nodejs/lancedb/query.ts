@@ -525,6 +525,21 @@ function nearestToNative(
   return inner.nearestTo(Float32Array.from(vector as number[]));
 }
 
+type QueryEmbedding = {
+  column: string;
+  vector: Awaited<IntoVector>;
+};
+
+function nearestToEmbedding(inner: NativeQuery, embedding: QueryEmbedding) {
+  const query = nearestToNative(inner, embedding.vector);
+  const { column } = embedding;
+  // Embedding metadata stores a literal name, while column() accepts field paths.
+  query.column(
+    /[.`]/.test(column) ? `\`${column.replaceAll("`", "``")}\`` : column,
+  );
+  return query;
+}
+
 function addQueryVectorToNative(
   inner: NativeVectorQuery,
   vector: Awaited<IntoVector>,
@@ -1548,7 +1563,7 @@ export function createAutoQuery(
   table: NativeTable,
   query: string,
   columns: string[] | null,
-  getVector: (metadata: string) => Promise<Awaited<IntoVector>>,
+  getEmbedding: (metadata: string) => Promise<QueryEmbedding>,
 ): AutoQuery {
   type RouteSnapshot = {
     table: NativeTable;
@@ -1556,7 +1571,7 @@ export function createAutoQuery(
   };
   type CachedPreparation = {
     metadata: string;
-    vector: Promise<Awaited<IntoVector>>;
+    embedding: Promise<QueryEmbedding>;
   };
 
   let cachedPreparation: CachedPreparation | undefined;
@@ -1590,14 +1605,14 @@ export function createAutoQuery(
     if (cachedPreparation?.metadata !== metadata) {
       cachedPreparation = {
         metadata,
-        vector: Promise.resolve().then(() => getVector(metadata)),
+        embedding: Promise.resolve().then(() => getEmbedding(metadata)),
       };
     }
 
     const preparation = cachedPreparation;
-    let vector: Awaited<IntoVector>;
+    let embedding: QueryEmbedding;
     try {
-      vector = await preparation.vector;
+      embedding = await preparation.embedding;
     } catch (error) {
       if (cachedPreparation === preparation) {
         cachedPreparation = undefined;
@@ -1605,7 +1620,7 @@ export function createAutoQuery(
       throw error;
     }
 
-    return nearestToNative(route.table.query(), vector);
+    return nearestToEmbedding(route.table.query(), embedding);
   };
 
   return new AutoQuery(createInner, { table, withRowId: false });
@@ -1620,13 +1635,13 @@ function unsupportedVectorMetadata(): UnsupportedMetadataError {
 /** @hidden */
 export function createEmbeddingQuery(
   table: NativeTable,
-  getVector: () => Promise<Awaited<IntoVector>>,
+  getEmbedding: () => Promise<QueryEmbedding>,
 ): VectorQuery {
-  let vector: Promise<Awaited<IntoVector>> | undefined;
+  let embedding: Promise<QueryEmbedding> | undefined;
   return new VectorQuery(
     async () => {
-      vector ??= getVector();
-      return nearestToNative(table.query(), await vector);
+      embedding ??= getEmbedding();
+      return nearestToEmbedding(table.query(), await embedding);
     },
     { table, withRowId: false },
   );
