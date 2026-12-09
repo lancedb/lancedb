@@ -120,6 +120,7 @@ def test_vector_tuning_options(sync_table):
         replace=False,
         train=False,
         exist_ok=False,
+        progress=None,
     )
 
 

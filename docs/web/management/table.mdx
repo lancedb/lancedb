@@ -269,6 +269,13 @@ default), so membership checks against it can miss existing tables. TypeScript
 has no `tableExists`.
 */}
 
+## Read a table into pandas or Arrow {#read-pandas-arrow}
+
+The synchronous Python methods `table.to_pandas()` and `table.to_arrow()` work
+on LanceDB Embedded tables. On LanceDB Enterprise tables, use
+`table.search().limit(100).to_pandas()` instead of `table.to_pandas()`, and
+`table.search().limit(100).to_arrow()` instead of `table.to_arrow()`.
+
 ## Rename and clone tables {#rename-clone}
 
 <CodeGroup>

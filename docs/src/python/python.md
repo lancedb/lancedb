@@ -771,6 +771,14 @@ with BlobReader(read_range, len(payload)) as reader:
 
 ::: lancedb.functions.FunctionDefinition
 
+::: lancedb.functions.FunctionDryRunResult
+
+::: lancedb.functions.FunctionDryRunRowError
+
+::: lancedb.functions.FunctionDryRunError
+
+::: lancedb.functions.FunctionDryRunEnvironment
+
 ::: lancedb.secrets.EnvVarSecret
 
 ::: lancedb.secrets.SecretInfo
@@ -1387,6 +1395,16 @@ generic HTTP/SQL exceptions with their transport status and current request ID.
 ::: lancedb.exceptions.JobCancelledError
 
 ## Integrations
+
+::: lancedb.integrations.TableRef
+
+### Weights & Biases
+
+Install the integration with `pip install "lancedb[wandb]"`.
+
+::: lancedb.integrations.wandb.log_input
+
+::: lancedb.integrations.wandb.open_input
 
 ## Pydantic
 

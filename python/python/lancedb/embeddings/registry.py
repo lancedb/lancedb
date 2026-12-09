@@ -256,6 +256,7 @@ class EmbeddingFunctionRegistry:
         public = cls._resolve_variables(
             {k: v for k, v in args.items() if k not in sensitive_keys},
             from_metadata=True,
+            defer_credentials=True,
         )
         inspector = _inspector(cls)
         approved = self._function_approved(name, args)
@@ -281,7 +282,7 @@ class EmbeddingFunctionRegistry:
             return func
         if inspector is None:
             # Approved for any settings, and its settings can't be inspected.
-            func = cls(**public, **self._resolve_secrets(cls, args))
+            func = cls(**{**public, **self._resolve_secrets(cls, args)})
             func._original_args = args
             return func
         # Unresolved sensitive values stand in for the real ones, so required
@@ -332,7 +333,7 @@ class EmbeddingFunctionRegistry:
                 function_name=name, reasons=tuple(reasons)
             )
         else:
-            func = cls(**public, **self._resolve_secrets(cls, args))
+            func = cls(**{**public, **self._resolve_secrets(cls, args)})
         func._original_args = args
         return func
 
@@ -345,9 +346,20 @@ class EmbeddingFunctionRegistry:
     @staticmethod
     def _resolve_secrets(cls: Type[EmbeddingFunction], args: dict) -> dict:
         sensitive_keys = set(cls.sensitive_keys())
-        return cls._resolve_variables(
+        # Dict and list settings can hold credentials, such as an Authorization
+        # header, which were left unresolved until the config was approved.
+        nested = cls._resolve_variables(
+            {
+                k: v
+                for k, v in args.items()
+                if k not in sensitive_keys and isinstance(v, (dict, list, tuple))
+            },
+            from_metadata=True,
+        )
+        secrets = cls._resolve_variables(
             {k: v for k, v in args.items() if k in sensitive_keys}
         )
+        return {**nested, **secrets}
 
     def allow_remote_code(self, model: str, revision: Optional[str] = None) -> None:
         """

@@ -2166,6 +2166,10 @@ class LanceDBConnection(DBConnection):
         return LOOP.run(self._conn.describe_namespace(namespace_path=namespace_path))
 
     @override
+    def namespace_exists(self, namespace_id: List[str]) -> bool:
+        return LOOP.run(self._conn.namespace_exists(namespace_id))
+
+    @override
     def table_exists(self, table_id: List[str]) -> bool:
         return LOOP.run(self._conn.table_exists(table_id))
 

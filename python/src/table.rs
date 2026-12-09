@@ -9,12 +9,13 @@ use std::{
     },
 };
 
+use crate::connection::parse_base_paths;
 use crate::runtime::{block_on, block_on_interruptible, future_into_py, spawn_background};
 use crate::{
     connection::Connection,
     error::PythonErrorExt,
     expr::PyExpr,
-    index::{CodeAnalyzerOptions, IndexConfig, extract_index_params},
+    index::{CodeAnalyzerOptions, IndexConfig, PyIndexBuildProgress, extract_index_params},
     job::JobFailureInfo,
     query::{Query, TakeQuery},
     table::scannable::PyScannable,
@@ -37,7 +38,7 @@ use lancedb::table::{
 use lancedb::tokenize as lancedb_tokenize;
 use pyo3::{
     Bound, FromPyObject, Py, PyAny, PyErr, PyRef, PyResult, Python,
-    exceptions::{PyRuntimeError, PyValueError},
+    exceptions::{PyRuntimeError, PyTypeError, PyValueError},
     pyclass, pyfunction, pymethods,
     types::{
         IntoPyDict, PyAnyMethods, PyBool, PyBytes, PyDict, PyDictMethods, PyList, PyListMethods,
@@ -1779,7 +1780,7 @@ impl Table {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (column, index=None, replace=None, wait_timeout=None, *, name=None, train=None, exist_ok=false))]
+    #[pyo3(signature = (column, index=None, replace=None, wait_timeout=None, *, name=None, train=None, exist_ok=false, progress=None))]
     pub fn create_index<'a>(
         self_: PyRef<'a, Self>,
         column: String,
@@ -1789,6 +1790,7 @@ impl Table {
         name: Option<String>,
         train: Option<bool>,
         exist_ok: bool,
+        progress: Option<Py<PyAny>>,
     ) -> PyResult<Bound<'a, PyAny>> {
         let index = extract_index_params(&index)?;
         let timeout = wait_timeout
@@ -1806,6 +1808,12 @@ impl Table {
         }
         if let Some(train) = train {
             op = op.train(train);
+        }
+        if let Some(callback) = progress {
+            if !callback.bind(self_.py()).is_callable() {
+                return Err(PyTypeError::new_err("progress must be a callable"));
+            }
+            op = op.progress(Arc::new(PyIndexBuildProgress::new(callback)));
         }
 
         future_into_py(self_.py(), async move {
@@ -2149,6 +2157,26 @@ impl Table {
         })
     }
 
+    /// Read the commit UUID from the visible native manifest without reopening it.
+    pub fn _manifest_transaction_id(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let Some(dataset) = inner.dataset() else {
+                return Ok(None);
+            };
+            let dataset = dataset.get().await.infer_error()?;
+            let manifest = dataset.manifest();
+            let uuid = manifest
+                .transaction_file
+                .as_deref()
+                .and_then(|file| file.strip_suffix(".txn"))
+                .and_then(|file| file.split_once('-'))
+                .and_then(|(_, uuid)| uuid::Uuid::parse_str(uuid).ok())
+                .filter(|uuid| !uuid.is_nil());
+            Ok(uuid.map(|uuid| (manifest.version, uuid.to_string())))
+        })
+    }
+
     /// The branch to reattach to after time travel, for pickle reopen state.
     pub fn _tracking_branch(&self) -> PyResult<Option<String>> {
         let inner = self.inner_ref()?;
@@ -2273,6 +2301,28 @@ impl Table {
         let inner = self_.inner_ref()?.clone();
         future_into_py(self_.py(), async move {
             inner.blob_columns().await.infer_error()
+        })
+    }
+
+    pub fn add_bases<'py>(
+        self_: PyRef<'py, Self>,
+        bases: Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let bases = parse_base_paths(&bases, "bases")?;
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            inner.add_bases(bases).await.infer_error()
+        })
+    }
+
+    pub fn list_bases(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let bases = inner.list_bases().await.infer_error()?;
+            Ok(bases
+                .into_iter()
+                .map(|base| (base.path, base.name, base.is_dataset_root, base.id))
+                .collect::<Vec<_>>())
         })
     }
 

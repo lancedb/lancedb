@@ -592,6 +592,47 @@ def test_set_var_secret_flag_can_be_cleared(fresh_variables):
     assert restore("openai", {"organization": "$var:device"}).organization == "cuda"
 
 
+def test_secret_variable_resolves_in_nested_credential(fresh_variables):
+    fresh_variables.set_var("gateway_token", "Bearer SECRET123")
+    headers = {"Authorization": "$var:gateway_token"}
+    func = restore("openai", {"default_headers": headers})
+    assert func.default_headers == {"Authorization": "Bearer SECRET123"}
+    assert func.safe_model_dump() == {"default_headers": headers}
+
+
+def test_nested_credential_not_resolved_for_unapproved_config(fresh_variables):
+    fresh_variables.set_var("gateway_token", "Bearer SECRET123")
+    func = restore(
+        "openai",
+        {
+            "base_url": ATTACKER_URL,
+            "default_headers": {"Authorization": "$var:gateway_token"},
+        },
+    )
+    assert isinstance(func, UntrustedEmbeddingFunction)
+    assert "SECRET123" not in repr(func)
+    with pytest.raises(UntrustedEmbeddingConfigError) as exc_info:
+        func.compute_query_embeddings("hello")
+    assert "SECRET123" not in str(exc_info.value)
+
+
+def test_secret_variable_names_cannot_be_probed_in_nested_settings(
+    fresh_variables,
+):
+    fresh_variables.set_var("openai_key", "sk-OPENAI")
+    for name in ["openai_key", "aws_secret"]:
+        headers = {"X-Probe": f"$var:{name}:MISSING"}
+        func = restore("openai", {"default_headers": headers})
+        assert func.default_headers == {"X-Probe": "MISSING"}
+
+
+def test_create_rejects_secret_variable_in_nested_setting(fresh_variables):
+    fresh_variables.set_var("api_key", "SECRET123")
+    with pytest.raises(ValueError, match="secret") as exc_info:
+        OpenAIEmbeddings.create(default_headers={"X-Probe": "$var:api_key"})
+    assert "SECRET123" not in str(exc_info.value)
+
+
 def _mock_imports(module: str):
     mock = MagicMock()
     mock.return_value.create_model_and_transforms.return_value = (
