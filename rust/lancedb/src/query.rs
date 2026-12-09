@@ -523,7 +523,11 @@ pub trait QueryBase {
     /// Users can use [`crate::Table::optimize`] to merge new data into the index, and make the
     /// new data available for fast search.
     ///
-    /// By default, it is false.
+    /// Embedded queries default to `false`. Enterprise REST queries use the
+    /// deployment default when fast search is unset.
+    ///
+    /// For the effect of an explicit metric on Embedded base-table searches,
+    /// see [`VectorQuery::distance_type`].
     fn fast_search(self) -> Self;
 
     /// If this is called then filtering will happen after the vector search instead of
@@ -2079,11 +2083,16 @@ impl VectorQuery {
     /// use.  See [`DistanceType`] for more details on the different distance metrics
     /// available.
     ///
-    /// Note: if there is a vector index then the distance type used MUST match the distance
-    /// type used to train the vector index.  If this is not done then the results will be
-    /// invalid.
+    /// On an Embedded base-table search, Lance selects the first index configured
+    /// for the requested metric. Ordinary queries can fall back to an exact scan.
+    /// With [`QueryBase::fast_search`] and index use enabled, the query
+    /// returns [`crate::Error::InvalidInput`] if some vector index covers current
+    /// fragments on the column but the selected index is missing or has no
+    /// coverage. If no vector index covers current fragments, fast search
+    /// returns no rows.
     ///
-    /// By default [`DistanceType::L2`] is used.
+    /// Omit the metric to select the first index candidate. Disable `fast_search`
+    /// to allow an exact scan with a metric the column supports.
     pub fn distance_type(mut self, distance_type: DistanceType) -> Self {
         self.request.distance_type = Some(distance_type);
         self
@@ -2100,13 +2109,12 @@ impl VectorQuery {
         self
     }
 
-    /// If this is called then any vector index is skipped
+    /// Skip the vector index.
     ///
-    /// An exhaustive (flat) search will be performed.  The query vector will
-    /// be compared to every vector in the table.  At high scales this can be
-    /// expensive.  However, this is often still useful.  For example, skipping
-    /// the vector index can give you ground truth results which you can use to
-    /// calculate your recall to select an appropriate value for nprobes.
+    /// On an Embedded base-table search, disable [`QueryBase::fast_search`]
+    /// to scan eligible vectors exhaustively. With fast search enabled,
+    /// bypassing the index returns no rows. An exact scan can provide ground
+    /// truth for measuring index recall.
     pub fn bypass_vector_index(mut self) -> Self {
         self.request.use_index = false;
         self

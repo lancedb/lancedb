@@ -3730,7 +3730,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         Parameters
         ----------
         metric: "l2" or "cosine" or "dot"
-            The distance metric to use. By default "l2" is used.
+            The distance metric to use.
 
         Returns
         -------
@@ -3759,18 +3759,21 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
     ) -> "LanceVectorQueryBuilder":
         """Set the distance metric to use.
 
-        When performing a vector search we try and find the "nearest" vectors according
-        to some kind of distance metric. This parameter controls which distance metric
-        to use.
+        On an Embedded base-table search, Lance selects the first index
+        configured for the requested metric. Ordinary queries can fall back to
+        an exact scan. With ``fast_search`` and index use enabled, the query
+        raises ``ValueError`` if some vector index covers current fragments on
+        the column but the selected index is missing or has no coverage. If no
+        vector index covers current fragments, fast search returns no rows.
 
-        Note: if there is a vector index then the distance type used MUST match the
-        distance type used to train the vector index. If this is not done then the
-        results will be invalid.
+        Omit the metric to select the first index candidate. Set
+        ``fast_search(False)`` to allow an exact scan with a metric the column
+        supports.
 
         Parameters
         ----------
         distance_type: "l2" or "cosine" or "dot"
-            The distance metric to use. By default "l2" is used.
+            The distance metric to use.
 
         Returns
         -------
@@ -4258,13 +4261,12 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
 
     def bypass_vector_index(self) -> LanceVectorQueryBuilder:
         """
-        If this is called then any vector index is skipped
+        Skip the vector index.
 
-        An exhaustive (flat) search will be performed.  The query vector will
-        be compared to every vector in the table.  At high scales this can be
-        expensive.  However, this is often still useful.  For example, skipping
-        the vector index can give you ground truth results which you can use to
-        calculate your recall to select an appropriate value for nprobes.
+        On an Embedded base-table search, disable ``fast_search`` to scan
+        eligible vectors exhaustively. With fast search enabled, bypassing
+        the index returns no rows. An exact scan can provide ground truth
+        for measuring index recall.
 
         Returns
         -------
@@ -5413,7 +5415,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         Parameters
         ----------
         metric: "l2" or "cosine" or "dot"
-            The distance metric to use. By default "l2" is used.
+            The distance metric to use.
 
         Returns
         -------
@@ -5425,20 +5427,15 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
     def distance_type(
         self, distance_type: Literal["l2", "cosine", "dot"]
     ) -> "LanceHybridQueryBuilder":
-        """Set the distance metric to use.
+        """Set the distance metric for the vector leg of the hybrid search.
 
-        When performing a vector search we try and find the "nearest" vectors according
-        to some kind of distance metric. This parameter controls which distance metric
-        to use.
-
-        Note: if there is a vector index then the distance type used MUST match the
-        distance type used to train the vector index. If this is not done then the
-        results will be invalid.
+        See [index selection][lancedb.query.LanceVectorQueryBuilder.distance_type]
+        for the effect of fast search on the vector leg.
 
         Parameters
         ----------
         distance_type: "l2" or "cosine" or "dot"
-            The distance metric to use. By default "l2" is used.
+            The distance metric to use.
 
         Returns
         -------
@@ -5491,13 +5488,11 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
 
     def bypass_vector_index(self) -> LanceHybridQueryBuilder:
         """
-        If this is called then any vector index is skipped
+        Skip the index on the vector leg of the hybrid search.
 
-        An exhaustive (flat) search will be performed.  The query vector will
-        be compared to every vector in the table.  At high scales this can be
-        expensive.  However, this is often still useful.  For example, skipping
-        the vector index can give you ground truth results which you can use to
-        calculate your recall to select an appropriate value for nprobes.
+        On an Embedded base-table search, disable ``fast_search`` to scan
+        eligible vectors exhaustively. With fast search enabled, bypassing
+        the index returns no vector results.
 
         Returns
         -------
@@ -7712,24 +7707,28 @@ class AsyncVectorQueryBase:
         to use.  See @see {@link IvfPqOptions.distanceType} for more details on the
         different distance metrics available.
 
-        Note: if there is a vector index then the distance type used MUST match the
-        distance type used to train the vector index.  If this is not done then the
-        results will be invalid.
+        On an Embedded base-table search, Lance selects the first index
+        configured for the requested metric. Ordinary queries can fall back to
+        an exact scan. With ``fast_search`` and index use enabled, the query
+        raises ``ValueError`` if some vector index covers current fragments on
+        the column but the selected index is missing or has no coverage. If no
+        vector index covers current fragments, fast search returns no rows.
 
-        By default "l2" is used.
+        Omit the metric to select the first index candidate. Set
+        ``fast_search(False)`` to allow an exact scan with a metric the column
+        supports.
         """
         self._inner.distance_type(distance_type)
         return self
 
     def bypass_vector_index(self) -> Self:
         """
-        If this is called then any vector index is skipped
+        Skip the vector index.
 
-        An exhaustive (flat) search will be performed.  The query vector will
-        be compared to every vector in the table.  At high scales this can be
-        expensive.  However, this is often still useful.  For example, skipping
-        the vector index can give you ground truth results which you can use to
-        calculate your recall to select an appropriate value for nprobes.
+        On an Embedded base-table search, disable ``fast_search`` to scan
+        eligible vectors exhaustively. With fast search enabled, bypassing
+        the index returns no rows. An exact scan can provide ground truth
+        for measuring index recall.
         """
         self._inner.bypass_vector_index()
         return self

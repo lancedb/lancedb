@@ -56,7 +56,7 @@ your latency target. Measure your workload before choosing an index. Pick the ty
 | `IVF_HNSW_SQ` | Best recall/latency for unfiltered search; higher latency variance under selective filters. |
 | `IVF_FLAT` | Required for binary vectors with `hamming`. |
 
-The distance metric is fixed once the index is built. Pick the distance metric based on how the embedding model was trained: `cosine` (unnormalized), `dot` (already-normalized, best performance), `l2` (general-purpose, default), `hamming` (binary). If a query explicitly requests a different metric, the index cannot be used and the query falls back to a brute-force scan; a deployment can be configured to reject that scan on a large table. For parameter tuning, see [Vector Indexing](/indexing/vector-index).
+The distance metric is fixed once the index is built. Pick the metric based on how the embedding model was trained. Use `cosine` for unnormalized vectors, `dot` for normalized vectors, `l2` for general-purpose search, or `hamming` for binary vectors. See [Configure Distance Metric](/search/vector-search#configure-distance-metric) for query selection and fallback, and [Vector Indexing](/indexing/vector-index) for parameter tuning.
 
 #### Scalar indexes {#scalar-indexes}
 

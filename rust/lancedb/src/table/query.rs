@@ -7,6 +7,7 @@ use std::{
     sync::Arc,
 };
 
+mod fast_search;
 mod lsm;
 mod subquery_filter;
 mod tokenizer_models;
@@ -557,7 +558,7 @@ async fn create_plan_canonical(
 
     let mut scanner: Scanner = ds_ref.scan();
 
-    if let (Some(vq), Some(query_vector), Some((column, _, element_type))) =
+    if let (Some(vq), Some(query_vector), Some((column, vector_type, element_type))) =
         (vector_query, query_vector, vector_column)
     {
         let is_binary = matches!(element_type, DataType::UInt8);
@@ -574,6 +575,14 @@ async fn create_plan_canonical(
             scanner.nearest(&column, query_vector, top_k)?;
         } else {
             scanner.nearest(&column, query_vector.as_ref(), top_k)?;
+        }
+
+        if base.fast_search
+            && vq.use_index
+            && let Some(metric) = vq.distance_type
+        {
+            fast_search::check_metric(&ds_ref, &column, &vector_type, &element_type, metric)
+                .await?;
         }
 
         if let Some(approx_mode) = vq.approx_mode {
