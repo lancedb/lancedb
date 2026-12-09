@@ -79,9 +79,10 @@ impl RecordBatchReader for SlowReader {
 async fn cancel_after_commit_keeps_the_write_visible() {
     let table = fresh_table("cancel_after_commit").await;
     let base_version = table.version().await.unwrap();
+    let table_uri = table.uri().await.unwrap();
 
     let hook = CommitHook::new();
-    commit_hook::install(hook.clone());
+    commit_hook::install(&table_uri, hook.clone());
 
     let reader = SlowReader {
         schema: schema(),
@@ -104,7 +105,7 @@ async fn cancel_after_commit_keeps_the_write_visible() {
     hook.after_reached.acquire().await.unwrap().forget();
     task.abort();
     let _ = task.await;
-    commit_hook::clear();
+    commit_hook::clear(&table_uri);
     hook.after_gate.add_permits(1);
 
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -140,9 +141,10 @@ async fn cancel_between_commit_and_update_converges() {
         .await
         .unwrap();
     let base_version = table.version().await.unwrap();
+    let table_uri = table.uri().await.unwrap();
 
     let hook = CommitHook::new();
-    commit_hook::install(hook.clone());
+    commit_hook::install(&table_uri, hook.clone());
 
     let reader = SlowReader {
         schema: schema(),
@@ -168,7 +170,7 @@ async fn cancel_between_commit_and_update_converges() {
         .forget();
     task.abort();
     let _ = task.await;
-    commit_hook::clear();
+    commit_hook::clear(&table_uri);
     hook.commit_before_update_gate.add_permits(1);
 
     tokio::time::sleep(Duration::from_millis(800)).await;

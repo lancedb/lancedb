@@ -1833,7 +1833,8 @@ impl Table {
     /// step runs in its own task precisely so that a commit which landed also
     /// refreshes this table handle, but callers that retry must use an
     /// idempotent write key (or check the table version) rather than assuming
-    /// the previous attempt did nothing.
+    /// the previous attempt did nothing. [`Table::begin_write`] exposes a staged
+    /// write whose commit can be retried against a known write id.
     pub fn add<T: Scannable + 'static>(&self, data: T) -> AddDataBuilder {
         AddDataBuilder::new(
             self.inner.clone(),
