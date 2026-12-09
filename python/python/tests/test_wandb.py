@@ -65,6 +65,10 @@ def test_log_input_records_a_dataset_use_and_reads_the_artifact(wandb, tmp_db):
 
     table.add([{"id": 5}])
     assert open_input(run.artifact, db=tmp_db).to_arrow().to_pylist() == [{"id": 4}]
+    tmp_db.drop_table("samples")
+    tmp_db.create_table("samples", [{"id": 99}])
+    with pytest.raises(ValueError, match="snapshot identity mismatch for 'samples'"):
+        open_input(run.artifact, db=tmp_db)
 
 
 def test_wandb_offline_run_has_no_use_artifact_api(wandb, tmp_db, tmp_path):

@@ -15,6 +15,7 @@ from urllib.request import url2pathname
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from .._table_snapshot import _embedded_generation, _query_snapshot_metadata
 from ..background_loop import LOOP
 from ..permutation import Permutation
 from ..remote.db import RemoteDBConnection
@@ -120,6 +121,7 @@ class _Coordinates(BaseModel):
     name: str
     branch: str = _MAIN
     version: _Version
+    snapshot_identity: Annotated[str, Field(min_length=1)]
 
     @field_validator("uri", "endpoint", "table_uri")
     @classmethod
@@ -147,7 +149,18 @@ class _Coordinates(BaseModel):
             raise ValueError(
                 f"The opened table does not match the location for {self.name!r}"
             )
+        self.verify_snapshot(table)
         return table
+
+    def verify_snapshot(self, table: Table) -> None:
+        if (table.current_branch() or _MAIN) != self.branch or (
+            _snapshot_identity(table, self.version) != self.snapshot_identity
+        ):
+            raise ValueError(
+                f"TableRef snapshot identity mismatch for {self.name!r} "
+                f"on branch {self.branch!r} at version {self.version}; "
+                "the recorded snapshot may have been replaced"
+            )
 
 
 class _PermutationCoordinates(_Coordinates):
@@ -212,13 +225,41 @@ def _snapshot(
     raise TypeError(f"Unsupported Table type: {type(table).__name__}")
 
 
+def _snapshot_identity(table: Table, version: int) -> str:
+    """Identify a persisted snapshot using the handle that will read it."""
+    if isinstance(table, LanceTable):
+        generation = _embedded_generation(table, version)
+        if generation is None:
+            raise NotImplementedError(
+                f"TableRef requires an immutable snapshot identity for {table.name!r}; "
+                "the Embedded manifest has no commit UUID for the requested version"
+            )
+        return generation
+    if isinstance(table, RemoteTable):
+        # The Enterprise query response binds its version and commit identity
+        # to the same server handle. Probe the pinned version with zero rows.
+        query = table.search().select({"snapshot_probe": "1"}).where("false").limit(1)
+        with query.to_batches() as reader:
+            query_version, identity = _query_snapshot_metadata(reader.schema)
+        if query_version != version or identity is None:
+            raise NotImplementedError(
+                f"TableRef requires an immutable snapshot identity for {table.name!r}; "
+                "the Enterprise server must return matching x-lancedb-query-version "
+                "and x-lancedb-query-snapshot headers for the requested version"
+            )
+        return identity
+    raise TypeError(f"Unsupported Table type: {type(table).__name__}")
+
+
 def _coordinates(table: Table) -> dict[str, Any]:
+    version = table.version
     return {
         **_table_location(table),
         "namespace": table.namespace,
         "name": table.name,
         "branch": table.current_branch() or _MAIN,
-        "version": table.version,
+        "version": version,
+        "snapshot_identity": _snapshot_identity(table, version),
     }
 
 
@@ -230,14 +271,13 @@ def _pin_version(table: Table, coords: _Coordinates, pin: bool | str) -> str:
     if existing is None:
         try:
             tags.create(tag, coords.version)
-            return tag
         except Exception:
             # Another caller may have created the tag, or the create response
             # may have been lost. Keep the create error if it did not land.
             existing = tags.list().get(tag)
             if existing is None:
                 raise
-    if existing["version"] == coords.version:
+    if existing is None or existing["version"] == coords.version:
         # Tags.list() exposes version numbers but omits their branches.
         # Resolve the tag on an independent handle to check both.
         tagged = _snapshot(table)
@@ -246,6 +286,7 @@ def _pin_version(table: Table, coords: _Coordinates, pin: bool | str) -> str:
             coords.branch,
             coords.version,
         ):
+            coords.verify_snapshot(tagged)
             return tag
     raise ValueError(f"Tag {tag!r} already names a different table version or branch")
 
@@ -391,7 +432,10 @@ class TableRef:
     Table, Permutation, or StreamingDataset, or
     [from_dict][lancedb.integrations.TableRef.from_dict] to read a saved ref.
     Supply authenticated connections when opening a ref. A ref carries no
-    connection credentials and never copies table data.
+    connection credentials and never copies table data. The base table and
+    any persisted permutation must expose an immutable snapshot identity.
+    Embedded manifests provide a commit UUID. Enterprise servers must report
+    authoritative snapshot headers for queries at the requested version.
 
     Examples
     --------
@@ -469,7 +513,7 @@ class TableRef:
 
     @property
     def spec(self) -> dict[str, Any]:
-        """Copy of the credential-free coordinates, version, and selection."""
+        """Copy of the coordinates, snapshot identity, and selection."""
         return self._spec.model_dump(mode="json", exclude_none=True)
 
     @property
@@ -504,7 +548,7 @@ class TableRef:
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> TableRef:
-        """Load a ref and verify its spec digest."""
+        """Load a ref with snapshot identities and verify its spec digest."""
         retention = value["retention"]
         provenance = value["provenance"]
         if not isinstance(retention, dict) or not isinstance(provenance, dict):
@@ -525,9 +569,19 @@ class TableRef:
     ) -> Table | None:
         if self._spec.permutation is None:
             return None
-        return self._spec.permutation.open(
+        plan = self._spec.permutation.open(
             db if permutation_db is None else permutation_db
         )
+        metadata = plan.schema.metadata or {}
+        base_version = metadata.get(b"base_version")
+        if base_version is not None and (
+            int(base_version) != self._spec.version
+            or metadata.get(b"base_branch", b"main").decode() != self._spec.branch
+        ):
+            raise ValueError(
+                "The TableRef base version differs from the permutation plan"
+            )
+        return plan
 
     def open_permutation(
         self, *, db: DBConnection, permutation_db: DBConnection | None = None

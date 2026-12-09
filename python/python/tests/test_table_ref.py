@@ -10,7 +10,36 @@ import pytest
 from lancedb.integrations import TableRef
 from lancedb.permutation import Permutation, permutation_builder
 from lancedb.schema import blob, blob_uri_array
-from utils import MockPermutationServer, mock_remote_table
+from utils import (
+    ARROW_FILE_CONTENT_TYPE,
+    MockPermutationServer,
+    arrow_file_bytes,
+    mock_remote_table,
+)
+
+
+class _SnapshotServer(MockPermutationServer):
+    def __init__(self):
+        super().__init__()
+        self.snapshot_identity = "v1:" + "a" * 64
+        self.snapshot_versions = []
+
+    def _query(self, request, body):
+        if (body.get("filter") or "").lower() != "false":
+            return super()._query(request, body)
+        version = body["version"]
+        self.snapshot_versions.append(version)
+        payload = arrow_file_bytes(
+            pa.table({"snapshot_probe": pa.array([], pa.int64())})
+        )
+        request.send_response(200)
+        request.send_header("Content-Type", ARROW_FILE_CONTENT_TYPE)
+        request.send_header("Content-Length", str(len(payload)))
+        request.send_header("x-lancedb-query-version", str(version))
+        if self.snapshot_identity is not None:
+            request.send_header("x-lancedb-query-snapshot", self.snapshot_identity)
+        request.end_headers()
+        request.wfile.write(payload)
 
 
 def test_table_ref_snapshot_digest_and_retention(tmp_db, tmp_path):
@@ -19,6 +48,8 @@ def test_table_ref_snapshot_digest_and_retention(tmp_db, tmp_path):
     assert table.tags.list() == {}
     assert ref.provenance["num_rows"] == 1
 
+    snapshot_identity = ref.spec["snapshot_identity"]
+    assert snapshot_identity.startswith("tx:1:")
     spec = {
         "kind": "table",
         "uri": str(tmp_path.resolve()),
@@ -26,6 +57,7 @@ def test_table_ref_snapshot_digest_and_retention(tmp_db, tmp_path):
         "name": "training",
         "branch": "main",
         "version": 1,
+        "snapshot_identity": snapshot_identity,
     }
     canonical = json.dumps(spec, sort_keys=True, separators=(",", ":")).encode()
     assert ref.spec == spec
@@ -47,7 +79,10 @@ def test_table_ref_snapshot_digest_and_retention(tmp_db, tmp_path):
         TableRef.from_source(table, pin="experiment")
     assert table.tags.get_version("experiment") == 1
     assert TableRef.from_source(table).digest != ref.digest
-    restored = TableRef.from_dict(json.loads(json.dumps(ref.to_dict())))
+    table.tags.update("experiment", table.version)
+    restored = TableRef.from_dict(json.loads(json.dumps(custom.to_dict())))
+    assert restored.digest == ref.digest
+    assert restored.retention == {"tag": "experiment"}
     assert restored.open_table(db=lancedb.connect(tmp_path)).to_arrow().to_pylist() == [
         {"id": 1}
     ]
@@ -67,6 +102,19 @@ def test_table_ref_snapshot_digest_and_retention(tmp_db, tmp_path):
     with pytest.raises(ValueError, match="digest does not match"):
         TableRef.from_dict(altered)
     assert ref.spec == spec
+
+
+def test_table_ref_rejects_recreated_base_in_same_session(tmp_path):
+    db = lancedb.connect(tmp_path, session=lancedb.Session())
+    old = TableRef.from_source(db.create_table("training", [{"id": 1}]), pin=True)
+    db.drop_table("training")
+    new = TableRef.from_source(db.create_table("training", [{"id": 999}]), pin=True)
+    assert old.spec["version"] == new.spec["version"] == 1
+    assert old.retention == new.retention
+    assert old.digest != new.digest
+    with pytest.raises(ValueError, match="snapshot identity mismatch for 'training'"):
+        TableRef.from_dict(old.to_dict()).open_table(db=db)
+    assert new.open_table(db=db).to_arrow().to_pylist() == [{"id": 999}]
 
 
 def test_table_ref_preserves_branch_and_checks_existing_tag_branch(tmp_db):
@@ -219,8 +267,57 @@ def test_table_ref_permutation_round_trip(tmp_path):
     assert reopened.take_offsets([0, 1]) == [{"z": 108, "a": 8}, {"z": 109, "a": 9}]
 
 
+def test_table_ref_rejects_recreated_permutation_plan(tmp_path):
+    db = lancedb.connect(tmp_path / "base")
+    plans = lancedb.connect(tmp_path / "plans", session=lancedb.Session())
+    base = db.create_table("training", pa.table({"id": range(8)}))
+    plan = (
+        permutation_builder(base)
+        .split_sequential(fixed=2)
+        .persist(plans, "splits")
+        .execute()
+    )
+    source = Permutation.from_tables(base, plan)
+    recorded = TableRef.from_source(source)
+    wire = recorded.to_dict()
+    for section in ("base", "plan"):
+        incomplete = recorded.to_dict()
+        coords = (
+            incomplete["spec"]
+            if section == "base"
+            else incomplete["spec"]["permutation"]
+        )
+        del coords["snapshot_identity"]
+        canonical = json.dumps(
+            incomplete["spec"], sort_keys=True, separators=(",", ":")
+        )
+        incomplete["digest"] = hashlib.sha256(canonical.encode()).hexdigest()
+        with pytest.raises(ValueError, match="snapshot_identity"):
+            TableRef.from_dict(incomplete)
+
+    assert recorded.open_permutation(db=db, permutation_db=plans).take_offsets(
+        [0, 1]
+    ) == [{"id": 0}, {"id": 1}]
+    reversed_plan = plan.to_arrow().take(pa.array(range(7, -1, -1)))
+    plans.drop_table("splits")
+    replacement = plans.create_table("splits", reversed_plan)
+    fresh = TableRef.from_source(Permutation.from_tables(base, replacement))
+    assert (
+        fresh.spec["permutation"]["version"]
+        == recorded.spec["permutation"]["version"]
+        == 1
+    )
+    assert fresh.digest != recorded.digest
+    with pytest.raises(ValueError, match="snapshot identity mismatch for 'splits'"):
+        TableRef.from_dict(wire).open_permutation(db=db, permutation_db=plans)
+    assert fresh.open_permutation(db=db, permutation_db=plans).take_offsets([0, 1]) == [
+        {"id": 3},
+        {"id": 2},
+    ]
+
+
 def test_table_ref_enterprise_base_and_embedded_plan(tmp_db):
-    server = MockPermutationServer()
+    server = _SnapshotServer()
     with mock_remote_table(server) as base:
         plan = (
             permutation_builder(base)
@@ -242,6 +339,27 @@ def test_table_ref_enterprise_base_and_embedded_plan(tmp_db):
         )
         assert restored.take_offsets([1, 0]) == [{"id": 6}, {"id": 5}]
         assert server.takes[-1]["version"] == 1
+        assert server.snapshot_versions == [1, 1]
+
+        server.publish_version(1, range(100, 108))
+        server.snapshot_identity = "v1:" + "b" * 64
+        new_ref = TableRef.from_source(new_db.open_table(server.name))
+        assert new_ref.spec["snapshot_identity"] != ref.spec["snapshot_identity"]
+        with pytest.raises(
+            ValueError, match="snapshot identity mismatch for 'remote_data'"
+        ):
+            TableRef.from_dict(ref.to_dict()).open_permutation(
+                db=new_db, permutation_db=tmp_db
+            )
+
+
+def test_table_ref_requires_authoritative_enterprise_snapshot():
+    server = _SnapshotServer()
+    with mock_remote_table(server) as table:
+        server.snapshot_identity = None
+        with pytest.raises(NotImplementedError, match="x-lancedb-query-snapshot"):
+            TableRef.from_source(table, pin=True)
+    assert server.snapshot_versions == [1]
 
 
 def test_table_ref_rejects_unpersisted_permutation(tmp_db):

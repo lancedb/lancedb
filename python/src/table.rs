@@ -2149,6 +2149,26 @@ impl Table {
         })
     }
 
+    /// Read the commit UUID from the visible native manifest without reopening it.
+    pub fn _manifest_transaction_id(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let Some(dataset) = inner.dataset() else {
+                return Ok(None);
+            };
+            let dataset = dataset.get().await.infer_error()?;
+            let manifest = dataset.manifest();
+            let uuid = manifest
+                .transaction_file
+                .as_deref()
+                .and_then(|file| file.strip_suffix(".txn"))
+                .and_then(|file| file.split_once('-'))
+                .and_then(|(_, uuid)| uuid::Uuid::parse_str(uuid).ok())
+                .filter(|uuid| !uuid.is_nil());
+            Ok(uuid.map(|uuid| (manifest.version, uuid.to_string())))
+        })
+    }
+
     /// The branch to reattach to after time travel, for pickle reopen state.
     pub fn _tracking_branch(&self) -> PyResult<Option<String>> {
         let inner = self.inner_ref()?;

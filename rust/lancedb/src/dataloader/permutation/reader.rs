@@ -16,7 +16,7 @@ use crate::error::Error;
 use crate::query::{
     ExecutableQuery, QueryBase, QueryExecutionOptions, QueryFilter, QueryRequest, Select,
 };
-use crate::table::{AnyQuery, BaseTable, Filter};
+use crate::table::{AnyQuery, BaseTable, Filter, NativeTableExt};
 use crate::{Result, Table};
 use arrow::array::AsArray;
 use arrow::compute::concat_batches;
@@ -119,6 +119,19 @@ impl PermutationReader {
             .get(BASE_BRANCH_CONFIG_KEY)
             .map(String::as_str)
             .unwrap_or(MAIN_BRANCH);
+        if let Some(native) = base_table.as_native()
+            && native.dataset.time_travel_version() == Some(version)
+            && native.current_branch().as_deref().unwrap_or(MAIN_BRANCH) == branch
+        {
+            // The caller may have verified this exact manifest already.
+            // Copy the pin without resolving the reusable branch/version again.
+            let snapshot = base_table.checkout_current().await?;
+            if snapshot.version().await? == version
+                && snapshot.current_branch().as_deref().unwrap_or(MAIN_BRANCH) == branch
+            {
+                return Ok(snapshot);
+            }
+        }
         base_table
             .checkout_branch_version(branch, Some(version))
             .await
