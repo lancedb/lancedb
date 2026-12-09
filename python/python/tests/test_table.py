@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
+import asyncio
 import ctypes
 import gc
 import json
@@ -16,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, localcontext
 from time import sleep
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Any, List
 from unittest.mock import MagicMock, patch
 
@@ -2709,6 +2710,7 @@ def test_create_index_method(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     # Test with target_partition_size
@@ -2735,6 +2737,7 @@ def test_create_index_method(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     # target_partition_size has a default value,
@@ -2760,6 +2763,7 @@ def test_create_index_method(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     table.create_index(
@@ -2777,6 +2781,7 @@ def test_create_index_method(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     table.create_index(
@@ -2798,6 +2803,7 @@ def test_create_index_method(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     table.create_index(
@@ -2819,6 +2825,7 @@ def test_create_index_method(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
 
@@ -2927,6 +2934,28 @@ def test_create_index_cuda_failure_suggests_cpu(
     to_lance.return_value.create_index.assert_not_called()
 
 
+def test_accelerated_index_progress_callback(mem_db: DBConnection, monkeypatch):
+    table = mem_db.create_table("test", [{"vector": [1.0, 2.0]}])
+    dataset = MagicMock()
+    monkeypatch.setattr(table, "to_lance", lambda: dataset)
+    monkeypatch.setattr(table_module, "_validate_index_accelerator", lambda _: None)
+    events = []
+
+    table.create_index(
+        "vector", config=IvfPq(accelerator="cuda"), progress=events.append
+    )
+    payload = {
+        "event": "progress",
+        "stage": "shuffle",
+        "completed": 8,
+        "total": 10,
+        "unit": "rows",
+    }
+    callback = dataset.create_index.call_args.kwargs["progress_callback"]
+    callback(SimpleNamespace(**payload))
+    assert events == [payload]
+
+
 @patch("lancedb.table.AsyncTable.create_index")
 def test_create_index_name_and_train_parameters(
     mock_create_index, mem_db: DBConnection
@@ -2951,6 +2980,7 @@ def test_create_index_name_and_train_parameters(
         name="my_custom_index",
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     # Test with train=False
@@ -2963,6 +2993,7 @@ def test_create_index_name_and_train_parameters(
         name=None,
         train=False,
         exist_ok=False,
+        progress=None,
     )
 
     # Test with both name and train
@@ -2975,6 +3006,7 @@ def test_create_index_name_and_train_parameters(
         name="my_index_name",
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
 
@@ -3029,6 +3061,7 @@ def test_create_index_column_first_with_legacy_params(
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
 
@@ -3078,6 +3111,7 @@ def test_create_index_new_api(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     # Scalar index via new API
@@ -3090,6 +3124,7 @@ def test_create_index_new_api(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     # FTS index via new API
@@ -3102,6 +3137,7 @@ def test_create_index_new_api(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
 
@@ -4753,6 +4789,86 @@ def test_merge_insert(mem_db: DBConnection):
         )
 
 
+class _MergeInsertRecorder:
+    def __init__(self, inner):
+        self._inner = inner
+        self.timeouts = []
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    async def execute_merge_insert(self, data, options, *, retries=None):
+        self.timeouts.append(options["timeout"])
+        return await self._inner.execute_merge_insert(data, options, retries=retries)
+
+
+def test_merge_insert_timeout_reuse_sync(tmp_path, monkeypatch):
+    table = lancedb.connect(tmp_path).create_table(
+        "test", pa.table({"id": [1], "value": ["old"]})
+    )
+    recorder = _MergeInsertRecorder(table._table._inner)
+    monkeypatch.setattr(table._table, "_inner", recorder)
+    builder = (
+        table.merge_insert("id").when_matched_update_all().when_not_matched_insert_all()
+    )
+
+    builder.execute([{"id": 1, "value": "updated"}], timeout=timedelta(seconds=30))
+    builder.execute([{"id": 2, "value": "inserted"}])
+
+    assert recorder.timeouts == [timedelta(seconds=30), None]
+    assert table.to_arrow().sort_by("id").to_pylist() == [
+        {"id": 1, "value": "updated"},
+        {"id": 2, "value": "inserted"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_merge_insert_timeout_reuse_async(tmp_path, monkeypatch):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("test", pa.table({"id": [1], "value": ["old"]}))
+    recorder = _MergeInsertRecorder(table._inner)
+    monkeypatch.setattr(table, "_inner", recorder)
+    builder = (
+        table.merge_insert("id").when_matched_update_all().when_not_matched_insert_all()
+    )
+
+    await builder.execute(
+        [{"id": 1, "value": "updated"}], timeout=timedelta(seconds=30)
+    )
+    await builder.execute([{"id": 2, "value": "inserted"}])
+
+    assert recorder.timeouts == [timedelta(seconds=30), None]
+    assert (await table.to_arrow()).sort_by("id").to_pylist() == [
+        {"id": 1, "value": "updated"},
+        {"id": 2, "value": "inserted"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_merge_insert_timeout_concurrent_reuse_async(tmp_path, monkeypatch):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("test", pa.table({"id": [1], "value": ["old"]}))
+    recorder = _MergeInsertRecorder(table._inner)
+    monkeypatch.setattr(table, "_inner", recorder)
+    builder = (
+        table.merge_insert("id").when_matched_update_all().when_not_matched_insert_all()
+    )
+
+    await asyncio.gather(
+        builder.execute([{"id": 1, "value": "updated"}], timeout=timedelta(seconds=30)),
+        builder.execute([{"id": 2, "value": "inserted"}]),
+    )
+
+    assert sorted(recorder.timeouts, key=lambda timeout: timeout is None) == [
+        timedelta(seconds=30),
+        None,
+    ]
+    assert (await table.to_arrow()).sort_by("id").to_pylist() == [
+        {"id": 1, "value": "updated"},
+        {"id": 2, "value": "inserted"},
+    ]
+
+
 def test_merge_insert_with_schema_metadata(mem_db: DBConnection):
     schema = pa.schema(
         [pa.field("id", pa.int64()), pa.field("value", pa.string())],
@@ -5084,6 +5200,43 @@ def test_merge_insert_subschema(mem_db: DBConnection, data_format):
         {"id": [0, 1, 2, 3], "a": [1.0, 2.0, 3.0, None], "c": ["x", "x", "y", "y"]}
     )
     assert table.to_arrow().sort_by("id") == expected
+
+
+@pytest.mark.parametrize(
+    "source, expected",
+    [
+        (None, None),
+        ({"nested": None}, {"nested": None}),
+        ({"nested": {"a": 2}}, {"nested": {"a": 2, "b": "keep"}}),
+    ],
+    ids=["outer-null", "nested-null", "partial-struct"],
+)
+def test_merge_insert_struct_subschema(mem_db: DBConnection, source, expected):
+    nested = pa.field(
+        "nested",
+        pa.struct([("a", pa.int64()), ("b", pa.string())]),
+        metadata={b"custom": b"nested"},
+    )
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            pa.field("info", pa.struct([nested]), metadata={b"custom": b"value"}),
+            ("label", pa.string()),
+        ]
+    )
+    initial = pa.Table.from_pylist(
+        [{"id": 1, "info": {"nested": {"a": 1, "b": "keep"}}, "label": "kept"}],
+        schema=schema,
+    )
+    table = mem_db.create_table("struct_subschema", data=initial)
+    updates = pa.table({"id": [1], "info": [source]})
+
+    result = table.merge_insert("id").when_matched_update_all().execute(updates)
+
+    assert result.num_updated_rows == 1
+    output = table.to_arrow()
+    assert output.schema.equals(schema, check_metadata=True)
+    assert output.to_pylist() == [{"id": 1, "info": expected, "label": "kept"}]
 
 
 def test_repeated_partial_merge_insert_with_scalar_index(mem_db: DBConnection):

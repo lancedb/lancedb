@@ -7,7 +7,7 @@ import io
 import os
 import urllib.parse as urlparse
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, List, Union
+from typing import TYPE_CHECKING, List, Optional, Union
 from urllib.request import url2pathname
 
 import numpy as np
@@ -106,7 +106,7 @@ class OpenClipEmbeddings(EmbeddingFunction):
 
     def compute_source_embeddings(
         self, images: IMAGES, *args, **kwargs
-    ) -> List[np.array]:
+    ) -> List[Optional[np.array]]:
         """
         Get the embeddings for the given images
         """
@@ -118,16 +118,23 @@ class OpenClipEmbeddings(EmbeddingFunction):
             embeddings.extend(self._parallel_get(batch))
         return embeddings
 
-    def _parallel_get(self, images: Union[List[str], List[bytes]]) -> List[np.ndarray]:
+    def _parallel_get(
+        self, images: Union[List[str], List[bytes]]
+    ) -> List[Optional[np.ndarray]]:
         """
         Issue concurrent requests to retrieve the image data
         """
         with concurrent.futures.ThreadPoolExecutor() as executor:
+            # A null row has no embedding; don't try to load it as an image.
             futures = [
-                executor.submit(self.generate_image_embedding, image)
+                None
+                if image is None
+                else executor.submit(self.generate_image_embedding, image)
                 for image in images
             ]
-            return [future.result() for future in tqdm(futures)]
+            return [
+                None if future is None else future.result() for future in tqdm(futures)
+            ]
 
     def generate_image_embedding(
         self, image: Union[str, bytes, os.PathLike[str], "PIL.Image.Image"]

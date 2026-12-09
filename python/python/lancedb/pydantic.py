@@ -277,6 +277,23 @@ def _py_type_to_arrow_type(py_type: Type[Any], field: FieldInfo) -> pa.DataType:
                 f"{py_type}. All values of a Literal must have the same type."
             )
         return _pydantic_type_to_arrow_type(value_types.pop(), field)
+    elif getattr(py_type, "__origin__", None) in (set, frozenset):
+        # Stored as a list of its elements.
+        args = getattr(py_type, "__args__", None)
+        if not args:
+            raise TypeError(
+                "Converting Pydantic type to Arrow Type: unsupported type "
+                f"{py_type}. Specify the element type, e.g. set[int] instead "
+                "of a bare set."
+            )
+        if _contains_model(args[0]):
+            # model_dump() turns each model into a dict, which cannot go in a set.
+            raise TypeError(
+                "Converting Pydantic type to Arrow Type: unsupported type "
+                f"{py_type}. Pydantic cannot dump a set of models, so it cannot "
+                "be written. Use a List of the model instead."
+            )
+        return _pydantic_list_child_to_arrow(args[0], field)
     elif getattr(py_type, "__origin__", None) in (list, tuple, Sequence):
         # A bare, unparameterised ``typing.List`` / ``typing.Tuple`` matches this
         # branch (its ``__origin__`` is ``list`` / ``tuple``) but has no
@@ -379,6 +396,14 @@ def _pydantic_list_child_to_arrow(child: Any, field: FieldInfo) -> pa.DataType:
             pa.field("item", _pydantic_type_to_arrow_type(unwrapped, field), True)
         )
     return pa.list_(_pydantic_type_to_arrow_type(child, field))
+
+
+def _contains_model(tp: Any) -> bool:
+    """Whether a Pydantic model appears anywhere in a type annotation."""
+    if get_origin(tp) is None and inspect.isclass(tp):
+        if issubclass(tp, pydantic.BaseModel):
+            return True
+    return any(_contains_model(arg) for arg in get_args(tp))
 
 
 def _literal_values_without_none(literal: Any) -> tuple:
@@ -662,6 +687,13 @@ def _model_value_to_arrow_compatible(value: Any) -> Any:
                 "the timezone offset or store it in a separate field."
             )
         return value
+    if isinstance(value, (set, frozenset)):
+        # A set is written as a list. Sort it when the elements allow, so that the
+        # stored order does not depend on hashing.
+        try:
+            value = sorted(value)
+        except TypeError:
+            value = list(value)
     if isinstance(value, dict):
         # Keys of dict fields, which are stored as maps, need the same conversion.
         return {

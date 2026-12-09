@@ -92,6 +92,60 @@ async def binary_table(db_async):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("async_api", [False, True], ids=["sync", "async"])
+async def test_create_index_progress(some_table: AsyncTable, tmp_path, async_api):
+    events = []
+    config = IvfFlat(num_partitions=2)
+    if async_api:
+        await some_table.create_index("vector", config=config, progress=events.append)
+    else:
+        table = lancedb.connect(tmp_path).open_table(some_table.name)
+        table.create_index("vector", config=config, progress=events.append)
+
+    starts = [event for event in events if event["event"] == "start"]
+    updates = [event for event in events if event["event"] == "progress"]
+    completes = [event for event in events if event["event"] == "complete"]
+    assert starts and updates and completes
+    assert all(event["unit"] != "" for event in events)
+    assert [event["stage"] for event in starts] == [
+        event["stage"] for event in completes
+    ]
+
+    training = [event for event in events if event["stage"] == "train_ivf"]
+    assert len(training) >= 3
+    start, *updates, complete = training
+    assert start["event"] == "start"
+    assert start["completed"] == 0
+    assert start["total"] > 0
+    assert all(event["total"] == start["total"] for event in training)
+    assert all(event["unit"] == "iterations" for event in training)
+    assert all(event["event"] == "progress" for event in updates)
+    assert complete["event"] == "complete"
+    assert complete["completed"] == updates[-1]["completed"] > 0
+    assert [index.name for index in await some_table.list_indices()] == ["vector_idx"]
+
+
+@pytest.mark.asyncio
+async def test_create_index_progress_requires_callable(some_table: AsyncTable):
+    with pytest.raises(TypeError, match="progress must be a callable"):
+        await some_table.create_index("id", config=BTree(), progress=True)
+    assert await some_table.list_indices() == []
+
+
+@pytest.mark.asyncio
+async def test_create_index_progress_callback_error(some_table: AsyncTable):
+    events = []
+
+    def fail_progress(event):
+        events.append(event)
+        raise RuntimeError("observer failed")
+
+    await some_table.create_index("id", config=BTree(), progress=fail_progress)
+    assert events
+    assert [index.name for index in await some_table.list_indices()] == ["id_idx"]
+
+
+@pytest.mark.asyncio
 async def test_create_index_async_returns_done_job(some_table: AsyncTable):
     job = await some_table.create_index_async("id", config=BTree())
     assert job.id() is None
