@@ -523,7 +523,11 @@ pub trait QueryBase {
     /// Users can use [`crate::Table::optimize`] to merge new data into the index, and make the
     /// new data available for fast search.
     ///
-    /// By default, it is false.
+    /// Embedded queries default to `false`. Enterprise REST queries use the
+    /// deployment default when fast search is unset.
+    ///
+    /// For the effect of an explicit metric on Embedded base-table searches,
+    /// see [`VectorQuery::distance_type`].
     fn fast_search(self) -> Self;
 
     /// If this is called then filtering will happen after the vector search instead of
@@ -724,6 +728,35 @@ pub struct QueryExecutionOptions {
     /// This only affects remote distributed query plans. Local query execution
     /// ignores this option.
     pub analyze_plan_distributed_metrics: AnalyzePlanDistributedMetrics,
+    /// Maximum number of bytes to buffer from storage before applying I/O
+    /// backpressure on local Embedded scans.
+    ///
+    /// Must be greater than zero when set (`0` is rejected rather than
+    /// disabling backpressure). Bounds storage I/O scheduler buffering only,
+    /// not total process RSS. Supported only on local Embedded base-table scans.
+    pub io_buffer_size: Option<u64>,
+    /// Maximum number of batches to decode concurrently on local Embedded scans.
+    ///
+    /// Must be greater than zero when set. Supported only on local Embedded
+    /// base-table scans.
+    pub batch_readahead: Option<usize>,
+    /// Maximum number of fragments whose storage reads may be scheduled
+    /// concurrently on local Embedded scans.
+    ///
+    /// Must be greater than zero when set. Applies even when `scan_in_order`
+    /// is enabled; set to `1` to avoid overlapping fragment I/O. Supported
+    /// only on local Embedded base-table scans.
+    pub fragment_readahead: Option<usize>,
+    /// Approximate target batch size in bytes for local Embedded scans.
+    ///
+    /// Must be greater than zero when set. This is a **soft target**, not a
+    /// hard memory cap: V2.1+ files use schema estimates plus post-decode
+    /// feedback, single oversized rows still make forward progress, and legacy
+    /// V2.0 files ignore this setting with a warning. When `max_batch_length`
+    /// is also positive, both limits apply and whichever is reached first
+    /// determines the batch size. Supported only on local Embedded base-table
+    /// scans.
+    pub batch_size_bytes: Option<u64>,
     // An omitted batch length keeps the server's batch sizes for Enterprise
     // queries. Embedded queries and takes still use the numeric default.
     pub(crate) use_server_batch_length: bool,
@@ -735,6 +768,10 @@ impl Default for QueryExecutionOptions {
             max_batch_length: 1024,
             timeout: None,
             analyze_plan_distributed_metrics: AnalyzePlanDistributedMetrics::Aggregate,
+            io_buffer_size: None,
+            batch_readahead: None,
+            fragment_readahead: None,
+            batch_size_bytes: None,
             use_server_batch_length: false,
         }
     }
@@ -747,6 +784,56 @@ impl QueryExecutionOptions {
         self.use_server_batch_length = max_batch_length.is_none();
         self.max_batch_length = max_batch_length.unwrap_or(Self::default().max_batch_length);
         self
+    }
+
+    pub(crate) fn has_scan_memory_bounds(&self) -> bool {
+        self.io_buffer_size.is_some()
+            || self.batch_readahead.is_some()
+            || self.fragment_readahead.is_some()
+            || self.batch_size_bytes.is_some()
+    }
+
+    pub(crate) fn validate_scan_memory_bounds(&self) -> Result<()> {
+        if self.io_buffer_size == Some(0) {
+            return Err(Error::InvalidInput {
+                message: "io_buffer_size must be greater than 0".to_string(),
+            });
+        }
+        if self.batch_readahead == Some(0) {
+            return Err(Error::InvalidInput {
+                message: "batch_readahead must be greater than 0".to_string(),
+            });
+        }
+        if self.fragment_readahead == Some(0) {
+            return Err(Error::InvalidInput {
+                message: "fragment_readahead must be greater than 0".to_string(),
+            });
+        }
+        if self.batch_size_bytes == Some(0) {
+            return Err(Error::InvalidInput {
+                message: "batch_size_bytes must be greater than 0".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reject_scan_memory_bounds_for(&self, context: &str) -> Result<()> {
+        self.validate_scan_memory_bounds()?;
+        if self.has_scan_memory_bounds() {
+            return Err(Error::NotSupported {
+                message: format!(
+                    "scan memory options (io_buffer_size, batch_readahead, fragment_readahead, batch_size_bytes) are not supported for {context}"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn copy_scan_memory_bounds_from(&mut self, other: &Self) {
+        self.io_buffer_size = other.io_buffer_size;
+        self.batch_readahead = other.batch_readahead;
+        self.fragment_readahead = other.fragment_readahead;
+        self.batch_size_bytes = other.batch_size_bytes;
     }
 
     fn without_output_batch_length_limit(&self) -> Self {
@@ -879,6 +966,23 @@ pub trait ExecutableQuery {
     /// and is useful for debugging query performance.
     fn explain_plan(&self, verbose: bool) -> impl Future<Output = Result<String>> + Send;
 
+    /// Explain the plan for a query using the given execution options.
+    ///
+    /// Validates execution options (including local scan memory bounds) and
+    /// builds the plan with them.
+    fn explain_plan_with_options(
+        &self,
+        verbose: bool,
+        options: QueryExecutionOptions,
+    ) -> impl Future<Output = Result<String>> + Send {
+        let valid = options.validate_scan_memory_bounds();
+        let fut = valid.is_ok().then(|| self.explain_plan(verbose));
+        async move {
+            valid?;
+            fut.expect("validated ok above").await
+        }
+    }
+
     /// Execute the query and display the runtime metrics
     ///
     /// This shows the same plan as [`ExecutableQuery::explain_plan`] but includes runtime metrics.
@@ -901,7 +1005,15 @@ pub trait ExecutableQuery {
     /// This can be useful when the selection for a query is built dynamically as it is not always
     /// obvious what the output schema will be.
     fn output_schema(&self) -> impl Future<Output = Result<SchemaRef>> + Send {
-        self.create_plan(QueryExecutionOptions::default())
+        self.output_schema_with_options(QueryExecutionOptions::default())
+    }
+
+    #[doc(hidden)]
+    fn output_schema_with_options(
+        &self,
+        options: QueryExecutionOptions,
+    ) -> impl Future<Output = Result<SchemaRef>> + Send {
+        self.create_plan(options)
             .and_then(|plan| std::future::ready(Ok(plan.schema())))
     }
 }
@@ -1432,10 +1544,15 @@ impl ExecutableQuery for Query {
     }
 
     async fn output_schema(&self) -> Result<SchemaRef> {
-        let input = self
-            .create_plan(QueryExecutionOptions::default())
-            .await?
-            .schema();
+        self.output_schema_with_options(QueryExecutionOptions::default())
+            .await
+    }
+
+    async fn output_schema_with_options(
+        &self,
+        options: QueryExecutionOptions,
+    ) -> Result<SchemaRef> {
+        let input = self.create_plan(options).await?.schema();
         match self.single_search_rerank() {
             Some(rerank) => rerank.output_schema(&input).await,
             None => Ok(input),
@@ -1447,6 +1564,7 @@ impl ExecutableQuery for Query {
         options: QueryExecutionOptions,
         fields: MetadataRequest,
     ) -> Result<QueryResult> {
+        options.validate_scan_memory_bounds()?;
         if fields.total_hits == TrackTotalHits::Off {
             return Ok(QueryResult::from_batches(
                 self.execute_with_options(options).await?,
@@ -1462,6 +1580,17 @@ impl ExecutableQuery for Query {
     async fn explain_plan(&self, verbose: bool) -> Result<String> {
         let query = AnyQuery::Query(self.request.clone());
         self.parent.explain_plan(&query, verbose).await
+    }
+
+    async fn explain_plan_with_options(
+        &self,
+        verbose: bool,
+        options: QueryExecutionOptions,
+    ) -> Result<String> {
+        let query = AnyQuery::Query(self.request.clone());
+        self.parent
+            .explain_plan_with_options(&query, verbose, options)
+            .await
     }
 
     async fn analyze_plan_with_options(&self, options: QueryExecutionOptions) -> Result<String> {
@@ -1954,11 +2083,16 @@ impl VectorQuery {
     /// use.  See [`DistanceType`] for more details on the different distance metrics
     /// available.
     ///
-    /// Note: if there is a vector index then the distance type used MUST match the distance
-    /// type used to train the vector index.  If this is not done then the results will be
-    /// invalid.
+    /// On an Embedded base-table search, Lance selects the first index configured
+    /// for the requested metric. Ordinary queries can fall back to an exact scan.
+    /// With [`QueryBase::fast_search`] and index use enabled, the query
+    /// returns [`crate::Error::InvalidInput`] if some vector index covers current
+    /// fragments on the column but the selected index is missing or has no
+    /// coverage. If no vector index covers current fragments, fast search
+    /// returns no rows.
     ///
-    /// By default [`DistanceType::L2`] is used.
+    /// Omit the metric to select the first index candidate. Disable `fast_search`
+    /// to allow an exact scan with a metric the column supports.
     pub fn distance_type(mut self, distance_type: DistanceType) -> Self {
         self.request.distance_type = Some(distance_type);
         self
@@ -1975,13 +2109,12 @@ impl VectorQuery {
         self
     }
 
-    /// If this is called then any vector index is skipped
+    /// Skip the vector index.
     ///
-    /// An exhaustive (flat) search will be performed.  The query vector will
-    /// be compared to every vector in the table.  At high scales this can be
-    /// expensive.  However, this is often still useful.  For example, skipping
-    /// the vector index can give you ground truth results which you can use to
-    /// calculate your recall to select an appropriate value for nprobes.
+    /// On an Embedded base-table search, disable [`QueryBase::fast_search`]
+    /// to scan eligible vectors exhaustively. With fast search enabled,
+    /// bypassing the index returns no rows. An exact scan can provide ground
+    /// truth for measuring index recall.
     pub fn bypass_vector_index(mut self) -> Self {
         self.request.use_index = false;
         self
@@ -1990,6 +2123,17 @@ impl VectorQuery {
     /// Share one eligibility plan when a binding executes its hybrid legs separately.
     #[doc(hidden)]
     pub async fn share_subquery_filter_with(&mut self, fts_query: &mut Query) -> Result<()> {
+        self.share_subquery_filter_with_options(fts_query, &QueryExecutionOptions::default())
+            .await
+    }
+
+    #[doc(hidden)]
+    pub async fn share_subquery_filter_with_options(
+        &mut self,
+        fts_query: &mut Query,
+        options: &QueryExecutionOptions,
+    ) -> Result<()> {
+        options.validate_scan_memory_bounds()?;
         let Some(table) = self.parent.as_native() else {
             return Ok(());
         };
@@ -2003,7 +2147,7 @@ impl VectorQuery {
             return Ok(());
         }
         fts.check_filter()?;
-        let prepared = crate::table::query::prepare_hybrid_subquery(table, base).await?;
+        let prepared = crate::table::query::prepare_hybrid_subquery(table, base, options).await?;
         fts_query.request.prepared_subquery = prepared.clone();
         self.request.base.prepared_subquery = prepared;
         Ok(())
@@ -2013,6 +2157,12 @@ impl VectorQuery {
         &self,
         options: QueryExecutionOptions,
     ) -> Result<SendableRecordBatchStream> {
+        options.validate_scan_memory_bounds()?;
+        if self.parent.as_native().is_none() {
+            options.reject_scan_memory_bounds_for(
+                "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
+            )?;
+        }
         // WAL-PK-FUSION: without the fallback, this body is `run_hybrid`'s,
         // with its `pk_fusion` branches taken as `None`.
         wal_fusion::with_pk_fallback(self, |pk_fusion| {
@@ -2065,7 +2215,7 @@ impl VectorQuery {
             }
         }
         vector_query
-            .share_subquery_filter_with(&mut fts_query)
+            .share_subquery_filter_with_options(&mut fts_query, &internal_options)
             .await?;
         let (fts_results, vec_results) = try_join!(
             fts_query.inner_execute_with_options(internal_options.clone()),
@@ -2338,10 +2488,15 @@ impl ExecutableQuery for VectorQuery {
     }
 
     async fn output_schema(&self) -> Result<SchemaRef> {
-        let input = self
-            .create_plan(QueryExecutionOptions::default())
-            .await?
-            .schema();
+        self.output_schema_with_options(QueryExecutionOptions::default())
+            .await
+    }
+
+    async fn output_schema_with_options(
+        &self,
+        options: QueryExecutionOptions,
+    ) -> Result<SchemaRef> {
+        let input = self.create_plan(options).await?.schema();
         match self.single_search_rerank() {
             Some(rerank) => rerank.output_schema(&input).await,
             None => Ok(input),
@@ -2351,6 +2506,17 @@ impl ExecutableQuery for VectorQuery {
     async fn explain_plan(&self, verbose: bool) -> Result<String> {
         let query = AnyQuery::VectorQuery(self.request.clone());
         self.parent.explain_plan(&query, verbose).await
+    }
+
+    async fn explain_plan_with_options(
+        &self,
+        verbose: bool,
+        options: QueryExecutionOptions,
+    ) -> Result<String> {
+        let query = AnyQuery::VectorQuery(self.request.clone());
+        self.parent
+            .explain_plan_with_options(&query, verbose, options)
+            .await
     }
 
     async fn analyze_plan_with_options(&self, options: QueryExecutionOptions) -> Result<String> {
@@ -3092,6 +3258,16 @@ pub(crate) async fn create_take_plan(
     options: QueryExecutionOptions,
     preserve_order: bool,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    options.validate_scan_memory_bounds()?;
+    if parent
+        .as_any()
+        .downcast_ref::<crate::table::NativeTable>()
+        .is_none()
+    {
+        options.reject_scan_memory_bounds_for(
+            "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
+        )?;
+    }
     let TakeLookup {
         request,
         indices,
@@ -3138,6 +3314,33 @@ pub(crate) async fn explain_take_plan(
     verbose: bool,
     preserve_order: bool,
 ) -> Result<String> {
+    explain_take_plan_with_options(
+        parent,
+        request,
+        verbose,
+        preserve_order,
+        QueryExecutionOptions::default(),
+    )
+    .await
+}
+
+pub(crate) async fn explain_take_plan_with_options(
+    parent: &dyn BaseTable,
+    request: &QueryRequest,
+    verbose: bool,
+    preserve_order: bool,
+    options: QueryExecutionOptions,
+) -> Result<String> {
+    options.validate_scan_memory_bounds()?;
+    if parent
+        .as_any()
+        .downcast_ref::<crate::table::NativeTable>()
+        .is_none()
+    {
+        options.reject_scan_memory_bounds_for(
+            "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
+        )?;
+    }
     let TakeLookup {
         request,
         indices,
@@ -3148,7 +3351,7 @@ pub(crate) async fn explain_take_plan(
         ..
     } = TakeQuery::prepare_take_lookup(parent, request, preserve_order).await?;
     let lookup = parent
-        .explain_plan(&AnyQuery::Query(request), verbose)
+        .explain_plan_with_options(&AnyQuery::Query(request), verbose, options)
         .await?;
     let explanation = TakeQuery::wrap_take_explanation(
         &lookup,
@@ -3188,6 +3391,12 @@ impl HasQuery for TakeQuery {
 
 impl ExecutableQuery for TakeQuery {
     async fn create_plan(&self, options: QueryExecutionOptions) -> Result<Arc<dyn ExecutionPlan>> {
+        options.validate_scan_memory_bounds()?;
+        if self.parent.as_native().is_none() {
+            options.reject_scan_memory_bounds_for(
+                "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
+            )?;
+        }
         if self.request.has_take() {
             return create_take_plan(
                 self.parent.as_ref(),
@@ -3206,6 +3415,12 @@ impl ExecutableQuery for TakeQuery {
         &self,
         options: QueryExecutionOptions,
     ) -> Result<SendableRecordBatchStream> {
+        options.validate_scan_memory_bounds()?;
+        if self.parent.as_native().is_none() {
+            options.reject_scan_memory_bounds_for(
+                "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
+            )?;
+        }
         if self.request.has_take() {
             let plan = self.create_plan(options.clone()).await?;
             let inner = execute_plan(plan, Default::default())?;
@@ -3225,21 +3440,45 @@ impl ExecutableQuery for TakeQuery {
     }
 
     async fn explain_plan(&self, verbose: bool) -> Result<String> {
+        self.explain_plan_with_options(verbose, QueryExecutionOptions::default())
+            .await
+    }
+
+    async fn explain_plan_with_options(
+        &self,
+        verbose: bool,
+        options: QueryExecutionOptions,
+    ) -> Result<String> {
+        options.validate_scan_memory_bounds()?;
+        if self.parent.as_native().is_none() {
+            options.reject_scan_memory_bounds_for(
+                "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
+            )?;
+        }
         if self.request.has_take() {
-            return explain_take_plan(
+            return explain_take_plan_with_options(
                 self.parent.as_ref(),
                 &self.request,
                 verbose,
                 self.request.preserve_order,
+                options,
             )
             .await;
         }
 
         let query = AnyQuery::Query(self.request.clone());
-        self.parent.explain_plan(&query, verbose).await
+        self.parent
+            .explain_plan_with_options(&query, verbose, options)
+            .await
     }
 
     async fn analyze_plan_with_options(&self, options: QueryExecutionOptions) -> Result<String> {
+        options.validate_scan_memory_bounds()?;
+        if self.parent.as_native().is_none() || self.parent.analyze_plan_is_remote() {
+            options.reject_scan_memory_bounds_for(
+                "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
+            )?;
+        }
         if self.request.has_take() {
             if self.parent.analyze_plan_is_remote() {
                 let request = prepare_take_request(self.parent.as_ref(), &self.request).await?;

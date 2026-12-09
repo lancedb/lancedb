@@ -42,7 +42,6 @@ use lance_namespace::LanceNamespace;
 use lance_namespace::error::NamespaceError;
 use lance_namespace::models::DescribeTableRequest;
 use lance_table::format::{BasePath, Manifest};
-use lance_table::io::commit::CommitHandler;
 use lance_table::io::commit::ManifestNamingScheme;
 use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
 use serde::{Deserialize, Serialize};
@@ -685,7 +684,17 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     ) -> Result<DatasetRecordBatchStream>;
     /// Explain the plan for a query.
     async fn explain_plan(&self, query: &AnyQuery, verbose: bool) -> Result<String> {
-        let plan = self.create_plan(query, Default::default()).await?;
+        self.explain_plan_with_options(query, verbose, Default::default())
+            .await
+    }
+    /// Explain the plan for a query using the given execution options.
+    async fn explain_plan_with_options(
+        &self,
+        query: &AnyQuery,
+        verbose: bool,
+        options: QueryExecutionOptions,
+    ) -> Result<String> {
+        let plan = self.create_plan(query, options).await?;
         let display = DisplayableExecutionPlan::new(plan.as_ref());
 
         Ok(format!("{}", display.indent(verbose)))
@@ -3948,10 +3957,11 @@ impl NativeTable {
     ///
     /// # Arguments
     ///
-    /// * `base_path` - The base path where the table is located
+    /// * `uri` - The physical URI of the table
     /// * `name` The Table name
     /// * `params` The [ReadParams] to use when opening the table
-    /// * `namespace_client` - Optional namespace client for namespace operations
+    /// * `namespace_client` - Optional namespace client for storage options and managed commits.
+    ///   An explicit storage options provider in `params` takes precedence.
     /// * `pushdown_operations` - Operations to push down to the namespace server
     /// * `managed_versioning` - Whether managed versioning is enabled. If None and namespace_client
     ///   is provided, the value will be fetched via describe_table.
@@ -4000,57 +4010,70 @@ impl NativeTable {
         version: Option<u64>,
     ) -> Result<Self> {
         let params = params.unwrap_or_default();
-        // patch the params if we have a write store wrapper
-        let params = match write_store_wrapper.clone() {
+        let mut params = match write_store_wrapper {
             Some(wrapper) => params.patch_with_store_wrapper(wrapper)?,
             None => params,
         };
 
-        // Build table_id from namespace + name
-        let mut table_id = namespace.clone();
-        table_id.push(name.to_string());
+        if let Some(namespace_client) = &namespace_client {
+            let mut table_id = namespace.clone();
+            table_id.push(name.to_string());
+            let explicit_provider = params
+                .store_options
+                .as_ref()
+                .and_then(|options| options.storage_options_accessor.as_deref())
+                .is_some_and(StorageOptionsAccessor::has_provider);
 
-        // Determine if managed_versioning is enabled
-        // Use the provided value if available, otherwise query the namespace
-        let managed_versioning = match managed_versioning {
-            Some(value) => value,
-            None if namespace_client.is_some() => {
-                let ns_client = namespace_client.as_ref().unwrap();
-                let describe_request = DescribeTableRequest {
-                    id: Some(table_id.clone()),
-                    ..Default::default()
-                };
-                let response = ns_client
-                    .describe_table(describe_request)
-                    .await
-                    .map_err(|e| Error::Runtime {
-                        message: format!(
-                            "Failed to describe table via namespace client: {}. \
-                             If you don't need managed versioning, don't pass namespace_client.",
-                            e
-                        ),
-                    })?;
-                response.managed_versioning == Some(true)
+            // Vending needs a seed even when managed versioning is known.
+            // Share the describe response when both are needed.
+            let (managed_versioning, initial_namespace_options) = match managed_versioning {
+                Some(value) if explicit_provider => (value, None),
+                _ => {
+                    let response = namespace_client
+                        .describe_table(DescribeTableRequest {
+                            id: Some(table_id.clone()),
+                            vend_credentials: (!explicit_provider).then_some(true),
+                            ..Default::default()
+                        })
+                        .await
+                        .map_err(|e| Error::Runtime {
+                            message: format!("Failed to describe table via namespace client: {e}"),
+                        })?;
+                    (
+                        managed_versioning
+                            .or(response.managed_versioning)
+                            .unwrap_or(false),
+                        response.storage_options,
+                    )
+                }
+            };
+
+            if managed_versioning {
+                let external_store = LanceNamespaceExternalManifestStore::for_table_uri(
+                    namespace_client.clone(),
+                    table_id.clone(),
+                    uri,
+                )?;
+                params.commit_handler = Some(Arc::new(ExternalManifestCommitHandler {
+                    external_manifest_store: Arc::new(external_store),
+                }));
             }
-            None => false,
-        };
+            if !explicit_provider {
+                let store_options = params.store_options.get_or_insert_with(Default::default);
+                let caller_options = store_options.storage_options().cloned().unwrap_or_default();
+                store_options.storage_options_accessor =
+                    Some(LayeredStorageOptionsProvider::namespace_accessor(
+                        namespace_client.clone(),
+                        table_id,
+                        caller_options,
+                        initial_namespace_options,
+                    ));
+            }
+        }
 
         let mut builder = DatasetBuilder::from_uri(uri).with_read_params(params);
         if let Some(version) = version {
             builder = builder.with_version(version);
-        }
-
-        // Set up commit handler when managed_versioning is enabled
-        if managed_versioning && let Some(ref ns_client) = namespace_client {
-            let external_store = LanceNamespaceExternalManifestStore::for_table_uri(
-                ns_client.clone(),
-                table_id.clone(),
-                uri,
-            )?;
-            let commit_handler: Arc<dyn CommitHandler> = Arc::new(ExternalManifestCommitHandler {
-                external_manifest_store: Arc::new(external_store),
-            });
-            builder = builder.with_commit_handler(commit_handler);
         }
 
         let dataset = match builder.load().await {
@@ -4227,48 +4250,26 @@ impl NativeTable {
 
         // Use DatasetBuilder::from_namespace which automatically fetches location
         // and storage options from the namespace
-        let mut builder =
-            DatasetBuilder::from_namespace(namespace_client.clone(), table_id.clone())
-                .await
-                .map_err(|e| map_namespace_lance_error(e, name))?;
+        let builder = DatasetBuilder::from_namespace(namespace_client.clone(), table_id.clone())
+            .await
+            .map_err(|e| map_namespace_lance_error(e, name))?;
 
-        // A caller-supplied read-params accessor replaces the namespace-backed
-        // accessor in with_read_params. Preserve an explicit provider/accessor;
-        // only layer static caller options onto the live namespace provider so
-        // refresh keeps working and namespace values retain their precedence.
-        if let Some(mut store_options) = params.store_options.take() {
-            if let Some(accessor) = store_options.get_accessor() {
-                if accessor.provider().is_some() {
-                    builder = builder.with_store_params(store_options);
-                } else {
-                    let caller_options = accessor
+        // Read params replace the builder's store params. Layer static caller options
+        // so they survive refresh. The builder supplies the vended seed at load time.
+        if let Some(store_options) = &mut params.store_options
+            && let Some(accessor) = &store_options.storage_options_accessor
+            && !accessor.has_provider()
+        {
+            store_options.storage_options_accessor =
+                Some(LayeredStorageOptionsProvider::namespace_accessor(
+                    namespace_client.clone(),
+                    table_id,
+                    accessor
                         .initial_storage_options()
                         .cloned()
-                        .unwrap_or_default();
-                    let namespace_provider: Arc<dyn StorageOptionsProvider> =
-                        Arc::new(LanceNamespaceStorageOptionsProvider::new(
-                            namespace_client.clone(),
-                            table_id,
-                        ));
-                    let provider: Arc<dyn StorageOptionsProvider> =
-                        Arc::new(LayeredStorageOptionsProvider::new(
-                            caller_options.clone(),
-                            namespace_provider,
-                        ));
-                    let accessor = if caller_options.is_empty() {
-                        Arc::new(StorageOptionsAccessor::with_provider(provider))
-                    } else {
-                        Arc::new(StorageOptionsAccessor::with_initial_and_provider(
-                            caller_options,
-                            provider,
-                        ))
-                    };
-                    store_options.storage_options_accessor = Some(accessor);
-                    builder = builder.with_store_params(store_options);
-                }
-            } else {
-                builder = builder.with_store_params(store_options);
-            }
+                        .unwrap_or_default(),
+                    None,
+                ));
         }
 
         let dataset = builder
@@ -4332,6 +4333,23 @@ impl NativeTable {
             parts.push(name.to_string());
             parts.join("$")
         }
+    }
+
+    /// Returns whether this native table has an installed RTE / MemWAL write spec.
+    ///
+    /// When `version` is `Some(v)`, checks that exact dataset version so callers
+    /// validating an already-opened snapshot cannot race with concurrent `enable_rte`.
+    #[doc(hidden)]
+    pub async fn has_rte_spec(&self, version: Option<u64>) -> Result<bool> {
+        use lance::dataset::mem_wal::DatasetMemWalExt;
+        let dataset = self.dataset.get().await?;
+        let checked = match version {
+            Some(v) if dataset.version().version != v => {
+                Arc::new(dataset.checkout_version(v).await?)
+            }
+            _ => dataset,
+        };
+        Ok(checked.mem_wal_index_details().await?.is_some())
     }
 
     fn map_create_insert_error(name: &str, err: lance::Error) -> Error {
@@ -5723,8 +5741,9 @@ pub struct FragmentSummaryStats {
 #[cfg(test)]
 #[allow(deprecated)]
 mod tests {
-    use std::sync::Arc;
+    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use arrow_array::{
@@ -5735,6 +5754,9 @@ mod tests {
     use lance::Dataset;
     use lance::io::{ObjectStoreParams, WrappingObjectStore};
     use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY_POSITION;
+    use lance_namespace::models::{
+        DescribeTableResponse, ListTableVersionsRequest, ListTableVersionsResponse, TableVersion,
+    };
     use tempfile::tempdir;
 
     use super::*;
@@ -5785,6 +5807,229 @@ mod tests {
         assert_eq!(table.name, "test")
     }
 
+    #[derive(Debug)]
+    struct OpenTableNamespace {
+        table_name: &'static str,
+        describes: Mutex<VecDeque<(bool, HashMap<String, String>)>>,
+        latest_version: Option<TableVersion>,
+    }
+
+    #[async_trait::async_trait]
+    impl LanceNamespace for OpenTableNamespace {
+        fn namespace_id(&self) -> String {
+            format!("test-{}", self.table_name)
+        }
+
+        async fn describe_table(
+            &self,
+            request: DescribeTableRequest,
+        ) -> lance_core::Result<DescribeTableResponse> {
+            assert_eq!(request.id, Some(vec![self.table_name.into()]));
+            let (vend_credentials, storage_options) = self
+                .describes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected describe_table request");
+            assert_eq!(request.vend_credentials.unwrap_or(false), vend_credentials);
+            Ok(DescribeTableResponse {
+                storage_options: Some(storage_options),
+                managed_versioning: Some(self.latest_version.is_some()),
+                ..Default::default()
+            })
+        }
+
+        async fn list_table_versions(
+            &self,
+            request: ListTableVersionsRequest,
+        ) -> lance_core::Result<ListTableVersionsResponse> {
+            assert_eq!(request.id, Some(vec![self.table_name.into()]));
+            Ok(ListTableVersionsResponse {
+                versions: vec![self.latest_version.clone().unwrap()],
+                ..Default::default()
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct ExplicitStorageOptionsProvider;
+
+    #[async_trait::async_trait]
+    impl StorageOptionsProvider for ExplicitStorageOptionsProvider {
+        async fn fetch_storage_options(
+            &self,
+        ) -> lance_core::Result<Option<HashMap<String, String>>> {
+            Ok(Some(HashMap::from([("token".into(), "explicit".into())])))
+        }
+
+        fn provider_id(&self) -> String {
+            "test-explicit-provider".into()
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::discover(false)]
+    #[case::known(true)]
+    #[tokio::test]
+    async fn listing_versioned_open_refreshes_namespace_storage_options(
+        #[case] managed_versioning_known: bool,
+    ) {
+        let uri = format!("shared-memory://{}", uuid::Uuid::new_v4());
+        let db = connect(&uri)
+            .storage_option("connection_only", "keep")
+            .execute()
+            .await
+            .unwrap();
+        let batch = make_test_batches();
+        let source_table = db
+            .create_table("events", batch.clone())
+            .execute()
+            .await
+            .unwrap();
+        let retained = source_table.version().await.unwrap();
+        source_table.add(batch.clone()).execute().await.unwrap();
+
+        let current = HashMap::from([
+            ("token".into(), "current".into()),
+            ("expires_at_millis".into(), "4102444800000".into()),
+        ]);
+        let mut open = db
+            .open_table("events")
+            .storage_option("token", "caller")
+            .storage_option("table_only", "keep")
+            .version(retained);
+        if managed_versioning_known {
+            open = open.managed_versioning(false);
+        }
+        let namespace = Arc::new(OpenTableNamespace {
+            table_name: "events",
+            describes: Mutex::new(VecDeque::from([
+                (
+                    true,
+                    HashMap::from([
+                        ("token".into(), "expired".into()),
+                        ("expires_at_millis".into(), "1".into()),
+                        ("expired_only".into(), "remove".into()),
+                    ]),
+                ),
+                (true, current.clone()),
+            ])),
+            latest_version: None,
+        });
+        let table = open.namespace_client(namespace).execute().await.unwrap();
+
+        assert_eq!(table.version().await.unwrap(), retained);
+        assert_eq!(table.count_rows(None).await.unwrap(), batch.num_rows());
+        assert_eq!(table.storage_options().await.unwrap()["token"], "expired");
+        let expected = HashMap::from([
+            ("connection_only".into(), "keep".into()),
+            ("table_only".into(), "keep".into()),
+        ])
+        .into_iter()
+        .chain(current)
+        .collect();
+        assert_eq!(
+            table.latest_storage_options().await.unwrap(),
+            Some(expected)
+        );
+    }
+
+    #[tokio::test]
+    async fn listing_clone_keeps_namespace_and_connection_storage_options() {
+        let uri = format!("shared-memory://{}", uuid::Uuid::new_v4());
+        let db = connect(&uri)
+            .storage_option("connection_only", "keep")
+            .storage_option("token", "connection")
+            .execute()
+            .await
+            .unwrap();
+        let batch = make_test_batches();
+        db.create_table("source", batch.clone())
+            .execute()
+            .await
+            .unwrap();
+        let source_uri = format!("{uri}/source.lance");
+        let namespace = Arc::new(OpenTableNamespace {
+            table_name: "cloned",
+            describes: Mutex::new(VecDeque::from([(
+                true,
+                HashMap::from([("token".into(), "namespace".into())]),
+            )])),
+            latest_version: None,
+        });
+        let cloned = db
+            .clone_table("cloned", &source_uri)
+            .namespace_client(namespace)
+            .execute()
+            .await
+            .unwrap();
+
+        assert_eq!(cloned.count_rows(None).await.unwrap(), batch.num_rows());
+        assert_eq!(
+            cloned.latest_storage_options().await.unwrap(),
+            Some(HashMap::from([
+                ("connection_only".into(), "keep".into()),
+                ("token".into(), "namespace".into()),
+            ])),
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::discover(false)]
+    #[case::known(true)]
+    #[tokio::test]
+    async fn listing_managed_open_preserves_the_explicit_storage_options_provider(
+        #[case] managed_versioning_known: bool,
+    ) {
+        let dir = tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let batch = make_test_batches();
+        let source_table = db
+            .create_table("events", batch.clone())
+            .execute()
+            .await
+            .unwrap();
+        let dataset = source_table
+            .as_native()
+            .unwrap()
+            .dataset
+            .get()
+            .await
+            .unwrap();
+        let retained = dataset.version().version;
+        let manifest_path = dataset.manifest_location().path.to_string();
+        source_table.add(batch.clone()).execute().await.unwrap();
+
+        let describes = if managed_versioning_known {
+            VecDeque::new()
+        } else {
+            VecDeque::from([(false, HashMap::from([("token".into(), "namespace".into())]))])
+        };
+        let namespace = Arc::new(OpenTableNamespace {
+            table_name: "events",
+            describes: Mutex::new(describes),
+            latest_version: Some(TableVersion::new(retained as i64, manifest_path)),
+        });
+        let mut open = db
+            .open_table("events")
+            .namespace_client(namespace)
+            .storage_options_provider(Arc::new(ExplicitStorageOptionsProvider));
+        if managed_versioning_known {
+            open = open.managed_versioning(true);
+        }
+        let table = open.execute().await.unwrap();
+
+        assert_eq!(table.version().await.unwrap(), retained);
+        assert_eq!(table.count_rows(None).await.unwrap(), batch.num_rows());
+        assert_eq!(
+            table.latest_storage_options().await.unwrap(),
+            Some(HashMap::from([("token".into(), "explicit".into())])),
+        );
+    }
+
     #[tokio::test]
     async fn opens_a_retained_native_version_with_an_unreadable_latest_manifest() {
         let dir = tempdir().unwrap();
@@ -5812,11 +6057,24 @@ mod tests {
         std::fs::write(path.join("_versions").join(latest), b"unreadable manifest").unwrap();
         assert!(NativeTable::open(uri).await.is_err());
 
-        let pinned = NativeTable::open_at_version(uri, "events", retained, ReadParams::default())
+        let params = ReadParams {
+            store_options: Some(ObjectStoreParams {
+                storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_provider(
+                    Arc::new(ExplicitStorageOptionsProvider),
+                ))),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let pinned = NativeTable::open_at_version(uri, "events", retained, params)
             .await
             .unwrap();
         assert_eq!(pinned.version().await.unwrap(), retained);
         assert_eq!(pinned.count_rows(None).await.unwrap(), rows);
+        assert_eq!(
+            pinned.latest_storage_options().await.unwrap(),
+            Some(HashMap::from([("token".into(), "explicit".into())])),
+        );
         assert!(pinned.dataset.ensure_mutable().is_err());
     }
 

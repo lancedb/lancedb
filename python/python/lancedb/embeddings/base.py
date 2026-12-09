@@ -13,7 +13,14 @@ import numpy as np
 import pyarrow as pa
 from pydantic import BaseModel, Field, PrivateAttr
 
-from .utils import TEXT, retry_with_exponential_backoff
+from .utils import (
+    TEXT,
+    _DEFAULT_IMAGE_DOWNLOAD_MAX_BYTES,
+    _DEFAULT_IMAGE_DOWNLOAD_TIMEOUT,
+    _ImageDownloadError,
+    retry_with_exponential_backoff,
+    url_retrieve,
+)
 
 
 def _slice_bounds(inputs, batch_size: Optional[int]) -> Optional[List[Tuple[int, int]]]:
@@ -500,6 +507,56 @@ class EmbeddingFunction(BaseModel, ABC):
 
     def __hash__(self) -> int:
         return hash(frozenset(vars(self).items()))
+
+
+class ImageEmbeddingFunction(EmbeddingFunction):
+    """Base for embedding functions that download image URLs.
+
+    Used by ``open-clip``, ``siglip``, ``jina``, and ``colpali``. Only HTTP(S)
+    downloads are supported. Local paths, image bytes, and PIL images remain
+    available when URL downloads are disabled. Applications must still validate
+    untrusted image references, including their hosts and redirect destinations.
+
+    HTTPS downloads honor ``REQUESTS_CA_BUNDLE`` and its ``CURL_CA_BUNDLE``
+    fallback for custom CA files or directories. Otherwise, Python's default
+    certificate trust settings apply. Eligible cookies are carried across
+    redirects within one download and are not shared between downloads.
+
+    Parameters
+    ----------
+    allow_image_downloads : bool, default True
+        Allow downloading images by URL. Set False for applications that should
+        not fetch image URLs supplied as input.
+    image_download_timeout : float, default 10
+        Positive, finite inactivity timeout in seconds for each connect or read
+        operation.
+    image_download_max_bytes : int, default 52428800
+        Positive maximum response size in bytes (50 MiB), per image download.
+
+    Examples
+    --------
+    >>> from lancedb.embeddings import get_registry
+    >>> func = get_registry().get("jina").create(allow_image_downloads=False)
+    >>> func.allow_image_downloads
+    False
+    """
+
+    allow_image_downloads: bool = True
+    image_download_timeout: float = Field(
+        default=_DEFAULT_IMAGE_DOWNLOAD_TIMEOUT, gt=0, allow_inf_nan=False
+    )
+    image_download_max_bytes: int = Field(
+        default=_DEFAULT_IMAGE_DOWNLOAD_MAX_BYTES, gt=0
+    )
+
+    def _fetch_image_url(self, url: str) -> bytes:
+        if not self.allow_image_downloads:
+            raise _ImageDownloadError("Image URL downloads are disabled")
+        return url_retrieve(
+            url,
+            timeout=self.image_download_timeout,
+            max_bytes=self.image_download_max_bytes,
+        )
 
 
 class EmbeddingFunctionConfig(BaseModel):
