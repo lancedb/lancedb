@@ -611,6 +611,43 @@ class TestExprProjection:
         assert result.schema == pa.schema([])
         assert result.num_rows == 5
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["take_offsets", "take_row_ids"])
+    async def test_take_query_select_expr_and_mixed(
+        self, simple_table, tmp_db_async, method
+    ):
+        async_table = await tmp_db_async.open_table(simple_table.name)
+        if method == "take_row_ids":
+            row_ids = (
+                simple_table.search().with_row_id(True).to_arrow()["_rowid"].to_pylist()
+            )
+            indices = [row_ids[0], row_ids[2]]
+        else:
+            indices = [0, 2]
+
+        expr_proj = {"id": col("id"), "double_score": col("score") * lit(2)}
+        mixed_proj = {
+            "id": "id",
+            "upper_name": "upper(name)",
+            "double_score": col("score") * lit(2),
+        }
+
+        for table in (simple_table, async_table):
+            expr_res = await self._project(getattr(table, method)(indices), expr_proj)
+            assert expr_res.to_pydict() == {
+                "id": [1, 3],
+                "double_score": [3.0, 7.0],
+            }
+            assert expr_res.schema.types == [pa.int64(), pa.float64()]
+
+            mixed_res = await self._project(getattr(table, method)(indices), mixed_proj)
+            assert mixed_res.to_pydict() == {
+                "id": [1, 3],
+                "upper_name": ["ALICE", "CHARLIE"],
+                "double_score": [3.0, 7.0],
+            }
+            assert mixed_res.schema.types == [pa.int64(), pa.string(), pa.float64()]
+
     def test_select_list_of_columns(self, simple_table):
         # Plain list of str still works
         result = simple_table.search().select(["id", "name"]).to_arrow()
