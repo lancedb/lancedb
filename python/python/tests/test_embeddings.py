@@ -1421,6 +1421,79 @@ async def test_async_open_clip_image_path_search(tmp_path, open_clip_image_table
     assert preprocess_image.call_count == 3  # ingestion, PIL query, path query
 
 
+@pytest.mark.parametrize(
+    "make_images",
+    [
+        lambda path: [path, None, path],
+        lambda path: pa.array([path, None, path]),
+        lambda path: pa.chunked_array([[path], [None, path]]),
+    ],
+)
+def test_open_clip_source_embeddings_skip_null_rows(open_clip_image_table, make_images):
+    _, image_path, _, preprocess_image = open_clip_image_table
+    embedder = get_registry().get("open-clip").create(max_retries=0)
+
+    embeddings = embedder.compute_source_embeddings(make_images(str(image_path)))
+
+    assert [None if e is None else e.tolist() for e in embeddings] == [
+        [1.0, 0.0],
+        None,
+        [1.0, 0.0],
+    ]
+    assert preprocess_image.call_count == 2
+
+
+def test_open_clip_add_with_null_image(tmp_path, open_clip_image_table):
+    _, image_path, _, _ = open_clip_image_table
+    embedder = get_registry().get("open-clip").create(max_retries=0)
+
+    class NullableFrames(LanceModel):
+        image_path: Optional[str] = embedder.SourceField()
+        vector: Vector(2) = embedder.VectorField(default=None)
+
+    db = lancedb.connect(tmp_path / "db")
+    table = db.create_table("frames", schema=NullableFrames)
+    table.add(
+        [{"image_path": str(image_path)}, {"image_path": None}],
+        on_bad_vectors="null",
+    )
+    assert table.to_arrow()["vector"].to_pylist() == [[1.0, 0.0], None]
+
+
+def test_siglip_source_embeddings_skip_null_rows(tmp_path, monkeypatch):
+    Image = pytest.importorskip("PIL.Image")
+    from lancedb.embeddings import siglip
+
+    image_path = tmp_path / "frame.png"
+    Image.new("RGB", (4, 4), "red").save(image_path)
+    processor = MagicMock(return_value={"pixel_values": MagicMock()})
+    transformers = SimpleNamespace(
+        AutoProcessor=SimpleNamespace(from_pretrained=lambda *_: processor),
+        SiglipModel=SimpleNamespace(from_pretrained=lambda *_: MagicMock()),
+    )
+    modules = {"transformers": transformers, "torch": None, "PIL.Image": Image}
+    monkeypatch.setattr(
+        siglip, "attempt_import_or_raise", lambda name, *_: modules[name]
+    )
+    monkeypatch.setattr(
+        siglip.SigLipEmbeddings,
+        "_encode_and_normalize_image",
+        lambda *_: np.array([1.0, 0.0]),
+    )
+    with pytest.warns(DeprecationWarning):
+        embedder = get_registry().get("siglip").create(max_retries=0)
+
+    images = [image_path.read_bytes(), None, image_path.read_bytes()]
+    embeddings = embedder.compute_source_embeddings(images)
+
+    assert [None if e is None else e.tolist() for e in embeddings] == [
+        [1.0, 0.0],
+        None,
+        [1.0, 0.0],
+    ]
+    assert processor.call_count == 2
+
+
 def test_open_clip_model_in_eval_mode():
     """
     open_clip.create_model_and_transforms returns the model in training mode,
