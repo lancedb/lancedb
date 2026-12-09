@@ -1214,9 +1214,13 @@ where
                                 println!("You are now connected to database \"{}\".", new_db);
                             }
                             Err(e) => {
-                                eprintln!("connection to database \"{}\" failed: {}", new_db, e);
                                 // Restore the previous database on failure
                                 self.current_database = old_db;
+                                let message = format!("connection to database \"{new_db}\" failed");
+                                if !self.interactive_mode {
+                                    return Err(e.context(message));
+                                }
+                                eprintln!("{message}: {e}");
                             }
                         }
                     } else {
