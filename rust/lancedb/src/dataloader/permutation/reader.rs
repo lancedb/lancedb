@@ -159,7 +159,7 @@ impl PermutationReader {
     ) -> Result<u64> {
         match (limit, offset) {
             (Some(limit), Some(offset)) => {
-                if offset + limit > available_rows {
+                if offset > available_rows || limit > available_rows - offset {
                     Err(Error::InvalidInput {
                         message: "Offset + limit is greater than the number of rows in the permutation table"
                             .to_string(),

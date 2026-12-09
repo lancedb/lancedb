@@ -43,8 +43,6 @@ import pyarrow.compute as pc
 import torch
 from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
-from ._table_snapshot import _embedded_generation
-from .dependencies import _LANCE_AVAILABLE
 from .permutation import (
     Permutation,
     PermutationBuilder,
@@ -197,17 +195,8 @@ def _generation_for_version(table, version: int) -> Optional[str]:
     """
     conn = getattr(table, "_conn", None)
     raw_uri = getattr(conn, "uri", None) or getattr(table, "_dataset_uri", "") or ""
-    if (
-        _LANCE_AVAILABLE
-        and isinstance(table, LanceTable)
-        and not str(raw_uri).startswith("memory://")
-    ):
+    if isinstance(table, LanceTable) and not str(raw_uri).startswith("memory://"):
         try:
-            generation = _embedded_generation(table, version)
-            if generation is not None:
-                return generation
-            # A previously pinned version (e.g. before compaction) need not
-            # be the version this dataset is currently reading.
             lance_ds = table.to_lance()
             return f"tx:{version}:{lance_ds.read_transaction(version).uuid}"
         except Exception:
