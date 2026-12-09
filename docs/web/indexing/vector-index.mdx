@@ -26,6 +26,7 @@ import {
     PyVectorIndexDistanceRange as VectorIndexDistanceRange,
     PyVectorIndexBypassRecall as VectorIndexBypassRecall,
     PyVectorIndexCustomName as VectorIndexCustomName,
+    PyVectorIndexInspectIvfCentroids as VectorIndexInspectIvfCentroids,
     PyQuantizationCustomParams as QuantizationCustomParams,
 } from '/snippets/indexing.mdx';
 
@@ -357,6 +358,23 @@ listing or waiting for other indices.
 <CodeGroup>
     <CodeBlock filename="Python" language="Python" icon="python">
     {VectorIndexCustomName}
+    </CodeBlock>
+</CodeGroup>
+
+#### Inspect IVF centroids {#inspect-ivf-centroids}
+
+To inspect the trained centroids of an IVF index on a LanceDB Embedded table,
+install `pylance` in the same Python environment as `lancedb`. Use `table.to_lance()`
+to open the table as a Lance dataset, then call
+[`centroids(index_name=...)`](https://github.com/lance-format/lance/blob/v16.0.0-beta.12/python/python/lance/dataset.py#L6229)
+with the index name. Use `table.list_indices()` to find the name of an existing index.
+
+This example builds an index with two partitions and prints both centroids.
+`centroids()` returns them as a PyArrow fixed-size list array.
+
+<CodeGroup>
+    <CodeBlock filename="Python" language="Python" icon="python">
+    {VectorIndexInspectIvfCentroids}
     </CodeBlock>
 </CodeGroup>
 
