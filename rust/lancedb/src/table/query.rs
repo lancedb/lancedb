@@ -2963,6 +2963,7 @@ mod tests {
     async fn test_cosine_rq_distance_uses_lance_scanner_scale() {
         use arrow_array::types::{Float32Type, Int32Type};
 
+        use crate::connect;
         use crate::index::{Index, vector::IvfRqIndexBuilder};
 
         fn scored_ids(batches: &[RecordBatch]) -> Vec<(i32, f32)> {
