@@ -11067,7 +11067,10 @@ class AsyncTable:
         return await self._inner.blob_columns()
 
     async def add_bases(self, bases: Any) -> None:
-        """Register storage bases as described by :meth:`Table.add_bases`."""
+        """Register storage bases on the latest version of an Embedded table.
+
+        See [Table.add_bases][lancedb.table.Table.add_bases] for accepted inputs.
+        """
         if isinstance(bases, str) or not isinstance(bases, Sequence):
             bases = [bases]
         await self._inner.add_bases(
