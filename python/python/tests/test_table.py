@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, localcontext
 from time import sleep
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Any, List
 from unittest.mock import MagicMock, patch
 
@@ -2710,6 +2710,7 @@ def test_create_index_method(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     # Test with target_partition_size
@@ -2736,6 +2737,7 @@ def test_create_index_method(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     # target_partition_size has a default value,
@@ -2761,6 +2763,7 @@ def test_create_index_method(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     table.create_index(
@@ -2778,6 +2781,7 @@ def test_create_index_method(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     table.create_index(
@@ -2799,6 +2803,7 @@ def test_create_index_method(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     table.create_index(
@@ -2820,6 +2825,7 @@ def test_create_index_method(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
 
@@ -2928,6 +2934,28 @@ def test_create_index_cuda_failure_suggests_cpu(
     to_lance.return_value.create_index.assert_not_called()
 
 
+def test_accelerated_index_progress_callback(mem_db: DBConnection, monkeypatch):
+    table = mem_db.create_table("test", [{"vector": [1.0, 2.0]}])
+    dataset = MagicMock()
+    monkeypatch.setattr(table, "to_lance", lambda: dataset)
+    monkeypatch.setattr(table_module, "_validate_index_accelerator", lambda _: None)
+    events = []
+
+    table.create_index(
+        "vector", config=IvfPq(accelerator="cuda"), progress=events.append
+    )
+    payload = {
+        "event": "progress",
+        "stage": "shuffle",
+        "completed": 8,
+        "total": 10,
+        "unit": "rows",
+    }
+    callback = dataset.create_index.call_args.kwargs["progress_callback"]
+    callback(SimpleNamespace(**payload))
+    assert events == [payload]
+
+
 @patch("lancedb.table.AsyncTable.create_index")
 def test_create_index_name_and_train_parameters(
     mock_create_index, mem_db: DBConnection
@@ -2952,6 +2980,7 @@ def test_create_index_name_and_train_parameters(
         name="my_custom_index",
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     # Test with train=False
@@ -2964,6 +2993,7 @@ def test_create_index_name_and_train_parameters(
         name=None,
         train=False,
         exist_ok=False,
+        progress=None,
     )
 
     # Test with both name and train
@@ -2976,6 +3006,7 @@ def test_create_index_name_and_train_parameters(
         name="my_index_name",
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
 
@@ -3030,6 +3061,7 @@ def test_create_index_column_first_with_legacy_params(
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
 
@@ -3079,6 +3111,7 @@ def test_create_index_new_api(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     # Scalar index via new API
@@ -3091,6 +3124,7 @@ def test_create_index_new_api(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     # FTS index via new API
@@ -3103,6 +3137,7 @@ def test_create_index_new_api(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
 
