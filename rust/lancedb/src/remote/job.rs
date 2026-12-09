@@ -9,13 +9,14 @@ use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use async_trait::async_trait;
+use lance_namespace::error::ErrorCode;
 use reqwest::StatusCode;
 use tokio::time::sleep;
 
 use serde::Deserialize;
 
 use crate::database::JobDescription;
-use crate::error::{Error, JobFailure, Result};
+use crate::error::{Error, HttpErrorSource, JobFailure, Result};
 use crate::job::{
     FunctionProfile, FunctionProfileOptions, JobEventsRequest, JobHandle, JobProgressCallback,
     TerminalResult,
@@ -231,11 +232,21 @@ pub(super) async fn fetch_job_events<S: HttpSend>(
 pub struct RemoteJob<S: HttpSend> {
     client: RestfulLanceDbClient<S>,
     job_id: String,
+    is_function_refresh: bool,
 }
 
 impl<S: HttpSend> RemoteJob<S> {
     pub fn new(client: RestfulLanceDbClient<S>, job_id: String) -> Self {
-        Self { client, job_id }
+        Self {
+            client,
+            job_id,
+            is_function_refresh: false,
+        }
+    }
+
+    pub(super) fn with_function_refresh_wait(mut self) -> Self {
+        self.is_function_refresh = true;
+        self
     }
 
     pub async fn retry_attempt(&self) -> Result<Self> {
@@ -261,7 +272,11 @@ impl<S: HttpSend> RemoteJob<S> {
                 request_id,
                 status_code: None,
             })?;
-        Ok(Self::new(self.client.clone(), job_id.to_string()))
+        Ok(Self {
+            client: self.client.clone(),
+            job_id: job_id.to_string(),
+            is_function_refresh: self.is_function_refresh,
+        })
     }
 
     /// One `/v1/jobs/describe` round trip.
@@ -282,15 +297,29 @@ impl<S: HttpSend> RemoteJob<S> {
         let (request_id, response) = self.client.send(request).await?;
         if matches!(
             response.status(),
-            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+            StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
         ) {
-            // A Job 404 is also possible. Describe applies the same visibility
-            // rules and supplies the canonical error for a missing or hidden job.
             return Ok(None);
         }
-        self.decode_description(request_id, response)
-            .await
-            .map(Some)
+        match self.decode_description(request_id, response).await {
+            Err(Error::Http {
+                status_code: Some(StatusCode::NOT_FOUND),
+                ref source,
+                ..
+            }) if source
+                .downcast_ref::<HttpErrorSource>()
+                .is_some_and(|source| {
+                    // Enterprise distinguishes an unsupported route from a missing or
+                    // hidden job. Older servers and proxies can also send a bare 404.
+                    source
+                        .namespace_error_code()
+                        .is_none_or(|code| code == u64::from(ErrorCode::Unsupported.as_u32()))
+                }) =>
+            {
+                Ok(None)
+            }
+            result => result.map(Some),
+        }
     }
 
     async fn decode_description(
@@ -309,10 +338,13 @@ impl<S: HttpSend> RemoteJob<S> {
         Ok((request_id, description))
     }
 
-    pub(super) async fn wait_for_refresh(
+    pub(super) async fn wait_for_completion(
         &self,
         observer: Option<JobProgressCallback>,
     ) -> Result<TerminalResult> {
+        if !self.is_function_refresh {
+            return self.wait_inner(observer, None).await;
+        }
         // Leave headroom for transport and registry reads.
         let window = (self.client.request_timeout / 2).min(MAX_JOB_WAIT_WINDOW);
         let window = (window >= INITIAL_POLL_INTERVAL).then_some(window);
@@ -533,7 +565,7 @@ impl<S: HttpSend> JobHandle for RemoteJob<S> {
     }
 
     async fn wait(&self) -> Result<TerminalResult> {
-        self.wait_with_progress(None).await
+        self.wait_for_completion(None).await
     }
 
     async fn wait_with_progress(
@@ -541,6 +573,10 @@ impl<S: HttpSend> JobHandle for RemoteJob<S> {
         progress: Option<JobProgressCallback>,
     ) -> Result<TerminalResult> {
         self.wait_inner(progress, None).await
+    }
+
+    async fn wait_with_observer(&self, observer: JobProgressCallback) -> Result<TerminalResult> {
+        self.wait_for_completion(Some(observer)).await
     }
 
     async fn cancel(&self) -> Result<()> {

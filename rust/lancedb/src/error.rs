@@ -128,6 +128,7 @@ pub(crate) struct HttpErrorSource {
     message: String,
     details: Option<HttpErrorDetails>,
     metadata: RemoteErrorMetadata,
+    namespace_error_code: Option<u64>,
 }
 
 #[cfg(feature = "remote")]
@@ -161,7 +162,12 @@ impl HttpErrorSource {
             message,
             details,
             metadata,
+            namespace_error_code: body.as_ref().and_then(|body| body.get("code")?.as_u64()),
         }
+    }
+
+    pub(crate) fn namespace_error_code(&self) -> Option<u64> {
+        self.namespace_error_code
     }
 }
 

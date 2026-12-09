@@ -3245,15 +3245,16 @@ async def test_reopened_refresh_job_wait_returns_typed_result(
         "published_version": 8,
         "summary": {"future_field": True},
     }
-    polls = 0
+    paths = []
 
     def handler(request):
-        nonlocal polls
-        assert request.path == "/v1/jobs/describe"
+        paths.append(request.path)
         payload = json.loads(request.rfile.read(int(request.headers["Content-Length"])))
-        assert payload == {"job_id": "refresh-1"}
-        polls += 1
-        in_progress = running and polls <= 2
+        expected = {"job_id": "refresh-1"}
+        if request.path == "/v1/jobs/wait":
+            expected["timeout_seconds"] = 20
+        assert payload == expected
+        in_progress = running and len(paths) <= 2
         response = {
             "job_id": "refresh-1",
             "job_type": job_type,
@@ -3296,6 +3297,13 @@ async def test_reopened_refresh_job_wait_returns_typed_result(
     assert observed[-1]["state"] == "finished"
     if running:
         assert observed[0]["state"] == "running"
+    wait_path = (
+        "/v1/jobs/wait" if job_type == "function_refresh" else "/v1/jobs/describe"
+    )
+    assert paths == ["/v1/jobs/describe"] * (3 if running else 2) + [
+        wait_path,
+        "/v1/jobs/describe",
+    ]
 
 
 @pytest.mark.asyncio
@@ -3304,8 +3312,10 @@ async def test_reopened_refresh_job_wait_returns_typed_result(
 async def test_reopened_refresh_job_rejects_missing_or_invalid_result(
     sync, terminal_result
 ):
+    paths = []
+
     def handler(request):
-        assert request.path == "/v1/jobs/describe"
+        paths.append(request.path)
         request.rfile.read(int(request.headers["Content-Length"]))
         request.send_response(200)
         request.end_headers()
@@ -3330,6 +3340,7 @@ async def test_reopened_refresh_job_rejects_missing_or_invalid_result(
             job = await db.open_job("refresh-1")
             with pytest.raises(HttpError, match="typed job"):
                 await job.wait()
+    assert paths == ["/v1/jobs/describe", "/v1/jobs/wait"]
 
 
 @pytest.mark.asyncio

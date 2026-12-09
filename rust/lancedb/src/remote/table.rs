@@ -447,11 +447,10 @@ impl<S: HttpSend> FreshnessJob<S> {
         observer: Option<crate::job::JobProgressCallback>,
         reports_progress: bool,
     ) -> Result<crate::job::TerminalResult> {
-        let result = match self.tracked_result {
-            TrackedJobResult::RefreshColumn if !reports_progress => {
-                self.inner.wait_for_refresh(observer).await?
-            }
-            _ => crate::job::JobHandle::wait_with_progress(&self.inner, observer).await?,
+        let result = if reports_progress {
+            crate::job::JobHandle::wait_with_progress(&self.inner, observer).await?
+        } else {
+            self.inner.wait_for_completion(observer).await?
         };
         let version = self.version.read().await;
         if version.is_none() {
@@ -1040,7 +1039,8 @@ impl<S: HttpSend> RemoteTable<S> {
             })?;
 
         Ok(Job::new_typed(Box::new(FreshnessJob {
-            inner: RemoteJob::new(self.client.clone(), response.job_id),
+            inner: RemoteJob::new(self.client.clone(), response.job_id)
+                .with_function_refresh_wait(),
             freshness: self.freshness.clone(),
             version: self.version.clone(),
             tracked_result: TrackedJobResult::RefreshColumn,
