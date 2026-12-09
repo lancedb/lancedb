@@ -4785,6 +4785,32 @@ mod tests {
         assert_eq!(texts.value(1), "dog");
         let scores = batch["_relevance_score"].as_primitive::<Float32Type>();
         assert_eq!(scores.values().as_ref(), &[1.0 / 61.0, 1.0 / 62.0]);
+
+        // ensure that this works correctly if there are no matching vector results
+        // (e.g. distance_range excludes every row while FTS still matches)
+        for norm in [NormalizeMethod::Score, NormalizeMethod::Rank] {
+            let fts_query = FullTextSearchQuery::new("b".to_string());
+            let results = table
+                .query()
+                .full_text_search(fts_query)
+                .limit(2)
+                .nearest_to(&[-10.0, -10.0])
+                .unwrap()
+                .distance_range(Some(0.0), Some(0.001))
+                .norm(norm)
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let batch = &results[0];
+            let texts = batch["text"].as_string::<i32>();
+            assert_eq!(texts.len(), 1);
+            assert_eq!(texts.value(0), "b");
+            let scores = batch["_relevance_score"].as_primitive::<Float32Type>();
+            assert_eq!(scores.values().as_ref(), &[1.0 / 61.0]);
+        }
     }
 
     #[tokio::test]
