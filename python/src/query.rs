@@ -44,11 +44,79 @@ use pyo3::pyfunction;
 use pyo3::pymethods;
 use pyo3::types::PyList;
 use pyo3::types::{PyDict, PyString};
-use pyo3::{Borrowed, FromPyObject, exceptions::PyRuntimeError};
+use pyo3::{Borrowed, FromPyObject, exceptions::PyNotImplementedError, exceptions::PyRuntimeError};
 use pyo3::{PyErr, pyclass};
 use pyo3::{exceptions::PyValueError, intern};
 
-fn analyze_plan_options(distributed_metrics: Option<&str>) -> PyResult<QueryExecutionOptions> {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ScanMemoryOptions {
+    pub(crate) io_buffer_size: Option<u64>,
+    pub(crate) batch_readahead: Option<usize>,
+    pub(crate) fragment_readahead: Option<usize>,
+    pub(crate) batch_size_bytes: Option<u64>,
+}
+
+impl ScanMemoryOptions {
+    pub(crate) fn apply_to(&self, options: &mut QueryExecutionOptions) {
+        options.io_buffer_size = self.io_buffer_size;
+        options.batch_readahead = self.batch_readahead;
+        options.fragment_readahead = self.fragment_readahead;
+        options.batch_size_bytes = self.batch_size_bytes;
+    }
+
+    fn set_io_buffer_size(&mut self, size: Option<u64>) -> PyResult<()> {
+        if size == Some(0) {
+            return Err(PyValueError::new_err(
+                "io_buffer_size must be greater than 0",
+            ));
+        }
+        self.io_buffer_size = size;
+        Ok(())
+    }
+
+    fn set_batch_readahead(&mut self, nbatches: Option<usize>) -> PyResult<()> {
+        if nbatches == Some(0) {
+            return Err(PyValueError::new_err(
+                "batch_readahead must be greater than 0",
+            ));
+        }
+        self.batch_readahead = nbatches;
+        Ok(())
+    }
+
+    fn set_fragment_readahead(&mut self, nfragments: Option<usize>) -> PyResult<()> {
+        if nfragments == Some(0) {
+            return Err(PyValueError::new_err(
+                "fragment_readahead must be greater than 0",
+            ));
+        }
+        self.fragment_readahead = nfragments;
+        Ok(())
+    }
+
+    fn set_batch_size_bytes(&mut self, size: Option<u64>) -> PyResult<()> {
+        if size == Some(0) {
+            return Err(PyValueError::new_err(
+                "batch_size_bytes must be greater than 0",
+            ));
+        }
+        self.batch_size_bytes = size;
+        Ok(())
+    }
+}
+
+fn plan_error_to_py(err: lancedb::Error) -> PyErr {
+    match err {
+        lancedb::Error::NotSupported { .. } => PyNotImplementedError::new_err(err.to_string()),
+        lancedb::Error::InvalidInput { .. } => PyValueError::new_err(err.to_string()),
+        other => PyRuntimeError::new_err(other.to_string()),
+    }
+}
+
+fn analyze_plan_options(
+    distributed_metrics: Option<&str>,
+    scan_memory: ScanMemoryOptions,
+) -> PyResult<QueryExecutionOptions> {
     let analyze_plan_distributed_metrics = match distributed_metrics.unwrap_or("aggregate") {
         "aggregate" => AnalyzePlanDistributedMetrics::Aggregate,
         "per_worker" => AnalyzePlanDistributedMetrics::PerWorker,
@@ -64,6 +132,7 @@ fn analyze_plan_options(distributed_metrics: Option<&str>) -> PyResult<QueryExec
 
     let mut options = QueryExecutionOptions::default();
     options.analyze_plan_distributed_metrics = analyze_plan_distributed_metrics;
+    scan_memory.apply_to(&mut options);
     Ok(options)
 }
 
@@ -89,22 +158,26 @@ fn execute_to_reader_sync<Q>(
     query: Q,
     max_batch_length: Option<u32>,
     timeout: Option<Duration>,
+    scan_memory: ScanMemoryOptions,
 ) -> PyResult<Py<PyAny>>
 where
     Q: ExecutableQuery + Send + 'static,
 {
-    let reader =
-        py.detach(move || crate::arrow::execute_to_reader_sync(query, max_batch_length, timeout))?;
+    let reader = py.detach(move || {
+        crate::arrow::execute_to_reader_sync(query, max_batch_length, timeout, scan_memory)
+    })?;
     Python::attach(|py| reader.into_pyarrow(py).map(|obj| obj.unbind()))
 }
 
 pub(crate) fn query_execution_options(
     max_batch_length: Option<u32>,
     timeout: Option<Duration>,
+    scan_memory: ScanMemoryOptions,
 ) -> QueryExecutionOptions {
     let mut options =
         QueryExecutionOptions::default().with_optional_max_batch_length(max_batch_length);
     options.timeout = timeout;
+    scan_memory.apply_to(&mut options);
     options
 }
 
@@ -427,6 +500,20 @@ pub struct PyQueryRequest {
     pub order_by: Option<Vec<PyColumnOrdering>>,
     pub scan_in_order: Option<bool>,
     pub ordered_results: bool,
+    pub io_buffer_size: Option<u64>,
+    pub batch_readahead: Option<usize>,
+    pub fragment_readahead: Option<usize>,
+    pub batch_size_bytes: Option<u64>,
+}
+
+impl PyQueryRequest {
+    fn with_scan_memory(mut self, scan_memory: ScanMemoryOptions) -> Self {
+        self.io_buffer_size = scan_memory.io_buffer_size;
+        self.batch_readahead = scan_memory.batch_readahead;
+        self.fragment_readahead = scan_memory.fragment_readahead;
+        self.batch_size_bytes = scan_memory.batch_size_bytes;
+        self
+    }
 }
 
 impl From<AnyQuery> for PyQueryRequest {
@@ -472,6 +559,10 @@ impl From<AnyQuery> for PyQueryRequest {
                     .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
                 scan_in_order: query_request.scan_in_order,
                 ordered_results: query_request.ordered_results,
+                io_buffer_size: None,
+                batch_readahead: None,
+                fragment_readahead: None,
+                batch_size_bytes: None,
             },
             AnyQuery::VectorQuery(vector_query) => Self {
                 fast_search: vector_query.base.fast_search_override(),
@@ -516,6 +607,10 @@ impl From<AnyQuery> for PyQueryRequest {
                     .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
                 scan_in_order: vector_query.base.scan_in_order,
                 ordered_results: vector_query.base.ordered_results,
+                io_buffer_size: None,
+                batch_readahead: None,
+                fragment_readahead: None,
+                batch_size_bytes: None,
             },
         }
     }
@@ -660,7 +755,11 @@ fn import_query_vector_list(vectors: Vec<Bound<'_, PyAny>>) -> PyResult<Vec<Arra
         .collect()
 }
 
-fn build_vector_query(base: LanceDbQuery, vectors: Vec<ArrayRef>) -> PyResult<VectorQuery> {
+fn build_vector_query(
+    base: LanceDbQuery,
+    vectors: Vec<ArrayRef>,
+    scan_memory: ScanMemoryOptions,
+) -> PyResult<VectorQuery> {
     let mut iter = vectors.into_iter();
     let first = iter
         .next()
@@ -673,17 +772,21 @@ fn build_vector_query(base: LanceDbQuery, vectors: Vec<ArrayRef>) -> PyResult<Ve
             .add_query_vector(prepare_query_vector(vec)?)
             .infer_error()?;
     }
-    Ok(VectorQuery { inner })
+    Ok(VectorQuery { inner, scan_memory })
 }
 
 #[pyclass]
 pub struct Query {
     inner: LanceDbQuery,
+    scan_memory: ScanMemoryOptions,
 }
 
 impl Query {
     pub fn new(query: LanceDbQuery) -> Self {
-        Self { inner: query }
+        Self {
+            inner: query,
+            scan_memory: ScanMemoryOptions::default(),
+        }
     }
 }
 
@@ -744,12 +847,12 @@ impl Query {
 
     pub fn nearest_to(&mut self, vector: Bound<'_, PyAny>) -> PyResult<VectorQuery> {
         let vectors = import_query_vectors(vector)?;
-        build_vector_query(self.inner.clone(), vectors)
+        build_vector_query(self.inner.clone(), vectors, self.scan_memory)
     }
 
     pub fn nearest_to_many(&mut self, vectors: Vec<Bound<'_, PyAny>>) -> PyResult<VectorQuery> {
         let arrays = import_query_vector_list(vectors)?;
-        build_vector_query(self.inner.clone(), arrays)
+        build_vector_query(self.inner.clone(), arrays, self.scan_memory)
     }
 
     pub fn nearest_to_text(&mut self, query: Bound<'_, PyDict>) -> PyResult<FTSQuery> {
@@ -824,6 +927,7 @@ impl Query {
         Ok(FTSQuery {
             inner: self.inner.clone().with_row_address(false),
             fts_query: query,
+            scan_memory: self.scan_memory,
         })
     }
 
@@ -836,6 +940,22 @@ impl Query {
 
     pub fn scan_in_order(&mut self, ordered: bool) {
         self.inner = self.inner.clone().scan_in_order(ordered);
+    }
+
+    pub fn io_buffer_size(&mut self, size: Option<u64>) -> PyResult<()> {
+        self.scan_memory.set_io_buffer_size(size)
+    }
+
+    pub fn batch_readahead(&mut self, nbatches: Option<usize>) -> PyResult<()> {
+        self.scan_memory.set_batch_readahead(nbatches)
+    }
+
+    pub fn fragment_readahead(&mut self, nfragments: Option<usize>) -> PyResult<()> {
+        self.scan_memory.set_fragment_readahead(nfragments)
+    }
+
+    pub fn batch_size_bytes(&mut self, size: Option<u64>) -> PyResult<()> {
+        self.scan_memory.set_batch_size_bytes(size)
     }
 
     #[pyo3(signature = ())]
@@ -854,7 +974,13 @@ impl Query {
         track: bool,
         cap: Option<std::num::NonZeroU64>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        crate::query_result::execute_with_metadata(py, self.inner.clone(), track, cap)
+        crate::query_result::execute_with_metadata(
+            py,
+            self.inner.clone(),
+            track,
+            cap,
+            self.scan_memory,
+        )
     }
 
     #[pyo3(signature = (max_batch_length=None, timeout=None))]
@@ -864,8 +990,9 @@ impl Query {
         timeout: Option<Duration>,
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
+        let scan_memory = self_.scan_memory;
         future_into_py(self_.py(), async move {
-            let opts = query_execution_options(max_batch_length, timeout);
+            let opts = query_execution_options(max_batch_length, timeout, scan_memory);
             let inner_stream = inner.execute_with_options(opts).await.infer_error()?;
             Ok(RecordBatchStream::new(inner_stream))
         })
@@ -885,7 +1012,7 @@ impl Query {
         timeout: Option<Duration>,
     ) -> PyResult<SyncRecordBatchStream> {
         let inner = self_.inner.clone();
-        let opts = query_execution_options(max_batch_length, timeout);
+        let opts = query_execution_options(max_batch_length, timeout, self_.scan_memory);
         let stream = py.detach(move || {
             crate::runtime::block_on_interruptible(async move {
                 inner.execute_with_options(opts).await.infer_error()
@@ -905,7 +1032,13 @@ impl Query {
         max_batch_length: Option<u32>,
         timeout: Option<Duration>,
     ) -> PyResult<Bound<'_, PyAny>> {
-        crate::arrow::execute_to_reader(self_.py(), self_.inner.clone(), max_batch_length, timeout)
+        crate::arrow::execute_to_reader(
+            self_.py(),
+            self_.inner.clone(),
+            max_batch_length,
+            timeout,
+            self_.scan_memory,
+        )
     }
 
     #[pyo3(signature = (max_batch_length=None, timeout=None))]
@@ -914,16 +1047,23 @@ impl Query {
         max_batch_length: Option<u32>,
         timeout: Option<Duration>,
     ) -> PyResult<Py<PyAny>> {
-        execute_to_reader_sync(self_.py(), self_.inner.clone(), max_batch_length, timeout)
+        execute_to_reader_sync(
+            self_.py(),
+            self_.inner.clone(),
+            max_batch_length,
+            timeout,
+            self_.scan_memory,
+        )
     }
 
     pub fn explain_plan(self_: PyRef<'_, Self>, verbose: bool) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
+        let options = query_execution_options(None, None, self_.scan_memory);
         future_into_py(self_.py(), async move {
             inner
-                .explain_plan(verbose)
+                .explain_plan_with_options(verbose, options)
                 .await
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+                .map_err(plan_error_to_py)
         })
     }
 
@@ -933,17 +1073,18 @@ impl Query {
         distributed_metrics: Option<String>,
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
-        let options = analyze_plan_options(distributed_metrics.as_deref())?;
+        let options = analyze_plan_options(distributed_metrics.as_deref(), self_.scan_memory)?;
         future_into_py(self_.py(), async move {
             inner
                 .analyze_plan_with_options(options)
                 .await
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+                .map_err(plan_error_to_py)
         })
     }
 
     pub fn to_query_request(&self) -> PyQueryRequest {
         PyQueryRequest::from(AnyQuery::Query(self.inner.clone().into_request()))
+            .with_scan_memory(self.scan_memory)
     }
 
     pub fn _projection(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -954,11 +1095,15 @@ impl Query {
 #[pyclass]
 pub struct TakeQuery {
     inner: LanceDbTakeQuery,
+    scan_memory: ScanMemoryOptions,
 }
 
 impl TakeQuery {
     pub fn new(query: LanceDbTakeQuery) -> Self {
-        Self { inner: query }
+        Self {
+            inner: query,
+            scan_memory: ScanMemoryOptions::default(),
+        }
     }
 }
 
@@ -984,6 +1129,22 @@ impl TakeQuery {
         self.inner = self.inner.clone().use_rte(enable);
     }
 
+    pub fn io_buffer_size(&mut self, size: Option<u64>) -> PyResult<()> {
+        self.scan_memory.set_io_buffer_size(size)
+    }
+
+    pub fn batch_readahead(&mut self, nbatches: Option<usize>) -> PyResult<()> {
+        self.scan_memory.set_batch_readahead(nbatches)
+    }
+
+    pub fn fragment_readahead(&mut self, nfragments: Option<usize>) -> PyResult<()> {
+        self.scan_memory.set_fragment_readahead(nfragments)
+    }
+
+    pub fn batch_size_bytes(&mut self, size: Option<u64>) -> PyResult<()> {
+        self.scan_memory.set_batch_size_bytes(size)
+    }
+
     #[pyo3(signature = ())]
     pub fn output_schema(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
@@ -1000,7 +1161,13 @@ impl TakeQuery {
         track: bool,
         cap: Option<std::num::NonZeroU64>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        crate::query_result::execute_with_metadata(py, self.inner.clone(), track, cap)
+        crate::query_result::execute_with_metadata(
+            py,
+            self.inner.clone(),
+            track,
+            cap,
+            self.scan_memory,
+        )
     }
 
     #[pyo3(signature = (max_batch_length=None, timeout=None))]
@@ -1010,6 +1177,7 @@ impl TakeQuery {
         timeout: Option<Duration>,
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
+        let scan_memory = self_.scan_memory;
         future_into_py(self_.py(), async move {
             let mut opts = QueryExecutionOptions::default();
             if let Some(max_batch_length) = max_batch_length {
@@ -1018,6 +1186,7 @@ impl TakeQuery {
             if let Some(timeout) = timeout {
                 opts.timeout = Some(timeout);
             }
+            scan_memory.apply_to(&mut opts);
             let inner_stream = inner.execute_with_options(opts).await.infer_error()?;
             Ok(RecordBatchStream::new(inner_stream))
         })
@@ -1034,16 +1203,23 @@ impl TakeQuery {
         max_batch_length: Option<u32>,
         timeout: Option<Duration>,
     ) -> PyResult<Bound<'_, PyAny>> {
-        crate::arrow::execute_to_reader(self_.py(), self_.inner.clone(), max_batch_length, timeout)
+        crate::arrow::execute_to_reader(
+            self_.py(),
+            self_.inner.clone(),
+            max_batch_length,
+            timeout,
+            self_.scan_memory,
+        )
     }
 
     pub fn explain_plan(self_: PyRef<'_, Self>, verbose: bool) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
+        let options = query_execution_options(None, None, self_.scan_memory);
         future_into_py(self_.py(), async move {
             inner
-                .explain_plan(verbose)
+                .explain_plan_with_options(verbose, options)
                 .await
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+                .map_err(plan_error_to_py)
         })
     }
 
@@ -1053,17 +1229,18 @@ impl TakeQuery {
         distributed_metrics: Option<String>,
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
-        let options = analyze_plan_options(distributed_metrics.as_deref())?;
+        let options = analyze_plan_options(distributed_metrics.as_deref(), self_.scan_memory)?;
         future_into_py(self_.py(), async move {
             inner
                 .analyze_plan_with_options(options)
                 .await
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+                .map_err(plan_error_to_py)
         })
     }
 
     pub fn to_query_request(&self) -> PyQueryRequest {
         PyQueryRequest::from(AnyQuery::Query(self.inner.clone().into_request()))
+            .with_scan_memory(self.scan_memory)
     }
 
     pub fn _projection(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -1076,6 +1253,7 @@ impl TakeQuery {
 pub struct FTSQuery {
     inner: LanceDbQuery,
     fts_query: FullTextSearchQuery,
+    scan_memory: ScanMemoryOptions,
 }
 
 impl FTSQuery {
@@ -1153,6 +1331,22 @@ impl FTSQuery {
         self.inner = self.inner.clone().postfilter();
     }
 
+    pub fn io_buffer_size(&mut self, size: Option<u64>) -> PyResult<()> {
+        self.scan_memory.set_io_buffer_size(size)
+    }
+
+    pub fn batch_readahead(&mut self, nbatches: Option<usize>) -> PyResult<()> {
+        self.scan_memory.set_batch_readahead(nbatches)
+    }
+
+    pub fn fragment_readahead(&mut self, nfragments: Option<usize>) -> PyResult<()> {
+        self.scan_memory.set_fragment_readahead(nfragments)
+    }
+
+    pub fn batch_size_bytes(&mut self, size: Option<u64>) -> PyResult<()> {
+        self.scan_memory.set_batch_size_bytes(size)
+    }
+
     #[pyo3(signature = ())]
     pub fn output_schema(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
@@ -1176,6 +1370,7 @@ impl FTSQuery {
                 .full_text_search(self.fts_query_for_execution()),
             track,
             cap,
+            self.scan_memory,
         )
     }
 
@@ -1189,9 +1384,10 @@ impl FTSQuery {
             .inner
             .clone()
             .full_text_search(self_.fts_query_for_execution());
+        let scan_memory = self_.scan_memory;
 
         future_into_py(self_.py(), async move {
-            let opts = query_execution_options(max_batch_length, timeout);
+            let opts = query_execution_options(max_batch_length, timeout, scan_memory);
             let inner_stream = inner.execute_with_options(opts).await.infer_error()?;
             Ok(RecordBatchStream::new(inner_stream))
         })
@@ -1216,6 +1412,7 @@ impl FTSQuery {
                 .full_text_search(self_.fts_query_for_execution()),
             max_batch_length,
             timeout,
+            self_.scan_memory,
         )
     }
 
@@ -1233,6 +1430,7 @@ impl FTSQuery {
                 .full_text_search(self_.fts_query_for_execution()),
             max_batch_length,
             timeout,
+            self_.scan_memory,
         )
     }
 
@@ -1248,8 +1446,9 @@ impl FTSQuery {
         request.order_by = None;
         request.with_row_id = false;
         request.reranker = None;
+        let opts = query_execution_options(None, None, self_.scan_memory);
         future_into_py(self_.py(), async move {
-            let mut stream = inner.execute().await.infer_error()?;
+            let mut stream = inner.execute_with_options(opts).await.infer_error()?;
             let mut count = 0_u64;
             while let Some(batch) = stream.try_next().await.infer_error()? {
                 count += batch.num_rows() as u64;
@@ -1260,7 +1459,7 @@ impl FTSQuery {
 
     pub fn nearest_to(&mut self, vector: Bound<'_, PyAny>) -> PyResult<HybridQuery> {
         let vectors = import_query_vectors(vector)?;
-        let vector_query = build_vector_query(self.inner.clone(), vectors)?;
+        let vector_query = build_vector_query(self.inner.clone(), vectors, self.scan_memory)?;
         Ok(HybridQuery {
             inner_fts: self.clone(),
             inner_vec: vector_query,
@@ -1269,7 +1468,7 @@ impl FTSQuery {
 
     pub fn nearest_to_many(&mut self, vectors: Vec<Bound<'_, PyAny>>) -> PyResult<HybridQuery> {
         let arrays = import_query_vector_list(vectors)?;
-        let vector_query = build_vector_query(self.inner.clone(), arrays)?;
+        let vector_query = build_vector_query(self.inner.clone(), arrays, self.scan_memory)?;
         Ok(HybridQuery {
             inner_fts: self.clone(),
             inner_vec: vector_query,
@@ -1281,11 +1480,12 @@ impl FTSQuery {
             .inner
             .clone()
             .full_text_search(self_.fts_query_for_execution());
+        let options = query_execution_options(None, None, self_.scan_memory);
         future_into_py(self_.py(), async move {
             inner
-                .explain_plan(verbose)
+                .explain_plan_with_options(verbose, options)
                 .await
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+                .map_err(plan_error_to_py)
         })
     }
 
@@ -1298,12 +1498,12 @@ impl FTSQuery {
             .inner
             .clone()
             .full_text_search(self_.fts_query_for_execution());
-        let options = analyze_plan_options(distributed_metrics.as_deref())?;
+        let options = analyze_plan_options(distributed_metrics.as_deref(), self_.scan_memory)?;
         future_into_py(self_.py(), async move {
             inner
                 .analyze_plan_with_options(options)
                 .await
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+                .map_err(plan_error_to_py)
         })
     }
 
@@ -1323,7 +1523,7 @@ impl FTSQuery {
     pub fn to_query_request(&self) -> PyQueryRequest {
         let mut req = self.inner.clone().into_request();
         req.full_text_search = Some(self.fts_query.clone());
-        PyQueryRequest::from(AnyQuery::Query(req))
+        PyQueryRequest::from(AnyQuery::Query(req)).with_scan_memory(self.scan_memory)
     }
 
     pub fn _projection(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -1343,6 +1543,7 @@ impl FTSQuery {
 #[derive(Clone)]
 pub struct VectorQuery {
     inner: LanceDbVectorQuery,
+    scan_memory: ScanMemoryOptions,
 }
 
 #[pymethods]
@@ -1484,6 +1685,22 @@ impl VectorQuery {
         self.inner = self.inner.clone().bypass_vector_index()
     }
 
+    pub fn io_buffer_size(&mut self, size: Option<u64>) -> PyResult<()> {
+        self.scan_memory.set_io_buffer_size(size)
+    }
+
+    pub fn batch_readahead(&mut self, nbatches: Option<usize>) -> PyResult<()> {
+        self.scan_memory.set_batch_readahead(nbatches)
+    }
+
+    pub fn fragment_readahead(&mut self, nfragments: Option<usize>) -> PyResult<()> {
+        self.scan_memory.set_fragment_readahead(nfragments)
+    }
+
+    pub fn batch_size_bytes(&mut self, size: Option<u64>) -> PyResult<()> {
+        self.scan_memory.set_batch_size_bytes(size)
+    }
+
     #[pyo3(signature = ())]
     pub fn output_schema(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
@@ -1500,7 +1717,13 @@ impl VectorQuery {
         track: bool,
         cap: Option<std::num::NonZeroU64>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        crate::query_result::execute_with_metadata(py, self.inner.clone(), track, cap)
+        crate::query_result::execute_with_metadata(
+            py,
+            self.inner.clone(),
+            track,
+            cap,
+            self.scan_memory,
+        )
     }
 
     #[pyo3(signature = (max_batch_length=None, timeout=None))]
@@ -1510,8 +1733,9 @@ impl VectorQuery {
         timeout: Option<Duration>,
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
+        let scan_memory = self_.scan_memory;
         future_into_py(self_.py(), async move {
-            let opts = query_execution_options(max_batch_length, timeout);
+            let opts = query_execution_options(max_batch_length, timeout, scan_memory);
             let inner_stream = inner.execute_with_options(opts).await.infer_error()?;
             Ok(RecordBatchStream::new(inner_stream))
         })
@@ -1528,7 +1752,13 @@ impl VectorQuery {
         max_batch_length: Option<u32>,
         timeout: Option<Duration>,
     ) -> PyResult<Bound<'_, PyAny>> {
-        crate::arrow::execute_to_reader(self_.py(), self_.inner.clone(), max_batch_length, timeout)
+        crate::arrow::execute_to_reader(
+            self_.py(),
+            self_.inner.clone(),
+            max_batch_length,
+            timeout,
+            self_.scan_memory,
+        )
     }
 
     #[pyo3(signature = (max_batch_length=None, timeout=None))]
@@ -1537,16 +1767,23 @@ impl VectorQuery {
         max_batch_length: Option<u32>,
         timeout: Option<Duration>,
     ) -> PyResult<Py<PyAny>> {
-        execute_to_reader_sync(self_.py(), self_.inner.clone(), max_batch_length, timeout)
+        execute_to_reader_sync(
+            self_.py(),
+            self_.inner.clone(),
+            max_batch_length,
+            timeout,
+            self_.scan_memory,
+        )
     }
 
     pub fn explain_plan(self_: PyRef<'_, Self>, verbose: bool) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
+        let options = query_execution_options(None, None, self_.scan_memory);
         future_into_py(self_.py(), async move {
             inner
-                .explain_plan(verbose)
+                .explain_plan_with_options(verbose, options)
                 .await
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+                .map_err(plan_error_to_py)
         })
     }
 
@@ -1556,18 +1793,20 @@ impl VectorQuery {
         distributed_metrics: Option<String>,
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
-        let options = analyze_plan_options(distributed_metrics.as_deref())?;
+        let options = analyze_plan_options(distributed_metrics.as_deref(), self_.scan_memory)?;
         future_into_py(self_.py(), async move {
             inner
                 .analyze_plan_with_options(options)
                 .await
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+                .map_err(plan_error_to_py)
         })
     }
 
     pub fn nearest_to_text(&mut self, query: Bound<'_, PyDict>) -> PyResult<HybridQuery> {
         let base_query = self.inner.clone().into_plain();
-        let fts_query = Query::new(base_query).nearest_to_text(query)?;
+        let mut base_py = Query::new(base_query);
+        base_py.scan_memory = self.scan_memory;
+        let fts_query = base_py.nearest_to_text(query)?;
         Ok(HybridQuery {
             inner_vec: self.clone(),
             inner_fts: fts_query,
@@ -1576,6 +1815,7 @@ impl VectorQuery {
 
     pub fn to_query_request(&self) -> PyQueryRequest {
         PyQueryRequest::from(AnyQuery::VectorQuery(self.inner.clone().into_request()))
+            .with_scan_memory(self.scan_memory)
     }
 
     pub fn _projection(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -1662,6 +1902,30 @@ impl HybridQuery {
         self.inner_fts.use_rte(enable);
     }
 
+    pub fn io_buffer_size(&mut self, size: Option<u64>) -> PyResult<()> {
+        self.inner_vec.io_buffer_size(size)?;
+        self.inner_fts.io_buffer_size(size)?;
+        Ok(())
+    }
+
+    pub fn batch_readahead(&mut self, nbatches: Option<usize>) -> PyResult<()> {
+        self.inner_vec.batch_readahead(nbatches)?;
+        self.inner_fts.batch_readahead(nbatches)?;
+        Ok(())
+    }
+
+    pub fn fragment_readahead(&mut self, nfragments: Option<usize>) -> PyResult<()> {
+        self.inner_vec.fragment_readahead(nfragments)?;
+        self.inner_fts.fragment_readahead(nfragments)?;
+        Ok(())
+    }
+
+    pub fn batch_size_bytes(&mut self, size: Option<u64>) -> PyResult<()> {
+        self.inner_vec.batch_size_bytes(size)?;
+        self.inner_fts.batch_size_bytes(size)?;
+        Ok(())
+    }
+
     pub fn add_query_vector(&mut self, vector: Bound<'_, PyAny>) -> PyResult<()> {
         self.inner_vec.add_query_vector(vector)
     }
@@ -1714,6 +1978,7 @@ impl HybridQuery {
     pub fn to_vector_query(&mut self) -> PyResult<VectorQuery> {
         Ok(VectorQuery {
             inner: self.inner_vec.inner.clone().ordered_results(true),
+            scan_memory: self.inner_vec.scan_memory,
         })
     }
 
@@ -1721,6 +1986,7 @@ impl HybridQuery {
         Ok(FTSQuery {
             inner: self.inner_fts.inner.clone().ordered_results(true),
             fts_query: self.inner_fts.fts_query.clone(),
+            scan_memory: self.inner_fts.scan_memory,
         })
     }
 
@@ -1792,10 +2058,11 @@ pub fn _share_hybrid_subquery_filter(
     mut fts: FTSQuery,
     mut vector: VectorQuery,
 ) -> PyResult<Bound<'_, PyAny>> {
+    let options = query_execution_options(None, None, vector.scan_memory);
     future_into_py(py, async move {
         vector
             .inner
-            .share_subquery_filter_with(&mut fts.inner)
+            .share_subquery_filter_with_options(&mut fts.inner, &options)
             .await
             .infer_error()?;
         Ok((fts, vector))

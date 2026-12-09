@@ -194,6 +194,11 @@ def _requires_local_namespace_execution(
         # A hybrid vector subquery carries this sentinel when its FTS sibling
         # requires local execution, ensuring both legs use the same snapshot.
         or query._force_local_namespace
+        # Namespace QueryTable requests have no local scanner memory bound fields.
+        or query.io_buffer_size is not None
+        or query.batch_readahead is not None
+        or query.fragment_readahead is not None
+        or query.batch_size_bytes is not None
     )
 
 
@@ -9611,6 +9616,14 @@ class AsyncTable:
                 take_query = take_query.select(columns)
             if query.use_rte is not None:
                 take_query = take_query.use_rte(query.use_rte)
+            if query.io_buffer_size is not None:
+                take_query = take_query.io_buffer_size(query.io_buffer_size)
+            if query.batch_readahead is not None:
+                take_query = take_query.batch_readahead(query.batch_readahead)
+            if query.fragment_readahead is not None:
+                take_query = take_query.fragment_readahead(query.fragment_readahead)
+            if query.batch_size_bytes is not None:
+                take_query = take_query.batch_size_bytes(query.batch_size_bytes)
             if query.with_row_id:
                 take_query = take_query.with_row_id()
             return take_query
@@ -9637,6 +9650,14 @@ class AsyncTable:
             async_query = async_query.order_by(query.order_by)
         if query.scan_in_order is not None:
             async_query = async_query.scan_in_order(query.scan_in_order)
+        if query.io_buffer_size is not None:
+            async_query = async_query.io_buffer_size(query.io_buffer_size)
+        if query.batch_readahead is not None:
+            async_query = async_query.batch_readahead(query.batch_readahead)
+        if query.fragment_readahead is not None:
+            async_query = async_query.fragment_readahead(query.fragment_readahead)
+        if query.batch_size_bytes is not None:
+            async_query = async_query.batch_size_bytes(query.batch_size_bytes)
 
         if query.vector is not None and len(query.vector) > 0:
             async_query = async_query.nearest_to(query.vector)

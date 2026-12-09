@@ -251,6 +251,7 @@ pub struct BaseTableAdapter {
     blob_schema: BlobSchema,
     fts_query: Option<FullTextSearchQuery>,
     use_rte: Option<bool>,
+    scan_memory_options: QueryExecutionOptions,
 }
 
 impl BaseTableAdapter {
@@ -276,6 +277,7 @@ impl BaseTableAdapter {
             blob_schema: BlobSchema::Read,
             fts_query: None,
             use_rte: None,
+            scan_memory_options: QueryExecutionOptions::default(),
         })
     }
 
@@ -362,6 +364,12 @@ impl BaseTableAdapter {
         self
     }
 
+    pub(crate) fn with_scan_memory_options(mut self, options: &QueryExecutionOptions) -> Self {
+        self.scan_memory_options
+            .copy_scan_memory_bounds_from(options);
+        self
+    }
+
     /// Create a new adapter with an FTS query applied.
     ///
     /// The generated `_score` column is exposed only in [`BlobSchema::Read`] mode.
@@ -379,6 +387,7 @@ impl BaseTableAdapter {
             blob_schema: self.blob_schema,
             fts_query: Some(fts_query),
             use_rte: self.use_rte,
+            scan_memory_options: self.scan_memory_options.clone(),
         }
     }
 }
@@ -461,10 +470,11 @@ impl TableProvider for BaseTableAdapter {
             query.limit = None;
         }
 
-        let options = QueryExecutionOptions {
+        let mut options = QueryExecutionOptions {
             max_batch_length: state.config().batch_size() as u32,
             ..Default::default()
         };
+        options.copy_scan_memory_bounds_from(&self.scan_memory_options);
 
         // The scan and any later INSERT rewrite must use the same snapshot,
         // even if the live table advances between planning and execution.
