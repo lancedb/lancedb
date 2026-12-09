@@ -1283,6 +1283,17 @@ def test_local_namespace_operations(tmp_path):
     assert db.list_namespaces().namespaces == []
 
 
+def test_local_sync_namespace_exists(tmp_path):
+    db = lancedb.connect(tmp_path)
+
+    assert db.namespace_exists([]) is True
+    assert db.namespace_exists(["existing"]) is False
+    db.create_namespace(["existing"])
+    assert db.namespace_exists(["existing"]) is True
+    db.drop_namespace(["existing"])
+    assert db.namespace_exists(["existing"]) is False
+
+
 @pytest.mark.asyncio
 async def test_local_async_namespace_exists(tmp_path):
     db = await lancedb.connect_async(tmp_path)

@@ -90,6 +90,51 @@ async def test_custom_namespace_table_exists_uses_namespace_api(table_id):
     assert await adb.table_exists(table_id) is (table_id != ["missing"])
 
 
+def test_directory_namespace_exists(tmp_path):
+    db = lancedb.connect_namespace("dir", {"root": str(tmp_path)})
+    parent = ["existing"]
+    child = ["existing", "child"]
+
+    assert db.namespace_exists([]) is True
+    assert db.namespace_exists(parent) is False
+    assert db.namespace_exists(child) is False
+
+    db.create_namespace(parent)
+    assert db.namespace_exists(parent) is True
+    assert db.namespace_exists(child) is False
+    db.create_namespace(child)
+    assert db.namespace_exists(child) is True
+
+    db.drop_namespace(child)
+    assert db.namespace_exists(child) is False
+    assert db.namespace_exists(parent) is True
+    db.drop_namespace(parent)
+    assert db.namespace_exists(parent) is False
+
+
+@pytest.mark.asyncio
+async def test_directory_namespace_exists_async(tmp_path):
+    db = lancedb.connect_namespace_async("dir", {"root": str(tmp_path)})
+    parent = ["existing"]
+    child = ["existing", "child"]
+
+    assert await db.namespace_exists([]) is True
+    assert await db.namespace_exists(parent) is False
+    assert await db.namespace_exists(child) is False
+
+    await db.create_namespace(parent)
+    assert await db.namespace_exists(parent) is True
+    assert await db.namespace_exists(child) is False
+    await db.create_namespace(child)
+    assert await db.namespace_exists(child) is True
+
+    await db.drop_namespace(child)
+    assert await db.namespace_exists(child) is False
+    assert await db.namespace_exists(parent) is True
+    await db.drop_namespace(parent)
+    assert await db.namespace_exists(parent) is False
+
+
 def test_table_pickle_rejects_custom_namespace_connection(tmp_path):
     pytest.importorskip("lance")
     from lance.namespace import DirectoryNamespace
