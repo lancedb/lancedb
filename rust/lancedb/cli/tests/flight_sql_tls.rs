@@ -21,13 +21,16 @@ use arrow_flight::{
     HandshakeRequest, HandshakeResponse, PollInfo, PutResult, SchemaResult, Ticket,
 };
 use arrow_schema::{DataType, Field, Schema};
+use axum::extract::OriginalUri;
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
 use futures::{Stream, TryStreamExt};
 use lancedb_cli::dml_result::{DmlOperation, DmlResult};
 use lancedb_cli::server_config::TlsOptions;
 use lancedb_cli::sql_executor::SdkSqlExecutor as FlightSqlExecutor;
 use lancedb_cli::sql_executor::{SqlQueryExecutor, SqlResult};
 use prost::Message;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -55,6 +58,8 @@ type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'stati
 #[derive(Clone, Default)]
 struct StubFlightService {
     queries: Option<Arc<Mutex<Vec<String>>>>,
+    verify_profile_azure_account: bool,
+    reject_reconnect: Option<Arc<AtomicUsize>>,
     result_frames: Option<Vec<Result<FlightData, Status>>>,
     /// How long `do_get` waits before answering, to stand in for a slow query.
     query_delay: Option<std::time::Duration>,
@@ -104,11 +109,12 @@ impl FlightService for StubFlightService {
             tokio::time::sleep(delay).await;
         }
         if let Some(queries) = &self.queries {
-            if request
-                .metadata()
-                .get("x-azure-storage-account-name")
-                .and_then(|v| v.to_str().ok())
-                != Some(PROFILE_AZURE_ACCOUNT)
+            if self.verify_profile_azure_account
+                && request
+                    .metadata()
+                    .get("x-azure-storage-account-name")
+                    .and_then(|v| v.to_str().ok())
+                    != Some(PROFILE_AZURE_ACCOUNT)
             {
                 return Err(Status::invalid_argument(
                     "missing configured Azure storage account",
@@ -197,6 +203,13 @@ impl FlightService for StubFlightService {
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<Self::ListActionsStream>, Status> {
+        if self
+            .reject_reconnect
+            .as_ref()
+            .is_some_and(|probes| probes.fetch_add(1, Ordering::Relaxed) > 0)
+        {
+            return Err(Status::unavailable("reconnect rejected by test server"));
+        }
         Err(Status::unimplemented("list_actions"))
     }
 }
@@ -325,17 +338,10 @@ async fn run_sql_cli_with_input(
     mut service: StubFlightService,
     stdin: Option<&str>,
 ) -> (std::process::Output, Vec<String>) {
-    let queries = Arc::new(Mutex::new(Vec::new()));
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let sql_endpoint = format!("http://{}", listener.local_addr().unwrap());
-    service.queries = Some(queries.clone());
-    let sql_server = tokio::spawn(async move {
-        Server::builder()
-            .add_service(FlightServiceServer::new(service))
-            .serve_with_incoming(TcpListenerStream::new(listener))
-            .await
-            .unwrap();
-    });
+    service.verify_profile_azure_account = true;
+    let (sql_server, queries) = spawn_script_flight(listener, service);
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let http_endpoint = format!("http://{}", listener.local_addr().unwrap());
     let app = axum::Router::new()
@@ -385,9 +391,37 @@ async fn run_sql_cli_with_input(
     config
         .save_to_path(&dir.path().join(".lancedb/config.toml"))
         .unwrap();
+    let output = run_cli_process(dir.path(), args, stdin).await;
+    sql_server.abort();
+    http_server.abort();
+    let recorded = queries.lock().unwrap().clone();
+    (output, recorded)
+}
+
+fn spawn_script_flight(
+    listener: TcpListener,
+    mut service: StubFlightService,
+) -> (tokio::task::JoinHandle<()>, Arc<Mutex<Vec<String>>>) {
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    service.queries = Some(queries.clone());
+    let task = tokio::spawn(async move {
+        Server::builder()
+            .add_service(FlightServiceServer::new(service))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+    (task, queries)
+}
+
+async fn run_cli_process(
+    dir: &std::path::Path,
+    args: &[&str],
+    stdin: Option<&str>,
+) -> std::process::Output {
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_lancedb"))
         .args(args)
-        .current_dir(dir.path())
+        .current_dir(dir)
         .stdin(if stdin.is_some() {
             std::process::Stdio::piped()
         } else {
@@ -395,9 +429,9 @@ async fn run_sql_cli_with_input(
         })
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .env("HOME", dir.path())
-        .env("XDG_DATA_HOME", dir.path().join("data"))
-        .env("XDG_CONFIG_HOME", dir.path().join("config"))
+        .env("HOME", dir)
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("XDG_CONFIG_HOME", dir.join("config"))
         .env_remove("LANCEDB_API_KEY")
         .env_remove("LANCEDB_OIDC_ACCESS_TOKEN")
         .env_remove("LANCEDB_OIDC_ACCESS_TOKEN_FILE")
@@ -414,11 +448,107 @@ async fn run_sql_cli_with_input(
         pipe.write_all(input.as_bytes()).await.unwrap();
         drop(pipe);
     }
-    let output = child.wait_with_output().await.unwrap();
-    sql_server.abort();
-    http_server.abort();
-    let recorded = queries.lock().unwrap().clone();
-    (output, recorded)
+    child.wait_with_output().await.unwrap()
+}
+
+#[tokio::test]
+async fn script_batch_database_switch_handles_rest_fallback() {
+    for (args, stdin, expected_queries, expected_table) in [
+        (
+            &[][..],
+            Some("SELECT 42;\n\\c restricted\n\\dt\nSELECT 99"),
+            &["SELECT 42"][..],
+            None,
+        ),
+        (&["-c", "\\c restricted"][..], None, &[][..], None),
+        (
+            &[][..],
+            Some("SELECT 42;\n\\c accessible\n\\dt"),
+            &["SELECT 42"][..],
+            Some("accessible_only"),
+        ),
+    ] {
+        let flight_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let sql_endpoint = format!("grpc://{}", flight_listener.local_addr().unwrap());
+        let probes = Arc::new(AtomicUsize::new(0));
+        let (sql_server, queries) = spawn_script_flight(
+            flight_listener,
+            StubFlightService {
+                reject_reconnect: Some(probes.clone()),
+                ..Default::default()
+            },
+        );
+        let rest_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let http_endpoint = format!("http://{}", rest_listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let app = axum::Router::new().route(
+            "/v1/namespace/{namespace}/table/list",
+            axum::routing::get({
+                let requests = requests.clone();
+                move |headers: HeaderMap, OriginalUri(uri): OriginalUri| {
+                    let requests = requests.clone();
+                    async move {
+                        let database = headers["x-lancedb-database"].to_str().unwrap();
+                        requests.lock().unwrap().push(format!("{database} {uri}"));
+                        match database {
+                            "restricted" => (StatusCode::FORBIDDEN, "target database is forbidden")
+                                .into_response(),
+                            "original" | "accessible" => axum::Json(serde_json::json!({
+                                "tables": [format!("{database}_only")]
+                            }))
+                            .into_response(),
+                            _ => StatusCode::BAD_REQUEST.into_response(),
+                        }
+                    }
+                }
+            }),
+        );
+        let rest_server =
+            tokio::spawn(async move { axum::serve(rest_listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let mut cli_args = vec![
+            "--sql-server-url",
+            &sql_endpoint,
+            "--http-server-url",
+            &http_endpoint,
+            "--database",
+            "original",
+        ];
+        cli_args.extend_from_slice(args);
+        let output = run_cli_process(dir.path(), &cli_args, stdin).await;
+        sql_server.abort();
+        rest_server.abort();
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let requests = requests.lock().unwrap();
+        let queries = queries.lock().unwrap();
+        eprintln!(
+            "args {args:?}, stdin {stdin:?}: exit {:?}\nREST {requests:?}\nFlight {queries:?}\nstdout {stdout:?}\nstderr {stderr:?}",
+            output.status.code()
+        );
+        assert_eq!(probes.load(Ordering::Relaxed), 2);
+        assert_eq!(queries.as_slice(), expected_queries);
+        if let Some(table) = expected_table {
+            assert!(output.status.success(), "{stderr}");
+            assert!(
+                stderr.contains("metadata commands are available"),
+                "{stderr}"
+            );
+            assert!(stdout.contains(table), "{stdout}");
+            assert_eq!(requests.len(), 3, "REST requests: {requests:?}");
+            assert!(requests
+                .iter()
+                .all(|request| request.starts_with("accessible ")));
+        } else {
+            assert!(!output.status.success(), "{stderr}");
+            assert!(stderr.contains("connection to database \"restricted\" failed"));
+            assert!(stderr.contains("reconnect rejected by test server"));
+            assert!(stderr.contains("403 Forbidden: target database is forbidden"));
+            assert_eq!(requests.len(), 1, "REST requests: {requests:?}");
+            assert!(requests[0].starts_with("restricted "), "{requests:?}");
+        }
+    }
 }
 
 async fn run_sql_file(script: &str) -> (std::process::Output, Vec<String>) {
