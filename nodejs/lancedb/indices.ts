@@ -253,8 +253,8 @@ export interface IvfSqOptions {
    * (vectors are grouped in partitions with similar vectors according to this
    * distance type) and during quantization.
    *
-   * The distance type used to train an index MUST match the distance type used
-   * to search the index. Failure to do so will yield inaccurate results.
+   * The index can serve searches that use this metric. See
+   * {@link VectorQuery.distanceType} for index selection and fallback.
    *
    * The following distance types are available:
    *
