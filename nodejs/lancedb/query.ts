@@ -1767,7 +1767,10 @@ export function createAutoQuery(
   table: NativeTable,
   query: string,
   columns: string[] | null,
-  getEmbedding: (metadata: string) => Promise<QueryEmbedding>,
+  getEmbedding: (
+    metadata: string,
+    checkDeadline?: () => void,
+  ) => Promise<QueryEmbedding>,
 ): AutoQuery {
   type RouteSnapshot = {
     table: NativeTable;
@@ -1829,7 +1832,9 @@ export function createAutoQuery(
     if (cachedPreparation?.metadata !== metadata) {
       cachedPreparation = {
         metadata,
-        embedding: Promise.resolve().then(() => getEmbedding(metadata)),
+        embedding: Promise.resolve().then(() =>
+          getEmbedding(metadata, checkDeadline),
+        ),
       };
     }
 
@@ -1860,18 +1865,38 @@ function unsupportedVectorMetadata(): UnsupportedMetadataError {
 /** @hidden */
 export function createEmbeddingQuery(
   table: NativeTable,
-  getEmbedding: () => Promise<QueryEmbedding>,
+  getEmbedding: (checkDeadline?: () => void) => Promise<QueryEmbedding>,
 ): VectorQuery {
   let embedding: Promise<QueryEmbedding> | undefined;
   return new VectorQuery(
     async (_trackTotalHits, _hasPageToken, deadlineMs) => {
-      if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
-        throw new LanceTimeoutError(
-          "Query timeout exceeded during preparation",
+      const checkDeadline = () => {
+        if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+          throw new LanceTimeoutError(
+            "Query timeout exceeded during preparation",
+          );
+        }
+      };
+      checkDeadline();
+      if (embedding === undefined) {
+        const preparation = Promise.resolve().then(() =>
+          getEmbedding(checkDeadline),
         );
+        embedding = preparation;
+        try {
+          const resolved = await preparation;
+          checkDeadline();
+          return nearestToEmbedding(table.query(), resolved);
+        } catch (error) {
+          if (embedding === preparation) {
+            embedding = undefined;
+          }
+          throw error;
+        }
       }
-      embedding ??= getEmbedding();
-      return nearestToEmbedding(table.query(), await embedding);
+      const resolved = await embedding;
+      checkDeadline();
+      return nearestToEmbedding(table.query(), resolved);
     },
     { table, withRowId: false },
   );

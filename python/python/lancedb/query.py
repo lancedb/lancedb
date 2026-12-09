@@ -5751,6 +5751,13 @@ class AsyncQueryBase(object):
             blob_paths=self._blob_paths,
         )
 
+    def _clear_blob_auto_row_id(self) -> None:
+        if self._with_row_id is None and hasattr(self._inner, "_set_with_row_id"):
+            self._inner._set_with_row_id(False)
+            self._blob_auto_row_id = False
+            self._blob_paths = ()
+            self._blob_row_id_prepared = False
+
     async def _maybe_add_blob_row_id(self, schema: Optional[pa.Schema] = None) -> None:
         if self._table is None or self._with_row_id is not None:
             self._blob_auto_row_id = False
@@ -5959,7 +5966,9 @@ class AsyncQueryBase(object):
                     "total_hits is unavailable for hybrid or reranked queries"
                 )
             return AsyncQueryResult(None, await self.to_batches())
-        if not is_paginated and not self._blob_row_id_prepared:
+        if is_paginated:
+            self._clear_blob_auto_row_id()
+        elif not self._blob_row_id_prepared:
             await self._maybe_add_blob_row_id()
         return AsyncQueryResult(await self._inner.execute_with_metadata(track, cap))
 
@@ -6150,6 +6159,8 @@ class AsyncQueryBase(object):
 
         This does not execute the query.
         """
+        if self._has_pagination():
+            self._clear_blob_auto_row_id()
         return await self._inner.output_schema()
 
     def _uses_builtin_to_arrow(self) -> bool:
@@ -6799,6 +6810,7 @@ class AsyncStandardQuery(AsyncQueryBase):
             or page_size <= 0
         ):
             raise ValueError("page_size must be a positive integer")
+        self._clear_blob_auto_row_id()
         self._page_size = page_size
         self._inner.paginate(page_size)
         if page_token is not None:

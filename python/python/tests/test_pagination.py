@@ -345,6 +345,26 @@ async def test_continuation_schema_stability_and_blob_pandas_guard(tmp_path):
     blob_p2 = await blob_q2.to_page()
     assert blob_p2.schema.names == blob_out_schema.names
 
+    # Reusing an async builder after `to_arrow()` on a blob table must NOT leak
+    # auto-injected `_rowid` into subsequent paginated `to_page()` or
+    # `output_schema()` calls, while explicit `with_row_id()` stays preserved.
+    reused_blob_q = async_tbl.query()
+    _ = await reused_blob_q.to_arrow()
+    reused_p1 = await reused_blob_q.paginate(1).to_page()
+    assert reused_p1.schema.names == ["id", "image"]
+    assert (await reused_blob_q.output_schema()).names == ["id", "image"]
+    reused_p2 = (
+        await async_tbl.query()
+        .paginate(1, page_token=reused_p1.next_page_token)
+        .to_page()
+    )
+    assert reused_p2.schema.names == ["id", "image"]
+
+    explicit_q = async_tbl.query().with_row_id()
+    _ = await explicit_q.to_arrow()
+    explicit_p1 = await explicit_q.paginate(1).to_page()
+    assert explicit_p1.schema.names == ["id", "image", "_rowid"]
+
     # 3. Continuation `output_schema()` matches `to_page().schema` after dropping
     # a column in a newer version, and rejects stale drop+recreate tokens.
     evo_db = await lancedb.connect_async(tmp_path / "schema_evo")

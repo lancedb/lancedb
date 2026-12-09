@@ -776,6 +776,10 @@ impl Query {
         self.inner = self.inner.clone().with_row_id();
     }
 
+    pub fn _set_with_row_id(&mut self, enabled: bool) {
+        self.inner.mut_query().with_row_id = enabled;
+    }
+
     pub fn _with_row_address(&mut self, enabled: bool) {
         self.inner = self.inner.clone().with_row_address(enabled);
     }
@@ -1012,6 +1016,10 @@ impl TakeQuery {
         self.inner = self.inner.clone().with_row_id();
     }
 
+    pub fn _set_with_row_id(&mut self, enabled: bool) {
+        self.inner.mut_query().with_row_id = enabled;
+    }
+
     pub fn preserve_order(&mut self) {
         self.inner = self.inner.clone().preserve_order();
     }
@@ -1192,6 +1200,10 @@ impl FTSQuery {
 
     pub fn with_row_id(&mut self) {
         self.inner = self.inner.clone().with_row_id();
+    }
+
+    pub fn _set_with_row_id(&mut self, enabled: bool) {
+        self.inner.mut_query().with_row_id = enabled;
     }
 
     pub fn postfilter(&mut self) {
@@ -1464,6 +1476,10 @@ impl VectorQuery {
         self.inner = self.inner.clone().with_row_id();
     }
 
+    pub fn _set_with_row_id(&mut self, enabled: bool) {
+        self.inner.mut_query().with_row_id = enabled;
+    }
+
     pub fn column(&mut self, column: String) {
         self.inner = self.inner.clone().column(&column);
     }
@@ -1713,6 +1729,11 @@ impl HybridQuery {
     pub fn with_row_id(&mut self) {
         self.inner_fts.with_row_id();
         self.inner_vec.with_row_id();
+    }
+
+    pub fn _set_with_row_id(&mut self, enabled: bool) {
+        self.inner_fts._set_with_row_id(enabled);
+        self.inner_vec._set_with_row_id(enabled);
     }
 
     pub fn postfilter(&mut self) {

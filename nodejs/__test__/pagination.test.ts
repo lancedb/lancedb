@@ -312,5 +312,60 @@ describe("Cursor pagination", () => {
     releaseSlowSnapshot();
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(embeddingCalls).toBe(0);
+
+    // Pausing getRegistry().parseFunctions() across timeoutMs via public
+    // table.search("hello", "auto" | "vector") must NOT call
+    // computeQueryEmbeddings() once parseFunctions() resolves after timeout.
+    const { LanceSchema, getRegistry, register, TextEmbeddingFunction } =
+      await import("../lancedb/embedding");
+    let computeQueryCalls = 0;
+    const providerName = `slow_init_timeout_${Date.now()}`;
+    @register(providerName)
+    class SlowInitEmbedding extends TextEmbeddingFunction {
+      ndims(): number {
+        return 2;
+      }
+      async generateEmbeddings(texts: string[]): Promise<number[][]> {
+        return texts.map(() => [1, 0]);
+      }
+      override async computeQueryEmbeddings(_data: string): Promise<number[]> {
+        computeQueryCalls += 1;
+        return [1, 0];
+      }
+    }
+    const embDb = await connect(tmpDir.name);
+    const func = getRegistry().get(providerName)!.create();
+    const embSchema = LanceSchema({
+      text: func.sourceField(new arrow.Utf8()),
+      vector: func.vectorField(),
+    });
+    const embTable = await embDb.createTable(
+      `emb_timeout_${Date.now()}`,
+      [{ text: "hello" }],
+      { schema: embSchema },
+    );
+    const registry = getRegistry();
+    const origParseFunctions = registry.parseFunctions.bind(registry);
+    try {
+      for (const route of ["auto", "vector"] as const) {
+        let releaseParse!: () => void;
+        registry.parseFunctions = async (metadata) => {
+          await new Promise<void>((resolve) => {
+            releaseParse = resolve;
+          });
+          return origParseFunctions(metadata);
+        };
+        await expect(
+          embTable.search("hello", route).paginate(1).toPage({ timeoutMs: 30 }),
+        ).rejects.toThrow(LanceTimeoutError);
+        expect(computeQueryCalls).toBe(0);
+        releaseParse();
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        expect(computeQueryCalls).toBe(0);
+      }
+    } finally {
+      registry.parseFunctions = origParseFunctions;
+    }
+    void SlowInitEmbedding;
   });
 });
