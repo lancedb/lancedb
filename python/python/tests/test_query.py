@@ -1459,6 +1459,34 @@ def test_order_by_hybrid_sync_is_explicitly_unsupported(table):
         query.order_by([{"column": "id"}])
 
 
+@pytest.mark.asyncio
+async def test_order_by_hybrid_async_is_explicitly_unsupported(
+    table_async: AsyncTable,
+):
+    await table_async.create_index("text", config=FTS())
+    query = table_async.query().nearest_to([1.0, 2.0]).nearest_to_text("a")
+
+    with pytest.raises(NotImplementedError, match="order_by is not supported"):
+        query.order_by(["id"])
+
+    # Clearing is still allowed, and invalid input still fails on its own terms.
+    query.order_by(None)
+    query.order_by([])
+    with pytest.raises(ValueError, match="unsupported key\\(s\\)"):
+        query.order_by([{"column": "id"}])
+
+    # An ordering set before the query became hybrid reaches both search legs.
+    for hybrid in (
+        table_async.query().order_by("id").nearest_to([1.0, 2.0]).nearest_to_text("a"),
+        table_async.query().order_by("id").nearest_to_text("a").nearest_to([1.0, 2.0]),
+    ):
+        with pytest.raises(NotImplementedError, match="order_by is not supported"):
+            await hybrid.to_arrow()
+        with pytest.raises(NotImplementedError, match="order_by is not supported"):
+            await hybrid.explain_plan()
+        assert (await hybrid.order_by(None).to_arrow()).num_rows == 2
+
+
 def test_query_builder(table):
     rs = (
         LanceVectorQueryBuilder(table, [0, 0], "vector")
