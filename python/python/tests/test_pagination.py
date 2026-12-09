@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import importlib.util
+
 import pyarrow as pa
 import pytest
 
@@ -89,7 +91,8 @@ def test_sync_to_page_order_by_max_results_and_total_hits(tmp_path):
     assert p1.metadata.total_hits == TotalHits(5, "eq")
     assert [row["id"] for row in p1.to_list()] == [3, 4]
     assert p1.to_arrow().num_rows == 2
-    assert len(p1.to_pandas()) == 2
+    if importlib.util.find_spec("pandas") is not None:
+        assert len(p1.to_pandas()) == 2
 
     # Page 2 changes page_size and projection while keeping max_results=4.
     p2 = (
