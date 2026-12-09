@@ -83,6 +83,7 @@ mod half_c_objects {
 }
 
 mod arrow;
+mod cosine_multivec;
 
 pub mod cosine;
 pub mod cosine_u8;

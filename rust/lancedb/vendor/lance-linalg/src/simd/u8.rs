@@ -227,7 +227,7 @@ impl SIMD<u8, 16> for u8x16 {
             let min_low = _mm_min_epu8(min_low, _mm_srli_si128(min_low, 4));
             let min_low = _mm_min_epu8(min_low, _mm_srli_si128(min_low, 2));
             let min_low = _mm_min_epu8(min_low, _mm_srli_si128(min_low, 1));
-            _mm_extract_epi8(min_low, 0) as u8
+            _mm_cvtsi128_si32(min_low) as u8
         }
         #[cfg(target_arch = "aarch64")]
         unsafe {
@@ -268,11 +268,29 @@ impl SIMD<u8, 16> for u8x16 {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+fn shuffle_scalar(values: &[u8; 16], indices: &[u8; 16]) -> [u8; 16] {
+    std::array::from_fn(|i| {
+        let index = indices[i];
+        if index & 0x80 == 0 {
+            values[(index & 0x0f) as usize]
+        } else {
+            0
+        }
+    })
+}
+
 impl Shuffle for u8x16 {
     fn shuffle(&self, indices: u8x16) -> Self {
         #[cfg(target_arch = "x86_64")]
-        unsafe {
-            Self(_mm_shuffle_epi8(self.0, indices.0))
+        {
+            if is_x86_feature_detected!("ssse3") {
+                unsafe { Self(_mm_shuffle_epi8(self.0, indices.0)) }
+            } else {
+                let values = self.as_array();
+                let indices = indices.as_array();
+                Self::from(&shuffle_scalar(&values, &indices))
+            }
         }
         #[cfg(target_arch = "aarch64")]
         unsafe {
@@ -448,6 +466,28 @@ mod tests {
         // rather than saturating to 255 during the pack.
         let boundary_product = u8x16::splat(16) * u8x16::splat(16);
         assert_eq!(boundary_product.as_array(), [0; 16]);
+
+        assert_eq!(simd_a.reduce_min(), 0);
+        let reverse = u8x16::from(&[15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
+        assert_eq!(
+            simd_a.shuffle(reverse).as_array(),
+            [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]
+        );
+        #[cfg(target_arch = "x86_64")]
+        {
+            let high_bit = u8x16::from(&[0x80, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]);
+            assert_eq!(
+                simd_a.shuffle(high_bit).as_array(),
+                [0, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]
+            );
+
+            let values: [u8; 16] = std::array::from_fn(|i| i as u8);
+            let indices = [0x10, 0x7f, 0x80, 0xff, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+            assert_eq!(
+                shuffle_scalar(&values, &indices),
+                [0, 15, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            );
+        }
     }
 
     #[test]

@@ -68,10 +68,6 @@ pub trait SIMD<T: Num + Copy, const N: usize>:
     ///
     /// `ptr` must be valid for reads of `N` elements of `T`.
     ///
-    /// On loongarch64, `f32x8`, `f32x16`, `f64x4`, `f64x8`, and `i32x8`
-    /// additionally require LASX. These implementations do not check for it at
-    /// runtime, and calling one without LASX is undefined behavior.
-    ///
     /// `u8x16` has no target-feature requirements beyond the architecture
     /// baseline.
     unsafe fn load_unaligned(ptr: *const T) -> Self;

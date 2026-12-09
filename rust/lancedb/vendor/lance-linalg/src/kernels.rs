@@ -261,6 +261,12 @@ where
     T::Native: Normalizable,
 {
     let dim = fsl.value_length() as usize;
+    if dim == 0 {
+        // `chunks_mut(0)` panics, and a zero-width vector has no L2 norm.
+        return Err(ArrowError::InvalidArgumentError(
+            "cannot normalize zero-width vectors".to_string(),
+        ));
+    }
     let values = fsl.values().as_primitive::<T>().values();
     let mut normalized = vec![T::Native::default(); values.len()];
     normalize_rows_into(values, &mut normalized, dim);
@@ -373,6 +379,12 @@ where
     T::Native: Normalizable,
 {
     let dim = fsl.value_length() as usize;
+    if dim == 0 {
+        // `chunks_mut(0)` panics, and a zero-width vector has no L2 norm.
+        return Err(ArrowError::InvalidArgumentError(
+            "cannot normalize zero-width vectors".to_string(),
+        ));
+    }
     let (field, size, values_array, nulls) = fsl.into_parts();
     let values = values_array.to_data();
     // Drop the array so the values buffer can be uniquely owned.
@@ -886,6 +898,28 @@ mod tests {
         assert_relative_eq!(values.value(1), 0.0);
         assert_relative_eq!(values.value(2), 0.0);
         assert_relative_eq!(values.value(3), 1.0);
+    }
+
+    #[test]
+    fn test_normalize_fsl_rejects_zero_width() {
+        // A zero-size FixedSizeListArray is a legal Arrow array, but it has no
+        // vectors to normalize; it used to panic in `chunks_mut(0)`.
+        let field = Arc::new(Field::new("item", DataType::Float32, true));
+        let fsl = FixedSizeListArray::try_new(
+            field,
+            0,
+            Arc::new(Float32Array::from(Vec::<f32>::new())),
+            None,
+        )
+        .unwrap();
+
+        let error = normalize_fsl(&fsl).unwrap_err();
+        assert!(matches!(error, ArrowError::InvalidArgumentError(_)));
+        assert!(error.to_string().contains("zero-width"), "{error}");
+
+        let error = normalize_fsl_owned(fsl).unwrap_err();
+        assert!(matches!(error, ArrowError::InvalidArgumentError(_)));
+        assert!(error.to_string().contains("zero-width"), "{error}");
     }
 
     fn make_fsl(values: &[f32], dim: i32) -> FixedSizeListArray {

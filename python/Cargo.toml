@@ -1,6 +1,6 @@
 [package]
 name = "lancedb-python"
-version = "0.43.0-beta.5"
+version = "0.43.0-beta.7"
 publish = false
 edition.workspace = true
 description = "Python bindings for LanceDB"
@@ -27,6 +27,7 @@ lance-core.workspace = true
 # Maturin includes path dependencies in source distributions; retain the cosine patch.
 lance-linalg = { path = "../rust/lancedb/vendor/lance-linalg" }
 lance-arrow.workspace = true
+lance-index.workspace = true
 lance-namespace.workspace = true
 lance-namespace-impls.workspace = true
 lance-io.workspace = true

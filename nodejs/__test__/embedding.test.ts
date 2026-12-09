@@ -25,6 +25,7 @@ import {
 } from "../lancedb/arrow";
 import { EmbeddingFunction, LanceSchema } from "../lancedb/embedding";
 import { getRegistry, register } from "../lancedb/embedding/registry";
+import type { VectorQuery } from "../lancedb/query";
 
 const testOpenAIInteg = process.env.OPENAI_API_KEY == null ? test.skip : test;
 
@@ -79,6 +80,73 @@ describe("embedding functions", () => {
     const vector0 = JSON.parse(JSON.stringify(arr[0].vector));
     expect(vector0).toEqual([1, 2, 3]);
   });
+
+  it.each(["embedding", "`alternate`"])(
+    "searches the column %s bound to the query embedding function",
+    async (vectorColumn) => {
+      @register()
+      class TwoDimensionalEmbedding extends EmbeddingFunction<string> {
+        ndims() {
+          return 2;
+        }
+
+        embeddingDataType() {
+          return new Float32();
+        }
+
+        async computeSourceEmbeddings(values: string[]) {
+          return values.map((text) => (text === "target" ? [0, 0] : [10, 10]));
+        }
+
+        async computeQueryEmbeddings(text: string) {
+          return text === "wrong dimension" ? [0, 0, 0] : [0, 0];
+        }
+      }
+
+      const model = new TwoDimensionalEmbedding();
+      const schema = LanceSchema({
+        id: new Int32(),
+        text: model.sourceField(new Utf8()),
+        [vectorColumn]: model.vectorField(),
+        other: new FixedSizeList(3, new Field("item", new Float32(), true)),
+        alternate: new FixedSizeList(2, new Field("item", new Float32(), true)),
+      });
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable(
+        "bound_embedding",
+        [
+          { id: 1, text: "target", other: [10, 10, 10], alternate: [10, 10] },
+          { id: 2, text: "other", other: [0, 0, 0], alternate: [0, 0] },
+        ],
+        { schema },
+      );
+
+      for (const mode of ["auto", "vector"]) {
+        const rows = await table
+          .search("target", mode)
+          .select(["id"])
+          .limit(1)
+          .toArray();
+        expect(rows.map((row) => row.id)).toEqual([1]);
+
+        await expect(
+          table
+            .search("wrong dimension", mode)
+            .select(["id"])
+            .limit(1)
+            .toArray(),
+        ).rejects.toThrow(/query dim\(3\).*vector dim\(2\)/);
+      }
+
+      const explicit = table.search("wrong dimension", "vector") as VectorQuery;
+      const override = await explicit
+        .column("other")
+        .select(["id"])
+        .limit(1)
+        .toArray();
+      expect(override.map((row) => row.id)).toEqual([2]);
+    },
+  );
 
   it("should be able to append and upsert using embedding function", async () => {
     @register()

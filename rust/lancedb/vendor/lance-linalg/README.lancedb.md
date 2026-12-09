@@ -1,8 +1,9 @@
 This directory contains `rust/lance-linalg` from Lance commit
-`c057212ccb8c7161262daf5b84160ba60dc1706d` (version `16.0.0-beta.11`), licensed
+`bcb5463d70b9c76c3b96ef4b5100f1040aefcdfe` (version `16.0.0-beta.12`), licensed
 under Apache-2.0.
 
-LanceDB patches `src/distance/cosine.rs` to recompute FLOAT32 cosine distances
+LanceDB patches `src/distance/cosine.rs` and the multivector norm-reuse guards in
+`src/distance/cosine_multivec.rs` to recompute FLOAT32 cosine distances
 in FLOAT64 when squared norms or dot products overflow or underflow. Ordinary
 vectors retain the existing SIMD kernels. The root Cargo patch applies to all
 Lance callers, including exact scans and cached-norm distance calculations. The

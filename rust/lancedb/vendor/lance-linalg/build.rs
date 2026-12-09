@@ -34,8 +34,9 @@ fn main() -> Result<(), String> {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
     let fp16kernels = env::var_os("CARGO_FEATURE_FP16KERNELS").is_some();
 
-    // Architectures without SIMD kernels back the vector types with plain arrays.
-    if !matches!(target_arch.as_str(), "x86_64" | "aarch64" | "loongarch64") {
+    // Generic Rust vector types use portable arrays outside x86_64/aarch64.
+    // Half-precision C kernels keep their independent feature dispatch below.
+    if !matches!(target_arch.as_str(), "x86_64" | "aarch64") {
         println!("cargo:rustc-cfg=simd_fallback");
     }
 

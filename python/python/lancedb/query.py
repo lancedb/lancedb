@@ -15,6 +15,7 @@ from copy import copy
 from datetime import timedelta
 from enum import Enum
 from itertools import islice
+from operator import index as _as_index
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -22,6 +23,7 @@ from typing import (
     Iterable,
     List,
     Literal,
+    Mapping,
     Optional,
     Protocol,
     Tuple,
@@ -1111,6 +1113,16 @@ def _combine_where(
     return f"({existing_sql}) AND ({new_sql})"
 
 
+def _validate_projection_dict(columns: Mapping[str, Union[str, Expr]]) -> None:
+    if not all(isinstance(k, str) for k in columns):
+        raise TypeError("dict keys must be str")
+    if not all(isinstance(v, (str, Expr)) for v in columns.values()):
+        raise TypeError(
+            "dict values must be str or Expr, got "
+            + str({k: type(v) for k, v in columns.items()})
+        )
+
+
 def _projection_to_scanner_kwargs(columns: QueryProjection) -> Dict[str, Any]:
     # An empty projection selects all columns.
     if not columns:
@@ -1977,6 +1989,9 @@ class Query(pydantic.BaseModel):
     # Internal: the sync query layer already prepared blob row ids.
     _blob_row_id_prepared: bool = pydantic.PrivateAttr(default=False)
 
+    # Internal: stream unreranked FTS through the synchronous batch terminal.
+    _stream_fts_batches: bool = pydantic.PrivateAttr(default=False)
+
     # Internal: forces namespace-backed queries to execute against the local
     # embedded table instead of using QueryTable pushdown.
     _force_local_namespace: bool = pydantic.PrivateAttr(default=False)
@@ -2146,6 +2161,29 @@ class Query(pydantic.BaseModel):
     # This tells pydantic to allow custom types (needed for the `vector` query since
     # pa.Array wouldn't be allowed otherwise)
     model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
+
+
+def _normalize_ranked_batch_size(batch_size: Optional[int]) -> Optional[int]:
+    if batch_size is None:
+        return None
+    batch_size = _as_index(batch_size)
+    if not 0 <= batch_size <= 2**32 - 1:
+        raise OverflowError("batch_size must fit in an unsigned 32-bit integer")
+    return batch_size
+
+
+def _cap_namespace_batches(
+    reader: pa.RecordBatchReader, batch_size: int
+) -> pa.RecordBatchReader:
+    def batches():
+        for batch in reader:
+            if batch.num_rows <= batch_size:
+                yield batch
+                continue
+            for offset in range(0, batch.num_rows, batch_size):
+                yield batch.slice(offset, batch_size)
+
+    return pa.RecordBatchReader.from_batches(reader.schema, batches())
 
 
 class LanceQueryBuilder(ABC):
@@ -2731,7 +2769,7 @@ class LanceQueryBuilder(ABC):
             self._offset = offset
         return self
 
-    def select(self, columns: Union[list[str], dict[str, Union[str, Expr]]]) -> Self:
+    def select(self, columns: Union[list[str], Mapping[str, Union[str, Expr]]]) -> Self:
         """Set the columns to return.
 
         Parameters
@@ -2747,7 +2785,10 @@ class LanceQueryBuilder(ABC):
         LanceQueryBuilder
             The LanceQueryBuilder object.
         """
-        if isinstance(columns, list) or isinstance(columns, dict):
+        if isinstance(columns, Mapping):
+            _validate_projection_dict(columns)
+            self._columns = dict(columns)
+        elif isinstance(columns, list):
             self._columns = columns
         else:
             raise ValueError("columns must be a list or a dictionary")
@@ -2851,6 +2892,28 @@ class LanceQueryBuilder(ABC):
             # Lazy results hide automatic row ids inside projected blob columns.
             return blob_v2_projection_sources(schema, self._columns), schema
         return self._validated_blob_sources(blob_mode, schema), schema
+
+    def _prepare_ranked_batch_execution(
+        self, blob_mode: BlobMode
+    ) -> tuple[Self, dict[str, str], Optional[pa.Schema]]:
+        validate_blob_mode(blob_mode)
+        query = copy(self)
+        table = query._table
+        schema = table.schema
+        if (
+            blob_mode == "bytes"
+            and not _is_remote_query_table(table)
+            and blob_v2_projection_sources(schema, query._columns)
+            and _supports_blob_fetch(
+                table._table, getattr(table, "_pushdown_operations", ())
+            )
+        ):
+            # A caller can move the original handle while consuming the reader.
+            # Run the search and later row-id lookups against one snapshot.
+            query._table = table._pin_current_snapshot()
+            schema = query._table.schema
+        sources, schema = query._prepare_blob_execution(blob_mode, schema=schema)
+        return query, sources, schema
 
     def _to_batches_prepared(
         self,
@@ -4213,6 +4276,27 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         self._table._ensure_no_legacy_fts_index()
 
         self._ensure_fragment_constraints_supported("to_arrow()")
+        results = self._collect_fts_results(
+            timeout=timeout,
+            blob_mode=blob_mode,
+            blob_sources=blob_sources,
+            schema=schema,
+        )
+        return self._finalize_blob_query_table(
+            results,
+            blob_mode=blob_mode,
+            blob_sources=blob_sources,
+            schema=schema,
+        )
+
+    def _collect_fts_results(
+        self,
+        *,
+        timeout: Optional[timedelta],
+        blob_mode: BlobMode,
+        blob_sources: dict[str, str],
+        schema: Optional[pa.Schema],
+    ) -> pa.Table:
         query = self._query_for_scan(blob_sources, schema)
         if blob_mode == "lazy" or (
             schema is not None and not schema_has_blob_field(schema)
@@ -4225,12 +4309,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             results = self._reranker.rerank_fts(_fts_query_text(self._query), results)
             check_reranker_result(results)
             results = _merge_query_snapshot(results, source)
-        return self._finalize_blob_query_table(
-            results,
-            blob_mode=blob_mode,
-            blob_sources=blob_sources,
-            schema=schema,
-        )
+        return results
 
     def to_batches(
         self,
@@ -4239,8 +4318,40 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         timeout: Optional[timedelta] = None,
         *,
         blob_mode: BlobMode = "lazy",
-    ):
-        raise NotImplementedError("to_batches on an FTS query")
+    ) -> pa.RecordBatchReader:
+        """Return full-text search results as an Arrow RecordBatchReader.
+
+        Plain FTS reads from the query stream. With a reranker, LanceDB ranks
+        all candidates before returning the reader. Blob payloads in
+        ``"bytes"`` mode are fetched as each batch is read.
+
+        See [LanceQueryBuilder.to_batches][lancedb.query.LanceQueryBuilder.to_batches]
+        for batch sizing, query timeouts, and blob modes.
+        """
+        batch_size = _normalize_ranked_batch_size(batch_size)
+        builder, sources, schema = self._prepare_ranked_batch_execution(blob_mode)
+        builder._table._ensure_no_legacy_fts_index()
+        builder._ensure_fragment_constraints_supported("to_batches()")
+        if builder._reranker is not None:
+            results = builder._collect_fts_results(
+                timeout=timeout,
+                blob_mode=blob_mode,
+                blob_sources=sources,
+                schema=schema,
+            )
+            reader = results.to_reader(max_chunksize=batch_size or None)
+        else:
+            query = builder._query_for_scan(sources, schema)
+            query._stream_fts_batches = True
+            reader = builder._execute_query_prepared(
+                query, batch_size=batch_size, timeout=timeout
+            )
+            if batch_size and "QueryTable" in getattr(
+                builder._table, "_pushdown_operations", ()
+            ):
+                # QueryTable returns IPC using the server's batch sizing.
+                reader = _cap_namespace_batches(reader, batch_size)
+        return builder._batches_in_mode(reader, blob_mode, sources, schema)
 
     def rerank(self, reranker: Reranker) -> LanceFtsQueryBuilder:
         """Rerank the results using the specified reranker.
@@ -4604,14 +4715,17 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         schema: Optional[pa.Schema] = None,
     ) -> pa.Table:
         blob_sources, schema = self._prepare_blob_execution(blob_mode, schema=schema)
-        # WAL-PK-FUSION: without the fallback, this body is `_run_hybrid`'s.
+        results = self._rank_hybrid(timeout=timeout, schema=schema)
+        return self._finish_hybrid_results(
+            results, blob_mode=blob_mode, blob_sources=blob_sources, schema=schema
+        )
+
+    def _rank_hybrid(
+        self, *, timeout: Optional[timedelta], schema: Optional[pa.Schema]
+    ) -> pa.Table:
+        # WAL-PK-FUSION: without the fallback, call _run_hybrid directly.
         return _wal_hybrid.with_pk_fallback(
-            lambda: self._run_hybrid(
-                timeout=timeout,
-                blob_mode=blob_mode,
-                blob_sources=blob_sources,
-                schema=schema,
-            ),
+            lambda: self._run_hybrid(timeout=timeout, schema=schema),
             self._table,
             fused=lambda: self._pk_fusion is not None,
             caller_requested_row_id=self._caller_requested_row_id,
@@ -4621,8 +4735,6 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         self,
         *,
         timeout: Optional[timedelta] = None,
-        blob_mode: BlobMode,
-        blob_sources: dict[str, str],
         schema: Optional[pa.Schema],
     ) -> pa.Table:
         self._create_query_builders(schema=schema)
@@ -4672,13 +4784,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             with_row_ids=True,
             offset=self._offset,
         )
-        results = _merge_query_snapshot(results, fts_results, vector_results)
-        return self._finish_hybrid_results(
-            results,
-            blob_mode=blob_mode,
-            blob_sources=blob_sources,
-            schema=schema,
-        )
+        return _merge_query_snapshot(results, fts_results, vector_results)
 
     def _finish_hybrid_results(
         self,
@@ -4819,8 +4925,29 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         timeout: Optional[timedelta] = None,
         *,
         blob_mode: BlobMode = "lazy",
-    ):
-        raise NotImplementedError("to_batches not yet supported on a hybrid query")
+    ) -> pa.RecordBatchReader:
+        """Return hybrid search results as an Arrow RecordBatchReader.
+
+        LanceDB collects and ranks candidates from both searches before
+        returning the reader. Blob payloads in ``"bytes"`` mode are fetched as each
+        batch is read.
+
+        See [LanceQueryBuilder.to_batches][lancedb.query.LanceQueryBuilder.to_batches]
+        for batch sizing, query timeouts, and blob modes.
+        """
+        batch_size = _normalize_ranked_batch_size(batch_size)
+        builder, sources, schema = self._prepare_ranked_batch_execution(blob_mode)
+        results = builder._rank_hybrid(timeout=timeout, schema=schema)
+        if builder._pk_fusion is not None:
+            results = builder._pk_fusion.strip(results)
+        elif (
+            blob_mode == "lazy"
+            and not builder._scan_needs_row_id(schema)
+            and "_rowid" in results.column_names
+        ):
+            results = results.drop(["_rowid"])
+        reader = results.to_reader(max_chunksize=batch_size or None)
+        return builder._batches_in_mode(reader, blob_mode, sources, schema)
 
     @staticmethod
     def _rank(results: pa.Table, column: str, ascending: bool = True):
@@ -5423,10 +5550,12 @@ class AsyncQueryBase(object):
             operation=operation,
         )
 
-    def _inherit_fragment_constraints(self, query: Any) -> Any:
-        """Carry a fragment selection across an async query conversion."""
+    def _inherit_query_options(self, query: Any) -> Any:
+        """Carry Python-side query options across an async query conversion."""
         query._fragments = self._fragments
         query._fragment_ids = self._fragment_ids
+        query._with_row_id = self._with_row_id
+        query._with_row_address = self._with_row_address
         return query
 
     def _blob_auto_row_id_enabled(self) -> bool:
@@ -5518,7 +5647,7 @@ class AsyncQueryBase(object):
             return False
         return _query_is_plain_blob_scan(query)
 
-    def select(self, columns: Union[List[str], dict[str, str]]) -> Self:
+    def select(self, columns: Union[List[str], Mapping[str, Union[str, Expr]]]) -> Self:
         """
         Return only the specified columns.
 
@@ -5536,9 +5665,10 @@ class AsyncQueryBase(object):
         simply want "a + b".  This is often seen in the SELECT clause of an SQL query
         (e.g. `SELECT a+b FROM my_table`).
 
-        To create dynamic columns you can pass in a dict[str, str].  A column will be
+        To create dynamic columns you can pass in a dictionary. A column will be
         returned for each entry in the map.  The key provides the name of the column.
-        The value is an SQL string used to specify how the column is calculated.
+        The value is an SQL string or an :class:`~lancedb.expr.Expr` that specifies
+        how the column is calculated.
 
         For example, an SQL query might state `SELECT a + b AS combined, c`.  The
         equivalent input to this method would be `{"combined": "a + b", "c": "c"}`.
@@ -5548,19 +5678,20 @@ class AsyncQueryBase(object):
         """
         if isinstance(columns, list) and all(isinstance(c, str) for c in columns):
             self._inner.select_columns(columns)
-        elif isinstance(columns, dict) and all(isinstance(k, str) for k in columns):
-            if any(isinstance(v, Expr) for v in columns.values()):
-                # At least one value is an Expr — use the type-safe path.
-                from .expr import _coerce
-
-                pairs = [(k, _coerce(v)._inner) for k, v in columns.items()]
-                self._inner.select_expr(pairs)
-            elif all(isinstance(v, str) for v in columns.values()):
-                self._inner.select(list(columns.items()))
+        elif isinstance(columns, Mapping):
+            _validate_projection_dict(columns)
+            if (
+                columns
+                and all(isinstance(v, Expr) for v in columns.values())
+                and hasattr(self._inner, "select_expr")
+            ):
+                self._inner.select_expr([(k, v._inner) for k, v in columns.items()])
             else:
-                raise TypeError(
-                    "dict values must be str or Expr, got "
-                    + str({k: type(v) for k, v in columns.items()})
+                self._inner.select(
+                    [
+                        (k, v.to_sql() if isinstance(v, Expr) else v)
+                        for k, v in columns.items()
+                    ]
                 )
         else:
             raise TypeError("columns must be a list of column names or a dict")
@@ -6669,7 +6800,7 @@ class AsyncQuery(AsyncStandardQuery):
         an additional column `query_index` will be added to the results. This column
         will contain the index of the query vector that the result is nearest to.
         """
-        return self._inherit_fragment_constraints(
+        return self._inherit_query_options(
             AsyncVectorQuery(
                 _dispatch_nearest_to(self._inner, query_vector),
                 self._table,
@@ -6713,7 +6844,7 @@ class AsyncQuery(AsyncStandardQuery):
             columns = []
 
         if isinstance(query, str):
-            return self._inherit_fragment_constraints(
+            return self._inherit_query_options(
                 AsyncFTSQuery(
                     self._inner.nearest_to_text(
                         {
@@ -6726,7 +6857,7 @@ class AsyncQuery(AsyncStandardQuery):
                 )
             )
         # FullTextQuery object
-        return self._inherit_fragment_constraints(
+        return self._inherit_query_options(
             AsyncFTSQuery(self._inner.nearest_to_text({"query": query}), self._table)
         )
 
@@ -6874,7 +7005,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
         will be added to the results.  This column will contain the index of the
         query vector that the result is nearest to.
         """
-        return self._inherit_fragment_constraints(
+        return self._inherit_query_options(
             AsyncHybridQuery(
                 _dispatch_nearest_to(self._inner, query_vector),
                 self._table,
@@ -6940,6 +7071,31 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
             results = self._reranker.rerank_fts(self._reranker_query_text(), results)
             results = _merge_query_snapshot(results, source)
         return AsyncRecordBatchReader(results, max_batch_length=max_batch_length)
+
+    async def _stream_batches(
+        self,
+        *,
+        max_batch_length: Optional[int],
+        timeout: Optional[timedelta],
+    ) -> AsyncRecordBatchReader:
+        """Execute an unreranked FTS request for the synchronous batch terminal."""
+        try:
+            reader = await super()._execute_batches(
+                max_batch_length=max_batch_length, timeout=timeout
+            )
+        except Exception as error:
+            _add_fts_position_error_note(error)
+            raise
+
+        async def batches():
+            try:
+                async for batch in reader:
+                    yield batch
+            except Exception as error:
+                _add_fts_position_error_note(error)
+                raise
+
+        return AsyncRecordBatchReader._from_batches(reader.schema, batches())
 
     async def _can_fetch_plain_legacy_blobs(self, blob_mode: BlobMode) -> bool:
         return False
@@ -7283,7 +7439,7 @@ class AsyncVectorQuery(
             columns = []
 
         if isinstance(query, str):
-            return self._inherit_fragment_constraints(
+            return self._inherit_query_options(
                 AsyncHybridQuery(
                     self._inner.nearest_to_text(
                         {
@@ -7296,7 +7452,7 @@ class AsyncVectorQuery(
                 )
             )
         # FullTextQuery object
-        return self._inherit_fragment_constraints(
+        return self._inherit_query_options(
             AsyncHybridQuery(self._inner.nearest_to_text({"query": query}), self._table)
         )
 
@@ -7858,7 +8014,7 @@ class BaseQueryBuilder(object):
     def to_query_object(self) -> Query:
         return self._inner.to_query_object()
 
-    def select(self, columns: Union[List[str], dict[str, str]]) -> Self:
+    def select(self, columns: Union[List[str], Mapping[str, Union[str, Expr]]]) -> Self:
         """
         Return only the specified columns.
 
@@ -7876,9 +8032,10 @@ class BaseQueryBuilder(object):
         simply want "a + b".  This is often seen in the SELECT clause of an SQL query
         (e.g. `SELECT a+b FROM my_table`).
 
-        To create dynamic columns you can pass in a dict[str, str].  A column will be
+        To create dynamic columns you can pass in a dictionary. A column will be
         returned for each entry in the map.  The key provides the name of the column.
-        The value is an SQL string used to specify how the column is calculated.
+        The value is an SQL string or an :class:`~lancedb.expr.Expr` that specifies
+        how the column is calculated.
 
         For example, an SQL query might state `SELECT a + b AS combined, c`.  The
         equivalent input to this method would be `{"combined": "a + b", "c": "c"}`.

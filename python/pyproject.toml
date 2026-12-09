@@ -12,7 +12,7 @@ dependencies = [
     "tqdm>=4.27.0",
     "lance-namespace>=0.13.0"
 ]
-description = "Embedded database for vector, full-text and hybrid search on Lance tables"
+description = "The multimodal lakehouse for AI. Store, search, curate and train on multimodal data in the open Lance format"
 authors = [{ name = "LanceDB Devs", email = "dev@lancedb.com" }]
 license = { file = "LICENSE" }
 readme = "README.md"
@@ -23,6 +23,13 @@ keywords = [
     "full-text-search",
     "dataset",
     "versioning",
+    "multimodal",
+    "training",
+    "data-curation",
+    "vector-database",
+    "feature-engineering",
+    "pytorch",
+    "lakehouse",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -51,6 +58,7 @@ pylance = [
 # configures the SDK (the actual exporter/reader). See
 # https://opentelemetry.io/docs/languages/python/instrumentation/
 otel = ["opentelemetry-api"]
+wandb = ["wandb>=0.19.10"]
 tests = [
     "aiohttp>=3.9.0",
     "boto3>=1.28.57",
@@ -64,7 +72,7 @@ tests = [
     "polars>=0.19, <=1.32.3",
     "pyarrow>=16",
     "pyarrow-stubs>=16.0",
-    "pylance==16.0.0b11",
+    "pylance==16.0.0b12",
     "requests>=2.31.0",
     "datafusion>=55,<56",
     "opentelemetry-sdk>=1.30.0",
@@ -148,6 +156,7 @@ include = [
     "python/lancedb/embeddings/__init__.py",
     "python/lancedb/_lancedb.pyi",
     "python/type_tests/connect.py",
+    "python/type_tests/table_search.py",
 ]
 exclude = ["python/tests/"]
 pythonVersion = "3.13"

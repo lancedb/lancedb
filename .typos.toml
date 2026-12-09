@@ -16,6 +16,8 @@ extend-ignore-re = [
 UDOTs = "UDOTs"
 
 [default.extend-words]
+# Document-token count in vendored multivector kernels, including tile_nd.
+nd = "nd"
 # Azure Kubernetes Service, mentioned in rust/lancedb/src/remote/oauth.rs.
 AKS = "AKS"
 # RabitQ is the name of a vector quantization algorithm, not a typo of "Rabbit".

@@ -3720,6 +3720,20 @@ async def test_remote_scalar_plugin_nests_params(use_async):
     ]
 
 
+def test_remote_create_index_rejects_embedded_progress_callback():
+    requests = []
+
+    def handler(request):
+        requests.append(request.path)
+        send_json(request, {})
+
+    with mock_lancedb_connection(handler) as db:
+        table = db.open_table("test")
+        with pytest.raises(NotImplementedError, match="LanceDB Embedded"):
+            table.create_index("id", config=BTree(), progress=lambda event: None)
+    assert requests == ["/v1/table/test/describe/"]
+
+
 @pytest.mark.parametrize(
     "rq_kwargs", [{}, {"num_bits": None}, {"num_bits": 1}, {"num_bits": 4}]
 )
@@ -4808,7 +4822,10 @@ def streamed_query_table(write_body):
     ("batch_size", "use_result"),
     [(None, False), (0, False), (37, False), (1024, False), (None, True)],
 )
-def test_query_sync_batches_yield_before_the_body_is_complete(batch_size, use_result):
+@pytest.mark.parametrize("query_type", ["scan", "fts"])
+def test_query_sync_batches_yield_before_the_body_is_complete(
+    batch_size, use_result, query_type
+):
     server_batch_sizes = [1063, 81]
     values = list(range(sum(server_batch_sizes)))
     row_ids = [(1 << 32) + 2 * value for value in values]
@@ -4836,7 +4853,12 @@ def test_query_sync_batches_yield_before_the_body_is_complete(batch_size, use_re
         request.wfile.write(body[len(head) :])
 
     with streamed_query_table(write_body) as (table, queries):
-        query = table.search().select(["id"]).with_row_id(True)
+        query = (
+            table.search("puppy", query_type="fts")
+            if query_type == "fts"
+            else table.search()
+        )
+        query = query.select(["id"]).with_row_id(True)
         reader = (
             query.to_result() if use_result else query.to_batches(batch_size=batch_size)
         )
@@ -4862,7 +4884,8 @@ def test_query_sync_batches_yield_before_the_body_is_complete(batch_size, use_re
 
 
 @pytest.mark.parametrize("abort", [False, True], ids=["clean_end", "abort"])
-def test_query_sync_interrupted_response_raises(abort):
+@pytest.mark.parametrize("query_type", ["scan", "fts"])
+def test_query_sync_interrupted_response_raises(abort, query_type):
     values = list(range(45))
     batch = pa.record_batch({"id": pa.array(values, pa.int32())})
     head = _arrow_stream([batch])[:-8]
@@ -4876,7 +4899,12 @@ def test_query_sync_interrupted_response_raises(abort):
         request.wfile.write(head)
 
     with streamed_query_table(write_body) as (table, queries):
-        reader = table.search().to_batches(batch_size=37)
+        query = (
+            table.search("puppy", query_type="fts")
+            if query_type == "fts"
+            else table.search()
+        )
+        reader = query.to_batches(batch_size=37)
         received = []
         with pytest.raises(ResponseInterruptedError) as exc_info:
             for batch in reader:
@@ -7193,6 +7221,11 @@ async def test_remote_blob_bytes_search_queries(use_async, kind, rerank):
             result = await result
         assert result["image"].to_pylist() == [b"alpha", None, b"gamma"]
         assert "_rowid" not in result.column_names
+        if not use_async and kind != "vector":
+            reader = query.to_batches(batch_size=1, blob_mode="bytes")
+            batches = list(reader)
+            assert [batch.num_rows for batch in batches] == [1, 1, 1]
+            assert pa.Table.from_batches(batches, schema=reader.schema).equals(result)
 
 
 @pytest.mark.asyncio

@@ -12,6 +12,7 @@ use std::sync::Arc;
 use crate::arrow::{
     SendableRecordBatchStream, SendableRecordBatchStreamExt, SimpleRecordBatchStream,
 };
+use crate::data::list_cast::cast_with_aligned_lists;
 use crate::embeddings::{
     EmbeddingDefinition, EmbeddingFunction, EmbeddingRegistry, compute_embeddings_for_batch,
     compute_output_schema,
@@ -517,7 +518,7 @@ impl Scannable for WithEmbeddingsScannable {
                         if col.data_type() == target_type {
                             Ok(col.clone())
                         } else {
-                            arrow_cast::cast(col, target_type).map_err(Error::from)
+                            cast_with_aligned_lists(col, target_type).map_err(Error::from)
                         }
                     })
                     .collect::<Result<_>>()?;

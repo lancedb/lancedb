@@ -11,7 +11,9 @@ use datafusion::functions::core::{get_field, named_struct};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{DataFusionError, Result as DFResult, ScalarValue};
-use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+use datafusion_expr::{
+    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+};
 use datafusion_physical_expr::ScalarFunctionExpr;
 use datafusion_physical_expr::expressions::{CastExpr, Literal};
 use datafusion_physical_plan::expressions::Column;
@@ -21,6 +23,7 @@ use lance_arrow::json::{ARROW_JSON_EXT_NAME, has_json_fields, is_arrow_json_fiel
 use lance_arrow::{ARROW_EXT_NAME_KEY, FieldExt};
 
 use super::blob_coerce::{coerce_blob_expr, coerce_blob_list_expr};
+use crate::data::list_cast::AlignListCast;
 use crate::{Error, Result};
 
 pub fn cast_to_table_schema(
@@ -102,7 +105,7 @@ pub(super) fn build_field_exprs(
             // `PhysicalExpr::return_field`.
             let target: FieldRef = Arc::new(target);
             let expr = Arc::new(CastExpr::new_with_target_field(
-                input_expr,
+                align_list_cast_input(input_expr, input_field, target.data_type(), &config),
                 target.clone(),
                 None,
             ));
@@ -220,6 +223,7 @@ pub(super) fn build_field_exprs(
                 // nested fields relaxed instead, then restore the declared nullability, which
                 // Arrow checks against the actual values.
                 let relaxed = relax_nested_nullability(tbl);
+                let input_expr = align_list_cast_input(input_expr, input_field, &relaxed, &config);
                 let cast: Arc<dyn PhysicalExpr> =
                     Arc::new(CastExpr::new(input_expr, relaxed.clone(), None));
                 if &relaxed == tbl {
@@ -259,6 +263,52 @@ pub(super) fn build_field_exprs(
     }
 
     Ok(result)
+}
+
+fn align_list_cast_input(
+    input: Arc<dyn PhysicalExpr>,
+    field: &FieldRef,
+    target: &DataType,
+    config: &Arc<ConfigOptions>,
+) -> Arc<dyn PhysicalExpr> {
+    let Some(alignment) = AlignListCast::new(field.data_type(), target) else {
+        return input;
+    };
+    Arc::new(ScalarFunctionExpr::new(
+        "align_list_cast_input",
+        Arc::new(ScalarUDF::from(AlignListCastUdf {
+            signature: Signature::any(1, Volatility::Immutable),
+            alignment,
+        })),
+        vec![input],
+        field.clone(),
+        config.clone(),
+    ))
+}
+
+#[derive(Debug, Hash, PartialEq, Eq)]
+struct AlignListCastUdf {
+    signature: Signature,
+    alignment: AlignListCast,
+}
+
+impl ScalarUDFImpl for AlignListCastUdf {
+    fn name(&self) -> &str {
+        "align_list_cast_input"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(arg_types[0].clone())
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let array = args.args[0].to_array(args.number_rows)?;
+        Ok(ColumnarValue::Array(self.alignment.prepare(array)?))
+    }
 }
 
 // `named_struct` returns a struct with no null bitmap, and the `get_field` calls feeding it
@@ -587,8 +637,8 @@ mod tests {
     use arrow::buffer::OffsetBuffer;
     use arrow_array::cast::AsArray;
     use arrow_array::{
-        Array, Float32Array, Float64Array, Int32Array, Int64Array, ListArray, RecordBatch,
-        StringArray, StructArray, UInt32Array, UInt64Array,
+        Array, ArrayRef, Float32Array, Float64Array, Int32Array, Int64Array, ListArray,
+        RecordBatch, StringArray, StructArray, UInt32Array, UInt64Array,
     };
     use arrow_schema::{DataType, Field, FieldRef, Fields, Schema};
     use datafusion::prelude::SessionContext;
@@ -1300,6 +1350,40 @@ mod tests {
 
         let result = collect(projected).await;
         assert_eq!(result.num_rows(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_sliced_list_cast_preserves_json_values_and_metadata() {
+        use lance_arrow::json::{is_arrow_json_field, json_field};
+
+        let input = RecordBatch::try_from_iter([(
+            "docs",
+            Arc::new(
+                ListArray::new(
+                    Arc::new(Field::new_list_field(DataType::Utf8, true)),
+                    OffsetBuffer::new(vec![0, 1, 2].into()),
+                    Arc::new(StringArray::from(vec![r#"{"k": 1}"#, r#"{"k": 2}"#])),
+                    None,
+                )
+                .slice(1, 1),
+            ) as ArrayRef,
+        )])
+        .unwrap();
+        let schema = Schema::new(vec![Field::new_fixed_size_list(
+            "docs",
+            json_field("item", true),
+            1,
+            true,
+        )]);
+        let projected = cast_to_table_schema(plan_from_batch(input).await, &schema).unwrap();
+        let result = collect(projected).await;
+        let schema = result.schema();
+        let DataType::FixedSizeList(item, 1) = schema.field(0).data_type() else {
+            panic!("expected FixedSizeList of JSON");
+        };
+        assert!(is_arrow_json_field(item));
+        let docs = result.column(0).as_fixed_size_list();
+        assert_eq!(docs.values().as_string::<i32>().value(0), r#"{"k": 2}"#);
     }
 
     #[rstest::rstest]

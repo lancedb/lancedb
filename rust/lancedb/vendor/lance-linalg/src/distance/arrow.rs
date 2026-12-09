@@ -12,8 +12,9 @@ use lance_arrow::FixedSizeListArrayExt;
 use num_traits::AsPrimitive;
 
 use super::{
-    Cosine, DistanceType, Dot, L2, Normalize, cosine_distance_batch_into, dot_distance_batch_into,
-    hamming, l2_distance_batch_into, norm_l2,
+    Cosine, DistanceType, Dot, L2, Normalize, cosine_distance_batch_into,
+    cosine_multivec::MultivecCosine, dot_distance_batch_into, hamming, l2_distance_batch_into,
+    norm_l2,
 };
 use crate::Result;
 
@@ -76,7 +77,7 @@ impl Operation<'_> {
 
     fn numeric<T>(self, query: &[T], values: &[T], dim: usize) -> Result<Vec<f32>>
     where
-        T: L2 + Dot + Cosine + Normalize + AsPrimitive<f32> + AsPrimitive<f64>,
+        T: L2 + Dot + Cosine + MultivecCosine + Normalize + AsPrimitive<f32> + AsPrimitive<f64>,
     {
         match self {
             Self::Batch(metric) => {
@@ -97,12 +98,16 @@ impl Operation<'_> {
                 DistanceType::Cosine => {
                     // The float types use the default `Cosine::cosine`, which is
                     // `cosine_fast(x, norm_l2(x), y)`, so computing each query
-                    // sub-vector's norm once gives the same distances without a
-                    // query pass per (row, stored sub-vector) pair.
+                    // sub-vector's norm once and reusing document sub-vector norms
+                    // inside tiled SIMD kernels gives bit-identical distances.
                     let query_norms: Vec<f32> = query.chunks_exact(dim).map(norm_l2).collect();
-                    Ok(multivec(query, values, dim, rows, |query_index, q, v| {
-                        T::cosine_fast(q, query_norms[query_index], v)
-                    }))
+                    Ok(T::multivec_cosine_rows(
+                        query,
+                        &query_norms,
+                        values,
+                        dim,
+                        rows,
+                    ))
                 }
                 _ => {
                     let distance = metric.try_func()?;
@@ -239,7 +244,7 @@ fn numeric<T>(
 ) -> Result<Vec<f32>>
 where
     T: ArrowPrimitiveType,
-    T::Native: L2 + Dot + Cosine + Normalize + AsPrimitive<f32> + AsPrimitive<f64>,
+    T::Native: L2 + Dot + Cosine + MultivecCosine + Normalize + AsPrimitive<f32> + AsPrimitive<f64>,
 {
     operation.numeric(
         query.map_or(&[], |q| q.as_primitive::<T>().values().as_ref()),

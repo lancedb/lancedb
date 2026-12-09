@@ -96,6 +96,7 @@ class VoyageAIReranker(Reranker):
         result_set = result_set.append_column(
             "_relevance_score", pa.array(scores, type=pa.float32())
         )
+        result_set = self._sort_by_relevance_score(result_set)
 
         return result_set
 

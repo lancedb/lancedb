@@ -50,7 +50,7 @@ class _BedrockEmbeddingFunction(EmbeddingFunction):
         boto3 = attempt_import_or_raise("boto3")
         return self._runtime_client(boto3.Session())
 
-    def _runtime_client(self, session, **credentials):
+    def _runtime_client(self, session):
         botocore = attempt_import_or_raise("botocore")
         retry_config = botocore.config.Config(
             region_name=self.region,
@@ -61,7 +61,6 @@ class _BedrockEmbeddingFunction(EmbeddingFunction):
             service_name="bedrock-runtime",
             config=retry_config,
             region_name=self.region,
-            **credentials,
         )
 
 
@@ -127,17 +126,28 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
         if not self.assumed_role:
             return self._runtime_client(session)
 
+        botocore = attempt_import_or_raise("botocore")
         sts = session.client("sts")
-        credentials = sts.assume_role(
-            RoleArn=self.assumed_role,
-            RoleSessionName=self.role_session_name,
-        )["Credentials"]
-        return self._runtime_client(
-            session,
-            aws_access_key_id=credentials["AccessKeyId"],
-            aws_secret_access_key=credentials["SecretAccessKey"],
-            aws_session_token=credentials["SessionToken"],
+
+        def assume_role():
+            credentials = sts.assume_role(
+                RoleArn=self.assumed_role,
+                RoleSessionName=self.role_session_name,
+            )["Credentials"]
+            return {
+                "access_key": credentials["AccessKeyId"],
+                "secret_key": credentials["SecretAccessKey"],
+                "token": credentials["SessionToken"],
+                "expiry_time": credentials["Expiration"].isoformat(),
+            }
+
+        # The role's credentials expire, after an hour by default. botocore calls
+        # assume_role again before that, so the cached client keeps working.
+        role_session = botocore.session.Session(profile=self.profile_name)
+        role_session._credentials = botocore.credentials.DeferredRefreshableCredentials(
+            refresh_using=assume_role, method="sts-assume-role"
         )
+        return self._runtime_client(boto3.Session(botocore_session=role_session))
 
     def ndims(self):
         # return len(self._generate_embedding("test"))

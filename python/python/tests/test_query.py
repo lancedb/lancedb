@@ -971,6 +971,30 @@ async def test_async_vector_query_to_pandas_blob_v2_modes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "blob_mode",
+    [None, "descriptions", "bytes"],
+    ids=["arrow-lazy", "batches-descriptions", "batches-bytes"],
+)
+async def test_async_blob_query_preserves_row_id_after_nearest_to(
+    tmp_db_async, blob_mode
+):
+    table = await _create_blob_v2_query_table_async(tmp_db_async, "blob_row_id")
+    query = table.query().with_row_id().nearest_to([1.0, 0.0]).limit(1)
+
+    if blob_mode is None:
+        result = await query.to_arrow()
+    else:
+        reader = await query.to_batches(blob_mode=blob_mode)
+        result = pa.Table.from_batches(await reader.read_all(), schema=reader.schema)
+
+    assert "_rowid" in result.column_names
+    assert result.select(["id", "_rowid"]).to_pylist() == [{"id": 1, "_rowid": 0}]
+    if blob_mode == "bytes":
+        assert result["blob"].to_pylist() == [b"one"]
+
+
+@pytest.mark.asyncio
 async def test_async_take_query_to_pandas_blob_v2_bytes(tmp_db_async):
     pytest.importorskip("lance")
     table = await _create_blob_v2_query_table_async(
@@ -3803,6 +3827,36 @@ async def test_async_query_result_metadata(tmp_db_async):
         assert empty.metadata().total_hits == TotalHits(4, "eq")
     with pytest.raises(UnsupportedMetadata):
         await table.query().nearest_to([0.0, 0.0]).to_result(track_total_hits=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("search_type", ["vector", "fts"])
+async def test_async_ranked_query_preserves_row_id(table_async, search_type):
+    query = table_async.query().with_row_id()
+    if search_type == "vector":
+        ranked = query.nearest_to([0.0, 0.0])
+    else:
+        ranked = query.nearest_to_text("dog", columns="text")
+
+    assert ranked.to_query_object().with_row_id is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("search_type", ["vector", "fts"])
+async def test_async_ranked_query_result_rejects_inherited_row_address(
+    table_async, search_type
+):
+    from lancedb.exceptions import UnsupportedMetadata
+
+    query = table_async.query().with_row_address()
+    if search_type == "vector":
+        ranked = query.nearest_to([0.0, 0.0])
+    else:
+        await table_async.create_index("text", config=FTS())
+        ranked = query.nearest_to_text("dog", columns="text")
+
+    with pytest.raises(UnsupportedMetadata, match="row addresses"):
+        await ranked.to_result()
 
 
 def test_query_result_sync_fts_empty_page(tmp_db):
