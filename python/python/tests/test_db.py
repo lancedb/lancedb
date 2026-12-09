@@ -1397,6 +1397,10 @@ def test_clone_table_latest_version(tmp_path):
     source_uri = os.path.join(tmp_path, "source.lance")
     cloned_table = db.clone_table("cloned", source_uri)
 
+    (source_base,) = cloned_table.list_bases()
+    assert source_base.id == 0
+    assert source_base.is_dataset_root
+
     # Verify cloned table has all 3 rows
     assert cloned_table.count_rows() == 3
     assert "cloned" in db.table_names()

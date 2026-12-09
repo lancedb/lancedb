@@ -65,7 +65,8 @@ class BasePath:
         allocation and another supplies an explicit ID; the create fails, the
         table name can remain listed but unopenable, and retrying with distinct
         explicit IDs succeeds. Automatic allocation for every base is
-        supported.
+        supported. Bases listed from a snapshot can report zero when the
+        manifest uses it for a data-file base, such as a shallow clone root.
     """
 
     path: str
@@ -98,6 +99,17 @@ class BasePath:
             raise ValueError("id must be a positive integer")
         if self.id > _UINT32_MAX:
             raise ValueError("id must fit in a 32-bit unsigned integer")
+
+    @classmethod
+    def _from_manifest(
+        cls, path: str, name: Optional[str], is_dataset_root: bool, id: int
+    ) -> "BasePath":
+        base = cls(path, name, is_dataset_root, id or None)
+        if id == 0:
+            # Snapshot metadata can contain base ID zero for data files.
+            # Registration reserves zero, so the public constructor rejects it.
+            object.__setattr__(base, "id", id)
+        return base
 
 
 class _FallbackBlobType(pa.ExtensionType):

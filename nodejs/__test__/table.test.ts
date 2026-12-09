@@ -7559,6 +7559,15 @@ it("addBases registers a storage prefix supplied as a URI", async () => {
     await expect(table.addBases({ path: uri, name: "media" })).rejects.toThrow(
       /already exists/,
     );
+    const bases = await table.listBases();
+    expect(bases).toHaveLength(1);
+    expect(bases[0]).toMatchObject({
+      path: uri,
+      id: expect.any(Number),
+      isDatasetRoot: false,
+    });
+    expect(bases[0].id).toBeGreaterThan(0);
+    expect(bases[0].name).toBeUndefined();
     table.close();
     db.close();
   } finally {

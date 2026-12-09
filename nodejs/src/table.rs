@@ -657,6 +657,20 @@ impl Table {
     }
 
     #[napi(catch_unwind)]
+    pub async fn list_bases(&self) -> napi::Result<Vec<BasePath>> {
+        let bases = self.inner_ref()?.list_bases().await.default_error()?;
+        Ok(bases
+            .into_iter()
+            .map(|base| BasePath {
+                path: base.path,
+                name: base.name,
+                is_dataset_root: Some(base.is_dataset_root),
+                id: Some(base.id),
+            })
+            .collect())
+    }
+
+    #[napi(catch_unwind)]
     pub fn fetch_blobs<'env>(
         &self,
         env: &'env Env,

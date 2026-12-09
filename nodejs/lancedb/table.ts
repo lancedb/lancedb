@@ -971,6 +971,21 @@ export abstract class Table {
   }
 
   /**
+   * List registered bases with their IDs in the current Embedded checkout.
+   * Ordering is unspecified.
+   *
+   * @example
+   * ```typescript
+   * for (const base of await table.listBases()) {
+   *   console.log(base.id, base.path);
+   * }
+   * ```
+   */
+  async listBases(): Promise<BasePath[]> {
+    throw new Error("Listing table bases is not supported on this table type");
+  }
+
+  /**
    * Bytes for `column` at row IDs from {@link Query.withRowId}.
    *
    * Reads the table's current checkout. IDs from another version can fail after
@@ -2144,6 +2159,10 @@ export class LocalTable extends Table {
     return this.inner.addBases(
       entries.map((base) => (typeof base === "string" ? { path: base } : base)),
     );
+  }
+
+  listBases(): Promise<BasePath[]> {
+    return this.inner.listBases();
   }
 
   async fetchBlobs(

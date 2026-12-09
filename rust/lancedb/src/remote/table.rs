@@ -8481,7 +8481,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_add_bases_is_unsupported_in_enterprise() {
+    async fn test_table_bases_are_unsupported_in_enterprise() {
         let table = Table::new_with_handler("my_table", |_| -> http::Response<String> {
             panic!("registering bases must not send a request to the server");
         });
@@ -8497,6 +8497,10 @@ mod tests {
         assert!(matches!(
             error,
             Error::NotSupported { ref message } if message.contains("Registering table bases")
+        ));
+        assert!(matches!(
+            table.list_bases().await.unwrap_err(),
+            Error::NotSupported { ref message } if message.contains("Listing table bases")
         ));
     }
 

@@ -1232,6 +1232,29 @@ The storage options, or undefined if no storage options were configured.
 
 ***
 
+### listBases()
+
+```ts
+listBases(): Promise<BasePath[]>
+```
+
+List registered bases with their IDs in the current Embedded checkout.
+Ordering is unspecified.
+
+#### Returns
+
+`Promise`&lt;[`BasePath`](../interfaces/BasePath.md)[]&gt;
+
+#### Example
+
+```typescript
+for (const base of await table.listBases()) {
+  console.log(base.id, base.path);
+}
+```
+
+***
+
 ### listIndices()
 
 ```ts

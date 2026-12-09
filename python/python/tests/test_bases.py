@@ -45,6 +45,10 @@ def test_add_bases_accepts_two_unnamed_paths(tmp_path):
     schema = pa.schema([pa.field("id", pa.int64())])
     table = db.create_table("photos", schema=schema)
     table.add_bases([media.as_uri(), other.as_uri()])
+    bases = table.list_bases()
+    assert {base.path for base in bases} == {media.as_uri(), other.as_uri()}
+    assert len({base.id for base in bases}) == 2
+    assert all(base.id and base.name is None for base in bases)
 
 
 def test_add_bases_accepts_a_mapping(tmp_path):
@@ -62,6 +66,9 @@ async def test_async_add_bases_accepts_file_uri(tmp_path):
     schema = pa.schema([pa.field("id", pa.int64())])
     table = await db.create_table("photos", schema=schema)
     await table.add_bases(media.as_uri())
+    (base,) = await table.list_bases()
+    assert base.path == media.as_uri()
+    assert base.id is not None and base.id > 0
 
 
 def test_memory_add_bases_accepts_file_uri(tmp_path):

@@ -3560,6 +3560,20 @@ class Table(ABC):
             "Registering table bases is only supported in LanceDB Embedded"
         )
 
+    def list_bases(self) -> list[BasePath]:
+        """List registered bases and their IDs in the current Embedded checkout.
+
+        The result reflects the current snapshot. Ordering is unspecified.
+
+        ```python
+        for base in table.list_bases():
+            print(base.id, base.path)
+        ```
+        """
+        raise NotImplementedError(
+            "Listing table bases is only supported in LanceDB Embedded"
+        )
+
     @abstractmethod
     def fetch_blobs(
         self,
@@ -5657,6 +5671,9 @@ class LanceTable(Table):
 
     def add_bases(self, bases: Any) -> None:
         return LOOP.run(self._table.add_bases(bases))
+
+    def list_bases(self) -> list[BasePath]:
+        return LOOP.run(self._table.list_bases())
 
     def fetch_blobs(
         self,
@@ -11059,6 +11076,20 @@ class AsyncTable:
         await self._inner.add_bases(
             [BasePath(path=base) if isinstance(base, str) else base for base in bases]
         )
+
+    async def list_bases(self) -> list[BasePath]:
+        """List registered bases and their IDs in the current Embedded checkout.
+
+        Ordering is unspecified.
+
+        ```python
+        for base in await table.list_bases():
+            print(base.id, base.path)
+        ```
+        """
+        return [
+            BasePath._from_manifest(*entry) for entry in await self._inner.list_bases()
+        ]
 
     async def fetch_blobs(
         self,

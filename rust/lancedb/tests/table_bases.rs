@@ -21,7 +21,7 @@ fn file_uri(path: &std::path::Path) -> String {
 }
 
 #[tokio::test]
-async fn test_add_bases_accepts_named_and_dataset_root_entries() -> Result<()> {
+async fn test_list_bases_follows_the_checked_out_version() -> Result<()> {
     let tmp = tempdir().unwrap();
     let db = connect(tmp.path().join("db").to_str().unwrap())
         .execute()
@@ -32,12 +32,39 @@ async fn test_add_bases_accepts_named_and_dataset_root_entries() -> Result<()> {
     std::fs::create_dir_all(&media).unwrap();
     std::fs::create_dir_all(&parent).unwrap();
 
+    let initial_version = table.version().await?;
+    assert!(table.list_bases().await?.is_empty());
     table
         .add_bases(vec![
             BasePath::new(0, file_uri(&media), Some("media".into()), false),
             BasePath::new(0, file_uri(&parent), Some("parent".into()), true),
         ])
-        .await
+        .await?;
+    let mut bases = table.list_bases().await?;
+    bases.sort_unstable_by_key(|base| base.id);
+    assert_eq!(bases.len(), 2);
+    assert!(bases.iter().all(|base| base.id != 0));
+    assert_ne!(bases[0].id, bases[1].id);
+    for (path, name, is_root) in [(&media, "media", false), (&parent, "parent", true)] {
+        let base = bases
+            .iter()
+            .find(|base| base.path == file_uri(path))
+            .unwrap();
+        assert_eq!(base.name.as_deref(), Some(name));
+        assert_eq!(base.is_dataset_root, is_root);
+    }
+
+    table.checkout(initial_version).await?;
+    assert!(table.list_bases().await?.is_empty());
+    table.checkout_latest().await?;
+    let mut latest_bases = table.list_bases().await?;
+    latest_bases.sort_unstable_by_key(|base| base.id);
+    for (latest, original) in latest_bases.iter().zip(&bases) {
+        assert_eq!(latest.id, original.id);
+        assert_eq!(latest.path, original.path);
+    }
+    assert_eq!(latest_bases.len(), bases.len());
+    Ok(())
 }
 
 #[tokio::test]

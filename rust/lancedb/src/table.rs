@@ -926,6 +926,13 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
         })
     }
 
+    /// List registered storage bases for the current checkout.
+    async fn list_bases(&self) -> Result<Vec<BasePath>> {
+        Err(Error::NotSupported {
+            message: "Listing table bases is only supported in LanceDB Embedded".into(),
+        })
+    }
+
     /// Bind a remote payload reader to an identity from its producing query.
     async fn query_snapshot_with_identity(
         &self,
@@ -1641,6 +1648,24 @@ impl Table {
     /// ```
     pub async fn add_bases(&self, bases: Vec<BasePath>) -> Result<()> {
         self.inner.add_bases(bases).await
+    }
+
+    /// List the storage bases registered in the current checkout of an Embedded table.
+    ///
+    /// The result includes the IDs stored in the current version's manifest.
+    /// Ordering is unspecified.
+    ///
+    /// ```
+    /// # use lancedb::{Result, Table};
+    /// # async fn list(table: &Table) -> Result<()> {
+    /// for base in table.list_bases().await? {
+    ///     println!("{}: {}", base.id, base.path);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn list_bases(&self) -> Result<Vec<BasePath>> {
+        self.inner.list_bases().await
     }
 
     /// Materialize blob bytes for the given row ids.
@@ -5199,6 +5224,11 @@ impl BaseTable for NativeTable {
         let updated = dataset.add_bases(bases, None).await?;
         self.dataset.update(updated);
         Ok(())
+    }
+
+    async fn list_bases(&self) -> Result<Vec<BasePath>> {
+        let dataset = self.dataset.get().await?;
+        Ok(dataset.manifest().base_paths.values().cloned().collect())
     }
 
     async fn fetch_blobs(&self, column: &str, row_ids: &[u64]) -> Result<LargeBinaryArray> {
