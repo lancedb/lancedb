@@ -1683,22 +1683,16 @@ def _infer_subschema(
         if reference is None:
             raise ValueError("Unexpected field in schema: {}".format(field))
 
-        if pa.types.is_struct(reference.type):
+        if pa.types.is_struct(field.type) and pa.types.is_struct(reference.type):
             new_type = pa.struct(
                 _infer_subschema(
-                    field.type.fields,
-                    reference.type.fields,
+                    list(field.type),
+                    list(reference.type),
                 )
             )
-            new_field = pa.field(
-                field.name,
-                new_type,
-                reference.nullable,
-            )
-        else:
-            new_field = reference
+            reference = reference.with_type(new_type)
 
-        fields.append(new_field)
+        fields.append(reference)
 
     return fields
 
