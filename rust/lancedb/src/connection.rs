@@ -50,7 +50,9 @@ use lance::io::ObjectStoreParams;
 pub use lance_file::version::LanceFileVersion;
 #[cfg(feature = "remote")]
 use lance_io::object_store::StorageOptions;
-use lance_io::object_store::{StorageOptionsAccessor, StorageOptionsProvider};
+use lance_io::object_store::{
+    LanceNamespaceStorageOptionsProvider, StorageOptionsAccessor, StorageOptionsProvider,
+};
 
 mod create_secret;
 mod create_table;
@@ -112,6 +114,27 @@ impl LayeredStorageOptionsProvider {
             caller_options,
             inner,
         }
+    }
+
+    pub(crate) fn namespace_accessor(
+        namespace_client: Arc<dyn lance_namespace::LanceNamespace>,
+        table_id: Vec<String>,
+        caller_options: HashMap<String, String>,
+        initial_namespace_options: Option<HashMap<String, String>>,
+    ) -> Arc<StorageOptionsAccessor> {
+        let provider = Self::new(
+            caller_options,
+            Arc::new(LanceNamespaceStorageOptionsProvider::new(
+                namespace_client,
+                table_id,
+            )),
+        );
+        let initial_options = provider.layer(initial_namespace_options);
+        let provider = Arc::new(provider);
+        Arc::new(match initial_options {
+            Some(options) => StorageOptionsAccessor::with_initial_and_provider(options, provider),
+            None => StorageOptionsAccessor::with_provider(provider),
+        })
     }
 
     fn layer(
@@ -341,7 +364,11 @@ impl OpenTableBuilder {
         self
     }
 
-    /// Set a namespace client for managed versioning support.
+    /// Set a namespace client for storage options and managed versioning.
+    ///
+    /// The namespace can vend and refresh storage options when there is no
+    /// explicit storage options provider. Vended values override caller options
+    /// for matching keys.
     ///
     /// When a namespace client is provided and the table has `managed_versioning` enabled,
     /// the table will use the namespace's commit handler to notify the namespace of
@@ -357,8 +384,8 @@ impl OpenTableBuilder {
     /// When set to `Some(false)`, the table will use local commits even if namespace_client is set.
     /// When set to `None` (default), the value will be fetched from the namespace if namespace_client is set.
     ///
-    /// This is typically set when the caller has already queried the namespace and knows the
-    /// managed_versioning status, avoiding a redundant describe_table call.
+    /// A known value skips managed-versioning discovery. Opening can still fetch
+    /// storage options from the namespace when no explicit provider is set.
     pub fn managed_versioning(mut self, enabled: bool) -> Self {
         self.request.managed_versioning = Some(enabled);
         self
@@ -592,7 +619,8 @@ impl CloneTableBuilder {
         self
     }
 
-    /// Set a namespace client for managed versioning support.
+    /// Set a namespace client for storage options and managed versioning when
+    /// opening the cloned table.
     pub fn namespace_client(mut self, client: Arc<dyn lance_namespace::LanceNamespace>) -> Self {
         self.request.namespace_client = Some(client);
         self
