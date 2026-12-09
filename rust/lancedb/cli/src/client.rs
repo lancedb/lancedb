@@ -94,8 +94,6 @@ pub struct LanceDBClient<S: SqlQueryExecutor> {
     connect_timeout: Duration,
     /// The REST URL, for error messages.
     rest_url: String,
-    /// Whether the REST server has answered since the last connect.
-    rest_checked: bool,
 }
 
 #[derive(Clone)]
@@ -763,7 +761,6 @@ where
                 crate::server_config::DEFAULT_CONNECT_TIMEOUT_SECS,
             ),
             rest_url: String::new(),
-            rest_checked: false,
         })
     }
 
@@ -825,13 +822,9 @@ where
                         connection_failure_message(&lancedb_uri, "http", &error)
                     )
                 })?;
-            self.rest_checked = true;
             eprintln!("{message}\nlancedb: SQL queries will not work, but metadata commands are available");
         }
 
-        if sql_err.is_none() {
-            self.rest_checked = false;
-        }
         self.rest_url = lancedb_uri;
         self.connect_timeout = conn.connect_timeout;
         self.connection = Some(Arc::new(connection));
@@ -864,24 +857,23 @@ where
         Ok(all_tables)
     }
 
-    /// The REST connection, after the server has answered once within the
-    /// connect timeout. Later requests use the SDK's own timeouts, so a slow
-    /// metadata command is not cut short.
-    async fn rest_connection(&mut self) -> Result<Arc<lancedb::Connection>> {
+    /// The REST connection, once the server has answered a cheap request
+    /// within the connect timeout. Checking before every metadata command also
+    /// catches a server that goes silent partway through a session. The
+    /// command's own requests use the SDK's timeouts, so a slow metadata
+    /// command is not cut short.
+    async fn rest_connection(&self) -> Result<Arc<lancedb::Connection>> {
         let connection = self
             .connection
             .clone()
             .ok_or_else(|| anyhow!("Not connected to LanceDB"))?;
-        if !self.rest_checked {
-            // An error reply still shows the server is alive; the command
-            // itself reports it.
-            if let Err(error) = check_rest_reply(&connection, self.connect_timeout).await {
-                return Err(anyhow!(
-                    "{}",
-                    connection_failure_message(&self.rest_url, "http", &error)
-                ));
-            }
-            self.rest_checked = true;
+        // An error reply still shows the server is alive; the command itself
+        // reports it.
+        if let Err(error) = check_rest_reply(&connection, self.connect_timeout).await {
+            return Err(anyhow!(
+                "{}",
+                connection_failure_message(&self.rest_url, "http", &error)
+            ));
         }
         Ok(connection)
     }
