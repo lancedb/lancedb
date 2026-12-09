@@ -1017,11 +1017,11 @@ impl<'a> AnnExecRef<'a> {
     }
 }
 
-/// Find ANN index segments whose scores use normalized squared L2 for cosine search.
+/// Find ANN index segments that still need LanceDB's cosine conversion.
 ///
-/// Cosine PQ/SQ/RQ indices normalize their vectors and use squared L2 internally.  This
-/// preserves ranking, but squared L2 over unit vectors is twice the cosine distance.  Flat
-/// cosine indices calculate cosine directly, so they are not included.
+/// Cosine PQ and SQ indices report squared L2 over unit vectors, which is twice
+/// the cosine distance. Lance's scanner already converts IVF_RQ scores and
+/// bounds, and flat indices calculate cosine directly.
 async fn normalized_l2_ann_indices(plan: &dyn ExecutionPlan) -> Result<HashSet<uuid::Uuid>> {
     let mut ann_plans = Vec::new();
     find_ann_plans(plan, &mut ann_plans);
@@ -1048,11 +1048,7 @@ async fn normalized_l2_ann_indices(plan: &dyn ExecutionPlan) -> Result<HashSet<u
         for (uuid, index_type) in uuids.into_iter().zip(types) {
             if matches!(
                 index_type,
-                IndexType::IvfPq
-                    | IndexType::IvfSq
-                    | IndexType::IvfRq
-                    | IndexType::IvfHnswPq
-                    | IndexType::IvfHnswSq
+                IndexType::IvfPq | IndexType::IvfSq | IndexType::IvfHnswPq | IndexType::IvfHnswSq
             ) {
                 normalized_l2.insert(uuid);
             }
@@ -2961,6 +2957,109 @@ mod tests {
         find_ann_plans(plan.as_ref(), &mut ann);
         assert_eq!(ann.len(), 1);
         assert_eq!(ann[0].query().metric_type, Some(LanceDistanceType::Cosine));
+    }
+
+    #[tokio::test]
+    async fn test_cosine_rq_distance_uses_lance_scanner_scale() {
+        use arrow_array::types::{Float32Type, Int32Type};
+
+        use crate::index::{Index, vector::IvfRqIndexBuilder};
+
+        fn scored_ids(batches: &[RecordBatch]) -> Vec<(i32, f32)> {
+            let mut scores = Vec::new();
+            for batch in batches {
+                let ids = batch["id"].as_primitive::<Int32Type>().values();
+                let distances = batch[DIST_COL].as_primitive::<Float32Type>().values();
+                scores.extend(ids.iter().copied().zip(distances.iter().copied()));
+            }
+            scores.sort_by_key(|(id, _)| *id);
+            scores
+        }
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let num_rows = 256;
+        let values = (0..num_rows)
+            .flat_map(|id| {
+                let angle = id as f32 * std::f32::consts::TAU / num_rows as f32;
+                [angle.cos(), angle.sin(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            })
+            .collect();
+        let vectors = Arc::new(fixed_size_list_array(values, 8));
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int32Array::from_iter_values(0..num_rows)) as ArrayRef,
+            ),
+            ("vector", vectors),
+        ])
+        .unwrap();
+        let table = conn.create_table("vectors", batch).execute().await.unwrap();
+        table
+            .create_index(
+                &["vector"],
+                Index::IvfRq(
+                    IvfRqIndexBuilder::default()
+                        .distance_type(crate::DistanceType::Cosine)
+                        .num_partitions(1),
+                ),
+            )
+            .execute()
+            .await
+            .unwrap();
+
+        let key = [1.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let bounds = (Some(0.25), Some(0.75));
+        for (refine, appended) in [(false, false), (true, false), (false, true)] {
+            if appended {
+                let values = vec![0.5, 0.75_f32.sqrt(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+                let vectors = Arc::new(fixed_size_list_array(values, 8));
+                let batch = RecordBatch::try_from_iter([
+                    ("id", Arc::new(Int32Array::from(vec![num_rows])) as ArrayRef),
+                    ("vector", vectors),
+                ])
+                .unwrap();
+                table.add(batch).execute().await.unwrap();
+            }
+            let dataset = table.dataset().unwrap().get().await.unwrap();
+            let mut scan = dataset.scan();
+            scan.nearest(
+                "vector",
+                &Float32Array::from(key.to_vec()),
+                num_rows as usize,
+            )
+            .unwrap()
+            .distance_metric(LanceDistanceType::Cosine)
+            .distance_range(bounds.0, bounds.1);
+            let mut search = table
+                .vector_search(key.as_slice())
+                .unwrap()
+                .distance_type(crate::DistanceType::Cosine)
+                .distance_range(bounds.0, bounds.1)
+                .limit(num_rows as usize);
+            if refine {
+                scan.refine(1);
+                search = search.refine_factor(1);
+            }
+            let expected = scored_ids(&[scan.try_into_batch().await.unwrap()]);
+            assert!(!expected.is_empty());
+            if appended {
+                let (id, distance) = *expected.last().unwrap();
+                assert_eq!(id, num_rows);
+                assert!((distance - 0.5).abs() < 1e-5);
+            }
+            let actual = search
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(
+                scored_ids(&actual),
+                expected,
+                "refine = {refine}, appended = {appended}"
+            );
+        }
     }
 
     #[rstest::rstest]
