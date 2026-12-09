@@ -8,6 +8,7 @@ from decimal import Decimal
 
 import pyarrow as pa
 import pytest
+import pytest_asyncio
 
 import lancedb
 from lancedb.expr import Expr, col, func, lit
@@ -533,23 +534,82 @@ class TestExprFilter:
         assert result.num_rows == 3
 
 
-class TestExprProjection:
-    def test_select_with_expr(self, simple_table):
-        result = (
-            simple_table.search()
-            .select({"double_score": col("score") * lit(2)})
-            .to_arrow()
-        )
-        assert "double_score" in result.schema.names
+@pytest_asyncio.fixture(params=["sync", "async"])
+async def projection_query(request, simple_table, tmp_db_async):
+    if request.param == "sync":
+        return simple_table.search()
+    async_table = await tmp_db_async.open_table(simple_table.name)
+    return async_table.query()
 
-    def test_select_mixed_str_and_expr(self, simple_table):
-        result = (
-            simple_table.search()
-            .select({"id": "id", "double_score": col("score") * lit(2)})
-            .to_arrow()
+
+class TestExprProjection:
+    @pytest.mark.asyncio
+    async def test_select_with_expr(self, projection_query):
+        result = await self._project(
+            projection_query,
+            {"id": col("id"), "double_score": col("score") * lit(2), "null": lit(None)},
         )
-        assert "id" in result.schema.names
-        assert "double_score" in result.schema.names
+        assert result.to_pydict() == {
+            "id": [1, 2, 3, 4, 5],
+            "double_score": [3.0, 4.0, 7.0, 8.0, 1.0],
+            "null": [None] * 5,
+        }
+        assert result.schema.types == [pa.int64(), pa.float64(), pa.null()]
+
+    @pytest.mark.asyncio
+    async def test_select_mixed_str_and_expr(self, projection_query):
+        result = await self._project(
+            projection_query,
+            {
+                "id": "id",
+                "upper_name": "upper(name)",
+                "double_score": col("score") * lit(2),
+                "tag": lit("tag"),
+            },
+        )
+        assert result.to_pydict() == {
+            "id": [1, 2, 3, 4, 5],
+            "upper_name": ["ALICE", "BOB", "CHARLIE", "ALICE", "BOB"],
+            "double_score": [3.0, 4.0, 7.0, 8.0, 1.0],
+            "tag": ["tag"] * 5,
+        }
+        assert result.schema.types == [
+            pa.int64(),
+            pa.string(),
+            pa.float64(),
+            pa.string(),
+        ]
+
+    @staticmethod
+    async def _project(query, columns):
+        result = query.select(columns).to_arrow()
+        if isinstance(result, pa.Table):
+            return result
+        return await result
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "columns, message",
+        [
+            pytest.param(
+                {"a": col("score"), "b": 42}, "values must be str or Expr", id="value"
+            ),
+            pytest.param({1: "id"}, "keys must be str", id="key"),
+        ],
+    )
+    async def test_select_invalid_dict(self, projection_query, columns, message):
+        with pytest.raises(TypeError, match=message):
+            projection_query.select(columns)
+
+    @pytest.mark.asyncio
+    async def test_select_empty_dict(self, simple_table, tmp_db_async):
+        result = simple_table.search().select({}).to_arrow()
+        assert result.equals(simple_table.search().to_arrow())
+
+        async_table = await tmp_db_async.open_table(simple_table.name)
+        result = await async_table.query().select({}).to_arrow()
+        assert result.schema == pa.schema([])
+        assert result.num_rows == 5
 
     def test_select_list_of_columns(self, simple_table):
         # Plain list of str still works
