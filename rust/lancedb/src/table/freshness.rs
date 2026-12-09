@@ -1389,8 +1389,10 @@ async fn carried_forward(
         let before_bases = Bases::of(&before)?;
         let after_bases = Bases::of(&after)?;
         'group: for group in groups {
+            if group.consumed.is_empty() {
+                continue;
+            }
             let mut dirty = RoaringTreemap::new();
-            let mut clean_group = !group.consumed.is_empty();
             let mut source_end = 0;
             for id in group.consumed {
                 let fragment = before.get_fragment(id as usize).ok_or_else(|| {
@@ -1421,8 +1423,7 @@ async fn carried_forward(
                 if !group.ordered {
                     // A permutation keeps an entirely fresh group fresh. Any
                     // mixture requires positive evidence of destination order.
-                    clean_group &= state.is_none();
-                    if !clean_group {
+                    if state.is_some() {
                         continue 'group;
                     }
                     continue;
@@ -1430,6 +1431,10 @@ async fn carried_forward(
                 let start = source_end;
                 source_end += fragment.count_rows(None).await? as u64;
                 if let Some(state) = state {
+                    if matches!(state, DirtyRows::AllExcept(clean) if clean.is_empty()) {
+                        dirty.insert_range(start..source_end);
+                        continue;
+                    }
                     let deleted = fragment
                         .get_deletion_vector()
                         .await?
@@ -1454,7 +1459,7 @@ async fn carried_forward(
                     }
                 }
             }
-            if !group.ordered && clean_group {
+            if !group.ordered {
                 carried
                     .inherited
                     .extend(signatures_for(&after, &group.produced, inputs)?);
@@ -1501,7 +1506,7 @@ async fn carried_forward(
     Ok(carried)
 }
 
-/// Decide what is stale, from the manifest alone.
+/// Decide what is stale based on input signatures and retained rewrite history.
 ///
 /// A column with no map at all was declared before signatures existed. It
 /// keeps its null-fill behavior until its first stamp enrolls it (see
@@ -5512,6 +5517,25 @@ mod tests {
             dataset.checkout_version(predecessor.version_id()).await,
             Err(lance_core::Error::DatasetNotFound { .. })
         ));
+        assert_eq!(plan(&dataset).await.dirty, HashSet::from([product]));
+    }
+
+    #[tokio::test]
+    async fn a_rewrite_beyond_the_history_window_is_dirty() {
+        let mut dataset = table("memory://freshness_history_window").await;
+        stamp_all(&mut dataset).await;
+        let recorded = dataset.version_id();
+        let product = compact(&mut dataset).await;
+        assert!(plan(&dataset).await.inherited.contains_key(&product));
+        for ordinal in 0..MAX_CARRY_FORWARD_VERSIONS {
+            dataset
+                .update_field_metadata()
+                .update("value", [("test_history", ordinal.to_string())])
+                .unwrap()
+                .await
+                .unwrap();
+        }
+        assert!(dataset.version_id() - recorded > MAX_CARRY_FORWARD_VERSIONS);
         assert_eq!(plan(&dataset).await.dirty, HashSet::from([product]));
     }
 
