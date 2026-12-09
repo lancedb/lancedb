@@ -409,14 +409,50 @@ impl<S: HttpSend> crate::job::JobHandle for FreshnessJob<S> {
     }
 
     async fn wait(&self) -> Result<crate::job::TerminalResult> {
-        crate::job::JobHandle::wait_with_progress(self, None).await
+        self.wait_for_terminal(None, false).await
     }
 
     async fn wait_with_progress(
         &self,
         progress: Option<crate::job::JobProgressCallback>,
     ) -> Result<crate::job::TerminalResult> {
-        let result = crate::job::JobHandle::wait_with_progress(&self.inner, progress).await?;
+        self.wait_for_terminal(progress, true).await
+    }
+
+    async fn wait_with_observer(
+        &self,
+        observer: crate::job::JobProgressCallback,
+    ) -> Result<crate::job::TerminalResult> {
+        self.wait_for_terminal(Some(observer), false).await
+    }
+
+    async fn cancel(&self) -> Result<()> {
+        crate::job::JobHandle::cancel(&self.inner).await
+    }
+
+    async fn retry(&self) -> Result<Box<dyn crate::job::JobHandle>> {
+        Ok(Box::new(Self {
+            inner: self.inner.retry_attempt().await?,
+            freshness: self.freshness.clone(),
+            version: self.version.clone(),
+            tracked_result: self.tracked_result,
+            freshness_request: self.freshness_request,
+        }))
+    }
+}
+
+impl<S: HttpSend> FreshnessJob<S> {
+    async fn wait_for_terminal(
+        &self,
+        observer: Option<crate::job::JobProgressCallback>,
+        reports_progress: bool,
+    ) -> Result<crate::job::TerminalResult> {
+        let result = match self.tracked_result {
+            TrackedJobResult::RefreshColumn if !reports_progress => {
+                self.inner.wait_for_refresh(observer).await?
+            }
+            _ => crate::job::JobHandle::wait_with_progress(&self.inner, observer).await?,
+        };
         let version = self.version.read().await;
         if version.is_none() {
             let result_version = match self.tracked_result {
@@ -445,20 +481,6 @@ impl<S: HttpSend> crate::job::JobHandle for FreshnessJob<S> {
             }
         }
         Ok(result)
-    }
-
-    async fn cancel(&self) -> Result<()> {
-        crate::job::JobHandle::cancel(&self.inner).await
-    }
-
-    async fn retry(&self) -> Result<Box<dyn crate::job::JobHandle>> {
-        Ok(Box::new(Self {
-            inner: self.inner.retry_attempt().await?,
-            freshness: self.freshness.clone(),
-            version: self.version.clone(),
-            tracked_result: self.tracked_result,
-            freshness_request: self.freshness_request,
-        }))
     }
 }
 
@@ -15010,7 +15032,7 @@ mod tests {
                     assert_eq!(body["job_id"], "attempt-1");
                     r#"{"job_id":"attempt-2"}"#.to_string()
                 }
-                "/v1/jobs/describe" => refresh_done("attempt-2"),
+                "/v1/jobs/wait" => refresh_done("attempt-2"),
                 "/v1/table/my_table/count_rows/" => {
                     observed.store(
                         request
@@ -15203,20 +15225,57 @@ mod tests {
     /// The gate's reproducer: after a successful wait, a same-handle read
     /// must carry the exact published version so a stale server cache cannot
     /// serve the pre-backfill snapshot.
+    #[rstest]
+    #[case::long_poll(false)]
+    #[case::legacy_describe(true)]
     #[tokio::test]
-    async fn test_backfill_wait_establishes_read_freshness() {
+    async fn test_backfill_wait_establishes_read_freshness(#[case] legacy: bool) {
         let saw_published_version = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let saw = saw_published_version.clone();
+        let wait_calls = Arc::new(AtomicUsize::new(0));
+        let describe_calls = Arc::new(AtomicUsize::new(0));
+        let wait_calls_in_handler = wait_calls.clone();
+        let describe_calls_in_handler = describe_calls.clone();
         let table =
             Table::new_with_handler("my_table", move |request| match request.url().path() {
                 "/v1/table/my_table/backfill_column" => http::Response::builder()
                     .status(202)
                     .body(r#"{"job_id": "j-7"}"#.to_string())
                     .unwrap(),
-                "/v1/jobs/describe" => http::Response::builder()
-                    .status(200)
-                    .body(refresh_done("j-7"))
-                    .unwrap(),
+                "/v1/jobs/wait" => {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(request.body().unwrap().as_bytes().unwrap())
+                            .unwrap();
+                    assert_eq!(body["job_id"], "j-7");
+                    assert_eq!(body["timeout_seconds"], 20.0);
+                    let count = wait_calls_in_handler.fetch_add(1, Ordering::SeqCst);
+                    let (status, response) = if legacy {
+                        (404, String::new())
+                    } else if count == 0 {
+                        (
+                            200,
+                            r#"{"job_id":"j-7","job_state":"IN_PROGRESS"}"#.to_string(),
+                        )
+                    } else {
+                        (200, refresh_done("j-7"))
+                    };
+                    http::Response::builder()
+                        .status(status)
+                        .body(response)
+                        .unwrap()
+                }
+                "/v1/jobs/describe" if legacy => {
+                    let count = describe_calls_in_handler.fetch_add(1, Ordering::SeqCst);
+                    let response = if count == 0 {
+                        r#"{"job_id":"j-7","job_state":"IN_PROGRESS"}"#.to_string()
+                    } else {
+                        refresh_done("j-7")
+                    };
+                    http::Response::builder()
+                        .status(200)
+                        .body(response)
+                        .unwrap()
+                }
                 "/v1/table/my_table/count_rows/" => {
                     saw.store(
                         request
@@ -15238,6 +15297,14 @@ mod tests {
         let result = job.wait().await.unwrap();
         assert_eq!(result.rows_assigned, 12);
         assert_eq!(result.published_version, Some(8));
+        assert_eq!(
+            wait_calls.load(Ordering::SeqCst),
+            if legacy { 1 } else { 2 }
+        );
+        assert_eq!(
+            describe_calls.load(Ordering::SeqCst),
+            if legacy { 2 } else { 0 }
+        );
         table.count_rows(None).await.unwrap();
         assert!(
             saw_published_version.load(std::sync::atomic::Ordering::SeqCst),
@@ -15257,7 +15324,7 @@ mod tests {
                     .status(202)
                     .body(r#"{"job_id": "j-8"}"#.to_string())
                     .unwrap(),
-                "/v1/jobs/describe" => http::Response::builder()
+                "/v1/jobs/wait" => http::Response::builder()
                     .status(200)
                     .body(refresh_done("j-8"))
                     .unwrap(),
@@ -15303,7 +15370,7 @@ mod tests {
                     .status(202)
                     .body(r#"{"job_id": "j-9"}"#.to_string())
                     .unwrap(),
-                "/v1/jobs/describe" => http::Response::builder()
+                "/v1/jobs/wait" => http::Response::builder()
                     .status(200)
                     .body(refresh_done("j-9"))
                     .unwrap(),
@@ -15367,7 +15434,7 @@ mod tests {
                         .body(r#"{"job_id": "j-10"}"#.to_string())
                         .unwrap()
                 }
-                "/v1/jobs/describe" => http::Response::builder()
+                "/v1/jobs/wait" => http::Response::builder()
                     .status(200)
                     .body(refresh_done("j-10"))
                     .unwrap(),
@@ -15439,7 +15506,7 @@ mod tests {
                         .body(r#"{"job_id": "j-11"}"#.to_string())
                         .unwrap()
                 }
-                "/v1/jobs/describe" => http::Response::builder()
+                "/v1/jobs/wait" => http::Response::builder()
                     .status(200)
                     .body(refresh_done("j-11"))
                     .unwrap(),
