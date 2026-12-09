@@ -6485,6 +6485,56 @@ async def test_scan_memory_bounds_pandas_scanner_path_and_rte_guard(
         )["id"].to_pylist()
     ) == [1, 2]
 
+    # Snapshot-consistency check: if another writer enables RTE right before
+    # to_lance() opens the newer snapshot, to_pandas() must reject based on the
+    # exact opened dataset.version instead of a stale pre-open check.
+    race_db = lancedb.connect(
+        tmp_path / "blob_db", read_consistency_interval=timedelta(0)
+    )
+    race_tbl = race_db.create_table(
+        "rte_race_bounds",
+        rte_data,
+        storage_options=LEGACY_BLOB_STORAGE_OPTIONS,
+    )
+    race_tbl.set_unenforced_primary_key(["id"])
+    orig_to_lance = race_tbl.to_lance
+
+    def enable_rte_then_open(**kwargs):
+        writer_handle = race_db.open_table("rte_race_bounds")
+        writer_handle.enable_rte(RTEWriteSpec.unsharded())
+        return orig_to_lance(**kwargs)
+
+    monkeypatch.setattr(race_tbl, "to_lance", enable_rte_then_open)
+    with pytest.raises(NotImplementedError, match="use_rte"):
+        race_tbl.search().select(["id", "blob"]).io_buffer_size(1024 * 1024).to_pandas(
+            blob_mode="descriptions", flatten=True
+        )
+
+
+def test_scan_memory_bounds_oversized_single_row_forward_progress(tmp_path):
+    db = lancedb.connect(tmp_path / "oversized_db")
+    schema = pa.schema(
+        [pa.field("id", pa.int64()), pa.field("payload", pa.large_binary())]
+    )
+    small = b"s" * 128
+    oversized = b"L" * (256 * 1024)
+    tbl = db.create_table(
+        "oversized",
+        pa.table({"id": [1, 2, 3], "payload": [small, oversized, small]}, schema=schema),
+    )
+    reader = (
+        tbl.search()
+        .scan_in_order(True)
+        .io_buffer_size(1024 * 1024)
+        .batch_readahead(1)
+        .fragment_readahead(1)
+        .batch_size_bytes(32 * 1024)
+        .to_batches(batch_size=0)
+    )
+    out = reader.read_all()
+    assert out["id"].to_pylist() == [1, 2, 3]
+    assert [len(v) for v in out["payload"].to_pylist()] == [128, 256 * 1024, 128]
+
 
 @pytest.mark.parametrize("storage_version", ["legacy", "2.0"])
 def test_scan_memory_bounds_v1_multifragment_and_v20_safe_degradation(

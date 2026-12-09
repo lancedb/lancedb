@@ -1001,7 +1001,15 @@ pub trait ExecutableQuery {
     /// This can be useful when the selection for a query is built dynamically as it is not always
     /// obvious what the output schema will be.
     fn output_schema(&self) -> impl Future<Output = Result<SchemaRef>> + Send {
-        self.create_plan(QueryExecutionOptions::default())
+        self.output_schema_with_options(QueryExecutionOptions::default())
+    }
+
+    #[doc(hidden)]
+    fn output_schema_with_options(
+        &self,
+        options: QueryExecutionOptions,
+    ) -> impl Future<Output = Result<SchemaRef>> + Send {
+        self.create_plan(options)
             .and_then(|plan| std::future::ready(Ok(plan.schema())))
     }
 }
@@ -1532,10 +1540,15 @@ impl ExecutableQuery for Query {
     }
 
     async fn output_schema(&self) -> Result<SchemaRef> {
-        let input = self
-            .create_plan(QueryExecutionOptions::default())
-            .await?
-            .schema();
+        self.output_schema_with_options(QueryExecutionOptions::default())
+            .await
+    }
+
+    async fn output_schema_with_options(
+        &self,
+        options: QueryExecutionOptions,
+    ) -> Result<SchemaRef> {
+        let input = self.create_plan(options).await?.schema();
         match self.single_search_rerank() {
             Some(rerank) => rerank.output_schema(&input).await,
             None => Ok(input),
@@ -2467,10 +2480,15 @@ impl ExecutableQuery for VectorQuery {
     }
 
     async fn output_schema(&self) -> Result<SchemaRef> {
-        let input = self
-            .create_plan(QueryExecutionOptions::default())
-            .await?
-            .schema();
+        self.output_schema_with_options(QueryExecutionOptions::default())
+            .await
+    }
+
+    async fn output_schema_with_options(
+        &self,
+        options: QueryExecutionOptions,
+    ) -> Result<SchemaRef> {
+        let input = self.create_plan(options).await?.schema();
         match self.single_search_rerank() {
             Some(rerank) => rerank.output_schema(&input).await,
             None => Ok(input),

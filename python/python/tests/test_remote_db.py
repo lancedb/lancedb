@@ -10156,6 +10156,12 @@ async def test_remote_scan_memory_bounds_fail_fast_zero_http_requests(
             with pytest.raises(NotImplementedError):
                 getattr(table.search(), setter)(value).to_arrow(blob_mode="bytes")
             with pytest.raises(NotImplementedError):
+                getattr(table.search(), setter)(value).to_list(blob_mode="bytes")
+            with pytest.raises(NotImplementedError):
+                getattr(table.search(), setter)(value).to_list(blob_mode="descriptions")
+            with pytest.raises(NotImplementedError):
+                getattr(table.search(), setter)(value).output_schema()
+            with pytest.raises(NotImplementedError):
                 getattr(table.search(), setter)(value).to_pandas()
             with pytest.raises(NotImplementedError):
                 getattr(table.search(), setter)(value).to_pandas(blob_mode="bytes")
@@ -10189,6 +10195,8 @@ async def test_remote_scan_memory_bounds_fail_fast_zero_http_requests(
             with pytest.raises(NotImplementedError):
                 getattr(table.take_offsets([0]), setter)(value).to_arrow()
             with pytest.raises(NotImplementedError):
+                getattr(table.take_offsets([0]), setter)(value).output_schema()
+            with pytest.raises(NotImplementedError):
                 getattr(table.take_offsets([0]), setter)(value).explain_plan()
             with pytest.raises(NotImplementedError):
                 getattr(table.take_offsets([0]), setter)(value).analyze_plan()
@@ -10205,6 +10213,14 @@ async def test_remote_scan_memory_bounds_fail_fast_zero_http_requests(
                 await getattr(table.query(), setter)(value).to_arrow()
             with pytest.raises(NotImplementedError):
                 await getattr(table.query(), setter)(value).to_arrow(blob_mode="bytes")
+            with pytest.raises(NotImplementedError):
+                await getattr(table.query(), setter)(value).to_list(blob_mode="bytes")
+            with pytest.raises(NotImplementedError):
+                await getattr(table.query(), setter)(value).to_list(
+                    blob_mode="descriptions"
+                )
+            with pytest.raises(NotImplementedError):
+                await getattr(table.query(), setter)(value).output_schema()
             with pytest.raises(NotImplementedError):
                 await getattr(table.query(), setter)(value).to_pandas()
             with pytest.raises(NotImplementedError):
@@ -10240,6 +10256,8 @@ async def test_remote_scan_memory_bounds_fail_fast_zero_http_requests(
                 )(value).analyze_plan()
             with pytest.raises(NotImplementedError):
                 await getattr(table.take_offsets([0]), setter)(value).to_arrow()
+            with pytest.raises(NotImplementedError):
+                await getattr(table.take_offsets([0]), setter)(value).output_schema()
             with pytest.raises(NotImplementedError):
                 await getattr(table.take_offsets([0]), setter)(value).explain_plan()
             with pytest.raises(NotImplementedError):

@@ -961,8 +961,14 @@ impl Query {
     #[pyo3(signature = ())]
     pub fn output_schema(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
+        let scan_memory = self_.scan_memory;
         future_into_py(self_.py(), async move {
-            let schema = inner.output_schema().await.infer_error()?;
+            let mut opts = QueryExecutionOptions::default();
+            scan_memory.apply_to(&mut opts);
+            let schema = inner
+                .output_schema_with_options(opts)
+                .await
+                .map_err(plan_error_to_py)?;
             Python::attach(|py| schema.to_pyarrow(py).map(|obj| obj.unbind()))
         })
     }
@@ -1148,8 +1154,14 @@ impl TakeQuery {
     #[pyo3(signature = ())]
     pub fn output_schema(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
+        let scan_memory = self_.scan_memory;
         future_into_py(self_.py(), async move {
-            let schema = inner.output_schema().await.infer_error()?;
+            let mut opts = QueryExecutionOptions::default();
+            scan_memory.apply_to(&mut opts);
+            let schema = inner
+                .output_schema_with_options(opts)
+                .await
+                .map_err(plan_error_to_py)?;
             Python::attach(|py| schema.to_pyarrow(py).map(|obj| obj.unbind()))
         })
     }
@@ -1350,8 +1362,14 @@ impl FTSQuery {
     #[pyo3(signature = ())]
     pub fn output_schema(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
+        let scan_memory = self_.scan_memory;
         future_into_py(self_.py(), async move {
-            let schema = inner.output_schema().await.infer_error()?;
+            let mut opts = QueryExecutionOptions::default();
+            scan_memory.apply_to(&mut opts);
+            let schema = inner
+                .output_schema_with_options(opts)
+                .await
+                .map_err(plan_error_to_py)?;
             Python::attach(|py| schema.to_pyarrow(py).map(|obj| obj.unbind()))
         })
     }
@@ -1704,8 +1722,14 @@ impl VectorQuery {
     #[pyo3(signature = ())]
     pub fn output_schema(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
+        let scan_memory = self_.scan_memory;
         future_into_py(self_.py(), async move {
-            let schema = inner.output_schema().await.infer_error()?;
+            let mut opts = QueryExecutionOptions::default();
+            scan_memory.apply_to(&mut opts);
+            let schema = inner
+                .output_schema_with_options(opts)
+                .await
+                .map_err(plan_error_to_py)?;
             Python::attach(|py| schema.to_pyarrow(py).map(|obj| obj.unbind()))
         })
     }

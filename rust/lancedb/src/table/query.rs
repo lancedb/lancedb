@@ -4984,4 +4984,157 @@ mod tests {
             .unwrap();
         assert_eq!(collect_i32(&batches), vec![10, 20, 30]);
     }
+
+    #[tokio::test]
+    async fn test_scan_memory_options_subquery_preserves_nested_blob_v2_metadata() {
+        use crate::connect;
+        use crate::database::listing::{ListingDatabaseOptions, NewTableConfig};
+        use arrow_array::StructArray;
+        use arrow_schema::{DataType, Field, Fields, Schema};
+        use lance::blob::BlobArrayBuilder;
+        use lance_file::version::LanceFileVersion;
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .database_options(&ListingDatabaseOptions {
+                new_table_config: NewTableConfig {
+                    data_storage_version: Some(LanceFileVersion::V2_2),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .execute()
+            .await
+            .unwrap();
+
+        let mut payload_field = lance::blob::blob_field("payload", true);
+        let mut meta = payload_field.metadata().clone();
+        meta.insert("fixture".to_string(), "nested-blob".to_string());
+        payload_field = payload_field.with_metadata(meta);
+
+        let mut builder = BlobArrayBuilder::new(2);
+        builder.push_bytes(b"hello").unwrap();
+        builder.push_bytes(b"world").unwrap();
+        let blobs = builder.finish().unwrap();
+
+        let nested_fields = Fields::from(vec![payload_field.clone()]);
+        let nested_array = StructArray::new(nested_fields.clone(), vec![blobs], None);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("nested", DataType::Struct(nested_fields), false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(nested_array),
+            ],
+        )
+        .unwrap();
+        let table = conn.create_table("docs", batch).execute().await.unwrap();
+
+        let filter = "id IN (SELECT id FROM docs WHERE arrow_metadata(nested['payload'], 'fixture') = 'nested-blob')";
+        let default_batches = table
+            .query()
+            .only_if(filter)
+            .select(Select::columns(&["id"]))
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let bounded_opts = QueryExecutionOptions {
+            io_buffer_size: Some(2 * 1024 * 1024),
+            batch_readahead: Some(1),
+            fragment_readahead: Some(1),
+            batch_size_bytes: Some(4096),
+            ..Default::default()
+        };
+        let bounded_batches = table
+            .query()
+            .only_if(filter)
+            .select(Select::columns(&["id"]))
+            .execute_with_options(bounded_opts)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+
+        let mut default_ids = collect_i32(&default_batches);
+        let mut bounded_ids = collect_i32(&bounded_batches);
+        default_ids.sort();
+        bounded_ids.sort();
+        assert_eq!(default_ids, vec![1, 2]);
+        assert_eq!(bounded_ids, default_ids);
+    }
+
+    #[tokio::test]
+    async fn test_scan_memory_options_oversized_single_row_forward_progress() {
+        use crate::connect;
+        use arrow_array::LargeBinaryArray;
+        use arrow_schema::{DataType, Field, Schema};
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("payload", DataType::LargeBinary, false),
+        ]));
+        let small = vec![b's'; 128];
+        let oversized = vec![b'L'; 256 * 1024]; // 8x larger than 32 KiB target
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3])),
+                Arc::new(LargeBinaryArray::from_vec(vec![
+                    small.as_slice(),
+                    oversized.as_slice(),
+                    small.as_slice(),
+                ])),
+            ],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("oversized_row", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        let opts = QueryExecutionOptions {
+            io_buffer_size: Some(1024 * 1024),
+            batch_readahead: Some(1),
+            fragment_readahead: Some(1),
+            batch_size_bytes: Some(32 * 1024),
+            ..Default::default()
+        };
+        let batches = table
+            .query()
+            .scan_in_order(true)
+            .execute_with_options(opts)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+
+        assert_eq!(collect_i32(&batches), vec![1, 2, 3]);
+        let mut payload_lens = Vec::new();
+        for b in &batches {
+            let col = b
+                .column_by_name("payload")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<LargeBinaryArray>()
+                .unwrap();
+            for i in 0..col.len() {
+                payload_lens.push(col.value(i).len());
+            }
+        }
+        assert_eq!(payload_lens, vec![128, 256 * 1024, 128]);
+    }
 }

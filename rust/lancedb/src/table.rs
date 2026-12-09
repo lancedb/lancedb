@@ -4294,12 +4294,21 @@ impl NativeTable {
         }
     }
 
-    /// Returns whether this native table currently has an installed RTE / MemWAL write spec.
+    /// Returns whether this native table has an installed RTE / MemWAL write spec.
+    ///
+    /// When `version` is `Some(v)`, checks that exact dataset version so callers
+    /// validating an already-opened snapshot cannot race with concurrent `enable_rte`.
     #[doc(hidden)]
-    pub async fn has_rte_spec(&self) -> Result<bool> {
+    pub async fn has_rte_spec(&self, version: Option<u64>) -> Result<bool> {
         use lance::dataset::mem_wal::DatasetMemWalExt;
         let dataset = self.dataset.get().await?;
-        Ok(dataset.mem_wal_index_details().await?.is_some())
+        let checked = match version {
+            Some(v) if dataset.version().version != v => {
+                Arc::new(dataset.checkout_version(v).await?)
+            }
+            _ => dataset,
+        };
+        Ok(checked.mem_wal_index_details().await?.is_some())
     }
 
     fn map_create_insert_error(name: &str, err: lance::Error) -> Error {

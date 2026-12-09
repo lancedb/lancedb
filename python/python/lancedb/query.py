@@ -2757,6 +2757,7 @@ class LanceQueryBuilder(ABC):
         *,
         schema: Optional[pa.Schema] = None,
     ) -> pa.Table:
+        self._ensure_scan_memory_bounds_supported()
         # Older subclasses may not accept blob_mode. Omit it when it has no effect.
         if blob_mode == "lazy":
             if schema is not None and self._uses_builtin_to_arrow():
@@ -3593,13 +3594,19 @@ class LanceQueryBuilder(ABC):
             )
         ):
             return None
+        try:
+            dataset = self._table.to_lance()
+        except ImportError as err:
+            raise _unsupported_blob_pandas_error(str(err)) from err
         if _has_scan_memory_bounds(
             query.io_buffer_size,
             query.batch_readahead,
             query.fragment_readahead,
             query.batch_size_bytes,
         ):
-            has_rte_spec = self._table._table._inner._has_rte_spec_sync()
+            # Validate RTE against the exact opened dataset snapshot so a
+            # concurrent enable_rte cannot race past this guard.
+            has_rte_spec = self._table._table._inner._has_rte_spec_sync(dataset.version)
             if query.use_rte is True and not has_rte_spec:
                 raise ValueError(
                     "use_rte(True) was set but the table has no RTE write spec; "
@@ -3607,10 +3614,6 @@ class LanceQueryBuilder(ABC):
                 )
             if query.use_rte is True or (query.use_rte is None and has_rte_spec):
                 raise NotImplementedError(_RTE_SCAN_MEMORY_ERROR)
-        try:
-            dataset = self._table.to_lance()
-        except ImportError as err:
-            raise _unsupported_blob_pandas_error(str(err)) from err
         blob_auto_row_id = self._blob_auto_row_id_enabled(schema)
         if blob_mode == "bytes":
             reject_unfetchable_blob_columns(schema, query.columns, blob_sources)
@@ -3962,6 +3965,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
 
         This does not execute the query.
         """
+        self._ensure_scan_memory_bounds_supported()
         return self._table._output_schema(self._execution_query_object())
 
     def to_arrow(
@@ -4467,6 +4471,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
 
         This does not execute the query.
         """
+        self._ensure_scan_memory_bounds_supported()
         return self._table._output_schema(self.to_query_object())
 
     def to_arrow(
@@ -4737,6 +4742,7 @@ class LanceEmptyQueryBuilder(LanceQueryBuilder):
         )
 
     def output_schema(self) -> pa.Schema:
+        self._ensure_scan_memory_bounds_supported()
         query = self.to_query_object()
         return self._table._output_schema(query)
 
@@ -6288,6 +6294,7 @@ class AsyncQueryBase(object):
 
         This does not execute the query.
         """
+        self._ensure_scan_memory_bounds_supported()
         return await self._inner.output_schema()
 
     def _uses_builtin_to_arrow(self) -> bool:
@@ -6709,13 +6716,19 @@ class AsyncQueryBase(object):
             )
         ):
             return None
+        try:
+            dataset = await self._table.to_lance()
+        except ImportError as err:
+            raise _unsupported_blob_pandas_error(str(err)) from err
         if _has_scan_memory_bounds(
             query.io_buffer_size,
             query.batch_readahead,
             query.fragment_readahead,
             query.batch_size_bytes,
         ):
-            has_rte_spec = await self._table._inner._has_rte_spec()
+            # Validate RTE against the exact opened dataset snapshot so a
+            # concurrent enable_rte cannot race past this guard.
+            has_rte_spec = await self._table._inner._has_rte_spec(dataset.version)
             if query.use_rte is True and not has_rte_spec:
                 raise ValueError(
                     "use_rte(True) was set but the table has no RTE write spec; "
@@ -6723,10 +6736,6 @@ class AsyncQueryBase(object):
                 )
             if query.use_rte is True or (query.use_rte is None and has_rte_spec):
                 raise NotImplementedError(_RTE_SCAN_MEMORY_ERROR)
-        try:
-            dataset = await self._table.to_lance()
-        except ImportError as err:
-            raise _unsupported_blob_pandas_error(str(err)) from err
         scanner = dataset.scanner(
             **_scanner_kwargs_for_query(
                 query,

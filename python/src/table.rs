@@ -1575,25 +1575,32 @@ impl Table {
     }
 
     /// Whether this table is a local native table with an installed RTE write spec.
-    pub fn _has_rte_spec(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+    ///
+    /// When `version` is provided, checks that exact dataset version.
+    #[pyo3(signature = (version=None))]
+    pub fn _has_rte_spec(
+        self_: PyRef<'_, Self>,
+        version: Option<u64>,
+    ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner_ref()?.clone();
         future_into_py(self_.py(), async move {
             let Some(native) = inner.as_native() else {
                 return Ok(false);
             };
-            native.has_rte_spec().await.infer_error()
+            native.has_rte_spec(version).await.infer_error()
         })
     }
 
     /// Synchronous counterpart of `_has_rte_spec`.
-    pub fn _has_rte_spec_sync(self_: PyRef<'_, Self>) -> PyResult<bool> {
+    #[pyo3(signature = (version=None))]
+    pub fn _has_rte_spec_sync(self_: PyRef<'_, Self>, version: Option<u64>) -> PyResult<bool> {
         let inner = self_.inner_ref()?.clone();
         self_.py().detach(move || {
             block_on_interruptible(async move {
                 let Some(native) = inner.as_native() else {
                     return Ok(false);
                 };
-                native.has_rte_spec().await.infer_error()
+                native.has_rte_spec(version).await.infer_error()
             })
         })
     }

@@ -7405,6 +7405,11 @@ mod tests {
                 .explain_plan_with_options(false, opts.clone())
                 .await
                 .expect_err("remote query explain_plan_with_options must reject"),
+            table
+                .query()
+                .output_schema_with_options(opts.clone())
+                .await
+                .expect_err("remote query output_schema_with_options must reject"),
         ] {
             assert!(
                 matches!(&err, Error::NotSupported { message } if message.contains("remote")),
