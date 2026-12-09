@@ -341,6 +341,23 @@ def test_credentials_under_a_credential_setting_stay_out_of_table_metadata():
         assert "$var:" in stored
 
 
+def test_table_metadata_is_a_snapshot_of_the_creation_arguments():
+    registry = EmbeddingFunctionRegistry.get_instance()
+    headers = {"X-Request-Source": "ci"}
+    func = registry.get("openai").create(default_headers=headers)
+
+    headers["X-Request-Source"] = "edited-later"
+    headers["X-Added-Later"] = "yes"
+
+    conf = EmbeddingFunctionConfig(
+        function=func, source_column="text", vector_column="vector"
+    )
+    stored = str(registry.get_table_metadata([conf])["embedding_functions"])
+    assert "edited-later" not in stored
+    assert "X-Added-Later" not in stored
+    assert "'ci'" in stored or '"ci"' in stored
+
+
 def test_non_credential_variables_may_still_have_defaults():
     registry = EmbeddingFunctionRegistry.get_instance()
 

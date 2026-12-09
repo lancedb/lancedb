@@ -100,7 +100,9 @@ class EmbeddingFunction(BaseModel, ABC):
 
         resolved_kwargs = cls.__resolveVariables(kwargs, strict_credentials=True)
         instance = cls(**resolved_kwargs)
-        instance._original_args = dict(kwargs)
+        # A snapshot: nested dicts and lists must not change if the caller
+        # edits them later, since these args are written to table metadata.
+        instance._original_args = copy.deepcopy(kwargs)
         if (
             instance.remote_code_model() is not None
             and "trust_remote_code" in cls.model_fields
