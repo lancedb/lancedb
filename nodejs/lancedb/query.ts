@@ -21,6 +21,7 @@ import {
 import { isBlobDescriptorField, isBlobField } from "./blob";
 import {
   InvalidInputError,
+  TimeoutError as LanceTimeoutError,
   UnsupportedMetadataError,
   bindErrorTranslator,
 } from "./errors";
@@ -560,6 +561,34 @@ function addQueryVectorToNative(
   }
 }
 
+async function awaitWithDeadline<T>(
+  promise: Promise<T>,
+  deadlineMs: number,
+  timeoutMs: number,
+): Promise<T> {
+  const remainingMs = deadlineMs - Date.now();
+  if (remainingMs <= 0) {
+    void promise.catch(() => undefined);
+    throw new LanceTimeoutError(`Query timeout after ${timeoutMs} ms`);
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          void promise.catch(() => undefined);
+          reject(new LanceTimeoutError(`Query timeout after ${timeoutMs} ms`));
+        }, remainingMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 type PrepareQuery<T> = (
   trackTotalHits: boolean,
   hasPageToken?: boolean,
@@ -811,12 +840,28 @@ export class QueryBase<
       }
     }
     const [track, cap] = normalizeTrackTotalHits(options?.trackTotalHits);
-    if (options?.timeoutMs !== undefined) {
-      validateU32Integer(options.timeoutMs, "timeoutMs");
+    const timeoutMs = options?.timeoutMs;
+    if (timeoutMs !== undefined) {
+      validateU32Integer(timeoutMs, "timeoutMs");
+      if (timeoutMs === 0) {
+        throw new LanceTimeoutError("Query timeout after 0 ms");
+      }
     }
-    const query = await this.getInner(track);
+    const deadlineMs =
+      timeoutMs !== undefined ? Date.now() + timeoutMs : undefined;
+    const query =
+      deadlineMs !== undefined
+        ? await awaitWithDeadline(this.getInner(track), deadlineMs, timeoutMs!)
+        : await this.getInner(track);
+    const remainingMs =
+      deadlineMs !== undefined
+        ? Math.max(0, Math.ceil(deadlineMs - Date.now()))
+        : undefined;
+    if (remainingMs === 0) {
+      throw new LanceTimeoutError(`Query timeout after ${timeoutMs} ms`);
+    }
     return new QueryResult(
-      await query.executeWithMetadata(track, cap, options?.timeoutMs),
+      await query.executeWithMetadata(track, cap, remainingMs),
     );
   }
 
@@ -1137,12 +1182,28 @@ export class StandardQueryBase<
       }
     }
     const [track, cap] = normalizeTrackTotalHits(options?.trackTotalHits);
-    if (options?.timeoutMs !== undefined) {
-      validateU32Integer(options.timeoutMs, "timeoutMs");
+    const timeoutMs = options?.timeoutMs;
+    if (timeoutMs !== undefined) {
+      validateU32Integer(timeoutMs, "timeoutMs");
+      if (timeoutMs === 0) {
+        throw new LanceTimeoutError("Query timeout after 0 ms");
+      }
     }
-    const query = await this.getInner(track);
+    const deadlineMs =
+      timeoutMs !== undefined ? Date.now() + timeoutMs : undefined;
+    const query =
+      deadlineMs !== undefined
+        ? await awaitWithDeadline(this.getInner(track), deadlineMs, timeoutMs!)
+        : await this.getInner(track);
+    const remainingMs =
+      deadlineMs !== undefined
+        ? Math.max(0, Math.ceil(deadlineMs - Date.now()))
+        : undefined;
+    if (remainingMs === 0) {
+      throw new LanceTimeoutError(`Query timeout after ${timeoutMs} ms`);
+    }
     const result = new QueryResult(
-      await query.executePageWithMetadata(track, cap, options?.timeoutMs),
+      await query.executePageWithMetadata(track, cap, remainingMs),
     );
     const batches: RecordBatch[] = [];
     try {
@@ -1184,7 +1245,7 @@ export class StandardQueryBase<
    * Resume a cursor-paginated query from the previous page's opaque token.
    */
   pageToken(token: string): this {
-    this.pageTokenSet = true;
+    this.pageTokenSet = token.length > 0;
     this.doCall((inner: NativeQueryType) => inner.pageToken(token));
     return this;
   }

@@ -622,4 +622,40 @@ async fn test_take_query_plan_inspection_and_timeout_guards() {
         matches!(err, Error::Timeout { .. }),
         "expected Error::Timeout for zero timeout, got {err:?}"
     );
+
+    // Direct BaseTable::query() must also reject paginated requests.
+    let paginated_req = lancedb::table::AnyQuery::Query(table.query().paginate(1).into_request());
+    let err = table
+        .base_table()
+        .query(&paginated_req, QueryExecutionOptions::default())
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(err, Error::InvalidInput { .. }),
+        "expected InvalidInput from BaseTable::query() with pagination, got {err:?}"
+    );
+
+    // Continuation output_schema() must reflect the token's historical snapshot
+    // even after schema evolution drops a column in a newer table version.
+    let page1 = table.query().paginate(2).execute_page().await.unwrap();
+    let tok1 = page1.next_page_token.clone().unwrap();
+    table.drop_columns(&["label"]).await.unwrap();
+
+    let continuation = table.query().paginate(2).page_token(tok1);
+    let cont_schema = continuation.output_schema().await.unwrap();
+    let cont_fields: Vec<&str> = cont_schema
+        .fields()
+        .iter()
+        .map(|f| f.name().as_str())
+        .collect();
+    assert_eq!(cont_fields, vec!["id", "label"]);
+    let page2 = continuation.execute_page().await.unwrap();
+    let page2_fields: Vec<&str> = page2
+        .schema
+        .fields()
+        .iter()
+        .map(|f| f.name().as_str())
+        .collect();
+    assert_eq!(cont_fields, page2_fields);
 }

@@ -5,6 +5,7 @@ import * as tmp from "tmp";
 
 import {
   InvalidInputError,
+  TimeoutError as LanceTimeoutError,
   MetadataCancelledError,
   MetadataPendingError,
   PaginationError,
@@ -215,6 +216,7 @@ describe("Cursor pagination", () => {
       return await origQuerySnapshot();
     };
     try {
+      // Non-empty pageToken skips querySnapshot() on AutoQuery continuation.
       try {
         await table
           .search("a")
@@ -226,6 +228,38 @@ describe("Cursor pagination", () => {
         expect((error as PaginationError).code).toBe("invalid_token");
       }
       expect(snapshotCalls).toBe(0);
+
+      // Empty pageToken "" is treated as page 1, so AutoQuery still resolves
+      // initial routing via querySnapshot().
+      try {
+        await table.search("a").paginate(1, { pageToken: "" }).toPage();
+      } catch {
+        // FTS index is not built on this fixture; only snapshot routing matters.
+      }
+      expect(snapshotCalls).toBe(1);
+
+      // timeoutMs must bound AutoQuery querySnapshot() preparation for both
+      // toPage() and toResult().
+      let releaseSnapshot!: () => void;
+      native.querySnapshot = async () => {
+        await new Promise<void>((resolve) => {
+          releaseSnapshot = resolve;
+        });
+        return await origQuerySnapshot();
+      };
+      const startPage = Date.now();
+      await expect(
+        table.search("a").paginate(1).toPage({ timeoutMs: 15 }),
+      ).rejects.toThrow(LanceTimeoutError);
+      expect(Date.now() - startPage).toBeLessThan(500);
+      releaseSnapshot();
+
+      const startResult = Date.now();
+      await expect(
+        table.search("a").paginate(1).toResult({ timeoutMs: 15 }),
+      ).rejects.toThrow(LanceTimeoutError);
+      expect(Date.now() - startResult).toBeLessThan(500);
+      releaseSnapshot();
     } finally {
       native.querySnapshot = origQuerySnapshot;
     }

@@ -25,6 +25,7 @@ use crate::query::{
 use crate::remote::ARROW_STREAM_CONTENT_TYPE;
 use crate::remote::client::{ClientConfig, RestfulLanceDbClient, RetryConfig};
 use crate::remote::db::ServerVersion;
+use crate::table::BaseTable;
 
 fn sample_batch(ids: &[i32]) -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
@@ -303,7 +304,7 @@ async fn test_remote_old_server_guards_and_structured_error_codes() {
         |_req| -> http::Response<Vec<u8>> { unreachable!("must fail before HTTP call") },
         None,
     ));
-    let err = remote_query(table_hits)
+    let err = remote_query(table_hits.clone())
         .paginate(2)
         .execute_with_metadata(
             QueryExecutionOptions::default(),
@@ -313,6 +314,31 @@ async fn test_remote_old_server_guards_and_structured_error_codes() {
         .err()
         .unwrap();
     assert!(err.unsupported_metadata().is_some());
+
+    // 5. RemoteTable output_schema() and BaseTable::query() fail closed before HTTP.
+    let err = remote_query(table_hits.clone())
+        .paginate(2)
+        .output_schema()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.pagination_error(),
+            Some(PaginationError::Unsupported { .. })
+        ),
+        "expected PaginationError::Unsupported from RemoteTable output_schema(), got {err:?}"
+    );
+    let paginated_any =
+        crate::table::AnyQuery::Query(remote_query(table_hits.clone()).paginate(2).into_request());
+    let err = table_hits
+        .query(&paginated_any, QueryExecutionOptions::default())
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(err, Error::InvalidInput { .. }),
+        "expected InvalidInput from RemoteTable BaseTable::query() with pagination, got {err:?}"
+    );
 }
 
 #[tokio::test]

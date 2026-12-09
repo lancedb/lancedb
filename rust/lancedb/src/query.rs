@@ -1554,16 +1554,9 @@ impl ExecutableQuery for Query {
 
     async fn output_schema(&self) -> Result<SchemaRef> {
         let input = if self.request.pagination.is_some() {
-            let _ = validate_pagination_request(&AnyQuery::Query(self.request.clone()))?;
-            let mut schema_request = self.request.clone();
-            schema_request.pagination = None;
             self.parent
-                .create_plan(
-                    &AnyQuery::Query(schema_request),
-                    QueryExecutionOptions::default(),
-                )
+                .paginated_output_schema(&AnyQuery::Query(self.request.clone()))
                 .await?
-                .schema()
         } else {
             self.create_plan(QueryExecutionOptions::default())
                 .await?

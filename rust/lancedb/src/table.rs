@@ -706,6 +706,24 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
             self.query(query, options).await?.into(),
         ))
     }
+    /// Resolve the output schema of a cursor-paginated query against the snapshot
+    /// pinned by its page token (or current snapshot on page 1) without executing
+    /// an unpaginated scan.
+    #[doc(hidden)]
+    async fn paginated_output_schema(&self, query: &AnyQuery) -> Result<SchemaRef> {
+        let _ = crate::query::validate_pagination_request(query)?;
+        Err(Error::pagination_unsupported(
+            "output_schema() is not supported for cursor-paginated queries on this table; \
+            inspect page.schema from execute_page() or result.schema() from execute_with_metadata()",
+        ))
+    }
+    /// Resolve the table schema of the snapshot referenced by `page_token`.
+    #[doc(hidden)]
+    async fn paginated_snapshot_schema(&self, _page_token: &str) -> Result<SchemaRef> {
+        Err(Error::pagination_unsupported(
+            "resolving historical snapshot schema from page_token is unavailable on this table",
+        ))
+    }
     /// Explain the plan for a query.
     async fn explain_plan(&self, query: &AnyQuery, verbose: bool) -> Result<String> {
         let plan = self.create_plan(query, Default::default()).await?;
@@ -5161,6 +5179,14 @@ impl BaseTable for NativeTable {
                 ))
             }
         }
+    }
+
+    async fn paginated_output_schema(&self, query: &AnyQuery) -> Result<SchemaRef> {
+        query::paginated_output_schema(self, query).await
+    }
+
+    async fn paginated_snapshot_schema(&self, page_token: &str) -> Result<SchemaRef> {
+        query::paginated_snapshot_schema(self, page_token).await
     }
 
     async fn analyze_plan(

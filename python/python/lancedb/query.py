@@ -2457,6 +2457,7 @@ class LanceQueryBuilder(ABC):
             Forwarded to pyarrow.Table.to_pandas after query execution and
             optional flattening.
         """
+        self._reject_paginated_terminal()
         validate_blob_mode(blob_mode)
         if _is_remote_query_table(self._table):
             blob_sources = self._validated_blob_sources(blob_mode)
@@ -2715,6 +2716,7 @@ class LanceQueryBuilder(ABC):
         >>> assert query.to_list() == [{"metadata": '{"source":"api"}'}]
         >>> assert query.to_list(parse_json=True) == [{"metadata": {"source": "api"}}]
         """
+        self._reject_paginated_terminal()
         validate_blob_mode(blob_mode)
         return _to_pylist(self._to_arrow_in_mode(timeout, blob_mode), parse_json)
 
@@ -4407,6 +4409,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         blob_mode: BlobMode = "lazy",
         schema: Optional[pa.Schema] = None,
     ) -> pa.Table:
+        self._reject_paginated_terminal()
         blob_sources, schema = self._prepare_blob_execution(blob_mode, schema=schema)
         self._table._ensure_no_legacy_fts_index()
 
@@ -5753,7 +5756,21 @@ class AsyncQueryBase(object):
             return
 
         if schema is None:
-            schema = await self._table.schema()
+            if self._page_token:
+                if (
+                    self._page_size is None
+                    or self._explicit_limit
+                    or self._explicit_offset
+                    or not self._table._inner._is_native()
+                ):
+                    self._blob_auto_row_id = False
+                    self._blob_paths = ()
+                    return
+                schema = await self._table._inner._paginated_snapshot_schema(
+                    self._page_token
+                )
+            else:
+                schema = await self._table.schema()
         if not schema_has_blob_field(schema):
             self._blob_auto_row_id = False
             self._blob_paths = ()
@@ -6173,7 +6190,21 @@ class AsyncQueryBase(object):
         if blob_mode == "lazy" or self._table is None:
             return {}
         if schema is None:
-            schema = await self._table.schema()
+            if self._page_token:
+                if (
+                    self._page_size is None
+                    or self._explicit_limit
+                    or self._explicit_offset
+                    or not self._table._inner._is_native()
+                ):
+                    self._blob_auto_row_id = False
+                    self._blob_paths = ()
+                    return
+                schema = await self._table._inner._paginated_snapshot_schema(
+                    self._page_token
+                )
+            else:
+                schema = await self._table.schema()
         if not schema_has_blob_field(schema):
             return {}
         projection = _inner_query_projection(self._inner)
@@ -6438,6 +6469,7 @@ class AsyncQueryBase(object):
             Forwarded to pyarrow.Table.to_pandas after query execution and
             optional flattening.
         """
+        self._reject_paginated_terminal()
         validate_blob_mode(blob_mode)
         if self._table is not None and not self._table._inner._is_native():
             await self._validated_blob_sources(blob_mode)

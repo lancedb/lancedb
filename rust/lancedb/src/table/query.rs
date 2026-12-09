@@ -142,6 +142,11 @@ pub async fn execute_query(
     query: &AnyQuery,
     options: QueryExecutionOptions,
 ) -> Result<DatasetRecordBatchStream> {
+    if query.base().pagination.is_some() {
+        return Err(Error::InvalidInput {
+            message: "paginated queries require execute_page() or execute_with_metadata() to receive next_page_token".to_string(),
+        });
+    }
     let query = query.canonicalized()?;
     // QueryTable pushdown runs the query server-side, but only on the main
     // branch: the namespace request carries no branch yet, so a branch handle
@@ -761,6 +766,123 @@ async fn configure_scanner(
     Ok(eligibility)
 }
 
+async fn resolve_paginated_dataset(
+    table: &NativeTable,
+    page_token: Option<&str>,
+) -> Result<Arc<lance::Dataset>> {
+    let mut dataset = table.dataset.get().await?;
+    if let Some(token) = page_token.filter(|token| !token.is_empty()) {
+        let token_version = lance::dataset::scanner::decode_page_token_snapshot_version(token)
+            .map_err(|err| Error::pagination(err.into()))?;
+        if let Some(token_version) = token_version
+            && table.dataset.time_travel_version().is_none()
+            && dataset.manifest().version != token_version
+        {
+            let target_ref = lance::dataset::refs::Ref::Version(
+                table.dataset.current_branch(),
+                Some(token_version),
+            );
+            dataset = Arc::new(dataset.checkout_version(target_ref).await.map_err(
+                |err| match err {
+                    lance_core::Error::DatasetNotFound { .. } => {
+                        Error::pagination(PaginationError::SnapshotExpired {
+                            version: token_version,
+                            message: err.to_string(),
+                        })
+                    }
+                    other => other.into(),
+                },
+            )?);
+        }
+    }
+    Ok(dataset)
+}
+
+pub(crate) async fn paginated_snapshot_schema(
+    table: &NativeTable,
+    page_token: &str,
+) -> Result<arrow_schema::SchemaRef> {
+    let dataset = resolve_paginated_dataset(table, Some(page_token)).await?;
+    Ok(Arc::new(dataset.schema().into()))
+}
+
+pub(crate) async fn paginated_output_schema(
+    table: &NativeTable,
+    query: &AnyQuery,
+) -> Result<arrow_schema::SchemaRef> {
+    let pagination = validate_pagination_request(query)?;
+    let query = query.clone().into_canonicalized()?;
+    validate_scan_in_order(&query)?;
+    let request = query.base();
+    request.check_filter()?;
+    if request.has_take()
+        || request.reranker.is_some()
+        || request.norm.is_some()
+        || request.prepared_subquery.is_some()
+        || subquery_filter::predicate(request.filter.as_ref()).is_some()
+    {
+        return Err(Error::pagination_unsupported(
+            "cursor pagination requires a row-level scan, ordered query, or lexical query without take, rerank, or subqueries",
+        ));
+    }
+    if allows_namespace_query(table, &query) {
+        return Err(Error::pagination_unsupported(
+            "namespace query pushdown does not support cursor pagination",
+        ));
+    }
+
+    let dataset = resolve_paginated_dataset(
+        table,
+        pagination.as_ref().and_then(|p| p.page_token.as_deref()),
+    )
+    .await?;
+    let has_spec = dataset.mem_wal_index_details().await?.is_some();
+    if request.use_rte == Some(true) && !has_spec {
+        return Err(Error::InvalidInput {
+            message: "use_rte(true) was set but the table has no RTE write spec; \
+                install one with enable_rte or leave use_rte unset"
+                .to_string(),
+        });
+    }
+    if has_spec {
+        return Err(Error::pagination_unsupported(
+            "cursor pagination is unavailable for tables with an RTE write spec",
+        ));
+    }
+
+    if let Some(fts) = &request.full_text_search {
+        tokenizer_models::prepare(&dataset, &fts.query).await?;
+    }
+
+    let mut scanner = dataset.scan();
+    let with_row_address = query.requests_row_address();
+    let options = QueryExecutionOptions::default();
+    if configure_scanner(
+        table,
+        &dataset,
+        &query,
+        &mut scanner,
+        &options,
+        false,
+        with_row_address,
+    )
+    .await?
+    .is_some()
+    {
+        return Err(Error::pagination_unsupported(
+            "cursor pagination is unavailable for cross-table subqueries",
+        ));
+    }
+
+    let plan = create_scanner_plan(
+        &mut scanner,
+        dataset.schema(),
+        ScannerPlanOptions::from_vector_query(None),
+    )
+    .await?;
+    Ok(plan.schema())
+}
+
 pub(crate) async fn execute_with_metadata(
     table: &NativeTable,
     query: &QueryRequest,
@@ -815,34 +937,11 @@ pub(crate) async fn execute_with_metadata(
         .map(|timeout| tokio::time::Instant::now() + timeout);
 
     let execute_fut = async {
-        let mut dataset = table.dataset.get().await?;
-        if let Some(ref page) = pagination
-            && let Some(ref token) = page.page_token
-        {
-            let token_version = lance::dataset::scanner::decode_page_token_snapshot_version(token)
-                .map_err(|err| Error::pagination(err.into()))?;
-            if let Some(token_version) = token_version
-                && table.dataset.time_travel_version().is_none()
-                && dataset.manifest().version != token_version
-            {
-                let target_ref = lance::dataset::refs::Ref::Version(
-                    table.dataset.current_branch(),
-                    Some(token_version),
-                );
-                dataset =
-                    Arc::new(dataset.checkout_version(target_ref).await.map_err(
-                        |err| match err {
-                            lance_core::Error::DatasetNotFound { .. } => {
-                                Error::pagination(PaginationError::SnapshotExpired {
-                                    version: token_version,
-                                    message: err.to_string(),
-                                })
-                            }
-                            other => other.into(),
-                        },
-                    )?);
-            }
-        }
+        let dataset = resolve_paginated_dataset(
+            table,
+            pagination.as_ref().and_then(|p| p.page_token.as_deref()),
+        )
+        .await?;
 
         let has_spec = dataset.mem_wal_index_details().await?.is_some();
         let uses_rte = match request.use_rte {

@@ -301,3 +301,48 @@ async def test_async_three_row_default_options_tokens_cancellation_and_to_page(
         await fts_query.to_arrow()
     with pytest.raises(PaginationUnsupportedError):
         await table.query().paginate(1).nearest_to([1.0, 0.0]).to_page()
+
+
+@pytest.mark.asyncio
+async def test_continuation_schema_stability_and_blob_pandas_guard(tmp_path):
+    # 1. Adding a blob v2 column in a newer version must NOT inject `_rowid`
+    # into a continuation against the pre-blob snapshot.
+    sync_db = lancedb.connect(tmp_path / "blob_add")
+    sync_tbl = sync_db.create_table("t", data=[{"id": 1}, {"id": 2}, {"id": 3}])
+    p1 = sync_tbl.search().paginate(1).to_page()
+    assert p1.schema.names == ["id"]
+    blob_field = pa.field(
+        "image",
+        pa.large_binary(),
+        nullable=True,
+        metadata={b"lance-encoding:blob": b"true"},
+    )
+    sync_tbl.add_columns(pa.schema([blob_field]))
+    p2 = sync_tbl.search().paginate(1, page_token=p1.next_page_token).to_page()
+    assert p2.schema.names == ["id"]
+    assert "_rowid" not in p2.schema.names
+    assert [row["id"] for row in p2.to_list()] == [2]
+
+    # 2. Local disk blob table must reject sync and async `to_pandas()` on
+    # paginated queries instead of bypassing into Lance scanner.
+    with pytest.raises(ValueError, match="to_page"):
+        sync_tbl.search().paginate(1).to_pandas()
+    async_db = await lancedb.connect_async(tmp_path / "blob_add")
+    async_tbl = await async_db.open_table("t")
+    with pytest.raises(ValueError, match="to_page"):
+        await async_tbl.query().paginate(1).to_pandas()
+
+    # 3. Continuation `output_schema()` matches `to_page().schema` after dropping
+    # a column in a newer version.
+    evo_db = await lancedb.connect_async(tmp_path / "schema_evo")
+    evo_tbl = await evo_db.create_table(
+        "items",
+        data=pa.table({"id": [1, 2, 3], "oldcol": ["x", "y", "z"]}),
+    )
+    first = await evo_tbl.query().paginate(1).to_page()
+    assert first.schema.names == ["id", "oldcol"]
+    await evo_tbl.drop_columns(["oldcol"])
+    continuation = evo_tbl.query().paginate(1, page_token=first.next_page_token)
+    assert (await continuation.output_schema()).names == ["id", "oldcol"]
+    second = await continuation.to_page()
+    assert second.schema.names == ["id", "oldcol"]

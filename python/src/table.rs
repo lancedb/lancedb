@@ -1602,6 +1602,21 @@ impl Table {
         Python::attach(|py| schema.to_pyarrow(py).map(|obj| obj.unbind()))
     }
 
+    pub fn _paginated_snapshot_schema(
+        self_: PyRef<'_, Self>,
+        page_token: String,
+    ) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let schema = inner
+                .base_table()
+                .paginated_snapshot_schema(&page_token)
+                .await
+                .infer_error()?;
+            Python::attach(|py| schema.to_pyarrow(py).map(|obj| obj.unbind()))
+        })
+    }
+
     fn __datafusion_table_provider__<'py>(
         &self,
         py: Python<'py>,
