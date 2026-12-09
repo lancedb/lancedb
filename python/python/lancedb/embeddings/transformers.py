@@ -3,7 +3,7 @@
 
 
 from functools import cached_property
-from typing import List, Any, Optional, Tuple
+from typing import List, Any, Optional, Tuple, Union
 
 import numpy as np
 
@@ -77,10 +77,16 @@ class TransformersEmbeddingFunction(EmbeddingFunction):
     def compute_query_embeddings(self, query: str, *args, **kwargs) -> List[np.array]:
         return self.compute_source_embeddings(query)
 
-    def compute_source_embeddings(self, texts: TEXT, *args, **kwargs) -> List[np.array]:
+    def compute_source_embeddings(
+        self, texts: TEXT, *args, **kwargs
+    ) -> List[Union[np.array, None]]:
         texts = self.sanitize_input(texts)
         embedding = []
         for text in texts:
+            # A null row has no embedding (the tokenizer rejects None).
+            if text is None:
+                embedding.append(None)
+                continue
             encoding = self._tokenizer(
                 text, return_tensors="pt", padding=True, truncation=True
             ).to(self.device)
