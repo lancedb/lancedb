@@ -4252,17 +4252,20 @@ impl NativeTable {
         }
 
         match url::Url::parse(uri) {
-            Ok(url) if url.scheme() == "file" => url
-                .to_file_path()
-                .ok()
-                .and_then(|path| {
-                    path.to_str()
-                        .and_then(|s| lance_io::object_store::uri_to_url(s).ok())
-                        .and_then(|u| u.to_file_path().ok())
-                        .or(Some(path))
-                })
-                .and_then(|path| normalize_local_path(&path))
-                .unwrap_or_else(|| uri.to_string()),
+            Ok(url)
+                if url.scheme() == "file" && url.query().is_none() && url.fragment().is_none() =>
+            {
+                url.to_file_path()
+                    .ok()
+                    .and_then(|path| {
+                        path.to_str()
+                            .and_then(|s| lance_io::object_store::uri_to_url(s).ok())
+                            .and_then(|u| u.to_file_path().ok())
+                            .or(Some(path))
+                    })
+                    .and_then(|path| normalize_local_path(&path))
+                    .unwrap_or_else(|| uri.to_string())
+            }
             Ok(url) if url.scheme().len() == 1 && cfg!(windows) => {
                 lance_io::object_store::uri_to_url(uri)
                     .ok()
@@ -4354,7 +4357,9 @@ impl NativeTable {
         let table_uri = Self::canonicalize_namespace_table_uri(&raw_location);
 
         let mut builder = DatasetBuilder::from_uri(&table_uri);
-        if response.managed_versioning == Some(true) && params.commit_handler.is_none() {
+        let managed_store_active =
+            response.managed_versioning == Some(true) && params.commit_handler.is_none();
+        if managed_store_active {
             #[allow(deprecated)]
             let table_root = match params
                 .store_options
@@ -4451,6 +4456,14 @@ impl NativeTable {
                 },
                 e => e.into(),
             })?;
+
+        if managed_store_active && let Some(resolved_branch) = dataset.manifest().branch.as_deref()
+        {
+            return Err(lance::Error::internal(format!(
+                "open of branch 'main' resolved a manifest belonging to branch '{resolved_branch}'"
+            ))
+            .into());
+        }
 
         let uri = dataset.uri().to_string();
         let dataset = DatasetConsistencyWrapper::new_latest(dataset, read_consistency_interval);
@@ -4750,8 +4763,11 @@ impl NativeTable {
         };
         let uri = Self::canonicalize_namespace_table_uri(uri);
         if write_store_wrapper.is_none() {
+            let staging_uri = url::Url::from_file_path(&uri)
+                .map(|u| u.to_string())
+                .unwrap_or_else(|_| uri.clone());
             crate::database::listing_staging::maybe_attach_atomic_initial_version_commit_handler(
-                &uri,
+                &staging_uri,
                 &mut params,
             )
             .await?;

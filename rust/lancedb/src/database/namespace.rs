@@ -2262,6 +2262,17 @@ mod tests {
             })
         }
 
+        async fn declare_table(
+            &self,
+            _request: DeclareTableRequest,
+        ) -> lance_core::Result<lance_namespace::models::DeclareTableResponse> {
+            Ok(lance_namespace::models::DeclareTableResponse {
+                location: Some(self.location.clone()),
+                managed_versioning: self.managed_version.is_some().then_some(true),
+                ..Default::default()
+            })
+        }
+
         async fn list_table_versions(
             &self,
             _request: lance_namespace::models::ListTableVersionsRequest,
@@ -2410,5 +2421,216 @@ mod tests {
             .await
             .expect("managed table with custom session scheme must open via session registry");
         assert_eq!(opened.count_rows(None).await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_namespace_open_managed_table_rejects_mismatched_branch() {
+        let tmp_dir = tempdir().unwrap();
+        let db = crate::connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch1 =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![1]))])
+                .unwrap();
+        let table = db.create_table("items", batch1).execute().await.unwrap();
+        table.create_branch("exp", 1u64).await.unwrap();
+        let exp_table = table.checkout_branch("exp", None).await.unwrap();
+        let batch2 =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![2]))]).unwrap();
+        exp_table.add(batch2).execute().await.unwrap();
+
+        let exp_dataset = exp_table.as_native().unwrap().dataset.get().await.unwrap();
+        assert_eq!(exp_dataset.manifest().branch.as_deref(), Some("exp"));
+        let exp_version = exp_dataset.version().version;
+        let exp_manifest_path = exp_dataset.manifest_location().path.to_string();
+
+        let ns = Arc::new(StaticLocationNamespace {
+            location: tmp_dir
+                .path()
+                .join("items.lance")
+                .join("tree")
+                .join("exp")
+                .to_str()
+                .unwrap()
+                .to_string(),
+            managed_version: Some(lance_namespace::models::TableVersion::new(
+                exp_version as i64,
+                exp_manifest_path,
+            )),
+        });
+        let ns_db = LanceNamespaceDatabase::from_namespace_client(
+            ns,
+            "static-managed-branch-mismatch".into(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            None,
+            HashSet::new(),
+        );
+        let Err(err) = ns_db
+            .open_table(OpenTableRequest {
+                name: "items".into(),
+                namespace_path: vec![],
+                index_cache_size: None,
+                lance_read_params: None,
+                location: None,
+                namespace_client: None,
+                managed_versioning: None,
+            })
+            .await
+        else {
+            panic!("managed table default open must reject manifest belonging to another branch")
+        };
+        assert!(
+            err.to_string()
+                .contains("open of branch 'main' resolved a manifest belonging to branch 'exp'"),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_namespace_create_percent_encoded_query_path_enforces_atomic_initial_version() {
+        use crate::database::listing_staging::test_hooks;
+        use tokio::sync::Notify;
+
+        let tmp_dir = tempdir().unwrap();
+        let parent_dir = tmp_dir.path().join("data?set");
+        std::fs::create_dir_all(&parent_dir).unwrap();
+
+        // Pause a V2-named namespace create inside `AtomicInitialVersionCommitHandler`
+        // on a `%3F` file URL while a concurrent V1-named Lance writer commits
+        // `1.manifest`. If the atomic initial-version handler were skipped, the
+        // pause hook would never fire and V2 would publish a duplicate logical v1.
+        let conflict_dir = parent_dir.join("conflict.lance");
+        let conflict_file_url = url::Url::from_file_path(&conflict_dir).unwrap().to_string();
+        assert!(
+            conflict_file_url.contains("data%3Fset"),
+            "expected percent-encoded %3F in file URL: {conflict_file_url}"
+        );
+
+        let ns = Arc::new(StaticLocationNamespace {
+            location: conflict_file_url.clone(),
+            managed_version: None,
+        });
+        let ns_db = Arc::new(LanceNamespaceDatabase::from_namespace_client(
+            ns,
+            "static-percent-query".into(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            None,
+            HashSet::new(),
+        ));
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![10, 20]))],
+        )
+        .unwrap();
+        let v2_params = lance::dataset::WriteParams {
+            enable_v2_manifest_paths: true,
+            ..Default::default()
+        };
+
+        let v2_entered = Arc::new(Notify::new());
+        let v2_release = Arc::new(Notify::new());
+        let _hook = test_hooks::arm_before_atomic_v1_commit(
+            &conflict_dir,
+            test_hooks::StagePauseHook {
+                entered: v2_entered.clone(),
+                release: v2_release.clone(),
+            },
+        );
+
+        let ns_db_v2 = ns_db.clone();
+        let batch_v2 = batch.clone();
+        let v2_params_task = v2_params.clone();
+        let v2_task = tokio::spawn(async move {
+            ns_db_v2
+                .create_table(crate::database::CreateTableRequest {
+                    name: "conflict".into(),
+                    namespace_path: vec![],
+                    data: Box::new(batch_v2),
+                    mode: crate::database::CreateTableMode::Create,
+                    write_options: crate::table::WriteOptions {
+                        lance_write_params: Some(v2_params_task),
+                    },
+                    location: None,
+                    namespace_client: None,
+                })
+                .await
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), v2_entered.notified())
+            .await
+            .expect("AtomicInitialVersionCommitHandler must be installed on %3F file URL");
+
+        // Concurrent V1-named Lance writer commits `1.manifest`.
+        let v1_params = lance::dataset::WriteParams {
+            enable_v2_manifest_paths: false,
+            ..Default::default()
+        };
+        let v1_reader =
+            arrow_array::RecordBatchIterator::new(vec![Ok(batch.clone())], schema.clone());
+        lance::Dataset::write(v1_reader, &conflict_file_url, Some(v1_params))
+            .await
+            .expect("concurrent V1 writer should succeed");
+
+        v2_release.notify_one();
+        let Err(err) = v2_task.await.unwrap() else {
+            panic!("V2 create over concurrent V1 1.manifest must fail atomically on %3F path")
+        };
+        assert!(
+            matches!(err, crate::Error::TableAlreadyExists { .. }),
+            "expected TableAlreadyExists from atomic initial-version guard, got {err:?}"
+        );
+        let versions_dir = conflict_dir.join("_versions");
+        let manifest_files: Vec<String> = std::fs::read_dir(&versions_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".manifest"))
+            .collect();
+        assert_eq!(
+            manifest_files,
+            vec!["1.manifest".to_string()],
+            "atomic initial-version guard must prevent publishing a duplicate V2 manifest"
+        );
+
+        // Fresh create on a `%3F` file URL must still succeed and read back cleanly.
+        let fresh_dir = parent_dir.join("fresh.lance");
+        let fresh_file_url = url::Url::from_file_path(&fresh_dir).unwrap().to_string();
+        assert!(fresh_file_url.contains("data%3Fset"));
+        let fresh_ns = Arc::new(StaticLocationNamespace {
+            location: fresh_file_url,
+            managed_version: None,
+        });
+        let fresh_db = LanceNamespaceDatabase::from_namespace_client(
+            fresh_ns,
+            "static-percent-query-fresh".into(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            None,
+            HashSet::new(),
+        );
+        let created = fresh_db
+            .create_table(crate::database::CreateTableRequest {
+                name: "fresh".into(),
+                namespace_path: vec![],
+                data: Box::new(batch),
+                mode: crate::database::CreateTableMode::Create,
+                write_options: crate::table::WriteOptions {
+                    lance_write_params: Some(v2_params),
+                },
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .expect("fresh create on %3F path must succeed");
+        assert_eq!(created.count_rows(None).await.unwrap(), 2);
     }
 }
