@@ -970,6 +970,13 @@ export abstract class Table {
   /**
    * List registered bases with their IDs in the current Embedded checkout.
    * Ordering is unspecified.
+   *
+   * @example
+   * ```typescript
+   * for (const base of await table.listBases()) {
+   *   console.log(base.id, base.path);
+   * }
+   * ```
    */
   async listBases(): Promise<BasePath[]> {
     throw new Error("Listing table bases is not supported on this table type");
