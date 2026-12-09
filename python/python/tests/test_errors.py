@@ -160,6 +160,24 @@ def test_http_error_without_known_structured_fields_stays_generic(
     assert err.resource_kind == resource_kind
 
 
+@pytest.mark.parametrize("status_code", [None, 400, 500, 503])
+def test_http_error_table_not_found_requires_404(status_code):
+    err = HttpError(
+        "temporarily unavailable",
+        "req-server",
+        status_code,
+        "not_found",
+        "table",
+        "my_table",
+        [],
+    )
+
+    assert type(err) is HttpError
+    assert not isinstance(err, TableNotFoundError)
+    assert err.status_code == status_code
+    assert err.resource_kind == "table"
+
+
 @pytest.mark.parametrize(
     "exception_type,error_code,resource_kind",
     [
