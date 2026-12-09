@@ -154,6 +154,11 @@ pub(crate) trait JobHandle: Send + Sync {
     ) -> Result<TerminalResult> {
         self.wait().await
     }
+    /// Give the handle an observer for the last known lifecycle state without
+    /// requesting intermediate progress for the caller.
+    async fn wait_with_observer(&self, observer: JobProgressCallback) -> Result<TerminalResult> {
+        self.wait_with_progress(Some(observer)).await
+    }
     async fn cancel(&self) -> Result<()>;
     async fn retry(&self) -> Result<Box<dyn JobHandle>> {
         job_detail_not_supported("retrying a job")
@@ -1017,6 +1022,7 @@ where
             JobInner::Handle { handle, decode } => {
                 let observed_state = Arc::new(Mutex::new(None));
                 let observed = observed_state.clone();
+                let reports_progress = progress.is_some();
                 let observer: JobProgressCallback =
                     Arc::new(Mutex::new(move |description: &JobDescription| {
                         *observed.lock().unwrap() = Some(
@@ -1031,7 +1037,11 @@ where
                             callback(description);
                         }
                     }));
-                let settled = handle.wait_with_progress(Some(observer)).await;
+                let settled = if reports_progress {
+                    handle.wait_with_progress(Some(observer)).await
+                } else {
+                    handle.wait_with_observer(observer).await
+                };
                 // Waiting already established a terminal state; record it so
                 // the detail accessors do not need another round trip for it.
                 if let Some(state) = terminal_state(&settled) {

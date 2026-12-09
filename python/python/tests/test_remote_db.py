@@ -2534,8 +2534,8 @@ async def test_remote_refresh_async_returns_typed_terminal_result(
             request.send_header("Content-Type", "application/json")
             request.end_headers()
             request.wfile.write(b'{"job_id": "refresh-1"}')
-        elif request.path == "/v1/jobs/describe":
-            assert json.loads(body)["job_id"] == "refresh-1"
+        elif request.path == "/v1/jobs/wait":
+            assert json.loads(body) == {"job_id": "refresh-1", "timeout_seconds": 20}
             request.send_response(200)
             request.send_header("Content-Type", "application/json")
             request.end_headers()

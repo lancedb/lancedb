@@ -1479,7 +1479,7 @@ describe("remote connection", () => {
               );
           } else if (path === "/v1/table/docs/backfill_column") {
             res.writeHead(202).end('{"job_id":"refresh-1"}');
-          } else if (path === "/v1/jobs/describe") {
+          } else if (path === "/v1/jobs/wait") {
             res.writeHead(200).end(`{
               "job_id":"refresh-1", "job_type":"function_refresh", "job_state":"DONE",
               "result":{"rows_assigned":19, "rows_failed":1, "rows_remaining":0,
@@ -1584,7 +1584,7 @@ describe("remote connection", () => {
         "function_version":"2", "recompute":"failed", "max_failed_fraction":1
       }`),
       ],
-      ["/v1/jobs/describe", { ["job_id"]: "refresh-1" }],
+      ["/v1/jobs/wait", { ["job_id"]: "refresh-1", ["timeout_seconds"]: 20 }],
       probe,
       [
         "/v1/table/docs/backfill_column",
@@ -1629,7 +1629,7 @@ describe("remote connection", () => {
         { column: "embedding", version: 8, limit: 1 },
       ],
       ["/v1/table/docs/backfill_column", { column: "embedding" }],
-      ["/v1/jobs/describe", { ["job_id"]: "refresh-1" }],
+      ["/v1/jobs/wait", { ["job_id"]: "refresh-1", ["timeout_seconds"]: 20 }],
     ]);
   });
 
