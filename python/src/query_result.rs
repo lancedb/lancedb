@@ -19,6 +19,7 @@ pub fn execute_with_metadata<Q: ExecutableQuery + Send + 'static>(
     query: Q,
     track: bool,
     cap: Option<NonZeroU64>,
+    scan_memory: crate::query::ScanMemoryOptions,
 ) -> PyResult<Bound<'_, PyAny>> {
     let mode = match (track, cap) {
         (_, Some(cap)) => TrackTotalHits::UpTo(cap),
@@ -28,7 +29,10 @@ pub fn execute_with_metadata<Q: ExecutableQuery + Send + 'static>(
     let request = MetadataRequest::new().track_total_hits(mode);
     future_into_py(py, async move {
         let result = query
-            .execute_with_metadata(crate::query::query_execution_options(None, None), request)
+            .execute_with_metadata(
+                crate::query::query_execution_options(None, None, scan_memory),
+                request,
+            )
             .await
             .infer_error()?;
         Ok(NativeQueryResult(Arc::new(QueryResultReader::new(result))))
