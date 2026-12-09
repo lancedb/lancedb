@@ -4,12 +4,15 @@
 
 import functools
 import math
+import os
 import random
 import socket
+import ssl
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import weakref
 import logging
@@ -361,9 +364,9 @@ def _get_http_status(error: Exception):
 def _is_non_retryable_error(error: Exception) -> bool:
     """Check if an error should not be retried.
 
-    An error is non-retryable if it is an authentication error or if it carries an
-    HTTP client-error status (4xx) other than 408, 409 and 429. Errors without a
-    recognisable status are treated as retryable.
+    Authentication errors, missing dependencies, invalid embedding configuration,
+    image download policy failures, and HTTP client errors other than 408, 409 and
+    429 are generally permanent. Unknown errors are treated as retryable.
 
     Args:
         error: The exception to check
@@ -381,9 +384,9 @@ def _is_non_retryable_error(error: Exception) -> bool:
     if error_type == "AuthenticationError":
         return True
 
-    # A missing API key or a missing optional dependency fails the same way on
-    # every attempt
-    if isinstance(error, (MissingApiKeyError, ImportError)):
+    # Missing credentials/dependencies and image download policy failures will
+    # fail the same way on every attempt.
+    if isinstance(error, (MissingApiKeyError, ImportError, _ImageDownloadError)):
         return True
 
     status = _get_http_status(error)
@@ -402,68 +405,115 @@ def _is_non_retryable_error(error: Exception) -> bool:
     return True
 
 
-DEFAULT_MAX_IMAGE_BYTES = 50 * 1024 * 1024  # 50 MB default safety ceiling
-DEFAULT_URL_TIMEOUT_SECONDS = 15
+_DEFAULT_IMAGE_DOWNLOAD_TIMEOUT = 10.0
+_DEFAULT_IMAGE_DOWNLOAD_MAX_BYTES = 50 * 1024 * 1024
+
+
+class _ImageDownloadError(ValueError):
+    """A permanent failure to fetch an image under the configured policy."""
+
+
+def _validate_image_url(url: str):
+    if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+        raise _ImageDownloadError("Image downloads only support http and https URLs")
+
+
+class _HTTPOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def http_error_302(self, req, fp, code, msg, headers):
+        # urllib normally drains redirect bodies before following them. Close
+        # the response before processing the location so its read returns no data.
+        fp.close()
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_image_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def url_retrieve(
     url: str,
-    timeout: float = DEFAULT_URL_TIMEOUT_SECONDS,
-    max_bytes: int = DEFAULT_MAX_IMAGE_BYTES,
+    *,
+    timeout: float = _DEFAULT_IMAGE_DOWNLOAD_TIMEOUT,
+    max_bytes: int = _DEFAULT_IMAGE_DOWNLOAD_MAX_BYTES,
 ) -> bytes:
-    """Download an image URL safely with explicit timeout, size bounds, and scheme checks.
+    """
+    Download an HTTP(S) image with bounded reads, including after redirects.
+
+    HTTPS verification honors ``REQUESTS_CA_BUNDLE``, falling back to
+    ``CURL_CA_BUNDLE``, for a CA file or directory. Without either variable,
+    Python's default certificate trust settings apply. Redirect cookies follow
+    the cookie jar's domain, path, and secure rules and are discarded after
+    each download.
 
     Parameters
     ----------
     url: str
-        URL to download from (http or https only)
-    timeout: float, optional
-        Socket timeout in seconds (default: 15s)
-    max_bytes: int, optional
-        Maximum allowed byte size to prevent memory bloat (default: 50 MB)
+        URL to download from
+    timeout: float, default 10
+        Positive, finite connect and read inactivity timeout in seconds.
+    max_bytes: int, default 52428800
+        Maximum response size in bytes (50 MiB). The response is read in chunks
+        and rejected with ValueError if it exceeds this limit, even when its
+        Content-Length header is missing or incorrect.
 
     Returns
     -------
     bytes
-        Downloaded image binary payload
+        The downloaded response body.
     """
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme.lower() not in ("http", "https"):
-        raise ValueError(
-            f"Unsupported URL scheme '{parsed.scheme}'. Only 'http' and 'https' are permitted."
-        )
+    _validate_image_url(url)
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise _ImageDownloadError("Image download timeout must be positive and finite")
+    if not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise _ImageDownloadError("Image download max_bytes must be a positive integer")
 
+    # Match ColPali's requests.get transport settings without requiring Requests
+    # for the other image providers. Each call gets its own redirect cookie jar.
+    handlers: List[urllib.request.BaseHandler] = [
+        _HTTPOnlyRedirectHandler(),
+        urllib.request.HTTPCookieProcessor(),
+    ]
+    ca_bundle = os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE")
+    if ca_bundle:
+        ca_directory = os.path.isdir(ca_bundle)
+        context = ssl.create_default_context(
+            cafile=None if ca_directory else ca_bundle,
+            capath=ca_bundle if ca_directory else None,
+        )
+        handlers.append(urllib.request.HTTPSHandler(context=context))
+    opener = urllib.request.build_opener(*handlers)
     try:
-        req = urllib.request.Request(
-            url, headers={"User-Agent": "LanceDB-ImageEmbedding/1.0"}
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as conn:
-            # Check Content-Length header if present
-            content_length = conn.headers.get("Content-Length")
-            if content_length and content_length.isdigit():
-                if int(content_length) > max_bytes:
-                    raise ValueError(
-                        f"Image from {url} exceeds maximum allowed size ({content_length} > {max_bytes} bytes)."
-                    )
-
-            # Stream read in chunks to prevent unbounded memory allocation
-            chunks = []
-            downloaded = 0
-            chunk_size = 64 * 1024  # 64 KB chunks
+        with opener.open(url, timeout=timeout) as conn:
+            try:
+                content_length = int(conn.headers.get("Content-Length", ""))
+            except ValueError:
+                content_length = None
+            if content_length is not None and content_length > max_bytes:
+                raise _ImageDownloadError(
+                    f"Image download exceeds maximum size of {max_bytes} bytes"
+                )
+            data = bytearray()
             while True:
-                chunk = conn.read(chunk_size)
+                chunk = conn.read(min(64 * 1024, max_bytes + 1 - len(data)))
                 if not chunk:
-                    break
-                downloaded += len(chunk)
-                if downloaded > max_bytes:
-                    raise ValueError(
-                        f"Image stream from {url} exceeded maximum allowed size of {max_bytes} bytes."
+                    return bytes(data)
+                data.extend(chunk)
+                if len(data) > max_bytes:
+                    raise _ImageDownloadError(
+                        f"Image download exceeds maximum size of {max_bytes} bytes"
                     )
-                chunks.append(chunk)
-
-            return b"".join(chunks)
-    except (socket.gaierror, socket.timeout, urllib.error.URLError, TimeoutError) as err:
-        raise ConnectionError(f"could not download {url} due to {err}")
+    except urllib.error.HTTPError as err:
+        err.close()
+        if 300 <= err.code < 400:
+            raise _ImageDownloadError(
+                "Could not follow image download redirect"
+            ) from err
+        # Preserve the HTTP status for the embedding retry policy.
+        raise
+    except (socket.gaierror, urllib.error.URLError, TimeoutError) as err:
+        raise ConnectionError("Could not download image") from err
 
 
 class MissingApiKeyError(ValueError):
