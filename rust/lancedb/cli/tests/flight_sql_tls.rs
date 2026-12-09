@@ -56,6 +56,8 @@ type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'stati
 struct StubFlightService {
     queries: Option<Arc<Mutex<Vec<String>>>>,
     result_frames: Option<Vec<Result<FlightData, Status>>>,
+    /// How long `do_get` waits before answering, to stand in for a slow query.
+    query_delay: Option<std::time::Duration>,
 }
 
 /// The SDK wraps a Flight SQL command in a ticket's field 2.
@@ -98,6 +100,9 @@ impl FlightService for StubFlightService {
         &self,
         request: Request<Ticket>,
     ) -> Result<Response<Self::DoGetStream>, Status> {
+        if let Some(delay) = self.query_delay {
+            tokio::time::sleep(delay).await;
+        }
         if let Some(queries) = &self.queries {
             if request
                 .metadata()
@@ -293,13 +298,25 @@ async fn run_sql_cli_with_options(
     http_available: bool,
     result_frames: Option<Vec<Result<FlightData, Status>>>,
 ) -> (std::process::Output, Vec<String>) {
+    let service = StubFlightService {
+        result_frames,
+        ..Default::default()
+    };
+    run_sql_cli_with_service(args, script, http_available, service).await
+}
+
+/// Like `run_sql_cli_with_options`, with a stub service the caller configured.
+/// The stub records each query it receives.
+async fn run_sql_cli_with_service(
+    args: &[&str],
+    script: Option<&str>,
+    http_available: bool,
+    mut service: StubFlightService,
+) -> (std::process::Output, Vec<String>) {
     let queries = Arc::new(Mutex::new(Vec::new()));
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let sql_endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let service = StubFlightService {
-        queries: Some(queries.clone()),
-        result_frames,
-    };
+    service.queries = Some(queries.clone());
     let sql_server = tokio::spawn(async move {
         Server::builder()
             .add_service(FlightServiceServer::new(service))
@@ -370,6 +387,7 @@ async fn run_sql_cli_with_options(
         .env_remove("LANCEDB_CLIENT_CERT")
         .env_remove("LANCEDB_CLIENT_KEY")
         .env_remove("AZURE_STORAGE_ACCOUNT_NAME")
+        .kill_on_drop(true)
         .output()
         .await
         .unwrap();
@@ -821,4 +839,172 @@ async fn a_client_certificate_without_its_key_is_rejected_at_resolve() {
         err.to_string().contains("--client-key"),
         "error should name the missing flag, got: {err}"
     );
+}
+
+/// A listener that accepts connections and never sends a byte back.
+async fn silent_listener() -> String {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            held.push(socket);
+        }
+    });
+    format!("127.0.0.1:{}", address.port())
+}
+
+/// Run the CLI, failing the test instead of hanging if it does not exit.
+async fn run_bounded(args: &[&str]) -> (std::process::Output, std::time::Duration) {
+    let started = std::time::Instant::now();
+    let (output, _) =
+        tokio::time::timeout(std::time::Duration::from_secs(30), run_sql_cli(args, None))
+            .await
+            .unwrap_or_else(|_| panic!("lancedb {args:?} was still running after 30s"));
+    (output, started.elapsed())
+}
+
+/// A silent endpoint fails the command that needs it, naming the endpoint and
+/// the setting that waits longer.
+#[tokio::test]
+async fn a_silent_server_fails_within_the_connect_timeout() {
+    for (url_flag, command, protocol) in [
+        ("--sql-server-url", "SELECT 42", "sql"),
+        ("--http-server-url", "\\dt", "http"),
+    ] {
+        let silent = silent_listener().await;
+        let args = [
+            "sql",
+            url_flag,
+            &silent,
+            "--connect-timeout",
+            "1",
+            "-c",
+            command,
+        ];
+        let (output, elapsed) = run_bounded(&args).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{protocol}: {stderr}");
+        assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+        assert!(
+            stderr.contains(&format!("http://{silent} ({protocol})")),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("connection check timed out after 1s"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("--connect-timeout"), "{stderr}");
+    }
+}
+
+/// SQL never waits on REST, so a silent REST server does not affect queries.
+#[tokio::test]
+async fn a_silent_rest_server_does_not_affect_sql_queries() {
+    let silent = silent_listener().await;
+    let args = [
+        "sql",
+        "--http-server-url",
+        &silent,
+        "--connect-timeout",
+        "1",
+        "-c",
+        "SELECT 42",
+        "--format",
+        "json",
+    ];
+    let (output, _) = run_bounded(&args).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows, serde_json::json!([{"answer": ANSWER}]));
+}
+
+/// The connect timeout bounds only the server's first reply, not how long a
+/// query runs.
+#[tokio::test]
+async fn a_query_slower_than_the_connect_timeout_still_succeeds() {
+    let service = StubFlightService {
+        query_delay: Some(std::time::Duration::from_secs(3)),
+        ..Default::default()
+    };
+    let (output, queries) = run_sql_cli_with_service(
+        &[
+            "sql",
+            "--connect-timeout",
+            "1",
+            "-c",
+            "SELECT 42",
+            "--format",
+            "json",
+        ],
+        None,
+        true,
+        service,
+    )
+    .await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(queries, ["SELECT 42"]);
+    let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows, serde_json::json!([{"answer": ANSWER}]));
+}
+
+/// Each REST request answers inside the connect timeout, but `\dt+` makes
+/// many of them, so the command as a whole takes longer than the timeout.
+#[tokio::test]
+async fn a_metadata_command_slower_than_the_connect_timeout_still_succeeds() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let rest = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = requests.clone();
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        let counted = counted.clone();
+        async move {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            if uri.path().ends_with("/table/list") {
+                axum::Json(serde_json::json!({"tables": ["alpha", "beta", "gamma"]}))
+            } else {
+                axum::Json(serde_json::json!({}))
+            }
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let started = std::time::Instant::now();
+    let (output, _) = run_sql_cli(
+        &[
+            "sql",
+            "--http-server-url",
+            &rest,
+            "--connect-timeout",
+            "1",
+            "-c",
+            "\\dt+",
+        ],
+        None,
+    )
+    .await;
+    let elapsed = started.elapsed();
+    server.abort();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("--connect-timeout"), "{stderr}");
+    for table in ["alpha", "beta", "gamma"] {
+        assert!(stdout.contains(table), "{stdout}");
+    }
+    assert!(
+        elapsed > std::time::Duration::from_secs(2),
+        "the command must outlast the timeout to prove it was not cut short: {elapsed:?}"
+    );
+    assert!(requests.load(std::sync::atomic::Ordering::SeqCst) > 5);
 }

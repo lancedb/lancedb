@@ -21,6 +21,10 @@ pub const DEFAULT_SQL_PORT: u16 = 10025;
 /// Port assumed for a REST address that carries neither scheme nor port.
 pub const DEFAULT_HTTP_PORT: u16 = 10024;
 
+/// Seconds to wait for a server to answer when connecting, unless
+/// `--connect-timeout` or the profile's `connect_timeout` says otherwise.
+pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
+
 const DEFAULT_API_KEY: &str = "sk_localtest";
 const API_KEY_ENV: &str = "LANCEDB_API_KEY";
 const OIDC_ACCESS_TOKEN_ENV: &str = "LANCEDB_OIDC_ACCESS_TOKEN";
@@ -252,6 +256,9 @@ pub struct ResolvedConnection {
     pub azure_storage_account_name: Option<String>,
     pub tls: TlsOptions,
     pub profile_name: String,
+    /// How long a server may take to send its first reply when connecting.
+    /// It does not limit how long a query or metadata request runs.
+    pub connect_timeout: std::time::Duration,
     /// Where `sql_server_url` came from, for error messages.
     pub sql_server_url_source: UrlSource,
     /// Where `http_server_url` came from, for error messages.
@@ -387,6 +394,13 @@ pub struct ConnectionArgs {
     /// Path to the PKCS#8 PEM private key for --client-cert - overrides profile
     #[arg(long, value_name = "PATH", env = "LANCEDB_CLIENT_KEY")]
     pub client_key: Option<String>,
+
+    /// Seconds to wait for each server to answer when connecting [default: 10] - overrides profile
+    ///
+    /// Applies to the first reply from the Flight SQL server and from the REST
+    /// server. It does not limit how long a query or metadata command runs.
+    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
+    pub connect_timeout: Option<u64>,
 }
 
 /// The database a connection uses when none is configured: the system username.
@@ -532,6 +546,10 @@ impl ConnectionArgs {
             client_key,
         };
 
+        if profile.connect_timeout == Some(0) {
+            bail!("connect_timeout in profile '{profile_name}' must be at least 1 second");
+        }
+
         Ok(ResolvedConnection {
             sql_server_url,
             http_server_url,
@@ -540,6 +558,11 @@ impl ConnectionArgs {
             azure_storage_account_name,
             tls,
             profile_name,
+            connect_timeout: std::time::Duration::from_secs(
+                self.connect_timeout
+                    .or(profile.connect_timeout)
+                    .unwrap_or(DEFAULT_CONNECT_TIMEOUT_SECS),
+            ),
             sql_server_url_source,
             http_server_url_source,
             replaced_profile_http_url,
@@ -651,6 +674,9 @@ pub struct Profile {
     /// Path to the PKCS#8 PEM private key for `client_cert`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_key: Option<String>,
+    /// Seconds to wait for each server to answer when connecting
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connect_timeout: Option<u64>,
 }
 
 impl Profile {
@@ -678,6 +704,7 @@ impl Profile {
             ca_cert: None,
             client_cert: None,
             client_key: None,
+            connect_timeout: None,
         }
     }
 }

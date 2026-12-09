@@ -177,6 +177,11 @@ lancedb --profile production
 Use `grpcs://` or `https://` for a TLS-protected SQL connection. A bare
 `host:port` or a `grpc://` address selects a plaintext connection.
 
+The CLI waits up to 10 seconds for each endpoint to answer a connection check.
+Pass `--connect-timeout SECONDS`, or set `connect_timeout` on the profile, to
+wait longer. The HTTP endpoint is checked before each metadata command. The
+timeout does not limit how long a query or metadata command runs.
+
 ### Set the default profile
 
 <CodeGroup>
