@@ -2009,6 +2009,8 @@ def _append_vector_columns(
                             else invalid_vector
                             for v in col_data
                         ]
+                    if _is_half_float_vector_type(vector_type):
+                        col_data = [_to_half_float(v) for v in col_data]
                     array = pa.array(col_data, type=vector_type)
                     if vectors is not None and missing_rows is not None:
                         # Select generated vectors only for null vector rows.
@@ -2026,6 +2028,25 @@ def _append_vector_columns(
             yield batch
 
     return pa.RecordBatchReader.from_batches(output_schema, gen())
+
+
+def _is_half_float_vector_type(data_type: pa.DataType) -> bool:
+    while _is_list_like(data_type):
+        data_type = data_type.value_type
+    return pa.types.is_float16(data_type)
+
+
+def _to_half_float(vector: Any) -> Any:
+    """Convert a generated vector, or the tokens of a multivector, to ``np.float16``.
+
+    Arrow does not build half-float arrays from ``np.float32``, which many embedding
+    functions return, and older releases do not accept Python floats either.
+    """
+    if vector is None or len(vector) == 0:
+        return vector
+    if isinstance(vector[0], (list, tuple, np.ndarray)):
+        return [_to_half_float(token) for token in vector]
+    return np.asarray(vector, dtype=np.float16)
 
 
 def _sanitize_multivector(vector, dim: int):
