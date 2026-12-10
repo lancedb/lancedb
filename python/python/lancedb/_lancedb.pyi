@@ -46,6 +46,8 @@ from .types import BaseTokenizerType
 __version__: str
 _experimental_functions_enabled: bool
 
+# Only in debug builds; see python/src/object_store.rs.
+def _test_object_store_provider_capsule(capsule_name: Optional[str] = None) -> Any: ...
 def _doc_url(campaign: str) -> str: ...
 def _append_doc_url(message: str, campaign: str) -> str: ...
 def _uses_sql_subquery_filter(sql: str) -> bool: ...
@@ -129,11 +131,127 @@ def expr_lit(
 ) -> PyExpr: ...
 def expr_func(name: str, args: List[PyExpr]) -> PyExpr: ...
 
+class ObjectStoreProvider:
+    """A Lance object store provider that can be registered under a URI scheme.
+
+    Build one with [from_capsule][lancedb.ObjectStoreProvider.from_capsule] from a
+    capsule produced by a separately compiled extension, then register it with
+    [register_provider][lancedb.ObjectStoreRegistry.register_provider].
+
+    ``BUILD_FINGERPRINT`` is this lancedb build's fingerprint,
+    ``"lance=<version>;object_store=<version>;rustc=<version>"``: the
+    ``lance-io`` version, the ``object_store`` version ``lance-io`` uses, and
+    ``rustc --version`` without the leading ``"rustc "``. A provider must meet
+    the lockstep contract in the module documentation of
+    ``python/src/object_store.rs`` in the LanceDB repository, of which the
+    fingerprint checks only these three versions.
+    """
+
+    BUILD_FINGERPRINT: str
+    """This lancedb build's fingerprint,
+    ``"lance=<version>;object_store=<version>;rustc=<version>"``, which a
+    provider's capsule name must carry. See the class documentation."""
+
+    @staticmethod
+    def from_capsule(capsule: Any) -> "ObjectStoreProvider":
+        """Adopt a provider carried in a ``PyCapsule`` from another extension.
+
+        The capsule must hold a ``Box<Arc<dyn ObjectStoreProvider>>`` and be
+        named ``"lancedb_object_store_provider:<fingerprint>"``, where
+        ``<fingerprint>`` is the provider's own build fingerprint in the format
+        of ``BUILD_FINGERPRINT``, computed when the provider is compiled. A
+        capsule whose fingerprint differs from ``BUILD_FINGERPRINT`` is refused
+        with a ``ValueError`` naming both sides, as is a capsule meant for
+        pylance. Passing this check is not enough: the provider must meet the
+        lockstep contract in the module documentation of
+        ``python/src/object_store.rs``.
+
+        Parameters
+        ----------
+        capsule : PyCapsule
+            The capsule holding the provider.
+
+        Returns
+        -------
+        ObjectStoreProvider
+        """
+        ...
+
+class ObjectStoreRegistry:
+    """A set of object store providers keyed by URI scheme.
+
+    A new registry holds Lance's built-in schemes. Pass it to
+    ``Session(store_registry=...)`` so connections that use the session
+    resolve URIs with the registered schemes through these providers.
+
+    Through such a connection you can connect, create, write, open and query
+    tables, and read them with [Permutation][lancedb.permutation.Permutation],
+    [permutation_builder][lancedb.permutation.permutation_builder] and
+    [StreamingDataset][lancedb.streaming.StreamingDataset]. Operations that go
+    through pylance do not see session providers, so for a scheme only a
+    session provider serves they fail: ``to_lance()``, lazy blob reads in
+    ``to_pandas()``, ``merge``, ``cleanup_old_versions``, ``compact_files``
+    and accelerated index builds. On such tables, ``StreamingDataset``
+    checkpoints fall back to timestamp generations and treat a
+    compaction-only version advance as a data change.
+
+    A session cannot be pickled, and worker processes and block-mode
+    ``StreamingDataset`` reopen the table, so pass them a picklable
+    ``connection_factory`` that creates the session and registers the
+    provider in each process.
+
+    Examples
+    --------
+    Register a provider from a separately compiled extension (here a
+    hypothetical ``my_provider`` module that returns its capsule) and open a
+    table through it:
+
+    ```python
+    import lancedb
+    import my_provider
+
+    registry = lancedb.ObjectStoreRegistry()
+    provider = lancedb.ObjectStoreProvider.from_capsule(my_provider.capsule())
+    registry.register_provider("myfs", provider)
+    session = lancedb.Session(store_registry=registry)
+
+    db = lancedb.connect("myfs://bucket/db", session=session)
+    table = db.open_table("my_table")
+    ```
+    """
+
+    def __init__(self) -> None:
+        """Create a registry holding Lance's built-in schemes."""
+        ...
+    def register_provider(self, scheme: str, provider: ObjectStoreProvider) -> None:
+        """Register ``provider`` for URIs with the given scheme.
+
+        Registering a scheme again replaces its provider, and registering a
+        built-in scheme (such as ``"s3"``) overrides the built-in provider.
+
+        Parameters
+        ----------
+        scheme : str
+            The URI scheme, without ``"://"``, for example ``"myfs"``.
+            Schemes are case-insensitive.
+        provider : ObjectStoreProvider
+            The provider that opens stores for this scheme.
+        """
+        ...
+    @property
+    def registered_schemes(self) -> List[str]:
+        """The schemes registered with ``register_provider``, sorted.
+
+        Built-in schemes are not listed unless they were overridden.
+        """
+        ...
+
 class Session:
     def __init__(
         self,
         index_cache_size_bytes: Optional[int] = None,
         metadata_cache_size_bytes: Optional[int] = None,
+        store_registry: Optional[ObjectStoreRegistry] = None,
     ): ...
     @staticmethod
     def default() -> "Session": ...
@@ -141,6 +259,15 @@ class Session:
     def size_bytes(self) -> int: ...
     @property
     def approx_num_items(self) -> int: ...
+    @property
+    def store_registry(self) -> ObjectStoreRegistry:
+        """The object store registry this session resolves table URIs with.
+
+        It is the registry passed as ``store_registry``, or the session's
+        default registry. See [ObjectStoreRegistry][lancedb.ObjectStoreRegistry]
+        for which operations use its providers.
+        """
+        ...
 
 class GpuClass:
     name: str

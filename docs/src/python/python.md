@@ -88,6 +88,10 @@ resumes a listing. Drain the iterator's cached results before saving its token.
 
 ::: lancedb.Session
 
+::: lancedb.ObjectStoreRegistry
+
+::: lancedb.ObjectStoreProvider
+
 ## Catalogs (Synchronous)
 
 Remote catalogs manage databases through a server's root namespace. Opened databases
