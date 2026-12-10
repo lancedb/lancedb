@@ -254,6 +254,18 @@ UserIdAlias = TypeAliasType("UserIdAlias", int)
 MaybeLabel = TypeAliasType("MaybeLabel", Optional[str])
 Scores = TypeAliasType("Scores", List[float])
 NewTypeAlias = TypeAliasType("NewTypeAlias", UserId)
+VectorAlias = TypeAliasType("VectorAlias", Vector(2))
+StrictVectorAlias = TypeAliasType("StrictVectorAlias", Vector(2, nullable=False))
+MultiVectorAlias = TypeAliasType("MultiVectorAlias", MultiVector(2))
+MaybeLiteral = TypeAliasType("MaybeLiteral", Literal["a", None])
+
+
+class FrozenPoint(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(frozen=True)
+    x: int
+
+
+PointAlias = TypeAliasType("PointAlias", FrozenPoint)
 
 
 def test_type_aliases_map_to_their_value():
@@ -281,13 +293,54 @@ def test_type_aliases_map_to_their_value():
     )
 
 
+def test_vector_aliases_keep_their_nullability():
+    class Direct(pydantic.BaseModel):
+        vector: Vector(2)
+        strict: Vector(2, nullable=False)
+        multi: MultiVector(2)
+
+    class Aliased(pydantic.BaseModel):
+        vector: VectorAlias
+        strict: StrictVectorAlias
+        multi: MultiVectorAlias
+
+    schema = pydantic_to_schema(Aliased)
+
+    assert schema == pydantic_to_schema(Direct)
+    assert [field.nullable for field in schema] == [True, False, True]
+
+
+def test_vector_alias_accepts_null_vectors(mem_db):
+    class TestModel(LanceModel):
+        id: int
+        vector: VectorAlias
+
+    table = mem_db.create_table("test_vector_alias", schema=TestModel)
+    table.add([{"id": 1, "vector": [1.0, 2.0]}, {"id": 2, "vector": None}])
+
+    assert table.to_arrow()["vector"].to_pylist() == [[1.0, 2.0], None]
+
+
+def test_optional_of_nullable_type_alias():
+    class TestModel(pydantic.BaseModel):
+        label: Optional[MaybeLabel]
+        literal: Optional[MaybeLiteral]
+        labels: List[Optional[MaybeLabel]]
+
+    assert pydantic_to_schema(TestModel) == pa.schema(
+        [
+            pa.field("label", pa.utf8(), True),
+            pa.field("literal", pa.utf8(), True),
+            pa.field("labels", pa.list_(pa.utf8()), False),
+        ]
+    )
+
+
+@pytest.mark.skipif(
+    Version(pydantic.VERSION) < Version("2.10"),
+    reason="older Pydantic versions cannot build a set of aliased models",
+)
 def test_set_of_aliased_models_is_rejected():
-    class Point(pydantic.BaseModel):
-        model_config = pydantic.ConfigDict(frozen=True)
-        x: int
-
-    PointAlias = TypeAliasType("PointAlias", Point)
-
     class TestModel(pydantic.BaseModel):
         points: Set[PointAlias]
 
@@ -296,6 +349,10 @@ def test_set_of_aliased_models_is_rejected():
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="needs the type statement")
+@pytest.mark.skipif(
+    Version(pydantic.VERSION) < Version("2.10"),
+    reason="older Pydantic versions do not support the type statement",
+)
 @pytest.mark.parametrize("annotation", ["Tree", "frozenset[Tree]"])
 def test_recursive_type_alias_is_rejected(annotation):
     # The type statement is a syntax error before Python 3.12.

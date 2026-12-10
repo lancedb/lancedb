@@ -471,7 +471,17 @@ def _literal_values_without_none(literal: Any) -> tuple:
 
 
 def _unwrap_optional_annotation(annotation: Any) -> Any | None:
-    annotation = _resolve_named_type(annotation)
+    """Return the non-null type of an optional annotation, or None if not optional."""
+    unwrapped = _unwrap_optional_layer(_resolve_named_type(annotation))
+    if unwrapped is None:
+        return None
+    # Python flattens Optional[Optional[str]], but not an Optional of a type alias
+    # that is optional itself.
+    inner = _unwrap_optional_annotation(unwrapped)
+    return unwrapped if inner is None else inner
+
+
+def _unwrap_optional_layer(annotation: Any) -> Any | None:
     if get_origin(annotation) is Literal:
         # Literal["a", None] is the same type as Optional[Literal["a"]] (PEP 586).
         values = get_args(annotation)
@@ -540,23 +550,24 @@ def is_nullable(field: FieldInfo) -> bool:
     """Check if a Pydantic FieldInfo is nullable."""
     if _is_embedding_vector_annotation(field):
         return True
-    if _unwrap_optional_annotation(field.annotation) is not None:
+    annotation = _resolve_named_type(field.annotation)
+    if _unwrap_optional_annotation(annotation) is not None:
         return True
-    if isinstance(field.annotation, (_GenericAlias, GenericAlias)):
-        origin = field.annotation.__origin__
-        args = field.annotation.__args__
+    if isinstance(annotation, (_GenericAlias, GenericAlias)):
+        origin = annotation.__origin__
+        args = annotation.__args__
         if origin == Union:
             if any(typ is type(None) for typ in args):
                 return True
-    elif sys.version_info >= (3, 10) and isinstance(field.annotation, types.UnionType):
-        args = field.annotation.__args__
+    elif sys.version_info >= (3, 10) and isinstance(annotation, types.UnionType):
+        args = annotation.__args__
         for typ in args:
             if typ is type(None):
                 return True
-    elif inspect.isclass(field.annotation):
+    elif inspect.isclass(annotation):
         try:
-            if issubclass(field.annotation, FixedSizeListMixin):
-                return field.annotation.nullable()
+            if issubclass(annotation, FixedSizeListMixin):
+                return annotation.nullable()
         except TypeError:
             return False
     return False
@@ -571,6 +582,10 @@ def _pydantic_to_field(name: str, field: FieldInfo) -> pa.Field:
 def pydantic_to_schema(model: Type[pydantic.BaseModel]) -> pa.Schema:
     """Convert a [Pydantic Model][pydantic.BaseModel] to a
        [PyArrow Schema][pyarrow.Schema].
+
+    A ``NewType`` or a type alias (the ``type`` statement or ``TypeAliasType``) is
+    converted like the type it stands for. Recursive and parameterized generic
+    aliases are not supported.
 
     Parameters
     ----------
