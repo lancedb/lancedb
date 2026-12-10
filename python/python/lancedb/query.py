@@ -4382,7 +4382,6 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         LanceVectorQueryBuilder
             The LanceQueryBuilder object.
         """
-        self._reranker = reranker
         if self._str_query is None and query_string is None:
             raise ValueError(
                 """
@@ -4392,6 +4391,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             )
         if query_string is not None and not isinstance(query_string, str):
             raise ValueError("Reranking currently only supports string queries")
+        self._reranker = reranker
         self._str_query = query_string if query_string is not None else self._str_query
         if reranker.score == "all":
             self.with_row_id(True)
@@ -8054,17 +8054,21 @@ class AsyncVectorQuery(
 
     def rerank(
         self, reranker: Reranker = RRFReranker(), query_string: Optional[str] = None
-    ) -> AsyncHybridQuery:
+    ) -> AsyncVectorQuery:
         if reranker and not isinstance(reranker, Reranker):
             raise ValueError("reranker must be an instance of Reranker class.")
+        if query_string is not None and not isinstance(query_string, str):
+            raise ValueError("Reranking currently only supports string queries")
 
-        self._reranker = reranker
-        self.ordered_results(self._ordered_results)
-
-        if not self._query_string and not query_string:
+        resolved_query_string = (
+            query_string if query_string is not None else self._query_string
+        )
+        if not resolved_query_string:
             raise ValueError("query_string must be provided to rerank the results.")
 
-        self._query_string = query_string
+        self._reranker = reranker
+        self._query_string = resolved_query_string
+        self.ordered_results(self._ordered_results)
 
         return self
 
