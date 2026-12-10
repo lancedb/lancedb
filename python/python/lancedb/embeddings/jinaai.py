@@ -253,7 +253,7 @@ class JinaEmbeddings(ImageEmbeddingFunction):
             return self.generate_text_embeddings(inputs)
 
     def fetches_input_urls(self) -> bool:
-        return self.treat_urls_as_images
+        return self.treat_urls_as_images and self.allow_image_downloads
 
     def _is_image_url(self, text: str) -> bool:
         return self.treat_urls_as_images and _is_http_url(text)
