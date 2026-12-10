@@ -230,6 +230,38 @@ def test_overwrite_partial_fixed_integer_multivectors(tmp_db, overwrite_embedder
     assert reopened.schema.metadata == schema.metadata
 
 
+def test_overwrite_partial_python_integer_multivectors(tmp_db, overwrite_embedder):
+    schema = _overwrite_embedding_schema(
+        overwrite_embedder.create(value=0.25, multi_vector=True),
+        pa.list_(pa.list_(pa.float32(), 2)),
+    )
+    table = tmp_db.create_table("docs", schema=schema)
+
+    table.add(
+        [
+            {"text": "manual", "vector": [[6, 7], [8, 9]]},
+            {"text": "new", "vector": None},
+        ],
+        mode="overwrite",
+    )
+
+    reopened = tmp_db.open_table("docs")
+    assert reopened.schema.field("vector").type == pa.list_(pa.list_(pa.float32(), 2))
+    assert reopened.to_arrow()["vector"].to_pylist() == [
+        [[6.0, 7.0], [8.0, 9.0]],
+        [[0.25, 3.0], [0.25, 0.0]],
+    ]
+    assert reopened.schema.metadata == schema.metadata
+
+    # Overwriting with wider nested integer lists replaces the schema cleanly
+    # and drops the stale 2-D multivector embedding binding.
+    table.add([{"text": "wider", "vector": [[1, 2, 3]]}], mode="overwrite")
+    reopened = tmp_db.open_table("docs")
+    assert reopened.schema.field("vector").type == pa.list_(pa.list_(pa.float32(), 3))
+    assert reopened.to_arrow()["vector"].to_pylist() == [[[1.0, 2.0, 3.0]]]
+    assert b"embedding_functions" not in (reopened.schema.metadata or {})
+
+
 def test_overwrite_partial_uint8_vectors_preserved_for_uint8_schema(
     tmp_db, overwrite_embedder
 ):

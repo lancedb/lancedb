@@ -1973,18 +1973,18 @@ def _append_vector_columns(
                         missing_rows = pc.is_null(vectors)
                         source = source.filter(missing_rows)
                     col_data = func.compute_source_embeddings_with_retry(source)
+                    sanitize_type = (
+                        schema.field(vector_column).type
+                        if schema is not None and vector_column in schema.names
+                        else vector_type
+                    )
                     if (
-                        pa.types.is_list(vector_type)
-                        or pa.types.is_large_list(vector_type)
-                    ) and pa.types.is_fixed_size_list(vector_type.value_type):
-                        dim = vector_type.value_type.list_size
+                        pa.types.is_list(sanitize_type)
+                        or pa.types.is_large_list(sanitize_type)
+                    ) and pa.types.is_fixed_size_list(sanitize_type.value_type):
+                        dim = sanitize_type.value_type.list_size
                         col_data = [_sanitize_multivector(v, dim) for v in col_data]
                     else:
-                        sanitize_type = (
-                            schema.field(vector_column).type
-                            if schema is not None and vector_column in schema.names
-                            else vector_type
-                        )
                         # A fixed-size input array must be built at its own width.
                         # Sanitization can then apply the target column's width.
                         if pa.types.is_fixed_size_list(vector_type):
@@ -8326,7 +8326,7 @@ def _promote_integer_vector_type(
         (pa.types.is_list(target_type) or pa.types.is_large_list(target_type))
         and (pa.types.is_list(input_type) or pa.types.is_large_list(input_type))
         and pa.types.is_fixed_size_list(target_type.value_type)
-        and pa.types.is_fixed_size_list(input_type.value_type)
+        and _is_list_like(input_type.value_type)
     ):
         promoted_inner = _promote_integer_vector_type(
             input_type.value_type, target_type.value_type
@@ -8417,6 +8417,27 @@ def _infer_target_schema(
                         target_type = pa.list_(pa.float32(), dim)
                     else:
                         target_type = pa.list_(pa.uint8(), dim)
+            elif (
+                field.name in embedding_columns
+                and (
+                    pa.types.is_list(field.type.value_type)
+                    or pa.types.is_large_list(field.type.value_type)
+                )
+                and pa.types.is_floating(field.type.value_type.value_type)
+            ):
+                values = peeked.column(i)
+                if isinstance(values, pa.ChunkedArray):
+                    values = values.combine_chunks()
+                inner_lengths = pc.list_value_length(values.flatten())
+                min_max = pc.min_max(inner_lengths)
+                min_len = min_max["min"].as_py()
+                max_len = min_max["max"].as_py()
+                if min_len is None or min_len != max_len or min_len <= 0:
+                    continue
+                make_outer = (
+                    pa.large_list if pa.types.is_large_list(field.type) else pa.list_
+                )
+                target_type = make_outer(pa.list_(pa.float32(), min_len))
             else:
                 continue  # Skip non-numeric types
 
