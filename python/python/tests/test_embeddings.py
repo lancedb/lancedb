@@ -167,6 +167,91 @@ def test_overwrite_fills_null_vectors_with_fractional_embeddings(
     assert table.schema.metadata == schema.metadata
 
 
+@pytest.mark.parametrize(
+    "target_scalar,input_scalar",
+    [
+        (pa.float32(), pa.uint8()),
+        (pa.float16(), pa.uint8()),
+        (pa.float64(), pa.int64()),
+    ],
+    ids=["float32-from-uint8", "float16-from-uint8", "float64-from-int64"],
+)
+def test_overwrite_partial_fixed_integer_vectors(
+    tmp_db, overwrite_embedder, target_scalar, input_scalar
+):
+    schema = _overwrite_embedding_schema(
+        overwrite_embedder.create(value=0.25), pa.list_(target_scalar, 2)
+    )
+    table = tmp_db.create_table("docs", schema=schema)
+    data = pa.table(
+        {
+            "text": ["manual", "new"],
+            "vector": pa.array([[6, 7], None], type=pa.list_(input_scalar, 2)),
+        }
+    )
+
+    table.add(data, mode="overwrite")
+
+    reopened = tmp_db.open_table("docs")
+    assert reopened.schema.field("vector").type == pa.list_(target_scalar, 2)
+    assert reopened.to_arrow()["vector"].to_pylist() == [[6.0, 7.0], [0.25, 3.0]]
+    assert reopened.schema.metadata == schema.metadata
+    reopened.add([{"text": "later"}])
+    assert reopened.to_arrow()["vector"].to_pylist() == [
+        [6.0, 7.0],
+        [0.25, 3.0],
+        [0.25, 5.0],
+    ]
+
+
+def test_overwrite_partial_fixed_integer_multivectors(tmp_db, overwrite_embedder):
+    schema = _overwrite_embedding_schema(
+        overwrite_embedder.create(value=0.25, multi_vector=True),
+        pa.list_(pa.list_(pa.float32(), 2)),
+    )
+    table = tmp_db.create_table("docs", schema=schema)
+    data = pa.table(
+        {
+            "text": ["manual", "new"],
+            "vector": pa.array(
+                [[[6, 7]], None], type=pa.list_(pa.list_(pa.uint8(), 2))
+            ),
+        }
+    )
+
+    table.add(data, mode="overwrite")
+
+    reopened = tmp_db.open_table("docs")
+    assert reopened.schema.field("vector").type == pa.list_(pa.list_(pa.float32(), 2))
+    assert reopened.to_arrow()["vector"].to_pylist() == [
+        [[6.0, 7.0]],
+        [[0.25, 3.0], [0.25, 0.0]],
+    ]
+    assert reopened.schema.metadata == schema.metadata
+
+
+def test_overwrite_partial_uint8_vectors_preserved_for_uint8_schema(
+    tmp_db, overwrite_embedder
+):
+    schema = _overwrite_embedding_schema(
+        overwrite_embedder.create(value=1), pa.list_(pa.uint8(), 2)
+    )
+    table = tmp_db.create_table("docs", schema=schema)
+    data = pa.table(
+        {
+            "text": ["manual", "new"],
+            "vector": pa.array([[6, 7], None], type=pa.list_(pa.uint8(), 2)),
+        }
+    )
+
+    table.add(data, mode="overwrite")
+
+    reopened = tmp_db.open_table("docs")
+    assert reopened.schema.field("vector").type == pa.list_(pa.uint8(), 2)
+    assert reopened.to_arrow()["vector"].to_pylist() == [[6, 7], [1, 3]]
+    assert reopened.schema.metadata == schema.metadata
+
+
 def test_overwrite_keeps_named_vector_searchable(tmp_db, overwrite_embedder):
     schema = _overwrite_embedding_schema(
         overwrite_embedder.create(), vector_column="feature"

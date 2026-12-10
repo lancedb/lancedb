@@ -1930,19 +1930,10 @@ def _append_vector_columns(
                 fields.append(target_field)
             else:
                 fields[col_idx] = target_field
-        elif (
-            fill_partial_vectors
-            and target_field is not None
-            and _is_floating_list_type(target_field.type)
-            and _is_list_like(input_type)
-            and not pa.types.is_fixed_size_list(input_type)
-            and pa.types.is_integer(input_type.value_type)
-        ):
-            # An inferred integer list may need to hold fractional embeddings.
-            make_list = (
-                pa.large_list if pa.types.is_large_list(input_type) else pa.list_
-            )
-            fields[col_idx] = fields[col_idx].with_type(make_list(pa.float64()))
+        elif fill_partial_vectors and target_field is not None:
+            promoted = _promote_integer_vector_type(input_type, target_field.type)
+            if promoted is not None:
+                fields[col_idx] = fields[col_idx].with_type(promoted)
     output_schema = pa.schema(fields, metadata=reader.schema.metadata)
 
     def gen():
@@ -8318,6 +8309,34 @@ def _is_list_like(data_type: pa.DataType) -> bool:
 
 def _is_floating_list_type(data_type: pa.DataType) -> bool:
     return _is_list_like(data_type) and pa.types.is_floating(data_type.value_type)
+
+
+def _promote_integer_vector_type(
+    input_type: pa.DataType, target_type: pa.DataType
+) -> Optional[pa.DataType]:
+    """Promote integer vector lists so generated float embeddings are not truncated."""
+    if _is_floating_list_type(target_type) and _is_list_like(input_type):
+        if not pa.types.is_integer(input_type.value_type):
+            return None
+        if pa.types.is_fixed_size_list(input_type):
+            return pa.list_(target_type.value_type, input_type.list_size)
+        make_list = pa.large_list if pa.types.is_large_list(input_type) else pa.list_
+        return make_list(pa.float64())
+    if (
+        (pa.types.is_list(target_type) or pa.types.is_large_list(target_type))
+        and (pa.types.is_list(input_type) or pa.types.is_large_list(input_type))
+        and pa.types.is_fixed_size_list(target_type.value_type)
+        and pa.types.is_fixed_size_list(input_type.value_type)
+    ):
+        promoted_inner = _promote_integer_vector_type(
+            input_type.value_type, target_type.value_type
+        )
+        if promoted_inner is not None:
+            make_list = (
+                pa.large_list if pa.types.is_large_list(input_type) else pa.list_
+            )
+            return make_list(promoted_inner)
+    return None
 
 
 def _merge_metadata(*metadata_dicts: Optional[dict]) -> dict:
