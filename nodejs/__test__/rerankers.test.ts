@@ -129,6 +129,85 @@ describe("rerankers", function () {
     expect(scores?.[1]).toBeCloseTo(1 / 62, 8);
   });
 
+  it("reranks full-text results with the built-in RRF reranker", async () => {
+    const query = table
+      .query()
+      .fullTextSearch("dog")
+      .select(["text"])
+      .rerank(await RRFReranker.create());
+    const schema = await query.outputSchema();
+    const result = await query.toArrow();
+
+    expect(result.schema.fields).toEqual(schema.fields);
+    expect(schema.fields.map((field) => field.name)).toEqual([
+      "text",
+      "_score",
+      "_relevance_score",
+    ]);
+    expect(result.getChild("text")?.toArray()).toEqual(["dog"]);
+    expect(result.getChild("_relevance_score")?.get(0)).toBeCloseTo(1 / 61, 8);
+  });
+
+  it("dispatches only to the full-text callback with the original query and scores", async () => {
+    const declared = new Schema([
+      new Field("_relevance_score", new Float64(), false),
+    ]);
+    const rerankFts = jest.fn(async (query: string, results: RecordBatch) => {
+      expect(query).toBe("dog");
+      expect(results.getChild("text")?.toArray()).toEqual(["dog"]);
+      expect(results.getChild("_score")?.length).toBe(1);
+      return makeArrowTable(
+        // biome-ignore lint/style/useNamingConvention: this is the lance field name
+        [{ _relevance_score: 0.75 }],
+        { schema: declared },
+      ).batches[0];
+    });
+    const rerankHybrid = jest.fn(async () => {
+      throw new Error("unexpected hybrid callback");
+    });
+    const query = table
+      .query()
+      .fullTextSearch("dog")
+      .select(["text"])
+      .rerank({ rerankFts, rerankHybrid, outputSchema: () => declared });
+
+    expect((await query.outputSchema()).fields).toEqual(declared.fields);
+    expect(rerankFts).not.toHaveBeenCalled();
+    const result = await query.toArrow();
+    expect(result.getChild("_relevance_score")?.toArray()).toEqual(
+      new Float64Array([0.75]),
+    );
+    expect(rerankFts).toHaveBeenCalledTimes(1);
+    expect(rerankHybrid).not.toHaveBeenCalled();
+  });
+
+  it("preserves the reranked schema for an empty full-text result", async () => {
+    const query = table
+      .query()
+      .fullTextSearch("absent")
+      .rerank(await RRFReranker.create());
+    const schema = await query.outputSchema();
+    const result = await query.toArrow();
+    expect(result.numRows).toBe(0);
+    expect(result.schema.fields).toEqual(schema.fields);
+    expect(schema.fields.map((field) => field.name)).toContain(
+      "_relevance_score",
+    );
+  });
+
+  it("validates the full-text search and reranker before attaching callbacks", async () => {
+    const reranker = await RRFReranker.create();
+    expect(() => table.query().rerank(reranker)).toThrow(
+      "call fullTextSearch or nearestToText before rerank",
+    );
+    expect(() =>
+      table
+        .query()
+        .fullTextSearch("dog")
+        .rerank({ rerankHybrid: reranker.rerankHybrid.bind(reranker) }),
+    ).toThrow("The reranker must implement rerankFts for full-text search");
+  });
+
   it("preserves the reranked schema for an empty vector result", async function () {
     const query = table
       .vectorSearch([0.1, 0.1])

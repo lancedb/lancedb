@@ -6,7 +6,9 @@ use std::sync::Arc;
 use crate::error::NapiErrorExt;
 use crate::error::convert_error;
 use crate::iterator::{NativeQueryResult, RecordBatchIterator};
-use crate::rerankers::{RerankHybridCallbackArgs, RerankVectorCallbackArgs, Reranker};
+use crate::rerankers::{
+    RerankFtsCallbackArgs, RerankHybridCallbackArgs, RerankVectorCallbackArgs, Reranker,
+};
 use crate::util::{parse_distance_type, schema_to_buffer};
 use arrow_array::{
     Array, Float16Array as ArrowFloat16Array, Float32Array as ArrowFloat32Array,
@@ -138,6 +140,24 @@ impl Query {
     pub fn full_text_search(&mut self, query: Object) -> napi::Result<()> {
         let query = parse_fts_query(query)?;
         self.inner = self.inner.clone().full_text_search(query);
+        Ok(())
+    }
+
+    #[napi]
+    pub fn rerank(
+        &mut self,
+        rerank_hybrid: Function<RerankHybridCallbackArgs, Promise<Buffer>>,
+        rerank_vector: Option<Function<RerankVectorCallbackArgs, Promise<Buffer>>>,
+        output_schema: Option<Function<Buffer, Promise<Buffer>>>,
+        rerank_fts: Option<Function<RerankFtsCallbackArgs, Promise<Buffer>>>,
+    ) -> napi::Result<()> {
+        if self.inner.current_request().full_text_search.is_none() {
+            return Err(convert_error(&lancedb::Error::InvalidInput {
+                message: "call fullTextSearch or nearestToText before rerank".to_string(),
+            }));
+        }
+        let reranker = Reranker::new(rerank_hybrid, rerank_vector, output_schema, rerank_fts)?;
+        self.inner = self.inner.clone().rerank(Arc::new(reranker));
         Ok(())
     }
 
@@ -497,8 +517,9 @@ impl VectorQuery {
         rerank_hybrid: Function<RerankHybridCallbackArgs, Promise<Buffer>>,
         rerank_vector: Option<Function<RerankVectorCallbackArgs, Promise<Buffer>>>,
         output_schema: Option<Function<Buffer, Promise<Buffer>>>,
+        rerank_fts: Option<Function<RerankFtsCallbackArgs, Promise<Buffer>>>,
     ) -> napi::Result<()> {
-        let reranker = Reranker::new(rerank_hybrid, rerank_vector, output_schema)?;
+        let reranker = Reranker::new(rerank_hybrid, rerank_vector, output_schema, rerank_fts)?;
         self.inner = self.inner.clone().rerank(Arc::new(reranker));
         Ok(())
     }

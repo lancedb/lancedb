@@ -1719,45 +1719,60 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
 
   /** Apply a reranker to this vector or hybrid query. */
   rerank(reranker: Reranker): VectorQuery {
-    this.doVectorCall((inner) => {
-      const rerankVector = reranker.rerankVector?.bind(reranker);
-      const outputSchema = reranker.outputSchema?.bind(reranker);
-      inner.rerank(
-        async (args) => {
-          const vecResults = await fromBufferToRecordBatch(args.vecResults);
-          const ftsResults = await fromBufferToRecordBatch(args.ftsResults);
-          const result = await reranker.rerankHybrid(
-            args.query,
-            vecResults as RecordBatch,
-            ftsResults as RecordBatch,
-          );
-          return fromRecordBatchToBuffer(result);
-        },
-        rerankVector
-          ? async (args) => {
-              const results = await fromBufferToRecordBatch(args.vecResults);
-              if (results === null) {
-                throw new Error(
-                  "Expected an Arrow record batch of vector results",
-                );
-              }
-              return fromRecordBatchToBuffer(
-                await rerankVector(args.query, results),
-              );
-            }
-          : undefined,
-        outputSchema
-          ? async (buffer) => {
-              const inputSchema = tableFromIPC(buffer).schema;
-              const result = await outputSchema(inputSchema);
-              return Buffer.from(tableToIPC(createEmptyTable(result), "file"));
-            }
-          : undefined,
-      );
-    });
-
+    this.doVectorCall((inner) =>
+      inner.rerank(...nativeRerankerCallbacks(reranker)),
+    );
     return this;
   }
+}
+
+function nativeRerankerCallbacks(
+  reranker: Reranker,
+): Parameters<NativeVectorQuery["rerank"]> {
+  const rerankVector = reranker.rerankVector?.bind(reranker);
+  const rerankFts = reranker.rerankFts?.bind(reranker);
+  const outputSchema = reranker.outputSchema?.bind(reranker);
+  return [
+    async (args) => {
+      const vecResults = await fromBufferToRecordBatch(args.vecResults);
+      const ftsResults = await fromBufferToRecordBatch(args.ftsResults);
+      const result = await reranker.rerankHybrid(
+        args.query,
+        vecResults as RecordBatch,
+        ftsResults as RecordBatch,
+      );
+      return fromRecordBatchToBuffer(result);
+    },
+    rerankVector
+      ? async (args) => {
+          const results = await fromBufferToRecordBatch(args.vecResults);
+          if (results === null) {
+            throw new Error("Expected an Arrow record batch of vector results");
+          }
+          return fromRecordBatchToBuffer(
+            await rerankVector(args.query, results),
+          );
+        }
+      : undefined,
+    outputSchema
+      ? async (buffer) => {
+          const inputSchema = tableFromIPC(buffer).schema;
+          const result = await outputSchema(inputSchema);
+          return Buffer.from(tableToIPC(createEmptyTable(result), "file"));
+        }
+      : undefined,
+    rerankFts
+      ? async (args) => {
+          const results = await fromBufferToRecordBatch(args.ftsResults);
+          if (results === null) {
+            throw new Error(
+              "Expected an Arrow record batch of full-text results",
+            );
+          }
+          return fromRecordBatchToBuffer(await rerankFts(args.query, results));
+        }
+      : undefined,
+  ];
 }
 
 /**
@@ -2011,6 +2026,27 @@ export class Query extends StandardQueryBase<NativeQuery> {
    */
   constructor(tbl: NativeTable) {
     super(tbl.query(), { table: tbl, withRowId: false });
+  }
+
+  /**
+   * Apply a reranker to the candidates from a full-text search.
+   * Call `fullTextSearch` or `nearestToText` first. The reranker must implement
+   * {@link Reranker.rerankFts}.
+   *
+   * @example
+   * ```typescript
+   * const reranker = await rerankers.RRFReranker.create();
+   * const rows = await table.query().fullTextSearch("dog").rerank(reranker).toArray();
+   * ```
+   */
+  rerank(reranker: Reranker): this {
+    if (!reranker.rerankFts) {
+      throw new InvalidInputError(
+        "The reranker must implement rerankFts for full-text search",
+      );
+    }
+    this.doCall((inner) => inner.rerank(...nativeRerankerCallbacks(reranker)));
+    return this;
   }
 
   /**

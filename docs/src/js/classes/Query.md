@@ -510,6 +510,33 @@ use `options.maxResults` or [maxResults](Query.md#maxresults) for a total cap ac
 
 ***
 
+### rerank()
+
+```ts
+rerank(reranker): this
+```
+
+Apply a reranker to the candidates from a full-text search.
+Call `fullTextSearch` or `nearestToText` first. The reranker must implement
+[Reranker.rerankFts](../namespaces/rerankers/interfaces/Reranker.md#rerankfts).
+
+#### Parameters
+
+* **reranker**: [`Reranker`](../namespaces/rerankers/interfaces/Reranker.md)
+
+#### Returns
+
+`this`
+
+#### Example
+
+```typescript
+const reranker = await rerankers.RRFReranker.create();
+const rows = await table.query().fullTextSearch("dog").rerank(reranker).toArray();
+```
+
+***
+
 ### select()
 
 ```ts
