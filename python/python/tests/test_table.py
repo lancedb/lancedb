@@ -7398,6 +7398,55 @@ def test_optimize_warns_on_zero_cleanup_sync(mem_db: DBConnection):
     assert all("concurrent" in str(w.message) for w in seen)
 
 
+@pytest.mark.asyncio
+async def test_optimize_rejects_negative_cleanup_older_than(
+    mem_db: DBConnection, mem_db_async: AsyncConnection
+):
+    sync_table = mem_db.create_table("test_neg_sync", data=[{"x": [1]}])
+    async_table = await mem_db_async.create_table("test_neg_async", data=[{"x": [1]}])
+
+    for bad in (timedelta(microseconds=-1), timedelta(days=-1)):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            with pytest.raises(ValueError, match="non-negative"):
+                sync_table.optimize(cleanup_older_than=bad)
+            with pytest.raises(ValueError, match="non-negative"):
+                await async_table.optimize(cleanup_older_than=bad)
+
+
+@pytest.mark.asyncio
+async def test_optimize_submillisecond_cleanup_older_than_rounds_up(
+    mem_db: DBConnection, mem_db_async: AsyncConnection
+):
+    from lancedb.table import _optimize_cleanup_since_ms
+
+    assert _optimize_cleanup_since_ms(timedelta(microseconds=1), False) == 1
+    assert _optimize_cleanup_since_ms(timedelta(microseconds=400), False) == 1
+    assert _optimize_cleanup_since_ms(timedelta(microseconds=500), False) == 1
+    assert _optimize_cleanup_since_ms(timedelta(milliseconds=1), False) == 1
+    assert _optimize_cleanup_since_ms(timedelta(microseconds=1001), False) == 2
+
+    sync_table = mem_db.create_table("test_subms_sync", data=[{"x": [1]}])
+    async_table = await mem_db_async.create_table("test_subms_async", data=[{"x": [1]}])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        sync_table.optimize(cleanup_older_than=timedelta(microseconds=400))
+        await async_table.optimize(cleanup_older_than=timedelta(microseconds=500))
+
+
+@pytest.mark.asyncio
+async def test_optimize_rejects_out_of_range_cleanup_since_ms(
+    mem_db_async: AsyncConnection,
+):
+    table = await mem_db_async.create_table("test_oor_ms", data=[{"x": [1]}])
+    with pytest.raises(
+        ValueError,
+        match=r"cleanup_since_ms must be between 0 and 9223372036854775807",
+    ):
+        await table._inner.optimize(cleanup_since_ms=2**63)
+
+
 def test_optimize_selected_indices(tmp_db: DBConnection):
     table = tmp_db.create_table("test", data=[{"id": 1, "category": 10}])
     table.create_index("id", config=BTree())
