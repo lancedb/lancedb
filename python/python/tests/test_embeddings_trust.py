@@ -17,7 +17,14 @@ from unittest.mock import MagicMock, patch
 import lancedb
 import pyarrow as pa
 import pytest
-from pydantic import AliasChoices, AliasPath, ConfigDict, Field, model_validator
+from pydantic import (
+    AliasChoices,
+    AliasPath,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 from lancedb.embeddings import (
     ColPaliEmbeddings,
     EmbeddingFunctionConfig,
@@ -624,6 +631,39 @@ def test_missing_variable_error_mentions_secret_flag(fresh_variables):
     assert any("secret=False" in note for note in unset)
     # The same message whether or not a secret variable has that name.
     assert notes(device="cuda") == unset
+
+
+def test_approved_credential_validator_sees_resolved_value(
+    monkeypatch, fresh_variables
+):
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_functions", registry._functions.copy())
+    fresh_variables.set_var("example_key", "sk-example")
+
+    @registry.register("credential-check")
+    class CredentialCheck(TextEmbeddingFunction):
+        api_key: str
+
+        @staticmethod
+        def sensitive_keys():
+            return ["api_key"]
+
+        @field_validator("api_key")
+        @classmethod
+        def check_key(cls, value):
+            if not value.startswith("sk-"):
+                raise ValueError("API key must start with sk-")
+            return value
+
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts):
+            return [[0.0, 0.0] for _ in texts]
+
+    CredentialCheck.create(api_key="$var:example_key")
+    func = restore("credential-check", {"api_key": "$var:example_key"})
+    assert func.api_key == "sk-example"
 
 
 def test_set_var_secret_flag_can_be_cleared(fresh_variables):
