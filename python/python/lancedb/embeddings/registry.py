@@ -183,7 +183,7 @@ class EmbeddingFunctionRegistry:
         return list(self._functions)
 
     def parse_functions(
-        self, metadata: Optional[Dict[bytes, bytes]]
+        self, metadata: Optional[Mapping[Union[bytes, str], Union[bytes, str]]]
     ) -> Dict[str, "EmbeddingFunctionConfig"]:
         """
         Parse the metadata from an arrow table and
@@ -192,16 +192,16 @@ class EmbeddingFunctionRegistry:
 
         Parameters
         ----------
-        metadata : Optional[Dict[bytes, bytes]]
-            The metadata from an arrow table. Note that
-            the keys and values are bytes (pyarrow api)
+        metadata : Optional[Mapping[Union[bytes, str], Union[bytes, str]]]
+            The metadata from an arrow table. Keys and values may be
+            bytes (pyarrow API) or strings.
 
         Returns
         -------
         functions : dict
             A mapping of vector column name to embedding function.
             An empty dict is returned if input is None or does not
-            contain b"embedding_functions".
+            contain b"embedding_functions" / "embedding_functions".
         """
         if metadata is None:
             return {}
@@ -211,7 +211,9 @@ class EmbeddingFunctionRegistry:
         )
         if serialized is None:
             return {}
-        raw_list = json.loads(serialized.decode("utf-8"))
+        if isinstance(serialized, bytes):
+            serialized = serialized.decode("utf-8")
+        raw_list = json.loads(serialized)
         return {
             obj["vector_column"]: EmbeddingFunctionConfig(
                 vector_column=obj["vector_column"],
