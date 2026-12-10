@@ -18,7 +18,9 @@ use lance_index::scalar::{
     BuiltinIndexType, ScalarIndexParams, bitmap::BitmapIndexPlugin, fmindex::FMIndexPlugin,
     label_list::LabelListIndexPlugin,
 };
-use lance_index::vector::bq::RQBuildParams;
+use lance_index::vector::bq::{
+    RABIT_MAX_NUM_BITS, RABIT_MIN_NUM_BITS, RQBuildParams, validate_rq_num_bits,
+};
 use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::pq::PQBuildParams;
@@ -443,10 +445,19 @@ impl NativeTable {
                     index.sample_rate,
                     index.max_iterations,
                 );
-                let rq_params = index
-                    .num_bits
-                    .map(|num_bits| RQBuildParams::new(num_bits as u8))
-                    .unwrap_or_default();
+                let rq_params = match index.num_bits {
+                    Some(num_bits) => {
+                        let num_bits = u8::try_from(num_bits).map_err(|_| Error::InvalidInput {
+                            message: format!(
+                                "IVF_RQ num_bits must be in {}..={}, got {}",
+                                RABIT_MIN_NUM_BITS, RABIT_MAX_NUM_BITS, num_bits
+                            ),
+                        })?;
+                        validate_rq_num_bits(num_bits)?;
+                        RQBuildParams::new(num_bits)
+                    }
+                    None => RQBuildParams::default(),
+                };
                 let lance_idx_params = VectorIndexParams::with_ivf_rq_params(
                     index.distance_type.into(),
                     ivf_params,
@@ -3121,5 +3132,53 @@ mod tests {
         let result = table.list_indices().await.unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].index_type, crate::index::IndexType::Bitmap);
+    }
+
+    #[tokio::test]
+    async fn test_create_ivf_rq_rejects_out_of_range_num_bits() {
+        let conn = connect("memory://").execute().await.unwrap();
+        let dims = 16;
+        let num_rows = 300;
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "vector",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), dims),
+            false,
+        )]));
+        let values = Float32Array::from_iter_values((0..(num_rows * dims)).map(|i| i as f32));
+        let vectors = FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            dims,
+            Arc::new(values),
+            None,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(vectors)]).unwrap();
+        let table = conn
+            .create_table("test_ivf_rq_num_bits", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        for num_bits in [0, 10, 256, 257, 261, u32::MAX] {
+            let err = table
+                .create_index(
+                    &["vector"],
+                    Index::IvfRq(
+                        crate::index::vector::IvfRqIndexBuilder::default()
+                            .num_partitions(2)
+                            .num_bits(num_bits),
+                    ),
+                )
+                .execute()
+                .await
+                .expect_err(&format!("num_bits={num_bits} should be rejected"));
+
+            assert!(
+                matches!(&err, crate::Error::InvalidInput { message } if message.contains(&format!("got {num_bits}"))),
+                "unexpected error for num_bits={num_bits}: {err:?}"
+            );
+        }
+
+        assert!(table.list_indices().await.unwrap().is_empty());
     }
 }
