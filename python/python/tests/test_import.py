@@ -83,3 +83,50 @@ assert lancedb.__version__ == sys.argv[2]
     )
 
     assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_import_does_not_load_namespace_client():
+    """The namespace REST client is only needed for namespace connections.
+
+    Importing lancedb, or connecting to a local database, must not pay for the
+    generated ``lance_namespace_urllib3_client`` package (including its pydantic
+    models). It may still be imported lazily when a namespace API is used.
+    """
+    child_code = """
+import sys
+
+import lancedb
+
+
+def namespace_modules():
+    return sorted(
+        name
+        for name in sys.modules
+        if name == "lance_namespace"
+        or name.startswith("lance_namespace.")
+        or name.startswith("lance_namespace_urllib3_client")
+    )
+
+
+assert not namespace_modules(), namespace_modules()
+
+db = lancedb.connect("memory://")
+db.close()
+assert not namespace_modules(), namespace_modules()
+
+# The namespace entry points are still available, but resolving them is lazy.
+assert callable(lancedb.connect_namespace)
+assert callable(lancedb.connect_namespace_async)
+"""
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(path for path in sys.path if path)
+
+    result = subprocess.run(
+        [sys.executable, "-c", child_code],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+    assert result.returncode == 0, result.stderr or result.stdout
