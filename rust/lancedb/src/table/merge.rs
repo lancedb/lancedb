@@ -546,6 +546,7 @@ pub(crate) async fn execute_merge_insert(
     )?;
     match lsm::lsm_dispatch_decision(table, &params).await? {
         lsm::LsmDispatch::Lsm(plan) => {
+            validate_merge_source_fields(new_data.schema().fields(), schema.fields(), "")?;
             // Preserve the existing LSM source preprocessing and execution path.
             let source = if crate::blob::has_blob_columns(&schema)
                 || schema
@@ -553,7 +554,6 @@ pub(crate) async fn execute_merge_insert(
                     .iter()
                     .any(|field| lance_arrow::json::has_json_fields(field))
             {
-                validate_merge_source_fields(new_data.schema().fields(), schema.fields(), "")?;
                 let plan = Arc::new(super::datafusion::scannable_exec::ScannableExec::new(
                     new_data, None,
                 ));
@@ -2258,6 +2258,112 @@ mod lsm_tests {
             .await
             .unwrap();
         assert_eq!(result.num_rows, 4);
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn lsm_merge_insert_rejects_unknown_and_duplicate_source_columns(
+        #[values(false, true)] duplicate: bool,
+        #[values(false, true)] empty: bool,
+    ) {
+        let dir = tempdir().unwrap();
+        let table = id_value_table(&dir).await;
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+
+        let unexpected = if duplicate { "value" } else { "extra" };
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+            Field::new(unexpected, DataType::Int64, false),
+        ]));
+        let batch = if empty {
+            RecordBatch::new_empty(schema.clone())
+        } else {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(vec![99])),
+                    Arc::new(Int64Array::from(vec![10])),
+                    Arc::new(Int64Array::from(vec![20])),
+                ],
+            )
+            .unwrap()
+        };
+        let reader: Box<dyn RecordBatchReader + Send> =
+            Box::new(RecordBatchIterator::new(vec![Ok(batch)], schema));
+
+        let mut builder = table.merge_insert(&["id"]);
+        builder
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let error = builder
+            .execute(reader)
+            .await
+            .expect_err("RTE merge_insert must not silently drop unknown or duplicate columns");
+        let expected = if duplicate {
+            "more than once"
+        } else {
+            "not present"
+        };
+        assert!(
+            matches!(error, Error::InvalidInput { ref message } if message.contains(expected)),
+            "{error}"
+        );
+
+        let rows: Vec<RecordBatch> = table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let total: usize = rows.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total, 3);
+    }
+
+    #[tokio::test]
+    async fn lsm_merge_insert_rejects_empty_input_with_missing_or_mistyped_column() {
+        let dir = tempdir().unwrap();
+        let table = id_value_table(&dir).await;
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+
+        let missing_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let missing_reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            vec![Ok(RecordBatch::new_empty(missing_schema.clone()))],
+            missing_schema,
+        ));
+        let mut builder = table.merge_insert(&["id"]);
+        builder
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let error = builder
+            .execute(missing_reader)
+            .await
+            .expect_err("empty RTE merge_insert with missing column must fail");
+        assert!(
+            matches!(error, Error::InvalidInput { ref message } if message.contains("missing column 'value'")),
+            "{error}"
+        );
+
+        let mistyped_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Utf8, false),
+        ]));
+        let mistyped_reader: Box<dyn RecordBatchReader + Send> =
+            Box::new(RecordBatchIterator::new(vec![], mistyped_schema));
+        let mut builder = table.merge_insert(&["id"]);
+        builder
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let error = builder
+            .execute(mistyped_reader)
+            .await
+            .expect_err("empty RTE merge_insert with mistyped column must fail");
+        assert!(
+            matches!(error, Error::InvalidInput { ref message } if message.contains("has dtype")),
+            "{error}"
+        );
     }
 
     #[tokio::test]
