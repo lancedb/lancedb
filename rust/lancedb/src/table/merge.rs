@@ -198,7 +198,8 @@ pub struct MergeResult {
     pub num_deleted_rows: u64,
     /// Number of attempts performed during the merge operation.
     /// This includes the initial attempt plus any retries due to transaction conflicts.
-    /// A value of 1 means the operation succeeded on the first try.
+    /// A value of 1 means the operation succeeded on the first try. A value of
+    /// 0 means the number of attempts is unavailable, as with namespace pushdown.
     #[serde(default)]
     pub num_attempts: u32,
     /// Total number of rows written.

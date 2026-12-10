@@ -1432,6 +1432,7 @@ class AddResult:
     version: int
 
 class DeleteResult:
+    num_deleted_rows: int
     version: int
 
 class UpdateResult:

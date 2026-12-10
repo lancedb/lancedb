@@ -12,6 +12,7 @@ import warnings
 import http.server
 import json
 from urllib.parse import parse_qs, unquote, urlparse
+from unittest.mock import Mock
 import pytest
 import builtins
 import copy
@@ -419,15 +420,16 @@ class _NamespaceClient:
 
 
 def _namespace_lance_table(namespace_client: _NamespaceClient) -> LanceTable:
-    table = LanceTable.__new__(LanceTable)
-    table._table = _FailingSyncInner()
-    table._namespace_path = ["geneva"]
-    table._namespace_client = namespace_client
-    table._pushdown_operations = {"QueryTable"}
-    # This test exercises the Python-side pushdown path (non-native client), so
-    # pushdown is not routed to Rust.
-    table._route_pushdown_to_rust = False
-    return table
+    inner = _FailingSyncInner()
+    return LanceTable(
+        Mock(),
+        inner.name,
+        namespace_path=["geneva"],
+        namespace_client=namespace_client,
+        pushdown_operations={"QueryTable"},
+        route_pushdown_to_rust=False,
+        _async=inner,
+    )
 
 
 @pytest.mark.asyncio

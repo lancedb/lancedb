@@ -234,9 +234,11 @@ def connect(
         Configuration to pass to the namespace client implementation. Required
         when ``namespace_client_impl`` is set.
     namespace_client_pushdown_operations : list[str], optional
-        Only used when ``namespace_client_properties`` is provided. Forwards to
-        :func:`connect_namespace` to control which operations are executed on the
-        namespace service (e.g., ``["QueryTable", "CreateTable"]``).
+        Only used when ``namespace_client_properties`` is provided. Controls which
+        operations the namespace service executes. Insert and merge pushdown buffer
+        the entire input in client memory. See
+        [connect_namespace][lancedb.connect_namespace] for supported operations,
+        input sizing, and commit behavior.
 
     Examples
     --------

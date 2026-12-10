@@ -174,30 +174,30 @@ impl NativeTable {
         opts: &crate::index::IndexBuilder,
         column: &str,
     ) -> Result<Option<String>> {
-        let name = if opts.exist_ok {
-            Some(if let Some(name) = &opts.name {
-                name.clone()
-            } else {
-                let names = lance_core::datatypes::parse_field_path(column)?;
-                let default_name = if matches!(&opts.index, Index::FTS(_))
-                    || names.iter().any(|name| name.contains('.'))
-                {
-                    column.to_string()
-                } else {
-                    names.join(".")
-                };
-                let suffix = if matches!(&opts.index, Index::FTS(params) if params.get_document_granularity().is_list_element())
-                {
-                    "_list_element_idx"
-                } else {
-                    "_idx"
-                };
-                format!("{default_name}{suffix}")
-            })
+        opts.exist_ok
+            .then(|| Self::index_name(opts, column))
+            .transpose()
+    }
+
+    pub(super) fn index_name(opts: &crate::index::IndexBuilder, column: &str) -> Result<String> {
+        if let Some(name) = &opts.name {
+            return Ok(name.clone());
+        }
+        let names = lance_core::datatypes::parse_field_path(column)?;
+        let default_name = if matches!(&opts.index, Index::FTS(_))
+            || names.iter().any(|name| name.contains('.'))
+        {
+            column.to_string()
         } else {
-            None
+            names.join(".")
         };
-        Ok(name)
+        let suffix = if matches!(&opts.index, Index::FTS(params) if params.get_document_granularity().is_list_element())
+        {
+            "_list_element_idx"
+        } else {
+            "_idx"
+        };
+        Ok(format!("{default_name}{suffix}"))
     }
 
     /// Builds a prepared index and publishes the new dataset version.
@@ -546,7 +546,7 @@ impl NativeTable {
     }
 
     // Helper method to get the correct IndexType based on the Index variant and field data type
-    fn get_index_type_for_field(field: &Field, index: &Index) -> Result<IndexType> {
+    pub(super) fn get_index_type_for_field(field: &Field, index: &Index) -> Result<IndexType> {
         let index_type = match index {
             Index::Auto => match AutoIndex::resolve(field) {
                 Some(AutoIndex::IvfPq) => IndexType::Vector,
