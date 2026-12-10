@@ -6,6 +6,7 @@
 
 import ctypes
 import importlib
+import operator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Iterable, Optional
 
@@ -585,8 +586,14 @@ def blob_uri_array(
 
 
 def _validate_vector_dimension(dimension: int, name: str = "dimension") -> int:
-    if isinstance(dimension, bool) or not isinstance(dimension, int):
-        raise TypeError(f"{name} must be an int, got {type(dimension).__name__}")
+    type_error = f"{name} must be an int, got {type(dimension).__name__}"
+    if isinstance(dimension, bool):
+        raise TypeError(type_error)
+    try:
+        # Also accepts NumPy integers, e.g. from `df["vector"].map(len).max()`.
+        dimension = operator.index(dimension)
+    except TypeError:
+        raise TypeError(type_error) from None
     if dimension <= 0:
         raise ValueError(f"{name} must be a positive integer, got {dimension}")
     if dimension > _INT32_MAX:
