@@ -44,7 +44,6 @@ from .scannable import Scannable
 from .types import BaseTokenizerType
 
 __version__: str
-__lance_version__: str
 _experimental_functions_enabled: bool
 
 # Only in debug builds; see python/src/object_store.rs.
@@ -134,7 +133,6 @@ def expr_func(name: str, args: List[PyExpr]) -> PyExpr: ...
 
 class ObjectStoreProvider:
     BUILD_FINGERPRINT: str
-    CAPSULE_NAME: str
     @staticmethod
     def from_capsule(capsule: Any) -> "ObjectStoreProvider": ...
 

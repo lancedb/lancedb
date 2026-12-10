@@ -9,9 +9,10 @@ fn main() {
     emit_object_store_provider_fingerprint();
 }
 
-/// Record what an object store provider handed over in a `PyCapsule` must be
-/// built with to be ABI-compatible with this extension (see
-/// `src/object_store.rs`):
+/// Record the parts of this build that an object store provider handed over
+/// in a `PyCapsule` must match and that its capsule name carries (see
+/// `src/object_store.rs`, which also lists the requirements the name cannot
+/// carry, such as `lance-io` cargo features):
 ///
 /// - `LANCEDB_LANCE_VERSION`: the locked `lance-io` version,
 /// - `LANCEDB_OBJECT_STORE_VERSION`: the `object_store` version `lance-io` uses,

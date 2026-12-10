@@ -56,9 +56,18 @@ impl Session {
     /// store_registry : ObjectStoreRegistry, optional
     ///     The object store providers that resolve table URIs, by scheme.
     ///     Register a provider for another URI scheme on an
-    ///     [ObjectStoreRegistry][lancedb.ObjectStoreRegistry] and pass it here to open tables at
-    ///     that scheme. Providers registered after the session is created are
-    ///     also used. Default: a new registry with Lance's built-in schemes.
+    ///     [ObjectStoreRegistry][lancedb.ObjectStoreRegistry] and pass it here,
+    ///     and connections that use this session can create, write, open and
+    ///     query tables at that scheme, including through ``Permutation``,
+    ///     ``permutation_builder`` and ``StreamingDataset`` reads. Operations
+    ///     that go through pylance do not see session providers and fail for
+    ///     such a scheme: ``to_lance()``, lazy blob reads in ``to_pandas()``,
+    ///     ``merge``, ``cleanup_old_versions``, ``compact_files`` and
+    ///     accelerated index builds. ``StreamingDataset`` checkpoints on such
+    ///     tables fall back to timestamp generations and treat a
+    ///     compaction-only version advance as a data change. Providers
+    ///     registered after the session is created are also used.
+    ///     Default: a new registry with Lance's built-in schemes.
     #[new]
     #[pyo3(signature = (index_cache_size_bytes=None, metadata_cache_size_bytes=None, store_registry=None))]
     pub fn new(

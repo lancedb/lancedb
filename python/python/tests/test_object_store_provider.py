@@ -11,6 +11,7 @@ unknown to Lance until it is registered.
 
 import functools
 import pathlib
+import tomllib
 
 import lancedb
 import pyarrow as pa
@@ -153,12 +154,31 @@ def _capsule_name(**overrides) -> str:
     )
 
 
-def test_capsule_name_carries_build_fingerprint():
+def _locked_lance_io_versions() -> tuple:
+    """lance-io's version and the object_store version it depends on, read
+    from the workspace Cargo.lock that this extension was built from."""
+    lock_path = pathlib.Path(__file__).resolve().parents[3] / "Cargo.lock"
+    packages = tomllib.loads(lock_path.read_text())["package"]
+    (lance_io,) = [p for p in packages if p["name"] == "lance-io"]
+    (dependency,) = [
+        d for d in lance_io["dependencies"] if d.split()[0] == "object_store"
+    ]
+    # Cargo.lock writes "name version" only when several versions are locked.
+    versions = dependency.split()[1:2] or [
+        p["version"] for p in packages if p["name"] == "object_store"
+    ]
+    (object_store,) = versions
+    return lance_io["version"], object_store
+
+
+def test_build_fingerprint_matches_locked_versions():
+    lance_io, object_store = _locked_lance_io_versions()
     fingerprint = _fingerprint()
     assert list(fingerprint) == ["lance", "object_store", "rustc"]
-    assert all(fingerprint.values())
-    assert fingerprint["lance"] == lancedb.__lance_version__
-    assert lancedb.ObjectStoreProvider.CAPSULE_NAME == _capsule_name()
+    assert fingerprint["lance"] == lance_io
+    assert fingerprint["object_store"] == object_store
+    assert fingerprint["rustc"]
+    assert not fingerprint["rustc"].startswith("rustc")
 
 
 @pytest.mark.parametrize("part", ["lance", "object_store", "rustc"])

@@ -181,7 +181,6 @@ pub fn _lancedb(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_doc_url, m)?)?;
     m.add_function(wrap_pyfunction!(_append_doc_url, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
-    m.add("__lance_version__", object_store::LANCE_VERSION)?;
     m.add(
         "_experimental_functions_enabled",
         cfg!(feature = "experimental-functions"),
