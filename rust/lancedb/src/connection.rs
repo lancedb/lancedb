@@ -2275,6 +2275,16 @@ pub enum NamespaceClientPushdownOperation {
     /// Execute table creation on the namespace server via `create_table()`
     /// instead of using `declare_table` + local write.
     CreateTable,
+    /// Execute appends and overwrites via `namespace.insert_into_table()`.
+    InsertIntoTable,
+    /// Execute deletes with a SQL predicate via `namespace.delete_from_table()`.
+    DeleteFromTable,
+    /// Execute updates via `namespace.update_table()`.
+    UpdateTable,
+    /// Execute merge inserts via `namespace.merge_insert_into_table()`.
+    MergeInsertIntoTable,
+    /// Create indexes via `namespace.create_table_index()`.
+    CreateTableIndex,
 }
 
 pub struct ConnectNamespaceBuilder {
@@ -2394,6 +2404,14 @@ impl ConnectNamespaceBuilder {
     /// Available operations:
     /// - [`NamespaceClientPushdownOperation::QueryTable`]: Execute queries via `namespace.query_table()`
     /// - [`NamespaceClientPushdownOperation::CreateTable`]: Execute table creation via `namespace.create_table()`
+    /// - [`NamespaceClientPushdownOperation::InsertIntoTable`]: Execute appends and overwrites
+    /// - [`NamespaceClientPushdownOperation::DeleteFromTable`]: Execute SQL deletes
+    /// - [`NamespaceClientPushdownOperation::UpdateTable`]: Execute updates
+    /// - [`NamespaceClientPushdownOperation::MergeInsertIntoTable`]: Execute merge inserts
+    /// - [`NamespaceClientPushdownOperation::CreateTableIndex`]: Execute index creation
+    ///
+    /// Mutations with unsupported namespace options return an error before the write.
+    /// Mutations target the handle's branch, and version-pinned handles are read-only.
     ///
     /// Some query options cannot be represented in the namespace request. A query
     /// with a nonempty `order_by` executes locally and requires client access to

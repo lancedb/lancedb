@@ -293,20 +293,22 @@ fn parse_namespace_client_pushdown_operations(
 ) -> PyResult<HashSet<NamespaceClientPushdownOperation>> {
     let mut parsed = HashSet::new();
     for operation in operations.unwrap_or_default() {
-        match operation.as_str() {
-            "QueryTable" => {
-                parsed.insert(NamespaceClientPushdownOperation::QueryTable);
-            }
-            "CreateTable" => {
-                parsed.insert(NamespaceClientPushdownOperation::CreateTable);
-            }
+        use NamespaceClientPushdownOperation::*;
+        parsed.insert(match operation.as_str() {
+            "QueryTable" => QueryTable,
+            "CreateTable" => CreateTable,
+            "InsertIntoTable" => InsertIntoTable,
+            "DeleteFromTable" => DeleteFromTable,
+            "UpdateTable" => UpdateTable,
+            "MergeInsertIntoTable" => MergeInsertIntoTable,
+            "CreateTableIndex" => CreateTableIndex,
             _ => {
                 return Err(PyValueError::new_err(format!(
                     "Invalid pushdown operation: {}",
                     operation
                 )));
             }
-        }
+        });
     }
     Ok(parsed)
 }

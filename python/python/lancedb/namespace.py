@@ -515,6 +515,15 @@ class LanceNamespaceDBConnection(DBConnection):
             - "CreateTable": Execute table creation on the namespace server via
               namespace.create_table() instead of using declare_table + local write.
 
+            - "InsertIntoTable": Push down appends and overwrites.
+            - "DeleteFromTable": Push down deletes with a SQL predicate.
+            - "UpdateTable": Push down updates.
+            - "MergeInsertIntoTable": Push down merge inserts.
+            - "CreateTableIndex": Push down index creation.
+
+            Pushed-down writes target the table handle's branch. Checked-out versions
+            are read-only, and unsupported options are rejected before writing.
+
             Default is None (no pushdown, all operations run locally).
         namespace_client_impl : Optional[str]
             The namespace implementation name used to create this connection.
@@ -1242,6 +1251,15 @@ class AsyncLanceNamespaceDBConnection:
             - "CreateTable": Execute table creation on the namespace server via
               namespace.create_table() instead of using declare_table + local write.
 
+            - "InsertIntoTable": Push down appends and overwrites.
+            - "DeleteFromTable": Push down deletes with a SQL predicate.
+            - "UpdateTable": Push down updates.
+            - "MergeInsertIntoTable": Push down merge inserts.
+            - "CreateTableIndex": Push down index creation.
+
+            Pushed-down writes target the table handle's branch. Checked-out versions
+            are read-only, and unsupported options are rejected before writing.
+
             Default is None (no pushdown, all operations run locally).
         namespace_client_impl : Optional[str]
             The namespace implementation name used to create this connection.
@@ -1885,6 +1903,15 @@ def connect_namespace(
         - "CreateTable": Execute table creation on the namespace server via
           namespace.create_table() instead of using declare_table + local write.
 
+        - "InsertIntoTable": Push down appends and overwrites.
+        - "DeleteFromTable": Push down deletes with a SQL predicate.
+        - "UpdateTable": Push down updates.
+        - "MergeInsertIntoTable": Push down merge inserts.
+        - "CreateTableIndex": Push down index creation.
+
+        Pushed-down writes target the table handle's branch. Checked-out versions
+        are read-only, and unsupported options are rejected before writing.
+
         Default is None (no pushdown, all operations run locally).
 
     Returns
@@ -1977,6 +2004,15 @@ def connect_namespace_async(
           client and require access to the table storage.
         - "CreateTable": Execute table creation on the namespace server via
           namespace.create_table() instead of using declare_table + local write.
+
+        - "InsertIntoTable": Push down appends and overwrites.
+        - "DeleteFromTable": Push down deletes with a SQL predicate.
+        - "UpdateTable": Push down updates.
+        - "MergeInsertIntoTable": Push down merge inserts.
+        - "CreateTableIndex": Push down index creation.
+
+        Pushed-down writes target the table handle's branch. Checked-out versions
+        are read-only, and unsupported options are rejected before writing.
 
         Default is None (no pushdown, all operations run locally).
 

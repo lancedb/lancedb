@@ -6226,6 +6226,20 @@ class LanceTable(Table):
             target_partition_size=target_partition_size,
         )
         is_legacy = self._is_legacy_create_index_call(metric, config, legacy_params)
+        if "CreateTableIndex" in self._pushdown_operations:
+            if (
+                accelerator is not None
+                or getattr(config, "accelerator", None) is not None
+            ):
+                self._ensure_mutable()
+                raise NotImplementedError(
+                    "CreateTableIndex namespace pushdown does not support accelerator"
+                )
+            if index_cache_size is not None:
+                raise NotImplementedError(
+                    "CreateTableIndex namespace pushdown does not support "
+                    "index_cache_size"
+                )
 
         if is_legacy:
             warnings.warn(
@@ -6368,6 +6382,14 @@ class LanceTable(Table):
         ``wait_for_index`` and account for the replacement caveat described in
         [create_index][lancedb.table.Table.create_index].
         """
+        if (
+            "CreateTableIndex" in self._pushdown_operations
+            and getattr(config, "accelerator", None) is not None
+        ):
+            self._ensure_mutable()
+            raise NotImplementedError(
+                "CreateTableIndex namespace pushdown does not support accelerator"
+            )
         return Job(
             LOOP.run(
                 self._table.create_index_async(
@@ -8918,6 +8940,13 @@ class AsyncTable:
                     " BTree, Bitmap, LabelList, Fm, NGram, ZoneMap, RTree,"
                     " ScalarPlugin, BloomFilter, or FTS, but got " + str(type(config))
                 )
+        if (
+            "CreateTableIndex" in self._pushdown_operations
+            and getattr(config, "accelerator", None) is not None
+        ):
+            raise NotImplementedError(
+                "CreateTableIndex namespace pushdown does not support accelerator"
+            )
         try:
             await self._inner.create_index(
                 column,
@@ -8980,6 +9009,13 @@ class AsyncTable:
         ``wait_for_index`` and account for the replacement caveat described in
         [create_index][lancedb.table.AsyncTable.create_index].
         """
+        if (
+            "CreateTableIndex" in self._pushdown_operations
+            and getattr(config, "accelerator", None) is not None
+        ):
+            raise NotImplementedError(
+                "CreateTableIndex namespace pushdown does not support accelerator"
+            )
         job = await self._inner.create_index_async(
             column,
             index=config,
