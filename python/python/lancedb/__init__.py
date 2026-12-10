@@ -224,7 +224,9 @@ def connect(
         A session to use for this connection. Sessions allow you to configure
         cache sizes for index and metadata caches, which can significantly
         impact memory use and performance. They can also be re-used across
-        multiple connections to share the same cache state.
+        multiple connections to share the same cache state. A session's
+        [ObjectStoreRegistry][lancedb.ObjectStoreRegistry] can add object store
+        providers for other URI schemes.
     namespace_client_impl : str, optional
         When provided along with ``namespace_client_properties``, ``connect``
         returns a namespace-backed connection by delegating to
@@ -591,7 +593,9 @@ async def connect_async(
         A session to use for this connection. Sessions allow you to configure
         cache sizes for index and metadata caches, which can significantly
         impact memory use and performance. They can also be re-used across
-        multiple connections to share the same cache state.
+        multiple connections to share the same cache state. A session's
+        [ObjectStoreRegistry][lancedb.ObjectStoreRegistry] can add object store
+        providers for other URI schemes.
     manifest_enabled : bool, default False
         When true for LanceDB Embedded connections, use directory namespace
         manifests as the source of truth for table metadata. Existing
