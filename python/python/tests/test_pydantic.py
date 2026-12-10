@@ -4,7 +4,7 @@
 import json
 from datetime import date, datetime, time, timedelta, timezone
 from enum import Enum
-from typing import Dict, List, Literal, Optional, Tuple
+from typing import Dict, List, Literal, NewType, Optional, Tuple
 
 import numpy as np
 import pyarrow as pa
@@ -224,6 +224,28 @@ def test_homogeneous_tuples_map_to_lists():
 
     assert schema.field("pair").type == pa.list_(pa.int64())
     assert schema.field("many").type == pa.list_(pa.float64())
+
+
+UserId = NewType("UserId", int)
+Label = NewType("Label", str)
+SubLabel = NewType("SubLabel", Label)
+
+
+def test_new_types_map_to_their_supertype():
+    class TestModel(pydantic.BaseModel):
+        user: UserId
+        maybe_user: Optional[UserId]
+        labels: List[Label]
+        sub: SubLabel
+
+    schema = pydantic_to_schema(TestModel)
+
+    assert schema.field("user").type == pa.int64()
+    assert not schema.field("user").nullable
+    assert schema.field("maybe_user").type == pa.int64()
+    assert schema.field("maybe_user").nullable
+    assert schema.field("labels").type == pa.list_(pa.utf8())
+    assert schema.field("sub").type == pa.utf8()
 
 
 def test_dicts_map_to_maps():
