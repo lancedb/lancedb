@@ -131,12 +131,17 @@ class BlobFile(io.RawIOBase):
         return self._inner.is_closed()
 
     def readable(self) -> bool:
+        self._checkClosed()
         return True
 
     def seekable(self) -> bool:
+        self._checkClosed()
         return True
 
     def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if self.closed:
+            raise ValueError("seek of closed file")
+        offset = operator.index(offset)
         if whence == io.SEEK_SET:
             position = offset
         elif whence == io.SEEK_CUR:
@@ -151,6 +156,8 @@ class BlobFile(io.RawIOBase):
         return self._inner.tell()
 
     def tell(self) -> int:
+        if self.closed:
+            raise ValueError("tell of closed file")
         return self._inner.tell()
 
     def size(self) -> int:
