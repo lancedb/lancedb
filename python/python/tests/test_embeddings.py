@@ -448,6 +448,24 @@ def test_openai_variables_survive_metadata_round_trip():
     )
 
 
+@pytest.mark.parametrize("key", ["embedding_functions", b"embedding_functions"])
+@pytest.mark.parametrize("as_bytes", [False, True])
+def test_parse_functions_accepts_str_and_bytes_metadata(key, as_bytes):
+    registry = EmbeddingFunctionRegistry.get_instance()
+    func = MockTextEmbeddingFunction.create()
+    conf = EmbeddingFunctionConfig(
+        vector_column="vector", source_column="text", function=func
+    )
+    raw = registry.get_table_metadata([conf])["embedding_functions"]
+    value = raw if as_bytes else raw.decode("utf-8")
+
+    configs = registry.parse_functions({key: value})
+    assert "vector" in configs
+    assert configs["vector"].source_column == "text"
+    assert configs["vector"].vector_column == "vector"
+    assert isinstance(configs["vector"].function, MockTextEmbeddingFunction)
+
+
 def test_embedding_with_bad_results(tmp_path):
     @register("null-embedding")
     class NullEmbeddingFunction(TextEmbeddingFunction):
