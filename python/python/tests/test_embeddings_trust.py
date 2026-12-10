@@ -963,6 +963,43 @@ def test_restore_does_not_run_enum_missing_hook_before_approval(monkeypatch):
     assert calls == []
 
 
+def test_restore_does_not_run_enum_schema_missing_callback_before_approval(
+    monkeypatch,
+):
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_functions", registry._functions.copy())
+    monkeypatch.setattr(registry, "_safe_to_restore", registry._safe_to_restore.copy())
+    calls = []
+
+    class Mode(str, enum.Enum):
+        FAST = "fast"
+
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source, handler):
+            schema = handler(source)
+
+            def missing(value):
+                calls.append(value)
+                return cls.FAST
+
+            schema["missing"] = missing
+            return schema
+
+    @registry.register("enum-schema-setting", safe_to_restore=True)
+    class EnumSchemaSetting(TextEmbeddingFunction):
+        mode: Mode = Mode.FAST
+
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts):
+            return [[0.0, 0.0] for _ in texts]
+
+    func = restore("enum-schema-setting", {"mode": "other"})
+    assert isinstance(func, UntrustedEmbeddingFunction)
+    assert calls == []
+
+
 @pytest.mark.parametrize("external_validator", [False, True])
 def test_allow_function_still_gates_models_and_endpoints(
     monkeypatch, external_validator
