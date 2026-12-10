@@ -63,6 +63,20 @@ def restore(name: str, model: dict):
     return get_registry().parse_functions(metadata_for(name, model))["vector"].function
 
 
+def test_sentence_transformers_local_model_dir_requires_allowlist(tmp_path):
+    # sentence-transformers imports the modules a local model directory names,
+    # even without trust_remote_code.
+    model = {"name": str(tmp_path), "trust_remote_code": False}
+    func = restore("sentence-transformers", model)
+    assert isinstance(func, UntrustedEmbeddingFunction)
+    with pytest.raises(UntrustedEmbeddingConfigError, match="allow_remote_code"):
+        func.compute_query_embeddings("hello")
+
+    get_registry().allow_remote_code(str(tmp_path))
+    func = restore("sentence-transformers", model)
+    assert isinstance(func, SentenceTransformerEmbeddings)
+
+
 def test_sentence_transformers_does_not_trust_remote_code_by_default():
     assert SentenceTransformerEmbeddings.create().trust_remote_code is False
 
