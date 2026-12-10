@@ -28,6 +28,7 @@ class MyEmbeddingFunction extends EmbeddingFunction {
 ## Extended by
 
 - [`TextEmbeddingFunction`](TextEmbeddingFunction.md)
+- [`UntrustedEmbeddingFunction`](UntrustedEmbeddingFunction.md)
 
 ## Type Parameters
 
@@ -208,9 +209,10 @@ or other resources that are needed for the embedding function to work.
 protected isRetryableError(error): boolean
 ```
 
-Whether an embedding failure should be retried. Authentication errors and
-HTTP 4xx errors are raised immediately, except for 408, 409 and 429.
-Override this method to handle provider-specific errors.
+Whether an embedding failure should be retried. Authentication and table
+metadata approval errors are raised immediately. HTTP 4xx errors also fail
+immediately, except for 408, 409 and 429. Override this method to handle
+provider-specific errors.
 
 #### Parameters
 
@@ -243,6 +245,10 @@ protected resolveVariables(config): Partial<M>
 ```
 
 Apply variables to the config.
+
+Secret variables, the default for
+`EmbeddingFunctionRegistry.setVar`, only resolve in the keys
+returned by [getSensitiveKeys](EmbeddingFunction.md#getsensitivekeys).
 
 #### Parameters
 

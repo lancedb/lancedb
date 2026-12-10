@@ -56,14 +56,15 @@ from ..storage_integration import SecretReference, StorageIntegrationInfo
 from ..view import ViewDescription
 
 if TYPE_CHECKING:
+    from lance_namespace import (
+        LanceNamespace,
+        CreateNamespaceResponse,
+        DescribeNamespaceResponse,
+        DropNamespaceResponse,
+    )
+
     from .._lancedb import GpuClass, JobInfo, Session
 from ..embeddings import EmbeddingFunctionConfig
-from lance_namespace import (
-    LanceNamespace,
-    CreateNamespaceResponse,
-    DescribeNamespaceResponse,
-    DropNamespaceResponse,
-)
 from ..pydantic import LanceModel
 from ..table import Table
 from ..util import validate_table_name

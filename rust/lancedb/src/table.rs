@@ -88,6 +88,7 @@ pub mod delta;
 pub mod freshness;
 pub mod function_column_status;
 pub mod merge;
+mod namespace_pushdown;
 pub mod optimize;
 mod staged_write;
 pub use optimize::CompactionResult;
@@ -4469,12 +4470,7 @@ impl NativeTable {
         let dataset = DatasetConsistencyWrapper::new_latest(dataset, read_consistency_interval);
         let id = Self::build_id(&namespace, name);
 
-        let stored_namespace_client =
-            if pushdown_operations.contains(&NamespaceClientPushdownOperation::QueryTable) {
-                Some(namespace_client)
-            } else {
-                None
-            };
+        let stored_namespace_client = (!pushdown_operations.is_empty()).then_some(namespace_client);
 
         Ok(Self {
             name: name.to_string(),
@@ -4781,12 +4777,7 @@ impl NativeTable {
 
         let id = Self::build_id(&namespace, name);
 
-        let stored_namespace_client =
-            if pushdown_operations.contains(&NamespaceClientPushdownOperation::QueryTable) {
-                Some(namespace_client)
-            } else {
-                None
-            };
+        let stored_namespace_client = (!pushdown_operations.is_empty()).then_some(namespace_client);
 
         Ok(Self {
             name: name.to_string(),
@@ -5196,6 +5187,11 @@ impl BaseTable for NativeTable {
     }
 
     async fn add(&self, mut add: AddDataBuilder) -> Result<AddResult> {
+        if let Some(client) =
+            self.namespace_for_pushdown(NamespaceClientPushdownOperation::InsertIntoTable)
+        {
+            return self.namespace_insert(client.as_ref(), add).await;
+        }
         let table_def = self.table_definition().await?;
 
         self.dataset.ensure_mutable()?;
@@ -5303,6 +5299,14 @@ impl BaseTable for NativeTable {
     }
 
     async fn create_index(&self, opts: IndexBuilder) -> Result<()> {
+        if let Some(client) =
+            self.namespace_for_pushdown(NamespaceClientPushdownOperation::CreateTableIndex)
+        {
+            let (dataset, request) = self.prepare_namespace_index(&opts).await?;
+            return self
+                .namespace_create_index(client.as_ref(), &dataset, request)
+                .await;
+        }
         let Some(prepared) = self.prepare_index(&opts).await? else {
             return Ok(());
         };
@@ -5310,6 +5314,17 @@ impl BaseTable for NativeTable {
     }
 
     async fn create_index_async(&self, opts: IndexBuilder) -> Result<Job> {
+        if let Some(client) =
+            self.namespace_for_pushdown(NamespaceClientPushdownOperation::CreateTableIndex)
+        {
+            let (dataset, request) = self.prepare_namespace_index(&opts).await?;
+            let table = self.clone();
+            return Ok(Job::spawned(tokio::spawn(async move {
+                table
+                    .namespace_create_index(client.as_ref(), &dataset, request)
+                    .await
+            })));
+        }
         // Prepare before spawning so bad input is reported by this call rather
         // than only by the job.
         let Some(prepared) = self.prepare_index(&opts).await? else {
@@ -5342,6 +5357,11 @@ impl BaseTable for NativeTable {
     }
 
     async fn update(&self, update: UpdateBuilder) -> Result<UpdateResult> {
+        if let Some(client) =
+            self.namespace_for_pushdown(NamespaceClientPushdownOperation::UpdateTable)
+        {
+            return self.namespace_update(client.as_ref(), update).await;
+        }
         // Delegate to the submodule implementation
         let result = update::execute_update(self, update).await?;
         self.bump_freshness();
@@ -5414,6 +5434,13 @@ impl BaseTable for NativeTable {
         params: MergeInsertBuilder,
         new_data: Box<dyn Scannable>,
     ) -> Result<MergeResult> {
+        if let Some(client) =
+            self.namespace_for_pushdown(NamespaceClientPushdownOperation::MergeInsertIntoTable)
+        {
+            return self
+                .namespace_merge_insert(client.as_ref(), params, new_data)
+                .await;
+        }
         self.dataset.ensure_mutable()?;
         let source_schema = new_data.schema();
         self.ensure_not_a_view("merge insert into").await?;
@@ -5513,6 +5540,11 @@ impl BaseTable for NativeTable {
 
     /// Delete rows from the table
     async fn delete(&self, predicate: Predicate<'_>) -> Result<DeleteResult> {
+        if let Some(client) =
+            self.namespace_for_pushdown(NamespaceClientPushdownOperation::DeleteFromTable)
+        {
+            return self.namespace_delete(client.as_ref(), predicate).await;
+        }
         let result = delete::execute_delete(self, predicate).await?;
         self.bump_freshness();
         Ok(result)

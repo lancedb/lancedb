@@ -29,6 +29,8 @@ import pyarrow as pa
 import pydantic
 from pydantic_core import CoreSchema, core_schema
 
+from .schema import _validate_vector_dimension
+
 if TYPE_CHECKING:
     from pydantic.fields import FieldInfo
 
@@ -106,6 +108,8 @@ def Vector(
     """
 
     # TODO: make a public parameterized type.
+    dim = _validate_vector_dimension(dim, "dim")
+
     class FixedSizeList(list, FixedSizeListMixin):
         def __repr__(self):
             return f"FixedSizeList(dim={dim})"
@@ -186,6 +190,8 @@ def MultiVector(
     ... ])
     """
 
+    dim = _validate_vector_dimension(dim, "dim")
+
     class MultiVectorList(list, FixedSizeListMixin):
         def __repr__(self):
             return f"MultiVector(dim={dim})"
@@ -226,6 +232,15 @@ def MultiVector(
             )
 
     return MultiVectorList
+
+
+def _raise_bare_multivector_error(*_args):
+    raise TypeError(
+        "MultiVector must be parameterized with a dimension, e.g. MultiVector(128)."
+    )
+
+
+setattr(MultiVector, "__get_pydantic_core_schema__", _raise_bare_multivector_error)
 
 
 def _py_type_to_arrow_type(py_type: Type[Any], field: FieldInfo) -> pa.DataType:

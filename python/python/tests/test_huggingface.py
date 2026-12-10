@@ -117,6 +117,35 @@ def test_bad_hf_dataset(tmp_path: Path, mock_embedding_function, hf_dataset_with
     train_table.add(hf_dataset_with_split)
 
 
+def test_add_hf_dataset_dict_keeps_existing_split_column(
+    tmp_path: Path, hf_dataset_with_split
+):
+    db = lancedb.connect(tmp_path)
+    schema = hf_dataset_with_split["train"].features.arrow_schema
+    table = db.create_table("splits", schema=schema)
+
+    table.add(hf_dataset_with_split)
+
+    assert table.schema.names == ["text", "label", "split"]
+    assert table.to_arrow().to_pylist() == [
+        row for ds in hf_dataset_with_split.values() for row in ds.to_list()
+    ]
+
+
+def test_add_hf_dataset_dict_rejects_mismatched_split_schemas(tmp_path: Path):
+    db = lancedb.connect(tmp_path)
+    train = datasets.Dataset.from_dict({"question": ["q1"], "answer": ["a1"]})
+    # Same columns in a different order would be combined by position.
+    test = datasets.Dataset.from_dict({"answer": ["a2"], "question": ["q2"]})
+    data = datasets.DatasetDict({"train": train, "test": test})
+    schema = train.features.arrow_schema.append(pa.field("split", pa.string()))
+    table = db.create_table("splits", schema=schema)
+
+    with pytest.raises(TypeError, match="must have the same schema"):
+        table.add(data)
+    assert table.count_rows() == 0
+
+
 def test_generator(tmp_path: Path):
     db = lancedb.connect(tmp_path)
 

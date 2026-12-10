@@ -6,6 +6,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from enum import Enum
 from typing import Dict, List, Literal, Optional, Tuple
 
+import numpy as np
 import pyarrow as pa
 from typing import FrozenSet, Set
 import pydantic
@@ -801,6 +802,68 @@ def test_bare_vector_raises_clear_error():
 
     with pytest.raises(TypeError, match=r"Vector must be parameterized.*Vector\(128\)"):
         exec("class TestModel(LanceModel):\n    vector: Vector", namespace)
+
+
+def test_bare_multivector_raises_clear_error():
+    namespace = {
+        "__name__": "test_model_without_pyarrow",
+        "LanceModel": LanceModel,
+        "MultiVector": MultiVector,
+    }
+
+    with pytest.raises(
+        TypeError, match=r"MultiVector must be parameterized.*MultiVector\(128\)"
+    ):
+        exec("class TestModel(LanceModel):\n    vector: MultiVector", namespace)
+
+
+@pytest.mark.parametrize("factory", [Vector, MultiVector])
+def test_pydantic_vector_rejects_invalid_dimensions(factory):
+    for bad in (0, -1, -16):
+        with pytest.raises(ValueError, match="dim must be a positive integer"):
+            factory(bad)
+    for bad in (True, False, 1.5, "128"):
+        with pytest.raises(TypeError, match="dim must be an int"):
+            factory(bad)
+    with pytest.raises(OverflowError, match="32-bit signed integer"):
+        factory(2**31)
+
+
+def test_schema_vector_rejects_invalid_dimensions():
+    import lancedb
+
+    assert lancedb.vector(128) == pa.list_(pa.float32(), 128)
+    for bad in (0, -1, -16):
+        with pytest.raises(ValueError, match="dimension must be a positive integer"):
+            lancedb.vector(bad)
+    for bad in (True, False, 1.5, "128"):
+        with pytest.raises(TypeError, match="dimension must be an int"):
+            lancedb.vector(bad)
+    with pytest.raises(OverflowError, match="32-bit signed integer"):
+        lancedb.vector(2**31)
+
+
+@pytest.mark.parametrize("np_type", [np.int32, np.int64, np.uint16])
+def test_vector_accepts_numpy_integer_dimensions(np_type):
+    import lancedb
+
+    dim = np_type(4)
+    assert lancedb.vector(dim) == pa.list_(pa.float32(), 4)
+
+    class TestModel(LanceModel):
+        vec: Vector(dim)
+        multi: MultiVector(dim)
+
+    schema = TestModel.to_arrow_schema()
+    assert schema.field("vec").type == pa.list_(pa.float32(), 4)
+    assert schema.field("multi").type == pa.list_(pa.list_(pa.float32(), 4))
+    assert type(Vector(dim).dim()) is int
+    assert type(MultiVector(dim).dim()) is int
+
+    with pytest.raises(ValueError, match="dim must be a positive integer"):
+        Vector(np_type(0))
+    with pytest.raises(TypeError, match="dim must be an int"):
+        Vector(np.bool_(True))
 
 
 def test_embedding_vector_list_annotation():

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import json
-from typing import Dict, Mapping, Optional, Set, Tuple, Type, Union
+from typing import Dict, Mapping, Optional, Set, Tuple, Type, TypeVar, Union, cast
 
 from pydantic import TypeAdapter
 
@@ -12,6 +12,9 @@ from .base import (
     EmbeddingFunctionConfig,
     UntrustedEmbeddingFunction,
 )
+
+
+_MetadataKeyT = TypeVar("_MetadataKeyT", bound=Union[bytes, str])
 
 
 def _embedding_column_pairs(
@@ -183,7 +186,7 @@ class EmbeddingFunctionRegistry:
         return list(self._functions)
 
     def parse_functions(
-        self, metadata: Optional[Dict[bytes, bytes]]
+        self, metadata: Optional[Mapping[_MetadataKeyT, Union[bytes, str]]]
     ) -> Dict[str, "EmbeddingFunctionConfig"]:
         """
         Parse the metadata from an arrow table and
@@ -192,26 +195,30 @@ class EmbeddingFunctionRegistry:
 
         Parameters
         ----------
-        metadata : Optional[Dict[bytes, bytes]]
-            The metadata from an arrow table. Note that
-            the keys and values are bytes (pyarrow api)
+        metadata : Optional[Mapping[Union[bytes, str], Union[bytes, str]]]
+            The metadata from an arrow table. Keys and values may be
+            bytes (pyarrow API) or strings.
 
         Returns
         -------
         functions : dict
             A mapping of vector column name to embedding function.
             An empty dict is returned if input is None or does not
-            contain b"embedding_functions".
+            contain b"embedding_functions" / "embedding_functions".
         """
         if metadata is None:
             return {}
-        # Look at both bytes and string keys, since we might use either
-        serialized = metadata.get(
-            b"embedding_functions", metadata.get("embedding_functions")
+        # Look at both bytes and string keys, since we might use either.
+        # Cast only for read-only lookup because Mapping is invariant in its key type.
+        lookup = cast(Mapping[Union[bytes, str], Union[bytes, str]], metadata)
+        serialized = lookup.get(
+            b"embedding_functions", lookup.get("embedding_functions")
         )
         if serialized is None:
             return {}
-        raw_list = json.loads(serialized.decode("utf-8"))
+        if isinstance(serialized, bytes):
+            serialized = serialized.decode("utf-8")
+        raw_list = json.loads(serialized)
         return {
             obj["vector_column"]: EmbeddingFunctionConfig(
                 vector_column=obj["vector_column"],

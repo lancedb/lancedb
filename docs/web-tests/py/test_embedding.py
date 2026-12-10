@@ -89,7 +89,7 @@ def test_embeddings_manual_query():
 
 
 def test_multiple_embedding_columns(monkeypatch):
-    from unittest.mock import Mock
+    from types import SimpleNamespace
 
     import numpy as np
     from lancedb.embeddings import SentenceTransformerEmbeddings
@@ -102,9 +102,14 @@ def test_multiple_embedding_columns(monkeypatch):
         "Alpine hiking": [0.8, 0.0, 0.0, 0.6],
         "feeding sourdough starter": [0.6, 0.0, 0.0, 0.8],
     }
-    model = Mock()
-    model.encode.side_effect = lambda texts, **kwargs: np.asarray(
-        [vectors.get(text, [0.0] * 4) for text in texts]
+
+    def encode(texts, **_kwargs):
+        return np.asarray([vectors.get(text, [0.0] * 4) for text in texts])
+
+    model = SimpleNamespace(
+        encode=encode,
+        encode_document=encode,
+        encode_query=encode,
     )
     monkeypatch.setattr(
         SentenceTransformerEmbeddings, "get_embedding_model", lambda self: model
