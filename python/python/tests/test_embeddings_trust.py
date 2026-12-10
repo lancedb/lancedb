@@ -601,6 +601,20 @@ def test_create_rejects_secret_variable_in_other_field(fresh_variables):
     assert "SECRET123" not in str(exc_info.value)
 
 
+def test_missing_variable_error_mentions_secret_flag(fresh_variables):
+    def notes(**vars):
+        for name, value in vars.items():
+            fresh_variables.set_var(name, value)
+        with pytest.raises(ValueError) as exc_info:
+            restore("sentence-transformers", {"device": "$var:device"})
+        return getattr(exc_info.value, "__notes__", [str(exc_info.value)])
+
+    unset = notes()
+    assert any("secret=False" in note for note in unset)
+    # The same message whether or not a secret variable has that name.
+    assert notes(device="cuda") == unset
+
+
 def test_set_var_secret_flag_can_be_cleared(fresh_variables):
     fresh_variables.set_var("device", "cuda")
     fresh_variables.set_var("device", "cuda", secret=False)
