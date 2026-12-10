@@ -374,6 +374,10 @@ def _pydantic_type_to_arrow_type(tp: Any, field: FieldInfo) -> pa.DataType:
         except TypeError:
             return False
 
+    # A typing.NewType validates and stores as its underlying type.
+    while hasattr(tp, "__supertype__"):
+        tp = tp.__supertype__
+
     if inspect.isclass(tp):
         if _safe_issubclass(tp, pydantic.BaseModel):
             # Struct
