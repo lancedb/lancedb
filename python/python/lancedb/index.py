@@ -1152,6 +1152,7 @@ __all__ = [
     "LabelList",
     "Fm",
     "NGram",
+    "ZoneMap",
     "RTree",
     "ScalarPlugin",
     "BloomFilter",

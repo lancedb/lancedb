@@ -743,6 +743,25 @@ async def test_create_zonemap_index(db_async):
     assert sorted(result["id"].to_pylist()) == list(range(90, 100))
 
 
+def test_index_module_all_exports_all_public_classes():
+    import inspect
+    import lancedb.index as index_module
+
+    exported = set(index_module.__all__)
+    assert "ZoneMap" in exported
+
+    public_classes = {
+        name
+        for name, obj in vars(index_module).items()
+        if not name.startswith("_")
+        and inspect.isclass(obj)
+        and obj.__module__ == index_module.__name__
+    }
+    assert public_classes <= exported
+    for name in index_module.__all__:
+        assert hasattr(index_module, name)
+
+
 def plugin_table_data():
     return pa.table(
         {"id": [1, 2, 3, 4], "text": ["abc", "xyz", None, ""]},
