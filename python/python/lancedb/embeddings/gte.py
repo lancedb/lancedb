@@ -76,8 +76,7 @@ class GteEmbeddings(TextEmbeddingFunction):
             self.name = "gte-mlx"
 
     def loaded_models(self) -> List[Tuple[str, Optional[str]]]:
-        # The MLX model is fixed and ignores `name`. Restoring calls this on
-        # unvalidated settings, so test exactly as get_embedding_model does.
+        # The MLX model is fixed and ignores `name`.
         if self.mlx is True or self._uses_default("name"):
             return []
         return [(self.name, None)]
