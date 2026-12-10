@@ -1142,6 +1142,7 @@ class RemoteTable(Table):
         | pa.RecordBatch
         | pa.RecordBatchReader
         | pl.DataFrame
+        | EmbeddingFunctionConfig
         | None = None,
         *,
         computed: Dict[str, str] | None = None,

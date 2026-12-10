@@ -14,6 +14,7 @@ use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::display::DisplayableExecutionPlan;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
+pub use lance::dataset::BatchUDF;
 pub use lance::dataset::ColumnAlteration;
 pub use lance::dataset::NewColumnTransform;
 pub use lance::dataset::ReadParams;
@@ -4895,6 +4896,21 @@ impl NativeTable {
         Ok(())
     }
 
+    /// Add columns, setting `schema_metadata` in the same commit. See
+    /// [`AddColumnsBuilder::schema_metadata`](add_columns::AddColumnsBuilder::schema_metadata).
+    pub(crate) async fn add_columns_with_schema_metadata(
+        &self,
+        transforms: NewColumnTransform,
+        read_columns: Option<Vec<String>>,
+        schema_metadata: Option<add_columns::SchemaMetadataUpdate>,
+    ) -> Result<AddColumnsResult> {
+        let result =
+            schema_evolution::execute_add_columns(self, transforms, read_columns, schema_metadata)
+                .await?;
+        self.bump_freshness();
+        Ok(result)
+    }
+
     /// Update schema metadata
     pub async fn replace_schema_metadata(
         &self,
@@ -5566,9 +5582,8 @@ impl BaseTable for NativeTable {
         transforms: NewColumnTransform,
         read_columns: Option<Vec<String>>,
     ) -> Result<AddColumnsResult> {
-        let result = schema_evolution::execute_add_columns(self, transforms, read_columns).await?;
-        self.bump_freshness();
-        Ok(result)
+        self.add_columns_with_schema_metadata(transforms, read_columns, None)
+            .await
     }
 
     async fn add_computed_columns(

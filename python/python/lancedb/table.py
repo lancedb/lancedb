@@ -4334,6 +4334,7 @@ class Table(ABC):
         | pa.RecordBatch
         | pa.RecordBatchReader
         | pl.DataFrame
+        | EmbeddingFunctionConfig
         | None = None,
         *,
         computed: Dict[str, str] | None = None,
@@ -4352,7 +4353,8 @@ class Table(ABC):
         ----------
         transforms: Mapping[str, str | FunctionApplication], FunctionApplication,
             pa.Field, List[pa.Field], pa.Schema, pandas.DataFrame,
-            polars.DataFrame, pa.Table, pa.RecordBatch, pa.RecordBatchReader
+            polars.DataFrame, pa.Table, pa.RecordBatch, pa.RecordBatchReader,
+            EmbeddingFunctionConfig
             A map of column name to a SQL expression to use to calculate the
             value of the new column. These expressions will be evaluated for
             each row in the table, and can reference existing columns.
@@ -4376,6 +4378,11 @@ class Table(ABC):
             not match table fragments. Keep the table unchanged between computing
             these values and calling add_columns. Data inputs cannot be combined
             with computed columns. Remote tables do not support data inputs.
+
+            An ``EmbeddingFunctionConfig`` adds its ``vector_column``, embedding
+            ``source_column`` for every existing row, and registers the embedding
+            function in the same commit, so later ``add`` and ``search`` calls
+            use it. Supported only in LanceDB Embedded.
 
         computed: Dict[str, str], optional
             LanceDB Embedded declaration and refresh require a source build with the
@@ -4442,6 +4449,16 @@ class Table(ABC):
         >>> result = table.add_columns(pa.table({"score": [0.25, 0.75]}).to_reader())
         >>> table.to_arrow()["score"].to_pylist()
         [0.25, 0.75]
+
+        Backfill a vector column for articles already stored in LanceDB Embedded.
+
+        >>> from lancedb.embeddings import EmbeddingFunctionConfig, get_registry
+        >>> articles = db.create_table("articles", [{"text": "LanceDB"}])
+        >>> model = get_registry().get("sentence-transformers").create()
+        >>> config = EmbeddingFunctionConfig(
+        ...     source_column="text", vector_column="vector", function=model
+        ... )
+        >>> result = articles.add_columns(config)  # doctest: +SKIP
         """
         _resource_options(
             total_cpu_millis,
@@ -7432,6 +7449,7 @@ class LanceTable(Table):
         | pa.RecordBatch
         | pa.RecordBatchReader
         | pl.DataFrame
+        | EmbeddingFunctionConfig
         | None = None,
         *,
         computed: Dict[str, str] | None = None,
@@ -7450,7 +7468,7 @@ class LanceTable(Table):
             gpu_class=gpu_class,
             gpu_count=gpu_count,
         )
-        return LOOP.run(
+        result = LOOP.run(
             self._table.add_columns(
                 transforms,
                 computed=computed,
@@ -7463,6 +7481,10 @@ class LanceTable(Table):
                 gpu_count=gpu_count,
             )
         )
+        if isinstance(transforms, EmbeddingFunctionConfig):
+            # Drop the cached embedding_functions so search sees the new one.
+            self.__dict__.pop("embedding_functions", None)
+        return result
 
     def refresh_column(
         self,
@@ -10116,6 +10138,7 @@ class AsyncTable:
         | pa.RecordBatch
         | pa.RecordBatchReader
         | pl.DataFrame
+        | EmbeddingFunctionConfig
         | None = None,
         *,
         computed: dict[str, str] | None = None,
@@ -10134,7 +10157,8 @@ class AsyncTable:
         ----------
         transforms: Mapping[str, str | FunctionApplication], FunctionApplication,
             pa.Field, List[pa.Field], pa.Schema, pandas.DataFrame,
-            polars.DataFrame, pa.Table, pa.RecordBatch, pa.RecordBatchReader
+            polars.DataFrame, pa.Table, pa.RecordBatch, pa.RecordBatchReader,
+            EmbeddingFunctionConfig
             A map of column name to a SQL expression to use to calculate the
             value of the new column. These expressions will be evaluated for
             each row in the table, and can reference existing columns.
@@ -10157,6 +10181,11 @@ class AsyncTable:
             not match table fragments. Keep the table unchanged between computing
             these values and calling add_columns. Data inputs cannot be combined
             with computed columns. Remote tables do not support data inputs.
+
+            An ``EmbeddingFunctionConfig`` adds its ``vector_column``, embedding
+            ``source_column`` for every existing row, and registers the embedding
+            function in the same commit, so later ``add`` and ``search`` calls
+            use it. Supported only in LanceDB Embedded.
 
         computed: Dict[str, str], optional
             LanceDB Embedded declaration and refresh require a source build with the
@@ -10206,6 +10235,15 @@ class AsyncTable:
         ...     auto_refresh_enabled=True,
         ...     auto_refresh_interval_seconds=300,
         ... )
+
+        For a LanceDB Embedded table with a ``text`` column, backfill its vectors.
+
+        >>> from lancedb.embeddings import EmbeddingFunctionConfig, get_registry
+        >>> model = get_registry().get("sentence-transformers").create()
+        >>> config = EmbeddingFunctionConfig(
+        ...     source_column="text", vector_column="vector", function=model
+        ... )
+        >>> result = await table.add_columns(config)  # doctest: +SKIP
 
         Returns
         -------
@@ -10302,12 +10340,52 @@ class AsyncTable:
             )
         if transforms is None:
             raise ValueError("add_columns requires transforms or computed columns")
+        if isinstance(transforms, EmbeddingFunctionConfig):
+            return await self._add_embedding_column(transforms)
         if isinstance(transforms, pa.Schema):
             return await self._inner.add_columns_with_schema(transforms)
         if isinstance(transforms, Mapping):
             return await self._inner.add_columns(list(transforms.items()))
         return await self._inner.add_columns_from_reader(
             _into_pyarrow_reader(transforms)
+        )
+
+    async def _add_embedding_column(
+        self, config: EmbeddingFunctionConfig
+    ) -> AddColumnsResult:
+        function = config.function
+        vector_type = pa.list_(pa.float32(), function.ndims())
+        output_schema = pa.schema([pa.field(config.vector_column, vector_type)])
+
+        def embed(batch: pa.RecordBatch) -> pa.RecordBatch:
+            vectors = function.compute_source_embeddings_with_retry(
+                batch[config.source_column]
+            )
+            return pa.record_batch(
+                [pa.array(list(vectors), type=vector_type)], schema=output_schema
+            )
+
+        def update_metadata(schema: pa.Schema) -> dict[str, str]:
+            if config.source_column not in schema.names:
+                raise ValueError(
+                    f"Source column '{config.source_column}' does not exist"
+                )
+            entries = json.loads(
+                (schema.metadata or {}).get(b"embedding_functions", b"[]")
+            )
+            if config.vector_column in schema.names or any(
+                entry["vector_column"] == config.vector_column for entry in entries
+            ):
+                raise ValueError(
+                    f"Column '{config.vector_column}' already exists "
+                    "or has an embedding function"
+                )
+            registry = EmbeddingFunctionRegistry.get_instance()
+            entries.append(registry.function_to_metadata(config))
+            return {"embedding_functions": json.dumps(entries, indent=2)}
+
+        return await self._inner.add_columns_with_udf(
+            output_schema, embed, [config.source_column], update_metadata
         )
 
     async def refresh_column(
