@@ -86,6 +86,12 @@ async def call(obj, method, *args, **kwargs):
     return await result if inspect.isawaitable(result) else result
 
 
+def update_values(table, values):
+    return {
+        "updates" if isinstance(table, lancedb.table.AsyncTable) else "values": values
+    }
+
+
 async def rows(table):
     data = await call(table, "to_arrow")
     return sorted((row["id"], row["kind"], row["text"]) for row in data.to_pylist())
@@ -124,7 +130,10 @@ async def test_namespace_mutations_refresh_handle(
     assert (2, "a", "second") in await rows(table)
 
     update = await call(
-        table, "update", {"text": "O'Reilly"}, where="id = 1 AND kind = 'a'"
+        table,
+        "update",
+        where="id = 1 AND kind = 'a'",
+        **update_values(table, {"text": "O'Reilly"}),
     )
     assert update.version == await call(table, "version") == add.version + 1
     assert update.rows_updated == 1
@@ -132,7 +141,7 @@ async def test_namespace_mutations_refresh_handle(
 
     merge = (
         table.merge_insert(["id", "kind"])
-        .when_matched_update_all("source.text <> 'ignore'")
+        .when_matched_update_all(where="source.text <> 'ignore'")
         .when_not_matched_by_source_delete("kind = 'stale'")
         .use_index(False)
     )
@@ -223,7 +232,7 @@ async def test_namespace_mutations_reject_history_and_options(
     merge = table.merge_insert("id").when_not_matched_insert_all()
     for obj, method, args, kwargs in [
         (table, "add", ([{"id": 7}],), {"mode": "overwrite"}),
-        (table, "update", ({"id": 7},), {}),
+        (table, "update", (), update_values(table, {"id": 7})),
         (merge, "execute", ([{"id": 7}],), {}),
         (table, "delete", ("true",), {}),
         (table, "create_index", ("id",), {"config": BTree()}),
@@ -236,6 +245,8 @@ async def test_namespace_mutations_reject_history_and_options(
     await call(table, "checkout_latest")
     with pytest.raises(NotImplementedError, match="InsertIntoTable.*write_parallelism"):
         await call(table, "add", [{"id": 7}], write_parallelism=2)
+    with pytest.raises(ValueError, match="update predicate must not be empty"):
+        await call(table, "update", where=" ", **update_values(table, {"id": 7}))
     with pytest.raises(NotImplementedError, match="MergeInsertIntoTable.*timeout"):
         await call(merge, "execute", [{"id": 7}], timeout=timedelta(seconds=1))
     with pytest.raises(NotImplementedError, match="CreateTableIndex.*train"):
