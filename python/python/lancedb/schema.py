@@ -10,6 +10,7 @@ import operator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Iterable, Optional
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.ipc
 
@@ -587,7 +588,8 @@ def blob_uri_array(
 
 def _validate_vector_dimension(dimension: int, name: str = "dimension") -> int:
     type_error = f"{name} must be an int, got {type(dimension).__name__}"
-    if isinstance(dimension, bool):
+    # Older NumPy versions give np.bool_ a (deprecated) __index__.
+    if isinstance(dimension, (bool, np.bool_)):
         raise TypeError(type_error)
     try:
         # Also accepts NumPy integers, e.g. from `df["vector"].map(len).max()`.
