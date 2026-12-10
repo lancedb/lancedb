@@ -178,7 +178,7 @@ original vector and the new vector for the same text without calling a provider.
 ### Trusting remote code and custom endpoints {#trusting-remote-code-and-custom-endpoints}
 
 In Python, the embedding definition is stored in the table, so anyone who can write to the table can change it.
-To keep a table from running code or sending data where you didn't intend, two kinds of settings are only honored
+To keep a table from running code or sending data where you didn't intend, the following settings are only honored
 when this process has approved them:
 
 - `trust_remote_code=True`, which runs code from the model's HuggingFace repository.
@@ -370,6 +370,7 @@ In Python, anyone who can write a table controls the embedding settings stored i
 When a table is opened in a new process, a custom embedding function only computes embeddings once you trust its settings, with `get_registry().allow_function("my-embedder")`.
 If the function's settings can't make it load an arbitrary model or send data to an arbitrary URL, register it with `@register("my-embedder", safe_to_restore=True)` instead.
 A function that can should report those models from `loaded_models()` or `remote_code_model()`, and those URLs from `endpoints()`, so each one needs approval.
+
 In TypeScript, anyone who can write a table controls the embedding options stored in it.
 When a table is opened in a new process, a custom embedding function only computes embeddings once you trust its options, with `getRegistry().allowFunction("my-embedder")`.
 If the function's options can't make it load an arbitrary model or send data to an arbitrary URL, register it with `register("my-embedder", { safeToRestore: true })` instead.
