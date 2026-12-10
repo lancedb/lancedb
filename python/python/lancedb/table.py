@@ -9624,6 +9624,8 @@ class AsyncTable:
             raise ValueError("operator requires a string full-text query")
         if query_type == "vector":
             builder = self.query().nearest_to(vector_query)
+            if isinstance(query, str):
+                builder._query_string = query
             if vector_column_name:
                 builder = builder.column(vector_column_name)
             if fast_search is not None:
