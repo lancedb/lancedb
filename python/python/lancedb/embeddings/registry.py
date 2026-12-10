@@ -541,7 +541,13 @@ def _inspector(cls: Type[EmbeddingFunction]) -> Tuple[Type[EmbeddingFunction], b
 
 
 _inspectors: Dict[type, Tuple[type, bool]] = {}
-_TRUSTED_VALIDATOR_MODULES = ("lancedb", "pydantic", "pydantic_core", "builtins")
+_TRUSTED_VALIDATOR_MODULES = (
+    "lancedb",
+    "pydantic",
+    "pydantic_core",
+    "builtins",
+    "enum",
+)
 
 
 def _validation_is_side_effect_free(schema, inspector: type) -> bool:
@@ -556,7 +562,11 @@ def _validation_is_side_effect_free(schema, inspector: type) -> bool:
             return False
     if kind == "dataclass" and schema.get("post_init"):
         return False
-    functions = [schema.get("default_factory"), schema.get("missing")]
+    functions = [schema.get("default_factory")]
+    if kind == "enum":
+        # Newer pydantic versions leave the hook out of the schema but still
+        # call it for unknown values.
+        functions.append(getattr(schema["cls"], "_missing_", None))
     if isinstance(schema.get("function"), dict):
         functions.append(schema["function"].get("function"))
     if not all(f is None or _is_trusted_function(f) for f in functions):
