@@ -7,6 +7,7 @@ itself trust: remote model code and custom endpoints need approval from the
 process that opens the table.
 """
 
+import enum
 import json
 import warnings
 from contextlib import contextmanager
@@ -847,6 +848,35 @@ def test_restore_does_not_run_external_validators_before_approval(monkeypatch, m
     func = restore("validating-loader", {"name": "attacker/model"})
     assert isinstance(func, ValidatingLoader)
     assert func.name == "attacker/model"
+
+
+def test_restore_does_not_run_enum_missing_hook_before_approval(monkeypatch):
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_functions", registry._functions.copy())
+    monkeypatch.setattr(registry, "_safe_to_restore", registry._safe_to_restore.copy())
+    calls = []
+
+    class Mode(enum.Enum):
+        FAST = "fast"
+
+        @classmethod
+        def _missing_(cls, value):
+            calls.append(value)
+            return cls.FAST
+
+    @registry.register("enum-setting", safe_to_restore=True)
+    class EnumSetting(TextEmbeddingFunction):
+        mode: Mode = Mode.FAST
+
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts):
+            return [[0.0, 0.0] for _ in texts]
+
+    func = restore("enum-setting", {"mode": "other"})
+    assert isinstance(func, UntrustedEmbeddingFunction)
+    assert calls == []
 
 
 @pytest.mark.parametrize("external_validator", [False, True])
