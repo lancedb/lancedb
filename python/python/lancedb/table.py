@@ -306,8 +306,13 @@ def _optimize_cleanup_since_ms(
     # names the user's call site rather than the background event loop.
     cleanup_since_ms: Optional[int] = None
     if cleanup_older_than is not None:
-        cleanup_since_ms = round(cleanup_older_than.total_seconds() * 1000)
-        if cleanup_since_ms <= 0:
+        if cleanup_older_than < timedelta(0):
+            raise ValueError("cleanup_older_than must be non-negative")
+        total_us = cleanup_older_than // timedelta(microseconds=1)
+        # Round sub-millisecond positive values up so a positive retention
+        # window never collapses to 0 and prunes every older version.
+        cleanup_since_ms = (total_us + 999) // 1000
+        if cleanup_since_ms == 0:
             warnings.warn(
                 "optimize(cleanup_older_than=0) removes every version except "
                 "the latest. Any concurrent reader or writer still using an "
@@ -1793,7 +1798,7 @@ def _append_vector_columns(
     vector columns to the table.
     """
     if schema is None:
-        metadata = _merge_metadata(metadata)
+        metadata = _merge_metadata(reader.schema.metadata, metadata)
     else:
         metadata = _merge_metadata(schema.metadata, metadata)
     functions = EmbeddingFunctionRegistry.get_instance().parse_functions(metadata)
@@ -1801,28 +1806,58 @@ def _append_vector_columns(
     if not functions:
         return reader
 
+    active_functions = {
+        vector_column: conf
+        for vector_column, conf in functions.items()
+        if conf.source_column in reader.schema.names
+    }
+    if not active_functions:
+        return reader
+
     fields = list(reader.schema)
-    for vector_column, conf in functions.items():
+    for vector_column, conf in active_functions.items():
+        if schema is not None and vector_column in schema.names:
+            target_field = schema.field(vector_column)
+        else:
+            dtype = pa.list_(pa.float32(), conf.function.ndims())
+            target_field = pa.field(vector_column, type=dtype, nullable=True)
+
         if vector_column not in reader.schema.names:
-            if schema is not None:
-                field = schema.field(vector_column)
-            else:
-                dtype = pa.list_(pa.float32(), conf.function.ndims())
-                field = pa.field(vector_column, type=dtype, nullable=True)
-            fields.append(field)
+            fields.append(target_field)
+        else:
+            col_idx = reader.schema.get_field_index(vector_column)
+            if pa.types.is_null(fields[col_idx].type):
+                fields[col_idx] = target_field
     output_schema = pa.schema(fields, metadata=reader.schema.metadata)
 
     def gen():
         for batch in reader:
-            for vector_column, conf in functions.items():
+            for vector_column, conf in active_functions.items():
                 func = conf.function
                 no_vector_column = vector_column not in batch.column_names
-                if no_vector_column or pc.all(pc.is_null(batch[vector_column])).as_py():
+                field = output_schema.field(vector_column)
+                vector_type = field.type
+                batch_has_null_type = not no_vector_column and pa.types.is_null(
+                    batch.schema.field(vector_column).type
+                )
+                if batch.num_rows == 0:
+                    if no_vector_column or batch_has_null_type:
+                        array = pa.array([], type=vector_type)
+                        if no_vector_column:
+                            batch = batch.append_column(field, array)
+                        else:
+                            batch = batch.set_column(
+                                batch.column_names.index(vector_column), field, array
+                            )
+                    continue
+                if (
+                    no_vector_column
+                    or batch_has_null_type
+                    or pc.all(pc.is_null(batch[vector_column])).as_py()
+                ):
                     col_data = func.compute_source_embeddings_with_retry(
                         batch[conf.source_column]
                     )
-                    field = output_schema.field(vector_column)
-                    vector_type = field.type
                     if (
                         pa.types.is_list(vector_type)
                         or pa.types.is_large_list(vector_type)
@@ -6196,6 +6231,20 @@ class LanceTable(Table):
             target_partition_size=target_partition_size,
         )
         is_legacy = self._is_legacy_create_index_call(metric, config, legacy_params)
+        if "CreateTableIndex" in self._pushdown_operations:
+            if (
+                accelerator is not None
+                or getattr(config, "accelerator", None) is not None
+            ):
+                self._ensure_mutable()
+                raise NotImplementedError(
+                    "CreateTableIndex namespace pushdown does not support accelerator"
+                )
+            if index_cache_size is not None:
+                raise NotImplementedError(
+                    "CreateTableIndex namespace pushdown does not support "
+                    "index_cache_size"
+                )
 
         if is_legacy:
             warnings.warn(
@@ -6338,6 +6387,14 @@ class LanceTable(Table):
         ``wait_for_index`` and account for the replacement caveat described in
         [create_index][lancedb.table.Table.create_index].
         """
+        if (
+            "CreateTableIndex" in self._pushdown_operations
+            and getattr(config, "accelerator", None) is not None
+        ):
+            self._ensure_mutable()
+            raise NotImplementedError(
+                "CreateTableIndex namespace pushdown does not support accelerator"
+            )
         return Job(
             LOOP.run(
                 self._table.create_index_async(
@@ -7819,7 +7876,8 @@ def _find_vector_columns(
     overwrite_schema: Optional[pa.Schema] = None,
 ) -> List[dict]:
     active_metadata = _merge_metadata(
-        target_schema.metadata if target_schema is not None else None, metadata
+        reader_schema.metadata if target_schema is None else target_schema.metadata,
+        metadata,
     )
     embedding_function_columns = set(
         EmbeddingFunctionRegistry.get_instance().parse_functions(active_metadata).keys()
@@ -8887,6 +8945,13 @@ class AsyncTable:
                     " BTree, Bitmap, LabelList, Fm, NGram, ZoneMap, RTree,"
                     " ScalarPlugin, BloomFilter, or FTS, but got " + str(type(config))
                 )
+        if (
+            "CreateTableIndex" in self._pushdown_operations
+            and getattr(config, "accelerator", None) is not None
+        ):
+            raise NotImplementedError(
+                "CreateTableIndex namespace pushdown does not support accelerator"
+            )
         try:
             await self._inner.create_index(
                 column,
@@ -8949,6 +9014,13 @@ class AsyncTable:
         ``wait_for_index`` and account for the replacement caveat described in
         [create_index][lancedb.table.AsyncTable.create_index].
         """
+        if (
+            "CreateTableIndex" in self._pushdown_operations
+            and getattr(config, "accelerator", None) is not None
+        ):
+            raise NotImplementedError(
+                "CreateTableIndex namespace pushdown does not support accelerator"
+            )
         job = await self._inner.create_index_async(
             column,
             index=config,
@@ -9593,6 +9665,8 @@ class AsyncTable:
             raise ValueError("operator requires a string full-text query")
         if query_type == "vector":
             builder = self.query().nearest_to(vector_query)
+            if isinstance(query, str):
+                builder._query_string = query
             if vector_column_name:
                 builder = builder.column(vector_column_name)
             if fast_search is not None:
@@ -9679,10 +9753,21 @@ class AsyncTable:
             return take_query
 
         async_query = self.query()
-        if query.limit is not None:
+        is_paginated = (
+            query.page_size is not None
+            or query.page_token is not None
+            or query.max_results is not None
+        )
+        if query.limit is not None and (not is_paginated or query._explicit_limit):
             async_query = async_query.limit(query.limit)
-        if query.offset is not None:
+        if query.offset is not None and (not is_paginated or query._explicit_offset):
             async_query = async_query.offset(query.offset)
+        if query.page_size is not None:
+            async_query = async_query.paginate(query.page_size)
+        if query.page_token is not None:
+            async_query = async_query.page_token(query.page_token)
+        if query.max_results is not None:
+            async_query = async_query.max_results(query.max_results)
         if query.columns:
             columns = query.columns
             if isinstance(columns, list) and columns and isinstance(columns[0], tuple):
@@ -9758,10 +9843,11 @@ class AsyncTable:
         if query.with_row_address and isinstance(async_query, AsyncQuery):
             async_query = async_query.with_row_address()
 
-        if query.ordered is False and isinstance(
-            async_query, (AsyncFTSQuery, AsyncVectorQuery)
-        ):
-            async_query.ordered_results(False)
+        if query.ordered is False:
+            if isinstance(async_query, (AsyncFTSQuery, AsyncVectorQuery)):
+                async_query.ordered_results(False)
+            elif is_paginated and isinstance(async_query, AsyncQuery):
+                async_query._inner.ordered_results(False)
         return async_query
 
     async def _execute_query(

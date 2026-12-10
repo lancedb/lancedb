@@ -93,7 +93,7 @@ def test_embeddings_manual_query():
 
 
 def test_multiple_embedding_columns(monkeypatch):
-    from unittest.mock import Mock
+    from types import SimpleNamespace
 
     import numpy as np
     from lancedb.embeddings import SentenceTransformerEmbeddings
@@ -106,9 +106,14 @@ def test_multiple_embedding_columns(monkeypatch):
         "Alpine hiking": [0.8, 0.0, 0.0, 0.6],
         "feeding sourdough starter": [0.6, 0.0, 0.0, 0.8],
     }
-    model = Mock()
-    model.encode.side_effect = lambda texts, **kwargs: np.asarray(
-        [vectors.get(text, [0.0] * 4) for text in texts]
+
+    def encode(texts, **_kwargs):
+        return np.asarray([vectors.get(text, [0.0] * 4) for text in texts])
+
+    model = SimpleNamespace(
+        encode=encode,
+        encode_document=encode,
+        encode_query=encode,
     )
     monkeypatch.setattr(
         SentenceTransformerEmbeddings, "get_embedding_model", lambda self: model
@@ -176,6 +181,60 @@ def test_multiple_embedding_columns(monkeypatch):
     assert description_match["title"] == "Baking sourdough"
     with pytest.raises(ValueError, match="more than one vector column"):
         table.search("Alpine hiking", query_type="vector")
+
+
+def test_switch_embedding_model():
+    # --8<-- [start:switch_embedding_model]
+    from tempfile import TemporaryDirectory
+
+    import lancedb
+    from lancedb.embeddings import TextEmbeddingFunction, get_registry, register
+    from lancedb.pydantic import LanceModel, Vector
+
+    @register("example-model-revisions")
+    class ExampleEmbedding(TextEmbeddingFunction):
+        revision: str
+
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts, *args, **kwargs):
+            return [[float(self.revision), float(len(text))] for text in texts]
+
+    def document_schema(revision):
+        model = ExampleEmbedding.create(revision=revision)
+
+        class Document(LanceModel):
+            text: str = model.SourceField()
+            vector: Vector(2) = model.VectorField()
+
+        return Document
+
+    with TemporaryDirectory() as path:
+        db = lancedb.connect(path)
+        registry = get_registry()
+        registry.set_var("example_model_revision", "1")
+        db.create_table(
+            "documents",
+            [{"text": "agent"}],
+            schema=document_schema("$var:example_model_revision"),
+        )
+
+        registry.set_var("example_model_revision", "2")
+        original = db.open_table("documents")
+        original_vectors = original.to_arrow()["vector"].to_pylist()
+        source_rows = original.search().select(["text"]).to_arrow()
+        replacement = db.create_table(
+            "documents_v2", source_rows, schema=document_schema("2")
+        )
+        replacement_vectors = replacement.to_arrow()["vector"].to_pylist()
+        print(original_vectors, replacement_vectors)  # [[1.0, 5.0]] [[2.0, 5.0]]
+        # --8<-- [end:switch_embedding_model]
+
+        assert original_vectors == [[1.0, 5.0]]
+        assert replacement_vectors == [[2.0, 5.0]]
+        assert original.search("agent").limit(1).to_list()[0]["_distance"] == 1.0
+        assert replacement.search("agent").limit(1).to_list()[0]["_distance"] == 0.0
 
 
 def test_custom_embedding_function():

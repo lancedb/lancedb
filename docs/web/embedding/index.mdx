@@ -16,6 +16,7 @@ import {
     PyMultipleEmbeddingColumns,
     PyRegisterDevice,
     PyRegisterSecret,
+    PySwitchEmbeddingModel,
     TsOpenaiEmbeddings,
     TsCreateEmbeddingFunction,
     TsManualQuerySearch,
@@ -116,6 +117,7 @@ This is useful for provider secrets and environment-specific settings in Python 
 - You can provide a fallback with `$var:name:default`.
 - Sensitive values such as API keys should be passed through registry variables instead of hardcoding them in config.
 - In Python, variables are secret by default, so they can only be used in sensitive fields such as API keys. Pass `secret=False` to `set_var` for other settings, such as the device.
+- In TypeScript, variables are secret by default, so they can only be used in sensitive keys such as API keys. Pass `{ secret: false }` to `setVar` for other settings, such as the model.
 
 <CodeGroup>
     <CodeBlock filename="Python" language="python" icon="python">
@@ -151,6 +153,28 @@ example above.
 
 Find the full list of arguments for each provider in the [integrations](/integrations/embedding) section.
 
+### Switch embedding models {#switch-embedding-models}
+
+LanceDB keeps the vectors already stored in a table when you change a registry
+setting. If the table's embedding configuration references a registry variable,
+changing that variable can change how the SDK embeds new rows and text queries.
+Use the same model for stored vectors and queries, even when the old and new
+models return vectors of the same size.
+
+To migrate, create a new table with the new model's embedding configuration.
+Copy the source columns and any metadata you want to keep. Omit the old vector
+column from the input so LanceDB generates new vectors. If your original table
+uses a vector index, build an index on the new table after loading it.
+
+This Python example uses a small synthetic embedding function. It prints the
+original vector and the new vector for the same text without calling a provider.
+
+<CodeGroup>
+    <CodeBlock filename="Python" language="python" icon="python">
+    {PySwitchEmbeddingModel}
+    </CodeBlock>
+</CodeGroup>
+
 ### Trusting remote code and custom endpoints {#trusting-remote-code-and-custom-endpoints}
 
 In Python, the embedding definition is stored in the table, so anyone who can write to the table can change it.
@@ -179,6 +203,24 @@ registry.allow_endpoint("http://my-ollama-host:11434")
 </CodeGroup>
 
 Until then, computing embeddings raises `UntrustedEmbeddingConfigError`. Other operations on the table still work.
+
+In TypeScript, the same applies to a `huggingface` model or tokenizer other than the default, which is downloaded
+from the HuggingFace Hub, and to custom endpoints reported by an embedding function. For example, before reopening
+a table in a new process whose embedding function uses `Xenova/bge-small-en-v1.5`:
+
+<CodeGroup>
+```typescript TypeScript icon="square-js"
+import { getRegistry } from "@lancedb/lancedb/embedding";
+
+const registry = getRegistry();
+registry.allowModel("Xenova/bge-small-en-v1.5");
+registry.allowEndpoint("https://my-embedding-host.example/v1");
+
+const table = await db.openTable("docs");
+```
+</CodeGroup>
+
+Until then, computing embeddings throws `UntrustedEmbeddingConfigError`, which names the call to make.
 
 ## Multiple embedding columns {#multiple-embedding-columns}
 
@@ -326,3 +368,7 @@ In Python, anyone who can write a table controls the embedding settings stored i
 When a table is opened in a new process, a custom embedding function only computes embeddings once you trust its settings, with `get_registry().allow_function("my-embedder")`.
 If the function's settings can't make it load an arbitrary model or send data to an arbitrary URL, register it with `@register("my-embedder", safe_to_restore=True)` instead.
 A function that can should report those models from `loaded_models()` or `remote_code_model()`, and those URLs from `endpoints()`, so each one needs approval.
+In TypeScript, anyone who can write a table controls the embedding options stored in it.
+When a table is opened in a new process, a custom embedding function only computes embeddings once you trust its options, with `getRegistry().allowFunction("my-embedder")`.
+If the function's options can't make it load an arbitrary model or send data to an arbitrary URL, register it with `register("my-embedder", { safeToRestore: true })` instead.
+A function that can should report those models from a static `loadedModels(options)` method, and those URLs from a static `endpoints(options)` method, so each one needs approval.

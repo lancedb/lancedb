@@ -11,7 +11,8 @@ use crate::Result;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct DeleteResult {
-    /// The number of rows that were deleted.
+    /// The number of rows that were deleted. For namespace pushdown, this is
+    /// zero if the committed version or its predecessor is unavailable.
     #[serde(default)]
     pub num_deleted_rows: u64,
     // The commit version associated with the operation.

@@ -88,6 +88,10 @@ resumes a listing. Drain the iterator's cached results before saving its token.
 
 ::: lancedb.Session
 
+::: lancedb.ObjectStoreRegistry
+
+::: lancedb.ObjectStoreProvider
+
 ## Catalogs (Synchronous)
 
 Remote catalogs manage databases through a server's root namespace. Opened databases
@@ -823,6 +827,8 @@ with BlobReader(read_range, len(payload)) as reader:
 
 ::: lancedb.functions.LiteralInputBinding
 
+::: lancedb.functions.ExpressionInputBinding
+
 ::: lancedb.functions.OutputMapping
 
 ::: lancedb.functions.AssignmentMapping
@@ -996,6 +1002,8 @@ with table.search().where("year >= 2020").limit(10).to_result(track_total_hits=1
 ```
 
 ::: lancedb.query_result.QueryResult
+
+::: lancedb.query_result.QueryPage
 
 ::: lancedb.query_result.QueryMetadata
 
@@ -1413,6 +1421,18 @@ generic HTTP/SQL exceptions with their transport status and current request ID.
 ::: lancedb.exceptions.JobFailedError
 
 ::: lancedb.exceptions.JobCancelledError
+
+::: lancedb.exceptions.PaginationError
+
+::: lancedb.exceptions.InvalidPageTokenError
+
+::: lancedb.exceptions.SnapshotExpiredError
+
+::: lancedb.exceptions.SnapshotMismatchError
+
+::: lancedb.exceptions.QueryMismatchError
+
+::: lancedb.exceptions.PaginationUnsupportedError
 
 ## Integrations
 

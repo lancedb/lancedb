@@ -37,6 +37,9 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 use tonic::{Request, Response, Status, Streaming};
 
+#[path = "support/index_listing.rs"]
+mod index_listing;
+
 /// The single column the stub server returns, asserted by the tests.
 const ANSWER: i32 = 42;
 const PROFILE_AZURE_ACCOUNT: &str = "cli-profile-account";
@@ -414,21 +417,11 @@ fn spawn_script_flight(
     (task, queries)
 }
 
-async fn run_cli_process(
-    dir: &std::path::Path,
-    args: &[&str],
-    stdin: Option<&str>,
-) -> std::process::Output {
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_lancedb"))
+fn cli_command(dir: &std::path::Path, args: &[&str]) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_lancedb"));
+    command
         .args(args)
         .current_dir(dir)
-        .stdin(if stdin.is_some() {
-            std::process::Stdio::piped()
-        } else {
-            std::process::Stdio::null()
-        })
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
         .env("HOME", dir)
         .env("XDG_DATA_HOME", dir.join("data"))
         .env("XDG_CONFIG_HOME", dir.join("config"))
@@ -439,7 +432,23 @@ async fn run_cli_process(
         .env_remove("LANCEDB_CLIENT_CERT")
         .env_remove("LANCEDB_CLIENT_KEY")
         .env_remove("AZURE_STORAGE_ACCOUNT_NAME")
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    command
+}
+
+async fn run_cli_process(
+    dir: &std::path::Path,
+    args: &[&str],
+    stdin: Option<&str>,
+) -> std::process::Output {
+    let mut child = cli_command(dir, args)
+        .stdin(if stdin.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
     if let Some(input) = stdin {

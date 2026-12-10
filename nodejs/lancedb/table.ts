@@ -2253,25 +2253,32 @@ export class LocalTable extends Table {
 
       const columns =
         typeof ftsColumns === "string" ? [ftsColumns] : (ftsColumns ?? null);
-      return createAutoQuery(this.inner, query, columns, async (metadata) => {
-        const functions = await getRegistry().parseFunctions(
-          new Map([["embedding_functions", metadata]]),
-        );
-        // TODO: Support multiple embedding functions
-        const embeddingFunc = functions.values().next().value;
-        // The route only calls this callback when embedding metadata exists.
-        // parseFunctions either yields a provider or reports malformed metadata.
-        if (!embeddingFunc)
-          throw new Error("Invalid embedding function metadata");
-        return {
-          column: embeddingFunc.vectorColumn,
-          vector: await embeddingFunc.function.computeQueryEmbeddings(query),
-        };
-      });
+      return createAutoQuery(
+        this.inner,
+        query,
+        columns,
+        async (metadata, checkDeadline) => {
+          const functions = await getRegistry().parseFunctions(
+            new Map([["embedding_functions", metadata]]),
+          );
+          checkDeadline?.();
+          // TODO: Support multiple embedding functions
+          const embeddingFunc = functions.values().next().value;
+          // The route only calls this callback when embedding metadata exists.
+          // parseFunctions either yields a provider or reports malformed metadata.
+          if (!embeddingFunc)
+            throw new Error("Invalid embedding function metadata");
+          return {
+            column: embeddingFunc.vectorColumn,
+            vector: await embeddingFunc.function.computeQueryEmbeddings(query),
+          };
+        },
+      );
     }
 
-    return createEmbeddingQuery(this.inner, async () => {
+    return createEmbeddingQuery(this.inner, async (checkDeadline) => {
       const functions = await this.getEmbeddingFunctions();
+      checkDeadline?.();
       // TODO: Support multiple embedding functions
       const embeddingFunc = functions.values().next().value;
       if (!embeddingFunc) {

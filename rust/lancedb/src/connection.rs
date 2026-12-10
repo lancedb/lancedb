@@ -2275,6 +2275,24 @@ pub enum NamespaceClientPushdownOperation {
     /// Execute table creation on the namespace server via `create_table()`
     /// instead of using `declare_table` + local write.
     CreateTable,
+    /// Execute appends and overwrites via `namespace.insert_into_table()`.
+    ///
+    /// The complete input is buffered in client memory as one Arrow IPC payload.
+    /// See [`ConnectNamespaceBuilder::pushdown_operation`] for input sizing
+    /// and commit behavior.
+    InsertIntoTable,
+    /// Execute deletes with a SQL predicate via `namespace.delete_from_table()`.
+    DeleteFromTable,
+    /// Execute updates via `namespace.update_table()`.
+    UpdateTable,
+    /// Execute merge inserts via `namespace.merge_insert_into_table()`.
+    ///
+    /// The complete input is buffered in client memory as one Arrow IPC payload.
+    /// See [`ConnectNamespaceBuilder::pushdown_operation`] for input sizing
+    /// and merge semantics.
+    MergeInsertIntoTable,
+    /// Create indexes via `namespace.create_table_index()`.
+    CreateTableIndex,
 }
 
 pub struct ConnectNamespaceBuilder {
@@ -2394,6 +2412,27 @@ impl ConnectNamespaceBuilder {
     /// Available operations:
     /// - [`NamespaceClientPushdownOperation::QueryTable`]: Execute queries via `namespace.query_table()`
     /// - [`NamespaceClientPushdownOperation::CreateTable`]: Execute table creation via `namespace.create_table()`
+    /// - [`NamespaceClientPushdownOperation::InsertIntoTable`]: Execute appends and overwrites
+    /// - [`NamespaceClientPushdownOperation::DeleteFromTable`]: Execute SQL deletes
+    /// - [`NamespaceClientPushdownOperation::UpdateTable`]: Execute updates
+    /// - [`NamespaceClientPushdownOperation::MergeInsertIntoTable`]: Execute merge inserts
+    /// - [`NamespaceClientPushdownOperation::CreateTableIndex`]: Execute index creation
+    ///
+    /// Mutations with unsupported namespace options return an error before the write.
+    /// Mutations target the handle's branch, and version-pinned handles are read-only.
+    ///
+    /// Insert and merge pushdown buffer the complete Arrow IPC payload in client
+    /// memory before sending a single request, even with a `RecordBatchReader`.
+    /// Use a bounded input whose encoded size fits comfortably in client memory
+    /// and within any server request size limit. For larger sources, omit the
+    /// corresponding pushdown option and use direct LanceDB Embedded ingestion
+    /// on a connection with write access to the table storage.
+    ///
+    /// Splitting an append across calls creates separate commits. Readers can see
+    /// partial results, and earlier appends remain committed if a later call fails.
+    /// Each merge treats its input as the entire source. Splitting it can change
+    /// the result. For example, `when_not_matched_by_source_delete` can delete
+    /// a row whose match appears in another call.
     ///
     /// Some query options cannot be represented in the namespace request. A query
     /// with a nonempty `order_by` executes locally and requires client access to
@@ -2447,11 +2486,13 @@ impl ConnectNamespaceBuilder {
 
 /// Connect to a LanceDB database through a namespace.
 ///
+/// See [`ConnectNamespaceBuilder::pushdown_operation`] for execution options
+/// and input size guidance for pushed-down writes.
+///
 /// # Arguments
 ///
 /// * `ns_impl` - The namespace implementation to use (e.g., "dir" for directory-based, "rest" for REST API)
 /// * `properties` - Configuration properties for the namespace implementation
-/// ```
 pub fn connect_namespace(
     ns_impl: &str,
     properties: HashMap<String, String>,

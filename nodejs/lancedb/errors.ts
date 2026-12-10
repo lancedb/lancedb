@@ -66,6 +66,7 @@ const METADATA_KEYS = [
   "maxConnectFailures",
   "readFailures",
   "maxReadFailures",
+  "snapshotVersion",
 ] as const;
 
 type AnyFn = (...args: unknown[]) => unknown;
@@ -98,6 +99,7 @@ export interface LanceErrorOptions extends ErrorOptions {
   maxConnectFailures?: number;
   readFailures?: number;
   maxReadFailures?: number;
+  snapshotVersion?: number;
 }
 
 interface ErrorPayload {
@@ -126,6 +128,7 @@ interface ErrorPayload {
   maxConnectFailures?: unknown;
   readFailures?: unknown;
   maxReadFailures?: unknown;
+  snapshotVersion?: unknown;
 }
 
 /**
@@ -377,6 +380,26 @@ export class JobCancelledError extends LanceError {
   static override readonly code = "JobCancelled";
 }
 
+/** Machine-readable error codes for cursor-based snapshot pagination failures. */
+export type PaginationErrorCode =
+  | "invalid_token"
+  | "snapshot_expired"
+  | "snapshot_mismatch"
+  | "query_mismatch"
+  | "unsupported";
+
+/** Cursor pagination rejected the token, snapshot, or query shape. */
+export class PaginationError extends LanceError {
+  static override readonly code: PaginationErrorCode = "unsupported";
+  declare readonly code: PaginationErrorCode;
+  readonly snapshotVersion?: number;
+
+  constructor(message: string, options?: LanceErrorOptions) {
+    super(message, options);
+    this.snapshotVersion = options?.snapshotVersion;
+  }
+}
+
 /** The named job does not exist. */
 export class JobNotFoundError extends LanceError {
   static override readonly code = "JobNotFound";
@@ -420,6 +443,11 @@ const ERROR_CLASSES = new Map<string, LanceErrorConstructor>([
   ["JobFailed", JobFailedError],
   ["JobCancelled", JobCancelledError],
   ["JobNotFound", JobNotFoundError],
+  ["invalid_token", PaginationError],
+  ["snapshot_expired", PaginationError],
+  ["snapshot_mismatch", PaginationError],
+  ["query_mismatch", PaginationError],
+  ["unsupported", PaginationError],
 ]);
 
 /** True when `error` was raised by the LanceDB native core. */
@@ -619,6 +647,7 @@ function payloadOptions(
     maxConnectFailures: asNumber(payload.maxConnectFailures),
     readFailures: asNumber(payload.readFailures),
     maxReadFailures: asNumber(payload.maxReadFailures),
+    snapshotVersion: asNumber(payload.snapshotVersion),
   };
 }
 
