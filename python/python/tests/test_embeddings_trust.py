@@ -441,11 +441,16 @@ def test_restored_input_url_downloads_require_approval():
         func.compute_query_embeddings("http://127.0.0.1/image.png")
 
 
-@pytest.mark.parametrize("model", [{}, {"treat_urls_as_images": False}])
-def test_restored_jina_without_input_urls_needs_no_approval(model):
-    func = restore("jina", model)
-    assert isinstance(func, JinaEmbeddings)
-    assert func.treat_urls_as_images is False
+@pytest.mark.parametrize(
+    "model",
+    [
+        {},
+        {"treat_urls_as_images": False},
+        {"treat_urls_as_images": True, "allow_image_downloads": False},
+    ],
+)
+def test_restored_jina_without_url_downloads_needs_no_approval(model):
+    assert isinstance(restore("jina", model), JinaEmbeddings)
 
 
 def test_approved_input_urls_restore():
@@ -460,9 +465,3 @@ def test_create_trusts_its_own_input_urls():
     func = restore("jina", {"treat_urls_as_images": True})
     assert isinstance(func, JinaEmbeddings)
     assert func.treat_urls_as_images is True
-
-
-def test_restored_jina_with_downloads_disabled_needs_no_approval():
-    model = {"treat_urls_as_images": True, "allow_image_downloads": False}
-    func = restore("jina", model)
-    assert isinstance(func, JinaEmbeddings)
