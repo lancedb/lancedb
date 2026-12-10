@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-
+import os
 from typing import List, Optional, Tuple, Union
 
 import numpy as np
@@ -54,6 +54,13 @@ class SentenceTransformerEmbeddings(TextEmbeddingFunction):
 
     def remote_code_model(self) -> Optional[Tuple[str, Optional[str]]]:
         return (self.name, self.revision)
+
+    def loaded_models(self) -> List[Tuple[str, Optional[str]]]:
+        # sentence-transformers imports the modules a local model directory
+        # names, even without trust_remote_code.
+        if os.path.exists(self.name):
+            return [(self.name, self.revision)]
+        return []
 
     @classmethod
     def _legacy_trust_remote_code_default(cls) -> bool:

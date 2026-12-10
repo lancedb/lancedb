@@ -185,6 +185,8 @@ when this process has approved them:
 - Custom endpoints such as OpenAI `base_url`, Ollama `host`, or watsonx `url`, which receive your data and API keys.
 - A non-default model for `open-clip`, `instructor`, `colpali`, `siglip`, or `gte-text`, whose loaders can run code
   from the model repository. Approve it with `allow_remote_code`.
+- A local model directory for `sentence-transformers`, whose loader imports the code the directory names. Approve it
+  with `allow_remote_code`.
 - Any settings for `assetfeed`, `bedrock-text`, `bedrock-image`, or `oci-genai`, whose settings choose where requests
   go. Approve them with `allow_function`.
 
