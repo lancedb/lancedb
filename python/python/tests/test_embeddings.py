@@ -262,6 +262,58 @@ def test_overwrite_partial_python_integer_multivectors(tmp_db, overwrite_embedde
     assert b"embedding_functions" not in (reopened.schema.metadata or {})
 
 
+@pytest.mark.parametrize(
+    "vector_array,expected_first",
+    [
+        (
+            pa.array(
+                [[[6, 7], [8, 9]], None],
+                type=pa.list_(pa.list_(pa.uint8(), 2), 2),
+            ),
+            [[6.0, 7.0], [8.0, 9.0]],
+        ),
+        (
+            pa.array(
+                [[[6, 7]], None],
+                type=pa.list_(pa.list_(pa.uint8(), 2), 1),
+            ),
+            [[6.0, 7.0]],
+        ),
+        (
+            pa.array(
+                [[[6, 7], [8, 9]], None],
+                type=pa.list_(pa.list_(pa.int64()), 2),
+            ),
+            [[6.0, 7.0], [8.0, 9.0]],
+        ),
+    ],
+    ids=[
+        "fixed-outer-2-fixed-inner",
+        "fixed-outer-1-fixed-inner",
+        "fixed-outer-var-inner",
+    ],
+)
+def test_overwrite_partial_fixed_outer_integer_multivectors(
+    tmp_db, overwrite_embedder, vector_array, expected_first
+):
+    schema = _overwrite_embedding_schema(
+        overwrite_embedder.create(value=0.25, multi_vector=True),
+        pa.list_(pa.list_(pa.float32(), 2)),
+    )
+    table = tmp_db.create_table("docs", schema=schema)
+    data = pa.table({"text": ["manual", "new"], "vector": vector_array})
+
+    table.add(data, mode="overwrite")
+
+    reopened = tmp_db.open_table("docs")
+    assert reopened.schema.field("vector").type == pa.list_(pa.list_(pa.float32(), 2))
+    assert reopened.to_arrow()["vector"].to_pylist() == [
+        expected_first,
+        [[0.25, 3.0], [0.25, 0.0]],
+    ]
+    assert reopened.schema.metadata == schema.metadata
+
+
 def test_overwrite_partial_uint8_vectors_preserved_for_uint8_schema(
     tmp_db, overwrite_embedder
 ):

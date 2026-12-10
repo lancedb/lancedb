@@ -8322,18 +8322,20 @@ def _promote_integer_vector_type(
             return pa.list_(target_type.value_type, input_type.list_size)
         make_list = pa.large_list if pa.types.is_large_list(input_type) else pa.list_
         return make_list(pa.float64())
-    if (
-        (pa.types.is_list(target_type) or pa.types.is_large_list(target_type))
-        and (pa.types.is_list(input_type) or pa.types.is_large_list(input_type))
-        and pa.types.is_fixed_size_list(target_type.value_type)
-        and _is_list_like(input_type.value_type)
-    ):
+    if _is_list_like(target_type) and _is_list_like(input_type):
         promoted_inner = _promote_integer_vector_type(
             input_type.value_type, target_type.value_type
         )
         if promoted_inner is not None:
+            if pa.types.is_fixed_size_list(input_type) and pa.types.is_fixed_size_list(
+                target_type
+            ):
+                return pa.list_(promoted_inner, input_type.list_size)
             make_list = (
-                pa.large_list if pa.types.is_large_list(input_type) else pa.list_
+                pa.large_list
+                if pa.types.is_large_list(input_type)
+                or pa.types.is_large_list(target_type)
+                else pa.list_
             )
             return make_list(promoted_inner)
     return None
