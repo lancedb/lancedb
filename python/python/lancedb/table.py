@@ -77,7 +77,11 @@ import pyarrow.fs as pa_fs
 import numpy as np
 
 from .common import DATA, VEC, VECTOR_COLUMN_NAME
-from .embeddings import EmbeddingFunctionConfig, EmbeddingFunctionRegistry
+from .embeddings import (
+    EmbeddingFunction,
+    EmbeddingFunctionConfig,
+    EmbeddingFunctionRegistry,
+)
 from .embeddings.registry import _embedding_column_pairs, _embedding_for_column
 from .index import (
     BTree,
@@ -949,6 +953,8 @@ async def _prepare_add_data(
     mode: AddMode,
     on_bad_vectors: Optional[OnBadVectorsType],
     fill_value: Optional[float],
+    *,
+    inherit_embeddings_on_overwrite: bool = True,
 ) -> Scannable:
     data = _serialize_json_values(data, schema)
     typed_table = _rows_to_arrow(data, schema)
@@ -972,7 +978,9 @@ async def _prepare_add_data(
             None,
             on_bad_vectors=on_bad_vectors,
             fill_value=fill_value,
-            overwrite_schema=schema,
+            overwrite_schema=(
+                schema if inherit_embeddings_on_overwrite else schema.remove_metadata()
+            ),
         )
         if blob_v2_column_paths(schema):
             # Plain bytes cannot be inferred as blob v2. Keep matching blob
@@ -996,6 +1004,60 @@ async def _prepare_add_data(
     # that iterator schedules work on LOOP, so peeking on LOOP's own thread
     # would deadlock waiting for itself.
     return await asyncio.to_thread(to_scannable, data)
+
+
+def _overwrite_embedding_schema(
+    incoming: pa.Schema, previous: pa.Schema
+) -> Optional[pa.Schema]:
+    key = b"embedding_functions"
+    raw = (previous.metadata or {}).get(key)
+    if raw is None or key in (incoming.metadata or {}):
+        return None
+
+    configs = json.loads(raw)
+    incoming_fields = {field.name: field for field in incoming}
+    previous_fields = {field.name: field for field in previous}
+    retained = []
+    fields: dict[str, pa.Field] = {}
+    for config in configs:
+        name = config["vector_column"]
+        field = previous_fields.get(name)
+        if config["source_column"] not in incoming_fields or field is None:
+            continue
+        if not _is_list_like(field.type):
+            continue
+        replacement = incoming_fields.get(name)
+        if replacement is not None and not _compatible_overwrite_vector_type(
+            replacement.type, field.type
+        ):
+            continue
+        retained.append(config)
+        fields[name] = field
+
+    if not retained:
+        return None
+    # Keep the serialized model arguments, including any $var references.
+    if len(retained) != len(configs):
+        raw = json.dumps(retained).encode("utf-8")
+    return pa.schema(fields.values(), metadata={key: raw})
+
+
+def _compatible_overwrite_vector_type(incoming: pa.DataType, old: pa.DataType) -> bool:
+    if pa.types.is_null(incoming):
+        return True
+    if _is_list_like(old):
+        if not _is_list_like(incoming):
+            return False
+        if (
+            pa.types.is_fixed_size_list(incoming)
+            and pa.types.is_fixed_size_list(old)
+            and incoming.list_size != old.list_size
+        ):
+            return False
+        return _compatible_overwrite_vector_type(incoming.value_type, old.value_type)
+    return (pa.types.is_floating(incoming) or pa.types.is_integer(incoming)) and (
+        pa.types.is_floating(old) or pa.types.is_integer(old)
+    )
 
 
 def _sanitize_data(
@@ -1029,9 +1091,9 @@ def _sanitize_data(
         The target schema will be filtered to only include columns that are present
         in the input table before casting.
     overwrite_schema : Optional[pa.Schema], default None
-        For an overwrite, use existing fixed-size vector fields as a fallback
-        for parent nullability. Infer the replacement types and dimensions from
-        the incoming data.
+        For an overwrite, inherit applicable embedding metadata and use its
+        vector fields for generated columns. Use existing fixed-size vector
+        fields as a fallback for parent nullability during inference.
     metadata : Optional[dict], default None
         The embedding metadata to add to the schema.
     on_bad_vectors : Literal["error", "drop", "fill", "null"], default "error"
@@ -1047,7 +1109,20 @@ def _sanitize_data(
     # 2. If `allow_subschemas` is True, there might be columns missing.
     reader = _into_pyarrow_reader(data, target_schema)
 
-    reader = _append_vector_columns(reader, target_schema, metadata=metadata)
+    inherited_embeddings = None
+    if overwrite_schema is not None and target_schema is None and metadata is None:
+        inherited_embeddings = _overwrite_embedding_schema(
+            reader.schema, overwrite_schema
+        )
+        if inherited_embeddings is not None:
+            metadata = inherited_embeddings.metadata
+
+    reader = _append_vector_columns(
+        reader,
+        inherited_embeddings if inherited_embeddings is not None else target_schema,
+        metadata=metadata,
+        fill_partial_vectors=overwrite_schema is not None,
+    )
 
     # This happens before the cast so we can fix vector columns with
     # incorrect lengths before they are cast to FSL.
@@ -1061,7 +1136,19 @@ def _sanitize_data(
     )
 
     if target_schema is None:
-        target_schema, reader = _infer_target_schema(reader)
+        vector_columns = (
+            inherited_embeddings.names if inherited_embeddings is not None else ()
+        )
+        inferred_schema, reader = _infer_target_schema(reader, vector_columns)
+        if inherited_embeddings is not None and not inferred_schema.equals(
+            reader.schema
+        ):
+            # Inference can give a list a different width from the prior vector.
+            retained = _overwrite_embedding_schema(
+                inferred_schema, inherited_embeddings
+            )
+            metadata = retained.metadata if retained is not None else None
+        target_schema = inferred_schema
 
     if metadata:
         target_schema = target_schema.with_metadata(
@@ -1792,6 +1879,7 @@ def _append_vector_columns(
     schema: Optional[pa.Schema] = None,
     *,
     metadata: Optional[dict] = None,
+    fill_partial_vectors: bool = False,
 ) -> pa.RecordBatchReader:
     """
     Use the embedding function to automatically embed the source columns and add the
@@ -1801,47 +1889,79 @@ def _append_vector_columns(
         metadata = _merge_metadata(reader.schema.metadata, metadata)
     else:
         metadata = _merge_metadata(schema.metadata, metadata)
-    functions = EmbeddingFunctionRegistry.get_instance().parse_functions(metadata)
-
-    if not functions:
-        return reader
-
+    configs = {
+        config["vector_column"]: config
+        for config in json.loads(metadata.get(b"embedding_functions", b"[]"))
+    }
     active_functions = {
-        vector_column: conf
-        for vector_column, conf in functions.items()
-        if conf.source_column in reader.schema.names
+        vector_column: config
+        for vector_column, config in configs.items()
+        if config["source_column"] in reader.schema.names
     }
     if not active_functions:
         return reader
 
-    fields = list(reader.schema)
-    for vector_column, conf in active_functions.items():
-        if schema is not None and vector_column in schema.names:
-            target_field = schema.field(vector_column)
-        else:
-            dtype = pa.list_(pa.float32(), conf.function.ndims())
-            target_field = pa.field(vector_column, type=dtype, nullable=True)
+    # Fully precomputed vectors do not need the model or its credentials.
+    functions: dict[str, EmbeddingFunction] = {}
 
-        if vector_column not in reader.schema.names:
-            fields.append(target_field)
-        else:
-            col_idx = reader.schema.get_field_index(vector_column)
-            if pa.types.is_null(fields[col_idx].type):
+    def embedding_function(vector_column: str) -> EmbeddingFunction:
+        if vector_column not in functions:
+            config = active_functions[vector_column]
+            registry = EmbeddingFunctionRegistry.get_instance()
+            functions[vector_column] = registry._restore(
+                config["name"], config["model"]
+            )
+        return functions[vector_column]
+
+    fields = list(reader.schema)
+    for vector_column in active_functions:
+        col_idx = reader.schema.get_field_index(vector_column)
+        input_type = pa.null() if col_idx == -1 else fields[col_idx].type
+        target_field = (
+            schema.field(vector_column)
+            if schema is not None and vector_column in schema.names
+            else None
+        )
+        if pa.types.is_null(input_type):
+            if target_field is None:
+                dim = embedding_function(vector_column).ndims()
+                target_field = pa.field(vector_column, pa.list_(pa.float32(), dim))
+            if col_idx == -1:
+                fields.append(target_field)
+            else:
                 fields[col_idx] = target_field
+        elif (
+            fill_partial_vectors
+            and target_field is not None
+            and _is_floating_list_type(target_field.type)
+            and _is_list_like(input_type)
+            and not pa.types.is_fixed_size_list(input_type)
+            and pa.types.is_integer(input_type.value_type)
+        ):
+            # An inferred integer list may need to hold fractional embeddings.
+            make_list = (
+                pa.large_list if pa.types.is_large_list(input_type) else pa.list_
+            )
+            fields[col_idx] = fields[col_idx].with_type(make_list(pa.float64()))
     output_schema = pa.schema(fields, metadata=reader.schema.metadata)
 
     def gen():
         for batch in reader:
-            for vector_column, conf in active_functions.items():
-                func = conf.function
+            for vector_column, config in active_functions.items():
                 no_vector_column = vector_column not in batch.column_names
                 field = output_schema.field(vector_column)
                 vector_type = field.type
-                batch_has_null_type = not no_vector_column and pa.types.is_null(
-                    batch.schema.field(vector_column).type
-                )
+                vectors = None if no_vector_column else batch[vector_column]
+                if vectors is not None:
+                    if pa.types.is_null(vectors.type):
+                        vectors = None
+                    elif vectors.type != vector_type:
+                        vectors = vectors.cast(vector_type)
+                        batch = batch.set_column(
+                            batch.schema.get_field_index(vector_column), field, vectors
+                        )
                 if batch.num_rows == 0:
-                    if no_vector_column or batch_has_null_type:
+                    if vectors is None:
                         array = pa.array([], type=vector_type)
                         if no_vector_column:
                             batch = batch.append_column(field, array)
@@ -1851,13 +1971,17 @@ def _append_vector_columns(
                             )
                     continue
                 if (
-                    no_vector_column
-                    or batch_has_null_type
-                    or pc.all(pc.is_null(batch[vector_column])).as_py()
+                    vectors is None
+                    or vectors.null_count == batch.num_rows
+                    or (fill_partial_vectors and vectors.null_count)
                 ):
-                    col_data = func.compute_source_embeddings_with_retry(
-                        batch[conf.source_column]
-                    )
+                    func = embedding_function(vector_column)
+                    source = batch[config["source_column"]]
+                    missing_rows = None
+                    if vectors is not None and vectors.null_count < batch.num_rows:
+                        missing_rows = pc.is_null(vectors)
+                        source = source.filter(missing_rows)
+                    col_data = func.compute_source_embeddings_with_retry(source)
                     if (
                         pa.types.is_list(vector_type)
                         or pa.types.is_large_list(vector_type)
@@ -1895,6 +2019,13 @@ def _append_vector_columns(
                             for v in col_data
                         ]
                     array = pa.array(col_data, type=vector_type)
+                    if vectors is not None and missing_rows is not None:
+                        # Select generated vectors only for null vector rows.
+                        indices = np.arange(batch.num_rows)
+                        indices[missing_rows.to_numpy(zero_copy_only=False)] = (
+                            np.arange(batch.num_rows, batch.num_rows + len(array))
+                        )
+                        array = pc.take(pa.concat_arrays([vectors, array]), indices)
                     if no_vector_column:
                         batch = batch.append_column(field, array)
                     else:
@@ -2148,6 +2279,21 @@ class Table(ABC):
         """
         Get a mapping from vector column name to it's configured embedding function.
         """
+
+    _embedding_functions_cache: (
+        tuple[bytes | None, Dict[str, EmbeddingFunctionConfig]] | None
+    ) = None
+
+    def _get_embedding_functions(self) -> Dict[str, EmbeddingFunctionConfig]:
+        metadata = self.schema.metadata
+        raw = (metadata or {}).get(b"embedding_functions")
+        cached = self._embedding_functions_cache
+        if cached is None or cached[0] != raw:
+            functions = EmbeddingFunctionRegistry.get_instance().parse_functions(
+                metadata
+            )
+            cached = self._embedding_functions_cache = (raw, functions)
+        return cached[1]
 
     @abstractmethod
     def count_rows(self, filter: Optional[str] = None) -> int:
@@ -6864,7 +7010,7 @@ class LanceTable(Table):
         )
         self.checkout_latest()
 
-    @cached_property
+    @property
     def embedding_functions(self) -> Dict[str, EmbeddingFunctionConfig]:
         """
         Get the embedding functions for the table
@@ -6875,9 +7021,7 @@ class LanceTable(Table):
             A mapping of the vector column to the embedding function
             or empty dict if not configured.
         """
-        return EmbeddingFunctionRegistry.get_instance().parse_functions(
-            self.schema.metadata
-        )
+        return self._get_embedding_functions()
 
     @classmethod
     def create(
@@ -7879,9 +8023,10 @@ def _find_vector_columns(
         reader_schema.metadata if target_schema is None else target_schema.metadata,
         metadata,
     )
-    embedding_function_columns = set(
-        EmbeddingFunctionRegistry.get_instance().parse_functions(active_metadata).keys()
-    )
+    embedding_function_columns = {
+        config["vector_column"]
+        for config in json.loads(active_metadata.get(b"embedding_functions", b"[]"))
+    }
     if target_schema is None:
         existing_fields = (
             {field.name: field for field in overwrite_schema}
@@ -8197,6 +8342,7 @@ def _name_suggests_vector_column(field_name: str) -> bool:
 
 def _infer_target_schema(
     reader: pa.RecordBatchReader,
+    embedding_columns: Sequence[str] = (),
 ) -> Tuple[pa.Schema, pa.RecordBatchReader]:
     schema = reader.schema
     peeked = None
@@ -8206,7 +8352,9 @@ def _infer_target_schema(
             field.type
         )
 
-        if _name_suggests_vector_column(field.name) and is_list_type:
+        if is_list_type and (
+            field.name in embedding_columns or _name_suggests_vector_column(field.name)
+        ):
             if peeked is None:
                 # Sanitization can remove every row in an earlier batch. Peek
                 # at the first surviving batch rather than inferring from no rows.
@@ -12039,7 +12187,13 @@ class AsyncStagedWrite:
                 else chain((first,), data)
             )
         prepared = await _prepare_add_data(
-            data, schema, self._inner.mode(), on_bad_vectors, fill_value
+            data,
+            schema,
+            self._inner.mode(),
+            on_bad_vectors,
+            fill_value,
+            # Enterprise staged overwrites require empty schema metadata.
+            inherit_embeddings_on_overwrite=False,
         )
         try:
             await self._inner.add(prepared, idempotency_key)

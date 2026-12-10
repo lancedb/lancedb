@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from datetime import datetime, timedelta
 import deprecation
 import logging
-from functools import cached_property, wraps
+from functools import wraps
 import os
 from typing import (
     TYPE_CHECKING,
@@ -70,7 +70,6 @@ import pyarrow as pa
 from lancedb.common import DATA, VECTOR_COLUMN_NAME
 from lancedb._blob import validate_blob_mode
 from lancedb.merge import LanceMergeInsertBuilder
-from lancedb.embeddings import EmbeddingFunctionRegistry
 from lancedb.table import _normalize_progress
 
 from ..query import (
@@ -272,7 +271,7 @@ class RemoteTable(Table):
         handle._checkout_version = version
         return handle
 
-    @cached_property
+    @property
     def embedding_functions(self) -> Dict[str, EmbeddingFunctionConfig]:
         """
         Get the embedding functions for the table
@@ -283,9 +282,7 @@ class RemoteTable(Table):
             A mapping of the vector column to the embedding function
             or empty dict if not configured.
         """
-        return EmbeddingFunctionRegistry.get_instance().parse_functions(
-            self.schema.metadata
-        )
+        return self._get_embedding_functions()
 
     def list_versions(self):
         """List all versions of the table"""

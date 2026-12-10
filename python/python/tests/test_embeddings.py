@@ -26,6 +26,7 @@ from lancedb.embeddings.base import TextEmbeddingFunction
 from lancedb.embeddings.registry import get_registry, register
 from lancedb.embeddings.utils import retry
 from lancedb.pydantic import LanceModel, Vector
+from lancedb.remote.table import RemoteTable
 
 
 @pytest.fixture(autouse=True)
@@ -48,6 +49,298 @@ def embedding_schema():
         vector: Vector(func.ndims()) = func.VectorField()
 
     return Doc
+
+
+@pytest.fixture
+def overwrite_embedder():
+    @register("overwrite-testing")
+    class OverwriteEmbeddingFunction(TextEmbeddingFunction):
+        value: Union[int, float] = 1
+        multi_vector: bool = False
+        token: Optional[str] = None
+
+        @staticmethod
+        def sensitive_keys():
+            return ["token"]
+
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts):
+            if self.multi_vector:
+                return [[[self.value, len(text)], [self.value, 0]] for text in texts]
+            return [[self.value, len(text)] for text in texts]
+
+    return OverwriteEmbeddingFunction
+
+
+def _overwrite_embedding_metadata(function, source="text", *, vector_column="vector"):
+    return get_registry().get_table_metadata(
+        [
+            EmbeddingFunctionConfig(
+                source_column=source, vector_column=vector_column, function=function
+            )
+        ]
+    )
+
+
+def _overwrite_embedding_schema(
+    function,
+    vector_type=pa.list_(pa.float32(), 2),
+    *,
+    nullable=True,
+    vector_column="vector",
+):
+    return pa.schema(
+        [
+            pa.field("text", pa.string()),
+            pa.field(vector_column, vector_type, nullable=nullable),
+        ],
+        metadata=_overwrite_embedding_metadata(function, vector_column=vector_column),
+    )
+
+
+def test_overwrite_reuses_embedding_function(tmp_db, overwrite_embedder):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create())
+    table = tmp_db.create_table("docs", [{"text": "old"}], schema=schema)
+
+    table.add([{"text": "new"}], mode="overwrite")
+
+    assert table.to_arrow().to_pylist() == [{"text": "new", "vector": [1, 3]}]
+    assert table.schema.metadata == schema.metadata
+    reopened = tmp_db.open_table("docs")
+    reopened.add([{"text": "newer"}])
+    result = reopened.search("newer", query_type="vector").limit(1).to_list()
+    assert result[0]["text"] == "newer"
+
+
+@pytest.mark.asyncio
+async def test_async_overwrite_reuses_embedding_function(
+    tmp_db_async, overwrite_embedder
+):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create())
+    table = await tmp_db_async.create_table("docs", [{"text": "old"}], schema=schema)
+
+    await table.add([{"text": "new"}], mode="overwrite")
+
+    assert (await table.to_arrow()).to_pylist() == [{"text": "new", "vector": [1, 3]}]
+    assert (await table.schema()).metadata == schema.metadata
+    reopened = await tmp_db_async.open_table("docs")
+    await reopened.add([{"text": "newer"}])
+    query = await reopened.search("newer", query_type="vector")
+    result = await query.limit(1).to_list()
+    assert result[0]["text"] == "newer"
+
+
+@pytest.mark.parametrize(
+    "second_vector", [[8.0, 9.0], None], ids=["precomputed", "null"]
+)
+def test_overwrite_preserves_provided_embeddings(
+    tmp_db, overwrite_embedder, second_vector
+):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create())
+    table = tmp_db.create_table("docs", schema=schema)
+    replacement = pa.table(
+        {"text": ["first", "second"], "vector": [[6.0, 7.0], second_vector]},
+        schema=schema.with_metadata({b"origin": b"replacement"}),
+    )
+
+    table.add(replacement, mode="overwrite")
+
+    expected_second = [1.0, 6.0] if second_vector is None else second_vector
+    assert table.to_arrow()["vector"].to_pylist() == [[6.0, 7.0], expected_second]
+    assert table.schema.metadata == {b"origin": b"replacement", **schema.metadata}
+
+
+def test_overwrite_fills_null_vectors_with_fractional_embeddings(
+    tmp_db, overwrite_embedder
+):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create(value=1.5))
+    table = tmp_db.create_table("docs", schema=schema)
+
+    table.add(
+        [{"text": "first", "vector": [6, 7]}, {"text": "second", "vector": None}],
+        mode="overwrite",
+    )
+
+    assert table.to_arrow()["vector"].to_pylist() == [[6.0, 7.0], [1.5, 6.0]]
+    assert table.schema.metadata == schema.metadata
+
+
+def test_overwrite_keeps_named_vector_searchable(tmp_db, overwrite_embedder):
+    schema = _overwrite_embedding_schema(
+        overwrite_embedder.create(), vector_column="feature"
+    )
+    table = tmp_db.create_table("docs", schema=schema)
+
+    table.add([{"text": "new", "feature": [1.0, 3.0]}], mode="overwrite")
+
+    assert table.schema.field("feature").type == pa.list_(pa.float32(), 2)
+    assert table.schema.metadata == schema.metadata
+    reopened = tmp_db.open_table("docs")
+    result = reopened.search("new", vector_column_name="feature", query_type="vector")
+    assert result.limit(1).to_list()[0]["feature"] == [1.0, 3.0]
+
+
+@pytest.mark.parametrize(
+    "vector_type,expected",
+    [
+        (pa.list_(pa.float16(), 2), [[1.0, 3.0]]),
+        (pa.list_(pa.float64(), 2), [[1.0, 3.0]]),
+        (pa.list_(pa.uint8(), 2), [[1, 3]]),
+        (pa.list_(pa.list_(pa.float32(), 2)), [[[1.0, 3.0], [1.0, 0.0]]]),
+    ],
+    ids=["float16", "float64", "uint8", "multivector"],
+)
+def test_overwrite_preserves_embedding_vector_field(
+    tmp_db, overwrite_embedder, vector_type, expected
+):
+    function = overwrite_embedder.create(multi_vector=pa.types.is_list(vector_type))
+    schema = _overwrite_embedding_schema(function, vector_type, nullable=False)
+    table = tmp_db.create_table("docs", schema=schema)
+
+    table.add([{"text": "new"}], mode="overwrite")
+
+    assert "vector" in table.schema.names
+    assert table.schema.field("vector") == schema.field("vector")
+    assert table.to_arrow()["vector"].to_pylist() == expected
+
+
+@pytest.mark.parametrize("precomputed", [False, True], ids=["generated", "precomputed"])
+def test_overwrite_preserves_embedding_variable_reference(
+    tmp_db, overwrite_embedder, monkeypatch, precomputed
+):
+    variables = get_registry()._variables
+    monkeypatch.setitem(variables, "overwrite_test_token", "test-token")
+    function = overwrite_embedder.create(token="$var:overwrite_test_token")
+    schema = _overwrite_embedding_schema(function)
+    table = tmp_db.create_table("docs", schema=schema)
+
+    if precomputed:
+        monkeypatch.delitem(variables, "overwrite_test_token")
+        data = [{"text": "new", "vector": [6.0, 7.0]}]
+    else:
+        data = [{"text": "new"}]
+    table.add(data, mode="overwrite")
+
+    stored = (table.schema.metadata or {}).get(b"embedding_functions")
+    assert stored == schema.metadata[b"embedding_functions"]
+    assert b"$var:overwrite_test_token" in stored
+    assert b"test-token" not in stored
+    assert table.to_arrow()["vector"].to_pylist() == (
+        [[6.0, 7.0]] if precomputed else [[1.0, 3.0]]
+    )
+    if precomputed:
+        monkeypatch.setitem(variables, "overwrite_test_token", "test-token")
+    reopened = tmp_db.open_table("docs")
+    assert reopened.embedding_functions["vector"].function.token == "test-token"
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        {"title": "unrelated"},
+        {"text": "scalar", "vector": "label"},
+        {"text": "scalar", "vector": 42},
+    ],
+    ids=["unrelated", "string", "integer"],
+)
+def test_overwrite_drops_stale_embedding_function(
+    tmp_db, overwrite_embedder, replacement
+):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create())
+    table = tmp_db.create_table("docs", schema=schema)
+    assert table.embedding_functions["vector"].source_column == "text"
+
+    table.add([replacement], mode="overwrite")
+
+    assert table.to_arrow().to_pylist() == [replacement]
+    assert b"embedding_functions" not in (table.schema.metadata or {})
+    assert table.embedding_functions == {}
+
+
+def test_overwrite_drops_embeddings_when_vector_width_changes(
+    tmp_db, overwrite_embedder
+):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create())
+    table = tmp_db.create_table("docs", schema=schema)
+    assert "vector" in table.embedding_functions
+    replacement = [{"text": "wider", "vector": [1.0, 2.0, 3.0]}]
+
+    table.add(replacement, mode="overwrite")
+
+    assert table.schema.field("vector").type == pa.list_(pa.float32(), 3)
+    assert table.to_arrow().to_pylist() == replacement
+    assert b"embedding_functions" not in (table.schema.metadata or {})
+    assert table.embedding_functions == {}
+
+
+@pytest.mark.parametrize(
+    "enterprise_wrapper", [False, True], ids=["embedded", "enterprise"]
+)
+@pytest.mark.parametrize("clear", [False, True], ids=["replace", "clear"])
+def test_overwrite_respects_explicit_embedding_metadata(
+    tmp_db, overwrite_embedder, enterprise_wrapper, clear
+):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create())
+    embedded = tmp_db.create_table("docs", schema=schema)
+    table = RemoteTable(embedded._table, "test_db") if enterprise_wrapper else embedded
+    before = table.embedding_functions
+    assert before["vector"].source_column == "text"
+    assert table.embedding_functions is before
+    metadata = (
+        {b"embedding_functions": b"[]"}
+        if clear
+        else _overwrite_embedding_metadata(
+            overwrite_embedder.create(value=4), source="replacement"
+        )
+    )
+    replacement = pa.table(
+        {"text": ["old"], "replacement": ["newer"]}, metadata=metadata
+    )
+
+    table.add(replacement, mode="overwrite")
+
+    assert table.schema.metadata == replacement.schema.metadata
+    after = table.embedding_functions
+    if clear:
+        assert after == {}
+        assert "vector" not in table.schema.names
+    else:
+        assert after["vector"].source_column == "replacement"
+        assert embedded.to_arrow()["vector"].to_pylist() == [[4.0, 5.0]]
+    assert table.embedding_functions is after
+
+
+def test_overwrite_retains_only_compatible_embeddings(tmp_db, overwrite_embedder):
+    function = overwrite_embedder.create()
+    schema = pa.schema(
+        [
+            pa.field("text", pa.string()),
+            pa.field("vector", pa.list_(pa.float32(), 2)),
+            pa.field("other_text", pa.string()),
+            pa.field("other_vector", pa.list_(pa.float32(), 2)),
+        ],
+        metadata=get_registry().get_table_metadata(
+            [
+                EmbeddingFunctionConfig(
+                    source_column="text", vector_column="vector", function=function
+                ),
+                EmbeddingFunctionConfig(
+                    source_column="other_text",
+                    vector_column="other_vector",
+                    function=function,
+                ),
+            ]
+        ),
+    )
+    table = tmp_db.create_table("docs", schema=schema)
+
+    table.add([{"text": "new"}], mode="overwrite")
+
+    assert table.to_arrow().to_pylist() == [{"text": "new", "vector": [1, 3]}]
+    stored = json.loads(table.schema.metadata[b"embedding_functions"])
+    assert stored == json.loads(schema.metadata[b"embedding_functions"])[:1]
 
 
 @pytest.mark.parametrize("column", ["text", "vector", "`text`", "`vector`"])
