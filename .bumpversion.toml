@@ -1,5 +1,5 @@
 [tool.bumpversion]
-current_version = "0.43.0-beta.3"
+current_version = "0.43.0-beta.9"
 parse = """(?x)
     (?P<major>0|[1-9]\\d*)\\.
     (?P<minor>0|[1-9]\\d*)\\.
@@ -40,6 +40,11 @@ search = "\"version\": \"{current_version}\","
 
 # Cargo files
 # ------------
+[[tool.bumpversion.files]]
+filename = "Cargo.toml"
+search = 'lancedb = {{ path = "rust/lancedb", version = "={current_version}"'
+replace = 'lancedb = {{ path = "rust/lancedb", version = "={new_version}"'
+
 [[tool.bumpversion.files]]
 filename = "rust/lancedb/Cargo.toml"
 replace = "\nversion = \"{new_version}\""

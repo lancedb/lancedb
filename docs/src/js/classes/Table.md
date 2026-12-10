@@ -61,6 +61,31 @@ containing the new version number of the table
 
 ***
 
+### addBases()
+
+```ts
+addBases(_bases): Promise<void>
+```
+
+Register additional storage bases on the latest version of an Embedded table.
+A URI string registers a non-root base with no name.
+
+#### Parameters
+
+* **\_bases**: `string` \| [`BasePath`](../interfaces/BasePath.md) \| (`string` \| [`BasePath`](../interfaces/BasePath.md))[]
+
+#### Returns
+
+`Promise`&lt;`void`&gt;
+
+#### Example
+
+```typescript
+await table.addBases("s3://bucket/media/");
+```
+
+***
+
 ### addColumns()
 
 ```ts
@@ -1207,6 +1232,29 @@ The storage options, or undefined if no storage options were configured.
 
 ***
 
+### listBases()
+
+```ts
+listBases(): Promise<BasePath[]>
+```
+
+List registered bases with their IDs in the current Embedded checkout.
+Ordering is unspecified.
+
+#### Returns
+
+`Promise`&lt;[`BasePath`](../interfaces/BasePath.md)[]&gt;
+
+#### Example
+
+```typescript
+for (const base of await table.listBases()) {
+  console.log(base.id, base.path);
+}
+```
+
+***
+
 ### listIndices()
 
 ```ts
@@ -1867,7 +1915,11 @@ and the key cannot be changed once set.
 abstract stats(): Promise<TableStatistics>
 ```
 
-Returns table and fragment statistics
+Returns table and fragment statistics.
+
+In LanceDB Enterprise, statistics for a checked-out version require
+server support for versioned table statistics. Older servers return
+statistics for the latest version of the selected branch.
 
 #### Returns
 
@@ -1999,7 +2051,11 @@ preinstalled dictionary, set `LANCE_LANGUAGE_MODEL_HOME`.
 abstract update(opts): Promise<UpdateResult>
 ```
 
-Update existing records in the Table
+Update existing records in the table.
+
+Direct column values also accept signed 64-bit `bigint` and
+`Float32Array` with finite elements. For example, pass the result of
+`toArray()` on an Arrow Float32 vector.
 
 ##### Parameters
 

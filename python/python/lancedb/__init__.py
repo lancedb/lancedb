@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
+import importlib
 import os
 import warnings
 from concurrent.futures import ThreadPoolExecutor
@@ -55,6 +56,10 @@ from .functions import (
     FunctionApplication as FunctionApplication,
     FunctionBinding as FunctionBinding,
     FunctionDefinition as FunctionDefinition,
+    FunctionDryRunEnvironment as FunctionDryRunEnvironment,
+    FunctionDryRunError as FunctionDryRunError,
+    FunctionDryRunResult as FunctionDryRunResult,
+    FunctionDryRunRowError as FunctionDryRunRowError,
     FunctionEnvironment as FunctionEnvironment,
     FunctionRegistrationRequest as FunctionRegistrationRequest,
     FunctionRetryPolicy as FunctionRetryPolicy,
@@ -81,14 +86,7 @@ from .graph import PropertyGraph, PropertyGraphDescription
 from .table import AsyncStagedWrite, AsyncTable, CompactionOptions, StagedWrite, Table
 from .query import ColumnOrdering as ColumnOrdering
 from .types import BaseTokenizerType
-from ._lancedb import Session
-from .namespace import (
-    connect_namespace,
-    connect_namespace_async,
-    LanceNamespaceDBConnection,
-    AsyncLanceNamespaceDBConnection,
-)
-
+from ._lancedb import ObjectStoreProvider, ObjectStoreRegistry, Session
 from .catalog import (
     AsyncCatalog,
     Catalog,
@@ -100,9 +98,32 @@ from .catalog import (
 if TYPE_CHECKING:
     from lance.blob import BlobType as BlobType
     from .functions import UdfDefinition as UdfDefinition
+    from .namespace import (
+        connect_namespace as connect_namespace,
+        connect_namespace_async as connect_namespace_async,
+        LanceNamespaceDBConnection as LanceNamespaceDBConnection,
+        AsyncLanceNamespaceDBConnection as AsyncLanceNamespaceDBConnection,
+    )
+
+
+_NAMESPACE_EXPORTS = {
+    "connect_namespace",
+    "connect_namespace_async",
+    "LanceNamespaceDBConnection",
+    "AsyncLanceNamespaceDBConnection",
+}
 
 
 def __getattr__(name: str):
+    if name in _NAMESPACE_EXPORTS:
+        from . import namespace
+
+        value = getattr(namespace, name)
+        globals()[name] = value
+        return value
+    if name == "namespace":
+        # Keep `lancedb.namespace` usable after a plain `import lancedb`.
+        return importlib.import_module(".namespace", __name__)
     if name == "BlobType":
         from .schema import BlobType
 
@@ -220,7 +241,9 @@ def connect(
         A session to use for this connection. Sessions allow you to configure
         cache sizes for index and metadata caches, which can significantly
         impact memory use and performance. They can also be re-used across
-        multiple connections to share the same cache state.
+        multiple connections to share the same cache state. A session's
+        [ObjectStoreRegistry][lancedb.ObjectStoreRegistry] can add object store
+        providers for other URI schemes.
     namespace_client_impl : str, optional
         When provided along with ``namespace_client_properties``, ``connect``
         returns a namespace-backed connection by delegating to
@@ -230,9 +253,11 @@ def connect(
         Configuration to pass to the namespace client implementation. Required
         when ``namespace_client_impl`` is set.
     namespace_client_pushdown_operations : list[str], optional
-        Only used when ``namespace_client_properties`` is provided. Forwards to
-        :func:`connect_namespace` to control which operations are executed on the
-        namespace service (e.g., ``["QueryTable", "CreateTable"]``).
+        Only used when ``namespace_client_properties`` is provided. Controls which
+        operations the namespace service executes. Insert and merge pushdown buffer
+        the entire input in client memory. See
+        [connect_namespace][lancedb.connect_namespace] for supported operations,
+        input sizing, and commit behavior.
 
     Examples
     --------
@@ -295,6 +320,8 @@ def connect(
             )
         if kwargs:
             raise ValueError(f"Unknown keyword arguments: {kwargs}")
+        from .namespace import connect_namespace
+
         return connect_namespace(
             namespace_client_impl,
             namespace_client_properties,
@@ -494,6 +521,8 @@ def deserialize_conn(
     storage_options = parsed.get("storage_options")
 
     if connection_type == "namespace":
+        from .namespace import connect_namespace
+
         props = dict(parsed.get("namespace_client_properties") or {})
         if for_worker:
             props = _apply_worker_overrides(props)
@@ -587,7 +616,9 @@ async def connect_async(
         A session to use for this connection. Sessions allow you to configure
         cache sizes for index and metadata caches, which can significantly
         impact memory use and performance. They can also be re-used across
-        multiple connections to share the same cache state.
+        multiple connections to share the same cache state. A session's
+        [ObjectStoreRegistry][lancedb.ObjectStoreRegistry] can add object store
+        providers for other URI schemes.
     manifest_enabled : bool, default False
         When true for LanceDB Embedded connections, use directory namespace
         manifests as the source of truth for table metadata. Existing
@@ -714,6 +745,8 @@ __all__ = [
     "LanceNamespaceDBConnection",
     "RTEWriteSpec",
     "RemoteDBConnection",
+    "ObjectStoreProvider",
+    "ObjectStoreRegistry",
     "Session",
     "Table",
     "__version__",

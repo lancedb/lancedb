@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-import { isAnyArrayBuffer } from "node:util/types";
+import { isAnyArrayBuffer, isFloat32Array } from "node:util/types";
 
 export type IntoSql =
   | string
@@ -13,7 +13,38 @@ export type IntoSql =
   | Buffer
   | IntoSql[];
 
-export function toSQL(value: IntoSql): string {
+const INT64_MIN = -(1n << 63n);
+const INT64_MAX = (1n << 63n) - 1n;
+
+export function toSQL(value: IntoSql | bigint | Float32Array): string {
+  if (typeof value === "bigint") {
+    if (value < INT64_MIN || value > INT64_MAX) {
+      throw new RangeError(
+        "bigint update value must fit in a signed 64-bit integer",
+      );
+    }
+    // Casting decimal text also keeps Int64's minimum out of the SQL float path.
+    return `CAST('${value}' AS BIGINT)`;
+  }
+  if (isFloat32Array(value)) {
+    const elements = Array.from(
+      Float32Array.prototype.values.call(value),
+      (element) => {
+        if (!Number.isFinite(element)) {
+          throw new RangeError(
+            "Float32Array update values must contain only finite numbers",
+          );
+        }
+        // A float literal for every element keeps SQL array inference independent of magnitude.
+        return Object.is(element, -0) ? "-0.0" : element.toExponential();
+      },
+    );
+    return `[${elements.join(", ")}]`;
+  }
+  return toSqlLiteral(value);
+}
+
+function toSqlLiteral(value: IntoSql): string {
   if (typeof value === "string") {
     return `'${value.replace(/'/g, "''")}'`;
   } else if (typeof value === "number") {
@@ -33,7 +64,15 @@ export function toSQL(value: IntoSql): string {
   } else if (value instanceof Date) {
     return `'${value.toISOString()}'`;
   } else if (Array.isArray(value)) {
-    return `[${value.map(toSQL).join(", ")}]`;
+    const elements = value.map(toSqlLiteral).join(", ");
+    // Lance only accepts literals inside brackets. Nested arrays and casts
+    // for non-finite numbers are expressions.
+    const hasExpression = value.some(
+      (item) =>
+        Array.isArray(item) ||
+        (typeof item === "number" && !Number.isFinite(item)),
+    );
+    return hasExpression ? `make_array(${elements})` : `[${elements}]`;
   } else if (Buffer.isBuffer(value)) {
     return `X'${value.toString("hex")}'`;
   } else if (isAnyArrayBuffer(value)) {

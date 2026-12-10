@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use arrow::{
     array::downcast_array,
-    compute::{sort_to_indices, take},
+    compute::{SortColumn, lexsort_to_indices, take},
 };
 use arrow_array::{Float32Array, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, SortOptions};
@@ -137,26 +137,37 @@ impl Reranker for RRFReranker {
                 .copied(),
         );
 
-        // keep track of indices sorted by the relevance column
-        let sort_indices = sort_to_indices(
-            &relevance_scores,
-            Some(SortOptions {
-                descending: true,
-                ..Default::default()
-            }),
+        // Sort by `_relevance_score DESC`, breaking ties deterministically by `_rowid ASC`.
+        let relevance_scores_ref: Arc<dyn arrow_array::Array> = Arc::new(relevance_scores);
+        let sort_indices = lexsort_to_indices(
+            &[
+                SortColumn {
+                    values: relevance_scores_ref.clone(),
+                    options: Some(SortOptions {
+                        descending: true,
+                        nulls_first: false,
+                    }),
+                },
+                SortColumn {
+                    values: Arc::new(combined_row_ids),
+                    options: Some(SortOptions {
+                        descending: false,
+                        nulls_first: false,
+                    }),
+                },
+            ],
             None,
-        )
-        .unwrap();
+        )?;
 
         // add relevance scores to columns
         let mut columns = combined_results.columns().to_vec();
-        columns.push(Arc::new(relevance_scores));
+        columns.push(relevance_scores_ref);
 
         // sort by the relevance scores
         let columns = columns
             .iter()
-            .map(|c| take(c, &sort_indices, None).unwrap())
-            .collect();
+            .map(|c| take(c, &sort_indices, None))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
 
         // add relevance score to schema
         let mut fields = combined_results.schema().fields().to_vec();
@@ -283,5 +294,45 @@ pub mod test {
         assert_eq!(&ids.values()[..2], &[0, 1]);
         assert_eq!(scores.value(0), 1.0 / 69.0 + 1.0 / 66.0);
         assert_eq!(scores.value(1), 1.0 / 62.0 + 1.0 / 74.0);
+    }
+
+    #[tokio::test]
+    async fn test_rrf_tie_break_is_deterministic_by_row_id() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("name", DataType::Utf8, false),
+            Field::new(ROW_ID, DataType::UInt64, false),
+        ]));
+
+        // Rows 40 and 10 both rank 1st in one list (tied at 1 / 61),
+        // and rows 30 and 20 both rank 2nd in one list (tied at 1 / 62).
+        let vec_a = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["r40", "r30"])),
+                Arc::new(UInt64Array::from(vec![40, 30])),
+            ],
+        )
+        .unwrap();
+        let fts_a = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["r10", "r20"])),
+                Arc::new(UInt64Array::from(vec![10, 20])),
+            ],
+        )
+        .unwrap();
+
+        // Swap the legs so the tied rows arrive in reversed order.
+        let reranker = RRFReranker::default();
+        let res_a = reranker
+            .rerank_hybrid("", vec_a.clone(), fts_a.clone())
+            .await
+            .unwrap();
+        let res_b = reranker.rerank_hybrid("", fts_a, vec_a).await.unwrap();
+
+        let ids_a: UInt64Array = downcast_array(res_a.column_by_name(ROW_ID).unwrap());
+        let ids_b: UInt64Array = downcast_array(res_b.column_by_name(ROW_ID).unwrap());
+        assert_eq!(ids_a.values().as_ref(), &[10, 40, 20, 30]);
+        assert_eq!(ids_b.values().as_ref(), &[10, 40, 20, 30]);
     }
 }

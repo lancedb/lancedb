@@ -21,21 +21,22 @@ class VoyageAIReranker(Reranker):
 
     Parameters
     ----------
-    model_name : str, default "rerank-english-v2.0"
-        The name of the cross encoder model to use. Available voyageai models are:
-        - rerank-2.5
-        - rerank-2.5-lite
-        - rerank-2
-        - rerank-2-lite
+    model_name : str
+        The name of the cross encoder model to use. Current models are rerank-3
+        and rerank-3-lite. Older models rerank-2.5, rerank-2.5-lite, rerank-2
+        and rerank-2-lite are still accepted. See
+        https://docs.voyageai.com/docs/reranker.
     column : str, default "text"
         The name of the column to use as input to the cross encoder model.
     top_n : int, default None
         The number of results to return. If None, will return all results.
     return_score : str, default "relevance"
-        options are "relevance" or "all". Only "relevance" is supported for now.
+        options are "relevance" or "all".
     api_key : str, default None
         The API key to use. If None, will use the VOYAGE_API_KEY environment variable.
-    truncation : Optional[bool], default None
+    truncation : Optional[bool], default True
+        Whether to truncate inputs that exceed the model's context length; passed
+        to VoyageAI's rerank call.
     """
 
     def __init__(
@@ -95,6 +96,7 @@ class VoyageAIReranker(Reranker):
         result_set = result_set.append_column(
             "_relevance_score", pa.array(scores, type=pa.float32())
         )
+        result_set = self._sort_by_relevance_score(result_set)
 
         return result_set
 

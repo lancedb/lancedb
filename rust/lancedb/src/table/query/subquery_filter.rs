@@ -4,7 +4,8 @@
 use std::{collections::HashMap, fmt, ops::ControlFlow, sync::Arc};
 
 use arrow_array::{cast::AsArray, types::UInt64Type};
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use async_trait::async_trait;
 use datafusion::{
     dataframe::DataFrame,
     execution::SessionStateBuilder,
@@ -21,13 +22,15 @@ use datafusion::{
         },
     },
 };
-use datafusion_catalog::TableProvider;
+use datafusion_catalog::{Session, TableProvider};
 use datafusion_common::{
     DataFusionError, Result as DfResult, TableReference,
     tree_node::{Transformed, TreeNode, TreeNodeRecursion},
 };
 use datafusion_execution::{SendableRecordBatchStream, TaskContext};
-use datafusion_expr::{Expr as DfExpr, LogicalPlan, LogicalPlanBuilder, col};
+use datafusion_expr::{
+    Expr as DfExpr, LogicalPlan, LogicalPlanBuilder, TableProviderFilterPushDown, TableType, col,
+};
 use datafusion_physical_expr::{EquivalenceProperties, Partitioning};
 use datafusion_physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, execute_stream,
@@ -48,9 +51,230 @@ use crate::{
     Error, Result,
     database::OpenTableRequest,
     expr::PredicateDialect,
-    query::{QueryDatabase, QueryFilter, QueryRequest},
+    query::{QueryDatabase, QueryExecutionOptions, QueryFilter, QueryRequest},
     table::{NativeTable, datafusion::BaseTableAdapter},
 };
+
+fn field_has_blob_v2(field: &lance_core::datatypes::Field) -> bool {
+    field.is_blob_v2() || field.children.iter().any(field_has_blob_v2)
+}
+
+/// Mirror `LanceTableProvider`'s field-metadata restoration so bounded
+/// subquery eligibility scans preserve top-level and nested Blob v2 field
+/// annotations exposed to SQL (for example `arrow_metadata(...)`).
+fn restore_field_metadata(
+    input: Arc<dyn ExecutionPlan>,
+    original: &arrow_schema::Schema,
+) -> DfResult<Arc<dyn ExecutionPlan>> {
+    use arrow_schema::{DataType, FieldRef, Fields, Schema as ArrowSchema};
+    use datafusion_physical_expr::{PhysicalExpr, expressions::Column};
+    use datafusion_physical_plan::projection::ProjectionExec;
+
+    fn map_fields(
+        fields: &Fields,
+        mut update: impl FnMut(&FieldRef) -> Option<FieldRef>,
+    ) -> Option<Fields> {
+        let mut changed = None;
+        for (index, field) in fields.iter().enumerate() {
+            if let Some(output) = update(field) {
+                changed.get_or_insert_with(|| fields.to_vec())[index] = output;
+            }
+        }
+        changed.map(Fields::from)
+    }
+
+    fn item_field(data_type: &DataType) -> Option<&FieldRef> {
+        match data_type {
+            DataType::List(f)
+            | DataType::LargeList(f)
+            | DataType::FixedSizeList(f, _)
+            | DataType::ListView(f)
+            | DataType::LargeListView(f)
+            | DataType::Map(f, _) => Some(f),
+            _ => None,
+        }
+    }
+
+    fn map_item(
+        data_type: &DataType,
+        update: impl FnOnce(&FieldRef) -> Option<FieldRef>,
+    ) -> Option<DataType> {
+        match data_type {
+            DataType::List(f) => Some(DataType::List(update(f)?)),
+            DataType::LargeList(f) => Some(DataType::LargeList(update(f)?)),
+            DataType::ListView(f) => Some(DataType::ListView(update(f)?)),
+            DataType::LargeListView(f) => Some(DataType::LargeListView(update(f)?)),
+            DataType::FixedSizeList(f, n) => Some(DataType::FixedSizeList(update(f)?, *n)),
+            DataType::Map(f, sorted) => Some(DataType::Map(update(f)?, *sorted)),
+            _ => None,
+        }
+    }
+
+    fn align_fields(fields: &Fields, original: &Fields) -> Option<Fields> {
+        let mut by_name = HashMap::with_capacity(original.len());
+        for field in original {
+            by_name.entry(field.name()).or_insert(field);
+        }
+        map_fields(fields, |field| {
+            align_field(field, by_name.get(field.name())?)
+        })
+    }
+
+    fn align_field(field: &FieldRef, original: &FieldRef) -> Option<FieldRef> {
+        let nested = match (field.data_type(), original.data_type()) {
+            (DataType::Struct(fields), DataType::Struct(source)) => {
+                align_fields(fields, source).map(DataType::Struct)
+            }
+            (input, source) => map_item(input, |child| align_field(child, item_field(source)?)),
+        };
+        if nested.is_none() && field.metadata() == original.metadata() {
+            return None;
+        }
+        let mut output = field
+            .as_ref()
+            .clone()
+            .with_metadata(original.metadata().clone());
+        if let Some(nested) = nested {
+            output = output.with_data_type(nested);
+        }
+        Some(Arc::new(output))
+    }
+
+    let Some(fields) = align_fields(input.schema().fields(), original.fields()) else {
+        return Ok(input);
+    };
+    let schema = input.schema();
+    let output = ArrowSchema::new_with_metadata(fields, schema.metadata().clone());
+    let columns = output
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            let mut column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), index));
+            if field.data_type() != schema.field(index).data_type() {
+                column = datafusion_physical_expr::expressions::cast(
+                    column,
+                    &schema,
+                    field.data_type().clone(),
+                )?;
+            }
+            Ok((column, field.name().clone()))
+        })
+        .collect::<DfResult<Vec<_>>>()?;
+    Ok(Arc::new(ProjectionExec::try_new_with_schema_metadata(
+        columns, input, &output,
+    )?))
+}
+
+#[derive(Debug)]
+struct BoundedDatasetProvider {
+    inner: LanceTableProvider,
+    dataset: Arc<Dataset>,
+    options: QueryExecutionOptions,
+    has_blob_v2: bool,
+}
+
+impl BoundedDatasetProvider {
+    fn new(dataset: Arc<Dataset>, options: &QueryExecutionOptions) -> Self {
+        let mut scan_options = QueryExecutionOptions::default();
+        scan_options.copy_scan_memory_bounds_from(options);
+        let has_blob_v2 = dataset.schema().fields.iter().any(field_has_blob_v2);
+        Self {
+            inner: LanceTableProvider::new_with_ordering(dataset.clone(), true, false, false),
+            dataset,
+            options: scan_options,
+            has_blob_v2,
+        }
+    }
+}
+
+#[async_trait]
+impl TableProvider for BoundedDatasetProvider {
+    fn schema(&self) -> SchemaRef {
+        self.inner.schema()
+    }
+
+    fn table_type(&self) -> TableType {
+        self.inner.table_type()
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[DfExpr],
+        limit: Option<usize>,
+    ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        if !self.options.has_scan_memory_bounds() {
+            return self.inner.scan(state, projection, filters, limit).await;
+        }
+
+        let full_schema = self.inner.schema();
+        let mut scan = self.dataset.scan();
+        if let Some(io_buffer_size) = self.options.io_buffer_size {
+            scan.io_buffer_size(io_buffer_size);
+        }
+        if let Some(batch_readahead) = self.options.batch_readahead {
+            scan.batch_readahead(batch_readahead);
+        }
+        if let Some(fragment_readahead) = self.options.fragment_readahead {
+            scan.fragment_readahead(fragment_readahead);
+        }
+        if let Some(batch_size_bytes) = self.options.batch_size_bytes {
+            scan.batch_size_bytes(batch_size_bytes);
+        }
+        if let Some(projection) = projection {
+            let mut columns = Vec::with_capacity(projection.len());
+            for field_idx in projection {
+                let name = full_schema.field(*field_idx).name();
+                if name == ROW_ID {
+                    scan.with_row_id();
+                } else {
+                    columns.push(name.as_str());
+                }
+            }
+            scan.project(&columns)
+                .map_err(|err| DataFusionError::External(Box::new(err)))?;
+        } else {
+            scan.with_row_id();
+        }
+
+        let combined_filter = match filters.len() {
+            0 => None,
+            1 => Some(filters[0].clone()),
+            _ => {
+                let mut expr = filters[0].clone();
+                for filter in &filters[1..] {
+                    expr = DfExpr::and(expr, filter.clone());
+                }
+                Some(expr)
+            }
+        };
+        if let Some(combined_filter) = combined_filter {
+            scan.filter_expr(combined_filter);
+        }
+        scan.limit(limit.map(|l| l as i64), None)
+            .map_err(|err| DataFusionError::External(Box::new(err)))?;
+        scan.scan_in_order(false);
+
+        let plan = scan
+            .create_plan()
+            .await
+            .map_err(|err| DataFusionError::External(Box::new(err)))?;
+        if self.has_blob_v2 {
+            restore_field_metadata(plan, &full_schema)
+        } else {
+            Ok(plan)
+        }
+    }
+
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&DfExpr],
+    ) -> DfResult<Vec<TableProviderFilterPushDown>> {
+        self.inner.supports_filters_pushdown(filters)
+    }
+}
 
 /// Leave ordinary SQL filters to Lance, including literals containing SQL keywords.
 pub(super) fn predicate(filter: Option<&QueryFilter>) -> Option<Expr> {
@@ -202,12 +426,18 @@ impl fmt::Debug for PreparedSubquery {
 }
 
 impl PreparedSubquery {
+    #[cfg(test)]
+    pub(super) fn plan(&self) -> &Arc<dyn ExecutionPlan> {
+        &self.plan
+    }
+
     pub(super) async fn try_new(
         table: &NativeTable,
         dataset: Arc<Dataset>,
         query: &QueryRequest,
         mut predicate: Expr,
         shared: bool,
+        options: &QueryExecutionOptions,
     ) -> Result<Self> {
         if !query.prefilter {
             return Err(Error::NotSupported {
@@ -225,7 +455,7 @@ impl PreparedSubquery {
         validate_membership_predicate(&predicate)?;
 
         // Use the same snapshot for the outer scan and the ranked scan.
-        let provider = LanceTableProvider::new_with_ordering(dataset.clone(), true, false, false);
+        let provider = BoundedDatasetProvider::new(dataset.clone(), options);
         let schema = provider.schema();
         let sql = predicate.to_string().to_ascii_lowercase();
         let mut slots = MembershipSlots {
@@ -316,7 +546,9 @@ impl PreparedSubquery {
                     managed_versioning: None,
                 })
                 .await?;
-            let provider = BaseTableAdapter::try_new(source).await?;
+            let provider = BaseTableAdapter::try_new(source)
+                .await?
+                .with_scan_memory_options(options);
             ctx.register_table(TableReference::bare(name), Arc::new(provider))?;
         }
         let state = ctx.state();

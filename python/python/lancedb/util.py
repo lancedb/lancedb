@@ -9,6 +9,7 @@ import json
 import math
 import os
 import pathlib
+import re
 import sys
 import warnings
 from datetime import date, datetime, time, timedelta
@@ -299,12 +300,46 @@ def infer_vector_column_dim(data_type: pa.DataType) -> Optional[int]:
     return None
 
 
+def _unwrap_rank1_tensor_type(dtype: pa.DataType) -> pa.DataType:
+    if isinstance(dtype, pa.FixedShapeTensorType) and len(dtype.shape) == 1:
+        return dtype.storage_type
+    return dtype
+
+
 def _validate_query_vector(query: Any) -> None:
     """Reject empty vector inputs before vector-column inference or execution."""
-    if (isinstance(query, list) and not query) or (
-        isinstance(query, np.ndarray) and query.size == 0
-    ):
-        raise ValueError("Query vector must not be empty")
+    if isinstance(query, (list, tuple)):
+        if not query:
+            raise ValueError("Query vector must not be empty")
+        if isinstance(query[0], (list, tuple, np.ndarray, pa.Array, pa.ChunkedArray)):
+            for item in query:
+                _validate_query_vector(item)
+        return
+    if isinstance(query, np.ndarray):
+        if query.size == 0:
+            raise ValueError("Query vector must not be empty")
+        if (
+            query.dtype == object
+            and query.ndim == 1
+            and len(query) > 0
+            and isinstance(
+                query[0], (list, tuple, np.ndarray, pa.Array, pa.ChunkedArray)
+            )
+        ):
+            for item in query:
+                _validate_query_vector(item)
+        return
+    if isinstance(query, (pa.Array, pa.ChunkedArray)):
+        if len(query) == 0:
+            raise ValueError("Query vector must not be empty")
+        dtype = _unwrap_rank1_tensor_type(query.type)
+        if pa.types.is_fixed_size_list(dtype) and dtype.list_size == 0:
+            raise ValueError("Query vector must not be empty")
+        if pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
+            import pyarrow.compute as pc
+
+            if pc.any(pc.equal(pc.list_value_length(query), 0)).as_py():
+                raise ValueError("Query vector must not be empty")
 
 
 def _query_vector_dim(query: Optional[Any]) -> Optional[int]:
@@ -313,19 +348,28 @@ def _query_vector_dim(query: Optional[Any]) -> Optional[int]:
     if isinstance(query, np.ndarray):
         if query.ndim == 0:
             return None
+        if query.dtype == object and query.ndim == 1 and len(query) > 0:
+            first = query[0]
+            if isinstance(first, np.ndarray):
+                return first.shape[-1] if first.ndim > 0 else None
+            if isinstance(first, (list, tuple, pa.Array, pa.ChunkedArray)):
+                return _query_vector_dim(first)
         return query.shape[-1]
     if isinstance(query, (pa.Array, pa.ChunkedArray)):
         if len(query) == 0:
             return None
-        if pa.types.is_fixed_size_list(query.type):
-            return query.type.list_size
-        if pa.types.is_list(query.type) or pa.types.is_large_list(query.type):
+        dtype = _unwrap_rank1_tensor_type(query.type)
+        if pa.types.is_fixed_size_list(dtype):
+            return dtype.list_size
+        if pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
             first = query[0].as_py()
             return len(first) if first is not None else None
         return len(query)
     if isinstance(query, (list, tuple)) and query:
         first = query[0]
-        if isinstance(first, (list, tuple, np.ndarray)):
+        if isinstance(first, np.ndarray):
+            return first.shape[-1] if first.ndim > 0 else None
+        if isinstance(first, (list, tuple, pa.Array, pa.ChunkedArray)):
             return len(first)
         return len(query)
     return None
@@ -497,10 +541,22 @@ def _(value: timedelta):
     return f"arrow_cast({microseconds}, 'Duration(Microsecond)')"
 
 
+# The SQL forms of str, bytes, int, finite float, bool and None values.
+_SQL_LITERAL = re.compile(
+    r"'(?:[^']|'')*'|X'[0-9a-f]*'|-?\d+(?:\.\d+)?(?:e[+-]?\d+)?|TRUE|FALSE|NULL",
+    re.DOTALL,
+)
+
+
 @value_to_sql.register(list)
 @value_to_sql.register(tuple)
 def _(value: Union[list, tuple]):
-    return "[" + ", ".join(map(value_to_sql, value)) + "]"
+    elements = [value_to_sql(v) for v in value]
+    if all(_SQL_LITERAL.fullmatch(e) for e in elements):
+        return "[" + ", ".join(elements) + "]"
+    # Lance accepts only literal values inside [...], so build arrays of casts
+    # (NaN, infinity, times, durations), structs or nested lists with make_array.
+    return "make_array(" + ", ".join(elements) + ")"
 
 
 @value_to_sql.register(dict)
@@ -522,6 +578,24 @@ def _(value: dict):
 @value_to_sql.register(pa.Scalar)
 def _(value: pa.Scalar):
     return value_to_sql(value.as_py())
+
+
+@value_to_sql.register(pa.ListScalar)
+@value_to_sql.register(pa.LargeListScalar)
+@value_to_sql.register(pa.FixedSizeListScalar)
+def _(value: pa.ListScalar):
+    # Convert the typed children one by one: as_py() would round time64[ns]
+    # and duration[ns] children to Python time and timedelta first.
+    if not value.is_valid:
+        return value_to_sql(None)
+    return value_to_sql(list(value.values))
+
+
+@value_to_sql.register(pa.StructScalar)
+def _(value: pa.StructScalar):
+    if not value.is_valid:
+        return value_to_sql(None)
+    return value_to_sql({k: value[k] for k in value.keys()})
 
 
 _ARROW_TIME_UNITS = {

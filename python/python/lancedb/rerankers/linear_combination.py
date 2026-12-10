@@ -70,6 +70,7 @@ class LinearCombinationReranker(Reranker):
                     type=pa.float32(),
                 ),
             )
+            results = self._sort_by_relevance_score(results)
             if self.score == "relevance":
                 results = self._keep_relevance_score(results)
             elif self.score == "all":
@@ -93,6 +94,7 @@ class LinearCombinationReranker(Reranker):
                     type=pa.float32(),
                 ),
             )
+            results = self._sort_by_relevance_score(results)
             if self.score == "relevance":
                 results = self._keep_relevance_score(results)
             elif self.score == "all":
@@ -157,7 +159,7 @@ class LinearCombinationReranker(Reranker):
             )
         else:
             tbl = tbl.append_column("_relevance_score", relevance)
-        tbl = tbl.sort_by([("_relevance_score", "descending")])
+        tbl = self._sort_by_relevance_score(tbl)
         if self.score == "relevance":
             tbl = self._keep_relevance_score(tbl)
         return tbl

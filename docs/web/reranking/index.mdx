@@ -18,7 +18,7 @@ import {
 import { PyRerankingCohereUsage } from '/snippets/provider_examples.mdx';
 
 import { PyHybridSearch, TsHybridSearchBody, TsHybridSearchTail } from '/snippets/search_examples.mdx';
-import { RsExampleBody as RsHybridSearchBody, RsExampleTail as RsHybridSearchTail } from '/snippets/search_hybrid_search.mdx';
+import { RsExampleBody, RsExampleTail } from '/snippets/search_hybrid_search.mdx';
 
 Reranking changes the order of records returned by an initial search. It can
 combine several ranked lists or use a model to score each candidate against
@@ -54,7 +54,7 @@ and removes it when finished.
 {TsHybridSearchBody + "\n" + TsHybridSearchTail}
 </CodeBlock>
 <CodeBlock filename="Rust" language="rust" icon="rust">
-{RsHybridSearchBody + "\n" + RsHybridSearchTail}
+{RsExampleBody + "\n" + RsExampleTail}
 </CodeBlock>
 </CodeGroup>
 
@@ -135,7 +135,7 @@ res1 = table.search(query, vector_column_name="vector").limit(3).with_row_id(Tru
 res2 = table.search(query, vector_column_name="text_vector").limit(3).with_row_id(True)
 res3 = table.search(query, vector_column_name="meta_vector").limit(3).with_row_id(True)
 
-reranked = reranker.rerank_multivector([res1, res2, res3], deduplicate=True)
+reranked = reranker.rerank_multivector([res1, res2, res3], query=query, deduplicate=True)
 ```
 </CodeGroup>
 

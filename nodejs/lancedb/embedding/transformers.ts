@@ -2,8 +2,10 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import { Float, Float32 } from "../arrow";
-import { EmbeddingFunction } from "./embedding_function";
+import { EmbeddingFunction, type FunctionOptions } from "./embedding_function";
 import { registerBuiltIn } from "./registry";
+
+const DEFAULT_MODEL = "Xenova/all-MiniLM-L6-v2";
 
 export type XenovaTransformerOptions = {
   /** The wasm compatible model to use */
@@ -21,7 +23,12 @@ export type XenovaTransformerOptions = {
    * you may need to manually specify this if using a model that doesn't have a 'hidden_size' in the config.
    * */
   ndims?: number;
-  /** Options for the tokenizer */
+  /**
+   * Options for the tokenizer
+   *
+   * Texts longer than the tokenizer's maximum length are truncated unless
+   * `truncation` is set to `false`.
+   */
   tokenizerOptions?: {
     textPair?: string | string[];
     padding?: boolean | "max_length";
@@ -44,17 +51,29 @@ export class TransformersEmbeddingFunction extends EmbeddingFunction<
   #tokenizerOptions: XenovaTransformerOptions["tokenizerOptions"];
   #ndims?: number;
 
+  /**
+   * The model and tokenizer repositories these options download, other than
+   * the default model. See `EmbeddingFunctionConstructor.loadedModels`.
+   */
+  static loadedModels(options: FunctionOptions): [string, undefined][] {
+    const model = options.model ?? DEFAULT_MODEL;
+    const names = new Set([model, options.tokenizer ?? model]);
+    names.delete(DEFAULT_MODEL);
+    return [...names].map((name) => [String(name), undefined]);
+  }
+
   constructor(
     optionsRaw: Partial<XenovaTransformerOptions> = {
-      model: "Xenova/all-MiniLM-L6-v2",
+      model: DEFAULT_MODEL,
     },
   ) {
     super();
     const options = this.resolveVariables(optionsRaw);
 
-    const modelName = options?.model ?? "Xenova/all-MiniLM-L6-v2";
+    const modelName = options?.model ?? DEFAULT_MODEL;
     this.#tokenizerOptions = {
       padding: true,
+      truncation: true,
       ...options.tokenizerOptions,
     };
 

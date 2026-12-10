@@ -156,17 +156,31 @@ const plan = await table.query().nearestTo([0.5, 0.2]).explainPlan();
 ### fastSearch()
 
 ```ts
-fastSearch(): this
+fastSearch(enabled?): this
 ```
 
-Skip searching un-indexed data. This can make search faster, but will miss
-any data that is not yet indexed.
+Control whether this query skips unindexed data. Skipping it can make
+search faster at the cost of missing rows that have not been indexed yet.
 
-Use [Table#optimize](Table.md#optimize) to index all un-indexed data.
+Without a call to this method, Enterprise uses the deployment default
+and Embedded allows searching unindexed data. Use [Table#optimize](Table.md#optimize)
+to index unindexed data.
+
+#### Parameters
+
+* **enabled?**: `boolean`
+    Pass `false` to allow searching unindexed data.
+    Defaults to `true` when called without an argument.
 
 #### Returns
 
 `this`
+
+#### Example
+
+```ts
+const results = await table.vectorSearch(vector).fastSearch(false).toArray();
+```
 
 #### Inherited from
 
@@ -248,6 +262,28 @@ called then every valid row from the table will be returned.
 #### Inherited from
 
 `StandardQueryBase.limit`
+
+***
+
+### maxResults()
+
+```ts
+maxResults(maxResults): this
+```
+
+Cap the total number of rows emitted across all pages.
+
+#### Parameters
+
+* **maxResults**: `number`
+
+#### Returns
+
+`this`
+
+#### Inherited from
+
+`StandardQueryBase.maxResults`
 
 ***
 
@@ -420,6 +456,60 @@ An Arrow Schema describing the output columns.
 
 ***
 
+### pageToken()
+
+```ts
+pageToken(token): this
+```
+
+Resume a cursor-paginated query from the previous page's opaque token.
+
+#### Parameters
+
+* **token**: `string`
+
+#### Returns
+
+`this`
+
+#### Inherited from
+
+`StandardQueryBase.pageToken`
+
+***
+
+### paginate()
+
+```ts
+paginate(pageSize, options?): this
+```
+
+Enable snapshot-bound cursor pagination returning at most `pageSize` rows per page.
+
+Execute paginated queries with [toPage](Query.md#topage) or [toResult](Query.md#toresult).
+Cannot be combined with explicit [limit](Query.md#limit) or [offset](Query.md#offset);
+use `options.maxResults` or [maxResults](Query.md#maxresults) for a total cap across pages.
+
+#### Parameters
+
+* **pageSize**: `number`
+
+* **options?**
+
+* **options.maxResults?**: `number`
+
+* **options.pageToken?**: `string`
+
+#### Returns
+
+`this`
+
+#### Inherited from
+
+`StandardQueryBase.paginate`
+
+***
+
 ### select()
 
 ```ts
@@ -525,6 +615,34 @@ Empty results retain the query's output schema.
 
 ***
 
+### toPage()
+
+```ts
+toPage(options?): Promise<QueryPage>
+```
+
+Execute one page of a cursor-paginated query.
+
+Requires StandardQueryBase#paginate to be configured on the query.
+
+#### Parameters
+
+* **options?**
+
+* **options.timeoutMs?**: `number`
+
+* **options.trackTotalHits?**: `number` \| `bigint` \| `boolean`
+
+#### Returns
+
+`Promise`&lt;[`QueryPage`](QueryPage.md)&gt;
+
+#### Inherited from
+
+`StandardQueryBase.toPage`
+
+***
+
 ### toResult()
 
 ```ts
@@ -548,6 +666,8 @@ or await `result.finish()` before calling `result.metadata()`.
 #### Parameters
 
 * **options?**
+
+* **options.timeoutMs?**: `number`
 
 * **options.trackTotalHits?**: `number` \| `bigint` \| `boolean`
 

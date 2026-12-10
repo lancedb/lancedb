@@ -51,6 +51,33 @@ pub fn redact_sensitive_headers(headers: &mut HeaderMap) {
     }
 }
 
+const MAX_REDIRECTS: usize = 10;
+
+/// Follow redirects only within the origin (scheme, host and port) of the
+/// original request.
+///
+/// reqwest's default policy strips only standard credential headers such as
+/// `Authorization` on a cross-host redirect. Requests carry `x-api-key`, user
+/// headers and header-provider tokens, which it would forward to the new host.
+/// reqwest cannot strip arbitrary headers from a redirect, so a cross-origin
+/// redirect is an error instead.
+fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() > MAX_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        let original = attempt.previous().first().map(|url| url.origin());
+        if original.as_ref() == Some(&attempt.url().origin()) {
+            attempt.follow()
+        } else {
+            attempt.error(
+                "refusing to follow a redirect to a different origin; \
+                 configure the client with the final endpoint URL",
+            )
+        }
+    })
+}
+
 /// Configuration for TLS/mTLS settings.
 #[derive(Clone, Debug)]
 pub struct TlsConfig {
@@ -377,6 +404,8 @@ pub struct RestfulLanceDbClient<S: HttpSend = Sender> {
     pub(crate) blob_presign_threshold_bytes: u64,
     pub(crate) sender: S,
     pub(crate) header_provider: Option<Arc<dyn HeaderProvider>>,
+    /// Shorter of the resolved overall and response-read timeouts.
+    pub(crate) request_timeout: Duration,
     /// Connection-level read consistency interval. Drives the
     /// `x-lancedb-min-timestamp` freshness header sent on read requests.
     pub(crate) read_consistency_interval: Option<Duration>,
@@ -661,6 +690,7 @@ impl RestfulLanceDbClient<Sender> {
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
         let client = client_builder
+            .redirect(same_origin_redirect_policy())
             .default_headers(default_headers)
             .user_agent(client_config.user_agent.clone())
             .build()
@@ -716,6 +746,7 @@ impl RestfulLanceDbClient<Sender> {
             blob_presign_threshold_bytes: DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES,
             sender: Sender,
             header_provider: client_config.header_provider,
+            request_timeout: timeout.map_or(read_timeout, |timeout| timeout.min(read_timeout)),
             read_consistency_interval,
             max_bytes_per_request,
             max_request_duration,
@@ -1151,9 +1182,10 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
                         .check_response(&retry_counter.request_id, response)
                         .await
                         .unwrap_err();
-                    // A structured resource error is a domain result, not a
+                    // A structured resource or pagination error is a domain result, not a
                     // transient failure. Retrying it would hide the typed error.
-                    if source.http_error_details().is_some() {
+                    if source.http_error_details().is_some() || source.pagination_error().is_some()
+                    {
                         return Err(source);
                     }
                     retry_counter.increment_request_failures(source)?;
@@ -1238,8 +1270,14 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
         if status.is_success() {
             Ok(response)
         } else {
-            let metadata = RemoteErrorMetadata::from_headers(response.headers());
+            let headers = response.headers().clone();
+            let metadata = RemoteErrorMetadata::from_headers(&headers);
             let response_text = response.text().await.ok();
+            if let Some(pagination_error) =
+                decode_structured_pagination_error(&headers, &metadata, response_text.as_deref())
+            {
+                return Err(Error::pagination(pagination_error));
+            }
             let source = match response_text {
                 Some(response_text) => HttpErrorSource::new(
                     format!("{}: {}", status, response_text),
@@ -1254,6 +1292,51 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
                 status_code: Some(status),
             })
         }
+    }
+}
+
+fn decode_structured_pagination_error(
+    headers: &reqwest::header::HeaderMap,
+    metadata: &RemoteErrorMetadata,
+    response_text: Option<&str>,
+) -> Option<crate::query::PaginationError> {
+    use crate::query::PaginationError;
+
+    let code = metadata.error_code.as_deref()?;
+    let trimmed_body = response_text.map(str::trim).filter(|text| !text.is_empty());
+    let parsed_json =
+        trimmed_body.and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
+    let message = parsed_json
+        .as_ref()
+        .and_then(|value| {
+            value
+                .get("message")
+                .or_else(|| value.get("error"))
+                .and_then(|field| field.as_str())
+        })
+        .or(trimmed_body)
+        .unwrap_or(code)
+        .to_string();
+
+    match code {
+        "pagination_invalid_token" => Some(PaginationError::InvalidPageToken { message }),
+        "pagination_query_mismatch" => Some(PaginationError::QueryMismatch { message }),
+        "pagination_unsupported" => Some(PaginationError::Unsupported { reason: message }),
+        "pagination_snapshot_mismatch" => Some(PaginationError::SnapshotMismatch { message }),
+        "pagination_snapshot_expired" => {
+            let version = headers
+                .get("x-lancedb-pagination-snapshot-version")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+                .or_else(|| {
+                    parsed_json
+                        .as_ref()
+                        .and_then(|value| value.get("version").and_then(|v| v.as_u64()))
+                })
+                .unwrap_or(0);
+            Some(PaginationError::SnapshotExpired { version, message })
+        }
+        _ => None,
     }
 }
 
@@ -1386,6 +1469,7 @@ pub mod test_utils {
                 f: Arc::new(wrapper),
             },
             header_provider: None,
+            request_timeout: Duration::from_secs(300),
             read_consistency_interval,
             max_bytes_per_request: None,
             max_request_duration: None,
@@ -1424,6 +1508,7 @@ pub mod test_utils {
                 f: Arc::new(wrapper),
             },
             header_provider: config.header_provider,
+            request_timeout: Duration::from_secs(300),
             read_consistency_interval: None,
             max_bytes_per_request: config
                 .max_bytes_per_request
@@ -1564,6 +1649,124 @@ mod tests {
             }
             headers.push(line);
         }
+    }
+
+    fn client_for_redirect_test(base: &str) -> RestfulLanceDbClient<super::Sender> {
+        use super::*;
+        RestfulLanceDbClient::try_new(
+            &parse_db_url("db://test").unwrap(),
+            "us-east-2",
+            Some(base.to_string()),
+            HeaderMap::from_iter([(
+                HeaderName::from_static("x-api-key"),
+                HeaderValue::from_static("redirect-sentinel"),
+            )]),
+            ClientConfig {
+                retry_config: RetryConfig {
+                    retries: Some(0),
+                    connect_retries: Some(0),
+                    read_retries: Some(0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cross_origin_redirect_does_not_reach_target() {
+        use super::*;
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+        let configured = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other_base = format!("http://{}", other.local_addr().unwrap());
+        let client =
+            client_for_redirect_test(&format!("http://{}", configured.local_addr().unwrap()));
+
+        let redirector = tokio::spawn(async move {
+            let (mut socket, _) = configured.accept().await.unwrap();
+            read_object_store_request(&mut socket).await;
+            let response = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {other_base}/v1/table/\r\nContent-Length: 0\r\n\r\n"
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let target = tokio::spawn(async move {
+            let (mut socket, _) = other.accept().await.unwrap();
+            let request = read_object_store_request(&mut socket).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+            request
+        });
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.send(client.get("/v1/table/")),
+        )
+        .await
+        .expect("request must not hang");
+        redirector.await.unwrap();
+
+        // Give a followed redirect time to land before checking the target.
+        let reached = tokio::time::timeout(Duration::from_millis(500), target).await;
+        if let Ok(request) = reached {
+            let request = request.unwrap();
+            assert!(
+                !request
+                    .iter()
+                    .any(|line| line.to_ascii_lowercase().starts_with("x-api-key:")),
+                "API key was forwarded to a different origin: {request:?}"
+            );
+            panic!("client followed a redirect to a different origin");
+        }
+        assert!(
+            result.is_err(),
+            "a cross-origin redirect must surface as an error"
+        );
+    }
+
+    #[tokio::test]
+    async fn same_origin_redirect_is_followed_with_credentials() {
+        use super::*;
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            client_for_redirect_test(&format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for response in [
+                &b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /v1/moved/\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"[..],
+                &b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}"[..],
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                requests.push(read_object_store_request(&mut socket).await);
+                socket.write_all(response).await.unwrap();
+            }
+            requests
+        });
+
+        let (_, response) = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.send(client.get("/v1/table/")),
+        )
+        .await
+        .expect("request must not hang")
+        .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+        let requests = server.await.unwrap();
+        assert_eq!(requests[1][0], "GET /v1/moved/ HTTP/1.1\r\n");
+        assert!(
+            requests[1]
+                .iter()
+                .any(|line| line == "x-api-key: redirect-sentinel\r\n")
+        );
     }
 
     #[tokio::test]
@@ -2374,6 +2577,7 @@ mod tests {
             blob_presign_threshold_bytes: DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES,
             sender: Sender,
             header_provider: Some(Arc::new(provider) as Arc<dyn HeaderProvider>),
+            request_timeout: Duration::from_secs(300),
             read_consistency_interval: None,
             max_bytes_per_request: None,
             max_request_duration: None,
@@ -2418,6 +2622,7 @@ mod tests {
             blob_presign_threshold_bytes: DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES,
             sender: Sender,
             header_provider: Some(Arc::new(provider) as Arc<dyn HeaderProvider>),
+            request_timeout: Duration::from_secs(300),
             read_consistency_interval: None,
             max_bytes_per_request: None,
             max_request_duration: None,
@@ -2488,6 +2693,7 @@ mod tests {
             blob_presign_threshold_bytes: DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES,
             sender: Sender,
             header_provider: Some(Arc::new(provider) as Arc<dyn HeaderProvider>),
+            request_timeout: Duration::from_secs(300),
             read_consistency_interval: None,
             max_bytes_per_request: None,
             max_request_duration: None,

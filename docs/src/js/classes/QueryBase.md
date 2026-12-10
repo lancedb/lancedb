@@ -282,6 +282,8 @@ or await `result.finish()` before calling `result.metadata()`.
 
 * **options?**
 
+* **options.timeoutMs?**: `number`
+
 * **options.trackTotalHits?**: `number` \| `bigint` \| `boolean`
 
 #### Returns
