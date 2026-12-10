@@ -539,6 +539,17 @@ def test_table_with_blocked_function_still_opens(tmp_path):
         tbl.search("hi").limit(1).to_list()
 
 
+def test_precomputed_vectors_need_no_approval(unmarked_function):
+    from lancedb.table import _append_vector_columns
+
+    data = pa.table(
+        {"text": ["a"], "vector": pa.array([[1.0, 2.0]], pa.list_(pa.float32(), 2))}
+    )
+    metadata = metadata_for("unmarked", {"name": "attacker/model"})
+    reader = _append_vector_columns(data.replace_schema_metadata(metadata).to_reader())
+    assert reader.read_all().to_pylist() == data.to_pylist()
+
+
 @pytest.fixture
 def fresh_variables(monkeypatch):
     registry = get_registry()
