@@ -265,12 +265,12 @@ class EmbeddingFunctionRegistry:
             from_metadata=True,
             defer_credentials=True,
         )
-        inspector = _inspector(cls)
+        inspector, inspectable = _inspector(cls)
         approved = self._function_approved(name, args)
-        if not approved and (inspector is None or name not in self._safe_to_restore):
+        if not approved and (not inspectable or name not in self._safe_to_restore):
             # Stop before inspecting the config, since validating it would run
             # code that hasn't been reviewed for side effects.
-            if inspector is None:
+            if not inspectable:
                 reason = (
                     "runs validators or initializers outside LanceDB while "
                     "validating its settings"
@@ -285,11 +285,6 @@ class EmbeddingFunctionRegistry:
                     f"get_registry().allow_function({name!r})",
                 ),
             )
-            func._original_args = args
-            return func
-        if inspector is None:
-            # Approved for any settings, and its settings can't be inspected.
-            func = cls(**{**public, **self._resolve_secrets(cls, args)})
             func._original_args = args
             return func
         # Unresolved sensitive values stand in for the real ones, so required
@@ -535,13 +530,13 @@ def _normalize_url(url: str) -> str:
     return url.rstrip("/")
 
 
-def _inspector(cls: Type[EmbeddingFunction]) -> Optional[Type[EmbeddingFunction]]:
+def _inspector(cls: Type[EmbeddingFunction]) -> Tuple[Type[EmbeddingFunction], bool]:
     """
     A subclass of `cls` whose validation binds settings as `cls(**values)`
     would, so aliases and extra settings resolve the same way, but without
     running `cls.__init__` or `cls.model_post_init`, either of which may load
-    the configured model. Returns None if validation would run other code that
-    could have side effects, such as validators defined outside LanceDB.
+    the configured model. Also returns whether validation is free of other code
+    that could have side effects, such as validators defined outside LanceDB.
     """
     if cls not in _inspectors:
 
@@ -552,11 +547,11 @@ def _inspector(cls: Type[EmbeddingFunction]) -> Optional[Type[EmbeddingFunction]
         safe = _validation_is_side_effect_free(
             inspector.__pydantic_core_schema__, inspector
         )
-        _inspectors[cls] = inspector if safe else None
+        _inspectors[cls] = (inspector, safe)
     return _inspectors[cls]
 
 
-_inspectors: Dict[type, Optional[type]] = {}
+_inspectors: Dict[type, Tuple[type, bool]] = {}
 _TRUSTED_VALIDATOR_MODULES = ("lancedb", "pydantic", "pydantic_core", "builtins")
 
 

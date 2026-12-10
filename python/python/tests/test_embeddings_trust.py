@@ -886,7 +886,7 @@ def test_builtin_functions_are_inspectable():
     uninspectable = [
         name
         for name, cls in registry._functions.items()
-        if name in registry._safe_to_restore and _inspector(cls) is None
+        if name in registry._safe_to_restore and not _inspector(cls)[1]
     ]
     assert uninspectable == []
 
