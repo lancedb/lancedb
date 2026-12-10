@@ -2211,6 +2211,9 @@ class Table(ABC):
         client. Use
         ``table.search().to_arrow()`` to read them through the server.
 
+        Use PyLance 16.0.0b13 or later for cosine distances from dense PQ/SQ
+        indexes in the same units as LanceDB search.
+
         Returns
         -------
         lance.LanceDataset
@@ -5612,7 +5615,11 @@ class LanceTable(Table):
         return _table_path(self._conn.uri, self.name)
 
     def to_lance(self, **kwargs) -> lance.LanceDataset:
-        """Return the LanceDataset backing this table."""
+        """Return the LanceDataset backing this table.
+
+        Use PyLance 16.0.0b13 or later for cosine distances from dense PQ/SQ
+        indexes in the same units as LanceDB search.
+        """
         try:
             import lance
         except ImportError:
@@ -8688,6 +8695,9 @@ class AsyncTable:
         client. Use
         [to_arrow][lancedb.table.AsyncTable.to_arrow] or
         [query][lancedb.table.AsyncTable.query] to read them through the server.
+
+        Use PyLance 16.0.0b13 or later for cosine distances from dense PQ/SQ
+        indexes in the same units as LanceDB search.
 
         Parameters
         ----------
