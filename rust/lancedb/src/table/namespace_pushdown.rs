@@ -10,6 +10,8 @@ use datafusion_execution::{SendableRecordBatchStream, TaskContext};
 use datafusion_physical_plan::execute_stream;
 use futures::TryStreamExt;
 use lance::Dataset;
+use lance::dataset::mem_wal::DatasetMemWalExt;
+use lance::index::DatasetIndexExt;
 use lance_index::IndexType;
 use lance_index::scalar::InvertedIndexParams;
 use lance_index::vector::{hnsw::builder::HnswBuildParams, ivf::IvfBuildParams, pq::PQBuildParams};
@@ -26,8 +28,8 @@ use super::merge::{
     DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES, MergeFilter, validate_merge_source_fields,
 };
 use super::{
-    AddDataBuilder, AddDataMode, AddResult, BaseTable, DeleteResult, MergeInsertBuilder,
-    MergeResult, NativeTable, Predicate, UpdateBuilder, UpdateResult, computed_columns,
+    AddDataBuilder, AddDataMode, AddResult, DeleteResult, MergeInsertBuilder, MergeResult,
+    NativeTable, Predicate, TableDefinition, UpdateBuilder, UpdateResult, computed_columns,
     validate_embedded_add,
 };
 use crate::connection::NamespaceClientPushdownOperation;
@@ -86,9 +88,9 @@ impl NativeTable {
                 return Err(unsupported_option("InsertIntoTable", option));
             }
         }
-        let table_schema = Schema::from(dataset.schema());
+        let table_schema = Arc::new(Schema::from(dataset.schema()));
         validate_embedded_add(&table_schema, &add)?;
-        let table_def = self.table_definition().await?;
+        let table_def = TableDefinition::try_from_rich_schema(table_schema.clone())?;
         let output = add.into_plan(&table_schema, &table_def)?;
         let mode = match output.mode {
             AddDataMode::Append => "append",
@@ -209,7 +211,7 @@ impl NativeTable {
         &self,
         client: &dyn LanceNamespace,
         params: MergeInsertBuilder,
-        mut data: Box<dyn Scannable>,
+        data: Box<dyn Scannable>,
     ) -> Result<MergeResult> {
         let dataset = self.namespace_row_write_target("merge insert into").await?;
         for (supplied, option) in [
@@ -261,19 +263,19 @@ impl NativeTable {
             use_index: Some(params.use_index),
             ..Default::default()
         };
-        let stream = if crate::blob::has_blob_columns(&schema)
+        let source_schema = data.schema();
+        let mut plan: Arc<dyn datafusion_physical_plan::ExecutionPlan> =
+            Arc::new(ScannableExec::new(data, None));
+        if crate::blob::has_blob_columns(&schema)
             || schema
                 .fields()
                 .iter()
                 .any(|field| lance_arrow::json::has_json_fields(field))
         {
-            validate_merge_source_fields(data.schema().fields(), schema.fields(), "")?;
-            let plan = Arc::new(ScannableExec::new(data, None));
-            let plan = cast_to_table_schema(plan, &schema)?;
-            execute_stream(plan, Arc::new(TaskContext::default()))?
-        } else {
-            data.scan_as_stream()
-        };
+            validate_merge_source_fields(source_schema.fields(), schema.fields(), "")?;
+            plan = cast_to_table_schema(plan, &schema)?;
+        }
+        let stream = execute_stream(plan, Arc::new(TaskContext::default()))?;
         let response = client
             .merge_insert_into_table(request, write_ipc(stream).await?)
             .await?;

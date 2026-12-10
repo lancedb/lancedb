@@ -5,7 +5,6 @@ import inspect
 from datetime import timedelta
 
 import pytest
-from lance_namespace import InsertIntoTableResponse, MergeInsertIntoTableResponse
 
 import lancedb
 from lancedb.index import BTree, Bitmap, IvfFlat
@@ -36,9 +35,7 @@ class RecordingDirectoryNamespace(LanceNamespace):
 
     def insert_into_table(self, request, data):
         self.writes.append(("InsertIntoTable", request))
-        return InsertIntoTableResponse.model_validate(
-            self.directory.insert_into_table(request, data)
-        )
+        return self.directory.insert_into_table(request, data)
 
     def update_table(self, request):
         self.writes.append(("UpdateTable", request))
@@ -46,9 +43,7 @@ class RecordingDirectoryNamespace(LanceNamespace):
 
     def merge_insert_into_table(self, request, data):
         self.writes.append(("MergeInsertIntoTable", request))
-        return MergeInsertIntoTableResponse.model_validate(
-            self.directory.merge_insert_into_table(request, data)
-        )
+        return self.directory.merge_insert_into_table(request, data)
 
     def delete_from_table(self, request):
         self.writes.append(("DeleteFromTable", request))
@@ -121,6 +116,8 @@ async def test_namespace_mutations_refresh_handle(
     else:
         table = await call(db, "create_table", "events", initial, namespace_path=path)
     version = await call(table, "version")
+    with pytest.raises(NotImplementedError, match="InsertIntoTable.*write_parallelism"):
+        await call(table, "add", initial[:1], write_parallelism=2)
 
     add = await call(table, "add", [{"id": 2, "kind": "a", "text": "second"}])
     assert add.version == await call(table, "version") == version + 1
@@ -136,7 +133,7 @@ async def test_namespace_mutations_refresh_handle(
     merge = (
         table.merge_insert(["id", "kind"])
         .when_matched_update_all("source.text <> 'ignore'")
-        .when_not_matched_by_source_delete("target.kind = 'stale'")
+        .when_not_matched_by_source_delete("kind = 'stale'")
         .use_index(False)
     )
     result = await call(
