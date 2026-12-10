@@ -1118,6 +1118,16 @@ async def test_create_ivfrq_index(some_table: AsyncTable, config, expected_bits)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("num_bits", [0, 10, 256, 257, 261])
+async def test_create_ivfrq_invalid_num_bits(some_table: AsyncTable, num_bits):
+    with pytest.raises(
+        ValueError, match=f"IVF_RQ num_bits must be in .*got {num_bits}"
+    ):
+        await some_table.create_index("vector", config=IvfRq(num_bits=num_bits))
+    assert await some_table.list_indices() == []
+
+
+@pytest.mark.asyncio
 async def test_read_ivfrq_index_created_with_lance(db_async, some_table: AsyncTable):
     pytest.importorskip("lance")
     dataset = await some_table.to_lance()
