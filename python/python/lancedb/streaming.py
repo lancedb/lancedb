@@ -70,7 +70,8 @@ def _uses_session_store_provider(table) -> bool:
     session = getattr(conn, "session", None)
     if session is None:
         return False
-    scheme = urlsplit(getattr(conn, "uri", "") or "").scheme
+    uri = getattr(table, "uri", None) or getattr(conn, "uri", "") or ""
+    scheme = urlsplit(uri).scheme
     if len(scheme) <= 1:
         # No scheme is a local path, and one letter is a Windows drive.
         scheme = "file"

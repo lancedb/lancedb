@@ -47,6 +47,19 @@ def _open_table(uri: str, name: str, scheme: str = SCHEME):
     return lancedb.connect(uri, session=_session(scheme)).open_table(name)
 
 
+def _connect_namespace(root: str):
+    return lancedb.connect(
+        namespace_client_impl="dir",
+        namespace_client_properties={"root": root},
+        session=_session(),
+    )
+
+
+def _open_namespace_table(root: str, name: str):
+    # Module-level so it pickles, like _open_table.
+    return _connect_namespace(root).open_table(name)
+
+
 @pytest.fixture
 def db_path(tmp_path):
     path = tmp_path / "db"
@@ -141,6 +154,25 @@ def test_streaming_dataset_reads_through_provider(db_path, scheme, block_size):
         "t", pa.table({"id": list(range(NUM_ROWS))})
     )
     factory = functools.partial(_open_table, uri, scheme=scheme)
+    ds = StreamingDataset(
+        table, block_size=block_size, shuffle=False, connection_factory=factory
+    )
+    assert [row["id"] for row in ds] == list(range(NUM_ROWS))
+
+
+# A namespace connection's URI is namespace://<impl>, so only the table's own
+# location shows that it is stored under the provider's scheme.
+@pytest.mark.parametrize("block_size", [None, 4])
+def test_streaming_dataset_reads_namespace_table_through_provider(db_path, block_size):
+    pytest.importorskip("torch")
+    from lancedb.streaming import StreamingDataset
+
+    root = _uri(db_path)
+    table = _connect_namespace(root).create_table(
+        "t", pa.table({"id": list(range(NUM_ROWS))})
+    )
+    assert table.uri.startswith(f"{SCHEME}://")
+    factory = functools.partial(_open_namespace_table, root)
     ds = StreamingDataset(
         table, block_size=block_size, shuffle=False, connection_factory=factory
     )
