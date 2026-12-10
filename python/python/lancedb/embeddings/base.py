@@ -57,7 +57,6 @@ _NESTED_CREDENTIAL_NAME = re.compile(
 
 
 class _NestedResolution(NamedTuple):
-    reject_credentials: bool
     from_metadata: bool
     defer_credentials: bool
 
@@ -111,7 +110,7 @@ class EmbeddingFunction(BaseModel, ABC):
         """
         from .registry import EmbeddingFunctionRegistry
 
-        resolved_kwargs = cls.__resolveVariables(kwargs, strict_credentials=True)
+        resolved_kwargs = cls.__resolveVariables(kwargs)
         instance = cls(**resolved_kwargs)
         # A snapshot: nested dicts and lists must not change if the caller
         # edits them later, since these args are written to table metadata.
@@ -131,11 +130,9 @@ class EmbeddingFunction(BaseModel, ABC):
         return instance
 
     @classmethod
-    def _resolve_variables(
-        cls, args: dict, *, from_metadata: bool = False, defer_credentials: bool = False
-    ) -> dict:
+    def _resolve_variables(cls, args: dict, *, defer_credentials: bool = False) -> dict:
         return cls.__resolveVariables(
-            args, from_metadata=from_metadata, defer_credentials=defer_credentials
+            args, from_metadata=True, defer_credentials=defer_credentials
         )
 
     @classmethod
@@ -143,7 +140,6 @@ class EmbeddingFunction(BaseModel, ABC):
         cls,
         args: dict,
         *,
-        strict_credentials: bool = False,
         from_metadata: bool = False,
         defer_credentials: bool = False,
     ) -> dict:
@@ -156,14 +152,14 @@ class EmbeddingFunction(BaseModel, ABC):
         variable in any other field is treated as unset, so the result is the
         same whether or not the variable exists.
 
-        With `strict_credentials`, a sensitive key, or a string under a
+        Unless `from_metadata`, a sensitive key, or a string under a
         credential-like name inside a dict or list setting, must be a `$var:`
         reference with no `:default`, since a default would be saved in the
         table metadata as the credential. Config being restored from table
         metadata is not checked, so tables that already hold such values stay
         readable.
 
-        With `defer_credentials`, references in nested credentials are left
+        With `defer_credentials`, sensitive keys and nested credentials are left
         unresolved, so they can be resolved only once the config is approved.
         """
         from .registry import EmbeddingFunctionRegistry
@@ -180,12 +176,13 @@ class EmbeddingFunction(BaseModel, ABC):
                     k,
                     v,
                     _NestedResolution(
-                        reject_credentials=strict_credentials,
                         from_metadata=from_metadata,
                         defer_credentials=defer_credentials,
                     ),
                     credential=k if sensitive else None,
                 )
+                continue
+            if sensitive and defer_credentials:
                 continue
             if isinstance(v, str) and not v.startswith("$var:") and sensitive:
                 exc = ValueError(
@@ -196,7 +193,7 @@ class EmbeddingFunction(BaseModel, ABC):
 
             if not (isinstance(v, str) and v.startswith("$var:")):
                 continue
-            if strict_credentials and sensitive and ":" in v[5:]:
+            if not from_metadata and sensitive and ":" in v[5:]:
                 raise cls._credential_default_error(k)
             new_args[k] = cls._resolve_var(
                 registry, k, v, sensitive=sensitive, from_metadata=from_metadata
@@ -234,7 +231,7 @@ class EmbeddingFunction(BaseModel, ABC):
         if not isinstance(value, str):
             return value
         if value.startswith("$var:"):
-            if options.reject_credentials and credential and ":" in value[5:]:
+            if not options.from_metadata and credential and ":" in value[5:]:
                 raise cls._credential_default_error(credential)
             if credential and options.defer_credentials:
                 return value
@@ -245,7 +242,7 @@ class EmbeddingFunction(BaseModel, ABC):
                 sensitive=credential is not None,
                 from_metadata=options.from_metadata,
             )
-        if options.reject_credentials and credential:
+        if not options.from_metadata and credential:
             exc = ValueError(
                 f"Sensitive key '{credential}' cannot be set to a hardcoded value"
             )

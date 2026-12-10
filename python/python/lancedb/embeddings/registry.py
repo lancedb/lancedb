@@ -257,14 +257,9 @@ class EmbeddingFunctionRegistry:
         elsewhere must already be trusted by this process.
         """
         cls = self.get(name)
-        sensitive_keys = set(cls.sensitive_keys())
-        # Sensitive values such as API keys stay unresolved until the config is
+        # Credentials such as API keys stay unresolved until the config is
         # approved, so neither the checks nor their messages can contain them.
-        public = cls._resolve_variables(
-            {k: v for k, v in args.items() if k not in sensitive_keys},
-            from_metadata=True,
-            defer_credentials=True,
-        )
+        public = cls._resolve_variables(args, defer_credentials=True)
         inspector, inspectable = _inspector(cls)
         approved = self._function_approved(name, args)
         if not approved and (not inspectable or name not in self._safe_to_restore):
@@ -289,7 +284,7 @@ class EmbeddingFunctionRegistry:
             return func
         # Unresolved sensitive values stand in for the real ones, so required
         # fields such as API keys validate without exposing secrets.
-        probe = inspector.model_validate({**args, **public})
+        probe = inspector.model_validate(public)
 
         reasons = []
         model = probe.remote_code_model()
@@ -335,7 +330,10 @@ class EmbeddingFunctionRegistry:
                 function_name=name, reasons=tuple(reasons)
             )
         else:
-            func = cls(**{**public, **self._resolve_secrets(cls, args)})
+            resolved = cls._resolve_variables(args)
+            if "trust_remote_code" in public:
+                resolved["trust_remote_code"] = public["trust_remote_code"]
+            func = cls(**resolved)
         func._original_args = args
         return func
 
@@ -344,24 +342,6 @@ class EmbeddingFunctionRegistry:
             name in self._allowed_functions
             or (name, _canonical_config(args)) in self._trusted_configs
         )
-
-    @staticmethod
-    def _resolve_secrets(cls: Type[EmbeddingFunction], args: dict) -> dict:
-        sensitive_keys = set(cls.sensitive_keys())
-        # Dict and list settings can hold credentials, such as an Authorization
-        # header, which were left unresolved until the config was approved.
-        nested = cls._resolve_variables(
-            {
-                k: v
-                for k, v in args.items()
-                if k not in sensitive_keys and isinstance(v, (dict, list, tuple))
-            },
-            from_metadata=True,
-        )
-        secrets = cls._resolve_variables(
-            {k: v for k, v in args.items() if k in sensitive_keys}
-        )
-        return {**nested, **secrets}
 
     def allow_remote_code(self, model: str, revision: Optional[str] = None) -> None:
         """
