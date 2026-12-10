@@ -16,45 +16,54 @@
 //!
 //! # The capsule contract
 //!
-//! Rust has no stable ABI, so a trait object built by one extension is only
-//! sound to use from another when both were built in lockstep: the same
-//! `lance-io` source, the same `object_store` version, the same `rustc`, and
-//! in general the same resolved versions of every dependency that appears in
-//! the trait's signatures. A provider capsule therefore carries a build
-//! fingerprint covering the Lance version, the `object_store` version and the
-//! compiler, in its name:
+//! This is the one complete statement of what a provider must meet; the
+//! Python-facing docs point here.
+//!
+//! A provider capsule's pointer is a `Box<Arc<dyn ObjectStoreProvider>>`,
+//! which is what `PyCapsule::new_with_value(py, provider, NAME)` stores, and
+//! its name carries the provider's build fingerprint, computed when the
+//! provider is compiled:
 //!
 //! ```text
 //! lancedb_object_store_provider:lance=<lance-io version>;object_store=<version>;rustc=<rustc --version, without "rustc ">
 //! ```
 //!
-//! and its pointer is a `Box<Arc<dyn ObjectStoreProvider>>`, which is what
-//! `PyCapsule::new_with_value(py, provider, NAME)` stores.
 //! [`PyObjectStoreProvider::from_capsule`] reads only the name before it trusts
-//! the pointer, and refuses a capsule whose fingerprint differs from this
-//! build's in any part. The name differs from the one pylance's
-//! `_ObjectStoreProvider.from_capsule` accepts, so a capsule meant for pylance
-//! is refused rather than misread.
+//! the pointer, and refuses a capsule whose fingerprint differs in any part
+//! from this build's (`ObjectStoreProvider.BUILD_FINGERPRINT` in Python). The
+//! name differs from the one pylance's `_ObjectStoreProvider.from_capsule`
+//! accepts, so a capsule meant for pylance is refused rather than misread.
 //!
-//! Lockstep also means three things the fingerprint cannot detect:
+//! Rust has no stable ABI, so the provider must be built in lockstep with
+//! lancedb's own build:
 //!
-//! - The provider must enable the same `lance-io` cargo features as this
-//!   build, because they change the layout of types it shares with lancedb,
-//!   such as `ObjectStoreParams`. lancedb-python's default and
+//! - the same Lance source and version;
+//! - the same rustc and compiler flags;
+//! - the same `object_store` version and the same resolved versions of every
+//!   other dependency (build against lancedb's `Cargo.lock`);
+//! - the same `lance-io` cargo features, which change the layout of shared
+//!   types such as `ObjectStoreParams`. lancedb-python's default and
 //!   free-threaded builds enable `aws`, `azure`, `gcp`, `goosefs`,
 //!   `huggingface`, `metrics`, `oss` and `tencent`; `cargo tree -p
 //!   lancedb-python -e features -i lance-io` prints the set for a build.
-//! - The provider must not install its own `#[global_allocator]`. Memory
-//!   crosses the capsule boundary and is freed by lancedb's allocator.
-//! - The provider links its own copies of `tokio`, `log` and `tracing`, whose
-//!   statics and thread-locals are not shared with lancedb. It must run its
-//!   async I/O on a runtime it owns (for example `object_store`'s spawned HTTP
-//!   connector with its own runtime handle), and its log output goes through
-//!   its own logger, not lancedb's.
 //!
-//! The fingerprint cannot prove every dependency matches either; building the
-//! provider against the same lancedb release's `Cargo.lock` and toolchain is
-//! still the provider author's responsibility.
+//! The provider also:
+//!
+//! - must not install its own `#[global_allocator]`, because memory crosses
+//!   the capsule boundary and is freed by lancedb's allocator;
+//! - must run its async I/O on a runtime it owns (for example `object_store`'s
+//!   spawned HTTP connector with its own runtime handle), because its `tokio`,
+//!   `log`, `tracing` and `metrics` statics and thread-locals are its own, not
+//!   lancedb's; its log output goes through its own logger;
+//! - must catch its own panics at its boundary (each trait method, and the
+//!   futures and streams its stores return) and return errors instead: it
+//!   links its own `std`, so lancedb cannot catch them and one aborts the
+//!   process;
+//! - must expect lancedb to cancel its futures by dropping them.
+//!
+//! The fingerprint checks only the Lance, `object_store` and rustc versions.
+//! Everything else above is the provider's responsibility, and getting the
+//! features or the allocator wrong is accepted and causes undefined behavior.
 
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString};
@@ -154,11 +163,8 @@ fn check_capsule_name(name: Option<&CStr>) -> PyResult<()> {
         };
         return Err(PyValueError::new_err(format!(
             "object store provider was not built in lockstep with this lancedb: \
-             {differences}. A provider must be built with the same Lance version, \
-             object_store version, rustc and lance-io cargo features as lancedb, \
-             and must not install its own global allocator; the fingerprint \
-             cannot detect a feature or allocator mismatch. See the \
-             lancedb.ObjectStoreProvider documentation for every lockstep requirement"
+             {differences}. See the lockstep contract in the module documentation \
+             of lancedb's python/src/object_store.rs"
         )));
     }
     if name == PYLANCE_PROVIDER_CAPSULE_NAME {
@@ -178,35 +184,13 @@ fn check_capsule_name(name: Option<&CStr>) -> PyResult<()> {
 /// produced by a separately compiled extension, then register it with
 /// [register_provider][lancedb.ObjectStoreRegistry.register_provider].
 ///
-/// Rust has no stable ABI, so a provider extension must be built in lockstep
-/// with lancedb: against the same Lance and ``object_store`` versions
-/// (ideally lancedb's own ``Cargo.lock``) with the same rustc.
-/// ``BUILD_FINGERPRINT`` records those parts of this lancedb build, and a
-/// provider's capsule name must carry the same fingerprint. Its format is
-/// ``"lance=<version>;object_store=<version>;rustc=<version>"``,
-/// ``;``-separated ``key=value`` parts in that order: the ``lance-io``
-/// version lancedb is built against, the ``object_store`` version
-/// ``lance-io`` uses, and the compiler as ``rustc --version`` reports it,
-/// without the leading ``"rustc "``.
-///
-/// Lockstep also means three things the fingerprint cannot detect:
-///
-/// - The provider must enable the same ``lance-io`` cargo features as
-///   lancedb's build, because they change the layout of shared types.
-///   lancedb's default and free-threaded builds enable ``aws``, ``azure``,
-///   ``gcp``, ``goosefs``, ``huggingface``, ``metrics``, ``oss`` and
-///   ``tencent``.
-/// - The provider must not install a ``#[global_allocator]`` of its own,
-///   because memory crosses the capsule boundary and is freed by lancedb's
-///   allocator.
-/// - The provider links its own copies of tokio, ``log`` and ``tracing``,
-///   whose statics and thread-locals are not shared with lancedb. It must run
-///   its async I/O on a runtime it owns (for example ``object_store``'s
-///   spawned HTTP connector with its own runtime handle), and its log output
-///   goes through its own logger, not lancedb's.
-///
-/// A provider with mismatched features or its own allocator is accepted and
-/// then causes undefined behavior.
+/// ``BUILD_FINGERPRINT`` is this lancedb build's fingerprint,
+/// ``"lance=<version>;object_store=<version>;rustc=<version>"``: the
+/// ``lance-io`` version, the ``object_store`` version ``lance-io`` uses, and
+/// ``rustc --version`` without the leading ``"rustc "``. A provider must meet
+/// the lockstep contract in the module documentation of
+/// ``python/src/object_store.rs`` in the LanceDB repository, of which the
+/// fingerprint checks only these three versions.
 #[pyclass(
     name = "ObjectStoreProvider",
     module = "lancedb._lancedb",
@@ -230,20 +214,13 @@ impl PyObjectStoreProvider {
     ///
     /// The capsule must hold a ``Box<Arc<dyn ObjectStoreProvider>>`` and be
     /// named ``"lancedb_object_store_provider:<fingerprint>"``, where
-    /// ``<fingerprint>`` is the provider's own build fingerprint, in the
-    /// ``"lance=<version>;object_store=<version>;rustc=<version>"`` format of
-    /// ``BUILD_FINGERPRINT``. The provider must compute it when it is
-    /// compiled, not copy ``BUILD_FINGERPRINT`` at runtime, or the check means
-    /// nothing. A capsule whose fingerprint differs from ``BUILD_FINGERPRINT``
-    /// in its Lance version, ``object_store`` version or rustc is refused with
-    /// a ``ValueError`` naming both sides, as is a capsule meant for pylance.
-    ///
-    /// The fingerprint cannot detect a ``lance-io`` cargo feature or global
-    /// allocator mismatch, which causes undefined behavior. The provider also
-    /// links its own copies of tokio, ``log`` and ``tracing``, so it must run
-    /// its async I/O on a runtime it owns and logs through its own logger. See
-    /// [ObjectStoreProvider][lancedb.ObjectStoreProvider] for every lockstep
-    /// requirement.
+    /// ``<fingerprint>`` is the provider's own build fingerprint in the format
+    /// of ``BUILD_FINGERPRINT``, computed when the provider is compiled. A
+    /// capsule whose fingerprint differs from ``BUILD_FINGERPRINT`` is refused
+    /// with a ``ValueError`` naming both sides, as is a capsule meant for
+    /// pylance. Passing this check is not enough: the provider must meet the
+    /// lockstep contract in the module documentation of
+    /// ``python/src/object_store.rs``.
     ///
     /// Parameters
     /// ----------
@@ -301,6 +278,11 @@ impl PyObjectStoreProvider {
 /// and accelerated index builds. On such tables, ``StreamingDataset``
 /// checkpoints fall back to timestamp generations and treat a
 /// compaction-only version advance as a data change.
+///
+/// A session cannot be pickled, and worker processes and block-mode
+/// ``StreamingDataset`` reopen the table, so pass them a picklable
+/// ``connection_factory`` that creates the session and registers the
+/// provider in each process.
 ///
 /// Examples
 /// --------

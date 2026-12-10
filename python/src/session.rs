@@ -65,7 +65,10 @@ impl Session {
     ///     ``merge``, ``cleanup_old_versions``, ``compact_files`` and
     ///     accelerated index builds. ``StreamingDataset`` checkpoints on such
     ///     tables fall back to timestamp generations and treat a
-    ///     compaction-only version advance as a data change. Providers
+    ///     compaction-only version advance as a data change. A session cannot
+    ///     be pickled, so worker processes and block-mode ``StreamingDataset``
+    ///     need a picklable ``connection_factory`` that creates the session
+    ///     and registers the provider in each process. Providers
     ///     registered after the session is created are also used.
     ///     Default: a new registry with Lance's built-in schemes.
     #[new]
