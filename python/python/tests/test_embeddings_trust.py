@@ -31,6 +31,8 @@ from lancedb.embeddings import (
     get_registry,
 )
 from lancedb.embeddings.base import UntrustedEmbeddingFunction
+from lancedb.embeddings.registry import _inspector
+from lancedb.table import _append_vector_columns
 
 
 @pytest.fixture(autouse=True)
@@ -540,8 +542,6 @@ def test_table_with_blocked_function_still_opens(tmp_path):
 
 
 def test_precomputed_vectors_need_no_approval(unmarked_function):
-    from lancedb.table import _append_vector_columns
-
     data = pa.table(
         {"text": ["a"], "vector": pa.array([[1.0, 2.0]], pa.list_(pa.float32(), 2))}
     )
@@ -597,7 +597,7 @@ def test_secret_variable_resolves_in_sensitive_field(fresh_variables):
     assert func.safe_model_dump() == {"api_key": "$var:api_key"}
 
 
-def test_public_variable_resolves_in_any_field(fresh_variables):
+def test_non_secret_variable_resolves_in_any_field(fresh_variables):
     fresh_variables.set_var("host", "http://my-proxy/v1", secret=False)
     get_registry().allow_endpoint("http://my-proxy/v1")
     assert restore("openai", {"base_url": "$var:host"}).base_url == (
@@ -968,8 +968,6 @@ def test_allow_function_still_gates_models_and_endpoints(
 
 
 def test_builtin_functions_are_inspectable():
-    from lancedb.embeddings.registry import _inspector
-
     registry = get_registry()
     uninspectable = [
         name
