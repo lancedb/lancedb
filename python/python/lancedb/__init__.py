@@ -15,6 +15,8 @@ from ._lancedb import __version__ as _native_version
 # Match Python package metadata without requiring the lancedb distribution.
 __version__ = str(_Version(_native_version))
 
+from ._lancedb import __lance_version__ as __lance_version__
+
 from ._lancedb import connect as lancedb_connect
 from ._lancedb import FtsToken
 from ._lancedb import (
@@ -85,7 +87,7 @@ from .graph import PropertyGraph, PropertyGraphDescription
 from .table import AsyncStagedWrite, AsyncTable, CompactionOptions, StagedWrite, Table
 from .query import ColumnOrdering as ColumnOrdering
 from .types import BaseTokenizerType
-from ._lancedb import Session
+from ._lancedb import ObjectStoreProvider, ObjectStoreRegistry, Session
 from .namespace import (
     connect_namespace,
     connect_namespace_async,
@@ -718,7 +720,10 @@ __all__ = [
     "LanceNamespaceDBConnection",
     "RTEWriteSpec",
     "RemoteDBConnection",
+    "ObjectStoreProvider",
+    "ObjectStoreRegistry",
     "Session",
     "Table",
+    "__lance_version__",
     "__version__",
 ]

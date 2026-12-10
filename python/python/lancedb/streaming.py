@@ -54,8 +54,26 @@ from .permutation import (
     _table_to_pickle_state,
 )
 from .table import LanceTable, Table
+from .util import get_uri_scheme
 
 logger = logging.getLogger(__name__)
+
+
+def _uses_session_store_provider(table) -> bool:
+    """Whether ``table``'s URI scheme resolves through a provider registered
+    on its connection's ``Session``.
+
+    pylance's own ``lance.dataset()`` (what ``to_lance()`` uses) only knows
+    its built-in schemes, so such a table is readable only through its own
+    LanceDB connection.
+    """
+    conn = getattr(table, "_conn", None)
+    session = getattr(conn, "session", None)
+    if session is None:
+        return False
+    scheme = get_uri_scheme(getattr(conn, "uri", "") or "")
+    return scheme in session.store_registry.registered_schemes
+
 
 # Multiplier used to combine shuffle_seed and epoch into a single permutation
 # seed.  Chosen to be a large prime so different (seed, epoch) pairs produce
@@ -2246,7 +2264,9 @@ class StreamingDataset(IterableDataset):
         table: ``_open_pinned_table`` rebuilds it as an isolated store (see
         its docstring), which pylance's raw ``lance.dataset()`` open (what
         ``to_lance()`` uses) cannot resolve; only the table's own connection
-        handle can see its data. Both cases are excluded here up front
+        handle can see its data. The same holds for a table whose URI scheme
+        is served by a provider registered on its connection's ``Session``.
+        These cases are excluded here up front
         rather than only via the ``except``, since the memory failure is a
         ``ValueError`` indistinguishable from a real error. Cached per
         dataset instance (keyed by nothing -- there's only ever one pin per
@@ -2256,7 +2276,9 @@ class StreamingDataset(IterableDataset):
         """
         if not hasattr(self, "_pinned_lance_ds_cache"):
             conn_uri = getattr(getattr(pinned_table, "_conn", None), "uri", "")
-            if conn_uri.startswith("memory://"):
+            if conn_uri.startswith("memory://") or _uses_session_store_provider(
+                pinned_table
+            ):
                 self._pinned_lance_ds_cache = None
             else:
                 try:
