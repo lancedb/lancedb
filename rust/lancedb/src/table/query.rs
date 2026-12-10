@@ -24,10 +24,10 @@ use crate::query::{
     QueryRequest, QueryResult, Select, VectorQueryRequest, validate_pagination_request,
 };
 use crate::utils::{MaxBatchLengthStream, TimeoutStream};
-use arrow::array::{AsArray, FixedSizeListBuilder, Float32Builder};
+use arrow::array::{AsArray, FixedSizeListArray, FixedSizeListBuilder, Float32Builder};
 use arrow::datatypes::{Float32Type, UInt8Type};
 use arrow_array::Array;
-use arrow_schema::{DataType, Schema};
+use arrow_schema::{DataType, Field, Schema};
 use datafusion_common::tree_node::TreeNode;
 use datafusion_common::{Column, DataFusionError, ScalarValue, SchemaError};
 use datafusion_expr::Operator;
@@ -580,9 +580,27 @@ async fn create_plan_canonical(
         let top_k = clamp_vector_top_k(&ds_ref, requested_top_k).await?;
 
         if is_binary {
-            let query_vector = arrow::compute::cast(&query_vector, &DataType::UInt8)?;
-            let query_vector = query_vector.as_primitive::<UInt8Type>();
-            scanner.nearest(&column, query_vector, top_k)?;
+            if let DataType::FixedSizeList(field, dim) = query_vector.data_type() {
+                let values = arrow::compute::cast(
+                    query_vector.as_fixed_size_list().values(),
+                    &DataType::UInt8,
+                )?;
+                let query_vector = FixedSizeListArray::try_new(
+                    Arc::new(Field::new(
+                        field.name(),
+                        DataType::UInt8,
+                        field.is_nullable(),
+                    )),
+                    *dim,
+                    values,
+                    query_vector.nulls().cloned(),
+                )?;
+                scanner.nearest(&column, &query_vector, top_k)?;
+            } else {
+                let query_vector = arrow::compute::cast(&query_vector, &DataType::UInt8)?;
+                let query_vector = query_vector.as_primitive::<UInt8Type>();
+                scanner.nearest(&column, query_vector, top_k)?;
+            }
         } else {
             scanner.nearest(&column, query_vector.as_ref(), top_k)?;
         }
@@ -4603,6 +4621,130 @@ mod tests {
             .collect();
         binary_pairs.sort_unstable();
         assert_eq!(binary_pairs, vec![(0, 0), (1, 2)]);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_binary_multivector_query_multiple_vectors() -> Result<()> {
+        use crate::DistanceType;
+        use arrow_array::types::Int32Type;
+        use arrow_select::concat::concat_batches;
+
+        let conn = crate::connect("memory://binary_multivectors")
+            .execute()
+            .await?;
+
+        // Two rows of List<FixedSizeList<UInt8, 2>>:
+        // row 0: [[0, 0], [255, 255]] -> exact match for both query vectors [0, 0] and [255, 255]
+        // row 1: [[0, 1], [1, 0]]     -> non-zero Hamming distance to both query vectors
+        let flat_vectors = FixedSizeListArray::from_iter_primitive::<UInt8Type, _, _>(
+            vec![
+                Some(vec![Some(0), Some(0)]),
+                Some(vec![Some(255), Some(255)]),
+                Some(vec![Some(0), Some(1)]),
+                Some(vec![Some(1), Some(0)]),
+            ],
+            2,
+        );
+        let offsets = arrow_buffer::OffsetBuffer::new(vec![0_i32, 2, 4].into());
+        let multivectors = arrow_array::ListArray::try_new(
+            Arc::new(Field::new("item", flat_vectors.data_type().clone(), true)),
+            offsets,
+            Arc::new(flat_vectors),
+            None,
+        )?;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("vector", multivectors.data_type().clone(), false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1])),
+                Arc::new(multivectors),
+            ],
+        )?;
+        let table = conn
+            .create_table("binary_multivectors", batch)
+            .execute()
+            .await?;
+
+        // Explicit Hamming distance with multiple query vectors (one multivector query)
+        let batches = table
+            .query()
+            .nearest_to(&[0.0_f32, 0.0])?
+            .add_query_vector(&[255.0_f32, 255.0])?
+            .distance_type(DistanceType::Hamming)
+            .limit(2)
+            .execute()
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        let result = concat_batches(&batches[0].schema(), &batches)?;
+        assert_eq!(result["id"].as_primitive::<Int32Type>().values(), &[0, 1]);
+        let distances = result[DIST_COL].as_primitive::<Float32Type>().values();
+        assert_eq!(distances[0], 0.0);
+        assert!(distances[1] > 0.0);
+
+        // Default distance type (Hamming for UInt8) with multiple query vectors
+        let batches = table
+            .query()
+            .nearest_to(&[0.0_f32, 0.0])?
+            .add_query_vector(&[255.0_f32, 255.0])?
+            .limit(1)
+            .execute()
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        let result = concat_batches(&batches[0].schema(), &batches)?;
+        assert_eq!(result["id"].as_primitive::<Int32Type>().values(), &[0]);
+
+        // Reversed multivector query proves both query vectors contribute to ranking
+        let batches = table
+            .query()
+            .nearest_to(&[0.0_f32, 1.0])?
+            .add_query_vector(&[1.0_f32, 0.0])?
+            .distance_type(DistanceType::Hamming)
+            .limit(2)
+            .execute()
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        let result = concat_batches(&batches[0].schema(), &batches)?;
+        assert_eq!(result["id"].as_primitive::<Int32Type>().values(), &[1, 0]);
+        let distances = result[DIST_COL].as_primitive::<Float32Type>().values();
+        assert_eq!(distances[0], 0.0);
+        assert!(distances[1] > 0.0);
+
+        // Out-of-range uint8 query values fail cleanly instead of panicking
+        let err = table
+            .query()
+            .nearest_to(&[0.0_f32, 0.0])?
+            .add_query_vector(&[300.0_f32, 0.0])?
+            .distance_type(DistanceType::Hamming)
+            .limit(1)
+            .execute()
+            .await
+            .err()
+            .expect("out-of-range uint8 query vector should fail");
+        assert!(
+            matches!(err, Error::InvalidInput { .. } | Error::Lance { .. }),
+            "expected clean error for out-of-range uint8 value, got {err:?}"
+        );
+
+        // Single query vector against the same binary multivector column continues to work
+        let batches = table
+            .query()
+            .nearest_to(&[0.0_f32, 1.0])?
+            .distance_type(DistanceType::Hamming)
+            .limit(1)
+            .execute()
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        let result = concat_batches(&batches[0].schema(), &batches)?;
+        assert_eq!(result["id"].as_primitive::<Int32Type>().values(), &[1]);
 
         Ok(())
     }
