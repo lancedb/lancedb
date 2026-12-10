@@ -2821,6 +2821,7 @@ def test_blob_file_matches_file_error_and_range_contract():
     assert handle.tell() == 2
 
     handle.close()
+    assert repr(handle) == f"<BlobFile size={len(payload)}>"
     with pytest.raises(ValueError, match="read of closed file"):
         handle.read(1)
     with pytest.raises(ValueError, match="read of closed file"):
@@ -2831,10 +2832,24 @@ def test_blob_file_matches_file_error_and_range_contract():
         handle.readall()
     with pytest.raises(ValueError, match="readinto of closed file"):
         handle.readinto(bytearray(1))
+    with pytest.raises(ValueError, match="seek of closed file"):
+        handle.seek(0)
+    with pytest.raises(ValueError, match="seek of closed file"):
+        handle.seek(0, io.SEEK_CUR)
+    with pytest.raises(ValueError, match="seek of closed file"):
+        handle.seek(0, io.SEEK_END)
+    with pytest.raises(ValueError, match="tell of closed file"):
+        handle.tell()
+    with pytest.raises(ValueError, match="closed"):
+        handle.readable()
+    with pytest.raises(ValueError, match="closed"):
+        handle.seekable()
     with pytest.raises(ValueError):
         handle.read_range(0, 1)
     with pytest.raises(ValueError):
         handle.read_ranges([])
+    with pytest.raises(RuntimeError, match="blob file is already closed"):
+        handle._inner.read_ranges([(0, 1)])
 
 
 def test_fetch_blob_files_from_query_partial_read():
@@ -2860,6 +2875,11 @@ def test_blob_file_buffered_reader():
     assert reader.read(8) == payload[:8]
     assert reader.read(8) == payload[8:16]
     assert reader.read() == payload[16:]
+    reader.close()
+    with pytest.raises(ValueError, match="closed"):
+        reader.tell()
+    with pytest.raises(ValueError, match="closed"):
+        reader.seek(0)
 
 
 def test_fetch_blob_files_cross_fragment_nulls_and_dups():

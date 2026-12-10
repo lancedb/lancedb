@@ -1393,6 +1393,7 @@ impl PyBlobFile {
 
     /// Read blob-local byte ranges without moving the cursor.
     fn read_ranges(self_: PyRef<'_, Self>, ranges: Vec<(u64, u64)>) -> PyResult<Vec<Py<PyBytes>>> {
+        self_.ensure_open()?;
         let ranges = ranges
             .into_iter()
             .map(|(offset, length)| {
