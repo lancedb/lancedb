@@ -3,6 +3,7 @@
 
 import inspect
 import json
+import types
 from typing import Dict, Mapping, Optional, Set, Tuple, Type, TypeVar, Union, cast
 
 from pydantic import BaseModel, TypeAdapter
@@ -519,10 +520,13 @@ def _inspector(cls: Type[EmbeddingFunction]) -> Tuple[Type[EmbeddingFunction], b
     """
     if cls not in _inspectors:
 
-        class inspector(cls):
-            __init__ = BaseModel.__init__
-            model_post_init = BaseModel.model_post_init
+        def skip_initializers(namespace):
+            namespace["__init__"] = BaseModel.__init__
+            namespace["model_post_init"] = BaseModel.model_post_init
+            namespace["__module__"] = cls.__module__
 
+        # Named like `cls`, so validation errors name the user's class.
+        inspector = types.new_class(cls.__name__, (cls,), exec_body=skip_initializers)
         safe = _validation_is_side_effect_free(
             inspector.__pydantic_core_schema__, inspector
         )

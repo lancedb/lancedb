@@ -817,6 +817,25 @@ def test_restore_binds_aliases_like_the_constructor(monkeypatch, kind, config):
     assert isinstance(restore(f"alias-{kind}", config), UntrustedEmbeddingFunction)
 
 
+def test_restore_validation_error_names_the_function_class(monkeypatch):
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_functions", registry._functions.copy())
+    monkeypatch.setattr(registry, "_safe_to_restore", registry._safe_to_restore.copy())
+
+    @registry.register("counted", safe_to_restore=True)
+    class Counted(TextEmbeddingFunction):
+        count: int = 1
+
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts):
+            return [[0.0, 0.0] for _ in texts]
+
+    with pytest.raises(ValueError, match="validation error for Counted"):
+        restore("counted", {"count": "many"})
+
+
 def test_restore_inspects_extra_settings(monkeypatch):
     registry = get_registry()
     monkeypatch.setattr(registry, "_functions", registry._functions.copy())
