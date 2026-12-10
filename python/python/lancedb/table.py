@@ -1816,18 +1816,21 @@ def _append_vector_columns(
 
     fields = list(reader.schema)
     for vector_column, conf in active_functions.items():
+        col_idx = reader.schema.get_field_index(vector_column)
+        # A typed vector column keeps its type, so the function, which may not
+        # be approved to run, is only asked for its dimension when needed.
+        if col_idx >= 0 and not pa.types.is_null(fields[col_idx].type):
+            continue
         if schema is not None and vector_column in schema.names:
             target_field = schema.field(vector_column)
         else:
             dtype = pa.list_(pa.float32(), conf.function.ndims())
             target_field = pa.field(vector_column, type=dtype, nullable=True)
 
-        if vector_column not in reader.schema.names:
+        if col_idx < 0:
             fields.append(target_field)
         else:
-            col_idx = reader.schema.get_field_index(vector_column)
-            if pa.types.is_null(fields[col_idx].type):
-                fields[col_idx] = target_field
+            fields[col_idx] = target_field
     output_schema = pa.schema(fields, metadata=reader.schema.metadata)
 
     def gen():
