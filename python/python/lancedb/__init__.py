@@ -86,13 +86,6 @@ from .table import AsyncStagedWrite, AsyncTable, CompactionOptions, StagedWrite,
 from .query import ColumnOrdering as ColumnOrdering
 from .types import BaseTokenizerType
 from ._lancedb import ObjectStoreProvider, ObjectStoreRegistry, Session
-from .namespace import (
-    connect_namespace,
-    connect_namespace_async,
-    LanceNamespaceDBConnection,
-    AsyncLanceNamespaceDBConnection,
-)
-
 from .catalog import (
     AsyncCatalog,
     Catalog,
@@ -104,9 +97,29 @@ from .catalog import (
 if TYPE_CHECKING:
     from lance.blob import BlobType as BlobType
     from .functions import UdfDefinition as UdfDefinition
+    from .namespace import (
+        connect_namespace as connect_namespace,
+        connect_namespace_async as connect_namespace_async,
+        LanceNamespaceDBConnection as LanceNamespaceDBConnection,
+        AsyncLanceNamespaceDBConnection as AsyncLanceNamespaceDBConnection,
+    )
+
+
+_NAMESPACE_EXPORTS = {
+    "connect_namespace",
+    "connect_namespace_async",
+    "LanceNamespaceDBConnection",
+    "AsyncLanceNamespaceDBConnection",
+}
 
 
 def __getattr__(name: str):
+    if name in _NAMESPACE_EXPORTS:
+        from . import namespace
+
+        value = getattr(namespace, name)
+        globals()[name] = value
+        return value
     if name == "BlobType":
         from .schema import BlobType
 
@@ -303,6 +316,8 @@ def connect(
             )
         if kwargs:
             raise ValueError(f"Unknown keyword arguments: {kwargs}")
+        from .namespace import connect_namespace
+
         return connect_namespace(
             namespace_client_impl,
             namespace_client_properties,
@@ -502,6 +517,8 @@ def deserialize_conn(
     storage_options = parsed.get("storage_options")
 
     if connection_type == "namespace":
+        from .namespace import connect_namespace
+
         props = dict(parsed.get("namespace_client_properties") or {})
         if for_worker:
             props = _apply_worker_overrides(props)
