@@ -282,9 +282,15 @@ class EmbeddingFunctionRegistry:
             )
             func._original_args = args
             return func
-        # Unresolved sensitive values stand in for the real ones, so required
-        # fields such as API keys validate without exposing secrets.
-        probe = inspector.model_validate(public)
+        if inspectable:
+            # Unresolved sensitive values stand in for the real ones, so
+            # required fields such as API keys validate without exposing them.
+            probe = inspector.model_validate(public)
+        else:
+            # Reached only once the function is approved. Its own validators
+            # may check credentials, so they get the values the constructor
+            # will.
+            probe = inspector.model_validate(cls._resolve_variables(args))
 
         reasons = []
         model = probe.remote_code_model()
