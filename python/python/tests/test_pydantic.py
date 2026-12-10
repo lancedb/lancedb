@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import json
+import sys
 from datetime import date, datetime, time, timedelta, timezone
 from enum import Enum
 from typing import Dict, List, Literal, NewType, Optional, Tuple
@@ -23,6 +24,7 @@ from lancedb.pydantic import (
 from packaging.version import Version
 from pydantic import BaseModel
 from pydantic import Field
+from typing_extensions import TypeAliasType
 
 
 def test_pydantic_to_arrow():
@@ -246,6 +248,87 @@ def test_new_types_map_to_their_supertype():
     assert schema.field("maybe_user").nullable
     assert schema.field("labels").type == pa.list_(pa.utf8())
     assert schema.field("sub").type == pa.utf8()
+
+
+UserIdAlias = TypeAliasType("UserIdAlias", int)
+MaybeLabel = TypeAliasType("MaybeLabel", Optional[str])
+Scores = TypeAliasType("Scores", List[float])
+NewTypeAlias = TypeAliasType("NewTypeAlias", UserId)
+
+
+def test_type_aliases_map_to_their_value():
+    class TestModel(pydantic.BaseModel):
+        user: UserIdAlias
+        maybe_user: Optional[UserIdAlias]
+        label: MaybeLabel
+        labels: List[MaybeLabel]
+        by_name: Dict[str, MaybeLabel]
+        scores: Scores
+        new_type: NewTypeAlias
+
+    schema = pydantic_to_schema(TestModel)
+
+    assert schema == pa.schema(
+        [
+            pa.field("user", pa.int64(), False),
+            pa.field("maybe_user", pa.int64(), True),
+            pa.field("label", pa.utf8(), True),
+            pa.field("labels", pa.list_(pa.utf8()), False),
+            pa.field("by_name", pa.map_(pa.utf8(), pa.utf8()), False),
+            pa.field("scores", pa.list_(pa.float64()), False),
+            pa.field("new_type", pa.int64(), False),
+        ]
+    )
+
+
+def test_set_of_aliased_models_is_rejected():
+    class Point(pydantic.BaseModel):
+        model_config = pydantic.ConfigDict(frozen=True)
+        x: int
+
+    PointAlias = TypeAliasType("PointAlias", Point)
+
+    class TestModel(pydantic.BaseModel):
+        points: Set[PointAlias]
+
+    with pytest.raises(TypeError, match="cannot dump a set of models"):
+        pydantic_to_schema(TestModel)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="needs the type statement")
+@pytest.mark.parametrize("annotation", ["Tree", "frozenset[Tree]"])
+def test_recursive_type_alias_is_rejected(annotation):
+    # The type statement is a syntax error before Python 3.12.
+    namespace = {}
+    exec("type Tree = tuple[Tree, ...]", namespace)
+    model = pydantic.create_model("TestModel", tree=(eval(annotation, namespace), ...))
+
+    with pytest.raises(TypeError, match="unsupported type Tree"):
+        pydantic_to_schema(model)
+
+
+def test_type_alias_vector_field():
+    embedding = MockTextEmbeddingFunction.create()
+
+    class TestModel(LanceModel):
+        text: str = embedding.SourceField()
+        vector: Scores = embedding.VectorField()
+
+    field = TestModel.to_arrow_schema().field("vector")
+    assert field.type == pa.list_(pa.float32(), embedding.ndims())
+    assert field.nullable
+
+
+def test_type_alias_round_trip(mem_db):
+    class TestModel(LanceModel):
+        user: UserIdAlias
+        label: MaybeLabel = None
+
+    rows = [TestModel(user=1, label="a"), TestModel(user=2)]
+    table = mem_db.create_table("test_type_alias", schema=TestModel)
+    table.add(rows)
+
+    assert table.search().to_pydantic(TestModel) == rows
 
 
 def test_dicts_map_to_maps():
