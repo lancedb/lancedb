@@ -213,14 +213,14 @@ def test_switch_embedding_model():
     with TemporaryDirectory() as path:
         db = lancedb.connect(path)
         registry = get_registry()
-        registry.set_var("example_model_revision", "1")
+        registry.set_var("example_model_revision", "1", secret=False)
         db.create_table(
             "documents",
             [{"text": "agent"}],
             schema=document_schema("$var:example_model_revision"),
         )
 
-        registry.set_var("example_model_revision", "2")
+        registry.set_var("example_model_revision", "2", secret=False)
         original = db.open_table("documents")
         original_vectors = original.to_arrow()["vector"].to_pylist()
         source_rows = original.search().select(["text"]).to_arrow()
