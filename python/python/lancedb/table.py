@@ -1793,7 +1793,7 @@ def _append_vector_columns(
     vector columns to the table.
     """
     if schema is None:
-        metadata = _merge_metadata(metadata)
+        metadata = _merge_metadata(reader.schema.metadata, metadata)
     else:
         metadata = _merge_metadata(schema.metadata, metadata)
     functions = EmbeddingFunctionRegistry.get_instance().parse_functions(metadata)
@@ -1801,28 +1801,58 @@ def _append_vector_columns(
     if not functions:
         return reader
 
+    active_functions = {
+        vector_column: conf
+        for vector_column, conf in functions.items()
+        if conf.source_column in reader.schema.names
+    }
+    if not active_functions:
+        return reader
+
     fields = list(reader.schema)
-    for vector_column, conf in functions.items():
+    for vector_column, conf in active_functions.items():
+        if schema is not None and vector_column in schema.names:
+            target_field = schema.field(vector_column)
+        else:
+            dtype = pa.list_(pa.float32(), conf.function.ndims())
+            target_field = pa.field(vector_column, type=dtype, nullable=True)
+
         if vector_column not in reader.schema.names:
-            if schema is not None:
-                field = schema.field(vector_column)
-            else:
-                dtype = pa.list_(pa.float32(), conf.function.ndims())
-                field = pa.field(vector_column, type=dtype, nullable=True)
-            fields.append(field)
+            fields.append(target_field)
+        else:
+            col_idx = reader.schema.get_field_index(vector_column)
+            if pa.types.is_null(fields[col_idx].type):
+                fields[col_idx] = target_field
     output_schema = pa.schema(fields, metadata=reader.schema.metadata)
 
     def gen():
         for batch in reader:
-            for vector_column, conf in functions.items():
+            for vector_column, conf in active_functions.items():
                 func = conf.function
                 no_vector_column = vector_column not in batch.column_names
-                if no_vector_column or pc.all(pc.is_null(batch[vector_column])).as_py():
+                field = output_schema.field(vector_column)
+                vector_type = field.type
+                batch_has_null_type = not no_vector_column and pa.types.is_null(
+                    batch.schema.field(vector_column).type
+                )
+                if batch.num_rows == 0:
+                    if no_vector_column or batch_has_null_type:
+                        array = pa.array([], type=vector_type)
+                        if no_vector_column:
+                            batch = batch.append_column(field, array)
+                        else:
+                            batch = batch.set_column(
+                                batch.column_names.index(vector_column), field, array
+                            )
+                    continue
+                if (
+                    no_vector_column
+                    or batch_has_null_type
+                    or pc.all(pc.is_null(batch[vector_column])).as_py()
+                ):
                     col_data = func.compute_source_embeddings_with_retry(
                         batch[conf.source_column]
                     )
-                    field = output_schema.field(vector_column)
-                    vector_type = field.type
                     if (
                         pa.types.is_list(vector_type)
                         or pa.types.is_large_list(vector_type)
@@ -7819,7 +7849,8 @@ def _find_vector_columns(
     overwrite_schema: Optional[pa.Schema] = None,
 ) -> List[dict]:
     active_metadata = _merge_metadata(
-        target_schema.metadata if target_schema is not None else None, metadata
+        reader_schema.metadata if target_schema is None else target_schema.metadata,
+        metadata,
     )
     embedding_function_columns = set(
         EmbeddingFunctionRegistry.get_instance().parse_functions(active_metadata).keys()
