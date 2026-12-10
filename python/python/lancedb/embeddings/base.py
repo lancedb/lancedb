@@ -67,6 +67,7 @@ class UntrustedEmbeddingConfigError(PermissionError):
     settings this process has not approved.
 
     See
+    [allow_function][lancedb.embeddings.EmbeddingFunctionRegistry.allow_function],
     [allow_remote_code][lancedb.embeddings.EmbeddingFunctionRegistry.allow_remote_code]
     and
     [allow_endpoint][lancedb.embeddings.EmbeddingFunctionRegistry.allow_endpoint].

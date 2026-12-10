@@ -135,17 +135,16 @@ class EmbeddingFunctionRegistry:
             a human friendly name for the embedding function. If not
             provided, the class name will be used.
         safe_to_restore : bool, default False
-            Whether table metadata may configure this function without approval.
+            Whether table metadata may configure this function without
+            [allow_function][lancedb.embeddings.EmbeddingFunctionRegistry.allow_function].
             Only set this if the class's
             [remote_code_model][lancedb.embeddings.EmbeddingFunction.remote_code_model],
             [loaded_models][lancedb.embeddings.EmbeddingFunction.loaded_models] and
             [endpoints][lancedb.embeddings.EmbeddingFunction.endpoints] report
-            every model and URL its settings can make it load or contact. Those
-            still need approval. Validators defined outside LanceDB also run
-            when settings are checked, so a class that has them still needs
-            `allow_function`. Otherwise, a function restored from table
-            metadata only computes embeddings once the config is approved, see
-            [allow_function][lancedb.embeddings.EmbeddingFunctionRegistry.allow_function].
+            every model and URL its settings can make it load or contact; each
+            of those still needs approval. A class whose validators are defined
+            outside LanceDB still needs `allow_function`, since checking its
+            settings would run them.
         """
 
         # This is a decorator for a class that inherits from BaseModel
@@ -389,8 +388,8 @@ class EmbeddingFunctionRegistry:
     def allow_function(self, name: str) -> None:
         """
         Trust any settings from table metadata for an embedding function that
-        isn't registered with `safe_to_restore=True`, such as your own
-        embedding functions.
+        isn't registered with `safe_to_restore=True`, or whose validators are
+        defined outside LanceDB, such as your own embedding functions.
 
         LanceDB can't tell what such a function's settings make it load or
         contact, so when it is restored from table metadata it only computes
