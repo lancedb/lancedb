@@ -181,6 +181,15 @@ def test_build_fingerprint_matches_locked_versions():
     assert not fingerprint["rustc"].startswith("rustc")
 
 
+def test_capsule_named_with_documented_format_is_accepted():
+    # from_capsule documents the name as the prefix plus BUILD_FINGERPRINT.
+    name = (
+        "lancedb_object_store_provider:" + lancedb.ObjectStoreProvider.BUILD_FINGERPRINT
+    )
+    provider = lancedb.ObjectStoreProvider.from_capsule(_test_capsule(name))
+    assert isinstance(provider, lancedb.ObjectStoreProvider)
+
+
 @pytest.mark.parametrize("part", ["lance", "object_store", "rustc"])
 def test_provider_from_other_build_is_refused(part):
     capsule = _test_capsule(_capsule_name(**{part: "0.0.1"}))
