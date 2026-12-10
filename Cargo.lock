@@ -6322,6 +6322,7 @@ dependencies = [
  "half",
  "http",
  "lancedb",
+ "nix 0.28.0",
  "prost",
  "rcgen",
  "reqwest 0.12.28",

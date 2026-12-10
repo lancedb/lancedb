@@ -253,6 +253,11 @@ cat queries.sql | lancedb --profile production --file -
 </CodeGroup>
 
 Execution stops at the first failing statement and exits with a nonzero status.
+When listing all indexes, `\di` and `\di+` fail on HTTP 403 from a table's
+metadata request in noninteractive mode. The CLI exits without printing a partial
+index list or running later statements. In the interactive shell, these commands
+warn and display the metadata they could read.
+
 To open the shell inside a container, allocate a terminal, for example with
 `kubectl exec -it` or `docker exec -it`.
 
