@@ -22,9 +22,8 @@ PUSHDOWN_OPERATIONS = [
 
 class RecordingDirectoryNamespace(LanceNamespace):
     def __init__(self, root):
-        from lance.namespace import DirectoryNamespace
-
-        self.directory = DirectoryNamespace(root=str(root))
+        namespace = pytest.importorskip("lance.namespace")
+        self.directory = namespace.DirectoryNamespace(root=str(root))
         self.writes = []
 
     def namespace_id(self):
@@ -54,30 +53,34 @@ class RecordingDirectoryNamespace(LanceNamespace):
         return self.directory.create_table_index(request)
 
 
+@pytest.fixture(params=["native", "recording"])
+def recording_namespace(request, tmp_path):
+    if request.param == "recording":
+        return RecordingDirectoryNamespace(tmp_path)
+    return None
+
+
 @pytest.fixture(params=["sync", "async"])
-def namespace_connections(request, tmp_path):
+def namespace_connections(request, tmp_path, recording_namespace):
     properties = {"root": str(tmp_path)}
     connect, custom_connect = (
         (lancedb.connect_namespace_async, lancedb.AsyncLanceNamespaceDBConnection)
         if request.param == "async"
         else (lancedb.connect_namespace, lancedb.LanceNamespaceDBConnection)
     )
-
-    def connections(namespace=None):
-        normal = connect("dir", properties)
-        if namespace is None:
-            pushdown = connect(
-                "dir",
-                properties,
-                namespace_client_pushdown_operations=PUSHDOWN_OPERATIONS,
-            )
-        else:
-            pushdown = custom_connect(
-                namespace, namespace_client_pushdown_operations=PUSHDOWN_OPERATIONS
-            )
-        return normal, pushdown
-
-    return connections
+    normal = connect("dir", properties)
+    if recording_namespace is None:
+        pushdown = connect(
+            "dir",
+            properties,
+            namespace_client_pushdown_operations=PUSHDOWN_OPERATIONS,
+        )
+    else:
+        pushdown = custom_connect(
+            recording_namespace,
+            namespace_client_pushdown_operations=PUSHDOWN_OPERATIONS,
+        )
+    return normal, pushdown
 
 
 async def call(obj, method, *args, **kwargs):
@@ -98,12 +101,19 @@ async def rows(table):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("branch", [None, "feature"], ids=["main", "branch"])
+@pytest.mark.parametrize(
+    ("branch", "recording_namespace"),
+    [
+        pytest.param(None, "native", id="main"),
+        pytest.param("feature", "native", id="branch-native"),
+        pytest.param("feature", "recording", id="branch-recording"),
+    ],
+    indirect=["recording_namespace"],
+)
 async def test_namespace_mutations_refresh_handle(
-    namespace_connections, tmp_path, branch
+    namespace_connections, branch, recording_namespace
 ):
-    namespace = RecordingDirectoryNamespace(tmp_path) if branch else None
-    normal, db = namespace_connections(namespace)
+    normal, db = namespace_connections
     initial = [
         {"id": 1, "kind": "a", "text": "first"},
         {"id": 1, "kind": "b", "text": "protected"},
@@ -206,14 +216,16 @@ async def test_namespace_mutations_refresh_handle(
     if branch:
         main = await call(normal, "open_table", "events", namespace_path=path)
         assert (await call(main, "to_arrow")).to_pylist() == initial
-        assert [op for op, _ in namespace.writes] == [
+    if recording_namespace is not None:
+        writes = recording_namespace.writes
+        assert [op for op, _ in writes] == [
             *PUSHDOWN_OPERATIONS,
             "CreateTableIndex",
             "InsertIntoTable",
         ]
-        assert all(request.id == [*path, "events"] for _, request in namespace.writes)
-        assert all(request.branch == branch for _, request in namespace.writes)
-        merge_request = namespace.writes[2][1]
+        assert all(request.id == [*path, "events"] for _, request in writes)
+        assert all(request.branch == branch for _, request in writes)
+        merge_request = writes[2][1]
         assert merge_request.on == ["id", "kind"]
         assert merge_request.use_index is False
         assert merge_request.when_not_matched_insert_all is False
@@ -221,10 +233,9 @@ async def test_namespace_mutations_refresh_handle(
 
 @pytest.mark.asyncio
 async def test_namespace_mutations_reject_history_and_options(
-    namespace_connections, tmp_path
+    namespace_connections, recording_namespace
 ):
-    namespace = RecordingDirectoryNamespace(tmp_path)
-    normal, db = namespace_connections(namespace)
+    normal, db = namespace_connections
     live = await call(normal, "create_table", "events", [{"id": 0}])
     await call(live, "add", [{"id": 1}])
     table = await call(db, "open_table", "events")
@@ -251,7 +262,8 @@ async def test_namespace_mutations_reject_history_and_options(
         await call(merge, "execute", [{"id": 7}], timeout=timedelta(seconds=1))
     with pytest.raises(NotImplementedError, match="CreateTableIndex.*train"):
         await call(table, "create_index", "id", config=BTree(), train=False)
-    assert namespace.writes == []
+    if recording_namespace is not None:
+        assert recording_namespace.writes == []
     reopened = await call(normal, "open_table", "events")
     assert await call(reopened, "version") == 2
     assert (await call(reopened, "to_arrow"))["id"].to_pylist() == [0, 1]
@@ -259,21 +271,25 @@ async def test_namespace_mutations_reject_history_and_options(
 
 
 @pytest.mark.asyncio
-async def test_namespace_vector_options(namespace_connections, tmp_path):
-    namespace = RecordingDirectoryNamespace(tmp_path)
-    normal, db = namespace_connections(namespace)
+async def test_namespace_vector_options(namespace_connections, recording_namespace):
+    normal, db = namespace_connections
     await call(normal, "create_table", "vectors", [{"vector": [1.0, 2.0]}])
     table = await call(db, "open_table", "vectors")
+    version = await call(table, "version")
     with pytest.raises(NotImplementedError, match="CreateTableIndex.*num_partitions"):
         await call(table, "create_index", "vector", config=IvfFlat(num_partitions=3))
-    assert namespace.writes == []
+    assert await call(table, "version") == version
+    if recording_namespace is not None:
+        assert recording_namespace.writes == []
 
     await call(table, "create_index", "vector", config=IvfFlat(distance_type="cosine"))
-    assert namespace.writes[0][1].distance_type == "cosine"
     stats = await call(table, "index_stats", "vector_idx")
     assert stats.distance_type == "cosine"
     version = await call(table, "version")
     with pytest.raises(NotImplementedError, match="CreateTableIndex.*replacing"):
         await call(table, "create_index", "vector", config=IvfFlat(), replace=True)
-    assert len(namespace.writes) == 1
     assert await call(table, "version") == version
+    if recording_namespace is not None:
+        [(operation, request)] = recording_namespace.writes
+        assert operation == "CreateTableIndex"
+        assert request.distance_type == "cosine"
