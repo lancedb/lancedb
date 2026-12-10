@@ -174,6 +174,60 @@ def test_multiple_embedding_columns(monkeypatch):
         table.search("Alpine hiking", query_type="vector")
 
 
+def test_switch_embedding_model():
+    # --8<-- [start:switch_embedding_model]
+    from tempfile import TemporaryDirectory
+
+    import lancedb
+    from lancedb.embeddings import TextEmbeddingFunction, get_registry, register
+    from lancedb.pydantic import LanceModel, Vector
+
+    @register("example-model-revisions")
+    class ExampleEmbedding(TextEmbeddingFunction):
+        revision: str
+
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts, *args, **kwargs):
+            return [[float(self.revision), float(len(text))] for text in texts]
+
+    def document_schema(revision):
+        model = ExampleEmbedding.create(revision=revision)
+
+        class Document(LanceModel):
+            text: str = model.SourceField()
+            vector: Vector(2) = model.VectorField()
+
+        return Document
+
+    with TemporaryDirectory() as path:
+        db = lancedb.connect(path)
+        registry = get_registry()
+        registry.set_var("example_model_revision", "1")
+        db.create_table(
+            "documents",
+            [{"text": "agent"}],
+            schema=document_schema("$var:example_model_revision"),
+        )
+
+        registry.set_var("example_model_revision", "2")
+        original = db.open_table("documents")
+        original_vectors = original.to_arrow()["vector"].to_pylist()
+        source_rows = original.search().select(["text"]).to_arrow()
+        replacement = db.create_table(
+            "documents_v2", source_rows, schema=document_schema("2")
+        )
+        replacement_vectors = replacement.to_arrow()["vector"].to_pylist()
+        print(original_vectors, replacement_vectors)  # [[1.0, 5.0]] [[2.0, 5.0]]
+        # --8<-- [end:switch_embedding_model]
+
+        assert original_vectors == [[1.0, 5.0]]
+        assert replacement_vectors == [[2.0, 5.0]]
+        assert original.search("agent").limit(1).to_list()[0]["_distance"] == 1.0
+        assert replacement.search("agent").limit(1).to_list()[0]["_distance"] == 0.0
+
+
 def test_custom_embedding_function():
     # --8<-- [start:embedding_function]
     from functools import cached_property

@@ -771,6 +771,14 @@ with BlobReader(read_range, len(payload)) as reader:
 
 ::: lancedb.functions.FunctionDefinition
 
+::: lancedb.functions.FunctionDryRunResult
+
+::: lancedb.functions.FunctionDryRunRowError
+
+::: lancedb.functions.FunctionDryRunError
+
+::: lancedb.functions.FunctionDryRunEnvironment
+
 ::: lancedb.secrets.EnvVarSecret
 
 ::: lancedb.secrets.SecretInfo
@@ -814,6 +822,8 @@ with BlobReader(read_range, len(payload)) as reader:
 ::: lancedb.functions.InputBinding
 
 ::: lancedb.functions.LiteralInputBinding
+
+::: lancedb.functions.ExpressionInputBinding
 
 ::: lancedb.functions.OutputMapping
 
@@ -989,6 +999,8 @@ with table.search().where("year >= 2020").limit(10).to_result(track_total_hits=1
 
 ::: lancedb.query_result.QueryResult
 
+::: lancedb.query_result.QueryPage
+
 ::: lancedb.query_result.QueryMetadata
 
 ::: lancedb.query_result.TotalHits
@@ -1035,6 +1047,26 @@ and combined with [BooleanQuery][lancedb.query.BooleanQuery].
 ::: lancedb.query.Occur
 
 ## Embeddings
+
+The `open-clip`, `siglip`, `jina`, and `colpali` functions share the image download
+settings documented on [ImageEmbeddingFunction][lancedb.embeddings.ImageEmbeddingFunction].
+HTTP(S) image downloads default to a 10-second connect/read inactivity timeout and
+a 50 MiB response limit. Configure these when creating the function:
+
+```python
+from lancedb.embeddings import get_registry
+
+func = get_registry().get("jina").create(
+    image_download_timeout=5.0,
+    image_download_max_bytes=10 * 1024 * 1024,
+)
+```
+
+Set `allow_image_downloads=False` to reject image URLs while continuing to accept
+local paths, bytes, and PIL images. Applications must still validate untrusted
+image references, including hosts and redirect destinations. The timeout applies
+to socket inactivity rather than the total download duration; the size limit
+applies to each response rather than the decoded image or a batch of images.
 
 ::: lancedb.embeddings
     options:
@@ -1385,6 +1417,18 @@ generic HTTP/SQL exceptions with their transport status and current request ID.
 ::: lancedb.exceptions.JobFailedError
 
 ::: lancedb.exceptions.JobCancelledError
+
+::: lancedb.exceptions.PaginationError
+
+::: lancedb.exceptions.InvalidPageTokenError
+
+::: lancedb.exceptions.SnapshotExpiredError
+
+::: lancedb.exceptions.SnapshotMismatchError
+
+::: lancedb.exceptions.QueryMismatchError
+
+::: lancedb.exceptions.PaginationUnsupportedError
 
 ## Integrations
 

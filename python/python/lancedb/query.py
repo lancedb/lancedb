@@ -52,8 +52,8 @@ from . import __version__
 from .arrow import AsyncRecordBatchReader
 from .dependencies import pandas as pd
 from .embeddings.registry import _embedding_for_column
-from .exceptions import UnsupportedMetadata
-from .query_result import AsyncQueryResult, QueryResult, _track_total_hits
+from .exceptions import PaginationUnsupportedError, UnsupportedMetadata
+from .query_result import AsyncQueryResult, QueryPage, QueryResult, _track_total_hits
 from .expr import Expr
 from .rerankers.base import Reranker
 from .rerankers.rrf import RRFReranker
@@ -986,6 +986,10 @@ def _result_tracking(value: bool | int, table: Any) -> tuple[bool, int | None]:
 
 def _validate_result_scan(query: LanceQueryBuilder | AsyncQueryBase) -> None:
     if query._fragments is not None or query._fragment_ids is not None:
+        if query._has_pagination():
+            raise PaginationUnsupportedError(
+                "cursor pagination does not support fragment selection"
+            )
         raise UnsupportedMetadata("to_result does not support fragment selection")
     if query._with_row_address and (
         not isinstance(query, (LanceEmptyQueryBuilder, AsyncQuery))
@@ -1161,6 +1165,48 @@ def _inner_query_projection(inner: Any) -> QueryProjection:
     return _query_request_projection(inner.to_query_request())
 
 
+_U64_MAX = (1 << 64) - 1
+_USIZE_MAX = min(_U64_MAX, sys.maxsize * 2 + 1)
+_REMOTE_SCAN_MEMORY_ERROR = (
+    "local scan memory bounds (io_buffer_size, batch_readahead, "
+    "fragment_readahead, batch_size_bytes) are not supported on remote tables"
+)
+_RTE_SCAN_MEMORY_ERROR = (
+    "local scan memory bounds (io_buffer_size, batch_readahead, "
+    "fragment_readahead, batch_size_bytes) are not supported for "
+    "MemWAL LSM / RTE scans; set use_rte(False) to scan the base "
+    "table with local scanner memory bounds"
+)
+
+
+def _validate_positive_scan_memory_bound(
+    value: Optional[int], name: str, *, max_value: int
+) -> Optional[int]:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be a positive integer or None")
+    if value <= 0:
+        raise ValueError(f"{name} must be positive")
+    if value > max_value:
+        raise OverflowError(f"{name} exceeds maximum supported value ({max_value})")
+    return value
+
+
+def _has_scan_memory_bounds(
+    io_buffer_size: Optional[int],
+    batch_readahead: Optional[int],
+    fragment_readahead: Optional[int],
+    batch_size_bytes: Optional[int],
+) -> bool:
+    return (
+        io_buffer_size is not None
+        or batch_readahead is not None
+        or fragment_readahead is not None
+        or batch_size_bytes is not None
+    )
+
+
 def _scanner_kwargs_for_query(
     query: Query,
     blob_mode: BlobMode,
@@ -1178,6 +1224,10 @@ def _scanner_kwargs_for_query(
         "with_row_address": query.with_row_address,
         "fast_search": query.fast_search,
         "scan_in_order": query.scan_in_order,
+        "io_buffer_size": query.io_buffer_size,
+        "batch_readahead": query.batch_readahead,
+        "fragment_readahead": query.fragment_readahead,
+        "batch_size_bytes": query.batch_size_bytes,
         # Legacy scalar-index plans can reorder rows. Explicit storage order
         # evaluates filters over the manifest-ordered scan instead.
         "use_scalar_index": False if query.scan_in_order is True else None,
@@ -1996,6 +2046,11 @@ class Query(pydantic.BaseModel):
     # embedded table instead of using QueryTable pushdown.
     _force_local_namespace: bool = pydantic.PrivateAttr(default=False)
 
+    # Internal: tracks whether limit()/offset() was called explicitly by the user
+    # (independent of implicit defaults like _limit = 10 on search builders).
+    _explicit_limit: bool = pydantic.PrivateAttr(default=False)
+    _explicit_offset: bool = pydantic.PrivateAttr(default=False)
+
     # The name of the vector column to use for vector search.
     vector_column: Optional[str] = None
 
@@ -2105,6 +2160,41 @@ class Query(pydantic.BaseModel):
     # True requires manifest order, False allows an unordered scan.
     scan_in_order: Optional[bool] = None
 
+    # Cursor-based snapshot pagination parameters.
+    page_size: Optional[int] = None
+    page_token: Optional[str] = None
+    max_results: Optional[int] = None
+
+    # Local embedded scanner memory bounds (None preserves Lance defaults).
+    io_buffer_size: Optional[int] = None
+    batch_readahead: Optional[int] = None
+    fragment_readahead: Optional[int] = None
+    batch_size_bytes: Optional[int] = None
+
+    @pydantic.field_validator("io_buffer_size", "batch_size_bytes", mode="before")
+    @classmethod
+    def _validate_u64_scan_memory_bound(
+        cls, value: Any, info: pydantic.ValidationInfo
+    ) -> Optional[int]:
+        try:
+            return _validate_positive_scan_memory_bound(
+                value, info.field_name or "scan_memory_bound", max_value=_U64_MAX
+            )
+        except (TypeError, OverflowError) as err:
+            raise ValueError(str(err)) from err
+
+    @pydantic.field_validator("batch_readahead", "fragment_readahead", mode="before")
+    @classmethod
+    def _validate_usize_scan_memory_bound(
+        cls, value: Any, info: pydantic.ValidationInfo
+    ) -> Optional[int]:
+        try:
+            return _validate_positive_scan_memory_bound(
+                value, info.field_name or "scan_memory_bound", max_value=_USIZE_MAX
+            )
+        except (TypeError, OverflowError) as err:
+            raise ValueError(str(err)) from err
+
     @classmethod
     def from_inner(cls, req: PyQueryRequest) -> Self:
         query = cls()
@@ -2139,6 +2229,13 @@ class Query(pydantic.BaseModel):
             query.order_by = [ColumnOrdering(**o) for o in req.order_by]
         query.ordered = None if req.ordered_results else False
         query.scan_in_order = req.scan_in_order
+        query.page_size = req.page_size
+        query.page_token = req.page_token
+        query.max_results = req.max_results
+        query.io_buffer_size = req.io_buffer_size
+        query.batch_readahead = req.batch_readahead
+        query.fragment_readahead = req.fragment_readahead
+        query.batch_size_bytes = req.batch_size_bytes
         if req.full_text_search is not None:
             query.full_text_query = FullTextSearchQuery(
                 columns=None,
@@ -2357,6 +2454,51 @@ class LanceQueryBuilder(ABC):
         self._bypass_vector_index = None
         self._order_by = None
         self._scan_in_order = None
+        self._page_size = None
+        self._page_token = None
+        self._max_results = None
+        self._explicit_limit = False
+        self._explicit_offset = False
+        self._io_buffer_size: Optional[int] = None
+        self._batch_readahead: Optional[int] = None
+        self._fragment_readahead: Optional[int] = None
+        self._batch_size_bytes: Optional[int] = None
+
+    def _has_pagination(self) -> bool:
+        return (
+            self._page_size is not None
+            or self._page_token is not None
+            or self._max_results is not None
+        )
+
+    def _reject_paginated_terminal(self) -> None:
+        if self._has_pagination():
+            raise ValueError(
+                "paginated queries require to_page() or to_result() "
+                "to receive next_page_token"
+            )
+
+    def _attach_pagination(self, query: Query) -> Query:
+        if not self._has_pagination():
+            return query
+        query.page_size = self._page_size
+        query.page_token = self._page_token
+        query.max_results = self._max_results
+        query._explicit_limit = self._explicit_limit
+        query._explicit_offset = self._explicit_offset
+        return query
+
+    def _has_scan_memory_bounds(self) -> bool:
+        return _has_scan_memory_bounds(
+            self._io_buffer_size,
+            self._batch_readahead,
+            self._fragment_readahead,
+            self._batch_size_bytes,
+        )
+
+    def _ensure_scan_memory_bounds_supported(self) -> None:
+        if self._has_scan_memory_bounds() and _is_remote_query_table(self._table):
+            raise NotImplementedError(_REMOTE_SCAN_MEMORY_ERROR)
 
     @deprecation.deprecated(
         deprecated_in="0.3.1",
@@ -2413,7 +2555,9 @@ class LanceQueryBuilder(ABC):
             Forwarded to pyarrow.Table.to_pandas after query execution and
             optional flattening.
         """
+        self._reject_paginated_terminal()
         validate_blob_mode(blob_mode)
+        self._ensure_scan_memory_bounds_supported()
         if _is_remote_query_table(self._table):
             blob_sources = self._validated_blob_sources(blob_mode)
             if blob_mode == "bytes":
@@ -2470,9 +2614,11 @@ class LanceQueryBuilder(ABC):
         """
         from .table import LanceTable
 
+        self._ensure_scan_memory_bounds_supported()
         track, _ = _result_tracking(track_total_hits, self._table)
 
         _validate_result_scan(self)
+        is_paginated = self._has_pagination()
         if isinstance(self, LanceFtsQueryBuilder) and self._explicit_zero_limit:
             # All result paths, including Python reranking and namespace pushdown,
             # need the empty page. Keep legacy terminals on this builder reusable.
@@ -2482,6 +2628,20 @@ class LanceQueryBuilder(ABC):
             isinstance(self, LanceHybridQueryBuilder)
             or getattr(self, "_reranker", None) is not None
         ):
+            if is_paginated:
+                if self._page_size is None:
+                    raise ValueError(
+                        "page_token() and max_results() require "
+                        "paginate(page_size) to be configured"
+                    )
+                if self._explicit_limit or self._explicit_offset:
+                    raise ValueError(
+                        "paginate() cannot be combined with explicit limit() or "
+                        "offset(); use max_results() for a total cap"
+                    )
+                raise PaginationUnsupportedError(
+                    "hybrid and reranked queries do not support cursor pagination"
+                )
             if track:
                 raise UnsupportedMetadata(
                     "total_hits is unavailable for hybrid or rerank"
@@ -2495,6 +2655,10 @@ class LanceQueryBuilder(ABC):
         if isinstance(
             self._table, LanceTable
         ) and self._table._uses_python_query_pushdown(request):
+            if is_paginated:
+                raise PaginationUnsupportedError(
+                    "namespace query pushdown does not support cursor pagination"
+                )
             if track:
                 raise UnsupportedMetadata(
                     "total_hits is unavailable for namespace pushdown"
@@ -2516,6 +2680,24 @@ class LanceQueryBuilder(ABC):
             self._table._ensure_no_legacy_fts_index()
         query = self._table._table._sync_query_to_async(request)
         return QueryResult(LOOP.run(query.to_result(track_total_hits=track_total_hits)))
+
+    def to_page(self, *, track_total_hits: bool | int = False) -> QueryPage:
+        """Execute one page of a cursor-paginated query.
+
+        Requires :meth:`paginate` to be configured on the query.
+        """
+        if not self._has_pagination():
+            raise ValueError("to_page() requires paginate(page_size) to be configured")
+        with self.to_result(track_total_hits=track_total_hits) as result:
+            batches = list(result)
+            schema = result._schema()
+            metadata = result.metadata()
+        return QueryPage(
+            batches=batches,
+            schema=schema,
+            next_page_token=metadata.next_page_token,
+            metadata=metadata,
+        )
 
     @abstractmethod
     def to_arrow(
@@ -2634,6 +2816,7 @@ class LanceQueryBuilder(ABC):
         >>> assert query.to_list() == [{"metadata": '{"source":"api"}'}]
         >>> assert query.to_list(parse_json=True) == [{"metadata": {"source": "api"}}]
         """
+        self._reject_paginated_terminal()
         validate_blob_mode(blob_mode)
         return _to_pylist(self._to_arrow_in_mode(timeout, blob_mode), parse_json)
 
@@ -2659,6 +2842,7 @@ class LanceQueryBuilder(ABC):
         *,
         schema: Optional[pa.Schema] = None,
     ) -> pa.Table:
+        self._ensure_scan_memory_bounds_supported()
         # Older subclasses may not accept blob_mode. Omit it when it has no effect.
         if blob_mode == "lazy":
             if schema is not None and self._uses_builtin_to_arrow():
@@ -2746,8 +2930,11 @@ class LanceQueryBuilder(ABC):
                 raise ValueError("Limit is required for ANN/KNN queries")
             else:
                 self._limit = None
+                if limit is not None:
+                    self._explicit_limit = True
         else:
             self._limit = limit
+            self._explicit_limit = True
         return self
 
     def offset(self, offset: int) -> Self:
@@ -2765,8 +2952,55 @@ class LanceQueryBuilder(ABC):
         """
         if offset is None or offset <= 0:
             self._offset = 0
+            if offset is not None:
+                self._explicit_offset = True
         else:
             self._offset = offset
+            self._explicit_offset = True
+        return self
+
+    def paginate(
+        self,
+        page_size: int,
+        *,
+        page_token: Optional[str] = None,
+        max_results: Optional[int] = None,
+    ) -> Self:
+        """Enable snapshot-bound cursor pagination.
+
+        Execute paginated queries with :meth:`to_page` or :meth:`to_result`.
+        Cannot be combined with explicit :meth:`limit` or :meth:`offset`;
+        use ``max_results`` or :meth:`max_results` for a total cap across pages.
+        """
+        if (
+            isinstance(page_size, bool)
+            or not isinstance(page_size, int)
+            or page_size <= 0
+        ):
+            raise ValueError("page_size must be a positive integer")
+        self._page_size = page_size
+        if page_token is not None:
+            self.page_token(page_token)
+        if max_results is not None:
+            self.max_results(max_results)
+        return self
+
+    def page_token(self, token: Optional[str]) -> Self:
+        """Resume a cursor-paginated query from the previous page's token."""
+        if token is not None and not isinstance(token, str):
+            raise TypeError("page_token must be a str or None")
+        self._page_token = token
+        return self
+
+    def max_results(self, max_results: int) -> Self:
+        """Cap the total number of rows emitted across all pages."""
+        if (
+            isinstance(max_results, bool)
+            or not isinstance(max_results, int)
+            or max_results < 0
+        ):
+            raise ValueError("max_results must be a non-negative integer")
+        self._max_results = max_results
         return self
 
     def select(self, columns: Union[list[str], Mapping[str, Union[str, Expr]]]) -> Self:
@@ -2884,6 +3118,7 @@ class LanceQueryBuilder(ABC):
         self, blob_mode: BlobMode, schema: Optional[pa.Schema] = None
     ) -> tuple[dict[str, str], Optional[pa.Schema]]:
         validate_blob_mode(blob_mode)
+        self._ensure_scan_memory_bounds_supported()
         if schema is None:
             schema = self._table.schema
         if not schema_has_blob_field(schema):
@@ -2897,6 +3132,7 @@ class LanceQueryBuilder(ABC):
         self, blob_mode: BlobMode
     ) -> tuple[Self, dict[str, str], Optional[pa.Schema]]:
         validate_blob_mode(blob_mode)
+        self._ensure_scan_memory_bounds_supported()
         query = copy(self)
         table = query._table
         schema = table.schema
@@ -3195,6 +3431,93 @@ class LanceQueryBuilder(ABC):
         self._use_rte = enable
         return self
 
+    def io_buffer_size(self, size: Optional[int]) -> Self:
+        """Set the scanner I/O buffer size in bytes for local embedded scans.
+
+        Parameters
+        ----------
+        size : Optional[int]
+            Positive byte budget for Lance's scanner I/O backpressure buffer, or
+            ``None`` to restore the Lance default.
+
+        Notes
+        -----
+        Supported only for local embedded base-table scans. Remote tables and
+        active RTE/LSM scans raise ``NotImplementedError`` (set
+        ``use_rte(False)`` to scan an RTE base table). Namespace tables with
+        ``QueryTable`` pushdown execute locally when this bound is set.
+        """
+        self._io_buffer_size = _validate_positive_scan_memory_bound(
+            size, "io_buffer_size", max_value=_U64_MAX
+        )
+        return self
+
+    def batch_readahead(self, readahead: Optional[int]) -> Self:
+        """Set the number of batches to read ahead for local embedded scans.
+
+        Parameters
+        ----------
+        readahead : Optional[int]
+            Positive number of batches to prefetch concurrently, or ``None`` to
+            restore the Lance default.
+
+        Notes
+        -----
+        Supported only for local embedded base-table scans. Remote tables and
+        active RTE/LSM scans raise ``NotImplementedError`` (set
+        ``use_rte(False)`` to scan an RTE base table). Namespace tables with
+        ``QueryTable`` pushdown execute locally when this bound is set.
+        """
+        self._batch_readahead = _validate_positive_scan_memory_bound(
+            readahead, "batch_readahead", max_value=_USIZE_MAX
+        )
+        return self
+
+    def fragment_readahead(self, readahead: Optional[int]) -> Self:
+        """Set the number of fragments to read ahead for local embedded scans.
+
+        Parameters
+        ----------
+        readahead : Optional[int]
+            Positive number of fragments to open concurrently, or ``None`` to
+            restore the Lance default.
+
+        Notes
+        -----
+        Supported only for local embedded base-table scans. Remote tables and
+        active RTE/LSM scans raise ``NotImplementedError`` (set
+        ``use_rte(False)`` to scan an RTE base table). Namespace tables with
+        ``QueryTable`` pushdown execute locally when this bound is set.
+        """
+        self._fragment_readahead = _validate_positive_scan_memory_bound(
+            readahead, "fragment_readahead", max_value=_USIZE_MAX
+        )
+        return self
+
+    def batch_size_bytes(self, size: Optional[int]) -> Self:
+        """Set the soft target batch size in bytes for local embedded scans.
+
+        Parameters
+        ----------
+        size : Optional[int]
+            Positive target size in bytes per decoded batch, or ``None`` to
+            restore the Lance default.
+
+        Notes
+        -----
+        This is a soft target rather than a hard per-batch cap: individual wide
+        rows still make forward progress, Lance V2.0 tables log a warning and
+        ignore byte-sized batching, and LanceDB's default 1024-row batch cap on
+        :meth:`to_batches` remains in effect unless overridden (for example via
+        ``to_batches(batch_size=0)`` or an explicit ``batch_size``). Supported
+        only for local embedded base-table scans; remote tables and active
+        RTE/LSM scans raise ``NotImplementedError``.
+        """
+        self._batch_size_bytes = _validate_positive_scan_memory_bound(
+            size, "batch_size_bytes", max_value=_U64_MAX
+        )
+        return self
+
     def explain_plan(self, verbose: Optional[bool] = False) -> str:
         """Return the execution plan for this query.
 
@@ -3223,6 +3546,7 @@ class LanceQueryBuilder(ABC):
         -------
         plan : str
         """  # noqa: E501
+        self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("explain_plan()")
         return self._table._explain_plan(
             self._execution_query_object(), verbose=verbose
@@ -3315,6 +3639,7 @@ class LanceQueryBuilder(ABC):
         plan : str
             The physical query execution plan with runtime metrics.
         """
+        self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("analyze_plan()")
         return self._table._analyze_plan(
             self._execution_query_object(), distributed_metrics=distributed_metrics
@@ -3408,6 +3733,22 @@ class LanceQueryBuilder(ABC):
             dataset = self._table.to_lance()
         except ImportError as err:
             raise _unsupported_blob_pandas_error(str(err)) from err
+        if _has_scan_memory_bounds(
+            query.io_buffer_size,
+            query.batch_readahead,
+            query.fragment_readahead,
+            query.batch_size_bytes,
+        ):
+            # Validate RTE against the exact opened dataset snapshot so a
+            # concurrent enable_rte cannot race past this guard.
+            has_rte_spec = self._table._table._inner._has_rte_spec_sync(dataset.version)
+            if query.use_rte is True and not has_rte_spec:
+                raise ValueError(
+                    "use_rte(True) was set but the table has no RTE write spec; "
+                    "install one with enable_rte or leave use_rte unset"
+                )
+            if query.use_rte is True or (query.use_rte is None and has_rte_spec):
+                raise NotImplementedError(_RTE_SCAN_MEMORY_ERROR)
         blob_auto_row_id = self._blob_auto_row_id_enabled(schema)
         if blob_mode == "bytes":
             reject_unfetchable_blob_columns(schema, query.columns, blob_sources)
@@ -3524,7 +3865,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         Parameters
         ----------
         metric: "l2" or "cosine" or "dot"
-            The distance metric to use. By default "l2" is used.
+            The distance metric to use.
 
         Returns
         -------
@@ -3553,18 +3894,21 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
     ) -> "LanceVectorQueryBuilder":
         """Set the distance metric to use.
 
-        When performing a vector search we try and find the "nearest" vectors according
-        to some kind of distance metric. This parameter controls which distance metric
-        to use.
+        On an Embedded base-table search, Lance selects the first index
+        configured for the requested metric. Ordinary queries can fall back to
+        an exact scan. With ``fast_search`` and index use enabled, the query
+        raises ``ValueError`` if some vector index covers current fragments on
+        the column but the selected index is missing or has no coverage. If no
+        vector index covers current fragments, fast search returns no rows.
 
-        Note: if there is a vector index then the distance type used MUST match the
-        distance type used to train the vector index. If this is not done then the
-        results will be invalid.
+        Omit the metric to select the first index candidate. Set
+        ``fast_search(False)`` to allow an exact scan with a metric the column
+        supports.
 
         Parameters
         ----------
         distance_type: "l2" or "cosine" or "dot"
-            The distance metric to use. By default "l2" is used.
+            The distance metric to use.
 
         Returns
         -------
@@ -3759,6 +4103,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
 
         This does not execute the query.
         """
+        self._ensure_scan_memory_bounds_supported()
         return self._table._output_schema(self._execution_query_object())
 
     def to_arrow(
@@ -3786,6 +4131,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             ``"bytes"`` returns payload bytes for supported row-addressable blob
             columns and raises for blobs inside lists.
         """
+        self._reject_paginated_terminal()
         return self._to_arrow_with_schema(timeout=timeout, blob_mode=blob_mode)
 
     def _to_arrow_with_schema(
@@ -3795,6 +4141,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         blob_mode: BlobMode = "lazy",
         schema: Optional[pa.Schema] = None,
     ) -> pa.Table:
+        self._reject_paginated_terminal()
         blob_sources, schema = self._prepare_blob_execution(blob_mode, schema=schema)
         if blob_mode != "lazy" and (schema is None or schema_has_blob_field(schema)):
             # Materialize in lazy mode so reranking runs once over the full
@@ -3891,11 +4238,15 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             approx_mode=self._approx_mode,
             bypass_vector_index=self._bypass_vector_index,
             order_by=self._order_by,
+            io_buffer_size=self._io_buffer_size,
+            batch_readahead=self._batch_readahead,
+            fragment_readahead=self._fragment_readahead,
+            batch_size_bytes=self._batch_size_bytes,
         )
         # Preserve the local-execution requirement when converting to a Query.
         if self._force_local_namespace:
             query._force_local_namespace = True
-        return query
+        return self._attach_pagination(query)
 
     def to_query_object(self) -> Query:
         """
@@ -3968,6 +4319,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         -------
         pa.RecordBatchReader
         """
+        self._reject_paginated_terminal()
         blob_sources, schema = self._prepare_blob_execution(blob_mode)
         return self._to_batches_prepared(
             batch_size=batch_size,
@@ -4047,13 +4399,12 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
 
     def bypass_vector_index(self) -> LanceVectorQueryBuilder:
         """
-        If this is called then any vector index is skipped
+        Skip the vector index.
 
-        An exhaustive (flat) search will be performed.  The query vector will
-        be compared to every vector in the table.  At high scales this can be
-        expensive.  However, this is often still useful.  For example, skipping
-        the vector index can give you ground truth results which you can use to
-        calculate your recall to select an appropriate value for nprobes.
+        On an Embedded base-table search, disable ``fast_search`` to scan
+        eligible vectors exhaustively. With fast search enabled, bypassing
+        the index returns no rows. An exact scan can provide ground truth
+        for measuring index recall.
 
         Returns
         -------
@@ -4164,6 +4515,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         For example, ``table.search("gripper closed", query_type="fts",``
         ``operator="AND").where("active = true").count_rows()``.
         """
+        self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("count_rows()")
         self._table._ensure_no_legacy_fts_index()
         query = self._table._table._sync_query_to_async(self.to_query_object())
@@ -4225,28 +4577,34 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         return self
 
     def to_query_object(self) -> Query:
-        return Query(
-            columns=self._columns,
-            filter=self._where,
-            limit=self._limit,
-            postfilter=self._postfilter,
-            with_row_id=self._with_row_id,
-            with_row_address=self._with_row_address,
-            fragments=self._fragments,
-            fragment_ids=self._fragment_ids,
-            use_rte=self._use_rte,
-            full_text_query=FullTextSearchQuery(
-                query=self._query_with_phrase_semantics(),
-                columns=self._fts_columns,
-                wand_factor=self._wand_factor,
-                operator=self._operator,
-            ),
-            offset=self._offset,
-            fast_search=self._fast_search,
-            ordered=False
-            if not self._ordered_results and self._reranker is None
-            else None,
-            order_by=self._order_by,
+        return self._attach_pagination(
+            Query(
+                columns=self._columns,
+                filter=self._where,
+                limit=self._limit,
+                postfilter=self._postfilter,
+                with_row_id=self._with_row_id,
+                with_row_address=self._with_row_address,
+                fragments=self._fragments,
+                fragment_ids=self._fragment_ids,
+                use_rte=self._use_rte,
+                full_text_query=FullTextSearchQuery(
+                    query=self._query_with_phrase_semantics(),
+                    columns=self._fts_columns,
+                    wand_factor=self._wand_factor,
+                    operator=self._operator,
+                ),
+                offset=self._offset,
+                fast_search=self._fast_search,
+                ordered=False
+                if not self._ordered_results and self._reranker is None
+                else None,
+                order_by=self._order_by,
+                io_buffer_size=self._io_buffer_size,
+                batch_readahead=self._batch_readahead,
+                fragment_readahead=self._fragment_readahead,
+                batch_size_bytes=self._batch_size_bytes,
+            )
         )
 
     def output_schema(self) -> pa.Schema:
@@ -4255,6 +4613,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
 
         This does not execute the query.
         """
+        self._ensure_scan_memory_bounds_supported()
         return self._table._output_schema(self.to_query_object())
 
     def to_arrow(
@@ -4263,6 +4622,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         timeout: Optional[timedelta] = None,
         blob_mode: BlobMode = "lazy",
     ) -> pa.Table:
+        self._reject_paginated_terminal()
         return self._to_arrow_with_schema(timeout=timeout, blob_mode=blob_mode)
 
     def _to_arrow_with_schema(
@@ -4272,6 +4632,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         blob_mode: BlobMode = "lazy",
         schema: Optional[pa.Schema] = None,
     ) -> pa.Table:
+        self._reject_paginated_terminal()
         blob_sources, schema = self._prepare_blob_execution(blob_mode, schema=schema)
         self._table._ensure_no_legacy_fts_index()
 
@@ -4329,6 +4690,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         for batch sizing, query timeouts, and blob modes.
         """
         batch_size = _normalize_ranked_batch_size(batch_size)
+        self._reject_paginated_terminal()
         builder, sources, schema = self._prepare_ranked_batch_execution(blob_mode)
         builder._table._ensure_no_legacy_fts_index()
         builder._ensure_fragment_constraints_supported("to_batches()")
@@ -4405,6 +4767,7 @@ class LanceEmptyQueryBuilder(LanceQueryBuilder):
         """
         if limit == 0:
             self._limit = 0
+            self._explicit_limit = True
             return self
         return super().limit(limit)
 
@@ -4414,6 +4777,7 @@ class LanceEmptyQueryBuilder(LanceQueryBuilder):
         timeout: Optional[timedelta] = None,
         blob_mode: BlobMode = "lazy",
     ) -> pa.Table:
+        self._reject_paginated_terminal()
         return self._to_arrow_with_schema(timeout=timeout, blob_mode=blob_mode)
 
     def _to_arrow_with_schema(
@@ -4423,6 +4787,7 @@ class LanceEmptyQueryBuilder(LanceQueryBuilder):
         blob_mode: BlobMode = "lazy",
         schema: Optional[pa.Schema] = None,
     ) -> pa.Table:
+        self._reject_paginated_terminal()
         blob_sources, schema = self._prepare_blob_execution(blob_mode, schema=schema)
         if blob_mode == "bytes" and blob_sources:
             return self._to_batches_prepared(
@@ -4505,22 +4870,29 @@ class LanceEmptyQueryBuilder(LanceQueryBuilder):
         return self
 
     def to_query_object(self) -> Query:
-        return Query(
-            columns=self._columns,
-            filter=self._where,
-            limit=self._limit,
-            with_row_id=self._with_row_id,
-            with_row_address=self._with_row_address,
-            fragments=self._fragments,
-            fragment_ids=self._fragment_ids,
-            use_rte=self._use_rte,
-            offset=self._offset,
-            order_by=self._order_by,
-            scan_in_order=self._scan_in_order,
-            fast_search=self._fast_search,
+        return self._attach_pagination(
+            Query(
+                columns=self._columns,
+                filter=self._where,
+                limit=self._limit,
+                with_row_id=self._with_row_id,
+                with_row_address=self._with_row_address,
+                fragments=self._fragments,
+                fragment_ids=self._fragment_ids,
+                use_rte=self._use_rte,
+                offset=self._offset,
+                order_by=self._order_by,
+                scan_in_order=self._scan_in_order,
+                fast_search=self._fast_search,
+                io_buffer_size=self._io_buffer_size,
+                batch_readahead=self._batch_readahead,
+                fragment_readahead=self._fragment_readahead,
+                batch_size_bytes=self._batch_size_bytes,
+            )
         )
 
     def output_schema(self) -> pa.Schema:
+        self._ensure_scan_memory_bounds_supported()
         query = self.to_query_object()
         return self._table._output_schema(query)
 
@@ -4532,6 +4904,7 @@ class LanceEmptyQueryBuilder(LanceQueryBuilder):
         *,
         blob_mode: BlobMode = "lazy",
     ) -> pa.RecordBatchReader:
+        self._reject_paginated_terminal()
         blob_sources, schema = self._prepare_blob_execution(blob_mode)
         return self._to_batches_prepared(
             batch_size=batch_size,
@@ -4705,6 +5078,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         timeout: Optional[timedelta] = None,
         blob_mode: BlobMode = "lazy",
     ) -> pa.Table:
+        self._reject_paginated_terminal()
         return self._to_arrow_with_schema(timeout=timeout, blob_mode=blob_mode)
 
     def _to_arrow_with_schema(
@@ -4714,6 +5088,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         blob_mode: BlobMode = "lazy",
         schema: Optional[pa.Schema] = None,
     ) -> pa.Table:
+        self._reject_paginated_terminal()
         blob_sources, schema = self._prepare_blob_execution(blob_mode, schema=schema)
         results = self._rank_hybrid(timeout=timeout, schema=schema)
         return self._finish_hybrid_results(
@@ -4936,6 +5311,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         for batch sizing, query timeouts, and blob modes.
         """
         batch_size = _normalize_ranked_batch_size(batch_size)
+        self._reject_paginated_terminal()
         builder, sources, schema = self._prepare_ranked_batch_execution(blob_mode)
         results = builder._rank_hybrid(timeout=timeout, schema=schema)
         if builder._pk_fusion is not None:
@@ -5191,7 +5567,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         Parameters
         ----------
         metric: "l2" or "cosine" or "dot"
-            The distance metric to use. By default "l2" is used.
+            The distance metric to use.
 
         Returns
         -------
@@ -5203,20 +5579,15 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
     def distance_type(
         self, distance_type: Literal["l2", "cosine", "dot"]
     ) -> "LanceHybridQueryBuilder":
-        """Set the distance metric to use.
+        """Set the distance metric for the vector leg of the hybrid search.
 
-        When performing a vector search we try and find the "nearest" vectors according
-        to some kind of distance metric. This parameter controls which distance metric
-        to use.
-
-        Note: if there is a vector index then the distance type used MUST match the
-        distance type used to train the vector index. If this is not done then the
-        results will be invalid.
+        See [index selection][lancedb.query.LanceVectorQueryBuilder.distance_type]
+        for the effect of fast search on the vector leg.
 
         Parameters
         ----------
         distance_type: "l2" or "cosine" or "dot"
-            The distance metric to use. By default "l2" is used.
+            The distance metric to use.
 
         Returns
         -------
@@ -5269,13 +5640,11 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
 
     def bypass_vector_index(self) -> LanceHybridQueryBuilder:
         """
-        If this is called then any vector index is skipped
+        Skip the index on the vector leg of the hybrid search.
 
-        An exhaustive (flat) search will be performed.  The query vector will
-        be compared to every vector in the table.  At high scales this can be
-        expensive.  However, this is often still useful.  For example, skipping
-        the vector index can give you ground truth results which you can use to
-        calculate your recall to select an appropriate value for nprobes.
+        On an Embedded base-table search, disable ``fast_search`` to scan
+        eligible vectors exhaustively. With fast search enabled, bypassing
+        the index returns no vector results.
 
         Returns
         -------
@@ -5337,6 +5706,10 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         -------
         plan : str
         """  # noqa: E501
+        if self._has_pagination():
+            raise PaginationUnsupportedError(
+                "explain_plan() does not support cursor pagination"
+            )
         self._create_query_builders()
 
         reranker_label = str(self._reranker) if self._reranker else "No reranker"
@@ -5366,6 +5739,10 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         -------
         plan : str
         """
+        if self._has_pagination():
+            raise PaginationUnsupportedError(
+                "analyze_plan() does not support cursor pagination"
+            )
         self._create_query_builders()
 
         results = ["Vector Search Plan:"]
@@ -5390,6 +5767,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
 
     def _create_query_builders(self, *, schema: Optional[pa.Schema] = None):
         """Set up and configure the vector and FTS query builders."""
+        self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("this hybrid query")
         vector_query, fts_query = self._validate_query(
             self._query, self._vector, self._text
@@ -5453,6 +5831,18 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         if self._use_rte is not None:
             self._vector_query.use_rte(self._use_rte)
             self._fts_query.use_rte(self._use_rte)
+        if self._io_buffer_size is not None:
+            self._vector_query.io_buffer_size(self._io_buffer_size)
+            self._fts_query.io_buffer_size(self._io_buffer_size)
+        if self._batch_readahead is not None:
+            self._vector_query.batch_readahead(self._batch_readahead)
+            self._fts_query.batch_readahead(self._batch_readahead)
+        if self._fragment_readahead is not None:
+            self._vector_query.fragment_readahead(self._fragment_readahead)
+            self._fts_query.fragment_readahead(self._fragment_readahead)
+        if self._batch_size_bytes is not None:
+            self._vector_query.batch_size_bytes(self._batch_size_bytes)
+            self._fts_query.batch_size_bytes(self._batch_size_bytes)
         if self._phrase_query:
             self._fts_query.phrase_query(True)
         if self._wand_factor is not None:
@@ -5525,6 +5915,147 @@ class AsyncQueryBase(object):
         self._blob_paths: tuple[str, ...] = ()
         # Set by the sync table path, which has already prepared blob row ids.
         self._blob_row_id_prepared = False
+        self._page_size: Optional[int] = None
+        self._page_token: Optional[str] = None
+        self._max_results: Optional[int] = None
+        self._explicit_limit = False
+        self._explicit_offset = False
+        self._io_buffer_size: Optional[int] = None
+        self._batch_readahead: Optional[int] = None
+        self._fragment_readahead: Optional[int] = None
+        self._batch_size_bytes: Optional[int] = None
+
+    def _has_pagination(self) -> bool:
+        return (
+            self._page_size is not None
+            or self._page_token is not None
+            or self._max_results is not None
+        )
+
+    def _reject_paginated_terminal(self) -> None:
+        if self._has_pagination():
+            raise ValueError(
+                "paginated queries require to_page() or to_result() "
+                "to receive next_page_token"
+            )
+
+    def _has_scan_memory_bounds(self) -> bool:
+        return _has_scan_memory_bounds(
+            self._io_buffer_size,
+            self._batch_readahead,
+            self._fragment_readahead,
+            self._batch_size_bytes,
+        )
+
+    def _ensure_scan_memory_bounds_supported(self) -> None:
+        if (
+            self._has_scan_memory_bounds()
+            and self._table is not None
+            and not self._table._inner._is_native()
+        ):
+            raise NotImplementedError(_REMOTE_SCAN_MEMORY_ERROR)
+
+    def _copy_scan_memory_bounds_to(self, query: Any) -> Any:
+        query._io_buffer_size = self._io_buffer_size
+        query._batch_readahead = self._batch_readahead
+        query._fragment_readahead = self._fragment_readahead
+        query._batch_size_bytes = self._batch_size_bytes
+        return query
+
+    def io_buffer_size(self, size: Optional[int]) -> Self:
+        """Set the scanner I/O buffer size in bytes for local embedded scans.
+
+        Parameters
+        ----------
+        size : Optional[int]
+            Positive byte budget for Lance's scanner I/O backpressure buffer, or
+            ``None`` to restore the Lance default.
+
+        Notes
+        -----
+        Supported only for local embedded base-table scans. Remote tables and
+        active RTE/LSM scans raise ``NotImplementedError`` (set
+        ``use_rte(False)`` to scan an RTE base table). Namespace tables with
+        ``QueryTable`` pushdown execute locally when this bound is set.
+        """
+        validated = _validate_positive_scan_memory_bound(
+            size, "io_buffer_size", max_value=_U64_MAX
+        )
+        self._io_buffer_size = validated
+        self._inner.io_buffer_size(validated)
+        return self
+
+    def batch_readahead(self, readahead: Optional[int]) -> Self:
+        """Set the number of batches to read ahead for local embedded scans.
+
+        Parameters
+        ----------
+        readahead : Optional[int]
+            Positive number of batches to prefetch concurrently, or ``None`` to
+            restore the Lance default.
+
+        Notes
+        -----
+        Supported only for local embedded base-table scans. Remote tables and
+        active RTE/LSM scans raise ``NotImplementedError`` (set
+        ``use_rte(False)`` to scan an RTE base table). Namespace tables with
+        ``QueryTable`` pushdown execute locally when this bound is set.
+        """
+        validated = _validate_positive_scan_memory_bound(
+            readahead, "batch_readahead", max_value=_USIZE_MAX
+        )
+        self._batch_readahead = validated
+        self._inner.batch_readahead(validated)
+        return self
+
+    def fragment_readahead(self, readahead: Optional[int]) -> Self:
+        """Set the number of fragments to read ahead for local embedded scans.
+
+        Parameters
+        ----------
+        readahead : Optional[int]
+            Positive number of fragments to open concurrently, or ``None`` to
+            restore the Lance default.
+
+        Notes
+        -----
+        Supported only for local embedded base-table scans. Remote tables and
+        active RTE/LSM scans raise ``NotImplementedError`` (set
+        ``use_rte(False)`` to scan an RTE base table). Namespace tables with
+        ``QueryTable`` pushdown execute locally when this bound is set.
+        """
+        validated = _validate_positive_scan_memory_bound(
+            readahead, "fragment_readahead", max_value=_USIZE_MAX
+        )
+        self._fragment_readahead = validated
+        self._inner.fragment_readahead(validated)
+        return self
+
+    def batch_size_bytes(self, size: Optional[int]) -> Self:
+        """Set the soft target batch size in bytes for local embedded scans.
+
+        Parameters
+        ----------
+        size : Optional[int]
+            Positive target size in bytes per decoded batch, or ``None`` to
+            restore the Lance default.
+
+        Notes
+        -----
+        This is a soft target rather than a hard per-batch cap: individual wide
+        rows still make forward progress, Lance V2.0 tables log a warning and
+        ignore byte-sized batching, and LanceDB's default 1024-row batch cap on
+        :meth:`to_batches` remains in effect unless overridden (for example via
+        ``to_batches(max_batch_length=0)`` or an explicit ``max_batch_length``).
+        Supported only for local embedded base-table scans; remote tables and
+        active RTE/LSM scans raise ``NotImplementedError``.
+        """
+        validated = _validate_positive_scan_memory_bound(
+            size, "batch_size_bytes", max_value=_U64_MAX
+        )
+        self._batch_size_bytes = validated
+        self._inner.batch_size_bytes(validated)
+        return self
 
     def to_query_object(self) -> Query:
         """
@@ -5550,10 +6081,18 @@ class AsyncQueryBase(object):
             operation=operation,
         )
 
-    def _inherit_fragment_constraints(self, query: Any) -> Any:
-        """Carry a fragment selection across an async query conversion."""
+    def _inherit_query_options(self, query: Any) -> Any:
+        """Carry Python-side query options across an async query conversion."""
         query._fragments = self._fragments
         query._fragment_ids = self._fragment_ids
+        query._with_row_id = self._with_row_id
+        query._with_row_address = self._with_row_address
+        query._page_size = self._page_size
+        query._page_token = self._page_token
+        query._max_results = self._max_results
+        query._explicit_limit = self._explicit_limit
+        query._explicit_offset = self._explicit_offset
+        self._copy_scan_memory_bounds_to(query)
         return query
 
     def _blob_auto_row_id_enabled(self) -> bool:
@@ -5566,6 +6105,13 @@ class AsyncQueryBase(object):
             blob_auto_row_id=self._blob_auto_row_id_enabled(),
             blob_paths=self._blob_paths,
         )
+
+    def _clear_blob_auto_row_id(self) -> None:
+        if self._with_row_id is None and hasattr(self._inner, "_set_with_row_id"):
+            self._inner._set_with_row_id(False)
+            self._blob_auto_row_id = False
+            self._blob_paths = ()
+            self._blob_row_id_prepared = False
 
     async def _maybe_add_blob_row_id(self, schema: Optional[pa.Schema] = None) -> None:
         if self._table is None or self._with_row_id is not None:
@@ -5749,20 +6295,56 @@ class AsyncQueryBase(object):
         For example, `async with await query.to_result(track_total_hits=1000) as r`
         exposes `r.batches` and the nonblocking accessor `r.metadata()`.
         """
+        self._ensure_scan_memory_bounds_supported()
         track, cap = _result_tracking(track_total_hits, self._table)
         _validate_result_scan(self)
+        is_paginated = self._has_pagination()
         if (
             isinstance(self, AsyncHybridQuery)
             or getattr(self, "_reranker", None) is not None
         ):
+            if is_paginated:
+                if self._page_size is None:
+                    raise ValueError(
+                        "page_token() and max_results() require "
+                        "paginate(page_size) to be configured"
+                    )
+                if self._explicit_limit or self._explicit_offset:
+                    raise ValueError(
+                        "paginate() cannot be combined with explicit limit() or "
+                        "offset(); use max_results() for a total cap"
+                    )
+                raise PaginationUnsupportedError(
+                    "hybrid and reranked queries do not support cursor pagination"
+                )
             if track:
                 raise UnsupportedMetadata(
                     "total_hits is unavailable for hybrid or reranked queries"
                 )
             return AsyncQueryResult(None, await self.to_batches())
-        if not self._blob_row_id_prepared:
+        if is_paginated:
+            self._clear_blob_auto_row_id()
+        elif not self._blob_row_id_prepared:
             await self._maybe_add_blob_row_id()
         return AsyncQueryResult(await self._inner.execute_with_metadata(track, cap))
+
+    async def to_page(self, *, track_total_hits: bool | int = False) -> QueryPage:
+        """Execute one page of a cursor-paginated query.
+
+        Requires :meth:`paginate` to be configured on the query.
+        """
+        if not self._has_pagination():
+            raise ValueError("to_page() requires paginate(page_size) to be configured")
+        async with await self.to_result(track_total_hits=track_total_hits) as result:
+            batches = [batch async for batch in result]
+            schema = result._schema()
+            metadata = result.metadata()
+        return QueryPage(
+            batches=batches,
+            schema=schema,
+            next_page_token=metadata.next_page_token,
+            metadata=metadata,
+        )
 
     async def to_batches(
         self,
@@ -5805,6 +6387,8 @@ class AsyncQueryBase(object):
         Use ``async for batch in await query.to_batches(blob_mode="bytes")``
         to stream blob payloads and convert each batch with ``batch.to_pandas()``.
         """
+        self._reject_paginated_terminal()
+        self._ensure_scan_memory_bounds_supported()
         blob_sources, schema, _ = await self._prepare_blob_execution(blob_mode)
         return await self._to_batches_prepared(
             max_batch_length=max_batch_length,
@@ -5870,6 +6454,8 @@ class AsyncQueryBase(object):
         schema: Optional[pa.Schema] = None,
     ) -> pa.Table:
         """Execute with the native eager collector used by ``to_arrow``."""
+        self._reject_paginated_terminal()
+        self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("to_arrow()")
         if not self._blob_row_id_prepared:
             await self._maybe_add_blob_row_id(schema=schema)
@@ -5882,6 +6468,8 @@ class AsyncQueryBase(object):
         timeout: Optional[timedelta] = None,
     ) -> pa.Table:
         """Execute with the synchronous native eager collector."""
+        self._reject_paginated_terminal()
+        self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("to_arrow()")
         if not self._blob_row_id_prepared:
             self._maybe_add_blob_row_id_sync()
@@ -5897,6 +6485,8 @@ class AsyncQueryBase(object):
         schema: Optional[pa.Schema] = None,
         prepare_blob_row_id: bool = True,
     ) -> AsyncRecordBatchReader:
+        self._reject_paginated_terminal()
+        self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("to_batches()")
         if (
             blob_sources
@@ -5929,6 +6519,9 @@ class AsyncQueryBase(object):
 
         This does not execute the query.
         """
+        self._ensure_scan_memory_bounds_supported()
+        if self._has_pagination():
+            self._clear_blob_auto_row_id()
         return await self._inner.output_schema()
 
     def _uses_builtin_to_arrow(self) -> bool:
@@ -6035,6 +6628,7 @@ class AsyncQueryBase(object):
         schema: Optional[pa.Schema] = None,
         has_blob_columns: Optional[bool] = None,
     ) -> tuple[pa.Table, dict[str, str]]:
+        self._ensure_scan_memory_bounds_supported()
         blob_sources, schema, has_blob_columns = await self._prepare_blob_execution(
             blob_mode, schema=schema, has_blob_columns=has_blob_columns
         )
@@ -6117,6 +6711,7 @@ class AsyncQueryBase(object):
             Enterprise queries fetch bytes at the version reported by the query
             response. Namespace query pushdown refuses ``"bytes"``.
         """
+        self._reject_paginated_terminal()
         return await self._to_arrow_prepared(timeout=timeout, blob_mode=blob_mode)
 
     async def to_list(
@@ -6221,7 +6816,9 @@ class AsyncQueryBase(object):
             Forwarded to pyarrow.Table.to_pandas after query execution and
             optional flattening.
         """
+        self._reject_paginated_terminal()
         validate_blob_mode(blob_mode)
+        self._ensure_scan_memory_bounds_supported()
         if self._table is not None and not self._table._inner._is_native():
             await self._validated_blob_sources(blob_mode)
             if blob_mode == "bytes":
@@ -6352,6 +6949,22 @@ class AsyncQueryBase(object):
             dataset = await self._table.to_lance()
         except ImportError as err:
             raise _unsupported_blob_pandas_error(str(err)) from err
+        if _has_scan_memory_bounds(
+            query.io_buffer_size,
+            query.batch_readahead,
+            query.fragment_readahead,
+            query.batch_size_bytes,
+        ):
+            # Validate RTE against the exact opened dataset snapshot so a
+            # concurrent enable_rte cannot race past this guard.
+            has_rte_spec = await self._table._inner._has_rte_spec(dataset.version)
+            if query.use_rte is True and not has_rte_spec:
+                raise ValueError(
+                    "use_rte(True) was set but the table has no RTE write spec; "
+                    "install one with enable_rte or leave use_rte unset"
+                )
+            if query.use_rte is True or (query.use_rte is None and has_rte_spec):
+                raise NotImplementedError(_RTE_SCAN_MEMORY_ERROR)
         scanner = dataset.scanner(
             **_scanner_kwargs_for_query(
                 query,
@@ -6459,6 +7072,7 @@ class AsyncQueryBase(object):
         -------
         plan : str
         """  # noqa: E501
+        self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("explain_plan()")
         return await self._inner.explain_plan(verbose)
 
@@ -6477,6 +7091,7 @@ class AsyncQueryBase(object):
         -------
         plan : str
         """
+        self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("analyze_plan()")
         return await self._inner.analyze_plan(distributed_metrics)
 
@@ -6540,6 +7155,7 @@ class AsyncStandardQuery(AsyncQueryBase):
         By default, a plain search has no limit.  If this method is not
         called then every valid row from the table will be returned.
         """
+        self._explicit_limit = True
         self._inner.limit(limit)
         return self
 
@@ -6552,7 +7168,56 @@ class AsyncStandardQuery(AsyncQueryBase):
         offset: int
             The offset to start fetching results from.
         """
+        self._explicit_offset = True
         self._inner.offset(offset)
+        return self
+
+    def paginate(
+        self,
+        page_size: int,
+        *,
+        page_token: Optional[str] = None,
+        max_results: Optional[int] = None,
+    ) -> Self:
+        """Enable snapshot-bound cursor pagination.
+
+        Execute paginated queries with :meth:`to_page` or :meth:`to_result`.
+        Cannot be combined with explicit :meth:`limit` or :meth:`offset`;
+        use ``max_results`` or :meth:`max_results` for a total cap across pages.
+        """
+        if (
+            isinstance(page_size, bool)
+            or not isinstance(page_size, int)
+            or page_size <= 0
+        ):
+            raise ValueError("page_size must be a positive integer")
+        self._clear_blob_auto_row_id()
+        self._page_size = page_size
+        self._inner.paginate(page_size)
+        if page_token is not None:
+            self.page_token(page_token)
+        if max_results is not None:
+            self.max_results(max_results)
+        return self
+
+    def page_token(self, token: Optional[str]) -> Self:
+        """Resume a cursor-paginated query from the previous page's token."""
+        if token is not None and not isinstance(token, str):
+            raise TypeError("page_token must be a str or None")
+        self._page_token = token
+        self._inner.page_token(token)
+        return self
+
+    def max_results(self, max_results: int) -> Self:
+        """Cap the total number of rows emitted across all pages."""
+        if (
+            isinstance(max_results, bool)
+            or not isinstance(max_results, int)
+            or max_results < 0
+        ):
+            raise ValueError("max_results must be a non-negative integer")
+        self._max_results = max_results
+        self._inner.max_results(max_results)
         return self
 
     def order_by(self, ordering: _OrderingInput = None) -> Self:
@@ -6682,6 +7347,7 @@ class AsyncQuery(AsyncStandardQuery):
         background event loop. The public reader type and schema come from the
         same stream, so Arrow export and exception behavior stay unchanged.
         """
+        self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("to_batches()")
         stream = self._inner.execute_sync(max_batch_length, timeout)
         return pa.RecordBatchReader.from_batches(stream.schema, stream)
@@ -6798,7 +7464,7 @@ class AsyncQuery(AsyncStandardQuery):
         an additional column `query_index` will be added to the results. This column
         will contain the index of the query vector that the result is nearest to.
         """
-        return self._inherit_fragment_constraints(
+        return self._inherit_query_options(
             AsyncVectorQuery(
                 _dispatch_nearest_to(self._inner, query_vector),
                 self._table,
@@ -6842,7 +7508,7 @@ class AsyncQuery(AsyncStandardQuery):
             columns = []
 
         if isinstance(query, str):
-            return self._inherit_fragment_constraints(
+            return self._inherit_query_options(
                 AsyncFTSQuery(
                     self._inner.nearest_to_text(
                         {
@@ -6855,7 +7521,7 @@ class AsyncQuery(AsyncStandardQuery):
                 )
             )
         # FullTextQuery object
-        return self._inherit_fragment_constraints(
+        return self._inherit_query_options(
             AsyncFTSQuery(self._inner.nearest_to_text({"query": query}), self._table)
         )
 
@@ -6893,6 +7559,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
         For example, ``await table.query().nearest_to_text("gripper closed",``
         ``operator="AND").where("active = true").count_rows()``.
         """
+        self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("count_rows()")
         try:
             return await self._inner.count_rows()
@@ -7003,7 +7670,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
         will be added to the results.  This column will contain the index of the
         query vector that the result is nearest to.
         """
-        return self._inherit_fragment_constraints(
+        return self._inherit_query_options(
             AsyncHybridQuery(
                 _dispatch_nearest_to(self._inner, query_vector),
                 self._table,
@@ -7324,24 +7991,28 @@ class AsyncVectorQueryBase:
         to use.  See @see {@link IvfPqOptions.distanceType} for more details on the
         different distance metrics available.
 
-        Note: if there is a vector index then the distance type used MUST match the
-        distance type used to train the vector index.  If this is not done then the
-        results will be invalid.
+        On an Embedded base-table search, Lance selects the first index
+        configured for the requested metric. Ordinary queries can fall back to
+        an exact scan. With ``fast_search`` and index use enabled, the query
+        raises ``ValueError`` if some vector index covers current fragments on
+        the column but the selected index is missing or has no coverage. If no
+        vector index covers current fragments, fast search returns no rows.
 
-        By default "l2" is used.
+        Omit the metric to select the first index candidate. Set
+        ``fast_search(False)`` to allow an exact scan with a metric the column
+        supports.
         """
         self._inner.distance_type(distance_type)
         return self
 
     def bypass_vector_index(self) -> Self:
         """
-        If this is called then any vector index is skipped
+        Skip the vector index.
 
-        An exhaustive (flat) search will be performed.  The query vector will
-        be compared to every vector in the table.  At high scales this can be
-        expensive.  However, this is often still useful.  For example, skipping
-        the vector index can give you ground truth results which you can use to
-        calculate your recall to select an appropriate value for nprobes.
+        On an Embedded base-table search, disable ``fast_search`` to scan
+        eligible vectors exhaustively. With fast search enabled, bypassing
+        the index returns no rows. An exact scan can provide ground truth
+        for measuring index recall.
         """
         self._inner.bypass_vector_index()
         return self
@@ -7437,7 +8108,7 @@ class AsyncVectorQuery(
             columns = []
 
         if isinstance(query, str):
-            return self._inherit_fragment_constraints(
+            return self._inherit_query_options(
                 AsyncHybridQuery(
                     self._inner.nearest_to_text(
                         {
@@ -7450,7 +8121,7 @@ class AsyncVectorQuery(
                 )
             )
         # FullTextQuery object
-        return self._inherit_fragment_constraints(
+        return self._inherit_query_options(
             AsyncHybridQuery(self._inner.nearest_to_text({"query": query}), self._table)
         )
 
@@ -7489,6 +8160,7 @@ class AsyncVectorQuery(
         timeout: Optional[timedelta] = None,
         schema: Optional[pa.Schema] = None,
     ) -> pa.Table:
+        self._ensure_scan_memory_bounds_supported()
         await self._check_rrf_vector_query(schema=schema)
         if self._force_local_namespace and self._table is not None:
             # Preserve local execution for the vector leg so it uses the same
@@ -7509,6 +8181,7 @@ class AsyncVectorQuery(
         *,
         timeout: Optional[timedelta] = None,
     ) -> pa.Table:
+        self._ensure_scan_memory_bounds_supported()
         if (vector_input := self._rrf_multivector_input()) is not None:
             schema = self._table._schema_sync() if self._table is not None else None
             _check_rrf_multivector_column(schema, *vector_input)
@@ -7528,6 +8201,7 @@ class AsyncVectorQuery(
         schema: Optional[pa.Schema] = None,
         prepare_blob_row_id: bool = True,
     ) -> AsyncRecordBatchReader:
+        self._ensure_scan_memory_bounds_supported()
         await self._check_rrf_vector_query(schema=schema)
         reader = await super()._execute_batches(
             max_batch_length=max_batch_length,
@@ -7712,9 +8386,14 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         *,
         schema: Optional[pa.Schema] = None,
     ) -> Tuple["AsyncFTSQuery", "AsyncVectorQuery", int, int, Optional[pa.Schema]]:
+        self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("this hybrid query")
-        fts_query = AsyncFTSQuery(self._inner.to_fts_query(), self._table)
-        vec_query = AsyncVectorQuery(self._inner.to_vector_query(), self._table)
+        fts_query = self._copy_scan_memory_bounds_to(
+            AsyncFTSQuery(self._inner.to_fts_query(), self._table)
+        )
+        vec_query = self._copy_scan_memory_bounds_to(
+            AsyncVectorQuery(self._inner.to_vector_query(), self._table)
+        )
 
         # A non-default wand_factor forces the FTS leg to execute locally.
         # Force the vector leg local as well so both legs use the same
@@ -7928,6 +8607,10 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         plan : str
         """  # noqa: E501
 
+        if self._has_pagination():
+            raise PaginationUnsupportedError(
+                "explain_plan() does not support cursor pagination"
+            )
         fts_query, vec_query, _, _ = await self._create_child_queries()
         vector_plan = await vec_query.explain_plan(verbose)
         fts_plan = await fts_query.explain_plan(verbose)
@@ -7957,9 +8640,17 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         -------
         plan : str
         """
+        if self._has_pagination():
+            raise PaginationUnsupportedError(
+                "analyze_plan() does not support cursor pagination"
+            )
         # Plan analysis executes both legs, so an explicit zero limit has
         # to be rejected before either of them runs.
         self._reject_explicit_zero_limit()
+        if self._has_pagination():
+            raise PaginationUnsupportedError(
+                "explain_plan() does not support cursor pagination"
+            )
         fts_query, vec_query, _, _ = await self._create_child_queries()
 
         results = ["Vector Search Query:"]
@@ -8059,6 +8750,26 @@ class BaseQueryBuilder(object):
         hatch for shapes the LSM scanner cannot honor (e.g. take-by-row-id).
         """
         self._inner.use_rte(enable)
+        return self
+
+    def io_buffer_size(self, size: Optional[int]) -> Self:
+        """Set the scanner I/O buffer size in bytes for local embedded scans."""
+        self._inner.io_buffer_size(size)
+        return self
+
+    def batch_readahead(self, readahead: Optional[int]) -> Self:
+        """Set the number of batches to read ahead for local embedded scans."""
+        self._inner.batch_readahead(readahead)
+        return self
+
+    def fragment_readahead(self, readahead: Optional[int]) -> Self:
+        """Set the number of fragments to read ahead for local embedded scans."""
+        self._inner.fragment_readahead(readahead)
+        return self
+
+    def batch_size_bytes(self, size: Optional[int]) -> Self:
+        """Set the soft target batch size in bytes for local embedded scans."""
+        self._inner.batch_size_bytes(size)
         return self
 
     def with_row_address(self, with_row_address: bool = True) -> Self:

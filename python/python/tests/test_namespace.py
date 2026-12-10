@@ -90,6 +90,51 @@ async def test_custom_namespace_table_exists_uses_namespace_api(table_id):
     assert await adb.table_exists(table_id) is (table_id != ["missing"])
 
 
+def test_directory_namespace_exists(tmp_path):
+    db = lancedb.connect_namespace("dir", {"root": str(tmp_path)})
+    parent = ["existing"]
+    child = ["existing", "child"]
+
+    assert db.namespace_exists([]) is True
+    assert db.namespace_exists(parent) is False
+    assert db.namespace_exists(child) is False
+
+    db.create_namespace(parent)
+    assert db.namespace_exists(parent) is True
+    assert db.namespace_exists(child) is False
+    db.create_namespace(child)
+    assert db.namespace_exists(child) is True
+
+    db.drop_namespace(child)
+    assert db.namespace_exists(child) is False
+    assert db.namespace_exists(parent) is True
+    db.drop_namespace(parent)
+    assert db.namespace_exists(parent) is False
+
+
+@pytest.mark.asyncio
+async def test_directory_namespace_exists_async(tmp_path):
+    db = lancedb.connect_namespace_async("dir", {"root": str(tmp_path)})
+    parent = ["existing"]
+    child = ["existing", "child"]
+
+    assert await db.namespace_exists([]) is True
+    assert await db.namespace_exists(parent) is False
+    assert await db.namespace_exists(child) is False
+
+    await db.create_namespace(parent)
+    assert await db.namespace_exists(parent) is True
+    assert await db.namespace_exists(child) is False
+    await db.create_namespace(child)
+    assert await db.namespace_exists(child) is True
+
+    await db.drop_namespace(child)
+    assert await db.namespace_exists(child) is False
+    assert await db.namespace_exists(parent) is True
+    await db.drop_namespace(parent)
+    assert await db.namespace_exists(parent) is False
+
+
 def test_table_pickle_rejects_custom_namespace_connection(tmp_path):
     pytest.importorskip("lance")
     from lance.namespace import DirectoryNamespace
@@ -1868,6 +1913,50 @@ class TestPushdownOperations:
         assert result.column("id").to_pylist() == [3, 1]
         assert namespace_client.requests == []
 
+    @pytest.mark.parametrize(
+        "bound_kwargs",
+        [
+            {"io_buffer_size": 1024 * 1024},
+            {"batch_readahead": 1},
+            {"fragment_readahead": 1},
+            {"batch_size_bytes": 4096},
+        ],
+    )
+    def test_lance_table_scan_memory_bounds_are_not_pushed_down(
+        self, tmp_path, bound_kwargs
+    ):
+        namespace_client = _NamespaceClient()
+        db = lancedb.connect(str(tmp_path / "db"))
+        table = db.create_table("hist", data=[{"id": 3}, {"id": 1}, {"id": 2}])
+        table._namespace_path = ["geneva"]
+        table._namespace_client = namespace_client
+        table._pushdown_operations = {"QueryTable"}
+        table._route_pushdown_to_rust = False
+
+        result = table._execute_query(
+            Query(limit=3, columns=["id"], **bound_kwargs)
+        ).read_all()
+
+        assert sorted(result.column("id").to_pylist()) == [1, 2, 3]
+        assert namespace_client.requests == []
+
+    def test_pyarrow_adapter_readahead_preserves_namespace_pushdown(self, tmp_path):
+        from lancedb.integrations.pyarrow import PyarrowDatasetAdapter
+
+        namespace_client = _NamespaceClient()
+        db = lancedb.connect(str(tmp_path / "db"))
+        table = db.create_table("hist", data=[{"id": 99}])
+        table._namespace_path = ["geneva"]
+        table._namespace_client = namespace_client
+        table._pushdown_operations = {"QueryTable"}
+        table._route_pushdown_to_rust = False
+
+        adapter = PyarrowDatasetAdapter(table)
+        result = adapter.to_table(batch_readahead=1, fragment_readahead=1)
+
+        assert result.equals(PUSHDOWN_DATA)
+        assert len(namespace_client.requests) == 1
+
     def test_lance_table_row_addresses_use_embedded_scan(self, tmp_path):
         namespace_client = _NamespaceClient()
         db = lancedb.connect(tmp_path)
@@ -1993,6 +2082,38 @@ class TestAsyncPushdownOperations:
 
         batches = await result.read_all()
         assert pa.Table.from_batches(batches).column("id").to_pylist() == [3, 1]
+        assert namespace_client.requests == []
+
+    @pytest.mark.parametrize(
+        "bound_kwargs",
+        [
+            {"io_buffer_size": 1024 * 1024},
+            {"batch_readahead": 1},
+            {"fragment_readahead": 1},
+            {"batch_size_bytes": 4096},
+        ],
+    )
+    async def test_async_table_scan_memory_bounds_are_not_pushed_down(
+        self, tmp_path, bound_kwargs
+    ):
+        namespace_client = _NamespaceClient()
+        db = await lancedb.connect_async(str(tmp_path / "db"))
+        table = await db.create_table("hist", data=[{"id": 3}, {"id": 1}, {"id": 2}])
+        table._namespace_path = ["geneva"]
+        table._namespace_client = namespace_client
+        table._pushdown_operations = {"QueryTable"}
+        table._route_pushdown_to_rust = False
+
+        result = await table._execute_query(
+            Query(limit=3, columns=["id"], **bound_kwargs)
+        )
+
+        batches = await result.read_all()
+        assert sorted(pa.Table.from_batches(batches).column("id").to_pylist()) == [
+            1,
+            2,
+            3,
+        ]
         assert namespace_client.requests == []
 
     async def test_async_table_row_addresses_use_embedded_scan(self, tmp_path):

@@ -61,6 +61,31 @@ containing the new version number of the table
 
 ***
 
+### addBases()
+
+```ts
+addBases(_bases): Promise<void>
+```
+
+Register additional storage bases on the latest version of an Embedded table.
+A URI string registers a non-root base with no name.
+
+#### Parameters
+
+* **\_bases**: `string` \| [`BasePath`](../interfaces/BasePath.md) \| (`string` \| [`BasePath`](../interfaces/BasePath.md))[]
+
+#### Returns
+
+`Promise`&lt;`void`&gt;
+
+#### Example
+
+```typescript
+await table.addBases("s3://bucket/media/");
+```
+
+***
+
 ### addColumns()
 
 ```ts
@@ -1204,6 +1229,29 @@ Warning: This is an internal API and the return value is subject to change.
 `Promise`&lt;`undefined` \| `null` \| `Record`&lt;`string`, `string`&gt;&gt;
 
 The storage options, or undefined if no storage options were configured.
+
+***
+
+### listBases()
+
+```ts
+listBases(): Promise<BasePath[]>
+```
+
+List registered bases with their IDs in the current Embedded checkout.
+Ordering is unspecified.
+
+#### Returns
+
+`Promise`&lt;[`BasePath`](../interfaces/BasePath.md)[]&gt;
+
+#### Example
+
+```typescript
+for (const base of await table.listBases()) {
+  console.log(base.id, base.path);
+}
+```
 
 ***
 

@@ -16,6 +16,7 @@ import {
     PyMultipleEmbeddingColumns,
     PyRegisterDevice,
     PyRegisterSecret,
+    PySwitchEmbeddingModel,
     TsOpenaiEmbeddings,
     TsCreateEmbeddingFunction,
     TsManualQuerySearch,
@@ -139,6 +140,28 @@ For non-sensitive settings such as inference device selection, you can also use 
 </CodeGroup>
 
 Find the full list of arguments for each provider in the [integrations](/integrations/embedding) section.
+
+### Switch embedding models {#switch-embedding-models}
+
+LanceDB keeps the vectors already stored in a table when you change a registry
+setting. If the table's embedding configuration references a registry variable,
+changing that variable can change how the SDK embeds new rows and text queries.
+Use the same model for stored vectors and queries, even when the old and new
+models return vectors of the same size.
+
+To migrate, create a new table with the new model's embedding configuration.
+Copy the source columns and any metadata you want to keep. Omit the old vector
+column from the input so LanceDB generates new vectors. If your original table
+uses a vector index, build an index on the new table after loading it.
+
+This Python example uses a small synthetic embedding function. It prints the
+original vector and the new vector for the same text without calling a provider.
+
+<CodeGroup>
+    <CodeBlock filename="Python" language="python" icon="python">
+    {PySwitchEmbeddingModel}
+    </CodeBlock>
+</CodeGroup>
 
 ### Trusting remote code and custom endpoints {#trusting-remote-code-and-custom-endpoints}
 

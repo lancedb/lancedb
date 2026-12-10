@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-import { type RecordBatch, tableFromIPC } from "./arrow";
+import {
+  Table as ArrowTable,
+  type RecordBatch,
+  type Schema,
+  tableFromIPC,
+} from "./arrow";
 import { bindErrorTranslator, materializeLanceError } from "./errors";
 import type { NativeQueryResult } from "./native";
 
@@ -12,6 +17,44 @@ export interface TotalHits {
 
 export interface QueryMetadata {
   readonly totalHits?: TotalHits;
+  readonly nextPageToken?: string;
+}
+
+/**
+ * One materialized page returned by a cursor-paginated query.
+ *
+ * Check {@link hasMore} or {@link nextPageToken} (never `batches` length or
+ * row count `< pageSize`) to detect whether additional pages exist.
+ */
+export class QueryPage {
+  readonly batches: RecordBatch[];
+  readonly schema: Schema;
+  readonly nextPageToken?: string;
+  readonly metadata: QueryMetadata;
+
+  /** @hidden */
+  constructor(batches: RecordBatch[], schema: Schema, metadata: QueryMetadata) {
+    this.batches = batches;
+    this.schema = schema;
+    this.nextPageToken = metadata.nextPageToken;
+    this.metadata = metadata;
+  }
+
+  /** Whether another page can be fetched using {@link nextPageToken}. */
+  get hasMore(): boolean {
+    return this.nextPageToken !== undefined;
+  }
+
+  /** Return this page as an Arrow Table, preserving schema even when empty. */
+  toArrow(): ArrowTable {
+    return new ArrowTable(this.schema, this.batches);
+  }
+
+  /** Return this page as an array of row objects. */
+  // biome-ignore lint/suspicious/noExplicitAny: arrow.toArrow() returns any[]
+  toArray(): any[] {
+    return this.toArrow().toArray();
+  }
 }
 
 export class MetadataPendingError extends Error {}
@@ -73,14 +116,21 @@ export class QueryResult implements AsyncIterableIterator<RecordBatch> {
       if (hits && hits.relation !== "eq" && hits.relation !== "gte") {
         throw new Error("Unknown total_hits relation");
       }
-      this.finalMetadata = hits
-        ? {
-            totalHits: {
-              value: hits.value,
-              relation: hits.relation as "eq" | "gte",
-            },
-          }
-        : {};
+      const nextPageToken = this.native.nextPageToken() ?? undefined;
+      const metadata: {
+        totalHits?: TotalHits;
+        nextPageToken?: string;
+      } = {};
+      if (hits) {
+        metadata.totalHits = {
+          value: hits.value,
+          relation: hits.relation as "eq" | "gte",
+        };
+      }
+      if (nextPageToken !== undefined) {
+        metadata.nextPageToken = nextPageToken;
+      }
+      this.finalMetadata = metadata;
       return { done: true, value: undefined };
     } catch (error) {
       const failure = materializeLanceError(error);
@@ -91,6 +141,11 @@ export class QueryResult implements AsyncIterableIterator<RecordBatch> {
     } finally {
       this.reading = false;
     }
+  }
+
+  /** @hidden */
+  schema(): Schema {
+    return tableFromIPC(this.native.schema()).schema;
   }
 
   /** Access the successful terminal metadata without polling the stream. */

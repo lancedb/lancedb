@@ -57,6 +57,10 @@ pub struct ProfileFields {
     /// Path to the PKCS#8 PEM private key for the client certificate
     #[arg(long, value_name = "PATH")]
     pub client_key: Option<String>,
+
+    /// Seconds to wait for each server to answer when connecting
+    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
+    pub connect_timeout: Option<u64>,
 }
 
 impl ProfileFields {
@@ -73,20 +77,22 @@ impl ProfileFields {
             ca_cert,
             client_cert,
             client_key,
+            connect_timeout,
         } = self;
-        [
-            sql_server_url,
-            http_server_url,
-            api_key,
-            oidc_access_token_file,
-            database,
-            azure_storage_account_name,
-            ca_cert,
-            client_cert,
-            client_key,
-        ]
-        .iter()
-        .any(|field| field.is_some())
+        connect_timeout.is_some()
+            || [
+                sql_server_url,
+                http_server_url,
+                api_key,
+                oidc_access_token_file,
+                database,
+                azure_storage_account_name,
+                ca_cert,
+                client_cert,
+                client_key,
+            ]
+            .iter()
+            .any(|field| field.is_some())
     }
 }
 
@@ -103,6 +109,7 @@ impl From<&ProfileFields> for Profile {
             ca_cert: fields.ca_cert.clone(),
             client_cert: fields.client_cert.clone(),
             client_key: fields.client_key.clone(),
+            connect_timeout: fields.connect_timeout,
         }
     }
 }
@@ -268,6 +275,13 @@ fn show_profile(name: Option<String>) -> Result<()> {
         "  client_key:      {}",
         profile.client_key.as_deref().unwrap_or("<not set>")
     );
+    println!(
+        "  connect_timeout: {}",
+        profile
+            .connect_timeout
+            .map(|seconds| format!("{seconds}s"))
+            .unwrap_or_else(|| "<not set>".to_string())
+    );
 
     Ok(())
 }
@@ -332,6 +346,7 @@ fn create_profile_interactive(name: &str) -> Result<()> {
         ca_cert,
         client_cert,
         client_key,
+        connect_timeout: None,
     };
     config.set_profile(name, profile);
     config.save_default()?;
@@ -417,6 +432,7 @@ fn edit_profile(name: &str, updates: Profile) -> Result<()> {
         ca_cert,
         client_cert,
         client_key,
+        connect_timeout,
     } = updates;
     profile.sql_server_url = sql_server_url.or(profile.sql_server_url);
     profile.http_server_url = http_server_url.or(profile.http_server_url);
@@ -440,6 +456,7 @@ fn edit_profile(name: &str, updates: Profile) -> Result<()> {
     profile.ca_cert = ca_cert.or(profile.ca_cert);
     profile.client_cert = client_cert.or(profile.client_cert);
     profile.client_key = client_key.or(profile.client_key);
+    profile.connect_timeout = connect_timeout.or(profile.connect_timeout);
 
     config.set_profile(name, profile);
     config.save_default()?;

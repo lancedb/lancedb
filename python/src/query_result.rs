@@ -19,6 +19,7 @@ pub fn execute_with_metadata<Q: ExecutableQuery + Send + 'static>(
     query: Q,
     track: bool,
     cap: Option<NonZeroU64>,
+    scan_memory: crate::query::ScanMemoryOptions,
 ) -> PyResult<Bound<'_, PyAny>> {
     let mode = match (track, cap) {
         (_, Some(cap)) => TrackTotalHits::UpTo(cap),
@@ -28,7 +29,10 @@ pub fn execute_with_metadata<Q: ExecutableQuery + Send + 'static>(
     let request = MetadataRequest::new().track_total_hits(mode);
     future_into_py(py, async move {
         let result = query
-            .execute_with_metadata(crate::query::query_execution_options(None, None), request)
+            .execute_with_metadata(
+                crate::query::query_execution_options(None, None, scan_memory),
+                request,
+            )
             .await
             .infer_error()?;
         Ok(NativeQueryResult(Arc::new(QueryResultReader::new(result))))
@@ -58,6 +62,18 @@ impl NativeQueryResult {
             .total_hits
             .as_ref()
             .map(|hits| (hits.value, hits.relation.as_str())))
+    }
+
+    fn next_page_token(&self) -> PyResult<Option<String>> {
+        let metadata = self
+            .0
+            .metadata()
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(metadata.next_page_token.clone())
+    }
+
+    fn schema(&self, py: Python<'_>) -> PyResult<pyo3::Py<PyAny>> {
+        self.0.schema().to_pyarrow(py).map(Bound::unbind)
     }
 
     fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {

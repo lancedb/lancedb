@@ -66,6 +66,7 @@ import {
   AddColumnsSql,
   AddResult,
   AlterColumnsResult,
+  type BasePath,
   DeleteResult,
   DropColumnsResult,
   FunctionErrors,
@@ -188,6 +189,7 @@ import {
 import { sanitizeSchema, sanitizeType } from "./sanitize";
 import { QueryParameters, toParameterBuffer } from "./sql";
 import { IntoSql, toSQL } from "./util";
+export type { BasePath } from "./native";
 export { IndexConfig } from "./native";
 export {
   TableShardStats,
@@ -950,6 +952,38 @@ export abstract class Table {
    * Blobs inside lists are omitted because a row ID does not identify an element.
    */
   abstract blobColumns(): Promise<string[]>;
+
+  /**
+   * Register additional storage bases on the latest version of an Embedded table.
+   * A URI string registers a non-root base with no name.
+   *
+   * @example
+   * ```typescript
+   * await table.addBases("s3://bucket/media/");
+   * ```
+   */
+  async addBases(
+    _bases: string | BasePath | (string | BasePath)[],
+  ): Promise<void> {
+    throw new Error(
+      "Registering table bases is not supported on this table type",
+    );
+  }
+
+  /**
+   * List registered bases with their IDs in the current Embedded checkout.
+   * Ordering is unspecified.
+   *
+   * @example
+   * ```typescript
+   * for (const base of await table.listBases()) {
+   *   console.log(base.id, base.path);
+   * }
+   * ```
+   */
+  async listBases(): Promise<BasePath[]> {
+    throw new Error("Listing table bases is not supported on this table type");
+  }
 
   /**
    * Bytes for `column` at row IDs from {@link Query.withRowId}.
@@ -2118,6 +2152,19 @@ export class LocalTable extends Table {
     return this.inner.blobColumns();
   }
 
+  async addBases(
+    bases: string | BasePath | (string | BasePath)[],
+  ): Promise<void> {
+    const entries = Array.isArray(bases) ? bases : [bases];
+    return this.inner.addBases(
+      entries.map((base) => (typeof base === "string" ? { path: base } : base)),
+    );
+  }
+
+  listBases(): Promise<BasePath[]> {
+    return this.inner.listBases();
+  }
+
   async fetchBlobs(
     column: string,
     rowIds: readonly (bigint | number)[],
@@ -2206,26 +2253,35 @@ export class LocalTable extends Table {
 
       const columns =
         typeof ftsColumns === "string" ? [ftsColumns] : (ftsColumns ?? null);
-      return createAutoQuery(this.inner, query, columns, async (metadata) => {
-        const functions = await getRegistry().parseFunctions(
-          new Map([["embedding_functions", metadata]]),
-        );
-        // TODO: Support multiple embedding functions
-        const embeddingFunc = functions.values().next().value;
-        // The route only calls this callback when embedding metadata exists.
-        // parseFunctions either yields a provider or reports malformed metadata.
-        if (!embeddingFunc)
-          throw new Error("Invalid embedding function metadata");
-        return {
-          column: embeddingFunc.vectorColumn,
-          vector:
-            await embeddingFunc.function.computeQueryEmbeddingsWithRetry(query),
-        };
-      });
+      return createAutoQuery(
+        this.inner,
+        query,
+        columns,
+        async (metadata, checkDeadline) => {
+          const functions = await getRegistry().parseFunctions(
+            new Map([["embedding_functions", metadata]]),
+          );
+          checkDeadline?.();
+          // TODO: Support multiple embedding functions
+          const embeddingFunc = functions.values().next().value;
+          // The route only calls this callback when embedding metadata exists.
+          // parseFunctions either yields a provider or reports malformed metadata.
+          if (!embeddingFunc)
+            throw new Error("Invalid embedding function metadata");
+          return {
+            column: embeddingFunc.vectorColumn,
+            vector:
+              await embeddingFunc.function.computeQueryEmbeddingsWithRetry(
+                query,
+              ),
+          };
+        },
+      );
     }
 
-    return createEmbeddingQuery(this.inner, async () => {
+    return createEmbeddingQuery(this.inner, async (checkDeadline) => {
       const functions = await this.getEmbeddingFunctions();
+      checkDeadline?.();
       // TODO: Support multiple embedding functions
       const embeddingFunc = functions.values().next().value;
       if (!embeddingFunc) {

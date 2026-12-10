@@ -246,6 +246,164 @@ def test_embedding_function_variables():
     assert func.safe_model_dump()["secret_key"] == "$var:secret"
 
 
+@pytest.mark.parametrize(
+    "name,kwargs,key",
+    [
+        (
+            "openai",
+            {"default_headers": {"Authorization": "Bearer sk-1"}},
+            "Authorization",
+        ),
+        ("openai", {"default_headers": {"x-api-key": "sk-1"}}, "x-api-key"),
+        (
+            "ollama",
+            {"ollama_client_kwargs": {"headers": {"Authorization": "Bearer sk-1"}}},
+            "Authorization",
+        ),
+        ("ollama", {"ollama_client_kwargs": {"auth": ["user", "pw"]}}, "auth"),
+    ],
+)
+def test_nested_credentials_cannot_be_hardcoded(name, kwargs, key):
+    registry = EmbeddingFunctionRegistry.get_instance()
+
+    with pytest.raises(
+        ValueError, match=f"Sensitive key '{key}' cannot be set to a hardcoded value"
+    ):
+        registry.get(name).create(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "name,kwargs,key",
+    [
+        ("openai", {"api_key": "$var:missing_key:sk-inline"}, "api_key"),
+        (
+            "openai",
+            {"default_headers": {"Authorization": "$var:missing_tok:Bearer sk-1"}},
+            "Authorization",
+        ),
+        (
+            "ollama",
+            {"ollama_client_kwargs": {"headers": {"X-Api-Key": "$var:k:sk-1"}}},
+            "X-Api-Key",
+        ),
+    ],
+)
+def test_credentials_cannot_carry_an_inline_default(name, kwargs, key):
+    registry = EmbeddingFunctionRegistry.get_instance()
+
+    with pytest.raises(
+        ValueError,
+        match=f"Sensitive key '{key}' must use a registry variable without a default",
+    ):
+        registry.get(name).create(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "kwargs,key",
+    [
+        # The names inside a credential-like setting need not look like one.
+        ({"ollama_client_kwargs": {"cookies": {"session": "abc123"}}}, "cookies"),
+        ({"ollama_client_kwargs": {"auth": {"user": "u", "pass": "p"}}}, "auth"),
+        (
+            {"ollama_client_kwargs": {"cookies": {"session": "$var:c:abc123"}}},
+            "cookies",
+        ),
+    ],
+)
+def test_values_under_a_credential_setting_are_credentials(kwargs, key):
+    registry = EmbeddingFunctionRegistry.get_instance()
+
+    with pytest.raises(ValueError, match=f"Sensitive key '{key}' "):
+        registry.get("ollama").create(**kwargs)
+
+
+def test_credentials_under_a_credential_setting_stay_out_of_table_metadata():
+    registry = EmbeddingFunctionRegistry.get_instance()
+    registry.set_var("session_cookie", "session-secret-xyz")
+    registry.set_var("gateway_token", "Bearer token-secret-xyz")
+
+    functions = [
+        registry.get("ollama").create(
+            ollama_client_kwargs={"cookies": {"session": "$var:session_cookie"}}
+        ),
+        registry.get("openai").create(
+            default_headers={"Authorization": "$var:gateway_token"}
+        ),
+    ]
+
+    for i, func in enumerate(functions):
+        conf = EmbeddingFunctionConfig(
+            function=func, source_column="text", vector_column=f"vector{i}"
+        )
+        table_metadata = registry.get_table_metadata([conf])
+        stored = str(table_metadata["embedding_functions"])
+        assert "secret-xyz" not in stored
+        assert "$var:" in stored
+
+
+def test_table_metadata_is_a_snapshot_of_the_creation_arguments():
+    registry = EmbeddingFunctionRegistry.get_instance()
+    headers = {"X-Request-Source": "ci"}
+    func = registry.get("openai").create(default_headers=headers)
+
+    headers["X-Request-Source"] = "edited-later"
+    headers["X-Added-Later"] = "yes"
+
+    conf = EmbeddingFunctionConfig(
+        function=func, source_column="text", vector_column="vector"
+    )
+    stored = str(registry.get_table_metadata([conf])["embedding_functions"])
+    assert "edited-later" not in stored
+    assert "X-Added-Later" not in stored
+    assert "'ci'" in stored or '"ci"' in stored
+
+
+def test_non_credential_variables_may_still_have_defaults():
+    registry = EmbeddingFunctionRegistry.get_instance()
+
+    func = registry.get("openai").create(
+        default_headers={"X-Request-Source": "$var:missing_src:ci"}
+    )
+
+    assert func.default_headers["X-Request-Source"] == "ci"
+
+
+def test_nested_credentials_use_variables_and_are_not_serialized():
+    registry = EmbeddingFunctionRegistry.get_instance()
+    registry.set_var("gateway_token", "Bearer sk-secret")
+
+    func = registry.get("openai").create(
+        default_headers={
+            "Authorization": "$var:gateway_token",
+            "X-Request-Source": "ci",
+        }
+    )
+
+    assert func.default_headers["Authorization"] == "Bearer sk-secret"
+    dumped = func.safe_model_dump()
+    assert dumped["default_headers"]["Authorization"] == "$var:gateway_token"
+    assert "sk-secret" not in str(dumped)
+
+
+def test_nested_settings_that_are_not_credentials_are_allowed():
+    registry = EmbeddingFunctionRegistry.get_instance()
+
+    registry.get("openai").create(default_headers={"X-Request-Source": "ci"})
+    func = registry.get("ollama").create(
+        options={"num_predict": 8, "max_tokens": 5}, ollama_client_kwargs={"timeout": 5}
+    )
+    assert func.options["max_tokens"] == 5
+
+
+def test_restoring_existing_metadata_with_nested_credentials_still_works():
+    # Tables written before this check may already hold a hardcoded header.
+    # Opening them must keep working; only creating a new config is checked.
+    cls = EmbeddingFunctionRegistry.get_instance().get("openai")
+    args = {"default_headers": {"Authorization": "Bearer old"}}
+
+    assert cls._resolve_variables(args) == args
+
+
 def test_openai_variables_survive_metadata_round_trip():
     registry = EmbeddingFunctionRegistry.get_instance()
 
@@ -1273,27 +1431,6 @@ def test_ollama_embeddings_pickle():
     assert "_ollama_client" not in restored.__dict__
 
 
-def test_url_retrieve_downloads_image():
-    """
-    Embedding functions like open-clip, siglip, and jinaai use url_retrieve()
-    to download images from HTTP URLs. For example, open_clip._to_pil() calls:
-
-        PIL_Image.open(io.BytesIO(url_retrieve(image)))
-
-    Verify that url_retrieve() can download an image and open it as PIL Image,
-    matching the real usage pattern in embedding functions.
-    """
-    import io
-
-    Image = pytest.importorskip("PIL.Image")
-    from lancedb.embeddings.utils import url_retrieve
-
-    image_url = "http://farm1.staticflickr.com/53/167798175_7c7845bbbd_z.jpg"
-    image_bytes = url_retrieve(image_url)
-    img = Image.open(io.BytesIO(image_bytes))
-    assert img.size[0] > 0 and img.size[1] > 0
-
-
 def test_open_clip_opens_percent_encoded_file_uri(tmp_path):
     """OpenCLIP should decode local file URIs before opening them."""
     Image = pytest.importorskip("PIL.Image")
@@ -1306,7 +1443,8 @@ def test_open_clip_opens_percent_encoded_file_uri(tmp_path):
         assert image.size == (4, 4)
 
 
-def test_open_clip_preserves_image_inputs(tmp_path, monkeypatch):
+@pytest.mark.parametrize("allow_image_downloads", [True, False])
+def test_open_clip_preserves_image_inputs(tmp_path, monkeypatch, allow_image_downloads):
     Image = pytest.importorskip("PIL.Image")
     from lancedb.embeddings import open_clip
 
@@ -1315,12 +1453,22 @@ def test_open_clip_preserves_image_inputs(tmp_path, monkeypatch):
     encoded = image_path.read_bytes()
     url = "https://example.org/image.png"
     retrieve = MagicMock(return_value=encoded)
-    monkeypatch.setattr(open_clip, "url_retrieve", retrieve)
+    monkeypatch.setattr("lancedb.embeddings.base.url_retrieve", retrieve)
+    embedder = open_clip.OpenClipEmbeddings.model_construct(
+        allow_image_downloads=allow_image_downloads
+    )
 
-    for source in (str(image_path), image_path, encoded, url):
-        with open_clip.OpenClipEmbeddings._to_pil(None, source) as image:
+    for source in (str(image_path), image_path, encoded):
+        with embedder._to_pil(source) as image:
             assert image.size == (4, 4)
-    retrieve.assert_called_once_with(url)
+    if allow_image_downloads:
+        with embedder._to_pil(url) as image:
+            assert image.size == (4, 4)
+        retrieve.assert_called_once_with(url, timeout=10.0, max_bytes=52428800)
+    else:
+        with pytest.raises(ValueError, match="URL downloads are disabled"):
+            embedder._to_pil(url)
+        retrieve.assert_not_called()
 
 
 @pytest.fixture
@@ -1527,7 +1675,8 @@ def test_open_clip_model_in_eval_mode():
     assert func._model.training is False
 
 
-def test_jina_generate_image_input_dict_local_path(tmp_path):
+@pytest.mark.parametrize("allow_image_downloads", [True, False])
+def test_jina_generate_image_input_dict_local_path(tmp_path, allow_image_downloads):
     """
     JinaEmbeddings._generate_image_input_dict must accept a local image path
     (str or Path), not just bytes. Previously it crashed with
@@ -1541,13 +1690,15 @@ def test_jina_generate_image_input_dict_local_path(tmp_path):
     image_path = tmp_path / "test image #1.png"
     Image.new("RGB", (4, 4), color="red").save(image_path, format="PNG")
 
+    embedding = JinaEmbeddings(allow_image_downloads=allow_image_downloads)
     for image in (str(image_path), image_path):
-        image_dict = JinaEmbeddings._generate_image_input_dict(image)
+        image_dict = embedding._generate_image_input_dict(image)
         assert "image" in image_dict
         assert isinstance(image_dict["image"], str) and len(image_dict["image"]) > 0
 
 
-def test_jina_embeds_a_file_uri_as_an_image(tmp_path):
+@pytest.mark.parametrize("allow_image_downloads", [True, False])
+def test_jina_embeds_a_file_uri_as_an_image(tmp_path, allow_image_downloads):
     image_module = pytest.importorskip("PIL.Image")
     from lancedb.embeddings.jinaai import JinaEmbeddings
 
@@ -1555,8 +1706,8 @@ def test_jina_embeds_a_file_uri_as_an_image(tmp_path):
     image = image_module.new("RGB", (4, 4), color="red")
     image.save(image_path)
     image_uri = image_path.as_uri()
-    expected_input = JinaEmbeddings._generate_image_input_dict(image)
-    embedding = JinaEmbeddings()
+    embedding = JinaEmbeddings(allow_image_downloads=allow_image_downloads)
+    expected_input = embedding._generate_image_input_dict(image)
 
     with patch.object(
         JinaEmbeddings, "_generate_embeddings", return_value=[[0.0]]
