@@ -336,9 +336,10 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
 
     def compute_source_embeddings(
         self, images: IMAGES, *args, **kwargs
-    ) -> List[List[List[float]]]:
+    ) -> List[Optional[List[List[float]]]]:
         """
-        Compute embeddings for a batch of source images.
+        Compute embeddings for a batch of source images. Null rows get a null
+        embedding.
 
         Parameters
         ----------
@@ -346,4 +347,6 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             Batch of images (paths, URLs, bytes, or PIL Images).
         """
         images = self.sanitize_input(images)
-        return self.generate_image_embeddings(images)
+        valid = [image for image in images if image is not None]
+        rows = iter(self.generate_image_embeddings(valid))
+        return [None if image is None else next(rows) for image in images]
