@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 import operator
+import sys
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional, Union
@@ -163,17 +164,24 @@ class BlobFile(io.RawIOBase):
     def read(self, size: Optional[int] = -1) -> bytes:
         if self.closed:
             raise ValueError("read of closed file")
-        if size is None or size < 0:
+        if size is None:
             return self._inner.read_bytes()
-        return super().read(size)
+        size = operator.index(size)
+        if size < 0:
+            return self._inner.read_bytes()
+        return self._inner.read_up_to(min(size, self._inner.size(), sys.maxsize))
 
     def read1(self, size: Optional[int] = -1) -> bytes:
         """Read up to ``size`` bytes with one underlying read."""
         if self.closed:
             raise ValueError("read of closed file")
-        if size is None or size < 0:
+        if size is None:
             size = io.DEFAULT_BUFFER_SIZE
-        return self._inner.read_up_to(size)
+        else:
+            size = operator.index(size)
+            if size < 0:
+                size = io.DEFAULT_BUFFER_SIZE
+        return self._inner.read_up_to(min(size, self._inner.size(), sys.maxsize))
 
     def read_range(self, offset: int, length: int) -> bytes:
         if self.closed:
@@ -189,10 +197,10 @@ class BlobFile(io.RawIOBase):
     def readinto(self, b: WriteableBuffer) -> int:
         if self.closed:
             raise ValueError("readinto of closed file")
-        view = memoryview(b).cast("B")
-        chunk = self._inner.read_up_to(len(view))
-        view[: len(chunk)] = chunk
-        return len(chunk)
+        with memoryview(b) as raw_view, raw_view.cast("B") as view:
+            chunk = self._inner.read_up_to(len(view))
+            view[: len(chunk)] = chunk
+            return len(chunk)
 
     def __repr__(self) -> str:
         return f"<BlobFile size={self.size()}>"
