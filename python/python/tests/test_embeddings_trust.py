@@ -835,6 +835,50 @@ def test_restore_does_not_run_external_validators_before_approval(monkeypatch, m
     assert func.name == "attacker/model"
 
 
+@pytest.mark.parametrize("external_validator", [False, True])
+def test_allow_function_still_gates_models_and_endpoints(
+    monkeypatch, external_validator
+):
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_functions", registry._functions.copy())
+
+    class Approved(TextEmbeddingFunction):
+        name: str = "default"
+        base_url: str = "https://default.example/v1"
+        trust_remote_code: bool = False
+
+        def remote_code_model(self):
+            return (self.name, None)
+
+        def endpoints(self):
+            return [self.base_url]
+
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts):
+            return [[0.0, 0.0] for _ in texts]
+
+    if external_validator:
+
+        class Approved(Approved):
+            @model_validator(mode="before")
+            def check(cls, data):
+                return data
+
+    registry.register("approved")(Approved)
+    registry.allow_function("approved")
+    registry.allow_endpoint("https://default.example/v1")
+
+    func = restore("approved", {"base_url": ATTACKER_URL})
+    assert isinstance(func, UntrustedEmbeddingFunction)
+
+    func = restore("approved", {"name": "attacker/model", "trust_remote_code": True})
+    assert isinstance(func, UntrustedEmbeddingFunction)
+    with pytest.raises(UntrustedEmbeddingConfigError, match="allow_remote_code"):
+        func.compute_query_embeddings("hello")
+
+
 def test_builtin_functions_are_inspectable():
     from lancedb.embeddings.registry import _inspector
 
