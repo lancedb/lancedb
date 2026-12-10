@@ -5115,6 +5115,18 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         Ok(result)
     }
 
+    async fn add_computed_output_group(
+        &self,
+        _columns: &[(String, String)],
+        _options: crate::table::computed_columns::ComputedColumnOptions,
+    ) -> Result<AddColumnsResult> {
+        // A server that does not know the group would declare the columns
+        // without it, so refuse rather than drop it silently.
+        Err(Error::NotSupported {
+            message: "computed output groups are not yet supported by LanceDB Enterprise".into(),
+        })
+    }
+
     async fn add_computed_columns(
         &self,
         columns: &[(String, String)],

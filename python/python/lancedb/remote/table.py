@@ -1150,6 +1150,7 @@ class RemoteTable(Table):
         total_cpu_millis: Optional[int] = None,
         total_memory_bytes: Optional[int] = None,
         total_gpu_count: Optional[int] = None,
+        output_group: bool = False,
     ) -> AddColumnsResult:
         return LOOP.run(
             self._table.add_columns(
@@ -1160,6 +1161,7 @@ class RemoteTable(Table):
                 total_cpu_millis=total_cpu_millis,
                 total_memory_bytes=total_memory_bytes,
                 total_gpu_count=total_gpu_count,
+                output_group=output_group,
             )
         )
 

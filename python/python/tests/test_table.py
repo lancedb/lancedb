@@ -6827,6 +6827,13 @@ async def test_add_columns_sql_mapping_async(mem_db_async, mapping_type):
     assert (await table.to_arrow()).to_pydict() == {"id": [0, 1], "score": [10, 11]}
 
 
+def test_output_group_requires_computed_columns(mem_db):
+    table = mem_db.create_table("output_group", pa.table({"id": [0, 1]}))
+    with pytest.raises(ValueError, match="requires computed columns"):
+        table.add_columns({"score": "id + 10"}, output_group=True)
+    assert table.version == 1
+
+
 def test_add_columns_tuple_batches(mem_db):
     table = mem_db.create_table("tuple_columns", pa.table({"id": [0, 1]}))
     result = table.add_columns(
