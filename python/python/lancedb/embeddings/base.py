@@ -288,6 +288,15 @@ class EmbeddingFunction(BaseModel, ABC):
             "Help: Variables are reset in new Python sessions. "
             "Use `registry.set_var` to set variables.",
         )
+        if from_metadata and not sensitive:
+            # Static, so the error doesn't reveal whether a secret variable
+            # with this name exists.
+            add_note(
+                exc,
+                "Help: Table metadata can't read secret variables outside "
+                "sensitive fields such as API keys. If it isn't a secret, set "
+                f"it with `registry.set_var({name!r}, value, secret=False)`.",
+            )
         raise exc
 
     @staticmethod
