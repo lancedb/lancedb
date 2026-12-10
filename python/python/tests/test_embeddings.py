@@ -1642,6 +1642,108 @@ def test_siglip_source_embeddings_skip_null_rows(tmp_path, monkeypatch):
     assert processor.call_count == 2
 
 
+@pytest.fixture
+def fake_imagebind(monkeypatch):
+    """An imagebind embedder with two-dimensional embeddings and no real model."""
+    from lancedb.embeddings import imagebind
+
+    class FakeFeatures:
+        def __init__(self, inputs):
+            self.array = np.array([[len(value), 0.0] for value in inputs])
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return self.array
+
+    def load(inputs, device):
+        assert None not in inputs
+        return inputs
+
+    modality = SimpleNamespace(VISION="vision", AUDIO="audio", TEXT="text")
+    model = MagicMock()
+    model.side_effect = lambda inputs: {k: FakeFeatures(v) for k, v in inputs.items()}
+    modules = {
+        "torch": SimpleNamespace(no_grad=nullcontext),
+        "imagebind": SimpleNamespace(
+            imagebind_model=SimpleNamespace(
+                ModalityType=modality, imagebind_huge=lambda pretrained: model
+            )
+        ),
+        "imagebind.data": SimpleNamespace(
+            load_and_transform_vision_data=load,
+            load_and_transform_audio_data=load,
+            load_and_transform_text=load,
+        ),
+    }
+    monkeypatch.setattr(
+        imagebind, "attempt_import_or_raise", lambda name, *_: modules[name]
+    )
+    embedder = get_registry().get("imagebind").create(max_retries=0)
+    embedder._ndims = 2
+    return embedder
+
+
+@pytest.mark.parametrize("suffix", ["", ".png", ".wav"])
+@pytest.mark.parametrize(
+    "source, expected",
+    [
+        (["a"], [1.0]),
+        (["a", "bb"], [1.0, 2.0]),
+        (["a", None, "bb"], [1.0, None, 2.0]),
+        ([None, "a"], [None, 1.0]),
+        ([None, None], [None, None]),
+    ],
+)
+def test_imagebind_source_embeddings(fake_imagebind, suffix, source, expected):
+    source = [None if value is None else value + suffix for value in source]
+
+    embeddings = fake_imagebind.compute_source_embeddings(pa.array(source, pa.string()))
+
+    assert [None if e is None else e.tolist() for e in embeddings] == [
+        None if length is None else [length + len(suffix), 0.0] for length in expected
+    ]
+
+
+@pytest.mark.parametrize(
+    "texts, expected",
+    [(["a"], [[1.0, 0.0]]), (["a", None], [[1.0, 0.0], None])],
+)
+def test_imagebind_add(tmp_path, fake_imagebind, texts, expected):
+    class Docs(LanceModel):
+        text: Optional[str] = fake_imagebind.SourceField()
+        vector: Vector(2) = fake_imagebind.VectorField(default=None)
+
+    # The table restores its embedding function from the schema metadata.
+    with patch.object(type(fake_imagebind), "ndims", return_value=2):
+        table = lancedb.connect(tmp_path).create_table("docs", schema=Docs)
+        table.add([{"text": text} for text in texts], on_bad_vectors="null")
+
+    assert table.to_arrow()["vector"].to_pylist() == expected
+
+
+def test_colpali_source_embeddings_skip_null_rows(monkeypatch):
+    from lancedb.embeddings import colpali
+
+    def generate_image_embeddings(self, images):
+        assert None not in images
+        return [[[float(len(image)), 0.0]] for image in images]
+
+    cls = colpali.ColPaliEmbeddings
+    monkeypatch.setattr(colpali, "attempt_import_or_raise", lambda *_: MagicMock())
+    monkeypatch.setattr(cls, "_load_model", lambda *_: (MagicMock(), None, None))
+    monkeypatch.setattr(cls, "generate_image_embeddings", generate_image_embeddings)
+    embedder = get_registry().get("colpali").create(device="cpu", max_retries=0)
+
+    images = pa.array([b"a", None, b"bb"], type=pa.binary())
+    assert embedder.compute_source_embeddings(images) == [
+        [[1.0, 0.0]],
+        None,
+        [[2.0, 0.0]],
+    ]
+
+
 def test_open_clip_model_in_eval_mode():
     """
     open_clip.create_model_and_transforms returns the model in training mode,
