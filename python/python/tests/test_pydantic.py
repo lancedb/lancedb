@@ -803,6 +803,45 @@ def test_bare_vector_raises_clear_error():
         exec("class TestModel(LanceModel):\n    vector: Vector", namespace)
 
 
+def test_bare_multivector_raises_clear_error():
+    namespace = {
+        "__name__": "test_model_without_pyarrow",
+        "LanceModel": LanceModel,
+        "MultiVector": MultiVector,
+    }
+
+    with pytest.raises(
+        TypeError, match=r"MultiVector must be parameterized.*MultiVector\(128\)"
+    ):
+        exec("class TestModel(LanceModel):\n    vector: MultiVector", namespace)
+
+
+@pytest.mark.parametrize("factory", [Vector, MultiVector])
+def test_pydantic_vector_rejects_invalid_dimensions(factory):
+    for bad in (0, -1, -16):
+        with pytest.raises(ValueError, match="dim must be a positive integer"):
+            factory(bad)
+    for bad in (True, False, 1.5, "128"):
+        with pytest.raises(TypeError, match="dim must be an int"):
+            factory(bad)
+    with pytest.raises(OverflowError, match="32-bit signed integer"):
+        factory(2**31)
+
+
+def test_schema_vector_rejects_invalid_dimensions():
+    import lancedb
+
+    assert lancedb.vector(128) == pa.list_(pa.float32(), 128)
+    for bad in (0, -1, -16):
+        with pytest.raises(ValueError, match="dimension must be a positive integer"):
+            lancedb.vector(bad)
+    for bad in (True, False, 1.5, "128"):
+        with pytest.raises(TypeError, match="dimension must be an int"):
+            lancedb.vector(bad)
+    with pytest.raises(OverflowError, match="32-bit signed integer"):
+        lancedb.vector(2**31)
+
+
 def test_embedding_vector_list_annotation():
     embedding = MockTextEmbeddingFunction.create()
 

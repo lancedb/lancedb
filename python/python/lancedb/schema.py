@@ -28,6 +28,7 @@ _BLOB_V2_STORAGE_TYPE = pa.struct(
     ]
 )
 _resolved_blob_type = None
+_INT32_MAX = 0x7FFF_FFFF
 _UINT32_MAX = 0xFFFF_FFFF
 _UINT64_MAX = 0xFFFF_FFFF_FFFF_FFFF
 
@@ -583,12 +584,22 @@ def blob_uri_array(
     return pa.ExtensionArray.from_storage(blob_type, storage)
 
 
+def _validate_vector_dimension(dimension: int, name: str = "dimension") -> int:
+    if isinstance(dimension, bool) or not isinstance(dimension, int):
+        raise TypeError(f"{name} must be an int, got {type(dimension).__name__}")
+    if dimension <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {dimension}")
+    if dimension > _INT32_MAX:
+        raise OverflowError(f"{name} must fit in a 32-bit signed integer")
+    return dimension
+
+
 def vector(dimension: int, value_type: pa.DataType = pa.float32()) -> pa.DataType:
     """A help function to create a vector type.
 
     Parameters
     ----------
-    dimension: The dimension of the vector.
+    dimension: The dimension of the vector. Must be a positive integer.
     value_type: pa.DataType, optional
         The type of the value in the vector.
 
@@ -606,6 +617,7 @@ def vector(dimension: int, value_type: pa.DataType = pa.float32()) -> pa.DataTyp
     ...     pa.field("vector", lancedb.vector(756)),
     ... ])
     """
+    dimension = _validate_vector_dimension(dimension, "dimension")
     return pa.list_(value_type, dimension)
 
 
