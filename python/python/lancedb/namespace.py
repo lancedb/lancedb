@@ -475,7 +475,10 @@ class LanceNamespaceDBConnection(DBConnection):
     A LanceDB connection that uses a namespace for table management.
 
     This connection delegates table URI resolution to a lance_namespace instance,
-    while using the standard LanceTable for actual table operations.
+    while using the standard LanceTable for actual table operations. Insert and
+    merge pushdown buffer the entire input in memory. See
+    [connect_namespace][lancedb.connect_namespace] for input sizing and commit
+    behavior.
     """
 
     def __init__(
@@ -1211,7 +1214,10 @@ class AsyncLanceNamespaceDBConnection:
     An async LanceDB connection that uses a namespace for table management.
 
     This connection delegates table URI resolution to a lance_namespace instance,
-    while providing async methods for all operations.
+    while providing async methods for all operations. Insert and merge pushdown
+    buffer the entire input in memory. See
+    [connect_namespace_async][lancedb.connect_namespace_async] for input sizing
+    and commit behavior.
     """
 
     def __init__(
@@ -1912,6 +1918,20 @@ def connect_namespace(
         Pushed-down writes target the table handle's branch. Checked-out versions
         are read-only, and unsupported options are rejected before writing.
 
+        ``"InsertIntoTable"`` and ``"MergeInsertIntoTable"`` buffer the complete
+        Arrow IPC payload in client memory before sending a single request, even
+        with a ``pyarrow.RecordBatchReader``. Use a bounded input whose encoded
+        size fits comfortably in client memory and within any server request size
+        limit. For larger sources, omit the corresponding pushdown option and use
+        direct LanceDB Embedded ingestion on a connection with write access to the
+        table storage.
+
+        Splitting an append across calls creates separate commits. Readers can
+        see partial results, and earlier appends remain committed if a later call
+        fails. Each merge treats its input as the entire source. Splitting it can
+        change the result. For example, ``when_not_matched_by_source_delete`` can
+        delete a row whose match appears in another call.
+
         Default is None (no pushdown, all operations run locally).
 
     Returns
@@ -2013,6 +2033,20 @@ def connect_namespace_async(
 
         Pushed-down writes target the table handle's branch. Checked-out versions
         are read-only, and unsupported options are rejected before writing.
+
+        ``"InsertIntoTable"`` and ``"MergeInsertIntoTable"`` buffer the complete
+        Arrow IPC payload in client memory before sending a single request, even
+        with a ``pyarrow.RecordBatchReader``. Use a bounded input whose encoded
+        size fits comfortably in client memory and within any server request size
+        limit. For larger sources, omit the corresponding pushdown option and use
+        direct LanceDB Embedded ingestion on a connection with write access to the
+        table storage.
+
+        Splitting an append across calls creates separate commits. Readers can
+        see partial results, and earlier appends remain committed if a later call
+        fails. Each merge treats its input as the entire source. Splitting it can
+        change the result. For example, ``when_not_matched_by_source_delete`` can
+        delete a row whose match appears in another call.
 
         Default is None (no pushdown, all operations run locally).
 
