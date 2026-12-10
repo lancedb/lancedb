@@ -2577,17 +2577,22 @@ impl Table {
             .transpose()?
             .unwrap_or(false);
         let compaction_options = parse_compaction_options(compaction_options)?;
-        let older_than = if let Some(ms) = cleanup_since_ms {
-            if ms > i64::MAX as u64 {
-                return Err(PyValueError::new_err(format!(
-                    "cleanup_since_ms must be between {} and -{}",
-                    i32::MAX,
-                    i32::MAX
-                )));
+        let older_than = match cleanup_since_ms {
+            Some(ms) => {
+                let ms = i64::try_from(ms).map_err(|_| {
+                    PyValueError::new_err(format!(
+                        "cleanup_since_ms must be between 0 and {}",
+                        i64::MAX
+                    ))
+                })?;
+                Some(Duration::try_milliseconds(ms).ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "cleanup_since_ms must be between 0 and {}",
+                        i64::MAX
+                    ))
+                })?)
             }
-            Duration::try_milliseconds(ms as i64)
-        } else {
-            None
+            None => None,
         };
         future_into_py(self_.py(), async move {
             let stats = if inner.as_native().is_some() {

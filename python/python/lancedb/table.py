@@ -306,8 +306,13 @@ def _optimize_cleanup_since_ms(
     # names the user's call site rather than the background event loop.
     cleanup_since_ms: Optional[int] = None
     if cleanup_older_than is not None:
-        cleanup_since_ms = round(cleanup_older_than.total_seconds() * 1000)
-        if cleanup_since_ms <= 0:
+        if cleanup_older_than < timedelta(0):
+            raise ValueError("cleanup_older_than must be non-negative")
+        total_us = cleanup_older_than // timedelta(microseconds=1)
+        # Round sub-millisecond positive values up so a positive retention
+        # window never collapses to 0 and prunes every older version.
+        cleanup_since_ms = (total_us + 999) // 1000
+        if cleanup_since_ms == 0:
             warnings.warn(
                 "optimize(cleanup_older_than=0) removes every version except "
                 "the latest. Any concurrent reader or writer still using an "
