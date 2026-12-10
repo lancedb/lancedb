@@ -494,6 +494,36 @@ def test_value_to_sql_list_of_non_literals(tmp_path):
     assert rows[2]["nested"] == [[0]] and rows[2]["floats"] == [0.0]
 
 
+def test_value_to_sql_arrow_list_keeps_nanoseconds(tmp_path):
+    # Copying a stored list must not round its time64[ns] / duration[ns]
+    # children to the microseconds of Python time / timedelta.
+    times = pa.time64("ns")
+    durations = pa.duration("ns")
+    table = lancedb.connect(tmp_path).create_table(
+        "t",
+        pa.table(
+            {
+                "id": [1, 2],
+                "list": pa.array([[0], [1001]], pa.list_(times)),
+                "large": pa.array([[0], [1001]], pa.large_list(times)),
+                "fixed": pa.array([[0], [1001]], pa.list_(times, 1)),
+                "nested": pa.array([[[0]], [[1001]]], pa.list_(pa.list_(times))),
+                "structs": pa.array(
+                    [[{"t": 0, "d": 0}], [{"t": 1001, "d": -1001}]],
+                    pa.list_(pa.struct([("t", times), ("d", durations)])),
+                ),
+            }
+        ),
+    )
+    source = table.to_arrow().sort_by("id")
+    columns = ["list", "large", "fixed", "nested", "structs"]
+    table.update(where="id = 1", values={c: source[c][1] for c in columns})
+
+    result = table.to_arrow().sort_by("id")
+    for c in columns:
+        assert result[c][0] == result[c][1], c
+
+
 def test_value_to_sql_enum_members(tmp_path):
     # str() of an int- or float-valued Enum member is its name, which SQL reads
     # as a field access, and a plain Enum member raised NotImplementedError.

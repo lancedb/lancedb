@@ -580,6 +580,24 @@ def _(value: pa.Scalar):
     return value_to_sql(value.as_py())
 
 
+@value_to_sql.register(pa.ListScalar)
+@value_to_sql.register(pa.LargeListScalar)
+@value_to_sql.register(pa.FixedSizeListScalar)
+def _(value: pa.ListScalar):
+    # Convert the typed children one by one: as_py() would round time64[ns]
+    # and duration[ns] children to Python time and timedelta first.
+    if not value.is_valid:
+        return value_to_sql(None)
+    return value_to_sql(list(value.values))
+
+
+@value_to_sql.register(pa.StructScalar)
+def _(value: pa.StructScalar):
+    if not value.is_valid:
+        return value_to_sql(None)
+    return value_to_sql({k: value[k] for k in value.keys()})
+
+
 _ARROW_TIME_UNITS = {
     "s": "Second",
     "ms": "Millisecond",
