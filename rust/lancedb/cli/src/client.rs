@@ -1461,6 +1461,22 @@ where
         Ok(())
     }
 
+    fn index_listing_result<T>(
+        &self,
+        result: lancedb::Result<T>,
+        subject: &str,
+    ) -> Result<Option<T>> {
+        match result {
+            Err(error)
+                if !self.interactive_mode
+                    && error.status_code() == Some(http::StatusCode::FORBIDDEN) =>
+            {
+                Err(anyhow::Error::new(error).context(format!("{subject} failed")))
+            }
+            result => Ok(or_warn(result, subject)),
+        }
+    }
+
     async fn list_all_indexes(&mut self, detailed: bool) -> Result<()> {
         let connection = self.rest_connection().await?;
         let connection = connection.as_ref();
@@ -1475,16 +1491,18 @@ where
             // A failure here drops the table from the listing entirely, so it
             // has to be reported: an incomplete index list is indistinguishable
             // from a table that genuinely has no indexes.
-            let Some(table) = or_warn(
+            let Some(table) = self.index_listing_result(
                 connection.open_table(&table_name).execute().await,
                 &format!("opening table '{table_name}'"),
-            ) else {
+            )?
+            else {
                 continue;
             };
-            let Some(indices) = or_warn(
+            let Some(indices) = self.index_listing_result(
                 table.list_indices().await,
                 &format!("listing indexes for table '{table_name}'"),
-            ) else {
+            )?
+            else {
                 continue;
             };
             let infos: Vec<IndexInfo> = indices
@@ -1507,19 +1525,20 @@ where
                     // `Ok(None)` is an index that legitimately has no stats;
                     // only `Err` is a failed request. Collapsing the two is what
                     // makes a failure read as an index without statistics.
-                    let stats = or_warn(
-                        table.index_stats(&index.name).await,
-                        &format!(
-                            "reading stats for index '{}' on table '{}'",
-                            index.name, table_name
-                        ),
-                    )
-                    .flatten()
-                    .map(|s| IndexStats {
-                        num_indexed_rows: s.num_indexed_rows as u64,
-                        num_unindexed_rows: s.num_unindexed_rows as u64,
-                        distance_type: s.distance_type.map(|dt| dt.to_string()),
-                    });
+                    let stats = self
+                        .index_listing_result(
+                            table.index_stats(&index.name).await,
+                            &format!(
+                                "reading stats for index '{}' on table '{}'",
+                                index.name, table_name
+                            ),
+                        )?
+                        .flatten()
+                        .map(|s| IndexStats {
+                            num_indexed_rows: s.num_indexed_rows as u64,
+                            num_unindexed_rows: s.num_unindexed_rows as u64,
+                            distance_type: s.distance_type.map(|dt| dt.to_string()),
+                        });
                     indices_with_stats.push((index, stats));
                 }
             }

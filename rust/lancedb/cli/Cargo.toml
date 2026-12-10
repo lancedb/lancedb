@@ -54,3 +54,6 @@ csv = "1"
 reqwest = { version = "0.12", features = ["json"] }
 tonic.workspace = true
 url.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+nix = { version = "0.28", default-features = false, features = ["term"] }
