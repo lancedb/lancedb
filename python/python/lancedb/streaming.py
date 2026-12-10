@@ -238,7 +238,7 @@ def _generation_for_version(table, version: int) -> Optional[str]:
 
 
 def _compute_table_identity(
-    table, pinned_version: int
+    table, pinned_version: int, *, generation_table=None
 ) -> tuple[Optional[str], Optional[str]]:
     """Compute a credential-free backend URI fingerprint and snapshot generation.
 
@@ -314,7 +314,10 @@ def _compute_table_identity(
             json.dumps([backend_coord, table_id], separators=(",", ":")).encode("utf-8")
         ).hexdigest()
 
-    generation = _generation_for_version(table, pinned_version)
+    generation = _generation_for_version(
+        generation_table if generation_table is not None else table,
+        pinned_version,
+    )
     return uri_fp, generation
 
 
@@ -355,13 +358,18 @@ def _checkout_private_snapshot(table, version: Optional[int], branch: Optional[s
     try:
         if isinstance(table, LanceTable):
             if branch != table.current_branch():
-                handle = table._conn.open_table(
-                    table.name,
-                    namespace=getattr(table, "namespace", None) or None,
-                    branch=branch,
+                return type(table)._open_from_pickle_state(
+                    table._conn,
+                    {
+                        **table._reopen_state(),
+                        "branch": branch,
+                        "tracking_branch": branch,
+                        "tracking_branch_identifier": None,
+                        "checkout_version": version,
+                        "namespace_client": table._table_namespace_client(),
+                    },
                 )
-            else:
-                handle = table._private_copy()
+            handle = table._private_copy()
         else:
             handle = deepcopy(table)
         handle.checkout(version)
@@ -2166,10 +2174,15 @@ class StreamingDataset(IterableDataset):
 
         # Derive backend/source identity from the caller's original table (so
         # private memory:// snapshot copies don't mint fresh connection IDs or
-        # timestamps), while reading version, branch, and output schema from
-        # the pinned snapshot handle.
+        # timestamps), while reading version, branch, generation, and output
+        # schema from the pinned snapshot handle on non-memory backends.
+        is_memory_table = str(
+            getattr(getattr(table, "_conn", None), "uri", "")
+        ).startswith("memory://")
         self._table_uri_fingerprint, self._table_generation = _compute_table_identity(
-            table, self._table_version
+            table,
+            self._table_version,
+            generation_table=table if is_memory_table else provenance_table,
         )
         try:
             self._output_schema_fingerprint: Optional[str] = _schema_fingerprint(
@@ -3700,8 +3713,11 @@ class StreamingDataset(IterableDataset):
 
     def _ensure_output_schema_fingerprint(self) -> str:
         if self._output_schema_fingerprint is None:
+            provenance_table = _checkout_private_snapshot(
+                self._table, self._table_version, self._table_branch
+            )
             self._output_schema_fingerprint = _schema_fingerprint(
-                _resolve_output_schema(self._table, self._columns)
+                _resolve_output_schema(provenance_table, self._columns)
             )
         return self._output_schema_fingerprint
 
