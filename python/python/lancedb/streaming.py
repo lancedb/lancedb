@@ -54,7 +54,6 @@ from .permutation import (
     _table_to_pickle_state,
 )
 from .table import LanceTable, Table
-from .util import get_uri_scheme
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +70,10 @@ def _uses_session_store_provider(table) -> bool:
     session = getattr(conn, "session", None)
     if session is None:
         return False
-    scheme = get_uri_scheme(getattr(conn, "uri", "") or "")
+    scheme = urlsplit(getattr(conn, "uri", "") or "").scheme
+    if len(scheme) <= 1:
+        # No scheme is a local path, and one letter is a Windows drive.
+        scheme = "file"
     return scheme in session.store_registry.registered_schemes
 
 

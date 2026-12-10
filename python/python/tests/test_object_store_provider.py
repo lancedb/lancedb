@@ -30,21 +30,21 @@ SCHEME = "lancedbtestfs"
 NUM_ROWS = 24
 
 
-def _session() -> lancedb.Session:
+def _session(scheme: str = SCHEME) -> lancedb.Session:
     registry = lancedb.ObjectStoreRegistry()
     provider = lancedb.ObjectStoreProvider.from_capsule(_test_capsule())
-    registry.register_provider(SCHEME, provider)
+    registry.register_provider(scheme, provider)
     return lancedb.Session(store_registry=registry)
 
 
-def _uri(path: pathlib.Path) -> str:
+def _uri(path: pathlib.Path, scheme: str = SCHEME) -> str:
     # file:///abs/path (or file:///C:/abs/path) with the test scheme instead.
-    return SCHEME + path.as_uri()[len("file") :]
+    return scheme + path.as_uri()[len("file") :]
 
 
-def _open_table(uri: str, name: str):
+def _open_table(uri: str, name: str, scheme: str = SCHEME):
     # Module-level so it pickles: a worker would rebuild its own session.
-    return lancedb.connect(uri, session=_session()).open_table(name)
+    return lancedb.connect(uri, session=_session(scheme)).open_table(name)
 
 
 @pytest.fixture
@@ -128,12 +128,19 @@ def test_permutation_reads_through_provider(table, db_path):
     assert ids != expected
 
 
+# "s3a" has no built-in provider in Lance or pylance, and get_uri_scheme()
+# reports it as "s3", so it checks that the scheme is matched as registered.
+@pytest.mark.parametrize("scheme", [SCHEME, "s3a"])
 @pytest.mark.parametrize("block_size", [None, 4])
-def test_streaming_dataset_reads_through_provider(table, db_path, block_size):
+def test_streaming_dataset_reads_through_provider(db_path, scheme, block_size):
     pytest.importorskip("torch")
     from lancedb.streaming import StreamingDataset
 
-    factory = functools.partial(_open_table, _uri(db_path))
+    uri = _uri(db_path, scheme)
+    table = lancedb.connect(uri, session=_session(scheme)).create_table(
+        "t", pa.table({"id": list(range(NUM_ROWS))})
+    )
+    factory = functools.partial(_open_table, uri, scheme=scheme)
     ds = StreamingDataset(
         table, block_size=block_size, shuffle=False, connection_factory=factory
     )

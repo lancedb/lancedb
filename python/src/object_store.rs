@@ -301,6 +301,25 @@ impl PyObjectStoreProvider {
 /// and accelerated index builds. On such tables, ``StreamingDataset``
 /// checkpoints fall back to timestamp generations and treat a
 /// compaction-only version advance as a data change.
+///
+/// Examples
+/// --------
+/// Register a provider from a separately compiled extension (here a
+/// hypothetical ``my_provider`` module that returns its capsule) and open a
+/// table through it:
+///
+/// ```python
+/// import lancedb
+/// import my_provider
+///
+/// registry = lancedb.ObjectStoreRegistry()
+/// provider = lancedb.ObjectStoreProvider.from_capsule(my_provider.capsule())
+/// registry.register_provider("myfs", provider)
+/// session = lancedb.Session(store_registry=registry)
+///
+/// db = lancedb.connect("myfs://bucket/db", session=session)
+/// table = db.open_table("my_table")
+/// ```
 #[pyclass(
     name = "ObjectStoreRegistry",
     module = "lancedb._lancedb",
