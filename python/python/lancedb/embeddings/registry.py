@@ -116,6 +116,7 @@ class EmbeddingFunctionRegistry:
         # Revision is a str, None for the default branch, or _ANY_REVISION.
         self._allowed_remote_code: Set[Tuple[str, object]] = set()
         self._allowed_endpoints: Set[str] = set()
+        self._input_urls_allowed = False
 
     def register(self, alias: Optional[str] = None):
         """
@@ -269,6 +270,11 @@ class EmbeddingFunctionRegistry:
             for url in probe.endpoints()
             if _normalize_url(url) not in self._allowed_endpoints
         )
+        if probe.fetches_input_urls() and not self._input_urls_allowed:
+            reasons.append(
+                "downloads URLs found in its input strings. If you trust the "
+                "table's inputs, call get_registry().allow_input_urls()"
+            )
 
         if reasons:
             func = UntrustedEmbeddingFunction(
@@ -319,6 +325,19 @@ class EmbeddingFunctionRegistry:
         """
         self._allowed_endpoints.add(_normalize_url(url))
 
+    def allow_input_urls(self) -> None:
+        """
+        Let embedding functions restored from table metadata download URLs
+        found in their input strings, such as Jina with
+        `treat_urls_as_images=True`.
+
+        Table metadata cannot turn this on by itself, since it would make this
+        process fetch URLs from queries and added rows. Embedding functions
+        created in this process with URL downloads enabled are allowed
+        automatically.
+        """
+        self._input_urls_allowed = True
+
     def _remote_code_allowed(self, model: str, revision: Optional[str]) -> bool:
         return (model, _ANY_REVISION) in self._allowed_remote_code or (
             model,
@@ -333,6 +352,8 @@ class EmbeddingFunctionRegistry:
             self._allowed_remote_code.add(model)
         for url in func.endpoints():
             self.allow_endpoint(url)
+        if func.fetches_input_urls():
+            self.allow_input_urls()
 
     def function_to_metadata(self, conf: "EmbeddingFunctionConfig"):
         """
