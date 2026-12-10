@@ -460,3 +460,9 @@ def test_create_trusts_its_own_input_urls():
     func = restore("jina", {"treat_urls_as_images": True})
     assert isinstance(func, JinaEmbeddings)
     assert func.treat_urls_as_images is True
+
+
+def test_restored_jina_with_downloads_disabled_needs_no_approval():
+    model = {"treat_urls_as_images": True, "allow_image_downloads": False}
+    func = restore("jina", model)
+    assert isinstance(func, JinaEmbeddings)
