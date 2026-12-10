@@ -14,7 +14,15 @@
 //!   providers under schemes. Passing it to `Session(store_registry=...)` makes
 //!   those schemes available to every connection that uses the session.
 //!
-//! # The capsule contract
+//! # Versioned provider interface
+//!
+//! Separately distributed providers can implement `__lance_object_store_provider__()`
+//! returning a capsule named `lance_object_store_provider_abi_v1`. The pointer
+//! follows Lance's versioned C provider interface, imported by `lance-io-ffi`.
+//! Providers can use their own compiler and dependencies. Version 1 supports
+//! reads and paginated listings; writes return a not-supported error.
+//!
+//! # The lockstep capsule contract
 //!
 //! This is the one complete statement of what a provider must meet; the
 //! Python-facing docs point here.
@@ -70,6 +78,8 @@ use std::ffi::{CStr, CString};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use lance_io::object_store::{ObjectStoreProvider, ObjectStoreRegistry};
+use lance_io_ffi::abi::{FfiProvider, PYTHON_CAPSULE_NAME, PYTHON_PROTOCOL_METHOD};
+use lance_io_ffi::host::ForeignProvider;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyCapsuleMethods};
@@ -262,6 +272,40 @@ impl PyObjectStoreProvider {
     }
 }
 
+/// Import a versioned provider, or preserve an existing lockstep wrapper.
+fn provider_from_py(provider: &Bound<'_, PyAny>) -> PyResult<Arc<dyn ObjectStoreProvider>> {
+    if let Ok(provider) = provider.extract::<PyObjectStoreProvider>() {
+        return Ok(provider.inner);
+    }
+    if !provider.hasattr(PYTHON_PROTOCOL_METHOD)? {
+        return Err(PyTypeError::new_err(format!(
+            "provider must be an ObjectStoreProvider or implement {PYTHON_PROTOCOL_METHOD}()"
+        )));
+    }
+    let capsule = provider.call_method0(PYTHON_PROTOCOL_METHOD)?;
+    let capsule = capsule.cast::<PyCapsule>().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "{PYTHON_PROTOCOL_METHOD}() must return a PyCapsule named {:?}",
+            PYTHON_CAPSULE_NAME.to_string_lossy(),
+        ))
+    })?;
+    // Validate the interface major version before interpreting the pointer.
+    let pointer = capsule
+        .pointer_checked(Some(PYTHON_CAPSULE_NAME))
+        .map_err(|e| {
+            PyValueError::new_err(format!(
+                "{PYTHON_PROTOCOL_METHOD}() must return a PyCapsule named {:?}: {e}",
+                PYTHON_CAPSULE_NAME.to_string_lossy(),
+            ))
+        })?;
+    // SAFETY: the named capsule carries an FfiProvider following the interface
+    // contract and keeps it alive during import. Import retains its own reference,
+    // so neither the capsule nor the Python provider needs to remain alive.
+    let provider = unsafe { ForeignProvider::import(pointer.as_ptr().cast::<FfiProvider>()) }
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(Arc::new(provider))
+}
+
 /// A set of object store providers keyed by URI scheme.
 ///
 /// A new registry holds Lance's built-in schemes. Pass it to
@@ -287,7 +331,7 @@ impl PyObjectStoreProvider {
 /// Examples
 /// --------
 /// Register a provider from a separately compiled extension (here a
-/// hypothetical ``my_provider`` module that returns its capsule) and open a
+/// hypothetical ``my_provider`` module implementing the versioned protocol) and open a
 /// table through it:
 ///
 /// ```python
@@ -295,7 +339,7 @@ impl PyObjectStoreProvider {
 /// import my_provider
 ///
 /// registry = lancedb.ObjectStoreRegistry()
-/// provider = lancedb.ObjectStoreProvider.from_capsule(my_provider.capsule())
+/// provider = my_provider.Provider()
 /// registry.register_provider("myfs", provider)
 /// session = lancedb.Session(store_registry=registry)
 ///
@@ -355,11 +399,18 @@ impl PyObjectStoreRegistry {
     /// scheme : str
     ///     The URI scheme, without ``"://"``, for example ``"myfs"``.
     ///     Schemes are case-insensitive.
-    /// provider : ObjectStoreProvider
-    ///     The provider that opens stores for this scheme.
-    fn register_provider(&self, scheme: &str, provider: &PyObjectStoreProvider) -> PyResult<()> {
+    /// provider : ObjectStoreProvider or object
+    ///     A lockstep provider wrapper, or an object implementing
+    ///     ``__lance_object_store_provider__()`` returning a ``PyCapsule`` named
+    ///     ``lance_object_store_provider_abi_v1``. The latter follows Lance's
+    ///     versioned C provider interface and may be built independently of
+    ///     this package. Version 1 supports reads and listings only; writes
+    ///     raise a not-supported error. Registration retains the provider even
+    ///     after the Python object and capsule are collected.
+    fn register_provider(&self, scheme: &str, provider: &Bound<'_, PyAny>) -> PyResult<()> {
         let scheme = normalize_scheme(scheme)?;
-        self.inner.insert(&scheme, provider.inner.clone());
+        let provider = provider_from_py(provider)?;
+        self.inner.insert(&scheme, provider);
         self.registered
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -416,6 +467,38 @@ pub fn _test_object_store_provider_capsule(
     let provider: Arc<dyn ObjectStoreProvider> =
         Arc::new(lance_io::object_store::providers::local::FileStoreProvider);
     PyCapsule::new_with_value(py, provider, name)
+}
+
+/// Export a file store through the versioned interface for Python regression tests.
+#[cfg(all(debug_assertions, feature = "test-object-store-provider"))]
+#[pyfunction]
+pub fn _test_versioned_object_store_provider_capsule(
+    py: Python<'_>,
+) -> PyResult<Bound<'_, PyCapsule>> {
+    use lance_io_ffi::export::{ExportProvider, ExportStore, ExportedProvider, OpenStoreRequest};
+
+    #[derive(Debug)]
+    struct FileProvider;
+
+    #[async_trait::async_trait]
+    impl ExportProvider for FileProvider {
+        async fn open_store(
+            &self,
+            _request: OpenStoreRequest,
+        ) -> object_store::Result<ExportStore> {
+            Ok(ExportStore::new(Arc::new(
+                object_store::local::LocalFileSystem::new(),
+            )))
+        }
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .map_err(|e| PyValueError::new_err(format!("cannot start provider runtime: {e}")))?;
+    let provider = ExportedProvider::new("test-file-store", FileProvider, runtime);
+    PyCapsule::new_with_value(py, provider, PYTHON_CAPSULE_NAME)
 }
 
 #[cfg(test)]

@@ -5952,6 +5952,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "lance-io-ffi"
+version = "16.0.0-beta.12"
+source = "git+https://github.com/lance-format/lance.git?tag=v16.0.0-beta.12#bcb5463d70b9c76c3b96ef4b5100f1040aefcdfe"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "chrono",
+ "futures",
+ "lance-core",
+ "lance-io",
+ "log",
+ "object_store 0.14.2",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "lance-jsonb"
 version = "16.0.0-beta.15"
 source = "git+https://github.com/lance-format/lance.git?tag=v16.0.0-beta.15#55877043f487636980f0742468bdd3b0223fea09"
@@ -6397,11 +6414,13 @@ dependencies = [
  "lance-core",
  "lance-index",
  "lance-io",
+ "lance-io-ffi",
  "lance-namespace",
  "lance-namespace-impls",
  "lancedb",
  "libc",
  "log",
+ "object_store 0.14.2",
  "pin-project",
  "pyo3",
  "pyo3-async-runtimes",
