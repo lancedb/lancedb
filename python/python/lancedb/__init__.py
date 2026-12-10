@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
+import importlib
 import os
 import warnings
 from concurrent.futures import ThreadPoolExecutor
@@ -120,6 +121,9 @@ def __getattr__(name: str):
         value = getattr(namespace, name)
         globals()[name] = value
         return value
+    if name == "namespace":
+        # Keep `lancedb.namespace` usable after a plain `import lancedb`.
+        return importlib.import_module(".namespace", __name__)
     if name == "BlobType":
         from .schema import BlobType
 

@@ -69,4 +69,4 @@ It is called before the constructor, with the non-sensitive options.
 
 #### Returns
 
-[`string`, `undefined` \| `string`][]
+[`string`, `undefined` \| `string`]&#91;&#93;

@@ -921,6 +921,7 @@ class Table:
         total_gpu_count: Optional[int] = None,
         gpu_class: Optional[str] = None,
         gpu_count: Optional[int] = None,
+        output_group: bool = False,
     ) -> AddColumnsResult: ...
     async def add_function_columns(
         self,

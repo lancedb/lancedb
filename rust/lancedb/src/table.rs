@@ -1091,6 +1091,17 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
             message: "computed columns are not supported on this table type".into(),
         })
     }
+    /// Declare SQL computed columns sharing one
+    /// [`OUTPUT_GROUP_META_KEY`](computed_columns::OUTPUT_GROUP_META_KEY).
+    async fn add_computed_output_group(
+        &self,
+        _columns: &[(String, String)],
+        _options: computed_columns::ComputedColumnOptions,
+    ) -> Result<AddColumnsResult> {
+        Err(Error::NotSupported {
+            message: "computed output groups are not supported on this table type".into(),
+        })
+    }
     /// Declare one immutable registered-Function binding.
     async fn add_function_columns(
         &self,
@@ -5576,7 +5587,19 @@ impl BaseTable for NativeTable {
         columns: &[(String, String)],
         options: computed_columns::ComputedColumnOptions,
     ) -> Result<AddColumnsResult> {
-        let result = schema_evolution::execute_declare(self, columns, options).await?;
+        let result = schema_evolution::execute_declare(self, columns, options, None).await?;
+        self.bump_freshness();
+        Ok(result)
+    }
+
+    async fn add_computed_output_group(
+        &self,
+        columns: &[(String, String)],
+        options: computed_columns::ComputedColumnOptions,
+    ) -> Result<AddColumnsResult> {
+        let group = uuid::Uuid::new_v4().to_string();
+        let result =
+            schema_evolution::execute_declare(self, columns, options, Some(&group)).await?;
         self.bump_freshness();
         Ok(result)
     }

@@ -88,7 +88,7 @@ Creates a vector representation for the given values.
 
 #### Returns
 
-`Promise`&lt;`number`[][]&gt;
+`Promise`&lt;`number`[]&#91;&#93;&gt;
 
 #### Overrides
 
