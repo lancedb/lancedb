@@ -68,6 +68,7 @@ the parameter table above when the settings are released.
 | `allow_image_downloads` | `bool` | `True` | Set to `False` to disable image URL downloads. |
 | `image_download_timeout` | `float` | `10.0` | Positive, finite connect/read inactivity timeout, in seconds. |
 | `image_download_max_bytes` | `int` | `52428800` | Positive maximum response size in bytes (50 MiB). |
+| `treat_urls_as_images` | `bool` | `False` | Set to `True` to download `http://` and `https://` string values and embed them as images. Otherwise every string is embedded as text. |
 
 Pass these options to `create(...)`. Image downloads accept only HTTP(S),
 including redirect destinations. The timeout bounds socket inactivity rather
