@@ -20,8 +20,8 @@ use crate::error::{Error, Result};
 use crate::expr::expr_to_sql_string;
 use crate::index::scalar::{FtsQuery, Operator as FullTextOperator};
 use crate::query::{
-    DEFAULT_TOP_K, MetadataRequest, QueryExecutionOptions, QueryFilter, QueryRequest, QueryResult,
-    Select, VectorQueryRequest,
+    DEFAULT_TOP_K, MetadataRequest, PaginationError, QueryExecutionOptions, QueryFilter,
+    QueryRequest, QueryResult, Select, VectorQueryRequest, validate_pagination_request,
 };
 use crate::utils::{MaxBatchLengthStream, TimeoutStream};
 use arrow::array::{AsArray, FixedSizeListBuilder, Float32Builder};
@@ -143,6 +143,11 @@ pub async fn execute_query(
     query: &AnyQuery,
     options: QueryExecutionOptions,
 ) -> Result<DatasetRecordBatchStream> {
+    if query.base().pagination.is_some() {
+        return Err(Error::InvalidInput {
+            message: "paginated queries require execute_page() or execute_with_metadata() to receive next_page_token".to_string(),
+        });
+    }
     options.validate_scan_memory_bounds()?;
     let query = query.canonicalized()?;
     // QueryTable pushdown runs the query server-side, but only on the main
@@ -417,6 +422,11 @@ async fn create_plan_canonical(
 ) -> Result<Arc<dyn ExecutionPlan>> {
     options.validate_scan_memory_bounds()?;
     validate_scan_in_order(query)?;
+    if query.base().pagination.is_some() {
+        return Err(Error::pagination_unsupported(
+            "create_plan, explain_plan, and analyze_plan do not support cursor pagination; use execute_page() or execute_with_metadata()",
+        ));
+    }
     if let AnyQuery::Query(request) = query
         && request.has_take()
     {
@@ -650,7 +660,9 @@ async fn configure_scanner(
 
     // For a batch query, `nearest` already applies k to each query vector.
     // Adding Scanner's global limit would truncate the combined result to k rows.
-    if !is_batch_query {
+    // For a paginated query, `Scanner::paginate` controls page size / max_results
+    // and rejects scanner.limit/offset (so skip implicit search defaults).
+    if !is_batch_query && base.pagination.is_none() {
         let offset = base
             .offset
             .map(|offset| i64::try_from(offset).unwrap_or(i64::MAX));
@@ -785,14 +797,66 @@ async fn configure_scanner(
     Ok(eligibility)
 }
 
-pub(crate) async fn execute_with_metadata(
+async fn resolve_paginated_dataset(
     table: &NativeTable,
-    query: &QueryRequest,
+    page_token: Option<&str>,
+) -> Result<Arc<lance::Dataset>> {
+    let mut dataset = table.dataset.get().await?;
+    if let Some(token) = page_token.filter(|token| !token.is_empty()) {
+        let decoded = lance::dataset::scanner::decode_page_token(token)
+            .map_err(|err| Error::pagination(err.into()))?;
+        if let Some(tok) = decoded {
+            let token_version = tok.snapshot_version;
+            if table.dataset.time_travel_version().is_none()
+                && dataset.manifest().version != token_version
+            {
+                let target_ref = lance::dataset::refs::Ref::Version(
+                    table.dataset.current_branch(),
+                    Some(token_version),
+                );
+                dataset =
+                    Arc::new(dataset.checkout_version(target_ref).await.map_err(
+                        |err| match err {
+                            lance_core::Error::DatasetNotFound { .. } => {
+                                Error::pagination(PaginationError::SnapshotExpired {
+                                    version: token_version,
+                                    message: err.to_string(),
+                                })
+                            }
+                            other => other.into(),
+                        },
+                    )?);
+            }
+            let snapshot_version = dataset.manifest().version;
+            let snapshot_id = dataset.snapshot_identity().ok_or_else(|| {
+                Error::pagination_unsupported(
+                    "cursor pagination requires a manifest with a stable snapshot identity",
+                )
+            })?;
+            if tok.snapshot_version != snapshot_version || tok.snapshot_id != snapshot_id.as_str() {
+                return Err(Error::pagination(PaginationError::SnapshotMismatch {
+                    message: format!(
+                        "token snapshot (version={}, id={}) does not match opened dataset (version={}, id={})",
+                        tok.snapshot_version,
+                        tok.snapshot_id,
+                        snapshot_version,
+                        snapshot_id.as_str()
+                    ),
+                }));
+            }
+        }
+    }
+    Ok(dataset)
+}
+
+pub(crate) async fn paginated_output_schema(
+    table: &NativeTable,
+    query: &AnyQuery,
     options: QueryExecutionOptions,
-    fields: MetadataRequest,
-) -> Result<QueryResult> {
+) -> Result<arrow_schema::SchemaRef> {
     options.validate_scan_memory_bounds()?;
-    let query = AnyQuery::Query(query.clone()).into_canonicalized()?;
+    let pagination = validate_pagination_request(query)?;
+    let query = query.clone().into_canonicalized()?;
     validate_scan_in_order(&query)?;
     let request = query.base();
     request.check_filter()?;
@@ -802,28 +866,48 @@ pub(crate) async fn execute_with_metadata(
         || request.prepared_subquery.is_some()
         || subquery_filter::predicate(request.filter.as_ref()).is_some()
     {
-        return Err(Error::metadata_unsupported(
-            "total_hits requires a row-level scan or lexical predicate",
+        return Err(Error::pagination_unsupported(
+            "cursor pagination requires a row-level scan, ordered query, or lexical query without take, rerank, or subqueries",
         ));
     }
-    let dataset = table.dataset.get().await?;
+    if !options.has_scan_memory_bounds() && allows_namespace_query(table, &query) {
+        return Err(Error::pagination_unsupported(
+            "namespace query pushdown does not support cursor pagination",
+        ));
+    }
+
+    let dataset = resolve_paginated_dataset(
+        table,
+        pagination.as_ref().and_then(|p| p.page_token.as_deref()),
+    )
+    .await?;
+    let has_spec = dataset.mem_wal_index_details().await?.is_some();
     let uses_rte = match request.use_rte {
+        Some(true) if !has_spec => {
+            return Err(Error::InvalidInput {
+                message: "use_rte(true) was set but the table has no RTE write spec; \
+                    install one with enable_rte or leave use_rte unset"
+                    .to_string(),
+            });
+        }
         Some(enabled) => enabled,
-        None => dataset.mem_wal_index_details().await?.is_some(),
+        None => has_spec,
     };
     if uses_rte {
         options.reject_scan_memory_bounds_for(
             "MemWAL LSM / RTE scans; set use_rte(false) to scan the base table with local scanner memory bounds",
         )?;
-        return Err(Error::metadata_unsupported(
-            "total_hits is unavailable for RTE scans",
+    }
+    if has_spec {
+        return Err(Error::pagination_unsupported(
+            "cursor pagination is unavailable for tables with an RTE write spec",
         ));
     }
-    if !options.has_scan_memory_bounds() && allows_namespace_query(table, &query) {
-        return Err(Error::metadata_unsupported(
-            "namespace query pushdown does not provide total_hits",
-        ));
+
+    if let Some(fts) = &request.full_text_search {
+        tokenizer_models::prepare(&dataset, &fts.query).await?;
     }
+
     let mut scanner = dataset.scan();
     let with_row_address = query.requests_row_address();
     if configure_scanner(
@@ -838,25 +922,193 @@ pub(crate) async fn execute_with_metadata(
     .await?
     .is_some()
     {
-        return Err(Error::metadata_unsupported(
-            "total_hits is unavailable for cross-table subqueries",
+        return Err(Error::pagination_unsupported(
+            "cursor pagination is unavailable for cross-table subqueries",
         ));
     }
-    let result = scanner
-        .try_into_stream_with_metadata(fields)
-        .await
-        .map_err(|error| match error {
-            lance::dataset::scanner::MetadataExecutionError::UnsupportedMetadata(message) => {
-                Error::metadata_unsupported(message)
+
+    let plan = create_scanner_plan(
+        &mut scanner,
+        dataset.schema(),
+        ScannerPlanOptions::from_vector_query(None),
+    )
+    .await?;
+    Ok(plan.schema())
+}
+
+pub(crate) async fn execute_with_metadata(
+    table: &NativeTable,
+    query: &QueryRequest,
+    options: QueryExecutionOptions,
+    fields: MetadataRequest,
+) -> Result<QueryResult> {
+    options.validate_scan_memory_bounds()?;
+    let raw_query = AnyQuery::Query(query.clone());
+    // Validate cursor pagination BEFORE canonicalization so `ordered_results(false)`
+    // is never silently coerced to `true` for non-ranked scans.
+    let pagination = validate_pagination_request(&raw_query)?;
+    let is_paginated = pagination.is_some();
+
+    let query = raw_query.into_canonicalized()?;
+    validate_scan_in_order(&query)?;
+    let request = query.base();
+    request.check_filter()?;
+    if request.has_take()
+        || request.reranker.is_some()
+        || request.norm.is_some()
+        || request.prepared_subquery.is_some()
+        || subquery_filter::predicate(request.filter.as_ref()).is_some()
+    {
+        if is_paginated {
+            return Err(Error::pagination_unsupported(
+                "cursor pagination requires a row-level scan, ordered query, or lexical query without take, rerank, or subqueries",
+            ));
+        }
+        return Err(Error::metadata_unsupported(
+            "total_hits requires a row-level scan or lexical predicate",
+        ));
+    }
+    if !options.has_scan_memory_bounds() && allows_namespace_query(table, &query) {
+        if is_paginated {
+            return Err(Error::pagination_unsupported(
+                "namespace query pushdown does not support cursor pagination",
+            ));
+        }
+        return Err(Error::metadata_unsupported(
+            "namespace query pushdown does not provide total_hits",
+        ));
+    }
+
+    if is_paginated
+        && let Some(timeout) = options.timeout
+        && timeout.is_zero()
+    {
+        return Err(Error::Timeout {
+            message: format!("Query timeout after {} ms", timeout.as_millis()),
+        });
+    }
+    let deadline = is_paginated
+        .then(|| {
+            options
+                .timeout
+                .map(|timeout| tokio::time::Instant::now() + timeout)
+        })
+        .flatten();
+
+    let execute_fut = async {
+        let dataset = resolve_paginated_dataset(
+            table,
+            pagination.as_ref().and_then(|p| p.page_token.as_deref()),
+        )
+        .await?;
+
+        let has_spec = dataset.mem_wal_index_details().await?.is_some();
+        let uses_rte = match request.use_rte {
+            Some(true) if !has_spec => {
+                return Err(Error::InvalidInput {
+                    message: "use_rte(true) was set but the table has no RTE write spec; \
+                        install one with enable_rte or leave use_rte unset"
+                        .to_string(),
+                });
             }
-            lance::dataset::scanner::MetadataExecutionError::Execution(source) => {
-                enrich_lance_field_not_found(source, dataset.schema())
+            Some(enabled) => enabled,
+            None => has_spec,
+        };
+        if uses_rte {
+            options.reject_scan_memory_bounds_for(
+                "MemWAL LSM / RTE scans; set use_rte(false) to scan the base table with local scanner memory bounds",
+            )?;
+        }
+        if is_paginated && has_spec {
+            return Err(Error::pagination_unsupported(
+                "cursor pagination is unavailable for tables with an RTE write spec",
+            ));
+        }
+        if uses_rte {
+            return Err(Error::metadata_unsupported(
+                "total_hits is unavailable for RTE scans",
+            ));
+        }
+
+        if let Some(fts) = &request.full_text_search {
+            tokenizer_models::prepare(&dataset, &fts.query).await?;
+        }
+
+        let mut scanner = dataset.scan();
+        let with_row_address = query.requests_row_address();
+        if configure_scanner(
+            table,
+            &dataset,
+            &query,
+            &mut scanner,
+            &options,
+            false,
+            with_row_address,
+        )
+        .await?
+        .is_some()
+        {
+            if is_paginated {
+                return Err(Error::pagination_unsupported(
+                    "cursor pagination is unavailable for cross-table subqueries",
+                ));
             }
-            other => Error::External {
-                source: Box::new(other),
-            },
-        })?;
-    Ok(QueryResult::from_embedded(result, options))
+            return Err(Error::metadata_unsupported(
+                "total_hits is unavailable for cross-table subqueries",
+            ));
+        }
+
+        if let Some(page) = pagination {
+            let mut page_req = lance::dataset::scanner::PageRequest::new(page.page_size);
+            if let Some(token) = page.page_token {
+                page_req = page_req.with_page_token(token);
+            }
+            if let Some(max_results) = page.max_results {
+                page_req = page_req.with_max_results(max_results);
+            }
+            let branch = table.dataset.current_branch();
+            let fp_context = serde_json::to_vec(&(branch.as_deref(), request.use_rte))
+                .expect("tuple serialization cannot fail");
+            page_req = page_req.with_query_fingerprint_context(fp_context);
+            scanner.paginate(page_req);
+        }
+
+        scanner
+            .try_into_stream_with_metadata(fields)
+            .await
+            .map_err(|error| match error {
+                lance::dataset::scanner::MetadataExecutionError::UnsupportedMetadata(message) => {
+                    Error::metadata_unsupported(message)
+                }
+                lance::dataset::scanner::MetadataExecutionError::Pagination(error) => {
+                    Error::pagination(error.into())
+                }
+                lance::dataset::scanner::MetadataExecutionError::Execution(source) => {
+                    enrich_lance_field_not_found(source, dataset.schema())
+                }
+                other => Error::External {
+                    source: Box::new(other),
+                },
+            })
+    };
+
+    let result = match (is_paginated, deadline) {
+        (true, Some(deadline_instant)) => tokio::time::timeout_at(deadline_instant, execute_fut)
+            .await
+            .map_err(|_| Error::Timeout {
+                message: format!(
+                    "Query timeout after {} ms",
+                    options
+                        .timeout
+                        .expect("deadline implies timeout")
+                        .as_millis()
+                ),
+            })??,
+        _ => execute_fut.await?,
+    };
+    Ok(QueryResult::from_embedded_with_deadline(
+        result, options, deadline,
+    ))
 }
 
 async fn create_scanner_plan(

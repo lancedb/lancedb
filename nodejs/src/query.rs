@@ -162,6 +162,21 @@ impl Query {
     }
 
     #[napi]
+    pub fn paginate(&mut self, page_size: u32) {
+        self.inner = self.inner.clone().paginate(page_size as usize);
+    }
+
+    #[napi]
+    pub fn page_token(&mut self, token: String) {
+        self.inner = self.inner.clone().page_token(token);
+    }
+
+    #[napi]
+    pub fn max_results(&mut self, max_results: u32) {
+        self.inner = self.inner.clone().max_results(max_results as usize);
+    }
+
+    #[napi]
     pub fn nearest_to(&mut self, vector: Float32Array) -> Result<VectorQuery> {
         let inner = self
             .inner
@@ -223,15 +238,34 @@ impl Query {
         &self,
         track: bool,
         cap: Option<BigInt>,
+        timeout_ms: Option<u32>,
     ) -> napi::Result<NativeQueryResult> {
         let request = metadata_request(track, cap)?;
-        let options = QueryExecutionOptions::default().with_optional_max_batch_length(None);
+        let mut options = QueryExecutionOptions::default().with_optional_max_batch_length(None);
+        if let Some(timeout_ms) = timeout_ms {
+            options.timeout = Some(std::time::Duration::from_millis(timeout_ms as u64));
+        }
         let result = self
             .inner
             .execute_with_metadata(options, request)
             .await
             .default_error()?;
         Ok(NativeQueryResult::new(result))
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn execute_page_with_metadata(
+        &self,
+        track: bool,
+        cap: Option<BigInt>,
+        timeout_ms: Option<u32>,
+    ) -> napi::Result<NativeQueryResult> {
+        if !self.inner.current_request().has_pagination() {
+            return Err(convert_error(&lancedb::Error::InvalidInput {
+                message: "toPage() requires paginate(pageSize) to be configured".to_string(),
+            }));
+        }
+        self.execute_with_metadata(track, cap, timeout_ms).await
     }
 
     #[napi(catch_unwind)]
@@ -426,6 +460,21 @@ impl VectorQuery {
     }
 
     #[napi]
+    pub fn paginate(&mut self, page_size: u32) {
+        self.inner = self.inner.clone().paginate(page_size as usize);
+    }
+
+    #[napi]
+    pub fn page_token(&mut self, token: String) {
+        self.inner = self.inner.clone().page_token(token);
+    }
+
+    #[napi]
+    pub fn max_results(&mut self, max_results: u32) {
+        self.inner = self.inner.clone().max_results(max_results as usize);
+    }
+
+    #[napi]
     pub fn fast_search(&mut self, enabled: Option<bool>) {
         self.inner
             .mut_query()
@@ -482,15 +531,34 @@ impl VectorQuery {
         &self,
         track: bool,
         cap: Option<BigInt>,
+        timeout_ms: Option<u32>,
     ) -> napi::Result<NativeQueryResult> {
         let request = metadata_request(track, cap)?;
-        let options = QueryExecutionOptions::default().with_optional_max_batch_length(None);
+        let mut options = QueryExecutionOptions::default().with_optional_max_batch_length(None);
+        if let Some(timeout_ms) = timeout_ms {
+            options.timeout = Some(std::time::Duration::from_millis(timeout_ms as u64));
+        }
         let result = self
             .inner
             .execute_with_metadata(options, request)
             .await
             .default_error()?;
         Ok(NativeQueryResult::new(result))
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn execute_page_with_metadata(
+        &self,
+        track: bool,
+        cap: Option<BigInt>,
+        timeout_ms: Option<u32>,
+    ) -> napi::Result<NativeQueryResult> {
+        if !self.inner.current_request().base.has_pagination() {
+            return Err(convert_error(&lancedb::Error::InvalidInput {
+                message: "toPage() requires paginate(pageSize) to be configured".to_string(),
+            }));
+        }
+        self.execute_with_metadata(track, cap, timeout_ms).await
     }
 
     #[napi(catch_unwind)]
@@ -577,11 +645,16 @@ impl TakeQuery {
         &self,
         track: bool,
         cap: Option<BigInt>,
+        timeout_ms: Option<u32>,
     ) -> napi::Result<NativeQueryResult> {
         let request = metadata_request(track, cap)?;
+        let mut options = QueryExecutionOptions::default();
+        if let Some(timeout_ms) = timeout_ms {
+            options.timeout = Some(std::time::Duration::from_millis(timeout_ms as u64));
+        }
         let result = self
             .inner
-            .execute_with_metadata(Default::default(), request)
+            .execute_with_metadata(options, request)
             .await
             .default_error()?;
         Ok(NativeQueryResult::new(result))

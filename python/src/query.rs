@@ -492,6 +492,9 @@ pub struct PyQueryRequest {
     pub order_by: Option<Vec<PyColumnOrdering>>,
     pub scan_in_order: Option<bool>,
     pub ordered_results: bool,
+    pub page_size: Option<usize>,
+    pub page_token: Option<String>,
+    pub max_results: Option<usize>,
     pub io_buffer_size: Option<u64>,
     pub batch_readahead: Option<usize>,
     pub fragment_readahead: Option<usize>,
@@ -511,99 +514,111 @@ impl PyQueryRequest {
 impl From<AnyQuery> for PyQueryRequest {
     fn from(query: AnyQuery) -> Self {
         match query {
-            AnyQuery::Query(query_request) => Self {
-                fast_search: query_request.fast_search_override(),
-                limit: query_request.limit,
-                offset: query_request.offset,
-                take_offsets: query_request.take_offsets,
-                take_row_ids: query_request.take_row_ids,
-                preserve_order: query_request.preserve_order.then_some(true),
-                filter: query_request.filter.map(PyQueryFilter),
-                full_text_search: query_request
-                    .full_text_search
-                    .as_ref()
-                    .map(|fts| PyLanceDB(fts.query.clone())),
-                wand_factor: query_request
-                    .full_text_search
-                    .as_ref()
-                    .and_then(|fts| fts.wand_factor),
-                select_source_columns: PySelect::source_columns(&query_request.select),
-                select: PySelect(query_request.select),
-                with_row_id: Some(query_request.with_row_id),
-                use_rte: query_request.use_rte,
-                column: None,
-                query_vector: None,
-                nprobes: None,
-                minimum_nprobes: None,
-                maximum_nprobes: None,
-                search_effort: None,
-                lower_bound: None,
-                upper_bound: None,
-                ef: None,
-                approx_mode: None,
-                refine_factor: None,
-                distance_type: None,
-                bypass_vector_index: None,
-                postfilter: (!query_request.prefilter).then_some(true),
-                norm: None,
-                order_by: query_request
-                    .order_by
-                    .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
-                scan_in_order: query_request.scan_in_order,
-                ordered_results: query_request.ordered_results,
-                io_buffer_size: None,
-                batch_readahead: None,
-                fragment_readahead: None,
-                batch_size_bytes: None,
-            },
-            AnyQuery::VectorQuery(vector_query) => Self {
-                fast_search: vector_query.base.fast_search_override(),
-                limit: vector_query.base.limit,
-                offset: vector_query.base.offset,
-                take_offsets: vector_query.base.take_offsets,
-                take_row_ids: vector_query.base.take_row_ids,
-                preserve_order: vector_query.base.preserve_order.then_some(true),
-                filter: vector_query.base.filter.map(PyQueryFilter),
-                full_text_search: vector_query
-                    .base
-                    .full_text_search
-                    .as_ref()
-                    .map(|fts| PyLanceDB(fts.query.clone())),
-                wand_factor: vector_query
-                    .base
-                    .full_text_search
-                    .as_ref()
-                    .and_then(|fts| fts.wand_factor),
-                select_source_columns: PySelect::source_columns(&vector_query.base.select),
-                select: PySelect(vector_query.base.select),
-                with_row_id: Some(vector_query.base.with_row_id),
-                use_rte: vector_query.base.use_rte,
-                column: vector_query.column,
-                query_vector: Some(PyQueryVectors(vector_query.query_vector)),
-                nprobes: vector_query.nprobes,
-                minimum_nprobes: vector_query.minimum_nprobes,
-                maximum_nprobes: vector_query.maximum_nprobes,
-                search_effort: vector_query.search_effort,
-                lower_bound: vector_query.lower_bound,
-                upper_bound: vector_query.upper_bound,
-                ef: vector_query.ef,
-                approx_mode: vector_query.approx_mode.map(|m| m.to_string()),
-                refine_factor: vector_query.refine_factor,
-                distance_type: vector_query.distance_type.map(|d| d.to_string()),
-                bypass_vector_index: Some(!vector_query.use_index),
-                postfilter: Some(!vector_query.base.prefilter),
-                norm: vector_query.base.norm.map(|n| n.to_string()),
-                order_by: vector_query
-                    .base
-                    .order_by
-                    .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
-                scan_in_order: vector_query.base.scan_in_order,
-                ordered_results: vector_query.base.ordered_results,
-                io_buffer_size: None,
-                batch_readahead: None,
-                fragment_readahead: None,
-                batch_size_bytes: None,
-            },
+            AnyQuery::Query(query_request) => {
+                let (page_size, page_token, max_results) = query_request.pagination_params();
+                Self {
+                    fast_search: query_request.fast_search_override(),
+                    limit: query_request.limit,
+                    offset: query_request.offset,
+                    take_offsets: query_request.take_offsets,
+                    take_row_ids: query_request.take_row_ids,
+                    preserve_order: query_request.preserve_order.then_some(true),
+                    filter: query_request.filter.map(PyQueryFilter),
+                    full_text_search: query_request
+                        .full_text_search
+                        .as_ref()
+                        .map(|fts| PyLanceDB(fts.query.clone())),
+                    wand_factor: query_request
+                        .full_text_search
+                        .as_ref()
+                        .and_then(|fts| fts.wand_factor),
+                    select_source_columns: PySelect::source_columns(&query_request.select),
+                    select: PySelect(query_request.select),
+                    with_row_id: Some(query_request.with_row_id),
+                    use_rte: query_request.use_rte,
+                    column: None,
+                    query_vector: None,
+                    nprobes: None,
+                    minimum_nprobes: None,
+                    maximum_nprobes: None,
+                    search_effort: None,
+                    lower_bound: None,
+                    upper_bound: None,
+                    ef: None,
+                    approx_mode: None,
+                    refine_factor: None,
+                    distance_type: None,
+                    bypass_vector_index: None,
+                    postfilter: (!query_request.prefilter).then_some(true),
+                    norm: None,
+                    order_by: query_request
+                        .order_by
+                        .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
+                    scan_in_order: query_request.scan_in_order,
+                    ordered_results: query_request.ordered_results,
+                    page_size,
+                    page_token,
+                    max_results,
+                    io_buffer_size: None,
+                    batch_readahead: None,
+                    fragment_readahead: None,
+                    batch_size_bytes: None,
+                }
+            }
+            AnyQuery::VectorQuery(vector_query) => {
+                let (page_size, page_token, max_results) = vector_query.base.pagination_params();
+                Self {
+                    fast_search: vector_query.base.fast_search_override(),
+                    limit: vector_query.base.limit,
+                    offset: vector_query.base.offset,
+                    take_offsets: vector_query.base.take_offsets,
+                    take_row_ids: vector_query.base.take_row_ids,
+                    preserve_order: vector_query.base.preserve_order.then_some(true),
+                    filter: vector_query.base.filter.map(PyQueryFilter),
+                    full_text_search: vector_query
+                        .base
+                        .full_text_search
+                        .as_ref()
+                        .map(|fts| PyLanceDB(fts.query.clone())),
+                    wand_factor: vector_query
+                        .base
+                        .full_text_search
+                        .as_ref()
+                        .and_then(|fts| fts.wand_factor),
+                    select_source_columns: PySelect::source_columns(&vector_query.base.select),
+                    select: PySelect(vector_query.base.select),
+                    with_row_id: Some(vector_query.base.with_row_id),
+                    use_rte: vector_query.base.use_rte,
+                    column: vector_query.column,
+                    query_vector: Some(PyQueryVectors(vector_query.query_vector)),
+                    nprobes: vector_query.nprobes,
+                    minimum_nprobes: vector_query.minimum_nprobes,
+                    maximum_nprobes: vector_query.maximum_nprobes,
+                    search_effort: vector_query.search_effort,
+                    lower_bound: vector_query.lower_bound,
+                    upper_bound: vector_query.upper_bound,
+                    ef: vector_query.ef,
+                    approx_mode: vector_query.approx_mode.map(|m| m.to_string()),
+                    refine_factor: vector_query.refine_factor,
+                    distance_type: vector_query.distance_type.map(|d| d.to_string()),
+                    bypass_vector_index: Some(!vector_query.use_index),
+                    postfilter: Some(!vector_query.base.prefilter),
+                    norm: vector_query.base.norm.map(|n| n.to_string()),
+                    order_by: vector_query
+                        .base
+                        .order_by
+                        .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
+                    scan_in_order: vector_query.base.scan_in_order,
+                    ordered_results: vector_query.base.ordered_results,
+                    page_size,
+                    page_token,
+                    max_results,
+                    io_buffer_size: None,
+                    batch_readahead: None,
+                    fragment_readahead: None,
+                    batch_size_bytes: None,
+                }
+            }
         }
     }
 }
@@ -814,6 +829,25 @@ impl Query {
         self.inner = self.inner.clone().offset(offset as usize);
     }
 
+    pub fn paginate(&mut self, page_size: usize) {
+        self.inner = self.inner.clone().paginate(page_size);
+    }
+
+    pub fn page_token(&mut self, token: Option<String>) {
+        match token {
+            Some(token) => self.inner = self.inner.clone().page_token(token),
+            None => self.inner.mut_query().clear_page_token(),
+        }
+    }
+
+    pub fn max_results(&mut self, max_results: usize) {
+        self.inner = self.inner.clone().max_results(max_results);
+    }
+
+    pub fn ordered_results(&mut self, ordered: bool) {
+        self.inner = self.inner.clone().ordered_results(ordered);
+    }
+
     #[pyo3(signature = (enabled=None))]
     pub fn fast_search(&mut self, enabled: Option<bool>) {
         self.inner
@@ -827,6 +861,10 @@ impl Query {
 
     pub fn with_row_id(&mut self) {
         self.inner = self.inner.clone().with_row_id();
+    }
+
+    pub fn _set_with_row_id(&mut self, enabled: bool) {
+        self.inner.mut_query().with_row_id = enabled;
     }
 
     pub fn _with_row_address(&mut self, enabled: bool) {
@@ -1113,6 +1151,10 @@ impl TakeQuery {
         self.inner = self.inner.clone().with_row_id();
     }
 
+    pub fn _set_with_row_id(&mut self, enabled: bool) {
+        self.inner.mut_query().with_row_id = enabled;
+    }
+
     pub fn preserve_order(&mut self) {
         self.inner = self.inner.clone().preserve_order();
     }
@@ -1297,6 +1339,21 @@ impl FTSQuery {
         self.inner = self.inner.clone().offset(offset as usize);
     }
 
+    pub fn paginate(&mut self, page_size: usize) {
+        self.inner = self.inner.clone().paginate(page_size);
+    }
+
+    pub fn page_token(&mut self, token: Option<String>) {
+        match token {
+            Some(token) => self.inner = self.inner.clone().page_token(token),
+            None => self.inner.mut_query().clear_page_token(),
+        }
+    }
+
+    pub fn max_results(&mut self, max_results: usize) {
+        self.inner = self.inner.clone().max_results(max_results);
+    }
+
     pub fn order_by(&mut self, ordering: Option<Vec<PyColumnOrdering>>) -> PyResult<()> {
         let ordering =
             ordering.map(|ordering| ordering.into_iter().map(ColumnOrdering::from).collect());
@@ -1317,6 +1374,10 @@ impl FTSQuery {
 
     pub fn with_row_id(&mut self) {
         self.inner = self.inner.clone().with_row_id();
+    }
+
+    pub fn _set_with_row_id(&mut self, enabled: bool) {
+        self.inner.mut_query().with_row_id = enabled;
     }
 
     pub fn postfilter(&mut self) {
@@ -1581,6 +1642,21 @@ impl VectorQuery {
         self.inner = self.inner.clone().offset(offset as usize);
     }
 
+    pub fn paginate(&mut self, page_size: usize) {
+        self.inner = self.inner.clone().paginate(page_size);
+    }
+
+    pub fn page_token(&mut self, token: Option<String>) {
+        match token {
+            Some(token) => self.inner = self.inner.clone().page_token(token),
+            None => self.inner.mut_query().clear_page_token(),
+        }
+    }
+
+    pub fn max_results(&mut self, max_results: usize) {
+        self.inner = self.inner.clone().max_results(max_results);
+    }
+
     pub fn order_by(&mut self, ordering: Option<Vec<PyColumnOrdering>>) -> PyResult<()> {
         let ordering =
             ordering.map(|ordering| ordering.into_iter().map(ColumnOrdering::from).collect());
@@ -1601,6 +1677,10 @@ impl VectorQuery {
 
     pub fn with_row_id(&mut self) {
         self.inner = self.inner.clone().with_row_id();
+    }
+
+    pub fn _set_with_row_id(&mut self, enabled: bool) {
+        self.inner.mut_query().with_row_id = enabled;
     }
 
     pub fn column(&mut self, column: String) {
@@ -1867,6 +1947,21 @@ impl HybridQuery {
         self.inner_fts.offset(offset);
     }
 
+    pub fn paginate(&mut self, page_size: usize) {
+        self.inner_vec.paginate(page_size);
+        self.inner_fts.paginate(page_size);
+    }
+
+    pub fn page_token(&mut self, token: Option<String>) {
+        self.inner_vec.page_token(token.clone());
+        self.inner_fts.page_token(token);
+    }
+
+    pub fn max_results(&mut self, max_results: usize) {
+        self.inner_vec.max_results(max_results);
+        self.inner_fts.max_results(max_results);
+    }
+
     pub fn order_by(&mut self, ordering: Option<Vec<PyColumnOrdering>>) -> PyResult<()> {
         self.inner_vec.order_by(ordering.clone())?;
         self.inner_fts.order_by(ordering)?;
@@ -1882,6 +1977,11 @@ impl HybridQuery {
     pub fn with_row_id(&mut self) {
         self.inner_fts.with_row_id();
         self.inner_vec.with_row_id();
+    }
+
+    pub fn _set_with_row_id(&mut self, enabled: bool) {
+        self.inner_fts._set_with_row_id(enabled);
+        self.inner_vec._set_with_row_id(enabled);
     }
 
     pub fn postfilter(&mut self) {
