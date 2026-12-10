@@ -562,10 +562,10 @@ def _validation_is_side_effect_free(schema, inspector: type) -> bool:
             return False
     if kind == "dataclass" and schema.get("post_init"):
         return False
-    functions = [schema.get("default_factory")]
+    functions = [schema.get("default_factory"), schema.get("missing")]
     if kind == "enum":
-        # Newer pydantic versions leave the hook out of the schema but still
-        # call it for unknown values.
+        # Newer pydantic versions leave `missing` out of the schema but still
+        # call the class's hook for unknown values.
         functions.append(getattr(schema["cls"], "_missing_", None))
     if isinstance(schema.get("function"), dict):
         functions.append(schema["function"].get("function"))
