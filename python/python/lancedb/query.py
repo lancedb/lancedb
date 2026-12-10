@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import inspect
 import json
 import math
@@ -1843,6 +1844,84 @@ def _validate_wand_factor(wand_factor: Optional[float]) -> Optional[float]:
                 "non-default factors are currently unsupported "
             )
     return wand_factor
+
+
+def _apply_fts_columns(query: FullTextQuery, columns: List[str]) -> FullTextQuery:
+    """Bind caller-supplied ``columns`` onto a structured ``FullTextQuery``.
+
+    Returns a new query without mutating ``query``. Raises ``ValueError`` if
+    ``columns`` conflicts with columns already set on the query or if multiple
+    columns are supplied for a ``PhraseQuery``.
+    """
+    if not columns:
+        return query
+
+    if isinstance(query, MatchQuery):
+        if query.column is not None:
+            if columns != [query.column]:
+                raise ValueError(
+                    f"Conflicting columns {columns!r} for MatchQuery with "
+                    f"explicit column {query.column!r}."
+                )
+            return query
+        if len(columns) == 1:
+            return dataclasses.replace(query, column=columns[0])
+        if (
+            query.fuzziness == 0
+            and query.max_expansions == 50
+            and query.prefix_length == 0
+            and query.document_granularity is None
+        ):
+            return MultiMatchQuery(
+                query=query.query,
+                columns=list(columns),
+                boosts=[query.boost] * len(columns),
+                operator=query.operator,
+            )
+        return BooleanQuery(
+            queries=[
+                (Occur.SHOULD, dataclasses.replace(query, column=col))
+                for col in columns
+            ]
+        )
+
+    if isinstance(query, PhraseQuery):
+        if len(columns) > 1:
+            raise ValueError("Phrase queries cannot be used with multiple columns.")
+        if query.column is not None:
+            if query.column != columns[0]:
+                raise ValueError(
+                    f"Conflicting columns {columns!r} for PhraseQuery with "
+                    f"explicit column {query.column!r}."
+                )
+            return query
+        return dataclasses.replace(query, column=columns[0])
+
+    if isinstance(query, BoostQuery):
+        return dataclasses.replace(
+            query,
+            positive=_apply_fts_columns(query.positive, columns),
+            negative=_apply_fts_columns(query.negative, columns),
+        )
+
+    if isinstance(query, BooleanQuery):
+        return dataclasses.replace(
+            query,
+            queries=[
+                (occur, _apply_fts_columns(sub_query, columns))
+                for occur, sub_query in query.queries
+            ],
+        )
+
+    if isinstance(query, (MultiMatchQuery, CombinedFieldsQuery)):
+        if list(columns) != list(query.columns):
+            raise ValueError(
+                f"Conflicting columns {columns!r} for {type(query).__name__} with "
+                f"explicit columns {query.columns!r}."
+            )
+        return query
+
+    raise TypeError(f"Unsupported full-text query type: {type(query).__name__}")
 
 
 def _fts_query_text(query: Union[str, FullTextQuery]) -> str:
@@ -7521,8 +7600,11 @@ class AsyncQuery(AsyncStandardQuery):
                 )
             )
         # FullTextQuery object
+        bound_query = _apply_fts_columns(query, columns)
         return self._inherit_query_options(
-            AsyncFTSQuery(self._inner.nearest_to_text({"query": query}), self._table)
+            AsyncFTSQuery(
+                self._inner.nearest_to_text({"query": bound_query}), self._table
+            )
         )
 
 
@@ -8125,8 +8207,11 @@ class AsyncVectorQuery(
                 )
             )
         # FullTextQuery object
+        bound_query = _apply_fts_columns(query, columns)
         return self._inherit_query_options(
-            AsyncHybridQuery(self._inner.nearest_to_text({"query": query}), self._table)
+            AsyncHybridQuery(
+                self._inner.nearest_to_text({"query": bound_query}), self._table
+            )
         )
 
     def _rrf_multivector_input(self) -> Optional[tuple[Optional[str], int]]:

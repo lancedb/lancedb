@@ -2142,3 +2142,145 @@ def test_fts_count_fast_search(tmp_path):
     table.add(pa.table({"text": ["gripper closed"] * 5}))
     assert table.search("gripper", query_type="fts").count_rows() == 20
     assert table.search("gripper", query_type="fts").fast_search().count_rows() == 15
+
+
+def test_structured_fts_query_respects_columns_single_index(tmp_path):
+    db = ldb.connect(tmp_path)
+    table = db.create_table(
+        "single_idx",
+        [{"id": 1, "title": "apple pie", "body": "banana split"}],
+    )
+    table.create_index("title", config=FTS(with_position=True))
+
+    mq = MatchQuery("apple")
+    assert table.search(mq, fts_columns="body").to_list() == []
+    assert mq.column is None
+    assert [r["id"] for r in table.search(mq, fts_columns="title").to_list()] == [1]
+
+    pq = PhraseQuery("apple pie")
+    assert table.search(pq, fts_columns="body").to_list() == []
+    assert pq.column is None
+    assert [r["id"] for r in table.search(pq, fts_columns="title").to_list()] == [1]
+
+
+@pytest.mark.asyncio
+async def test_structured_fts_query_respects_columns_async_and_hybrid(tmp_path):
+    db = await ldb.connect_async(tmp_path)
+    table = await db.create_table(
+        "multi_idx",
+        [
+            {
+                "id": 1,
+                "vector": [0.0, 0.0],
+                "title": "apple pie",
+                "body": "banana split",
+            },
+            {
+                "id": 2,
+                "vector": [0.0, 0.0],
+                "title": "banana split",
+                "body": "apple pie",
+            },
+        ],
+    )
+    await table.create_index("title", config=FTS(with_position=True))
+    await table.create_index("body", config=FTS(with_position=True))
+
+    # MatchQuery binds single column without mutating caller object
+    mq = MatchQuery("apple")
+    title_hits = await table.query().nearest_to_text(mq, columns="title").to_list()
+    body_hits = await table.query().nearest_to_text(mq, columns="body").to_list()
+    assert [r["id"] for r in title_hits] == [1]
+    assert [r["id"] for r in body_hits] == [2]
+    assert mq.column is None
+
+    # MatchQuery binds multiple columns (both default and fuzzy variants)
+    both_hits = (
+        await table.query().nearest_to_text(mq, columns=["title", "body"]).to_list()
+    )
+    assert sorted(r["id"] for r in both_hits) == [1, 2]
+
+    fuzzy_mq = MatchQuery("aple", fuzziness=2)
+    fuzzy_hits = (
+        await table.query()
+        .nearest_to_text(fuzzy_mq, columns=["title", "body"])
+        .to_list()
+    )
+    assert sorted(r["id"] for r in fuzzy_hits) == [1, 2]
+    assert (
+        await table.query()
+        .nearest_to_text(MatchQuery("aple", fuzziness=0), columns=["title", "body"])
+        .to_list()
+        == []
+    )
+    assert fuzzy_mq.column is None
+
+    # PhraseQuery binds single column and rejects multiple columns
+    pq = PhraseQuery("apple pie")
+    pq_title = await table.query().nearest_to_text(pq, columns="title").to_list()
+    pq_body = await table.query().nearest_to_text(pq, columns="body").to_list()
+    assert [r["id"] for r in pq_title] == [1]
+    assert [r["id"] for r in pq_body] == [2]
+    assert pq.column is None
+    with pytest.raises(ValueError, match="multiple columns"):
+        table.query().nearest_to_text(pq, columns=["title", "body"])
+
+    # BooleanQuery and BoostQuery bind unbound leaf clauses recursively
+    bool_q = BooleanQuery(
+        [(Occur.MUST, MatchQuery("apple")), (Occur.MUST_NOT, MatchQuery("split"))]
+    )
+    bool_hits = await table.query().nearest_to_text(bool_q, columns="title").to_list()
+    assert [r["id"] for r in bool_hits] == [1]
+    assert bool_q.queries[0][1].column is None
+
+    boost_q = BoostQuery(MatchQuery("apple"), MatchQuery("split"))
+    boost_hits = await table.query().nearest_to_text(boost_q, columns="body").to_list()
+    assert [r["id"] for r in boost_hits] == [2]
+    assert boost_q.positive.column is None
+
+    # AsyncVectorQuery.nearest_to_text (hybrid) applies columns to structured FTS query
+    hybrid_title = (
+        await table.query()
+        .nearest_to([0.0, 0.0])
+        .nearest_to_text(MatchQuery("apple"), columns="title")
+        .to_list()
+    )
+    assert hybrid_title[0]["id"] == 1
+    hybrid_body = (
+        await table.query()
+        .nearest_to([0.0, 0.0])
+        .nearest_to_text(MatchQuery("apple"), columns="body")
+        .to_list()
+    )
+    assert hybrid_body[0]["id"] == 2
+
+    # Matching explicit columns are accepted; conflicting columns raise ValueError
+    same_col = (
+        await table.query()
+        .nearest_to_text(MatchQuery("apple", column="title"), columns="title")
+        .to_list()
+    )
+    assert [r["id"] for r in same_col] == [1]
+    same_multi = (
+        await table.query()
+        .nearest_to_text(
+            MultiMatchQuery("apple", ["title", "body"]), columns=["title", "body"]
+        )
+        .to_list()
+    )
+    assert sorted(r["id"] for r in same_multi) == [1, 2]
+
+    for query, bad_cols in [
+        (MatchQuery("apple", column="title"), "body"),
+        (MatchQuery("apple", column="title"), ["title", "body"]),
+        (PhraseQuery("apple pie", column="title"), "body"),
+        (MultiMatchQuery("apple", ["title", "body"]), "title"),
+        (CombinedFieldsQuery("apple", ["title", "body"]), "title"),
+        (BooleanQuery([(Occur.MUST, MatchQuery("apple", column="title"))]), "body"),
+    ]:
+        with pytest.raises(ValueError, match="Conflicting columns"):
+            table.query().nearest_to_text(query, columns=bad_cols)
+        with pytest.raises(ValueError, match="Conflicting columns"):
+            table.query().nearest_to([0.0, 0.0]).nearest_to_text(
+                query, columns=bad_cols
+            )
