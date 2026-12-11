@@ -5438,6 +5438,20 @@ def _normalize_base_store_params(
     return {prefix: dict(opts) for prefix, opts in base_store_params.items()}
 
 
+def _is_base_scoped_option_key(key: str) -> bool:
+    if not key.startswith("base_"):
+        return False
+    dot = key.find(".")
+    return dot > 5 and key[5:dot].isdigit()
+
+
+def _prefix_covers_uri(prefix: str, target: str) -> bool:
+    if prefix == target:
+        return True
+    normalized = prefix.rstrip("/")
+    return target.startswith(normalized + "/")
+
+
 def _caller_base_store_params_for_namespace(
     explicit_base_store_params: Optional[Dict[str, Dict[str, str]]],
     resolved_prefixes: Iterable[str],
@@ -5448,7 +5462,9 @@ def _caller_base_store_params_for_namespace(
 ) -> Optional[Dict[str, Dict[str, str]]]:
     """Build caller-originated ``base_store_params`` for a namespace-backed table.
 
-    - Explicit caller ``base_store_params`` are preserved verbatim.
+    - Explicit caller ``base_store_params`` are preserved verbatim, and child
+      paths already covered by an explicit caller prefix grant never get a
+      narrower synthesized child binding that would shadow the parent grant.
     - Non-explicit authorized prefixes never copy live namespace-vended options.
       When ``include_caller_scoped`` is True (for ``to_lance()``), only caller
       ``base_<id>.*`` keys matching the authoritative manifest ``base.id`` are
@@ -5457,18 +5473,18 @@ def _caller_base_store_params_for_namespace(
       by manifest ID on reopen alongside fresh namespace metadata.
     """
     result = _normalize_base_store_params(explicit_base_store_params) or {}
+    explicit_prefixes = tuple(result.keys())
     path_to_id = {path: base_id for base_id, path in manifest_base_paths.items()}
     caller_by_id: Dict[int, Dict[str, str]] = {}
     if include_caller_scoped and caller_storage_options:
         for key, value in caller_storage_options.items():
-            if key.startswith("base_"):
+            if _is_base_scoped_option_key(key):
                 dot = key.find(".")
-                if dot > 5 and key[5:dot].isdigit():
-                    base_id = int(key[5:dot])
-                    caller_by_id.setdefault(base_id, {})[key[dot + 1 :]] = value
+                base_id = int(key[5:dot])
+                caller_by_id.setdefault(base_id, {})[key[dot + 1 :]] = value
 
     for prefix in resolved_prefixes:
-        if prefix in result:
+        if any(_prefix_covers_uri(explicit, prefix) for explicit in explicit_prefixes):
             continue
         if include_caller_scoped:
             base_id = path_to_id.get(prefix)
@@ -5480,6 +5496,62 @@ def _caller_base_store_params_for_namespace(
     return result or None
 
 
+def _open_lance_dataset_from_namespace(
+    lance_mod: Any,
+    namespace_client: Any,
+    table_id: List[str],
+    version: int,
+    *,
+    branch: Optional[str] = None,
+    storage_options: Optional[Dict[str, str]] = None,
+    **kwargs: Any,
+) -> Any:
+    """Open a namespace-backed ``LanceDataset`` at ``(branch, version)``.
+
+    Matches PyLance ``lance.dataset(namespace_client=...)`` for primary-store
+    credential resolution and dynamic refresh (PyLance 16.0.0b14 only attaches
+    ``LanceNamespaceStorageOptionsProvider`` when initial ``storage_options``
+    are supplied), while stripping any namespace-returned ``base_<id>.*`` keys
+    so per-base vended credentials never enter ``LanceDataset._storage_options``
+    or ``LanceDataset.__getstate__()``.
+    """
+    from lance.namespace import DescribeTableRequest
+
+    resp = namespace_client.describe_table(
+        DescribeTableRequest(id=table_id, version=None)
+    )
+    root_uri = resp.location
+    if root_uri is None:
+        raise ValueError("Namespace did not return a 'location' for the table")
+    ns_primary_opts = {
+        k: v
+        for k, v in (resp.storage_options or {}).items()
+        if not _is_base_scoped_option_key(k)
+    }
+    if ns_primary_opts:
+        storage_options = {**(storage_options or {}), **ns_primary_opts}
+    managed_versioning = bool(resp.managed_versioning)
+
+    if branch is not None:
+        root_uri = root_uri.rstrip("/")
+        uri = f"{root_uri}/tree/{branch}"
+        serialized_branch_root = (root_uri, branch)
+    else:
+        uri = root_uri
+        serialized_branch_root = None
+
+    return lance_mod.LanceDataset(
+        uri,
+        version=version,
+        storage_options=storage_options,
+        namespace_client=namespace_client,
+        table_id=table_id,
+        namespace_client_managed_versioning=managed_versioning,
+        _serialized_branch_root=serialized_branch_root,
+        **kwargs,
+    )
+
+
 def _open_lance_dataset_at_branch(
     lance_mod: Any,
     root_uri: Optional[str],
@@ -5487,28 +5559,10 @@ def _open_lance_dataset_at_branch(
     version: int,
     *,
     storage_options: Optional[Dict[str, str]] = None,
-    namespace_client: Optional[Any] = None,
-    table_id: Optional[List[str]] = None,
     **kwargs: Any,
 ) -> Any:
     """Open a named branch at ``version`` directly on initial load while
     retaining ``root_uri`` as primary table root authority."""
-    managed_versioning = False
-    if namespace_client is not None:
-        from lance.namespace import DescribeTableRequest
-
-        # Match PyLance `lance.dataset(namespace_client=...)`: fetch location,
-        # managed_versioning, and non-vended catalog metadata, then let PyLance's
-        # LanceNamespaceStorageOptionsProvider handle dynamic refresh.
-        resp = namespace_client.describe_table(
-            DescribeTableRequest(id=table_id, version=None)
-        )
-        root_uri = resp.location
-        ns_opts = resp.storage_options or {}
-        if ns_opts:
-            storage_options = {**(storage_options or {}), **ns_opts}
-        managed_versioning = bool(resp.managed_versioning)
-
     if root_uri is None:
         raise ValueError("Table URI is required to open a branch as a Lance dataset")
     root_uri = root_uri.rstrip("/")
@@ -5517,9 +5571,6 @@ def _open_lance_dataset_at_branch(
         branch_uri,
         version=version,
         storage_options=storage_options,
-        namespace_client=namespace_client,
-        table_id=table_id,
-        namespace_client_managed_versioning=managed_versioning,
         _serialized_branch_root=(root_uri, branch),
         **kwargs,
     )
@@ -6020,10 +6071,16 @@ class LanceTable(Table):
 
         For namespace-backed tables, caller-supplied ``base_store_params`` and
         static caller ``base_<id>.*`` overrides are forwarded; namespace-vended
-        per-base credentials are not exported into PyLance's static
-        ``base_store_params`` map because PyLance serializes them in
-        ``LanceDataset.__getstate__``. Pass explicit ``base_store_params`` in
-        ``kwargs`` when local-only static base credentials are required.
+        per-base ``base_<id>.*`` credentials are stripped and never exported
+        into PyLance's static ``base_store_params`` or ``_storage_options``
+        (pass explicit ``base_store_params`` in ``kwargs`` when local-only
+        static base credentials are required). Primary table storage options
+        returned by ``describe_table()`` are passed to PyLance so
+        credential-protected primary tables stay readable and refreshable via
+        ``LanceNamespaceStorageOptionsProvider``; because PyLance 16.0.0b14
+        serializes ``LanceDataset._storage_options`` in ``__getstate__``,
+        pickle the ``LanceTable`` handle instead when rotating primary
+        credentials must not enter serialized state.
         """
         try:
             import lance
@@ -6061,30 +6118,25 @@ class LanceTable(Table):
             read_params.setdefault("allow_external_blob_outside_bases", True)
             kwargs["read_params"] = read_params
 
-        if branch is not None:
-            table_id = (
-                self._namespace_path + [self.name]
-                if namespace_client is not None
-                else None
-            )
-            return _open_lance_dataset_at_branch(
+        if namespace_client is not None:
+            table_id = self._namespace_path + [self.name]
+            return _open_lance_dataset_from_namespace(
                 lance,
-                None if namespace_client is not None else self._dataset_path,
-                branch,
+                namespace_client,
+                table_id,
                 table_version,
+                branch=branch,
                 storage_options=storage_options,
-                namespace_client=namespace_client,
-                table_id=table_id,
                 **kwargs,
             )
 
-        if namespace_client is not None:
-            table_id = self._namespace_path + [self.name]
-            return lance.dataset(
-                version=table_version,
+        if branch is not None:
+            return _open_lance_dataset_at_branch(
+                lance,
+                self._dataset_path,
+                branch,
+                table_version,
                 storage_options=storage_options,
-                namespace_client=namespace_client,
-                table_id=table_id,
                 **kwargs,
             )
         return lance.dataset(
@@ -9284,23 +9336,13 @@ class AsyncTable:
 
         if namespace_client is not None:
             table_id = self._namespace_path + [self.name]
-            storage_options = self._storage_options
-            if branch is not None:
-                return _open_lance_dataset_at_branch(
-                    lance,
-                    None,
-                    branch,
-                    table_version,
-                    storage_options=storage_options,
-                    namespace_client=namespace_client,
-                    table_id=table_id,
-                    **kwargs,
-                )
-            return lance.dataset(
-                version=table_version,
-                storage_options=storage_options,
-                namespace_client=namespace_client,
-                table_id=table_id,
+            return _open_lance_dataset_from_namespace(
+                lance,
+                namespace_client,
+                table_id,
+                table_version,
+                branch=branch,
+                storage_options=self._storage_options,
                 **kwargs,
             )
 

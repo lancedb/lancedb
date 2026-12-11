@@ -4166,15 +4166,18 @@ def test_namespace_reopen_state_omits_vended_base_credentials(tmp_path):
             )
 
         def describe_table(self, request):
+            # Protocol allows namespaces to return base_<id>.* options even when
+            # vend_credentials is omitted (None); only vend_credentials=False
+            # explicitly opts out.
             opts = (
-                {
+                None
+                if getattr(request, "vend_credentials", None) is False
+                else {
                     "base_1.vended_opt": "ephemeral-b1-v2",
                     "base_1.shared_key": "namespace-fresh",
                     "base_2.vended_opt": "ephemeral-b2-v2",
                     "base_2.same_value_key": "same-static-value",
                 }
-                if getattr(request, "vend_credentials", False)
-                else None
             )
             return DescribeTableResponse(
                 location=self.location,
@@ -4272,11 +4275,55 @@ def test_namespace_reopen_state_omits_vended_base_credentials(tmp_path):
         base2.as_uri(): {},
     }
     # Verify LanceDataset.__getstate__() (used by pickle) contains no vended
-    # per-base credentials and preserves exact per-ID caller base bindings.
+    # per-base credentials in either primary _storage_options (slot 1) or
+    # base_store_params (slot 6) on both main and a named branch, even though
+    # describe_table vends base_<id>.* when vend_credentials is omitted.
     ds_state = ds.__getstate__()
     assert ds_state[6] == ds_base_opts
     assert "ephemeral-b1" not in repr(ds_state)
     assert "ephemeral-b2" not in repr(ds_state)
+
+    branch_tbl = table.branches.create("exp")
+    branch_ds = branch_tbl.to_lance()
+    branch_state = branch_ds.__getstate__()
+    assert branch_state[6] == ds_base_opts
+    assert "ephemeral-b1" not in repr(branch_state)
+    assert "ephemeral-b2" not in repr(branch_state)
+    assert [
+        blob.readall() for blob in branch_ds.take_blobs("video", indices=[0, 1])
+    ] == [
+        b"first-payload",
+        b"second-payload",
+    ]
+
+    # Explicit caller parent-prefix grant must NOT get shadowed by a narrower
+    # synthesized child binding when the namespace returns child base_<id>.* options.
+    parent_open = db.open_table(
+        "videos",
+        base_store_params={tmp_path.as_uri(): {"custom_parent_opt": "from-parent"}},
+    )
+    assert parent_open._reopen_state()["base_store_params"] == {
+        tmp_path.as_uri(): {"custom_parent_opt": "from-parent"}
+    }
+    parent_ds = parent_open.to_lance()
+    assert parent_ds._ds._base_storage_options() == {
+        tmp_path.as_uri(): {"custom_parent_opt": "from-parent"}
+    }
+    assert [
+        blob.readall() for blob in parent_ds.take_blobs("video", indices=[0, 1])
+    ] == [
+        b"first-payload",
+        b"second-payload",
+    ]
+    # Prove the parent grant is actually applied to child base reads (not shadowed).
+    bad_parent_open = db.open_table(
+        "videos",
+        base_store_params={tmp_path.as_uri(): {"scheduler_error_mode": "invalid"}},
+    )
+    with pytest.raises(ValueError, match="scheduler_error_mode"):
+        bad_parent_open.fetch_blobs("video", hits)
+    with pytest.raises(ValueError, match="scheduler_error_mode"):
+        bad_parent_open.to_lance().take_blobs("video", indices=[0, 1])
 
 
 @pytest.mark.asyncio

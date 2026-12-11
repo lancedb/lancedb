@@ -4789,42 +4789,33 @@ impl NativeTable {
                         Some(((components, prefix == &base.path), grant_params))
                     })
                     .max_by_key(|(specificity, _)| *specificity);
-                if let Some((_, grant_params)) = matched_grant {
-                    let grant_opts = grant_params.storage_options().cloned().unwrap_or_default();
-                    let provider = grant_params
+                if let Some(((_, is_exact), grant_params)) = matched_grant {
+                    // Explicit caller grants (any parent prefix grant, any
+                    // non-empty static options, or any credential provider) are
+                    // authoritative in their entirety — matching Lance's
+                    // first-create semantics, never synthesize a narrower child
+                    // binding or overwrite/bypass a caller provider with
+                    // namespace options. Only bare exact-path authorizations
+                    // (e.g. ExistOk initial_bases or durable reopen path
+                    // grants) bind caller + fresh namespace `base_<id>.*`.
+                    let has_explicit_opts = grant_params
+                        .storage_options()
+                        .is_some_and(|opts| !opts.is_empty());
+                    let has_provider = grant_params
                         .get_accessor()
-                        .and_then(|accessor| accessor.provider().cloned());
-                    let has_explicit_grant_config = !grant_opts.is_empty() || provider.is_some();
-                    let merged = if has_explicit_grant_config {
-                        // Explicit caller base_store_params keep precedence over
-                        // base_<id>.* while still allowing non-overlapping fresh
-                        // namespace credentials to overlay.
-                        if ns_scoped.is_empty() {
-                            continue;
-                        }
-                        let mut merged = grant_opts;
-                        for (k, v) in ns_scoped {
-                            merged.entry(k).or_insert(v);
-                        }
-                        merged
-                    } else {
-                        // Pure path authorization (e.g. ExistOk initial_bases or
-                        // durable reopen): match first-create precedence where
-                        // fresh namespace base_<id>.* overlays caller storage_options.
-                        let mut merged = caller_scoped;
-                        merged.extend(ns_scoped);
-                        merged
-                    };
-                    if merged.is_empty() && provider.is_none() {
+                        .is_some_and(|accessor| accessor.provider().is_some());
+                    if !is_exact || has_explicit_opts || has_provider {
+                        continue;
+                    }
+                    let mut merged = caller_scoped;
+                    merged.extend(ns_scoped);
+                    if merged.is_empty() {
                         continue;
                     }
                     let mut updated = grant_params.clone();
-                    updated.storage_options_accessor = Some(Arc::new(match provider {
-                        Some(provider) => {
-                            StorageOptionsAccessor::with_initial_and_provider(merged, provider)
-                        }
-                        None => StorageOptionsAccessor::with_static_options(merged),
-                    }));
+                    updated.storage_options_accessor = Some(Arc::new(
+                        StorageOptionsAccessor::with_static_options(merged),
+                    ));
                     let updated = match write_store_wrapper.clone() {
                         Some(wrapper) => Some(updated)
                             .patch_with_store_wrapper(wrapper)?

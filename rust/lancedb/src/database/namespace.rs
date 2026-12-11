@@ -3001,17 +3001,13 @@ mod tests {
         let opts_a = opts.get(&uri_a).expect("uri_a should be bound");
         let opts_b = opts.get(&uri_b).expect("uri_b should be bound");
 
-        // Authoritative manifest IDs must bind base_1.* to uri_a and base_2.*
-        // to uri_b (never cross-bound despite swapped request order), and the
-        // explicit caller grant key must keep precedence over namespace.
+        // Authoritative manifest IDs must bind base_2.* to bare uri_b (never
+        // cross-bound despite swapped request order), while the explicit caller
+        // static grant on uri_a stays authoritative in its entirety (matching
+        // Lance first-create semantics: no namespace keys overlaid onto it).
         assert_eq!(
-            opts_a.get("only_for_a").map(String::as_str),
-            Some("token-a")
-        );
-        assert!(!opts_a.contains_key("only_for_b"));
-        assert_eq!(
-            opts_a.get("shared").map(String::as_str),
-            Some("caller-explicit")
+            opts_a,
+            &HashMap::from([("shared".to_string(), "caller-explicit".to_string())])
         );
 
         assert_eq!(
@@ -3020,5 +3016,305 @@ mod tests {
         );
         assert!(!opts_b.contains_key("only_for_a"));
         assert_eq!(opts_b.get("shared").map(String::as_str), Some("ns-b"));
+        assert_eq!(retried.count_rows(None).await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn namespace_explicit_provider_only_and_parent_prefix_grants_stay_authoritative() {
+        use lance_io::object_store::StorageOptionsProvider;
+        use lance_namespace::models::{
+            DeclareTableRequest, DeclareTableResponse, DescribeTableRequest, DescribeTableResponse,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct SpyStoreProvider {
+            inner: Arc<dyn lance_io::object_store::ObjectStoreProvider>,
+            observed_options: Arc<std::sync::Mutex<Vec<HashMap<String, String>>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl lance_io::object_store::ObjectStoreProvider for SpyStoreProvider {
+            async fn new_store(
+                &self,
+                base_path: url::Url,
+                params: &ObjectStoreParams,
+            ) -> lance::Result<lance_io::object_store::ObjectStore> {
+                let resolved = if let Some(accessor) = params.get_accessor() {
+                    accessor.get_storage_options().await?.0
+                } else {
+                    HashMap::new()
+                };
+                self.observed_options.lock().unwrap().push(resolved);
+                self.inner.new_store(base_path, params).await
+            }
+
+            fn extract_path(&self, url: &url::Url) -> lance::Result<object_store::path::Path> {
+                self.inner.extract_path(url)
+            }
+
+            fn calculate_object_store_prefix(
+                &self,
+                url: &url::Url,
+                storage_options: Option<&HashMap<String, String>>,
+            ) -> lance::Result<String> {
+                self.inner
+                    .calculate_object_store_prefix(url, storage_options)
+            }
+        }
+
+        #[derive(Debug)]
+        struct SpyProvider {
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl StorageOptionsProvider for SpyProvider {
+            async fn fetch_storage_options(
+                &self,
+            ) -> lance_core::Result<Option<HashMap<String, String>>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(HashMap::from([(
+                    "provider_key".to_string(),
+                    "from-spy-provider".to_string(),
+                )])))
+            }
+
+            fn provider_id(&self) -> String {
+                "spy-provider".to_string()
+            }
+        }
+
+        #[derive(Debug)]
+        struct ChildVendingNamespace {
+            inner: Arc<dyn LanceNamespace>,
+        }
+
+        #[async_trait::async_trait]
+        impl LanceNamespace for ChildVendingNamespace {
+            fn namespace_id(&self) -> String {
+                format!("child-vending:{}", self.inner.namespace_id())
+            }
+
+            async fn declare_table(
+                &self,
+                request: DeclareTableRequest,
+            ) -> lance_core::Result<DeclareTableResponse> {
+                let mut resp = self.inner.declare_table(request).await?;
+                resp.storage_options = Some(HashMap::from([(
+                    "base_1.vended_key".to_string(),
+                    "from-namespace".to_string(),
+                )]));
+                Ok(resp)
+            }
+
+            async fn describe_table(
+                &self,
+                request: DescribeTableRequest,
+            ) -> lance_core::Result<DescribeTableResponse> {
+                let mut resp = self.inner.describe_table(request).await?;
+                resp.storage_options = Some(HashMap::from([(
+                    "base_1.vended_key".to_string(),
+                    "from-namespace".to_string(),
+                )]));
+                Ok(resp)
+            }
+        }
+
+        let observed_options = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let make_session = || {
+            let registry = lance_io::object_store::ObjectStoreRegistry::default();
+            let base_provider = registry
+                .get_provider("shared-memory")
+                .expect("shared-memory provider should be registered");
+            registry.insert(
+                "spy-base",
+                Arc::new(SpyStoreProvider {
+                    inner: base_provider,
+                    observed_options: observed_options.clone(),
+                }),
+            );
+            Arc::new(lance::session::Session::new(0, 0, Arc::new(registry)))
+        };
+
+        let ns_dir = tempfile::tempdir().unwrap();
+        let inner_ns = Arc::new(
+            lance_namespace_impls::DirectoryNamespaceBuilder::new(ns_dir.path().to_str().unwrap())
+                .build()
+                .await
+                .unwrap(),
+        );
+        let ns: Arc<dyn LanceNamespace> = Arc::new(ChildVendingNamespace { inner: inner_ns });
+        let parent_uri = format!("spy-base://parent-{}", uuid::Uuid::new_v4());
+        let child_uri = format!("{parent_uri}/child");
+
+        let make_db = || {
+            LanceNamespaceDatabase::from_namespace_client(
+                ns.clone(),
+                "provider-and-parent-grant".into(),
+                HashMap::new(),
+                HashMap::new(),
+                None,
+                Some(make_session()),
+                HashSet::new(),
+            )
+        };
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![41, 42]))]).unwrap();
+
+        // Write actual data files into the external child base (base_id = 1)
+        // so reading rows exercises the base object store end-to-end.
+        make_db()
+            .create_table(crate::database::CreateTableRequest {
+                name: "items".into(),
+                namespace_path: vec![],
+                data: Box::new(batch.clone()),
+                mode: crate::database::CreateTableMode::Create,
+                write_options: crate::table::WriteOptions {
+                    lance_write_params: Some(lance::dataset::WriteParams {
+                        initial_bases: Some(vec![lance_table::format::BasePath {
+                            id: 1,
+                            name: Some("child".to_string()),
+                            path: child_uri.clone(),
+                            is_dataset_root: false,
+                        }]),
+                        target_bases: Some(vec![1]),
+                        ..Default::default()
+                    }),
+                },
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap();
+
+        let read_ids = |table: Arc<dyn BaseTable>| async move {
+            let mut stream = table
+                .query(
+                    &crate::table::AnyQuery::Query(Default::default()),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            let mut ids = Vec::new();
+            while let Some(batch) = stream.try_next().await.unwrap() {
+                let col = batch
+                    .column_by_name("id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap();
+                ids.extend(col.values().iter().copied());
+            }
+            ids.sort();
+            ids
+        };
+
+        // (A) Provider-only explicit grant on ExistOk: namespace `base_1.vended_key`
+        // must NOT be injected as non-expiring initial options that bypass SpyProvider.
+        observed_options.lock().unwrap().clear();
+        let provider_calls = Arc::new(AtomicUsize::new(0));
+        let provider_grant = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_provider(
+                Arc::new(SpyProvider {
+                    calls: provider_calls.clone(),
+                }),
+            ))),
+            ..Default::default()
+        };
+        let via_provider = make_db()
+            .create_table(crate::database::CreateTableRequest {
+                name: "items".into(),
+                namespace_path: vec![],
+                data: Box::new(batch),
+                mode: crate::database::CreateTableMode::exist_ok(|req| req),
+                write_options: crate::table::WriteOptions {
+                    lance_write_params: Some(lance::dataset::WriteParams {
+                        initial_bases: Some(vec![lance_table::format::BasePath {
+                            id: 1,
+                            name: Some("child".to_string()),
+                            path: child_uri.clone(),
+                            is_dataset_root: false,
+                        }]),
+                        base_store_params: Some(HashMap::from([(
+                            child_uri.clone(),
+                            provider_grant,
+                        )])),
+                        ..Default::default()
+                    }),
+                },
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(read_ids(via_provider).await, vec![41, 42]);
+        assert!(
+            provider_calls.load(Ordering::SeqCst) > 0,
+            "provider-only explicit grant must invoke StorageOptionsProvider"
+        );
+        let provider_observed = observed_options.lock().unwrap().clone();
+        assert!(!provider_observed.is_empty());
+        assert!(
+            provider_observed
+                .iter()
+                .all(|opts| opts.get("provider_key").map(String::as_str)
+                    == Some("from-spy-provider")
+                    && !opts.contains_key("vended_key")),
+            "namespace static options must not override or bypass caller provider: {provider_observed:?}"
+        );
+
+        // (B) Explicit parent prefix static grant: must NOT synthesize a narrower
+        // child binding for child_uri, and reads must observe only the parent grant.
+        observed_options.lock().unwrap().clear();
+        let via_parent = make_db()
+            .open_table_with_base_store_params(
+                OpenTableRequest {
+                    name: "items".into(),
+                    namespace_path: vec![],
+                    index_cache_size: None,
+                    lance_read_params: None,
+                    location: None,
+                    namespace_client: None,
+                    managed_versioning: None,
+                },
+                HashMap::from([(
+                    parent_uri.clone(),
+                    ObjectStoreParams {
+                        storage_options_accessor: Some(Arc::new(
+                            StorageOptionsAccessor::with_static_options(HashMap::from([(
+                                "parent_key".to_string(),
+                                "from-parent".to_string(),
+                            )])),
+                        )),
+                        ..Default::default()
+                    },
+                )]),
+            )
+            .await
+            .unwrap();
+        let parent_opts = via_parent.base_storage_options().await.unwrap();
+        assert_eq!(
+            parent_opts,
+            HashMap::from([(
+                parent_uri,
+                HashMap::from([("parent_key".to_string(), "from-parent".to_string())]),
+            )]),
+            "must not synthesize a narrower child binding under an explicit parent grant"
+        );
+        assert_eq!(read_ids(via_parent).await, vec![41, 42]);
+        let parent_observed = observed_options.lock().unwrap().clone();
+        assert!(!parent_observed.is_empty());
+        assert!(
+            parent_observed
+                .iter()
+                .all(
+                    |opts| opts.get("parent_key").map(String::as_str) == Some("from-parent")
+                        && !opts.contains_key("vended_key")
+                ),
+            "child base read must use parent grant without namespace overlay: {parent_observed:?}"
+        );
     }
 }
