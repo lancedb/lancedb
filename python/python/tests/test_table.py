@@ -3076,6 +3076,37 @@ def test_accelerated_index_progress_callback(mem_db: DBConnection, monkeypatch):
     assert events == [payload]
 
 
+@pytest.mark.parametrize("api", ["new", "legacy"])
+def test_accelerated_index_forwards_custom_name(
+    mem_db: DBConnection, monkeypatch, api: str
+):
+    table = mem_db.create_table("test", [{"vector": [1.0, 2.0]}])
+    dataset = MagicMock()
+    monkeypatch.setattr(table, "to_lance", lambda: dataset)
+    monkeypatch.setattr(table_module, "_validate_index_accelerator", lambda _: None)
+
+    if api == "new":
+        table.create_index(
+            "vector",
+            config=IvfPq(accelerator="cuda"),
+            name="custom_vec_idx",
+        )
+    else:
+        with pytest.warns(DeprecationWarning, match="create_index"):
+            table.create_index(
+                "l2",
+                vector_column_name="vector",
+                accelerator="cuda",
+                name="custom_vec_idx",
+            )
+
+    assert dataset.create_index.call_args.kwargs["name"] == "custom_vec_idx"
+
+    dataset.create_index.reset_mock()
+    table.create_index("vector", config=IvfPq(accelerator="cuda"))
+    assert "name" not in dataset.create_index.call_args.kwargs
+
+
 @patch("lancedb.table.AsyncTable.create_index")
 def test_create_index_name_and_train_parameters(
     mock_create_index, mem_db: DBConnection
