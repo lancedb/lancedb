@@ -1245,7 +1245,8 @@ independent surfaces — enabling one does not enable the other:
   `table.add(..., allow_external_blob_outside_bases=True)` /
   `table.merge_insert(...).execute(..., allow_external_blob_outside_bases=True)`
   in Python,
-  `allowExternalBlobOutsideBases: true` on `createTable`/`add` in TypeScript,
+  `allowExternalBlobOutsideBases: true` on `createTable`/`add`/`mergeInsert` in
+  TypeScript,
   and `WriteParams { allow_external_blob_outside_bases: true, .. }` or the
   `allow_external_blob_outside_bases` setter on the add and merge-insert
   builders in Rust):
