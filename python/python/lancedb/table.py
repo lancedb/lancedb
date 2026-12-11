@@ -3564,6 +3564,11 @@ class Table(ABC):
 
         fts_columns: str or list of str, optional
             Full-text columns to search. The default uses all indexed columns.
+            When ``query`` is a structured :class:`~lancedb.query.FullTextQuery`,
+            ``fts_columns`` binds unbound leaf queries and raises ``ValueError``
+            if it conflicts with explicit column(s) already set on the query
+            (omit ``fts_columns`` or omit the explicit column on the query
+            object to resolve).
 
         fast_search: bool, optional
             Skip a flat search of unindexed data. This may improve
@@ -9765,6 +9770,14 @@ class AsyncTable:
               embedding function for the inferred or specified vector column,
               when available. If an FTS index exists on the embedding source
               column, it uses hybrid search.
+
+        fts_columns: str or list of str, optional
+            Full-text columns to search. The default uses all indexed columns.
+            When ``query`` is a structured :class:`~lancedb.query.FullTextQuery`,
+            ``fts_columns`` binds unbound leaf queries and raises ``ValueError``
+            if it conflicts with explicit column(s) already set on the query
+            (omit ``fts_columns`` or omit the explicit column on the query
+            object to resolve).
 
         fast_search: bool, optional
             Skip a flat search of unindexed data. This may improve

@@ -1502,6 +1502,7 @@ class PyQueryRequest:
     preserve_order: Optional[bool]
     filter: Optional[Union[str, bytes]]
     full_text_search: Optional[FullTextQuery]
+    full_text_search_columns: Optional[List[str]]
     wand_factor: Optional[float]
     select: Optional[Union[str, List[str]]]
     select_source_columns: Optional[Dict[str, str]]

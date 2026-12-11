@@ -2266,7 +2266,7 @@ class Query(pydantic.BaseModel):
         query.batch_size_bytes = req.batch_size_bytes
         if req.full_text_search is not None:
             query.full_text_query = FullTextSearchQuery(
-                columns=None,
+                columns=getattr(req, "full_text_search_columns", None),
                 query=req.full_text_search,
                 wand_factor=getattr(req, "wand_factor", None),
             )
@@ -7504,16 +7504,26 @@ class AsyncQuery(AsyncStandardQuery):
         The columns to search must be with native FTS index
         (Tantivy-based can't work with this method).
 
-        By default, all indexed columns are searched,
-        now only one column can be searched at a time.
+        By default, all indexed columns are searched. Both plain string queries
+        and structured :class:`FullTextQuery` objects (such as
+        :class:`MatchQuery`, :class:`PhraseQuery`, :class:`BooleanQuery`,
+        :class:`BoostQuery`, :class:`MultiMatchQuery`, and
+        :class:`CombinedFieldsQuery`) are supported.
 
         Parameters
         ----------
-        query: str
-            The text query to search for.
+        query: str or FullTextQuery
+            The text query or structured full-text query to search for.
         columns: str or list of str, default None
-            The columns to search in. If None, all indexed columns are searched.
-            For now only one column can be searched at a time.
+            The column or columns to search in. If None, all indexed columns
+            are searched. When ``query`` is a structured :class:`FullTextQuery`,
+            ``columns`` binds any unbound leaf queries (multi-column
+            :class:`MatchQuery` leaves preserve all match options and
+            ``MultiMatch`` max-field scoring; :class:`PhraseQuery` only accepts
+            a single column). Passing ``columns`` that conflicts with explicit
+            column(s) already set on the structured query raises
+            ``ValueError``; omit ``columns`` (or omit the query's explicit
+            column) to resolve the conflict.
         operator: "AND" or "OR", optional
             Combine terms in a string query. Defaults to OR. Quoted strings use
             phrase semantics and require an index built with positions.
@@ -7539,7 +7549,10 @@ class AsyncQuery(AsyncStandardQuery):
             )
         # FullTextQuery object
         return self._inherit_query_options(
-            AsyncFTSQuery(self._inner.nearest_to_text({"query": query}), self._table)
+            AsyncFTSQuery(
+                self._inner.nearest_to_text({"query": query, "columns": columns}),
+                self._table,
+            )
         )
 
 
@@ -8110,16 +8123,26 @@ class AsyncVectorQuery(
         The columns to search must be with native FTS index
         (Tantivy-based can't work with this method).
 
-        By default, all indexed columns are searched,
-        now only one column can be searched at a time.
+        By default, all indexed columns are searched. Both plain string queries
+        and structured :class:`FullTextQuery` objects (such as
+        :class:`MatchQuery`, :class:`PhraseQuery`, :class:`BooleanQuery`,
+        :class:`BoostQuery`, :class:`MultiMatchQuery`, and
+        :class:`CombinedFieldsQuery`) are supported.
 
         Parameters
         ----------
-        query: str
-            The text query to search for.
+        query: str or FullTextQuery
+            The text query or structured full-text query to search for.
         columns: str or list of str, default None
-            The columns to search in. If None, all indexed columns are searched.
-            For now only one column can be searched at a time.
+            The column or columns to search in. If None, all indexed columns
+            are searched. When ``query`` is a structured :class:`FullTextQuery`,
+            ``columns`` binds any unbound leaf queries (multi-column
+            :class:`MatchQuery` leaves preserve all match options and
+            ``MultiMatch`` max-field scoring; :class:`PhraseQuery` only accepts
+            a single column). Passing ``columns`` that conflicts with explicit
+            column(s) already set on the structured query raises
+            ``ValueError``; omit ``columns`` (or omit the query's explicit
+            column) to resolve the conflict.
         operator: "AND" or "OR", optional
             Combine terms in a string query. Defaults to OR.
         """
@@ -8144,7 +8167,10 @@ class AsyncVectorQuery(
             )
         # FullTextQuery object
         return self._inherit_query_options(
-            AsyncHybridQuery(self._inner.nearest_to_text({"query": query}), self._table)
+            AsyncHybridQuery(
+                self._inner.nearest_to_text({"query": query, "columns": columns}),
+                self._table,
+            )
         )
 
     def _rrf_multivector_input(self) -> Optional[tuple[Optional[str], int]]:

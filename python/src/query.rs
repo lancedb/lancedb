@@ -22,6 +22,7 @@ use lancedb::ApproxMode;
 use lancedb::index::scalar::{
     BooleanQuery, BoostQuery, CombinedFieldsQuery, DocumentGranularity, FtsQuery,
     FullTextSearchQuery, MatchQuery, MultiMatchQuery, Occur, Operator, PhraseQuery,
+    fill_fts_query_column,
 };
 use lancedb::query::AnalyzePlanDistributedMetrics;
 use lancedb::query::QueryExecutionOptions;
@@ -468,6 +469,7 @@ pub struct PyQueryRequest {
     pub preserve_order: Option<bool>,
     pub filter: Option<PyQueryFilter>,
     pub full_text_search: Option<PyLanceDB<FtsQuery>>,
+    pub full_text_search_columns: Option<Vec<String>>,
     pub wand_factor: Option<f32>,
     pub select: PySelect,
     pub select_source_columns: Option<HashMap<String, String>>,
@@ -528,6 +530,7 @@ impl From<AnyQuery> for PyQueryRequest {
                         .full_text_search
                         .as_ref()
                         .map(|fts| PyLanceDB(fts.query.clone())),
+                    full_text_search_columns: None,
                     wand_factor: query_request
                         .full_text_search
                         .as_ref()
@@ -580,6 +583,7 @@ impl From<AnyQuery> for PyQueryRequest {
                         .full_text_search
                         .as_ref()
                         .map(|fts| PyLanceDB(fts.query.clone())),
+                    full_text_search_columns: None,
                     wand_factor: vector_query
                         .base
                         .full_text_search
@@ -897,12 +901,14 @@ impl Query {
             .map(|wf| wf.extract::<f32>())
             .transpose()?;
 
-        let mut query = if let Ok(query_text) = fts_query.cast::<PyString>() {
+        let columns = query
+            .get_item("columns")?
+            .filter(|columns| !columns.is_none())
+            .map(|columns| columns.extract::<Vec<String>>())
+            .transpose()?;
+
+        let (mut query, export_fts_query) = if let Ok(query_text) = fts_query.cast::<PyString>() {
             let mut query_text = query_text.to_string();
-            let columns = query
-                .get_item("columns")?
-                .map(|columns| columns.extract::<Vec<String>>())
-                .transpose()?;
 
             let is_phrase =
                 query_text.len() >= 2 && query_text.starts_with('"') && query_text.ends_with('"');
@@ -944,10 +950,23 @@ impl Query {
                 }
                 _ => {}
             }
-            query
+            (query, None)
         } else {
-            let query = fts_query.extract::<PyLanceDB<FtsQuery>>()?;
-            FullTextSearchQuery::new_query(query.0)
+            let fts_query = fts_query.extract::<PyLanceDB<FtsQuery>>()?.0;
+            let (bound_query, export_fts_query) = match columns.as_deref() {
+                Some(cols) if !cols.is_empty() => {
+                    let bound = apply_fts_query_columns(fts_query.clone(), cols)
+                        .map_err(PyValueError::new_err)?;
+                    let export = fts_query_loses_options_on_py_export(&bound)
+                        .then(|| (fts_query, cols.to_vec()));
+                    (bound, export)
+                }
+                _ => (fts_query, None),
+            };
+            (
+                FullTextSearchQuery::new_query(bound_query),
+                export_fts_query,
+            )
         };
 
         if let Some(wf) = validate_wand_factor(wand_factor)? {
@@ -957,6 +976,7 @@ impl Query {
         Ok(FTSQuery {
             inner: self.inner.clone().with_row_address(false),
             fts_query: query,
+            export_fts_query,
             scan_memory: self.scan_memory,
         })
     }
@@ -1287,6 +1307,7 @@ impl TakeQuery {
 pub struct FTSQuery {
     inner: LanceDbQuery,
     fts_query: FullTextSearchQuery,
+    export_fts_query: Option<(FtsQuery, Vec<String>)>,
     scan_memory: ScanMemoryOptions,
 }
 
@@ -1577,7 +1598,13 @@ impl FTSQuery {
     pub fn to_query_request(&self) -> PyQueryRequest {
         let mut req = self.inner.clone().into_request();
         req.full_text_search = Some(self.fts_query.clone());
-        PyQueryRequest::from(AnyQuery::Query(req)).with_scan_memory(self.scan_memory)
+        let mut py_req =
+            PyQueryRequest::from(AnyQuery::Query(req)).with_scan_memory(self.scan_memory);
+        if let Some((export_query, export_columns)) = &self.export_fts_query {
+            py_req.full_text_search = Some(PyLanceDB(export_query.clone()));
+            py_req.full_text_search_columns = Some(export_columns.clone());
+        }
+        py_req
     }
 
     pub fn _projection(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -2079,6 +2106,7 @@ impl HybridQuery {
         Ok(FTSQuery {
             inner: self.inner_fts.inner.clone().ordered_results(true),
             fts_query: self.inner_fts.fts_query.clone(),
+            export_fts_query: self.inner_fts.export_fts_query.clone(),
             scan_memory: self.inner_fts.scan_memory,
         })
     }
@@ -2245,6 +2273,119 @@ fn hybrid_limit_offset(
     (limit, offset)
 }
 
+fn validate_fts_query_columns(query: &FtsQuery, columns: &[String]) -> Result<(), String> {
+    match query {
+        FtsQuery::Match(match_query) => {
+            if let Some(column) = &match_query.column
+                && (columns.len() != 1 || columns[0] != *column)
+            {
+                return Err(format!(
+                    "Conflicting columns {columns:?} for MatchQuery with explicit column {column:?}."
+                ));
+            }
+            Ok(())
+        }
+        FtsQuery::Phrase(phrase_query) => match &phrase_query.column {
+            Some(column) if columns.len() != 1 || columns[0] != *column => Err(format!(
+                "Conflicting columns {columns:?} for PhraseQuery with explicit column {column:?}."
+            )),
+            Some(_) => Ok(()),
+            None if columns.len() > 1 => {
+                Err("Phrase queries cannot be used with multiple columns.".to_string())
+            }
+            None => Ok(()),
+        },
+        FtsQuery::Boost(boost_query) => {
+            validate_fts_query_columns(&boost_query.positive, columns)?;
+            validate_fts_query_columns(&boost_query.negative, columns)?;
+            Ok(())
+        }
+        FtsQuery::Boolean(bool_query) => {
+            for sub_query in bool_query
+                .must
+                .iter()
+                .chain(bool_query.should.iter())
+                .chain(bool_query.must_not.iter())
+            {
+                validate_fts_query_columns(sub_query, columns)?;
+            }
+            Ok(())
+        }
+        FtsQuery::MultiMatch(multi_match_query) => {
+            let existing: Vec<&str> = multi_match_query
+                .match_queries
+                .iter()
+                .filter_map(|q| q.column.as_deref())
+                .collect();
+            let matches = existing.len() == multi_match_query.match_queries.len()
+                && existing.len() == columns.len()
+                && existing
+                    .iter()
+                    .zip(columns.iter())
+                    .all(|(existing_col, col)| *existing_col == col.as_str());
+            if !matches {
+                return Err(format!(
+                    "Conflicting columns {columns:?} for MultiMatchQuery with explicit columns {existing:?}."
+                ));
+            }
+            Ok(())
+        }
+        FtsQuery::CombinedFields(combined_query) => {
+            let existing: Vec<&str> = combined_query
+                .weighted_columns()
+                .map(|(col, _)| col)
+                .collect();
+            let matches = existing.len() == columns.len()
+                && existing
+                    .iter()
+                    .zip(columns.iter())
+                    .all(|(existing_col, col)| *existing_col == col.as_str());
+            if !matches {
+                return Err(format!(
+                    "Conflicting columns {columns:?} for CombinedFieldsQuery with explicit columns {existing:?}."
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn match_query_has_non_multimatch_options(query: &MatchQuery) -> bool {
+    query.fuzziness != Some(0)
+        || query.max_expansions != 50
+        || query.prefix_length != 0
+        || query.document_granularity.is_some()
+}
+
+fn fts_query_loses_options_on_py_export(query: &FtsQuery) -> bool {
+    match query {
+        FtsQuery::Match(_) | FtsQuery::Phrase(_) | FtsQuery::CombinedFields(_) => false,
+        FtsQuery::MultiMatch(mm) => mm
+            .match_queries
+            .iter()
+            .any(match_query_has_non_multimatch_options),
+        FtsQuery::Boost(b) => {
+            fts_query_loses_options_on_py_export(&b.positive)
+                || fts_query_loses_options_on_py_export(&b.negative)
+        }
+        FtsQuery::Boolean(b) => b
+            .must
+            .iter()
+            .chain(b.should.iter())
+            .chain(b.must_not.iter())
+            .any(fts_query_loses_options_on_py_export),
+    }
+}
+
+fn apply_fts_query_columns(query: FtsQuery, columns: &[String]) -> Result<FtsQuery, String> {
+    if columns.is_empty() {
+        return Ok(query);
+    }
+    validate_fts_query_columns(&query, columns)?;
+    fill_fts_query_column(&query, columns, false)
+        .map_err(|e| format!("Failed to set full text search columns: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2375,6 +2516,90 @@ mod tests {
         assert_eq!(
             fts_query_reranker_text(&nested_boolean),
             "must one \"should phrase\" nested must nested should"
+        );
+    }
+
+    #[test]
+    fn test_apply_fts_query_columns_preserves_multimatch_options_and_validates_conflicts() {
+        let cols = vec!["title".to_string(), "body".to_string()];
+        let custom_match = MatchQuery::new("apple".to_string())
+            .with_boost(2.5)
+            .with_fuzziness(Some(1))
+            .with_max_expansions(51)
+            .with_operator(Operator::And)
+            .with_prefix_length(2)
+            .with_document_granularity(DocumentGranularity::Row);
+
+        let bound = apply_fts_query_columns(FtsQuery::Match(custom_match.clone()), &cols).unwrap();
+        assert!(fts_query_loses_options_on_py_export(&bound));
+        match bound {
+            FtsQuery::MultiMatch(mm) => {
+                assert_eq!(mm.match_queries.len(), 2);
+                assert_eq!(
+                    mm.match_queries[0],
+                    custom_match.clone().with_column(Some("title".to_string()))
+                );
+                assert_eq!(
+                    mm.match_queries[1],
+                    custom_match.with_column(Some("body".to_string()))
+                );
+            }
+            other => panic!("expected MultiMatch, got {other:?}"),
+        }
+
+        // Default MatchQuery expands to MultiMatch without losing options on Python export.
+        let default_bound =
+            apply_fts_query_columns(FtsQuery::Match(MatchQuery::new("apple".to_string())), &cols)
+                .unwrap();
+        assert!(!fts_query_loses_options_on_py_export(&default_bound));
+
+        // Nested BooleanQuery with fuzzy multi-column MatchQuery flags Python export loss.
+        let nested_fuzzy = FtsQuery::Boolean(BooleanQuery::new(vec![(
+            Occur::Must,
+            MatchQuery::new("aple".to_string())
+                .with_fuzziness(Some(2))
+                .into(),
+        )]));
+        let bound_nested = apply_fts_query_columns(nested_fuzzy, &cols).unwrap();
+        assert!(fts_query_loses_options_on_py_export(&bound_nested));
+
+        // Matching explicit MultiMatchQuery is preserved without duplicating leaves.
+        let explicit_mm = MultiMatchQuery::try_new("apple".to_string(), cols.clone()).unwrap();
+        let bound_mm =
+            apply_fts_query_columns(FtsQuery::MultiMatch(explicit_mm.clone()), &cols).unwrap();
+        assert_eq!(bound_mm, FtsQuery::MultiMatch(explicit_mm));
+
+        // PhraseQuery binds a single column and rejects multiple columns.
+        let phrase = FtsQuery::Phrase(PhraseQuery::new("apple pie".to_string()));
+        let bound_phrase = apply_fts_query_columns(phrase.clone(), &["title".to_string()]).unwrap();
+        assert_eq!(
+            bound_phrase,
+            FtsQuery::Phrase(
+                PhraseQuery::new("apple pie".to_string()).with_column(Some("title".to_string()))
+            )
+        );
+        assert!(
+            apply_fts_query_columns(phrase, &cols)
+                .unwrap_err()
+                .contains("multiple columns")
+        );
+
+        // Explicit column conflicts fail with an informative error.
+        let conflict_match =
+            FtsQuery::Match(MatchQuery::new("apple".to_string()).with_column(Some("title".into())));
+        assert!(
+            apply_fts_query_columns(conflict_match, &["body".to_string()])
+                .unwrap_err()
+                .contains("Conflicting columns")
+        );
+
+        let conflict_combined = FtsQuery::CombinedFields(
+            CombinedFieldsQuery::try_new("apple".to_string(), cols).unwrap(),
+        );
+        assert!(
+            apply_fts_query_columns(conflict_combined, &["title".to_string()])
+                .unwrap_err()
+                .contains("Conflicting columns")
         );
     }
 }
