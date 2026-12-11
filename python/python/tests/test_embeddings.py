@@ -2224,6 +2224,88 @@ def test_colpali_source_embeddings_skip_null_rows(monkeypatch):
     ]
 
 
+class _FakeColPaliBatch(dict):
+    def to(self, device):
+        return self
+
+
+def _fake_colpali_batch(lengths):
+    import torch
+
+    # ColPali processors pad on the left.
+    width = max(lengths)
+    mask = [[0] * (width - n) + [1] * n for n in lengths]
+    return _FakeColPaliBatch(attention_mask=torch.tensor(mask))
+
+
+class _FakeColPaliModel:
+    device = "cpu"
+
+    def __call__(self, attention_mask):
+        import torch
+
+        # Token k of an input of n tokens embeds as [n, k + 1]. Like the
+        # ColPali models, padding positions come out as zero rows.
+        lengths = attention_mask.sum(dim=1, keepdim=True)
+        positions = attention_mask.cumsum(dim=1)
+        rows = torch.stack([lengths.expand_as(positions), positions], dim=-1)
+        return (rows * attention_mask.unsqueeze(-1)).float()
+
+
+@pytest.fixture
+def fake_colpali(monkeypatch):
+    pytest.importorskip("torch")
+    from lancedb.embeddings import colpali
+
+    # Fake images are token counts; fake queries have one token per word.
+    processor = SimpleNamespace(
+        tokenizer=SimpleNamespace(padding_side="left"),
+        process_images=_fake_colpali_batch,
+        process_queries=lambda texts: _fake_colpali_batch(
+            [len(text.split()) for text in texts]
+        ),
+    )
+    pooler = MagicMock()
+    pooler.pool_embeddings.side_effect = lambda embeddings, **_: [
+        item[::2] for item in embeddings
+    ]
+
+    monkeypatch.setattr(
+        colpali.ColPaliEmbeddings,
+        "_load_model",
+        lambda *_: (_FakeColPaliModel(), processor, pooler),
+    )
+    return pooler
+
+
+def test_colpali_does_not_pool_queries(fake_colpali):
+    func = get_registry().get("colpali").create(device="cpu", max_retries=0)
+
+    embeddings = func.compute_query_embeddings("three word query")
+    fake_colpali.pool_embeddings.assert_not_called()
+    assert embeddings == [[[3.0, 1.0], [3.0, 2.0], [3.0, 3.0]]]
+
+
+@pytest.mark.parametrize(
+    "pooling_strategy, short_rows, long_rows",
+    [(None, [1, 2, 3], [1, 2, 3, 4, 5]), ("hierarchical", [1, 3], [1, 3, 5])],
+)
+def test_colpali_pages_store_only_their_own_rows(
+    fake_colpali, pooling_strategy, short_rows, long_rows
+):
+    func = (
+        get_registry()
+        .get("colpali")
+        .create(device="cpu", pooling_strategy=pooling_strategy, max_retries=0)
+    )
+
+    # The pages share one batch, so the shorter one is padded by two rows.
+    short_page, long_page = func.generate_image_embeddings([3, 5])
+    assert short_page == [[3.0, k] for k in short_rows]
+    assert long_page == [[5.0, k] for k in long_rows]
+    assert func.generate_image_embeddings([3]) == [short_page]
+
+
 def test_open_clip_model_in_eval_mode():
     """
     open_clip.create_model_and_transforms returns the model in training mode,
