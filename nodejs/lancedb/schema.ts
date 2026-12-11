@@ -604,26 +604,25 @@ function fieldAtPath(schema: Schema, path: string[]): Field | undefined {
 /** A list or map column, possibly inside a struct, that contains structs. */
 type StructCollection = { path: string[]; type: DataType };
 
-/** The type of the values in a list or map. */
-function collectionValueField(type: DataType): Field | undefined {
+/** The item field of a list, or the key and value fields of a map. */
+function collectionFields(type: DataType): Field[] {
   if (DataType.isList(type) || DataType.isFixedSizeList(type)) {
-    return type.children[0];
+    return type.children;
   }
   if (isLargeList(type)) {
-    return (type as unknown as List).children[0];
+    return (type as unknown as List).children;
   }
   if (DataType.isMap(type)) {
-    return type.children[0].type.children[1];
+    return type.children[0].type.children;
   }
-  return undefined;
+  return [];
 }
 
 function containsStruct(field: Field): boolean {
   if (DataType.isStruct(field.type)) {
     return !isBlobField(field);
   }
-  const valueField = collectionValueField(field.type);
-  return valueField !== undefined && containsStruct(valueField);
+  return collectionFields(field.type).some(containsStruct);
 }
 
 function findStructCollections(
@@ -664,10 +663,17 @@ function assertKnownFields(
   row: number,
 ): void {
   if (DataType.isStruct(type)) {
-    if (!isRecord(value)) {
+    if (
+      typeof value !== "object" ||
+      value === null ||
+      Array.isArray(value) ||
+      ArrayBuffer.isView(value)
+    ) {
       return;
     }
-    for (const [name, child] of Object.entries(value)) {
+    // Arrow also accepts a Map from field name to value as a struct.
+    const entries = value instanceof Map ? value : Object.entries(value);
+    for (const [name, child] of entries) {
       if (child === undefined) {
         continue;
       }
@@ -684,22 +690,27 @@ function assertKnownFields(
     return;
   }
 
-  const valueField = collectionValueField(type);
-  if (valueField === undefined || !containsStruct(valueField)) {
+  const fields = collectionFields(type);
+  if (!fields.some(containsStruct)) {
     return;
   }
-  let items: Iterable<[unknown, unknown]> = [];
   if (DataType.isMap(type)) {
+    let entries: [unknown, unknown][] = [];
     if (value instanceof Map) {
-      items = value.entries();
+      entries = [...value];
     } else if (isRecord(value)) {
-      items = Object.entries(value);
+      entries = Object.entries(value);
+    }
+    for (const [index, [key, item]] of entries.entries()) {
+      // An object as key has no readable form, so its position is named.
+      const name = typeof key === "object" ? index : String(key);
+      assertKnownFields(key, fields[0].type, `${label}[${name}]`, row);
+      assertKnownFields(item, fields[1].type, `${label}[${name}]`, row);
     }
   } else if (Array.isArray(value)) {
-    items = value.entries();
-  }
-  for (const [key, item] of items) {
-    assertKnownFields(item, valueField.type, `${label}[${key}]`, row);
+    for (const [index, item] of value.entries()) {
+      assertKnownFields(item, fields[0].type, `${label}[${index}]`, row);
+    }
   }
 }
 

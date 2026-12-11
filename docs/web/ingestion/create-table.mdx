@@ -146,7 +146,8 @@ other binary columns whose payloads should load on demand, declare a [blob colum
 
 The same applies to the fields of structs inside lists and maps. In TypeScript, a field that such a
 struct leaves out is stored as null. If you need a default like `0` or `""`, set it in the data.
-A field that is not in the schema is rejected.
+A field that is not in the schema is rejected. Remove or rename such fields before you write the data, or
+add them to the table schema. Earlier TypeScript versions dropped them without an error.
 
 For Python ingestion, malformed vectors fail by default (`on_bad_vectors="error"`). This includes
 vectors with incorrect sizes, NaNs, or null components, including pandas NaNs converted to Arrow
