@@ -2374,6 +2374,9 @@ class Table(ABC):
         client. Use
         ``table.search().to_arrow()`` to read them through the server.
 
+        Use PyLance 16.0.0b13 or later for cosine distances from dense PQ/SQ
+        indexes in the same units as LanceDB search.
+
         Returns
         -------
         lance.LanceDataset
@@ -5432,6 +5435,152 @@ class Table(ABC):
         """Remember a ``_rowid`` refusal, so later hybrid queries skip it."""
 
 
+def _normalize_base_store_params(
+    base_store_params: Optional[Dict[str, Dict[str, str]]],
+) -> Optional[Dict[str, Dict[str, str]]]:
+    if not base_store_params:
+        return None
+    return {prefix: dict(opts) for prefix, opts in base_store_params.items()}
+
+
+def _is_base_scoped_option_key(key: str) -> bool:
+    if not key.startswith("base_"):
+        return False
+    dot = key.find(".")
+    return dot > 5 and key[5:dot].isdigit()
+
+
+def _prefix_covers_uri(prefix: str, target: str) -> bool:
+    if prefix == target:
+        return True
+    normalized = prefix.rstrip("/")
+    return target.startswith(normalized + "/")
+
+
+def _caller_base_store_params_for_namespace(
+    explicit_base_store_params: Optional[Dict[str, Dict[str, str]]],
+    resolved_prefixes: Iterable[str],
+    manifest_base_paths: Dict[int, str],
+    caller_storage_options: Optional[Dict[str, str]],
+    *,
+    include_caller_scoped: bool,
+) -> Optional[Dict[str, Dict[str, str]]]:
+    """Build caller-originated ``base_store_params`` for a namespace-backed table.
+
+    - Explicit caller ``base_store_params`` are preserved verbatim, and child
+      paths already covered by an explicit caller prefix grant never get a
+      narrower synthesized child binding that would shadow the parent grant.
+    - Non-explicit authorized prefixes never copy live namespace-vended options.
+      When ``include_caller_scoped`` is True (for ``to_lance()``), only caller
+      ``base_<id>.*`` keys matching the authoritative manifest ``base.id`` are
+      included. When False (for durable pickle state), bare ``{}`` path grants
+      are recorded so caller ``storage_options`` travel separately and are bound
+      by manifest ID on reopen alongside fresh namespace metadata.
+    """
+    result = _normalize_base_store_params(explicit_base_store_params) or {}
+    explicit_prefixes = tuple(result.keys())
+    path_to_id = {path: base_id for base_id, path in manifest_base_paths.items()}
+    caller_by_id: Dict[int, Dict[str, str]] = {}
+    if include_caller_scoped and caller_storage_options:
+        for key, value in caller_storage_options.items():
+            if _is_base_scoped_option_key(key):
+                dot = key.find(".")
+                base_id = int(key[5:dot])
+                caller_by_id.setdefault(base_id, {})[key[dot + 1 :]] = value
+
+    for prefix in resolved_prefixes:
+        if any(_prefix_covers_uri(explicit, prefix) for explicit in explicit_prefixes):
+            continue
+        if include_caller_scoped:
+            base_id = path_to_id.get(prefix)
+            result[prefix] = (
+                dict(caller_by_id.get(base_id, {})) if base_id is not None else {}
+            )
+        else:
+            result[prefix] = {}
+    return result or None
+
+
+def _open_lance_dataset_from_namespace(
+    lance_mod: Any,
+    namespace_client: Any,
+    table_id: List[str],
+    version: int,
+    *,
+    branch: Optional[str] = None,
+    storage_options: Optional[Dict[str, str]] = None,
+    **kwargs: Any,
+) -> Any:
+    """Open a namespace-backed ``LanceDataset`` at ``(branch, version)``.
+
+    Matches PyLance ``lance.dataset(namespace_client=...)`` for primary-store
+    credential resolution and dynamic refresh (PyLance 16.0.0b14 only attaches
+    ``LanceNamespaceStorageOptionsProvider`` when initial ``storage_options``
+    are supplied), while stripping any namespace-returned ``base_<id>.*`` keys
+    so per-base vended credentials never enter ``LanceDataset._storage_options``
+    or ``LanceDataset.__getstate__()``.
+    """
+    from lance.namespace import DescribeTableRequest
+
+    resp = namespace_client.describe_table(
+        DescribeTableRequest(id=table_id, version=None)
+    )
+    root_uri = resp.location
+    if root_uri is None:
+        raise ValueError("Namespace did not return a 'location' for the table")
+    if resp.storage_options is not None:
+        ns_primary_opts = {
+            k: v
+            for k, v in resp.storage_options.items()
+            if not _is_base_scoped_option_key(k)
+        }
+        storage_options = {**(storage_options or {}), **ns_primary_opts}
+    managed_versioning = bool(resp.managed_versioning)
+
+    if branch is not None:
+        root_uri = root_uri.rstrip("/")
+        uri = f"{root_uri}/tree/{branch}"
+        serialized_branch_root = (root_uri, branch)
+    else:
+        uri = root_uri
+        serialized_branch_root = None
+
+    return lance_mod.LanceDataset(
+        uri,
+        version=version,
+        storage_options=storage_options,
+        namespace_client=namespace_client,
+        table_id=table_id,
+        namespace_client_managed_versioning=managed_versioning,
+        _serialized_branch_root=serialized_branch_root,
+        **kwargs,
+    )
+
+
+def _open_lance_dataset_at_branch(
+    lance_mod: Any,
+    root_uri: Optional[str],
+    branch: str,
+    version: int,
+    *,
+    storage_options: Optional[Dict[str, str]] = None,
+    **kwargs: Any,
+) -> Any:
+    """Open a named branch at ``version`` directly on initial load while
+    retaining ``root_uri`` as primary table root authority."""
+    if root_uri is None:
+        raise ValueError("Table URI is required to open a branch as a Lance dataset")
+    root_uri = root_uri.rstrip("/")
+    branch_uri = f"{root_uri}/tree/{branch}"
+    return lance_mod.LanceDataset(
+        branch_uri,
+        version=version,
+        storage_options=storage_options,
+        _serialized_branch_root=(root_uri, branch),
+        **kwargs,
+    )
+
+
 class LanceTable(Table):
     """
     A table in a LanceDB database.
@@ -5460,6 +5609,10 @@ class LanceTable(Table):
         managed_versioning: Optional[bool] = None,
         pushdown_operations: Optional[set] = None,
         route_pushdown_to_rust: bool = False,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        allow_external_blob_outside_bases: bool = False,
+        branch: Optional[str] = None,
+        version: Optional[int] = None,
         _async: AsyncTable = None,
     ):
         if namespace_path is None:
@@ -5480,9 +5633,32 @@ class LanceTable(Table):
         # Rust instead of calling the Python ``namespace_client.query_table``
         # directly, or reads silently bypass read-freshness (stale results).
         self._route_pushdown_to_rust = route_pushdown_to_rust
+        self._base_store_params = (
+            _normalize_base_store_params(base_store_params)
+            if base_store_params is not None
+            else (
+                _normalize_base_store_params(
+                    getattr(_async, "_base_store_params", None)
+                )
+                if _async is not None
+                else None
+            )
+        )
+        self._allow_external_blob_outside_bases = (
+            allow_external_blob_outside_bases
+            if allow_external_blob_outside_bases
+            else (
+                getattr(_async, "_allow_external_blob_outside_bases", False)
+                if _async is not None
+                else False
+            )
+        )
         if _async is not None:
             self._table = _async
         else:
+            target_branch = (
+                branch if (branch is not None and branch != "main") else None
+            )
             self._table = LOOP.run(
                 connection._conn.open_table(
                     name,
@@ -5492,6 +5668,10 @@ class LanceTable(Table):
                     location=location,
                     namespace_client=namespace_client,
                     managed_versioning=managed_versioning,
+                    base_store_params=base_store_params,
+                    allow_external_blob_outside_bases=allow_external_blob_outside_bases,
+                    branch=target_branch,
+                    version=version,
                 )
             )
         # Take queries read the pushdown set from the inner table.
@@ -5499,7 +5679,7 @@ class LanceTable(Table):
         # These coordinates live on the Python wrapper: the native table only
         # reports its current branch and version, not whether it is pinned.
         self._branch = self._table.current_branch()
-        self._checkout_version: Optional[int] = None
+        self._checkout_version: Optional[int] = version
 
     def _pickle_connection_state(self) -> str:
         """Serialize the connection, rejecting state a worker cannot recreate."""
@@ -5573,6 +5753,17 @@ class LanceTable(Table):
         # here would turn it into an explicit table provider.
         namespace_client = state.get("namespace_client")
 
+        base_store_params = state.get("base_store_params")
+        allow_external_blob_outside_bases = state.get(
+            "allow_external_blob_outside_bases", False
+        )
+        version = state["checkout_version"]
+        snapshot_branch = state["branch"]
+        # Older pickle states recorded only the visible snapshot branch.
+        tracking_branch = state.get("tracking_branch", snapshot_branch)
+        # Open the saved snapshot directly on initial load so a later external
+        # base added to `main` after the branch forked cannot reject reopen.
+        initial_branch = snapshot_branch if version is not None else tracking_branch
         async_table = LOOP.run(
             async_connection.open_table(
                 state["name"],
@@ -5582,6 +5773,10 @@ class LanceTable(Table):
                 location=state["location"],
                 namespace_client=namespace_client,
                 managed_versioning=state["managed_versioning"],
+                base_store_params=base_store_params,
+                allow_external_blob_outside_bases=allow_external_blob_outside_bases,
+                branch=initial_branch,
+                version=version,
             )
         )
         table = cls(
@@ -5595,18 +5790,17 @@ class LanceTable(Table):
             managed_versioning=state["managed_versioning"],
             pushdown_operations=state["pushdown_operations"],
             route_pushdown_to_rust=state["route_pushdown_to_rust"],
+            base_store_params=base_store_params,
+            allow_external_blob_outside_bases=allow_external_blob_outside_bases,
             _async=async_table,
         )
+        table._branch = snapshot_branch
+        table._checkout_version = version
 
-        version = state["checkout_version"]
-        # Older pickle states recorded only the visible snapshot branch.
-        tracking_branch = state.get("tracking_branch", state["branch"])
-        if tracking_branch is not None:
-            table = table.branches.checkout(tracking_branch)
-        if version is not None:
-            LOOP.run(table._table._checkout_snapshot(state["branch"], version))
-            table._branch = state["branch"]
-            table._checkout_version = version
+        # Restore tracking branch before branch identity so cross-branch pinned
+        # snapshots keep their original tracking branch for checkout_latest()/restore().
+        if version is not None and tracking_branch != snapshot_branch:
+            LOOP.run(table._table._set_tracking_branch(tracking_branch))
         # Apply after checkout so a foreign snapshot remains readable even if
         # the original branch was replaced while the handle was serialized.
         identifier = state.get("tracking_branch_identifier")
@@ -5615,7 +5809,12 @@ class LanceTable(Table):
         return table
 
     def __getstate__(self) -> dict[str, Any]:
-        """Return a process-independent state for pickle-based workers."""
+        """Return a process-independent state for pickle-based workers.
+
+        Caller-supplied static ``base_store_params`` are included so workers can
+        reopen external bases without re-supplying them. Namespace-vended
+        credentials are never snapshotted and are fetched fresh on reopen.
+        """
         if self._conn.uri.startswith("memory://"):
             # In-memory databases cannot be reopened by name in another process.
             # Keep the established behavior of exporting the visible table.
@@ -5627,6 +5826,76 @@ class LanceTable(Table):
             "namespace_client": self._namespace_client_for_pickle(),
             **self._reopen_state(),
         }
+
+    def _is_namespace_backed(self) -> bool:
+        if self._namespace_client is not None:
+            return True
+        if getattr(self._conn, "_namespace_client", None) is not None:
+            return True
+        conn_uri = getattr(self._conn, "uri", "")
+        return get_uri_scheme(conn_uri) == "namespace"
+
+    def _effective_base_store_params(
+        self, *, include_connection_root: bool = True
+    ) -> Optional[Dict[str, Dict[str, str]]]:
+        """Resolve static per-base storage options carried by the live handle
+        for immediate local use (e.g. ``to_lance()``).
+
+        Non-exportable Rust object store wrappers and dynamic credential
+        providers on base bindings are not serialized into static dicts.
+        """
+        if not self._table._inner._is_native():
+            return _normalize_base_store_params(self._base_store_params)
+        resolved = LOOP.run(self._table._base_storage_options())
+        if not include_connection_root:
+            conn_uri = getattr(self._conn, "uri", None)
+            explicit_prefixes = self._base_store_params or {}
+            resolved = {
+                prefix: opts
+                for prefix, opts in resolved.items()
+                if prefix != conn_uri or prefix in explicit_prefixes
+            }
+        return _normalize_base_store_params(resolved)
+
+    def _caller_storage_options(self) -> Optional[Dict[str, str]]:
+        merged: Dict[str, str] = {}
+        conn_opts = getattr(self._conn, "storage_options", None)
+        if conn_opts:
+            merged.update(conn_opts)
+        if self._storage_options:
+            merged.update(self._storage_options)
+        return merged or None
+
+    def _durable_base_store_params(
+        self, *, include_caller_scoped: bool = False
+    ) -> Optional[Dict[str, Dict[str, str]]]:
+        """Caller-originated per-base grants safe for durable state or ``to_lance()``.
+
+        For non-namespace tables this exports the live handle's resolved caller
+        grants (excluding the implicit connection DB root). For namespace-backed
+        tables, live namespace-vended ``base_<id>.*`` options are never copied;
+        explicit caller ``base_store_params`` are kept verbatim and non-explicit
+        manifest bases use either bare path grants (pickle) or caller-only
+        ``base_<id>.*`` matched by authoritative manifest ``base.id`` (``to_lance``).
+        """
+        if not self._is_namespace_backed():
+            return self._effective_base_store_params(include_connection_root=False)
+        if not self._table._inner._is_native():
+            return _normalize_base_store_params(self._base_store_params)
+
+        resolved = LOOP.run(self._table._base_storage_options())
+        manifest_base_paths = (
+            LOOP.run(self._table._manifest_base_paths())
+            if include_caller_scoped
+            else {}
+        )
+        return _caller_base_store_params_for_namespace(
+            self._base_store_params,
+            resolved.keys(),
+            manifest_base_paths,
+            self._caller_storage_options(),
+            include_caller_scoped=include_caller_scoped,
+        )
 
     def _reopen_state(self) -> dict[str, Any]:
         """Arguments for ``_open_from_pickle_state``, minus the connection."""
@@ -5645,6 +5914,10 @@ class LanceTable(Table):
             "managed_versioning": self._managed_versioning,
             "pushdown_operations": set(self._pushdown_operations),
             "route_pushdown_to_rust": self._route_pushdown_to_rust,
+            "base_store_params": self._durable_base_store_params(),
+            "allow_external_blob_outside_bases": (
+                self._allow_external_blob_outside_bases
+            ),
             "branch": self._branch,
             "tracking_branch": self._table._inner._tracking_branch(),
             "tracking_branch_identifier": LOOP.run(
@@ -5753,6 +6026,10 @@ class LanceTable(Table):
         namespace_client: Optional[Any] = None,
         managed_versioning: Optional[bool] = None,
         pushdown_operations: Optional[set] = None,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        allow_external_blob_outside_bases: bool = False,
+        branch: Optional[str] = None,
+        version: Optional[int] = None,
     ):
         if namespace_path is None:
             namespace_path = []
@@ -5766,6 +6043,10 @@ class LanceTable(Table):
             namespace_client=namespace_client,
             managed_versioning=managed_versioning,
             pushdown_operations=pushdown_operations,
+            base_store_params=base_store_params,
+            allow_external_blob_outside_bases=allow_external_blob_outside_bases,
+            branch=branch,
+            version=version,
         )
 
         # check the dataset exists
@@ -5788,7 +6069,24 @@ class LanceTable(Table):
         return _table_path(self._conn.uri, self.name)
 
     def to_lance(self, **kwargs) -> lance.LanceDataset:
-        """Return the LanceDataset backing this table."""
+        """Return the LanceDataset backing this table.
+
+        Use PyLance 16.0.0b13 or later for cosine distances from dense PQ/SQ
+        indexes in the same units as LanceDB search.
+
+        For namespace-backed tables, caller-supplied ``base_store_params`` and
+        static caller ``base_<id>.*`` overrides are forwarded; namespace-vended
+        per-base ``base_<id>.*`` credentials are stripped and never exported
+        into PyLance's static ``base_store_params`` or ``_storage_options``
+        (pass explicit ``base_store_params`` in ``kwargs`` when local-only
+        static base credentials are required). Primary table storage options
+        returned by ``describe_table()`` are passed to PyLance so
+        credential-protected primary tables stay readable and refreshable via
+        ``LanceNamespaceStorageOptionsProvider``; because PyLance 16.0.0b14
+        serializes ``LanceDataset._storage_options`` in ``__getstate__``,
+        pickle the ``LanceTable`` handle instead when rotating primary
+        credentials must not enter serialized state.
+        """
         try:
             import lance
         except ImportError:
@@ -5798,11 +6096,9 @@ class LanceTable(Table):
             )
 
         branch = self.current_branch()
-        version = None if branch is not None else self.version
+        table_version = self.version
         # Pass caller options and let Lance resolve and refresh namespace credentials.
-        storage_options = self._conn.storage_options
-        if self._storage_options:
-            storage_options = {**(storage_options or {}), **self._storage_options}
+        storage_options = self._caller_storage_options()
 
         namespace_client = self._namespace_client
         if namespace_client is None:
@@ -5811,25 +6107,49 @@ class LanceTable(Table):
                 namespace_client = self._conn.namespace_client()
                 self._namespace_client = namespace_client
 
+        if "base_store_params" not in kwargs:
+            if self._is_namespace_backed():
+                resolved_base_params = self._durable_base_store_params(
+                    include_caller_scoped=True
+                )
+            else:
+                resolved_base_params = self._effective_base_store_params(
+                    include_connection_root=True
+                )
+            if resolved_base_params:
+                kwargs["base_store_params"] = resolved_base_params
+        if self._allow_external_blob_outside_bases:
+            read_params = dict(kwargs.get("read_params") or {})
+            read_params.setdefault("allow_external_blob_outside_bases", True)
+            kwargs["read_params"] = read_params
+
         if namespace_client is not None:
             table_id = self._namespace_path + [self.name]
-            ds = lance.dataset(
-                version=version,
-                storage_options=storage_options,
-                namespace_client=namespace_client,
-                table_id=table_id,
-                **kwargs,
-            )
-        else:
-            ds = lance.dataset(
-                self._dataset_path,
-                version=version,
+            return _open_lance_dataset_from_namespace(
+                lance,
+                namespace_client,
+                table_id,
+                table_version,
+                branch=branch,
                 storage_options=storage_options,
                 **kwargs,
             )
+
         if branch is not None:
-            ds = ds.checkout_version((branch, self.version))
-        return ds
+            return _open_lance_dataset_at_branch(
+                lance,
+                self._dataset_path,
+                branch,
+                table_version,
+                storage_options=storage_options,
+                **kwargs,
+            )
+        return lance.dataset(
+            self._dataset_path,
+            version=table_version,
+            storage_options=storage_options,
+            **kwargs,
+        )
 
     def __datafusion_table_provider__(self, session: object) -> object:
         return self._inner.__datafusion_table_provider__(session)
@@ -6023,6 +6343,8 @@ class LanceTable(Table):
             pushdown_operations=self._pushdown_operations,
             route_pushdown_to_rust=self._route_pushdown_to_rust,
             location=self._location,
+            base_store_params=self._base_store_params,
+            allow_external_blob_outside_bases=self._allow_external_blob_outside_bases,
             _async=async_table,
         )
         # The native handle knows its branch but not whether this wrapper is a
@@ -7193,6 +7515,8 @@ class LanceTable(Table):
                 allow_external_blob_outside_bases=allow_external_blob_outside_bases,
             )
         )
+        self._base_store_params = None
+        self._allow_external_blob_outside_bases = False
         self._branch = self._table.current_branch()
         self._checkout_version = None
         return self
@@ -8611,8 +8935,12 @@ class AsyncTable:
         *,
         namespace_path: Optional[List[str]] = None,
         namespace_client: Optional[Any] = None,
+        namespace_conn: Optional[Any] = None,
         pushdown_operations: Optional[set] = None,
         route_pushdown_to_rust: bool = False,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        allow_external_blob_outside_bases: bool = False,
+        storage_options: Optional[Dict[str, str]] = None,
     ):
         """Create a new AsyncTable object.
 
@@ -8624,23 +8952,32 @@ class AsyncTable:
         self._inner = table
         self._namespace_path = namespace_path or []
         self._namespace_client = namespace_client
+        self._namespace_conn = namespace_conn
         self._pushdown_operations = pushdown_operations or set()
         # See LanceTable.__init__: defer QueryTable pushdown to Rust (which emits
         # the read-freshness header) for natively-built namespace clients.
         self._route_pushdown_to_rust = route_pushdown_to_rust
+        self._base_store_params = _normalize_base_store_params(base_store_params)
+        self._allow_external_blob_outside_bases = allow_external_blob_outside_bases
+        self._storage_options = dict(storage_options) if storage_options else None
 
     def _set_namespace_context(
         self,
         *,
         namespace_path: Optional[List[str]] = None,
         namespace_client: Optional[Any] = None,
+        namespace_conn: Optional[Any] = None,
         pushdown_operations: Optional[set] = None,
         route_pushdown_to_rust: bool = False,
+        storage_options: Optional[Dict[str, str]] = None,
     ) -> "AsyncTable":
         self._namespace_path = namespace_path or []
         self._namespace_client = namespace_client
+        self._namespace_conn = namespace_conn
         self._pushdown_operations = pushdown_operations or set()
         self._route_pushdown_to_rust = route_pushdown_to_rust
+        if storage_options is not None:
+            self._storage_options = dict(storage_options)
         return self
 
     def __repr__(self):
@@ -8942,6 +9279,9 @@ class AsyncTable:
         [to_arrow][lancedb.table.AsyncTable.to_arrow] or
         [query][lancedb.table.AsyncTable.query] to read them through the server.
 
+        Use PyLance 16.0.0b13 or later for cosine distances from dense PQ/SQ
+        indexes in the same units as LanceDB search.
+
         Parameters
         ----------
         **kwargs
@@ -8971,20 +9311,72 @@ class AsyncTable:
                 "Please install with `pip install pylance`."
             )
 
-        # lance.dataset() can't open a branch directly, so open the base table
-        # and check out the branch ref (a None branch resolves to main).
         branch = self.current_branch()
         table_version = await self.version()
-        version = None if branch is not None else table_version
-        ds = lance.dataset(
-            await self.uri(),
-            version=version,
-            storage_options=await self.latest_storage_options(),
+        namespace_client = self._namespace_client
+        if namespace_client is None and self._namespace_conn is not None:
+            namespace_client = await self._namespace_conn.namespace_client()
+            self._namespace_client = namespace_client
+        if "base_store_params" not in kwargs:
+            if namespace_client is not None:
+                resolved = await self._base_storage_options()
+                manifest_base_paths = await self._manifest_base_paths()
+                resolved_base_params = _caller_base_store_params_for_namespace(
+                    self._base_store_params,
+                    resolved.keys(),
+                    manifest_base_paths,
+                    self._storage_options,
+                    include_caller_scoped=True,
+                )
+            else:
+                resolved_base_params = _normalize_base_store_params(
+                    await self._base_storage_options()
+                )
+            if resolved_base_params:
+                kwargs["base_store_params"] = resolved_base_params
+        if self._allow_external_blob_outside_bases:
+            read_params = dict(kwargs.get("read_params") or {})
+            read_params.setdefault("allow_external_blob_outside_bases", True)
+            kwargs["read_params"] = read_params
+
+        if namespace_client is not None:
+            table_id = self._namespace_path + [self.name]
+            return _open_lance_dataset_from_namespace(
+                lance,
+                namespace_client,
+                table_id,
+                table_version,
+                branch=branch,
+                storage_options=self._storage_options,
+                **kwargs,
+            )
+
+        root_uri = await self.uri()
+        storage_options = await self.latest_storage_options()
+        if branch is not None:
+            return _open_lance_dataset_at_branch(
+                lance,
+                root_uri,
+                branch,
+                table_version,
+                storage_options=storage_options,
+                **kwargs,
+            )
+        return lance.dataset(
+            root_uri,
+            version=table_version,
+            storage_options=storage_options,
             **kwargs,
         )
-        if branch is not None:
-            ds = ds.checkout_version((branch, table_version))
-        return ds
+
+    async def _base_storage_options(self) -> Dict[str, Dict[str, str]]:
+        return await self._inner.base_storage_options()
+
+    async def _manifest_base_paths(self) -> Dict[int, str]:
+        return await self._inner._manifest_base_paths()
+
+    async def _set_tracking_branch(self, branch: Optional[str] = None) -> None:
+        await self._inner._set_tracking_branch(branch)
 
     async def to_pandas(self, blob_mode: BlobMode = "lazy", **kwargs) -> "pd.DataFrame":
         """Return the table as a pandas DataFrame.
@@ -11587,7 +11979,17 @@ class AsyncTable:
         Branches are isolated, writable lines of history forked from another
         branch (or version). Writes on a branch do not affect ``main``.
         """
-        return AsyncBranches(self._inner)
+        return AsyncBranches(
+            self._inner,
+            namespace_path=self._namespace_path,
+            namespace_client=self._namespace_client,
+            namespace_conn=self._namespace_conn,
+            pushdown_operations=self._pushdown_operations,
+            route_pushdown_to_rust=self._route_pushdown_to_rust,
+            base_store_params=self._base_store_params,
+            allow_external_blob_outside_bases=self._allow_external_blob_outside_bases,
+            storage_options=self._storage_options,
+        )
 
     def current_branch(self) -> Optional[str]:
         """The branch of the visible snapshot, or ``None`` for ``main``.
@@ -12512,8 +12914,28 @@ class AsyncTags:
 class AsyncBranches:
     """Async table branch manager."""
 
-    def __init__(self, table):
+    def __init__(
+        self,
+        table,
+        *,
+        namespace_path: Optional[List[str]] = None,
+        namespace_client: Optional[Any] = None,
+        namespace_conn: Optional[Any] = None,
+        pushdown_operations: Optional[set] = None,
+        route_pushdown_to_rust: bool = False,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        allow_external_blob_outside_bases: bool = False,
+        storage_options: Optional[Dict[str, str]] = None,
+    ):
         self._table = table
+        self._namespace_path = namespace_path or []
+        self._namespace_client = namespace_client
+        self._namespace_conn = namespace_conn
+        self._pushdown_operations = pushdown_operations or set()
+        self._route_pushdown_to_rust = route_pushdown_to_rust
+        self._base_store_params = _normalize_base_store_params(base_store_params)
+        self._allow_external_blob_outside_bases = allow_external_blob_outside_bases
+        self._storage_options = dict(storage_options) if storage_options else None
 
     async def list(self) -> Dict[str, Any]:
         """List all branches, mapping name to branch metadata."""
@@ -12550,7 +12972,17 @@ class AsyncBranches:
         inner = await self._table.branches.create(
             name, from_ref, from_version, from_tag=from_tag
         )
-        return AsyncTable(inner)
+        return AsyncTable(
+            inner,
+            namespace_path=self._namespace_path,
+            namespace_client=self._namespace_client,
+            namespace_conn=self._namespace_conn,
+            pushdown_operations=self._pushdown_operations,
+            route_pushdown_to_rust=self._route_pushdown_to_rust,
+            base_store_params=self._base_store_params,
+            allow_external_blob_outside_bases=self._allow_external_blob_outside_bases,
+            storage_options=self._storage_options,
+        )
 
     async def checkout(self, name: str, version: Optional[int] = None) -> "AsyncTable":
         """Check out an existing branch and return a handle scoped to it.
@@ -12564,7 +12996,17 @@ class AsyncBranches:
             handle is a read-only view of that version; when omitted it tracks
             the branch's latest and stays writable.
         """
-        return AsyncTable(await self._table.branches.checkout(name, version))
+        return AsyncTable(
+            await self._table.branches.checkout(name, version),
+            namespace_path=self._namespace_path,
+            namespace_client=self._namespace_client,
+            namespace_conn=self._namespace_conn,
+            pushdown_operations=self._pushdown_operations,
+            route_pushdown_to_rust=self._route_pushdown_to_rust,
+            base_store_params=self._base_store_params,
+            allow_external_blob_outside_bases=self._allow_external_blob_outside_bases,
+            storage_options=self._storage_options,
+        )
 
     async def delete(self, name: str) -> None:
         """Delete a branch."""

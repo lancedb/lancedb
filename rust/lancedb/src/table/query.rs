@@ -1145,13 +1145,13 @@ async fn create_scanner_plan(
             message: "query_parallelism is unsupported by the batch IVF search plan".into(),
         });
     }
-    let normalized_l2_indices = normalized_l2_ann_indices(plan.as_ref()).await?;
-    if !normalized_l2_indices.is_empty() {
-        // Rebuild only the affected ANN nodes with internal normalized squared-L2
-        // bounds. Exact branches keep the public cosine bounds from `plan`.
+    let xtr_indices = cosine_xtr_ann_indices(&plan).await?;
+    if !xtr_indices.is_empty() {
+        // XTR token ANN uses squared L2 bounds. The document scorer consumes
+        // cosine distances, as do the scanner's dense vector paths.
         let candidate_bounds = (
-            options.lower_bound.map(|bound| bound / COSINE_ANN_SCALE),
-            options.upper_bound.map(|bound| bound / COSINE_ANN_SCALE),
+            options.lower_bound.map(|bound| bound / XTR_COSINE_SCALE),
+            options.upper_bound.map(|bound| bound / XTR_COSINE_SCALE),
         );
         let internal_plan = if candidate_bounds != (None, None) {
             scanner.distance_range(candidate_bounds.0, candidate_bounds.1);
@@ -1162,12 +1162,7 @@ async fn create_scanner_plan(
         } else {
             plan.clone()
         };
-        plan = normalize_ann_branches(
-            plan,
-            internal_plan,
-            &normalized_l2_indices,
-            candidate_bounds,
-        )?;
+        plan = normalize_xtr_tokens(plan, internal_plan, &xtr_indices, candidate_bounds)?;
     }
 
     Ok(plan)
@@ -1270,73 +1265,28 @@ fn leaf_field_paths(schema: &Schema) -> Vec<String> {
 
 //Helper functions below
 
-const COSINE_ANN_SCALE: f32 = 0.5;
+const XTR_COSINE_SCALE: f32 = 0.5;
 
-#[derive(Clone, Copy)]
-enum AnnExecRef<'a> {
-    Single(&'a ANNIvfSubIndexExec),
-    Batch(&'a ANNIvfBatchExec),
+fn cosine_xtr_ann(plan: &dyn ExecutionPlan) -> Option<&ANNIvfSubIndexExec> {
+    let ann = plan.downcast_ref::<ANNIvfSubIndexExec>()?;
+    let query = ann.query();
+    let field = ann.dataset().schema().field(&query.column)?;
+    (query.metric_type == Some(LanceDistanceType::Cosine)
+        && matches!(field.data_type(), DataType::List(_)))
+    .then_some(ann)
 }
 
-impl<'a> AnnExecRef<'a> {
-    fn from_plan(plan: &'a dyn ExecutionPlan) -> Option<Self> {
-        if let Some(single) = plan.downcast_ref::<ANNIvfSubIndexExec>() {
-            return Some(Self::Single(single));
-        }
-        plan.downcast_ref::<ANNIvfBatchExec>().map(Self::Batch)
-    }
-
-    fn query(self) -> &'a lance_index::vector::Query {
-        match self {
-            Self::Single(ann) => ann.query(),
-            Self::Batch(ann) => ann.query(),
-        }
-    }
-
-    fn dataset(self) -> &'a Arc<lance::Dataset> {
-        match self {
-            Self::Single(ann) => ann.dataset(),
-            Self::Batch(ann) => ann.dataset(),
-        }
-    }
-
-    fn indices(self) -> &'a [lance_table::format::IndexMetadata] {
-        match self {
-            Self::Single(ann) => ann.indices(),
-            Self::Batch(ann) => ann.indices(),
-        }
-    }
-
-    fn query_count(self) -> Option<usize> {
-        match self {
-            Self::Single(_) => None,
-            Self::Batch(ann) => Some(ann.query_count()),
-        }
-    }
-
-    fn same_kind(self, other: Self) -> bool {
-        matches!(
-            (self, other),
-            (Self::Single(_), Self::Single(_)) | (Self::Batch(_), Self::Batch(_))
-        )
-    }
-}
-
-/// Find ANN index segments that still need LanceDB's cosine conversion.
-///
-/// Cosine PQ and SQ indices report squared L2 over unit vectors, which is twice
-/// the cosine distance. Lance's scanner already converts IVF_RQ scores and
-/// bounds, and flat indices calculate cosine directly.
-async fn normalized_l2_ann_indices(plan: &dyn ExecutionPlan) -> Result<HashSet<uuid::Uuid>> {
-    let mut ann_plans = Vec::new();
-    find_ann_plans(plan, &mut ann_plans);
+/// Find the quantized XTR segments that score tokens in squared L2 units.
+async fn cosine_xtr_ann_indices(plan: &Arc<dyn ExecutionPlan>) -> Result<HashSet<uuid::Uuid>> {
+    let mut ann_plans = VecDeque::new();
+    collect_xtr_tokens(plan, &mut ann_plans);
 
     let mut checked = HashSet::new();
     let mut normalized_l2 = HashSet::new();
-    for ann in ann_plans {
-        if ann.query().metric_type != Some(LanceDistanceType::Cosine) {
-            continue;
-        }
+    for ann in ann_plans
+        .iter()
+        .filter_map(|plan| cosine_xtr_ann(plan.as_ref()))
+    {
         let uuids: Vec<_> = ann
             .indices()
             .iter()
@@ -1362,58 +1312,43 @@ async fn normalized_l2_ann_indices(plan: &dyn ExecutionPlan) -> Result<HashSet<u
     Ok(normalized_l2)
 }
 
-/// Normalize affected ANN outputs before their parent plan nodes consume them.
-///
-/// This is used by planners that do not support distance ranges, such as the MemWAL
-/// LSM planner. The standard scanner path rebuilds a second plan when it also needs
-/// to translate range bounds, then calls [`normalize_ann_branches`] directly.
-pub(super) async fn normalize_cosine_ann_branches(
+/// Normalize XTR token scores for plans without distance bounds.
+async fn normalize_unbounded_xtr_tokens(
     plan: Arc<dyn ExecutionPlan>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let normalized_l2_indices = normalized_l2_ann_indices(plan.as_ref()).await?;
-    if normalized_l2_indices.is_empty() {
+    let xtr_indices = cosine_xtr_ann_indices(&plan).await?;
+    if xtr_indices.is_empty() {
         return Ok(plan);
     }
-    normalize_ann_branches(plan.clone(), plan, &normalized_l2_indices, (None, None))
+    normalize_xtr_tokens(plan.clone(), plan, &xtr_indices, (None, None))
 }
 
-fn find_ann_plans<'a>(plan: &'a dyn ExecutionPlan, ann_plans: &mut Vec<AnnExecRef<'a>>) {
-    if let Some(ann) = AnnExecRef::from_plan(plan) {
-        ann_plans.push(ann);
-        return;
-    }
-    for child in plan.children() {
-        find_ann_plans(child.as_ref(), ann_plans);
-    }
-}
-
-fn collect_ann_plans(
+fn collect_xtr_tokens(
     plan: &Arc<dyn ExecutionPlan>,
     ann_plans: &mut VecDeque<Arc<dyn ExecutionPlan>>,
 ) {
-    if AnnExecRef::from_plan(plan.as_ref()).is_some() {
+    if cosine_xtr_ann(plan.as_ref()).is_some() {
         ann_plans.push_back(plan.clone());
         return;
     }
     for child in plan.children() {
-        collect_ann_plans(child, ann_plans);
+        collect_xtr_tokens(child, ann_plans);
     }
 }
 
-/// Replace normalized-L2 ANN nodes with equivalent nodes that use internal bounds, then
-/// convert their output to the public cosine scale before any generic plan node consumes it.
-fn normalize_ann_branches(
+/// Keep the rescale below each token sort so the XTR scorer sees cosine distances.
+fn normalize_xtr_tokens(
     public_plan: Arc<dyn ExecutionPlan>,
     internal_plan: Arc<dyn ExecutionPlan>,
-    normalized_l2_indices: &HashSet<uuid::Uuid>,
+    xtr_indices: &HashSet<uuid::Uuid>,
     candidate_bounds: (Option<f32>, Option<f32>),
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let mut internal_ann_plans = VecDeque::new();
-    collect_ann_plans(&internal_plan, &mut internal_ann_plans);
-    let normalized = replace_ann_branches(
+    collect_xtr_tokens(&internal_plan, &mut internal_ann_plans);
+    let normalized = replace_xtr_tokens(
         public_plan,
         &mut internal_ann_plans,
-        normalized_l2_indices,
+        xtr_indices,
         candidate_bounds,
     )?;
     if !internal_ann_plans.is_empty() {
@@ -1425,20 +1360,19 @@ fn normalize_ann_branches(
     Ok(normalized)
 }
 
-fn replace_ann_branches(
+fn replace_xtr_tokens(
     public_plan: Arc<dyn ExecutionPlan>,
     internal_ann_plans: &mut VecDeque<Arc<dyn ExecutionPlan>>,
-    normalized_l2_indices: &HashSet<uuid::Uuid>,
+    xtr_indices: &HashSet<uuid::Uuid>,
     candidate_bounds: (Option<f32>, Option<f32>),
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    if let Some(public_ann) = AnnExecRef::from_plan(public_plan.as_ref()) {
+    if let Some(public_ann) = cosine_xtr_ann(public_plan.as_ref()) {
         let internal_plan = internal_ann_plans
             .pop_front()
             .ok_or_else(|| Error::Runtime {
                 message: "internal vector plan was missing an ANN branch".to_string(),
             })?;
-        let internal_ann =
-            AnnExecRef::from_plan(internal_plan.as_ref()).ok_or_else(|| Error::Runtime {
+        let internal_ann = cosine_xtr_ann(internal_plan.as_ref()).ok_or_else(|| Error::Runtime {
                 message: "internal vector plan contained a non-ANN branch where an ANN branch was expected"
                     .to_string(),
             })?;
@@ -1447,12 +1381,7 @@ fn replace_ann_branches(
             .iter()
             .map(|index| &index.uuid)
             .eq(internal_ann.indices().iter().map(|index| &index.uuid));
-        if !public_ann.same_kind(internal_ann)
-            || public_ann.query_count() != internal_ann.query_count()
-            || public_ann.query().column != internal_ann.query().column
-            || public_ann.query().metric_type != internal_ann.query().metric_type
-            || !same_indices
-        {
+        if public_ann.query().column != internal_ann.query().column || !same_indices {
             return Err(Error::Runtime {
                 message: "internal and public vector plans had mismatched ANN branches".to_string(),
             });
@@ -1461,7 +1390,7 @@ fn replace_ann_branches(
         let normalized_count = public_ann
             .indices()
             .iter()
-            .filter(|index| normalized_l2_indices.contains(&index.uuid))
+            .filter(|index| xtr_indices.contains(&index.uuid))
             .count();
         if normalized_count == 0 {
             return Ok(public_plan);
@@ -1472,9 +1401,7 @@ fn replace_ann_branches(
                     .to_string(),
             });
         }
-        // Lance can already translate the original bounds for exact rescoring
-        // (including an unindexed tail). Its sibling flat/exact nodes still
-        // need the public bounds. Select the candidate node independently.
+        // Only the token ANN sees the translated bounds.
         let query = public_ann.query();
         let candidates = if query.lower_bound.map(f32::to_bits)
             == candidate_bounds.0.map(f32::to_bits)
@@ -1484,21 +1411,14 @@ fn replace_ann_branches(
         } else {
             internal_plan
         };
-        return scale_distance_column(candidates, COSINE_ANN_SCALE);
+        return scale_distance_column(candidates, XTR_COSINE_SCALE);
     }
 
     let children = public_plan
         .children()
         .into_iter()
         .cloned()
-        .map(|child| {
-            replace_ann_branches(
-                child,
-                internal_ann_plans,
-                normalized_l2_indices,
-                candidate_bounds,
-            )
-        })
+        .map(|child| replace_xtr_tokens(child, internal_ann_plans, xtr_indices, candidate_bounds))
         .collect::<Result<Vec<_>>>()?;
     Ok(replace_children_if_necessary(public_plan, children)?)
 }
@@ -3258,10 +3178,12 @@ mod tests {
             .create_plan(QueryExecutionOptions::default())
             .await
             .unwrap();
-        let mut ann = Vec::new();
-        find_ann_plans(plan.as_ref(), &mut ann);
-        assert_eq!(ann.len(), 1);
-        assert_eq!(ann[0].query().metric_type, Some(LanceDistanceType::Cosine));
+        assert!(
+            plan.exists(|node| Ok(node
+                .downcast_ref::<ANNIvfSubIndexExec>()
+                .is_some_and(|ann| ann.query().metric_type == Some(LanceDistanceType::Cosine))))
+                .unwrap()
+        );
     }
 
     #[tokio::test]
@@ -3365,6 +3287,271 @@ mod tests {
                 expected,
                 "refine = {refine}, appended = {appended}"
             );
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::sq(crate::index::IndexType::IvfSq)]
+    #[case::hnsw_pq(crate::index::IndexType::IvfHnswPq)]
+    #[case::hnsw_sq(crate::index::IndexType::IvfHnswSq)]
+    #[tokio::test]
+    async fn test_dense_cosine_sdk_range_and_refine(#[case] index_type: crate::index::IndexType) {
+        use arrow::datatypes::Int32Type;
+
+        use crate::index::Index;
+        use crate::index::vector::{
+            IvfHnswPqIndexBuilder, IvfHnswSqIndexBuilder, IvfSqIndexBuilder,
+        };
+
+        let metric = crate::DistanceType::Cosine;
+        let index = match index_type {
+            crate::index::IndexType::IvfSq => Index::IvfSq(
+                IvfSqIndexBuilder::default()
+                    .distance_type(metric)
+                    .num_partitions(1),
+            ),
+            crate::index::IndexType::IvfHnswPq => Index::IvfHnswPq(
+                IvfHnswPqIndexBuilder::default()
+                    .distance_type(metric)
+                    .num_partitions(1)
+                    .num_sub_vectors(1),
+            ),
+            crate::index::IndexType::IvfHnswSq => Index::IvfHnswSq(
+                IvfHnswSqIndexBuilder::default()
+                    .distance_type(metric)
+                    .num_partitions(1),
+            ),
+            _ => unreachable!(),
+        };
+        let similarity = [0.92_f32, 0.75, 0.62, 0.48, 0.23];
+        let make_batch = |ids: std::ops::Range<i32>, cosines: &[f32]| {
+            let values = cosines
+                .iter()
+                .flat_map(|&x| [x, (1.0 - x * x).sqrt(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+            RecordBatch::try_from_iter([
+                ("id", Arc::new(Int32Array::from_iter_values(ids)) as _),
+                (
+                    "vector",
+                    Arc::new(fixed_size_list_array(values.collect(), 8)) as _,
+                ),
+            ])
+            .unwrap()
+        };
+        let all = similarity
+            .into_iter()
+            .chain((0..251).map(|i| -0.2 - 0.003 * i as f32));
+        let conn = crate::connect("memory://").execute().await.unwrap();
+        let table = conn
+            .create_table("dense_cosine", make_batch(0..256, &all.collect::<Vec<_>>()))
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["vector"], index)
+            .execute()
+            .await
+            .unwrap();
+        let query = [1.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let search = table
+            .vector_search(query.as_slice())
+            .unwrap()
+            .distance_type(metric)
+            .nprobes(1)
+            .unwrap()
+            .ef(256)
+            .limit(3);
+        let bounded = search.clone().distance_range(Some(0.2), Some(0.5));
+        let execute = |search: crate::query::VectorQuery| async move {
+            search
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+        };
+        let scores = |batches: &[RecordBatch]| {
+            batches
+                .iter()
+                .flat_map(|batch| {
+                    batch["id"]
+                        .as_primitive::<Int32Type>()
+                        .values()
+                        .iter()
+                        .copied()
+                        .zip(
+                            batch[DIST_COL]
+                                .as_primitive::<Float32Type>()
+                                .values()
+                                .iter()
+                                .copied(),
+                        )
+                })
+                .collect::<Vec<_>>()
+        };
+        let assert_scores = |results: Vec<(i32, f32)>, expected: &[(i32, f32)], tolerance| {
+            assert_eq!(results.len(), expected.len());
+            for ((id, distance), &(expected_id, expected_distance)) in
+                results.into_iter().zip(expected)
+            {
+                assert_eq!(id, expected_id);
+                assert!(
+                    (distance - expected_distance).abs() < tolerance,
+                    "row {id}: distance {distance}, expected {expected_distance} within {tolerance}"
+                );
+            }
+        };
+        assert_scores(
+            scores(&execute(search).await),
+            &[(0, 0.08), (1, 0.25), (2, 0.38)],
+            0.015,
+        );
+        let expected = [(1, 0.25), (2, 0.38)];
+        assert_scores(scores(&execute(bounded.clone()).await), &expected, 0.015);
+        assert_scores(
+            scores(&execute(bounded.clone().refine_factor(1)).await),
+            &expected,
+            1e-6,
+        );
+        let batch = bounded.clone().add_query_vector(query.as_slice()).unwrap();
+        let shared = batch
+            .explain_plan(false)
+            .await
+            .unwrap()
+            .contains("ANNIvfBatch");
+        assert_eq!(shared, index_type == crate::index::IndexType::IvfSq);
+        let batches = execute(batch).await;
+        for query_index in 0..2 {
+            let mut matches = Vec::new();
+            for batch in &batches {
+                for (score, &actual_query) in scores(std::slice::from_ref(batch))
+                    .into_iter()
+                    .zip(batch["query_index"].as_primitive::<Int32Type>().values())
+                {
+                    if actual_query == query_index {
+                        matches.push(score);
+                    }
+                }
+            }
+            assert_scores(matches, &expected, 0.015);
+        }
+        table
+            .add(make_batch(256..257, &[0.7]))
+            .execute()
+            .await
+            .unwrap();
+        assert_scores(
+            scores(&execute(bounded).await),
+            &[(1, 0.25), (256, 0.30), (2, 0.38)],
+            1e-6,
+        );
+    }
+
+    #[tokio::test]
+    async fn test_xtr_cosine_scales_bounded_tokens_before_scoring() {
+        use arrow_array::ListArray;
+        use arrow_buffer::OffsetBuffer;
+        use arrow_schema::Field;
+        use datafusion_physical_plan::sorts::sort::SortExec;
+        use lance::io::exec::MultivectorScoringExec;
+
+        use crate::index::{Index, vector::IvfHnswSqIndexBuilder};
+
+        let values = [1.0_f32, 0.92, 0.75, 0.62, 0.48, 0.23]
+            .into_iter()
+            .flat_map(|x| [x, (1.0 - x * x).sqrt(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            .collect();
+        let tokens = Arc::new(fixed_size_list_array(values, 8));
+        let docs = ListArray::new(
+            Arc::new(Field::new("item", tokens.data_type().clone(), true)),
+            OffsetBuffer::new(vec![0, 1, 2, 3, 4, 5, 6].into()),
+            tokens,
+            None,
+        );
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int32Array::from_iter_values(0..6)) as ArrayRef,
+            ),
+            ("vector", Arc::new(docs) as ArrayRef),
+        ])
+        .unwrap();
+        let conn = crate::connect("memory://").execute().await.unwrap();
+        let table = conn
+            .create_table("xtr_cosine", batch)
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(
+                &["vector"],
+                Index::IvfHnswSq(
+                    IvfHnswSqIndexBuilder::default()
+                        .distance_type(crate::DistanceType::Cosine)
+                        .num_partitions(1),
+                ),
+            )
+            .execute()
+            .await
+            .unwrap();
+        let token = [1.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let query = table
+            .vector_search(token.as_slice())
+            .unwrap()
+            .add_query_vector(token.as_slice())
+            .unwrap()
+            .distance_type(crate::DistanceType::Cosine)
+            .nprobes(1)
+            .unwrap()
+            .ef(64)
+            .limit(2)
+            .select(Select::columns(&["id"]))
+            .distance_range(Some(0.2), Some(0.5));
+        let plan = query
+            .create_plan(QueryExecutionOptions::default())
+            .await
+            .unwrap();
+        assert!(
+            plan.exists(|node| {
+                let Some(scorer) = node.downcast_ref::<MultivectorScoringExec>() else {
+                    return Ok(false);
+                };
+                assert_eq!(scorer.children().len(), 2);
+                for child in scorer.children() {
+                    let sort = child.downcast_ref::<SortExec>().unwrap();
+                    let projection = sort.input().downcast_ref::<ProjectionExec>().unwrap();
+                    let token_ann = projection
+                        .input()
+                        .downcast_ref::<ANNIvfSubIndexExec>()
+                        .unwrap();
+                    assert_eq!(token_ann.query().lower_bound, Some(0.4));
+                    assert_eq!(token_ann.query().upper_bound, Some(1.0));
+                }
+                Ok(true)
+            })
+            .unwrap()
+        );
+
+        let batches = query
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_i32(&batches), [2, 3]);
+        let distances = batches
+            .iter()
+            .flat_map(|batch| {
+                batch[DIST_COL]
+                    .as_primitive::<Float32Type>()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect::<Vec<_>>();
+        for (distance, expected) in distances.into_iter().zip([0.50_f32, 0.76]) {
+            assert!((distance - expected).abs() < 0.03);
         }
     }
 
@@ -3499,9 +3686,10 @@ mod tests {
             .create_plan()
             .await
             .unwrap();
-        let mut ann_plans = Vec::new();
-        find_ann_plans(plan.as_ref(), &mut ann_plans);
-        assert!(!ann_plans.is_empty());
+        assert!(
+            plan.exists(|node| Ok(node.is::<ANNIvfSubIndexExec>()))
+                .unwrap()
+        );
 
         let approximate = table
             .vector_search(query_vector.as_slice())
