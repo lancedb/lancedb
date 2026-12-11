@@ -1609,30 +1609,34 @@ def test_linear_combination_empty_side_keeps_weighted_scores(empty_side):
 
 
 @pytest.mark.parametrize("return_score", ["relevance", "all"])
-def test_linear_combination_fts_only_preserves_null_scores(return_score):
+@pytest.mark.parametrize("empty_side, expected", [("vector", 0.15), ("fts", 0.7)])
+def test_linear_combination_single_side_preserves_null_scores(
+    return_score, empty_side, expected
+):
     reranker = LinearCombinationReranker(
         weight=0.25, fill=0.4, return_score=return_score
     )
-    vector_results = pa.table(
-        {"_rowid": pa.array([], pa.uint64()), "_distance": pa.array([], pa.float32())}
-    )
-    fts_results = pa.table(
-        {
-            "_rowid": pa.array([22, 23], pa.uint64()),
-            "_score": pa.array([0.0, None], pa.float32()),
-        }
-    )
+    row_ids = pa.array([22, 23], pa.uint64())
+    scores = pa.array([0.0, None], pa.float32())
+    vector_results = pa.table({"_rowid": row_ids, "_distance": scores})
+    fts_results = pa.table({"_rowid": row_ids, "_score": scores})
+    if empty_side == "vector":
+        vector_results = vector_results.slice(0, 0)
+        present, missing = "_score", "_distance"
+    else:
+        fts_results = fts_results.slice(0, 0)
+        present, missing = "_distance", "_score"
 
     result = reranker.rerank_hybrid("query", vector_results, fts_results)
 
     assert result["_rowid"].to_pylist() == [22, 23]
     relevance = result["_relevance_score"]
     assert relevance.type == pa.float32()
-    assert relevance[0].as_py() == pytest.approx(0.15)
+    assert relevance[0].as_py() == pytest.approx(expected)
     assert relevance[1].as_py() is None
     if return_score == "all":
-        assert result["_score"].equals(fts_results["_score"])
-        assert result["_distance"].equals(pa.chunked_array([pa.nulls(2, pa.float32())]))
+        assert result[present].combine_chunks().equals(scores)
+        assert result[missing].combine_chunks().equals(pa.nulls(2, pa.float32()))
     else:
         assert result.column_names == ["_rowid", "_relevance_score"]
 
