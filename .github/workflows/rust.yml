@@ -209,15 +209,18 @@ jobs:
       # Limit concurrent compiler and linker work, as in build-no-lock.
       CARGO_BUILD_JOBS: "2"
     steps:
-      # The all-features test binaries and LocalStack image share the runner disk.
-      # This Linux job does not target Android.
-      - name: Free disk space for Linux tests
-        run: sudo rm -rf /usr/local/lib/android/sdk
-        working-directory: ${{ github.workspace }}
+      # The all-features test binaries, restored Cargo cache, and the
+      # LocalStack image all share the runner's 145 GB root disk. The margin
+      # has repeatedly shrunk to zero while Docker extracted LocalStack.
+      # Reclaim unused preinstalled toolchains and, when the runner has a
+      # separate ephemeral disk, move Docker image storage onto it.
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
           lfs: true
+      - name: Free disk space for Linux tests
+        run: bash ci/free_linux_runner_disk.sh
+        working-directory: ${{ github.workspace }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Restore everywhere, but only save from main. Per-PR saves are

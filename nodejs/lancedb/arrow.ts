@@ -1560,7 +1560,17 @@ async function applyEmbeddings<T>(
         "Embedding function did not return an embedding for each input element",
       );
     }
-    const destType = newVectorType(vectors[0].length, innerDestType);
+    // A function may return null for a row it has no embedding for.
+    const dimensions =
+      (vectors as (ArrayLike<number> | null | undefined)[]).find(
+        (vector) => vector != null,
+      )?.length ?? embeddings.function.ndims();
+    if (dimensions === undefined) {
+      throw new Error(
+        "Cannot infer the vector dimension because the embedding function returned no embeddings and does not implement `ndims`",
+      );
+    }
+    const destType = newVectorType(dimensions, innerDestType);
     newColumns[destColumn] = makeVector(vectors, destType);
   }
 
