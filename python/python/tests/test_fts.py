@@ -2063,6 +2063,91 @@ async def test_simple_fts_operator_and_count_async(
     )
 
 
+def test_fts_count_rows_ignores_pagination(tmp_path):
+    db = ldb.connect(tmp_path)
+    table = db.create_table(
+        "matches",
+        pa.table(
+            {
+                "id": list(range(10)),
+                "text": ["alpha beta"] * 6 + ["gamma delta"] * 4,
+            }
+        ),
+    )
+    table.create_index("text", config=FTS())
+
+    query = (
+        table.search("alpha", query_type="fts", fts_columns="text")
+        .where("id >= 2")
+        .paginate(2, page_token="tok", max_results=3)
+    )
+    before = query.to_query_object()
+    assert query.count_rows() == 4
+    assert query.to_query_object() == before
+
+    assert (
+        table.search("alpha", query_type="fts", fts_columns="text")
+        .page_token("tok")
+        .count_rows()
+        == 6
+    )
+    assert (
+        table.search("alpha", query_type="fts", fts_columns="text")
+        .max_results(2)
+        .count_rows()
+        == 6
+    )
+
+
+@pytest.mark.asyncio
+async def test_fts_count_rows_ignores_pagination_async(tmp_path):
+    db = await ldb.connect_async(tmp_path)
+    table = await db.create_table(
+        "matches",
+        pa.table(
+            {
+                "id": list(range(10)),
+                "text": ["alpha beta"] * 6 + ["gamma delta"] * 4,
+            }
+        ),
+    )
+    await table.create_index("text", config=FTS())
+
+    query = (
+        table.query()
+        .nearest_to_text("alpha", columns="text")
+        .where("id >= 2")
+        .paginate(2, page_token="tok", max_results=3)
+    )
+    before = query.to_query_object()
+    assert await query.count_rows() == 4
+    assert query.to_query_object() == before
+
+    prefixed = (
+        table.query()
+        .paginate(2, page_token="tok", max_results=3)
+        .nearest_to_text("alpha", columns="text")
+    )
+    before_prefixed = prefixed.to_query_object()
+    assert await prefixed.count_rows() == 6
+    assert prefixed.to_query_object() == before_prefixed
+
+    assert (
+        await table.query()
+        .nearest_to_text("alpha", columns="text")
+        .page_token("tok")
+        .count_rows()
+        == 6
+    )
+    assert (
+        await table.query()
+        .nearest_to_text("alpha", columns="text")
+        .max_results(2)
+        .count_rows()
+        == 6
+    )
+
+
 @pytest.mark.parametrize("with_position", [False, True])
 @pytest.mark.parametrize(
     "query", ['"gripper closed"', PhraseQuery("gripper closed", "text")]

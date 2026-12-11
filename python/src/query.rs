@@ -1498,6 +1498,7 @@ impl FTSQuery {
         let request = inner.mut_query();
         request.limit = None;
         request.offset = None;
+        request.clear_pagination();
         request.select = Select::columns(&["_score"]);
         request.order_by = None;
         request.with_row_id = false;

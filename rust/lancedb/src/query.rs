@@ -1345,6 +1345,13 @@ impl QueryRequest {
         }
     }
 
+    /// Clear all cursor pagination settings (`paginate`, `page_token`, and
+    /// `max_results`) for SDK bindings.
+    #[doc(hidden)]
+    pub fn clear_pagination(&mut self) {
+        self.pagination = None;
+    }
+
     /// Whether any cursor pagination parameter (`paginate`, `page_token`, or
     /// `max_results`) is configured on this request.
     #[doc(hidden)]
