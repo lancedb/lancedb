@@ -133,6 +133,19 @@ pub(super) fn build_field_exprs(
             continue;
         }
 
+        if has_conflicting_extension(input_field, table_field) {
+            return Err(Error::InvalidInput {
+                message: format!(
+                    "cannot cast field '{}' with extension {:?} ({:?}) to {:?} ({:?})",
+                    table_field.name(),
+                    input_field.extension_type_name(),
+                    input_field.extension_type_metadata(),
+                    table_field.extension_type_name(),
+                    table_field.extension_type_metadata(),
+                ),
+            });
+        }
+
         // A column whose values are all null infers as `Null` (pyarrow does this for a list of
         // dicts), so there is no input type to cast from. Emit typed nulls carrying the table
         // field verbatim: a plain cast would drop the field metadata, and extension columns
@@ -383,6 +396,16 @@ impl ScalarUDFImpl for RestoreValidityUdf {
 }
 
 /// `data_type` with every field nested inside it marked nullable.
+fn has_conflicting_extension(input: &Field, target: &Field) -> bool {
+    let name_conflict = input
+        .extension_type_name()
+        .is_some_and(|in_name| target.extension_type_name() != Some(in_name));
+    let meta_conflict = input
+        .extension_type_metadata()
+        .is_some_and(|in_meta| target.extension_type_metadata() != Some(in_meta));
+    name_conflict || meta_conflict
+}
+
 fn relax_nested_nullability(data_type: &DataType) -> DataType {
     fn relax_field(field: &FieldRef) -> FieldRef {
         Arc::new(
@@ -2032,5 +2055,61 @@ mod tests {
             &list_meta
         );
         assert_eq!(collect(list_projected).await.num_rows(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_table_add_rejects_conflicting_extension_metadata_on_cast() {
+        use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
+
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let db = crate::connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let table_meta = HashMap::from([
+            (
+                EXTENSION_TYPE_NAME_KEY.to_string(),
+                "geoarrow.wkb".to_string(),
+            ),
+            (
+                EXTENSION_TYPE_METADATA_KEY.to_string(),
+                r#"{"crs":"EPSG:4326"}"#.to_string(),
+            ),
+        ]);
+        let table_schema = Arc::new(Schema::new(vec![
+            Field::new("geom", DataType::LargeBinary, false).with_metadata(table_meta),
+        ]));
+
+        let table = db
+            .create_empty_table("geo_table", table_schema)
+            .execute()
+            .await
+            .unwrap();
+
+        let input_meta = HashMap::from([
+            (
+                EXTENSION_TYPE_NAME_KEY.to_string(),
+                "geoarrow.wkb".to_string(),
+            ),
+            (
+                EXTENSION_TYPE_METADATA_KEY.to_string(),
+                r#"{"crs":"EPSG:3857"}"#.to_string(),
+            ),
+        ]);
+        let input_field = Field::new("geom", DataType::Binary, false).with_metadata(input_meta);
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![input_field])),
+            vec![Arc::new(arrow_array::BinaryArray::from_vec(vec![
+                b"\x01\x01\x00\x00\x00",
+            ]))],
+        )
+        .unwrap();
+
+        let err = table.add(batch).execute().await.unwrap_err();
+        assert!(
+            matches!(err, crate::Error::InvalidInput { .. }),
+            "expected InvalidInput for conflicting extension metadata, got: {err}"
+        );
     }
 }
