@@ -998,9 +998,18 @@ describe.each(arrowVersions)(
         new arrow.Field("key", new arrow.Utf8(), false),
         new arrow.Field("value", item, true),
       ]);
+      const keyed = new arrow.Struct([
+        new arrow.Field("key", item, false),
+        new arrow.Field("value", new arrow.Int32(), true),
+      ]);
       const schema = new arrow.Schema([
         new arrow.Field("id", new arrow.Int32(), true),
         new arrow.Field("list", list, true),
+        new arrow.Field(
+          "keyed",
+          new arrow.Map_(new arrow.Field("entries", keyed, false)),
+          true,
+        ),
         new arrow.Field(
           "fixed",
           new arrow.FixedSizeList(1, new arrow.Field("item", item, true)),
@@ -1036,6 +1045,12 @@ describe.each(arrowVersions)(
         [{ nested: [[], [unknown]] }, "nested[1][0].title"],
         [{ struct: { list: [unknown] } }, "struct.list[0].title"],
         [{ map: new Map([["k", unknown]]) }, "map[k].title"],
+        // Arrow reads a Map given for a struct like an object.
+        [
+          { map: new Map([["k", new Map(Object.entries(unknown))]]) },
+          "map[k].title",
+        ],
+        [{ keyed: new Map([[unknown, 1]]) }, "keyed[0].title"],
       ] as [Record<string, unknown>, string][]) {
         const message = `Found field not in schema: ${path} at row 1`;
         const rows = rowsWith(second);
@@ -1055,6 +1070,7 @@ describe.each(arrowVersions)(
         rowsWith({
           list: [null, { ...known, title: undefined }],
           map: new Map([["title", known]]),
+          keyed: new Map([[known, 1]]),
         }),
       );
       expect(await table.countRows()).toBe(2);
