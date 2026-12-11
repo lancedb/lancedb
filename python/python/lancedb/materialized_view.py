@@ -15,6 +15,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple, Union
 
 import json
+import re
 from dataclasses import dataclass
 
 from .background_loop import LOOP
@@ -76,18 +77,133 @@ def _definition_from_json(raw: str, name: str = "") -> MaterializedViewDefinitio
     return _definition_from_value(json.loads(raw), name)
 
 
+_LEGACY_PLAIN_IDENT = re.compile(r"^[a-z_][a-z0-9_]*$", re.ASCII)
+
+# Keywords reserved by sqlparser/DataFusion as identifiers or aliases so legacy
+# definition rendering produces valid Lance SQL matching Rust `ident_sql`.
+_LEGACY_RESERVED_KEYWORDS = frozenset(
+    {
+        "alter",
+        "analyze",
+        "and",
+        "anti",
+        "array",
+        "as",
+        "asof",
+        "between",
+        "case",
+        "cast",
+        "cluster",
+        "connect",
+        "create",
+        "cross",
+        "delete",
+        "distinct",
+        "distribute",
+        "drop",
+        "else",
+        "end",
+        "except",
+        "exclude",
+        "exists",
+        "explain",
+        "false",
+        "fetch",
+        "for",
+        "format",
+        "from",
+        "full",
+        "global",
+        "group",
+        "having",
+        "in",
+        "inner",
+        "insert",
+        "intersect",
+        "interval",
+        "into",
+        "is",
+        "join",
+        "lateral",
+        "left",
+        "like",
+        "limit",
+        "match_condition",
+        "match_recognize",
+        "minus",
+        "natural",
+        "not",
+        "null",
+        "offset",
+        "on",
+        "open",
+        "or",
+        "order",
+        "outer",
+        "output",
+        "partition",
+        "pivot",
+        "prewhere",
+        "qualify",
+        "returning",
+        "right",
+        "sample",
+        "select",
+        "semi",
+        "set",
+        "settings",
+        "sort",
+        "start",
+        "struct",
+        "table",
+        "tablesample",
+        "then",
+        "top",
+        "trim",
+        "true",
+        "union",
+        "unpivot",
+        "update",
+        "using",
+        "values",
+        "view",
+        "where",
+        "window",
+        "with",
+    }
+)
+
+
 def _definition_from_value(value: dict, name: str) -> MaterializedViewDefinition:
+    if not isinstance(value, dict):
+        raise ValueError(
+            f"unreadable materialized view definition for '{name}': expected object"
+        )
     fmt = value.get("format")
     if fmt is not None:
+        if isinstance(fmt, bool) or not isinstance(fmt, int) or fmt < 1:
+            raise ValueError(
+                f"unreadable materialized view definition for '{name}': "
+                f"invalid format tag {fmt!r}"
+            )
         # A newer writer's layout is reported, never guessed at.
-        if not isinstance(fmt, int) or fmt > DEFINITION_FORMAT:
+        if fmt > DEFINITION_FORMAT:
             raise NotImplementedError(
                 f"materialized view '{name}' is stored in format {fmt}, which "
                 "this version of lancedb cannot refresh"
             )
-        return MaterializedViewDefinition(query=value["query"])
+        query = value.get("query")
+        if not isinstance(query, str):
+            raise ValueError(
+                f"unreadable materialized view definition for '{name}': missing query"
+            )
+        return MaterializedViewDefinition(query=query)
     # The structured layout written before the format number.
     kind = value.get("kind")
+    if not isinstance(kind, str):
+        raise ValueError(
+            f"unreadable materialized view definition for '{name}': missing format tag"
+        )
     if kind not in ("select", "namespaced_select"):
         raise NotImplementedError(
             f"materialized view '{name}' is stored in format kind '{kind}', "
@@ -97,7 +213,10 @@ def _definition_from_value(value: dict, name: str) -> MaterializedViewDefinition
 
 
 def _legacy_ident(name: str) -> str:
-    if name and all(c == "_" or c.islower() or c.isdigit() for c in name):
+    if (
+        _LEGACY_PLAIN_IDENT.match(name) is not None
+        and name not in _LEGACY_RESERVED_KEYWORDS
+    ):
         return name
     return _quote_identifier(name)
 

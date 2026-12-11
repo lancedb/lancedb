@@ -677,6 +677,63 @@ def test_stored_queries_and_legacy_layouts_are_read():
             read(newer)
 
 
+def test_definition_rejects_invalid_format_tags_and_quotes_legacy_identifiers():
+    import pyarrow as pa
+
+    from lancedb.materialized_view import _definition_from_schema, _legacy_ident
+
+    def read(definition: object) -> MaterializedViewDefinition:
+        schema = pa.schema([pa.field("id", pa.int32())]).with_metadata(
+            {b"mv.definition": json.dumps(definition).encode()}
+        )
+        return _definition_from_schema(schema, "v")
+
+    for invalid in (
+        {"format": True, "query": "SELECT 1 FROM people"},
+        {"format": False, "query": "SELECT 1 FROM people"},
+        {"format": 0, "query": "SELECT 1 FROM people"},
+        {"format": -1, "query": "SELECT 1 FROM people"},
+        {"format": "1", "query": "SELECT 1 FROM people"},
+        {"format": 1.5, "query": "SELECT 1 FROM people"},
+        {"format": 1},
+        {"format": 1, "query": 42},
+        {},
+        ["not", "an", "object"],
+    ):
+        with pytest.raises(ValueError, match="unreadable materialized view definition"):
+            read(invalid)
+
+    # Identifiers starting with digits, SQL keywords, and non-ASCII characters
+    # must be backtick-quoted so legacy layouts render valid Lance SQL.
+    assert _legacy_ident("name") == "name"
+    assert _legacy_ident("_col_1") == "_col_1"
+    assert _legacy_ident("Name") == "`Name`"
+    assert _legacy_ident("1st") == "`1st`"
+    assert _legacy_ident("123") == "`123`"
+    assert _legacy_ident("select") == "`select`"
+    assert _legacy_ident("order") == "`order`"
+    assert _legacy_ident("group") == "`group`"
+    assert _legacy_ident("from") == "`from`"
+    assert _legacy_ident("café") == "`café`"
+    assert _legacy_ident("a`b") == "`a``b`"
+    assert _legacy_ident("") == "``"
+
+    assert (
+        read(
+            {
+                "kind": "namespaced_select",
+                "source_table": "select",
+                "source_namespace": ["1st", "café"],
+                "projections": [
+                    {"output": "1st", "expression": "x + 1"},
+                    {"output": "order", "expression": "y * 2"},
+                ],
+            }
+        ).query
+        == "SELECT x + 1 AS `1st`, y * 2 AS `order` FROM `1st`.`café`.`select`"
+    )
+
+
 @pytest.mark.experimental_functions
 def test_local_materialized_view_listing_pages_and_resume(tmp_path):
     db = make_db(tmp_path)
