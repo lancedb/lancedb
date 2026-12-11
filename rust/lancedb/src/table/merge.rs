@@ -11,7 +11,7 @@ use datafusion_catalog::TableProvider;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, TryStreamExt};
 use lance::dataset::{
-    MergeInsertBuilder as LanceMergeInsertBuilder, WhenMatched, WhenNotMatchedBySource,
+    MergeInsertBuilder as LanceMergeInsertBuilder, WhenMatched, WhenNotMatchedBySource, WriteParams,
 };
 use lance_datafusion::utils::StreamingWriteSource;
 use serde::{Deserialize, Serialize};
@@ -238,6 +238,7 @@ pub struct MergeInsertBuilder {
     pub(crate) use_rte: Option<bool>,
     pub(crate) validate_single_shard: bool,
     pub(crate) source_collect_threshold_bytes: usize,
+    pub(crate) allow_external_blob_outside_bases: bool,
 }
 
 impl MergeInsertBuilder {
@@ -256,6 +257,7 @@ impl MergeInsertBuilder {
             use_rte: None,
             validate_single_shard: true,
             source_collect_threshold_bytes: DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
+            allow_external_blob_outside_bases: false,
         }
     }
 
@@ -413,6 +415,19 @@ impl MergeInsertBuilder {
     /// Override the non-rescannable merge source collection threshold.
     pub fn source_collect_threshold_bytes(&mut self, bytes: usize) -> &mut Self {
         self.source_collect_threshold_bytes = bytes;
+        self
+    }
+
+    /// Store blob URIs that sit outside registered blob bases.
+    ///
+    /// The row keeps a reference, so the object has to stay readable.
+    /// [`crate::table::Table::fetch_blobs`] reads from that location.
+    /// Defaults to `false`. LanceDB Embedded only.
+    ///
+    /// Has no effect on writes routed through an RTE write spec, which already
+    /// store these URIs without it.
+    pub fn allow_external_blob_outside_bases(&mut self, allow: bool) -> &mut Self {
+        self.allow_external_blob_outside_bases = allow;
         self
     }
 
@@ -638,6 +653,10 @@ pub(crate) async fn execute_merge_insert(
         builder.when_not_matched_by_source(WhenNotMatchedBySource::Keep);
     }
     builder.use_index(params.use_index);
+    builder.with_params(&WriteParams {
+        allow_external_blob_outside_bases: params.allow_external_blob_outside_bases,
+        ..Default::default()
+    });
 
     let mut job = builder;
     let remaining_timeout =

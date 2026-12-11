@@ -4551,6 +4551,13 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         params.canonicalize_filters()?;
         self.check_mutable().await?;
 
+        if params.allow_external_blob_outside_bases {
+            return Err(Error::NotSupported {
+                message: "allow_external_blob_outside_bases is only supported in LanceDB Embedded"
+                    .to_string(),
+            });
+        }
+
         let timeout = params.timeout;
         let client = self.client.with_retries(params.retries);
         let query = MergeInsertRequest::try_from(params)?;
@@ -6348,6 +6355,27 @@ mod tests {
             .execute()
             .await
             .unwrap_err();
+
+        assert!(matches!(err, Error::NotSupported { .. }), "got {err:?}");
+        assert!(err.to_string().contains("LanceDB Embedded"));
+    }
+
+    #[tokio::test]
+    async fn merge_insert_rejects_external_blob_flag_before_any_request() {
+        let table = Table::new_with_handler::<String>("my_table", |request| {
+            panic!("Unexpected request: {}", request.url().path())
+        });
+        let data = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)])),
+            vec![Arc::new(Int32Array::from(vec![1]))],
+        )
+        .unwrap();
+
+        let mut merge = table.merge_insert(&["a"]);
+        merge
+            .when_not_matched_insert_all()
+            .allow_external_blob_outside_bases(true);
+        let err = merge.execute(data).await.unwrap_err();
 
         assert!(matches!(err, Error::NotSupported { .. }), "got {err:?}");
         assert!(err.to_string().contains("LanceDB Embedded"));

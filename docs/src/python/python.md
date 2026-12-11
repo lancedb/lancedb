@@ -1242,9 +1242,13 @@ The legacy `allow_external_blob_outside_bases` opt-in has two separate,
 independent surfaces — enabling one does not enable the other:
 
 - **Write opt-in** (`create_table(..., allow_external_blob_outside_bases=True)` /
-  `table.add(..., allow_external_blob_outside_bases=True)` in Python,
+  `table.add(..., allow_external_blob_outside_bases=True)` /
+  `table.merge_insert(...).execute(..., allow_external_blob_outside_bases=True)`
+  in Python,
   `allowExternalBlobOutsideBases: true` on `createTable`/`add` in TypeScript,
-  and `WriteParams { allow_external_blob_outside_bases: true, .. }` in Rust):
+  and `WriteParams { allow_external_blob_outside_bases: true, .. }` or the
+  `allow_external_blob_outside_bases` setter on the add and merge-insert
+  builders in Rust):
   allows writing an unregistered external blob URI (`base_id = 0`) for that
   single write only.
 - **Read opt-in** (`db.open_table(..., allow_external_blob_outside_bases=True)`
