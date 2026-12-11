@@ -34,8 +34,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, LargeBinaryArray, RecordBatch, RecordBatchOptions, StructArray,
-    new_null_array,
+    Array, ArrayRef, LargeBinaryArray, RecordBatch, RecordBatchOptions, StructArray, new_null_array,
 };
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use datafusion_expr::ColumnarValue;
@@ -1022,7 +1021,6 @@ pub(crate) fn quote_identifier(name: &str) -> String {
 fn evaluation_batch(
     batch: &RecordBatch,
     bound: &BoundExpression,
-    mask_out: Option<&BooleanArray>,
 ) -> lance_core::Result<RecordBatch> {
     let mut columns = Vec::with_capacity(bound.roots.len());
     let mut fields = Vec::with_capacity(bound.roots.len());
@@ -1032,14 +1030,8 @@ fn evaluation_batch(
                 "refreshing a computed column read no {name} column"
             ))
         })?;
-        let column = batch.column(index);
         fields.push(batch.schema_ref().field(index).clone());
-        // Rows outside the mask must not reach the expression: a value in a
-        // deleted or already-filled row can be one it would choke on.
-        columns.push(match mask_out {
-            Some(mask) => arrow::compute::nullif(column, mask)?,
-            None => column.clone(),
-        });
+        columns.push(batch.column(index).clone());
     }
     Ok(RecordBatch::try_new_with_options(
         Arc::new(ArrowSchema::new(fields)),
@@ -1181,7 +1173,7 @@ async fn count_fragment_gains(
     let mut considered = 0u64;
     let mut batches = scanner.try_into_stream().await?;
     while let Some(batch) = batches.try_next().await? {
-        let evaluated = evaluate(bound, &evaluation_batch(&batch, bound, None)?)?;
+        let evaluated = evaluate(bound, &evaluation_batch(&batch, bound)?)?;
         gained += (batch.num_rows() - evaluated.null_count()) as u64;
         considered += batch.num_rows() as u64;
     }
@@ -1260,12 +1252,45 @@ async fn fill_stream(
             let unfilled = arrow::compute::is_null(existing.as_ref())?;
             arrow::compute::and(&unfilled, &live)?
         };
-        let keep = arrow::compute::not(&fill)?;
 
-        let computed = evaluate(&bound, &evaluation_batch(&batch, &bound, Some(&keep))?)?;
-        let values = arrow::compute::and(&fill, &arrow::compute::is_not_null(&computed)?)?;
-        gained.fetch_add(values.true_count() as u64, Ordering::Relaxed);
-        let merged = arrow_select::zip::zip(&fill, &computed, existing)?;
+        let fill_count = fill.true_count();
+        let merged = if fill_count == 0 {
+            existing.clone()
+        } else if fill_count == batch.num_rows() {
+            let computed = evaluate(&bound, &evaluation_batch(&batch, &bound)?)?;
+            gained.fetch_add(
+                (computed.len() - computed.null_count()) as u64,
+                Ordering::Relaxed,
+            );
+            computed
+        } else {
+            // Rows outside `fill` must not reach the expression: filter to the
+            // rows being filled rather than null-masking them, so non-nullable
+            // columns, nested struct fields, and null-sensitive expressions all
+            // evaluate only over live unfilled rows.
+            let eval_batch = arrow_select::filter::filter_record_batch(
+                &evaluation_batch(&batch, &bound)?,
+                &fill,
+            )?;
+            let computed = evaluate(&bound, &eval_batch)?;
+            gained.fetch_add(
+                (computed.len() - computed.null_count()) as u64,
+                Ordering::Relaxed,
+            );
+            let mut next_computed = 0usize;
+            let indices: Vec<(usize, usize)> = (0..batch.num_rows())
+                .map(|row| {
+                    if fill.is_valid(row) && fill.value(row) {
+                        let idx = (1, next_computed);
+                        next_computed += 1;
+                        idx
+                    } else {
+                        (0, row)
+                    }
+                })
+                .collect();
+            arrow_select::interleave::interleave(&[existing.as_ref(), computed.as_ref()], &indices)?
+        };
         let merged = if output_is_blob {
             blob_array_from_binary(&merged, projected.field(0))?
         } else {
@@ -2267,6 +2292,99 @@ mod tests {
         let result = table.refresh_column("quotient").await.unwrap();
         assert_eq!(result.rows_filled, 1);
         assert_eq!(read(&table, "quotient").await, vec![Some(10)]);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn test_refresh_masks_rows_on_non_nullable_input_columns() {
+        use arrow_array::{Int32Array, StructArray};
+        use arrow_schema::{DataType, Fields, Schema as ArrowSchema};
+
+        // 1. Non-nullable primitive column with a deleted trap row.
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "x",
+            DataType::Int32,
+            false,
+        )]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1, 0]))]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let table = db
+            .create_table("non_null_primitive", batch)
+            .execute()
+            .await
+            .unwrap();
+        table
+            .add_columns()
+            .computed("quotient", "10 / x")
+            .execute()
+            .await
+            .unwrap();
+        table.delete("x = 0").await.unwrap();
+
+        let result = table.refresh_column("quotient").await.unwrap();
+        assert_eq!(result.rows_filled, 1);
+        assert_eq!(read(&table, "quotient").await, vec![Some(10)]);
+
+        // 2. Non-nullable struct column (with non-nullable child) and a deleted trap row.
+        let struct_fields = Fields::from(vec![ArrowField::new("a", DataType::Int32, false)]);
+        let struct_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "s",
+            DataType::Struct(struct_fields.clone()),
+            false,
+        )]));
+        let struct_array = StructArray::try_new(
+            struct_fields,
+            vec![Arc::new(Int32Array::from(vec![2, 0]))],
+            None,
+        )
+        .unwrap();
+        let struct_batch =
+            RecordBatch::try_new(struct_schema, vec![Arc::new(struct_array)]).unwrap();
+        let struct_table = db
+            .create_table("non_null_struct", struct_batch)
+            .execute()
+            .await
+            .unwrap();
+        struct_table
+            .add_columns()
+            .computed("quotient", "10 / s.a")
+            .execute()
+            .await
+            .unwrap();
+        struct_table.delete("s.a = 0").await.unwrap();
+
+        let result = struct_table.refresh_column("quotient").await.unwrap();
+        assert_eq!(result.rows_filled, 1);
+        assert_eq!(read(&struct_table, "quotient").await, vec![Some(5)]);
+
+        // 3. Null-sensitive expression and constant expression with a deleted row:
+        // deleted rows must not be turned into synthetic NULLs and 0-column
+        // filtered batches must still evaluate.
+        let ns_table = table_with("non_null_coalesce_and_const", vec![5, 2]).await;
+        ns_table
+            .add_columns()
+            .computed("ratio", "10 / coalesce(x, 0)")
+            .computed("tag", "42")
+            .execute()
+            .await
+            .unwrap();
+        ns_table.delete("x = 2").await.unwrap();
+
+        let result = ns_table.refresh_column("ratio").await.unwrap();
+        assert_eq!(result.rows_filled, 1);
+        assert_eq!(read(&ns_table, "ratio").await, vec![Some(2)]);
+
+        let result = ns_table.refresh_column("tag").await.unwrap();
+        assert_eq!(result.rows_filled, 1);
+        assert_eq!(read(&ns_table, "tag").await, vec![Some(42)]);
     }
 
     /// A filled row whose input moved is re-evaluated, and a row whose
