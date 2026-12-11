@@ -25,12 +25,18 @@ to an Arrow Table (a columnar structure)
 If a schema is provided then it will be used to determine the resulting array
 types.  Fields will also be reordered to fit the order defined by the schema.
 
+A `Date` is rounded down to the unit of its timestamp column, including dates
+before 1970.  For example, a column in seconds drops the milliseconds.
+
 If a schema is not provided then the types will be inferred and the field order
 will be controlled by the order of properties in the first record.  If a type
 is inferred it will always be nullable.
 
 If not all fields are found in the data, then a subset of the schema will be
 returned.
+
+A value that only some records leave out is null.  Writing it to a column that
+is not nullable fails, like an explicit null.
 
 If the input is empty then a schema must be provided to create an empty table.
 

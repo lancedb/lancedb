@@ -150,6 +150,11 @@ nulls. Use `"drop"` to remove affected rows, or `"null"` to replace affected vec
 Use `"fill"` to replace NaN or null components with `fill_value` while preserving valid components.
 This also pads short vectors with `fill_value` and truncates long vectors to the expected dimension.
 
+TypeScript ingestion fails when a record's value for a fixed-size list column, such as a vector, has a
+different length than the column. If you want to shorten or pad a value, do it before writing. If you
+switch to an embedding model with another dimension, write its vectors to a new column or table, because
+they cannot be compared with the existing ones.
+
 ### From an Arrow Table {#from-an-arrow-table}
 You can also create LanceDB tables directly from Arrow tables.
 Rust uses an Arrow `RecordBatchReader` for the same Arrow-native ingest flow.

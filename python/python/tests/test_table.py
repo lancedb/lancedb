@@ -24,7 +24,7 @@ from unittest.mock import MagicMock, patch
 import lancedb
 from lancedb import table as table_module
 from lancedb.dependencies import _PANDAS_AVAILABLE
-from lancedb.index import BTree, FTS, HnswFlat, HnswPq, HnswSq, IvfFlat, IvfPq
+from lancedb.index import BTree, FTS, HnswFlat, HnswPq, HnswSq, IvfFlat, IvfPq, IvfSq
 import numpy as np
 import polars as pl
 import pyarrow as pa
@@ -2717,6 +2717,86 @@ def test_create_index_valid_wait_timeout(mem_db: DBConnection, method, wait_time
     assert len(table.list_indices()) == 1
 
 
+@pytest.mark.parametrize(
+    "index_config",
+    [
+        pytest.param(
+            IvfPq(distance_type="cosine", num_partitions=1, num_sub_vectors=1),
+            id="IVF_PQ",
+        ),
+        pytest.param(IvfSq(distance_type="cosine", num_partitions=1), id="IVF_SQ"),
+        pytest.param(
+            HnswPq(distance_type="cosine", num_partitions=1, num_sub_vectors=1),
+            id="IVF_HNSW_PQ",
+        ),
+        pytest.param(
+            HnswSq(distance_type="cosine", num_partitions=1), id="IVF_HNSW_SQ"
+        ),
+    ],
+)
+def test_quantized_cosine_matches_pylance_on_same_snapshot(tmp_db, index_config):
+    pytest.importorskip("lance")
+
+    # The first five rows are isolated in cosine distance. The far rows fill
+    # the PQ training set without making the expected top-k depend on ties.
+    dim = 8
+    similarity = np.concatenate(
+        ([0.92, 0.75, 0.62, 0.48, 0.23], np.linspace(-0.2, -0.95, 251))
+    ).astype(np.float32)
+    vectors = np.zeros((len(similarity), dim), dtype=np.float32)
+    vectors[:, 0] = similarity
+    vectors[:, 1] = np.sqrt(1 - similarity**2)
+    table = tmp_db.create_table(
+        "cosine_snapshot",
+        pa.table(
+            {
+                "id": pa.array(np.arange(len(vectors))),
+                "vector": pa.FixedSizeListArray.from_arrays(
+                    pa.array(vectors.ravel()), dim
+                ),
+            }
+        ),
+    )
+    table.create_index("vector", config=index_config)
+    query = np.eye(1, dim, dtype=np.float32)[0]
+    dataset = table.to_lance()
+    assert dataset.version == table.version
+
+    for bounds, expected_ids in [(None, [0, 1, 2]), ((0.2, 0.5), [1, 2])]:
+        sdk = (
+            table.search(query, vector_column_name="vector")
+            .distance_type("cosine")
+            .nprobes(1)
+            .ef(256)
+            .limit(3)
+            .select(["id"])
+        )
+        nearest = {
+            "column": "vector",
+            "q": query,
+            "k": 3,
+            "metric": "cosine",
+            "nprobes": 1,
+            "ef": 256,
+        }
+        if bounds is not None:
+            sdk = sdk.distance_range(*bounds)
+            nearest["distance_range"] = bounds
+
+        sdk_result = sdk.to_arrow()
+        lance_result = dataset.scanner(columns=["id"], nearest=nearest).to_table()
+        assert sdk_result["id"].to_pylist() == expected_ids
+        assert lance_result["id"].to_pylist() == expected_ids
+        distances = sdk_result["_distance"].to_numpy()
+        np.testing.assert_allclose(
+            distances, lance_result["_distance"].to_numpy(), atol=1e-6
+        )
+        expected = 1 - similarity[expected_ids]
+        np.testing.assert_allclose(distances, expected, atol=0.015, rtol=0)
+        if bounds is not None:
+            assert ((bounds[0] <= distances) & (distances < bounds[1])).all()
+
+
 @patch("lancedb.table.AsyncTable.create_index")
 def test_create_index_method(mock_create_index, mem_db: DBConnection):
     table = mem_db.create_table(
@@ -2994,6 +3074,37 @@ def test_accelerated_index_progress_callback(mem_db: DBConnection, monkeypatch):
     callback = dataset.create_index.call_args.kwargs["progress_callback"]
     callback(SimpleNamespace(**payload))
     assert events == [payload]
+
+
+@pytest.mark.parametrize("api", ["new", "legacy"])
+def test_accelerated_index_forwards_custom_name(
+    mem_db: DBConnection, monkeypatch, api: str
+):
+    table = mem_db.create_table("test", [{"vector": [1.0, 2.0]}])
+    dataset = MagicMock()
+    monkeypatch.setattr(table, "to_lance", lambda: dataset)
+    monkeypatch.setattr(table_module, "_validate_index_accelerator", lambda _: None)
+
+    if api == "new":
+        table.create_index(
+            "vector",
+            config=IvfPq(accelerator="cuda"),
+            name="custom_vec_idx",
+        )
+    else:
+        with pytest.warns(DeprecationWarning, match="create_index"):
+            table.create_index(
+                "l2",
+                vector_column_name="vector",
+                accelerator="cuda",
+                name="custom_vec_idx",
+            )
+
+    assert dataset.create_index.call_args.kwargs["name"] == "custom_vec_idx"
+
+    dataset.create_index.reset_mock()
+    table.create_index("vector", config=IvfPq(accelerator="cuda"))
+    assert "name" not in dataset.create_index.call_args.kwargs
 
 
 @patch("lancedb.table.AsyncTable.create_index")

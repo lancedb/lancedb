@@ -4089,6 +4089,32 @@ mod lsm_tests {
             .await
             .unwrap();
         let (base_id, public_distance) = first_result(&base_only);
+        let expected = 1.0
+            - base_rows[base_id as usize]
+                .1
+                .iter()
+                .zip(&query)
+                .map(|(a, b)| a * b)
+                .sum::<f32>();
+        assert!((public_distance - expected).abs() < 1e-5);
+
+        let bounded = table
+            .query()
+            .nearest_to(query.as_slice())
+            .unwrap()
+            .use_rte(true)
+            .distance_range(Some(0.2), Some(0.5));
+        let error = bounded
+            .execute()
+            .await
+            .err()
+            .expect("RTE must reject bounds");
+        assert!(matches!(error, Error::NotSupported { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("distance_range on vector search")
+        );
 
         let lsm = table
             .query()
@@ -4156,6 +4182,7 @@ mod lsm_tests {
             .nearest_to(query.as_slice())
             .unwrap()
             .limit(1)
+            .use_rte(true)
             .execute()
             .await
             .unwrap()

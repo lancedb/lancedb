@@ -473,25 +473,31 @@ describe.each(FIXED_STRIDE)("SDK running on Arrow %s", (major) => {
     }
   });
 
-  // Case 4: wrong widths (overlong then short, plain and typed) -> F
+  // Case 4: wrong widths (overlong and short, plain and typed) -> error
   it.each(["f32" as const, "f64" as const])(
-    "case 4: wrong widths (%s) take fast path at fixed stride",
+    "case 4: wrong widths (%s) are rejected with and without the fast path",
     (prec) => {
-      const makeRows = () => [
-        { vector: [1, 2, 3, 4] },
-        { vector: [5] },
-        { vector: new Float32Array([6, 7, 8]) },
-        { vector: new Float32Array([9]) },
-      ];
-      const expected = reference(() =>
-        trustedTable(makeRows(), makeVectorSchema(rt.arrow, 2, prec)),
-      );
-      const actual = trustedTable(
-        makeRows(),
-        makeVectorSchema(rt.arrow, 2, prec),
-      );
-      expect(rt.fslFallbackCalls()).toBe(0);
-      compareTables(rt.arrow, actual, expected);
+      const ownLength = new Float32Array([1]);
+      Object.defineProperty(ownLength, "length", { value: 2 });
+      const detached = new Float32Array([3, 4]);
+      transferBuffer(detached.buffer);
+      for (const [vector, length] of [
+        [[1, 2, 3, 4], 4],
+        [[5], 1],
+        [new Float32Array([6, 7, 8]), 3],
+        [new Float32Array([9]), 1],
+        [ownLength, 1],
+        [detached, 0],
+      ] as const) {
+        const convert = () =>
+          trustedTable(
+            [{ vector: [1, 2] }, { vector }],
+            makeVectorSchema(rt.arrow, 2, prec),
+          );
+        const message = `Expected a vector of length 2 for column 'vector' but found length ${length} at row 1`;
+        expect(() => reference(convert)).toThrow(message);
+        expect(convert).toThrow(message);
+      }
     },
   );
 
@@ -666,10 +672,6 @@ describe.each(FIXED_STRIDE)("SDK running on Arrow %s", (major) => {
     const makeRows = () => {
       const ownLenShort = new Float32Array([7, 8]);
       Object.defineProperty(ownLenShort, "length", { value: 1 });
-      const ownLenLong = new Float32Array([1]);
-      Object.defineProperty(ownLenLong, "length", { value: 2 });
-      const detached = new Float32Array([3, 4]);
-      transferBuffer(detached.buffer);
       const resizable = new resizableArrayBuffer(16, { maxByteLength: 32 });
       const resizableView = new Float32Array(resizable, 0, 2);
       resizableView.set([5, 6]);
@@ -687,9 +689,7 @@ describe.each(FIXED_STRIDE)("SDK running on Arrow %s", (major) => {
       const dv = new DataView(new ArrayBuffer(8));
       return [
         { vector: ownLenShort },
-        { vector: ownLenLong },
         { vector: new ThrowLenFloat32([15, 16]) },
-        { vector: detached },
         { vector: resizableView },
         { vector: growableView },
         { vector: subSab },
@@ -986,7 +986,8 @@ describe.each(FIXED_STRIDE)("SDK running on Arrow %s", (major) => {
           enumerable: true,
           get() {
             calls++;
-            if (calls === 2) row2.length = 2;
+            // Inference reads row 0 twice; the third read is the fill.
+            if (calls === 3) row2.length = 2;
             return 1;
           },
         });

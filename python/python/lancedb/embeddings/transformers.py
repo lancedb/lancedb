@@ -4,6 +4,7 @@
 
 from functools import cached_property
 from typing import List, Any, Optional, Tuple, Union
+import warnings
 
 import numpy as np
 
@@ -18,14 +19,22 @@ from .utils import TEXT
 @register("huggingface")
 class TransformersEmbeddingFunction(EmbeddingFunction):
     """
-    An embedding function that can use any model from the transformers library.
+    Mean-pooled hidden states from a model in the transformers library.
+
+    Returns one unnormalized vector per input by averaging the last hidden
+    states from ``transformers.AutoModel``. Model-specific projection layers and
+    retrieval processing are not applied. In particular, the default checkpoint
+    produces 768-dimensional pooled BERT vectors, rather than ColBERT token
+    embeddings. For ColBERT late interaction, use
+    [PylateEmbeddings][lancedb.embeddings.PylateEmbeddings] (registry name
+    ``"pylate"``) with a multivector column.
 
     Parameters:
     ----------
     name : str
         The name of the model to use. This should be a model name that can be loaded
         by transformers.AutoModel.from_pretrained. For example, "bert-base-uncased".
-        default: "colbert-ir/colbertv2.0""
+        default: "colbert-ir/colbertv2.0"
     device : str
         The device to use for the model. Default is "cpu".
     show_progress_bar : bool
@@ -99,14 +108,24 @@ class TransformersEmbeddingFunction(EmbeddingFunction):
 @register("colbert")
 class ColbertEmbeddings(TransformersEmbeddingFunction):
     """
-    An embedding function that uses the colbert model from the huggingface library.
+    Deprecated alias for mean-pooled Transformer embeddings.
+
+    Deprecated since 0.43.0. Use
+    [TransformersEmbeddingFunction][lancedb.embeddings.TransformersEmbeddingFunction]
+    (``"huggingface"``) to preserve the existing single-vector output, or
+    [PylateEmbeddings][lancedb.embeddings.PylateEmbeddings] (``"pylate"``)
+    for ColBERT token embeddings in a new multivector column.
+
+    This alias returns one unnormalized mean of the backbone's hidden states.
+    It does not load ColBERT's projection or produce token embeddings. Existing
+    configurations retain their output shape (768 dimensions by default).
 
     Parameters:
     ----------
     name : str
         The name of the model to use. This should be a model name that can be loaded
         by transformers.AutoModel.from_pretrained. For example, "bert-base-uncased".
-        default: "colbert-ir/colbertv2.0""
+        default: "colbert-ir/colbertv2.0"
 
     to download package, run :
         `pip install transformers`
@@ -117,4 +136,12 @@ class ColbertEmbeddings(TransformersEmbeddingFunction):
     name: str = "colbert-ir/colbertv2.0"
 
     def __init__(self, *args, **kwargs):
+        warnings.warn(
+            "The 'colbert' embedding function is deprecated: it returns "
+            "mean-pooled Transformer vectors, not ColBERT token embeddings. "
+            "Use 'huggingface' to preserve this output, or 'pylate' with a new "
+            "multivector column for ColBERT late interaction.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         super().__init__(*args, **kwargs)
