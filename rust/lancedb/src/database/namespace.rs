@@ -387,7 +387,17 @@ impl Database for LanceNamespaceDatabase {
                         managed_versioning: None,
                     };
                     let req = (callback)(req);
-                    let table = self.open_table(req).await?;
+                    let exist_ok_grants = crate::database::base_store_params_for_create_request(
+                        request.write_options.lance_write_params.as_ref(),
+                        (!self.storage_options.is_empty()).then_some(&self.storage_options),
+                        None,
+                    );
+                    let table = if exist_ok_grants.is_empty() {
+                        self.open_table(req).await?
+                    } else {
+                        self.open_table_with_base_store_params(req, exist_ok_grants)
+                            .await?
+                    };
                     let table_schema = table.schema().await?;
                     let table_lance_schema = lance_core::datatypes::Schema::try_from(
                         table_schema.as_ref(),
@@ -553,6 +563,18 @@ impl Database for LanceNamespaceDatabase {
                 external_manifest_store: Arc::new(external_store),
             });
             params.commit_handler = Some(commit_handler);
+        }
+
+        let initial_base_grants = crate::database::base_store_params_for_create_request(
+            Some(&params),
+            (!self.storage_options.is_empty()).then_some(&self.storage_options),
+            None,
+        );
+        if !initial_base_grants.is_empty() {
+            let map = params.base_store_params.get_or_insert_with(HashMap::new);
+            for (prefix, store_params) in initial_base_grants {
+                map.entry(prefix).or_insert(store_params);
+            }
         }
 
         let write_params = Some(params);
@@ -2642,5 +2664,102 @@ mod tests {
             .await
             .expect("fresh create on %3F path must succeed");
         assert_eq!(created.count_rows(None).await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn namespace_create_table_exist_ok_reuses_initial_base_authority() {
+        let ns_dir = tempfile::tempdir().unwrap();
+        let base_dir = tempfile::tempdir().unwrap();
+        let base_uri = url::Url::from_directory_path(base_dir.path())
+            .unwrap()
+            .to_string();
+
+        let ns = Arc::new(
+            lance_namespace_impls::DirectoryNamespaceBuilder::new(ns_dir.path().to_str().unwrap())
+                .build()
+                .await
+                .unwrap(),
+        );
+        let db = LanceNamespaceDatabase::from_namespace_client(
+            ns,
+            "exist-ok-initial-base".into(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            None,
+            HashSet::new(),
+        );
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch1 = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![10, 20]))],
+        )
+        .unwrap();
+        let batch2 =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![99]))]).unwrap();
+        let initial_bases = vec![lance_table::format::BasePath {
+            id: 1,
+            name: Some("media".to_string()),
+            path: base_uri,
+            is_dataset_root: false,
+        }];
+        let make_write_options = || crate::table::WriteOptions {
+            lance_write_params: Some(lance::dataset::WriteParams {
+                initial_bases: Some(initial_bases.clone()),
+                ..Default::default()
+            }),
+        };
+
+        let created = db
+            .create_table(crate::database::CreateTableRequest {
+                name: "items".into(),
+                namespace_path: vec![],
+                data: Box::new(batch1),
+                mode: crate::database::CreateTableMode::Create,
+                write_options: make_write_options(),
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap();
+        let created_version = created.version().await.unwrap();
+
+        let retried = db
+            .create_table(crate::database::CreateTableRequest {
+                name: "items".into(),
+                namespace_path: vec![],
+                data: Box::new(batch2),
+                mode: crate::database::CreateTableMode::exist_ok(|req| req),
+                write_options: make_write_options(),
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(retried.version().await.unwrap(), created_version);
+        assert_eq!(retried.count_rows(None).await.unwrap(), 2);
+
+        let mismatched_schema = Arc::new(Schema::new(vec![Field::new(
+            "other",
+            DataType::Int32,
+            false,
+        )]));
+        let mismatched_batch =
+            RecordBatch::try_new(mismatched_schema, vec![Arc::new(Int32Array::from(vec![1]))])
+                .unwrap();
+        let err = db
+            .create_table(crate::database::CreateTableRequest {
+                name: "items".into(),
+                namespace_path: vec![],
+                data: Box::new(mismatched_batch),
+                mode: crate::database::CreateTableMode::exist_ok(|req| req),
+                write_options: make_write_options(),
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::Error::Schema { .. }), "got {err:?}");
     }
 }

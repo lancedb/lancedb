@@ -3979,6 +3979,51 @@ def test_namespace_refresh_layers_caller_scoped_options(tmp_path):
     ]
 
 
+@pytest.mark.parametrize("use_namespace", [False, True])
+def test_create_table_initial_bases_exist_ok_reuses_authority(tmp_path, use_namespace):
+    base_dir, clip, payload = _initial_base_payloads(tmp_path)
+    schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("video")])
+    videos = lancedb.blob_uri_array([clip.as_uri()], positions=[0], sizes=[6])
+    rows = pa.RecordBatch.from_arrays(
+        [pa.array([1], pa.int64()), videos], schema=schema
+    )
+    other_rows = pa.RecordBatch.from_arrays(
+        [pa.array([2], pa.int64()), videos], schema=schema
+    )
+    bases = [lancedb.BasePath(path=base_dir.as_uri(), name="source", id=1)]
+    if use_namespace:
+        db = lancedb.connect_namespace("dir", {"root": str(tmp_path / "ns")})
+    else:
+        db = lancedb.connect(tmp_path / "db")
+
+    first = db.create_table("videos", data=rows, schema=schema, initial_bases=bases)
+    assert first.version == 1
+
+    retried = db.create_table(
+        "videos",
+        data=other_rows,
+        schema=schema,
+        initial_bases=bases,
+        exist_ok=True,
+    )
+    assert retried.version == 1
+    hits = retried.search().with_row_id(True).to_arrow()
+    assert hits["id"].to_pylist() == [1]
+    assert retried.fetch_blobs("video", hits).to_pylist() == [payload[:6]]
+
+    bad_schema = pa.schema([pa.field("different", pa.int64())])
+    with pytest.raises(ValueError, match="schema"):
+        db.create_table(
+            "videos",
+            data=pa.RecordBatch.from_arrays(
+                [pa.array([3], pa.int64())], schema=bad_schema
+            ),
+            schema=bad_schema,
+            initial_bases=bases,
+            exist_ok=True,
+        )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("shape", ["vector", "fts", "hybrid", "take"])
 @pytest.mark.parametrize("blob_mode", ["lazy", "descriptions", "bytes"])

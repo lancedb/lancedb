@@ -93,3 +93,44 @@ def test_namespace_add_bases_accepts_file_uri(tmp_path):
     schema = pa.schema([pa.field("id", pa.int64())])
     table = db.create_table("photos", schema=schema)
     table.add_bases(media.as_uri())
+
+
+def test_add_bases_preserves_parent_grant_on_to_lance_and_pickle(tmp_path):
+    import pickle
+
+    pytest.importorskip("lance")
+    parent = tmp_path / "parent"
+    child = parent / "child"
+    child.mkdir(parents=True)
+    payload = b"child-payload"
+    photo = child / "photo.bin"
+    photo.write_bytes(payload)
+
+    db = lancedb.connect(tmp_path / "db")
+    schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("image")])
+    db.create_table("photos", schema=schema)
+
+    table = db.open_table(
+        "photos",
+        base_store_params={parent.as_uri(): {"scheduler_error_mode": "invalid"}},
+    )
+    table.add_bases(child.as_uri())
+    table.add(
+        pa.RecordBatch.from_arrays(
+            [pa.array([1], pa.int64()), lancedb.blob_uri_array([photo.as_uri()])],
+            schema=schema,
+        )
+    )
+    hits = table.search().with_row_id(True).to_arrow()
+    row_id = hits["_rowid"][0].as_py()
+
+    # The child base must inherit the parent's grant rather than shadowing it
+    # with empty options across to_lance() and pickle round-trips.
+    with pytest.raises(ValueError, match="scheduler_error_mode"):
+        table.fetch_blobs("image", hits)
+    with pytest.raises(ValueError, match="scheduler_error_mode"):
+        table.to_lance().take_blobs("image", ids=[row_id])
+
+    restored = pickle.loads(pickle.dumps(table))
+    with pytest.raises(ValueError, match="scheduler_error_mode"):
+        restored.fetch_blobs("image", hits)

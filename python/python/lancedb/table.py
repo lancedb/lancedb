@@ -5438,37 +5438,6 @@ def _normalize_base_store_params(
     return {prefix: dict(opts) for prefix, opts in base_store_params.items()}
 
 
-def _base_store_params_for_bases(
-    bases: Any,
-    storage_options: Optional[Dict[str, str]] = None,
-) -> Optional[Dict[str, Dict[str, str]]]:
-    if not bases:
-        return None
-    if isinstance(bases, (str, Mapping)) or not isinstance(bases, Sequence):
-        entries = [bases]
-    else:
-        entries = list(bases)
-    result: Dict[str, Dict[str, str]] = {}
-    for entry in entries:
-        if isinstance(entry, str):
-            path = entry
-            base_id = None
-        elif isinstance(entry, Mapping):
-            path = entry["path"]
-            base_id = entry.get("id")
-        else:
-            path = entry.path
-            base_id = getattr(entry, "id", None)
-        opts: Dict[str, str] = {}
-        if base_id is not None and storage_options:
-            key_prefix = f"base_{base_id}."
-            for k, v in storage_options.items():
-                if k.startswith(key_prefix):
-                    opts[k[len(key_prefix) :]] = v
-        result[path] = opts
-    return result or None
-
-
 class LanceTable(Table):
     """
     A table in a LanceDB database.
@@ -5695,6 +5664,27 @@ class LanceTable(Table):
             **self._reopen_state(),
         }
 
+    def _effective_base_store_params(
+        self, *, include_connection_root: bool = True
+    ) -> Optional[Dict[str, Dict[str, str]]]:
+        """Resolve static per-base storage options carried by the live handle.
+
+        Non-exportable Rust object store wrappers and dynamic credential
+        providers on base bindings are not serialized into static dicts.
+        """
+        if not self._table._inner._is_native():
+            return _normalize_base_store_params(self._base_store_params)
+        resolved = LOOP.run(self._table._inner.base_storage_options())
+        if not include_connection_root:
+            conn_uri = getattr(self._conn, "uri", None)
+            explicit_prefixes = self._base_store_params or {}
+            resolved = {
+                prefix: opts
+                for prefix, opts in resolved.items()
+                if prefix != conn_uri or prefix in explicit_prefixes
+            }
+        return _normalize_base_store_params(resolved)
+
     def _reopen_state(self) -> dict[str, Any]:
         """Arguments for ``_open_from_pickle_state``, minus the connection."""
         # Preserve the snapshot branch separately from the branch that
@@ -5712,7 +5702,9 @@ class LanceTable(Table):
             "managed_versioning": self._managed_versioning,
             "pushdown_operations": set(self._pushdown_operations),
             "route_pushdown_to_rust": self._route_pushdown_to_rust,
-            "base_store_params": _normalize_base_store_params(self._base_store_params),
+            "base_store_params": self._effective_base_store_params(
+                include_connection_root=False
+            ),
             "allow_external_blob_outside_bases": (
                 self._allow_external_blob_outside_bases
             ),
@@ -5890,10 +5882,12 @@ class LanceTable(Table):
                 namespace_client = self._conn.namespace_client()
                 self._namespace_client = namespace_client
 
-        if self._base_store_params and "base_store_params" not in kwargs:
-            kwargs["base_store_params"] = _normalize_base_store_params(
-                self._base_store_params
+        if "base_store_params" not in kwargs:
+            resolved_base_params = self._effective_base_store_params(
+                include_connection_root=True
             )
+            if resolved_base_params:
+                kwargs["base_store_params"] = resolved_base_params
         if self._allow_external_blob_outside_bases:
             read_params = dict(kwargs.get("read_params") or {})
             read_params.setdefault("allow_external_blob_outside_bases", True)
@@ -5982,10 +5976,7 @@ class LanceTable(Table):
         return LOOP.run(self._table.blob_columns())
 
     def add_bases(self, bases: Any) -> None:
-        LOOP.run(self._table.add_bases(bases))
-        self._base_store_params = _normalize_base_store_params(
-            self._table._base_store_params
-        )
+        return LOOP.run(self._table.add_bases(bases))
 
     def list_bases(self) -> list[BasePath]:
         return LOOP.run(self._table.list_bases())
@@ -7286,9 +7277,7 @@ class LanceTable(Table):
                 allow_external_blob_outside_bases=allow_external_blob_outside_bases,
             )
         )
-        self._base_store_params = _normalize_base_store_params(
-            self._table._base_store_params
-        )
+        self._base_store_params = None
         self._allow_external_blob_outside_bases = False
         self._branch = self._table.current_branch()
         self._checkout_version = None
@@ -9080,10 +9069,12 @@ class AsyncTable:
         branch = self.current_branch()
         table_version = await self.version()
         version = None if branch is not None else table_version
-        if self._base_store_params and "base_store_params" not in kwargs:
-            kwargs["base_store_params"] = _normalize_base_store_params(
-                self._base_store_params
+        if "base_store_params" not in kwargs:
+            resolved_base_params = _normalize_base_store_params(
+                await self._inner.base_storage_options()
             )
+            if resolved_base_params:
+                kwargs["base_store_params"] = resolved_base_params
         if self._allow_external_blob_outside_bases:
             read_params = dict(kwargs.get("read_params") or {})
             read_params.setdefault("allow_external_blob_outside_bases", True)
@@ -11548,12 +11539,6 @@ class AsyncTable:
         await self._inner.add_bases(
             [BasePath(path=base) if isinstance(base, str) else base for base in bases]
         )
-        added_params = _base_store_params_for_bases(bases)
-        if added_params:
-            current = dict(self._base_store_params or {})
-            for prefix, opts in added_params.items():
-                current.setdefault(prefix, opts)
-            self._base_store_params = current
 
     async def list_bases(self) -> list[BasePath]:
         """List registered bases and their IDs in the current Embedded checkout.

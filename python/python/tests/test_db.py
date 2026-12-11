@@ -1496,10 +1496,15 @@ def test_clone_table_deep_clone_fails(tmp_path):
         db.clone_table("cloned", source_uri, is_shallow=False)
 
 
-def test_clone_table_external_source_requires_base_store_params_on_reopen(tmp_path):
-    """Cross-store shallow clones fail closed until granted via base_store_params."""
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.asyncio
+async def test_clone_table_external_source_requires_base_store_params_on_reopen(
+    tmp_path, use_async
+):
+    """Cross-store shallow clones keep bound handles and fail closed on reopen."""
+    lance = pytest.importorskip("lance")
+    assert lance is not None
     source_db = lancedb.connect(tmp_path / "source_db")
-    target_db = lancedb.connect(tmp_path / "target_db")
     source_db.create_table(
         "source",
         data=[
@@ -1509,15 +1514,30 @@ def test_clone_table_external_source_requires_base_store_params_on_reopen(tmp_pa
     )
     source_uri = str(tmp_path / "source_db" / "source.lance")
 
-    cloned = target_db.clone_table("cloned", source_uri)
-    assert cloned.count_rows() == 2
+    if use_async:
+        target_db = await lancedb.connect_async(tmp_path / "target_db")
+        cloned = await target_db.clone_table("cloned", source_uri)
+        assert set((await cloned.to_arrow())["id"].to_pylist()) == {1, 2}
+        assert set((await cloned.to_lance()).to_table()["id"].to_pylist()) == {1, 2}
 
-    with pytest.raises(ValueError, match="base_store_params"):
-        target_db.open_table("cloned")
+        with pytest.raises(ValueError, match="base_store_params"):
+            await target_db.open_table("cloned")
 
-    reopened = target_db.open_table("cloned", base_store_params={source_uri: {}})
-    assert reopened.count_rows() == 2
-    assert set(reopened.to_arrow()["id"].to_pylist()) == {1, 2}
+        reopened = await target_db.open_table(
+            "cloned", base_store_params={source_uri: {}}
+        )
+        assert set((await reopened.to_arrow())["id"].to_pylist()) == {1, 2}
+    else:
+        target_db = lancedb.connect(tmp_path / "target_db")
+        cloned = target_db.clone_table("cloned", source_uri)
+        assert set(cloned.to_arrow()["id"].to_pylist()) == {1, 2}
+        assert set(cloned.to_lance().to_table()["id"].to_pylist()) == {1, 2}
+
+        with pytest.raises(ValueError, match="base_store_params"):
+            target_db.open_table("cloned")
+
+        reopened = target_db.open_table("cloned", base_store_params={source_uri: {}})
+        assert set(reopened.to_arrow()["id"].to_pylist()) == {1, 2}
 
 
 def test_namespace_client_native_storage(tmp_path):

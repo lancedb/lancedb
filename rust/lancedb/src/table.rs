@@ -1361,6 +1361,13 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     /// Returns `Ok(Some(options))` if storage options are available (static or refreshed),
     /// `Ok(None)` if no storage options were configured, or `Err(...)` if refresh failed.
     async fn latest_storage_options(&self) -> Result<Option<HashMap<String, String>>>;
+    /// Get explicit static per-base storage options currently bound on this handle.
+    ///
+    /// Non-exportable Rust-only object store wrappers or dynamic credential
+    /// providers on a base binding are not serialized into the returned map.
+    async fn base_storage_options(&self) -> Result<HashMap<String, HashMap<String, String>>> {
+        Ok(HashMap::new())
+    }
     /// Poll until the columns are fully indexed. Will return Error::Timeout if the columns
     /// are not fully indexed within the timeout.
     async fn wait_for_index(
@@ -3626,6 +3633,16 @@ impl Table {
         self.inner.latest_storage_options().await
     }
 
+    /// Get explicit static per-base storage options currently bound on this handle.
+    ///
+    /// Non-exportable Rust-only object store wrappers or dynamic credential
+    /// providers on a base binding are not serialized into the returned map.
+    ///
+    /// Warning: This is an internal API and the return value is subject to change.
+    pub async fn base_storage_options(&self) -> Result<HashMap<String, HashMap<String, String>>> {
+        self.inner.base_storage_options().await
+    }
+
     /// Get statistics about an index.
     /// Returns None if the index does not exist.
     /// Remote tables reject empty names, `.` and `..` to prevent URL normalization.
@@ -4264,6 +4281,34 @@ impl NativeTable {
             freshness: None,
             mem_index_registry: Default::default(),
         })
+    }
+
+    /// Wrap an already-opened Lance [`Dataset`] as a [`NativeTable`] while
+    /// preserving its resolved snapshot and per-base store bindings.
+    pub(crate) async fn from_dataset(
+        dataset: lance::Dataset,
+        name: &str,
+        namespace: Vec<String>,
+        read_consistency_interval: Option<std::time::Duration>,
+        namespace_client: Option<Arc<dyn LanceNamespace>>,
+        pushdown_operations: HashSet<NamespaceClientPushdownOperation>,
+    ) -> Self {
+        let uri = dataset.uri().to_string();
+        crate::docs::check_table_maintenance_warnings(&dataset, &uri).await;
+        let dataset = DatasetConsistencyWrapper::new_latest(dataset, read_consistency_interval);
+        let id = Self::build_id(&namespace, name);
+        Self {
+            name: name.to_string(),
+            namespace,
+            id,
+            uri,
+            dataset,
+            read_consistency_interval,
+            namespace_client,
+            pushdown_operations,
+            freshness: None,
+            mem_index_registry: Default::default(),
+        }
     }
 
     /// Maintain the memtable index kinds in `registry` when this table writes
@@ -5902,6 +5947,11 @@ impl BaseTable for NativeTable {
     async fn latest_storage_options(&self) -> Result<Option<HashMap<String, String>>> {
         let dataset = self.dataset.get().await?;
         Ok(dataset.latest_storage_options().await?.map(|o| o.0))
+    }
+
+    async fn base_storage_options(&self) -> Result<HashMap<String, HashMap<String, String>>> {
+        let dataset = self.dataset.get().await?;
+        Ok(dataset.base_storage_options())
     }
 
     async fn index_stats(&self, index_name: &str) -> Result<Option<IndexStatistics>> {

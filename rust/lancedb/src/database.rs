@@ -940,7 +940,7 @@ pub trait Database:
         base_store_params: HashMap<String, ObjectStoreParams>,
     ) -> Result<Arc<dyn BaseTable>> {
         if !base_store_params.is_empty() {
-            return Err(Error::NotSupported {
+            return Err(crate::Error::NotSupported {
                 message: "base_store_params is not supported by this database implementation"
                     .to_string(),
             });
@@ -987,4 +987,76 @@ pub trait Database:
     /// This is useful for Python bindings where we want to return a Python
     /// namespace object rather than a Rust trait object.
     async fn namespace_client_config(&self) -> Result<(String, HashMap<String, String>)>;
+}
+
+/// Build the explicit per-base read grants authorized by a `create_table`
+/// request's `base_store_params` and `initial_bases`, matching Lance's
+/// `read_params_for_registered_write_base` semantics (static `base_<id>.*`
+/// options only; primary credentials never propagate to external bases).
+pub(crate) fn base_store_params_for_create_request(
+    write_params: Option<&lance::dataset::WriteParams>,
+    connection_storage_options: Option<&HashMap<String, String>>,
+    exclude_prefix: Option<&str>,
+) -> HashMap<String, ObjectStoreParams> {
+    let Some(write_params) = write_params else {
+        return HashMap::new();
+    };
+    let mut grants: HashMap<String, ObjectStoreParams> = write_params
+        .base_store_params
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(prefix, _)| exclude_prefix.is_none_or(|excluded| prefix != excluded))
+        .collect();
+
+    let Some(initial_bases) = write_params.initial_bases.as_ref() else {
+        return grants;
+    };
+
+    let mut effective_options = connection_storage_options.cloned().unwrap_or_default();
+    if let Some(request_options) = write_params
+        .store_params
+        .as_ref()
+        .and_then(ObjectStoreParams::storage_options)
+    {
+        effective_options.extend(request_options.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+
+    for base in initial_bases {
+        let already_granted = grants.iter().any(|(prefix, params)| {
+            lance_io::object_store::storage_prefix_match(
+                prefix,
+                &base.path,
+                params.storage_options(),
+            )
+            .ok()
+            .flatten()
+            .is_some()
+        });
+        if already_granted {
+            continue;
+        }
+        let options: HashMap<String, String> = if base.id > 0 {
+            effective_options
+                .iter()
+                .filter_map(|(key, value)| {
+                    let (id, name) = lance_io::object_store::parse_base_scoped_key(key)?;
+                    (id == base.id).then(|| (name.to_owned(), value.clone()))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let params = ObjectStoreParams {
+            storage_options_accessor: (!options.is_empty()).then(|| {
+                Arc::new(
+                    lance_io::object_store::StorageOptionsAccessor::with_static_options(options),
+                )
+            }),
+            ..Default::default()
+        };
+        grants.insert(base.path.clone(), params);
+    }
+
+    grants
 }

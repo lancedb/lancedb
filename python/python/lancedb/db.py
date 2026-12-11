@@ -83,7 +83,6 @@ from .table import (
     AsyncTable,
     LanceTable,
     Table,
-    _base_store_params_for_bases,
     sanitize_create_table,
 )
 from .util import (
@@ -2620,7 +2619,7 @@ class LanceDBConnection(DBConnection):
         """
         if target_namespace_path is None:
             target_namespace_path = []
-        LOOP.run(
+        async_table = LOOP.run(
             self._conn.clone_table(
                 target_table_name,
                 source_uri,
@@ -2631,10 +2630,11 @@ class LanceDBConnection(DBConnection):
                 exist_ok=exist_ok,
             )
         )
-        return LanceTable.open(
+        return LanceTable(
             self,
             target_table_name,
             namespace_path=target_namespace_path,
+            _async=async_table,
         )
 
     @override
@@ -3764,12 +3764,7 @@ class AsyncConnection(object):
                 allow_external_blob_outside_bases=allow_external_blob_outside_bases,
             )
 
-        return AsyncTable(
-            new_table,
-            base_store_params=_base_store_params_for_bases(
-                initial_bases, storage_options
-            ),
-        )
+        return AsyncTable(new_table)
 
     async def open_table(
         self,
