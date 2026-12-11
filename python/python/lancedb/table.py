@@ -10567,7 +10567,10 @@ class AsyncTable:
             on_bad_vectors = "error"
         if fill_value is None:
             fill_value = 0.0
-        data = _sanitize_data(
+        # As in _prepare_add_data, an iterator may query a table, so reading its
+        # first item on LOOP's own thread would deadlock.
+        data = await asyncio.to_thread(
+            _sanitize_data,
             new_data,
             schema,
             metadata=schema.metadata,
