@@ -5,7 +5,19 @@ sidebarTitle: HuggingFace
 
 import { PyEmbeddingHuggingfaceUsage } from '/snippets/integrations.mdx';
 
-We offer support for all HuggingFace models (which can be loaded via [transformers](https://huggingface.co/docs/transformers/en/index) library). The default model is `colbert-ir/colbertv2.0` which also has its own special callout - `registry.get("colbert")`. Some HuggingFace models might require custom models defined on the HuggingFace Hub in their own modeling files. You may enable this by setting `trust_remote_code=True`. This option should only be set to True for repositories you trust and in which you have read the code, as it will execute code present on the Hub on your local machine. Pin `revision` to a commit hash, and note that tables using such a model need it approved with `get_registry().allow_remote_code(...)` when opened in a new process. See [Trusting remote code and custom endpoints](/embedding#trusting-remote-code-and-custom-endpoints).
+The `"huggingface"` embedding function loads models with
+[`transformers.AutoModel`](https://huggingface.co/docs/transformers/en/index)
+and returns one unnormalized vector per text by averaging the last hidden states.
+It does not apply model-specific projection layers or retrieval processing. Its
+default checkpoint, `colbert-ir/colbertv2.0`, therefore produces 768-dimensional
+pooled BERT vectors. For ColBERT's projected token embeddings and MaxSim retrieval,
+use the `"pylate"` function below.
+
+Some HuggingFace models require custom code from their model repository. Enable
+this with `trust_remote_code=True` only for repositories whose code you trust,
+and pin `revision` to a commit hash. Tables using such a model need it approved
+with `get_registry().allow_remote_code(...)` when opened in a new process. See
+[Trusting remote code and custom endpoints](/embedding#trusting-remote-code-and-custom-endpoints).
 
 Example usage:
 
@@ -14,3 +26,38 @@ Example usage:
     {PyEmbeddingHuggingfaceUsage}
   </CodeBlock>
 </CodeGroup>
+
+## ColBERT token embeddings with PyLate
+
+Install `pylate` to use ColBERT checkpoints, including their trained projection,
+query and document processing, and token normalization:
+
+```shell
+pip install pylate
+```
+
+The `"pylate"` function returns a variable number of token vectors per text.
+With the default `colbert-ir/colbertv2.0` checkpoint, each token vector has 128
+dimensions. Use `MultiVector` for the column type and cosine distance for MaxSim
+scoring:
+
+```python
+import lancedb
+from lancedb.embeddings import get_registry
+from lancedb.pydantic import LanceModel, MultiVector
+
+func = get_registry().get("pylate").create()
+
+class Document(LanceModel):
+    text: str = func.SourceField()
+    vector: MultiVector(func.ndims()) = func.VectorField()
+
+db = lancedb.connect("./colbert-db")
+table = db.create_table("documents", schema=Document)
+table.add([{"text": "ColBERT uses token embeddings for late interaction."}])
+results = table.search("How does ColBERT work?").metric("cosine").limit(5).to_list()
+```
+
+For larger datasets, create a multivector index with `metric="cosine"`. See
+[Multivector search](/search/vector-search#simple-example-colbert-embeddings) for
+an example that uses PyLate directly.
