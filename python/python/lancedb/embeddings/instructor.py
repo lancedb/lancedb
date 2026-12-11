@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
-from typing import List, Optional
+from typing import List, Optional, Union
 
 import numpy as np
 
@@ -113,21 +113,39 @@ class InstructorEmbeddingFunction(TextEmbeddingFunction):
         return self.generate_embeddings(texts, instruction=self.source_instruction)
 
     def generate_embeddings(
-        self, texts: List[str], instruction: Optional[str] = None
+        self, texts: List[Union[str, List[str]]], instruction: Optional[str] = None
     ) -> List:
+        """
+        Embed each text with an instruction. An item is either a text, embedded with
+        `instruction` (the source instruction by default), or an
+        `[instruction, text]` pair.
+        """
         if instruction is None:
             instruction = self.source_instruction
+        pairs = [
+            (text[0], text[1])
+            if isinstance(text, (list, tuple))
+            else (instruction, text)
+            for text in texts
+        ]
         model = self.get_model()
-        # As in InstructorEmbedding, the instruction is joined to the stripped text
-        # with no separator.
-        res = model.encode(
-            [text.strip() for text in texts],
-            prompt=instruction,
-            batch_size=self.batch_size,
-            show_progress_bar=self.show_progress_bar,
-            normalize_embeddings=self.normalize_embeddings,
-        ).tolist()
-        return res
+        embeddings = [None] * len(pairs)
+        # sentence-transformers takes one prompt per call, so the texts of each
+        # instruction are encoded together and put back in input order.
+        for prompt in dict.fromkeys(prompt for prompt, _ in pairs):
+            indices = [i for i, pair in enumerate(pairs) if pair[0] == prompt]
+            # As in InstructorEmbedding, the instruction is joined to the stripped
+            # text with no separator.
+            res = model.encode(
+                [pairs[i][1].strip() for i in indices],
+                prompt=prompt,
+                batch_size=self.batch_size,
+                show_progress_bar=self.show_progress_bar,
+                normalize_embeddings=self.normalize_embeddings,
+            )
+            for i, embedding in zip(indices, res.tolist()):
+                embeddings[i] = embedding
+        return embeddings
 
     @weak_lru(maxsize=1)
     def get_model(self):

@@ -657,7 +657,7 @@ def test_instructor_ndims_uses_instruction():
     )
 
 
-def test_instructor_passes_instruction_as_prompt(monkeypatch):
+def _fake_instructor(monkeypatch):
     from lancedb.embeddings import instructor as instructor_module
 
     class FakeSentenceTransformer:
@@ -672,7 +672,7 @@ def test_instructor_passes_instruction_as_prompt(monkeypatch):
 
         def encode(self, texts, prompt, **kwargs):
             self.calls.append((texts, prompt))
-            return np.zeros((len(texts), 2))
+            return np.array([[len(text)] for text in texts], dtype=float)
 
     modules = {
         "sentence_transformers": SimpleNamespace(
@@ -683,7 +683,7 @@ def test_instructor_passes_instruction_as_prompt(monkeypatch):
     monkeypatch.setattr(
         instructor_module, "attempt_import_or_raise", lambda name, *_: modules[name]
     )
-    instructor = (
+    return (
         get_registry()
         .get("instructor")
         .create(
@@ -692,6 +692,10 @@ def test_instructor_passes_instruction_as_prompt(monkeypatch):
             query_instruction="Represent the question: ",
         )
     )
+
+
+def test_instructor_passes_instruction_as_prompt(monkeypatch):
+    instructor = _fake_instructor(monkeypatch)
 
     instructor.compute_source_embeddings(pa.array([" first", "second "]))
     instructor.compute_query_embeddings("third")
@@ -703,6 +707,24 @@ def test_instructor_passes_instruction_as_prompt(monkeypatch):
         (["first", "second"], "Represent the document: "),
         (["third"], "Represent the question: "),
     ]
+
+
+def test_instructor_accepts_instruction_text_pairs(monkeypatch):
+    instructor = _fake_instructor(monkeypatch)
+
+    embeddings = instructor.generate_embeddings(
+        [
+            ["Represent the question: ", "a"],
+            ["Represent the document: ", " bb"],
+            ["Represent the question: ", "ccc "],
+        ]
+    )
+
+    assert instructor.get_model().calls == [
+        (["a", "ccc"], "Represent the question: "),
+        (["bb"], "Represent the document: "),
+    ]
+    assert embeddings == [[1.0], [2.0], [3.0]]
 
 
 def test_embedding_function_variables():
