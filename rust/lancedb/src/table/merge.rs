@@ -3511,6 +3511,123 @@ mod lsm_tests {
         }
     }
 
+    #[tokio::test]
+    async fn lsm_writer_config_defaults_apply_hnsw_params() {
+        use crate::index::Index;
+        use crate::index::vector::IvfPqIndexBuilder;
+        use arrow::array::{FixedSizeListBuilder, Float32Builder};
+        use lance::dataset::mem_wal::DatasetMemWalExt;
+        use lance::dataset::mem_wal::index::HnswMemIndex;
+
+        const DIM: i32 = 8;
+        const N: i64 = 256;
+
+        let dir = tempdir().unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(
+                "vec",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), DIM),
+                false,
+            ),
+        ]));
+        let make_batch = |rows: Vec<(i64, f32)>| -> RecordBatch {
+            let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+            let mut vb = FixedSizeListBuilder::new(Float32Builder::new(), DIM);
+            for (_, fill) in &rows {
+                for _ in 0..DIM {
+                    vb.values().append_value(*fill);
+                }
+                vb.append(true);
+            }
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int64Array::from(ids)), Arc::new(vb.finish())],
+            )
+            .unwrap()
+        };
+
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let base = make_batch((0..N).map(|i| (i, i as f32)).collect());
+        let base_reader: Box<dyn RecordBatchReader + Send> =
+            Box::new(RecordBatchIterator::new(vec![Ok(base)], schema.clone()));
+        let table = conn.create_table("t", base_reader).execute().await.unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table
+            .create_index(
+                &["vec"],
+                Index::IvfPq(
+                    IvfPqIndexBuilder::default()
+                        .num_partitions(8)
+                        .num_sub_vectors(2),
+                ),
+            )
+            .execute()
+            .await
+            .unwrap();
+
+        let vec_index = table.list_indices().await.unwrap()[0].name.clone();
+        table
+            .enable_rte(
+                RTEWriteSpec::unsharded()
+                    .with_maintained_indexes(vec![vec_index.clone()])
+                    .with_writer_config_defaults([
+                        (format!("hnsw.{vec_index}.num_edges"), "7".to_string()),
+                        (
+                            format!("hnsw.{vec_index}.ef_construction"),
+                            "48".to_string(),
+                        ),
+                        (format!("hnsw.{vec_index}.max_level"), "5".to_string()),
+                    ]),
+            )
+            .await
+            .unwrap();
+
+        let mut builder = table.merge_insert(&[]);
+        builder
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let insert_reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            vec![Ok(make_batch(vec![(9999, 1000.0)]))],
+            schema.clone(),
+        ));
+        builder.execute(insert_reader).await.unwrap();
+
+        let native = table.as_native().unwrap();
+        let dir_id = native
+            .dataset
+            .get()
+            .await
+            .unwrap()
+            .mem_wal_index_details()
+            .await
+            .unwrap()
+            .unwrap()
+            .dir_id;
+        let (_, _, memtables) = native
+            .dataset
+            .shard_writer()
+            .read_snapshot(&dir_id)
+            .await
+            .unwrap()
+            .expect("shard writer must be cached after merge_insert");
+        let memtables = memtables.expect("in-memory memtables must exist");
+        let index = memtables
+            .active
+            .index_store
+            .get_index(&vec_index)
+            .expect("maintained HNSW index must exist in active memtable");
+        let hnsw = (index.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<HnswMemIndex>()
+            .expect("vector index must be backed by HnswMemIndex");
+        assert_eq!(hnsw.build_params().m, 7);
+        assert_eq!(hnsw.build_params().ef_construction, 48);
+        assert_eq!(hnsw.build_params().max_level, 5);
+    }
+
     /// The built-in vector plugin, except that its index answers no search.
     #[derive(Debug)]
     struct AnswersNothing;
