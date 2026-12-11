@@ -18,7 +18,7 @@ import {
 import { PyRerankingCohereUsage } from '/snippets/provider_examples.mdx';
 
 import { PyHybridSearch, TsHybridSearchBody, TsHybridSearchTail } from '/snippets/search_examples.mdx';
-import { RsExampleBody as RsHybridSearchBody, RsExampleTail as RsHybridSearchTail } from '/snippets/search_hybrid_search.mdx';
+import { RsExampleBody, RsExampleTail } from '/snippets/search_hybrid_search.mdx';
 
 Reranking changes the order of records returned by an initial search. It can
 combine several ranked lists or use a model to score each candidate against
@@ -54,7 +54,7 @@ and removes it when finished.
 {TsHybridSearchBody + "\n" + TsHybridSearchTail}
 </CodeBlock>
 <CodeBlock filename="Rust" language="rust" icon="rust">
-{RsHybridSearchBody + "\n" + RsHybridSearchTail}
+{RsExampleBody + "\n" + RsExampleTail}
 </CodeBlock>
 </CodeGroup>
 
@@ -110,9 +110,8 @@ yourself.
 Draft for the single-mode reranking SDK release. Replace the hybrid-only SDK
 guidance in the note above with this paragraph.
 
-Rust supports vector, full-text and hybrid reranking. TypeScript supports vector
-and hybrid reranking. Both SDKs provide `RRFReranker` and let you implement a
-[custom reranker](#custom).
+Rust and TypeScript support vector, full-text and hybrid reranking. Both SDKs
+provide `RRFReranker` and let you implement a [custom reranker](#custom).
 */}
 
 
@@ -135,7 +134,7 @@ res1 = table.search(query, vector_column_name="vector").limit(3).with_row_id(Tru
 res2 = table.search(query, vector_column_name="text_vector").limit(3).with_row_id(True)
 res3 = table.search(query, vector_column_name="meta_vector").limit(3).with_row_id(True)
 
-reranked = reranker.rerank_multivector([res1, res2, res3], deduplicate=True)
+reranked = reranker.rerank_multivector([res1, res2, res3], query=query, deduplicate=True)
 ```
 </CodeGroup>
 
@@ -155,8 +154,8 @@ interfaces. See [the interface requirements](#custom) before implementing one.
 Draft for the single-mode reranking SDK release. Replace the TypeScript and
 Rust sentence above with this sentence.
 
-For single-mode searches, Rust exposes vector and full-text callbacks and
-TypeScript exposes a vector callback.
+For single-mode searches, Rust and TypeScript expose vector and full-text
+callbacks.
 */}
 
 ## Algorithm options
@@ -189,8 +188,8 @@ why it's the default reranker for LanceDB hybrid search. The implementation foll
 Draft for the single-mode reranking SDK release. Replace the supported query
 types note above with these paragraphs.
 
-Use `RRFReranker` with vector-only, full-text-only or hybrid search in Python
-and Rust, or with vector-only or hybrid search in TypeScript. Python also
+Use `RRFReranker` with vector-only, full-text-only or hybrid search in Python,
+Rust and TypeScript. Python also
 supports [multi-vector reranking](/reranking#multi-vector-reranking).
 
 On a single ranked list, `RRFReranker` keeps retrieval order and computes
@@ -409,9 +408,10 @@ replace the TypeScript and Rust guidance above with this section.
   Pass the reranker to `.rerank(...)` on a vector or full-text query. The vector
   callback receives an empty query string and the full-text callback receives
   the search text. The trait requires `Debug + Send + Sync`.
-- In TypeScript, implement `rerankHybrid()` and add `rerankVector()` to use the
-  reranker with `table.vectorSearch(...).rerank(...)`. The vector callback
-  receives an empty query string.
+- In TypeScript, implement `rerankHybrid()` and add `rerankVector()` for
+  `table.vectorSearch(...).rerank(...)` or `rerankFts()` for
+  `table.query().fullTextSearch(...).rerank(...)`. The vector callback gets
+  an empty query string. The full-text callback gets the search text.
 
 Hybrid search calls the hybrid callback once with both lists. In Rust and
 TypeScript, single-mode callbacks receive Arrow record batches and return a

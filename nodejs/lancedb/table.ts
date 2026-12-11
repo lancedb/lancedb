@@ -43,7 +43,10 @@ import {
   runWithSignal,
   toNativeBlobDescriptor,
 } from "./blob";
-import { EmbeddingFunctionConfig, getRegistry } from "./embedding/registry";
+import {
+  type ResolvedEmbeddingFunctionConfig,
+  getRegistry,
+} from "./embedding/registry";
 import { bindErrorTranslator } from "./errors";
 import {
   type FunctionErrorRowsOptions,
@@ -63,6 +66,7 @@ import {
   AddColumnsSql,
   AddResult,
   AlterColumnsResult,
+  type BasePath,
   DeleteResult,
   DropColumnsResult,
   FunctionErrors,
@@ -185,6 +189,7 @@ import {
 import { sanitizeSchema, sanitizeType } from "./sanitize";
 import { QueryParameters, toParameterBuffer } from "./sql";
 import { IntoSql, toSQL } from "./util";
+export type { BasePath } from "./native";
 export { IndexConfig } from "./native";
 export {
   TableShardStats,
@@ -949,6 +954,38 @@ export abstract class Table {
   abstract blobColumns(): Promise<string[]>;
 
   /**
+   * Register additional storage bases on the latest version of an Embedded table.
+   * A URI string registers a non-root base with no name.
+   *
+   * @example
+   * ```typescript
+   * await table.addBases("s3://bucket/media/");
+   * ```
+   */
+  async addBases(
+    _bases: string | BasePath | (string | BasePath)[],
+  ): Promise<void> {
+    throw new Error(
+      "Registering table bases is not supported on this table type",
+    );
+  }
+
+  /**
+   * List registered bases with their IDs in the current Embedded checkout.
+   * Ordering is unspecified.
+   *
+   * @example
+   * ```typescript
+   * for (const base of await table.listBases()) {
+   *   console.log(base.id, base.path);
+   * }
+   * ```
+   */
+  async listBases(): Promise<BasePath[]> {
+    throw new Error("Listing table bases is not supported on this table type");
+  }
+
+  /**
    * Bytes for `column` at row IDs from {@link Query.withRowId}.
    *
    * Reads the table's current checkout. IDs from another version can fail after
@@ -1100,7 +1137,10 @@ export abstract class Table {
    *   - A single Arrow Field defining one column with its data type (column will be initialized with null values)
    *   - An array of Arrow Fields defining columns with their data types (columns will be initialized with null values)
    *   - An Arrow Schema defining columns with their data types (columns will be initialized with null values)
-   *   - `{ computed }`, declaring columns defined by a SQL expression whose type and inputs are derived from it
+   *   - `{ computed }`, declaring columns defined by a SQL expression whose type and inputs are derived from it;
+   *     with `outputGroup: true` they form one output group, such as the fields of one
+   *     struct-returning call, and refreshing any of them fills all of them in one commit
+   *     (LanceDB Embedded with `experimental-functions` only; Enterprise does not support it yet)
    * @returns {Promise<AddColumnsResult>} A promise that resolves to an object
    * containing the new version number of the table after adding the columns.
    * @example
@@ -1115,7 +1155,7 @@ export abstract class Table {
       | Field
       | Field[]
       | Schema
-      | { computed: AddColumnsSql[] },
+      | { computed: AddColumnsSql[]; outputGroup?: boolean },
   ): Promise<AddColumnsResult>;
 
   /**
@@ -1884,7 +1924,7 @@ export class LocalTable extends Table {
 
   private async getEmbeddingFunctions(
     inner: _NativeTable = this.inner,
-  ): Promise<Map<string, EmbeddingFunctionConfig>> {
+  ): Promise<Map<string, ResolvedEmbeddingFunctionConfig>> {
     const schemaBuf = await inner.schema();
     const schema = tableFromIPC(schemaBuf).schema;
     const registry = getRegistry();
@@ -1908,7 +1948,7 @@ export class LocalTable extends Table {
       throw new Error("retries must be an integer between 0 and 255");
     }
     const mode = options?.mode ?? "append";
-    const buffer = await addDataToBuffer(data, mode, () => this.schema());
+    const buffer = await addDataToBuffer(data, mode, () => this.inner.schema());
     // Wrap the user callback so a thrown error doesn't surface as an
     // unhandled exception (the callback fires from a napi threadsafe
     // function — exceptions there crash the process).
@@ -2115,6 +2155,19 @@ export class LocalTable extends Table {
     return this.inner.blobColumns();
   }
 
+  async addBases(
+    bases: string | BasePath | (string | BasePath)[],
+  ): Promise<void> {
+    const entries = Array.isArray(bases) ? bases : [bases];
+    return this.inner.addBases(
+      entries.map((base) => (typeof base === "string" ? { path: base } : base)),
+    );
+  }
+
+  listBases(): Promise<BasePath[]> {
+    return this.inner.listBases();
+  }
+
   async fetchBlobs(
     column: string,
     rowIds: readonly (bigint | number)[],
@@ -2203,32 +2256,41 @@ export class LocalTable extends Table {
 
       const columns =
         typeof ftsColumns === "string" ? [ftsColumns] : (ftsColumns ?? null);
-      return createAutoQuery(this.inner, query, columns, async (metadata) => {
-        const functions = await getRegistry().parseFunctions(
-          new Map([["embedding_functions", metadata]]),
-        );
-        // TODO: Support multiple embedding functions
-        const embeddingFunc: EmbeddingFunctionConfig | undefined = functions
-          .values()
-          .next().value;
-        // The route only calls this callback when embedding metadata exists.
-        // parseFunctions either yields a provider or reports malformed metadata.
-        if (!embeddingFunc)
-          throw new Error("Invalid embedding function metadata");
-        return await embeddingFunc.function.computeQueryEmbeddings(query);
-      });
+      return createAutoQuery(
+        this.inner,
+        query,
+        columns,
+        async (metadata, checkDeadline) => {
+          const functions = await getRegistry().parseFunctions(
+            new Map([["embedding_functions", metadata]]),
+          );
+          checkDeadline?.();
+          // TODO: Support multiple embedding functions
+          const embeddingFunc = functions.values().next().value;
+          // The route only calls this callback when embedding metadata exists.
+          // parseFunctions either yields a provider or reports malformed metadata.
+          if (!embeddingFunc)
+            throw new Error("Invalid embedding function metadata");
+          return {
+            column: embeddingFunc.vectorColumn,
+            vector: await embeddingFunc.function.computeQueryEmbeddings(query),
+          };
+        },
+      );
     }
 
-    return createEmbeddingQuery(this.inner, async () => {
+    return createEmbeddingQuery(this.inner, async (checkDeadline) => {
       const functions = await this.getEmbeddingFunctions();
+      checkDeadline?.();
       // TODO: Support multiple embedding functions
-      const embeddingFunc: EmbeddingFunctionConfig | undefined = functions
-        .values()
-        .next().value;
+      const embeddingFunc = functions.values().next().value;
       if (!embeddingFunc) {
         throw new Error("No embedding functions are defined in the table");
       }
-      return await embeddingFunc.function.computeQueryEmbeddings(query);
+      return {
+        column: embeddingFunc.vectorColumn,
+        vector: await embeddingFunc.function.computeQueryEmbeddings(query),
+      };
     });
   }
 
@@ -2252,7 +2314,7 @@ export class LocalTable extends Table {
       | Field
       | Field[]
       | Schema
-      | { computed: AddColumnsSql[] },
+      | { computed: AddColumnsSql[]; outputGroup?: boolean },
   ): Promise<AddColumnsResult> {
     // Columns defined by an expression are declared, not materialized here.
     if (
@@ -2260,7 +2322,10 @@ export class LocalTable extends Table {
       !Array.isArray(newColumnTransforms) &&
       "computed" in newColumnTransforms
     ) {
-      return await this.inner.addComputedColumns(newColumnTransforms.computed);
+      return await this.inner.addComputedColumns(
+        newColumnTransforms.computed,
+        newColumnTransforms.outputGroup,
+      );
     }
 
     // Handle single Field -> convert to array of Fields
@@ -2658,7 +2723,11 @@ export class LocalTable extends Table {
 
   mergeInsert(on: string | string[]): MergeInsertBuilder {
     on = Array.isArray(on) ? on : [on];
-    return new MergeInsertBuilder(this.inner.mergeInsert(on), this.schema());
+    return new MergeInsertBuilder(
+      this.inner.mergeInsert(on),
+      undefined,
+      this.inner.schema(),
+    );
   }
 
   /**
@@ -2824,13 +2893,13 @@ export interface CreateBranchOptions {
 async function addDataToBuffer(
   data: Data,
   mode: AddDataOptions["mode"],
-  inputSchema: () => Promise<Schema>,
+  inputSchemaBytes: () => Promise<Buffer>,
 ): Promise<Buffer> {
-  const schema =
-    mode === "overwrite" && isArrowTable(data)
-      ? sanitizeSchema(data.schema)
-      : await inputSchema();
-  return fromDataToBuffer(data, undefined, schema);
+  if (mode === "overwrite" && isArrowTable(data)) {
+    return fromDataToBuffer(data, undefined, sanitizeSchema(data.schema));
+  }
+  const schema = tableFromIPC(await inputSchemaBytes()).schema;
+  return fromDataToBuffer(data, undefined, schema, { schemaTrusted: true });
 }
 
 /**
@@ -2863,9 +2932,9 @@ export class StagedWrite {
    * nested field metadata are supported.
    */
   async add(data: Data, options?: { idempotencyKey?: string }): Promise<void> {
-    const buffer = await addDataToBuffer(data, this.#inner.mode, async () => {
-      return tableFromIPC(await this.#inner.inputSchema()).schema;
-    });
+    const buffer = await addDataToBuffer(data, this.#inner.mode, () =>
+      this.#inner.inputSchema(),
+    );
     await this.#inner.add(buffer, options?.idempotencyKey);
   }
 

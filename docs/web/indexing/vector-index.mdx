@@ -26,6 +26,7 @@ import {
     PyVectorIndexDistanceRange as VectorIndexDistanceRange,
     PyVectorIndexBypassRecall as VectorIndexBypassRecall,
     PyVectorIndexCustomName as VectorIndexCustomName,
+    PyVectorIndexInspectIvfCentroids as VectorIndexInspectIvfCentroids,
     PyQuantizationCustomParams as QuantizationCustomParams,
 } from '/snippets/indexing.mdx';
 
@@ -150,15 +151,14 @@ Learn how to configure, build, and search LanceDB vector indexes, including buil
 | `ef` | HNSW search-time exploration factor. Start around `1.5 * k` and increase up to `10 * k` for higher recall. |
 | `refine_factor` | Rerank candidates using full vectors to improve accuracy. A factor of `25` requests up to `25 * k` candidates. Higher values read more data; measure the recall gain and latency cost. |
 | `distance_range(lower_bound, upper_bound)` | Return only rows whose distance falls within `[lower_bound, upper_bound)`. Either bound is optional. Useful for near-duplicate detection or "close-enough" matching. |
-| `bypass_vector_index()` | Ignore the ANN index entirely and perform an exact (flat) scan. Can be used to measure ANN `recall@k`, or to query with a metric the index was not built for (e.g., a non-cosine query on a multivector column). |
+| `bypass_vector_index()` | Skip the ANN index. On an Embedded base-table search, disable `fast_search` for an exact scan. With `fast_search` enabled, bypass returns no rows. Use an exact scan to measure ANN `recall@k` or to query with another metric the column supports. |
 
 <Note>
-The `distance_type` can be specified at search time in addition to build time. If
-you do this, set it to the same value used to build the vector index. If the search
-metric does not match the index metric, LanceDB cannot use the index and falls
-back to a costly flat search. On LanceDB Cloud (legacy hosted service), the brute-force KNN safety limit
-can reject that search on a large table instead of executing it. An Enterprise
-deployment applies the same limit only when it is configured to.
+A search can use an index trained with the requested `distance_type`. See
+[Configure Distance Metric](/search/vector-search#configure-distance-metric)
+for Embedded index selection and exact-scan fallback. The brute-force KNN
+safety limit can reject exact scans on large tables in LanceDB Cloud (legacy
+hosted service) and in Enterprise deployments configured to use the limit.
 
 When the search metric is omitted, current SDKs use the index metric if an index
 is available. Some older SDK versions sent `l2` when it was omitted, so explicitly
@@ -242,10 +242,6 @@ Specify `vector_column_name` if you have multiple vector columns or non-default 
     </CodeBlock>
 </CodeGroup>
 
-<Note>
-TypeScript currently doesn't support `IvfSq` (IVF with Scalar Quantization).
-</Note>
-
 For a vector field nested inside a struct, pass its full dotted path as `vector_column_name` (e.g. `image.embedding`). The same path is used at query time and is what `list_indices()` reports under `columns`. See [Selecting the vector column](/search/vector-search#selecting-the-vector-column) for the full path syntax.
 
 <CodeGroup>
@@ -290,6 +286,11 @@ To wait until all data is indexed, specify the `wait_timeout` parameter, or call
 It waits for the named index to exist and for `index_stats(...)` to report `num_unindexed_rows == 0`.
 In the embedded library the index is built before `create_index()` returns.
 </Note>
+
+For LanceDB Embedded in Python, pass a synchronous callback such as
+`progress=print` to `create_index()` to see when each stage starts, reports work,
+and finishes. Each event includes the stage name and any available counts. The
+index is ready when `create_index()` returns successfully.
 
 <Note>
 Rows appended after an initial index build remain outside the index until refreshed manually (Embedded) or automatically (Enterprise). Normal
@@ -356,6 +357,23 @@ listing or waiting for other indices.
 <CodeGroup>
     <CodeBlock filename="Python" language="Python" icon="python">
     {VectorIndexCustomName}
+    </CodeBlock>
+</CodeGroup>
+
+#### Inspect IVF centroids {#inspect-ivf-centroids}
+
+To inspect the trained centroids of an IVF index on a LanceDB Embedded table,
+install `pylance` in the same Python environment as `lancedb`. Use `table.to_lance()`
+to open the table as a Lance dataset, then call
+[`centroids(index_name=...)`](https://github.com/lance-format/lance/blob/v16.0.0-beta.12/python/python/lance/dataset.py#L6229)
+with the index name. Use `table.list_indices()` to find the name of an existing index.
+
+This example builds an index with two partitions and prints both centroids.
+`centroids()` returns them as a PyArrow fixed-size list array.
+
+<CodeGroup>
+    <CodeBlock filename="Python" language="Python" icon="python">
+    {VectorIndexInspectIvfCentroids}
     </CodeBlock>
 </CodeGroup>
 

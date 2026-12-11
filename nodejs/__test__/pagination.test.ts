@@ -1,0 +1,476 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The LanceDB Authors
+
+import * as tmp from "tmp";
+
+import {
+  InvalidInputError,
+  TimeoutError as LanceTimeoutError,
+  MetadataCancelledError,
+  MetadataPendingError,
+  PaginationError,
+  QueryPage,
+  type Table,
+  connect,
+} from "../lancedb";
+
+describe("Cursor pagination", () => {
+  let tmpDir: tmp.DirResult;
+  let table: Table;
+
+  beforeEach(async () => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connect(tmpDir.name);
+    table = await db.createTable("items", [
+      { id: 10, label: "a", score: 30, vector: [1.0, 0.0] },
+      { id: 20, label: "b", score: 10, vector: [0.0, 1.0] },
+      { id: 30, label: "c", score: 20, vector: [1.0, 1.0] },
+    ]);
+  });
+
+  afterEach(() => {
+    tmpDir.removeCallback();
+  });
+
+  it("emits nextPageToken on pages 1-2, undefined on page 3, and none on cancellation with default trackTotalHits", async () => {
+    let token: string | undefined;
+    const seenIds: number[] = [];
+    const tokens: Array<string | undefined> = [];
+
+    for (let i = 0; i < 3; i++) {
+      const query = table
+        .query()
+        .paginate(1, token ? { pageToken: token } : {});
+      const result = await query.toResult();
+      expect(() => result.metadata()).toThrow(MetadataPendingError);
+      for await (const batch of result) {
+        const col = batch.getChild("id");
+        for (let row = 0; row < batch.numRows; row++) {
+          seenIds.push(Number(col?.get(row)));
+        }
+      }
+      const meta = result.metadata();
+      expect(meta.totalHits).toBeUndefined();
+      tokens.push(meta.nextPageToken);
+      token = meta.nextPageToken;
+    }
+
+    expect(seenIds).toEqual([10, 20, 30]);
+    expect(tokens[0]).toBeDefined();
+    expect(tokens[1]).toBeDefined();
+    expect(tokens[2]).toBeUndefined();
+
+    // Early close/return must NOT publish nextPageToken.
+    const cancelled = await table.query().paginate(1).toResult();
+    await cancelled.return();
+    expect(() => cancelled.metadata()).toThrow(MetadataCancelledError);
+  });
+
+  it("supports toPage with ORDER BY, maxResults, totalHits, and empty-page schema preservation", async () => {
+    const p1 = await table
+      .query()
+      .orderBy({ columnName: "score", ascending: true })
+      .select(["id", "score"])
+      .paginate(1, { maxResults: 2 })
+      .toPage({ trackTotalHits: true });
+    expect(p1).toBeInstanceOf(QueryPage);
+    expect(p1.hasMore).toBe(true);
+    expect(p1.nextPageToken).toBeDefined();
+    expect(p1.metadata.totalHits).toEqual({ value: 3n, relation: "eq" });
+    expect(p1.toArray().map((row) => row.id)).toEqual([20]);
+    expect(p1.toArrow().numRows).toBe(1);
+
+    const p2 = await table
+      .query()
+      .orderBy({ columnName: "score", ascending: true })
+      .select(["id"])
+      .paginate(2)
+      .pageToken(p1.nextPageToken!)
+      .maxResults(2)
+      .toPage();
+    expect(p2.hasMore).toBe(false);
+    expect(p2.nextPageToken).toBeUndefined();
+    expect(p2.toArray().map((row) => row.id)).toEqual([30]);
+    expect(p2.schema.fields.map((f) => f.name)).toEqual(["id"]);
+
+    const empty = await table.query().where("id > 999").paginate(2).toPage();
+    expect(empty.hasMore).toBe(false);
+    expect(empty.nextPageToken).toBeUndefined();
+    expect(empty.toArray()).toEqual([]);
+    expect(empty.toArrow().schema.fields.map((f) => f.name)).toContain("id");
+  });
+
+  it("enforces D1 limit/offset mutual exclusion, terminal guards, and typed PaginationError codes", async () => {
+    await expect(table.query().limit(10).paginate(2).toPage()).rejects.toThrow(
+      InvalidInputError,
+    );
+    await expect(table.query().paginate(2).limit(0).toPage()).rejects.toThrow(
+      InvalidInputError,
+    );
+    await expect(table.query().offset(0).paginate(2).toPage()).rejects.toThrow(
+      InvalidInputError,
+    );
+    await expect(table.query().paginate(2).offset(0).toPage()).rejects.toThrow(
+      InvalidInputError,
+    );
+    await expect(table.query().toPage()).rejects.toThrow(InvalidInputError);
+    await expect(table.query().paginate(2).toArray()).rejects.toThrow(
+      InvalidInputError,
+    );
+    await expect(table.query().paginate(2).toArrow()).rejects.toThrow(
+      InvalidInputError,
+    );
+
+    // Vector search pagination fails closed with typed PaginationError("unsupported").
+    try {
+      await table.vectorSearch([1.0, 0.0]).paginate(2).toPage();
+      throw new Error("expected PaginationError");
+    } catch (error) {
+      expect(error).toBeInstanceOf(PaginationError);
+      expect((error as PaginationError).code).toBe("unsupported");
+    }
+
+    // Snapshot pin across concurrent write + query mismatch + invalid token.
+    const p1 = await table.query().paginate(2).toPage();
+    await table.add([{ id: 40, label: "d", score: 40, vector: [0.5, 0.5] }]);
+    const p2 = await table
+      .query()
+      .paginate(2, { pageToken: p1.nextPageToken })
+      .toPage();
+    expect(p2.toArray().map((row) => row.id)).toEqual([30]);
+    expect(p2.hasMore).toBe(false);
+
+    try {
+      await table
+        .query()
+        .where("id > 0")
+        .paginate(2, { pageToken: p1.nextPageToken })
+        .toPage();
+      throw new Error("expected PaginationError");
+    } catch (error) {
+      expect(error).toBeInstanceOf(PaginationError);
+      expect((error as PaginationError).code).toBe("query_mismatch");
+    }
+
+    try {
+      await table.query().paginate(2, { pageToken: "bad-token" }).toPage();
+      throw new Error("expected PaginationError");
+    } catch (error) {
+      expect(error).toBeInstanceOf(PaginationError);
+      expect((error as PaginationError).code).toBe("invalid_token");
+    }
+  });
+
+  it("keeps native pagination state across async conversions, hides internal markers, rejects plan inspection, and skips AutoQuery snapshot re-routing on continuation", async () => {
+    // Internal markPaginated helper must not exist on public query builders.
+    expect("markPaginated" in table.query()).toBe(false);
+
+    // Async vector conversion preserves pagination and fails closed as unsupported
+    // instead of losing pagination state and throwing InvalidInputError.
+    for (const paginatedVector of [
+      table
+        .vectorSearch([1.0, 0.0])
+        .paginate(1)
+        .addQueryVector(Promise.resolve([0.0, 1.0])),
+      table
+        .query()
+        .paginate(1)
+        .nearestTo(Promise.resolve([1.0, 0.0])),
+    ]) {
+      try {
+        await paginatedVector.toPage();
+        throw new Error("expected PaginationError");
+      } catch (error) {
+        expect(error).toBeInstanceOf(PaginationError);
+        expect((error as PaginationError).code).toBe("unsupported");
+      }
+    }
+
+    // Plan inspection rejects paginated queries while outputSchema() succeeds.
+    const schema = await table.query().paginate(1).outputSchema();
+    expect(schema.fields.map((f) => f.name)).toContain("id");
+    for (const planCall of [
+      () => table.query().paginate(1).explainPlan(),
+      () => table.query().paginate(1).analyzePlan(),
+    ]) {
+      try {
+        await planCall();
+        throw new Error("expected PaginationError");
+      } catch (error) {
+        expect(error).toBeInstanceOf(PaginationError);
+        expect((error as PaginationError).code).toBe("unsupported");
+      }
+    }
+
+    // AutoQuery continuation must NOT call querySnapshot() (which would pin the
+    // latest version and risk conflicting with the token or re-routing to vector).
+    type SnapshotCountingNative = {
+      querySnapshot: () => Promise<unknown>;
+    };
+    const native = (table as unknown as { inner: SnapshotCountingNative })
+      .inner;
+    const origQuerySnapshot = native.querySnapshot.bind(native);
+    let snapshotCalls = 0;
+    native.querySnapshot = async () => {
+      snapshotCalls += 1;
+      return await origQuerySnapshot();
+    };
+    try {
+      // Non-empty pageToken skips querySnapshot() on AutoQuery continuation.
+      try {
+        await table
+          .search("a")
+          .paginate(1, { pageToken: "bad-token" })
+          .toPage();
+        throw new Error("expected PaginationError");
+      } catch (error) {
+        expect(error).toBeInstanceOf(PaginationError);
+        expect((error as PaginationError).code).toBe("invalid_token");
+      }
+      expect(snapshotCalls).toBe(0);
+
+      // Empty pageToken "" is treated as page 1, so AutoQuery still resolves
+      // initial routing via querySnapshot().
+      try {
+        await table.search("a").paginate(1, { pageToken: "" }).toPage();
+      } catch {
+        // FTS index is not built on this fixture; only snapshot routing matters.
+      }
+      expect(snapshotCalls).toBe(1);
+
+      // timeoutMs must bound AutoQuery querySnapshot() preparation for both
+      // toPage() and toResult().
+      let releaseSnapshot!: () => void;
+      native.querySnapshot = async () => {
+        await new Promise<void>((resolve) => {
+          releaseSnapshot = resolve;
+        });
+        return await origQuerySnapshot();
+      };
+      const startPage = Date.now();
+      await expect(
+        table.search("a").paginate(1).toPage({ timeoutMs: 15 }),
+      ).rejects.toThrow(LanceTimeoutError);
+      expect(Date.now() - startPage).toBeLessThan(500);
+      releaseSnapshot();
+
+      const startResult = Date.now();
+      await expect(
+        table.search("a").paginate(1).toResult({ timeoutMs: 15 }),
+      ).rejects.toThrow(LanceTimeoutError);
+      expect(Date.now() - startResult).toBeLessThan(500);
+      releaseSnapshot();
+
+      // Max u32 timeoutMs (0xffffffff) must NOT overflow Node setTimeout into a 1ms timeout.
+      native.querySnapshot = origQuerySnapshot;
+      const hugeTimeoutPage = await table
+        .query()
+        .paginate(2)
+        .toPage({ timeoutMs: 0xffffffff });
+      expect(hugeTimeoutPage.toArray().length).toBe(2);
+    } finally {
+      native.querySnapshot = origQuerySnapshot;
+    }
+
+    // AutoQuery must NOT invoke embedding provider after timeoutMs already expired.
+    const { createAutoQuery } = await import("../lancedb/query");
+    let releaseSlowSnapshot!: () => void;
+    let embeddingCalls = 0;
+    const fakeSchema = await table.schema();
+    fakeSchema.metadata.set("embedding_functions", '[{"name":"fake"}]');
+    // Build an IPC buffer whose schema carries embedding_functions metadata.
+    const arrow = await import("apache-arrow");
+    const fakeArrowTbl = new arrow.Table(fakeSchema, []);
+    const fakeSchemaIpc = Buffer.from(arrow.tableToIPC(fakeArrowTbl, "stream"));
+    const fakeNativeTable = {
+      isNative: () => true,
+      querySnapshot: async () => {
+        await new Promise<void>((resolve) => {
+          releaseSlowSnapshot = resolve;
+        });
+        return {
+          schema: async () => fakeSchemaIpc,
+          query: () => {
+            throw new Error("should not reach query after timeout");
+          },
+        };
+      },
+    };
+    const auto = createAutoQuery(
+      fakeNativeTable as never,
+      "hello",
+      null,
+      async () => {
+        embeddingCalls += 1;
+        return { column: "vector", vector: [1, 0] };
+      },
+    );
+    await expect(auto.paginate(1).toPage({ timeoutMs: 15 })).rejects.toThrow(
+      LanceTimeoutError,
+    );
+    expect(embeddingCalls).toBe(0);
+    releaseSlowSnapshot();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(embeddingCalls).toBe(0);
+
+    // Pausing getRegistry().parseFunctions() across timeoutMs via public
+    // table.search("hello", "auto" | "vector") must NOT call
+    // computeQueryEmbeddings() once parseFunctions() resolves after timeout.
+    const { LanceSchema, getRegistry, register, TextEmbeddingFunction } =
+      await import("../lancedb/embedding");
+    let computeQueryCalls = 0;
+    const providerName = `slow_init_timeout_${Date.now()}`;
+    @register(providerName)
+    class SlowInitEmbedding extends TextEmbeddingFunction {
+      ndims(): number {
+        return 2;
+      }
+      async generateEmbeddings(texts: string[]): Promise<number[][]> {
+        return texts.map(() => [1, 0]);
+      }
+      override async computeQueryEmbeddings(_data: string): Promise<number[]> {
+        computeQueryCalls += 1;
+        return [1, 0];
+      }
+    }
+    const embDb = await connect(tmpDir.name);
+    const func = getRegistry().get(providerName)!.create();
+    const embSchema = LanceSchema({
+      text: func.sourceField(new arrow.Utf8()),
+      vector: func.vectorField(),
+    });
+    const embTable = await embDb.createTable(
+      `emb_timeout_${Date.now()}`,
+      [{ text: "hello" }],
+      { schema: embSchema },
+    );
+    const registry = getRegistry();
+    const origParseFunctions = registry.parseFunctions.bind(registry);
+    try {
+      for (const route of ["auto", "vector"] as const) {
+        let releaseParse!: () => void;
+        registry.parseFunctions = async (metadata) => {
+          await new Promise<void>((resolve) => {
+            releaseParse = resolve;
+          });
+          return origParseFunctions(metadata);
+        };
+        await expect(
+          embTable.search("hello", route).paginate(1).toPage({ timeoutMs: 30 }),
+        ).rejects.toThrow(LanceTimeoutError);
+        expect(computeQueryCalls).toBe(0);
+        releaseParse();
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        expect(computeQueryCalls).toBe(0);
+
+        // Immediately retrying on the SAME builder while the first call's
+        // parseFunctions() is still pending must use the retry's own deadline
+        // instead of inheriting the first call's expired TimeoutError.
+        const resolvers: Array<() => void> = [];
+        registry.parseFunctions = async (metadata) => {
+          await new Promise<void>((resolve) => {
+            resolvers.push(resolve);
+          });
+          return origParseFunctions(metadata);
+        };
+        const reusedBuilder = embTable.search("hello", route);
+        await expect(reusedBuilder.toResult({ timeoutMs: 30 })).rejects.toThrow(
+          LanceTimeoutError,
+        );
+        expect(computeQueryCalls).toBe(0);
+        const retryPromise = reusedBuilder.toResult({ timeoutMs: 5000 });
+        setTimeout(() => {
+          for (const resolve of resolvers.splice(0)) resolve();
+        }, 40);
+        const retryRes = await retryPromise;
+        await retryRes.close();
+        expect(computeQueryCalls).toBe(1);
+        computeQueryCalls = 0;
+
+        // Same immediate retry check with paginate(1).toPage(): must surface
+        // PaginationError("unsupported"), not stale TimeoutError.
+        const pagedBuilder = embTable.search("hello", route).paginate(1);
+        await expect(pagedBuilder.toPage({ timeoutMs: 30 })).rejects.toThrow(
+          LanceTimeoutError,
+        );
+        expect(computeQueryCalls).toBe(0);
+        const pagedRetryPromise = pagedBuilder.toPage({ timeoutMs: 5000 });
+        setTimeout(() => {
+          for (const resolve of resolvers.splice(0)) resolve();
+        }, 40);
+        try {
+          await pagedRetryPromise;
+          throw new Error("expected PaginationError");
+        } catch (error) {
+          expect(error).toBeInstanceOf(PaginationError);
+          expect((error as PaginationError).code).toBe("unsupported");
+        }
+        expect(computeQueryCalls).toBe(1);
+        computeQueryCalls = 0;
+      }
+
+      // Pausing INSIDE computeQueryEmbeddings() across timeoutMs and retrying
+      // immediately on the same builder must share the in-flight provider call
+      // (total provider calls === 1, never launching a concurrent duplicate).
+      registry.parseFunctions = origParseFunctions;
+      let activeProviderCalls = 0;
+      let totalComputeCalls = 0;
+      let releaseCompute!: () => void;
+      const slowComputeName = `slow_compute_timeout_${Date.now()}`;
+      @register(slowComputeName)
+      class SlowComputeEmbedding extends TextEmbeddingFunction {
+        ndims(): number {
+          return 2;
+        }
+        async generateEmbeddings(texts: string[]): Promise<number[][]> {
+          return texts.map(() => [1, 0]);
+        }
+        override async computeQueryEmbeddings(
+          _data: string,
+        ): Promise<number[]> {
+          totalComputeCalls += 1;
+          activeProviderCalls += 1;
+          if (activeProviderCalls > 1) {
+            activeProviderCalls -= 1;
+            throw new Error("concurrent provider calls exceeded limit 1");
+          }
+          try {
+            await new Promise<void>((resolve) => {
+              releaseCompute = resolve;
+            });
+            return [1, 0];
+          } finally {
+            activeProviderCalls -= 1;
+          }
+        }
+      }
+      const computeFunc = getRegistry().get(slowComputeName)!.create();
+      const computeSchema = LanceSchema({
+        text: computeFunc.sourceField(new arrow.Utf8()),
+        vector: computeFunc.vectorField(),
+      });
+      const computeTable = await embDb.createTable(
+        `emb_compute_timeout_${Date.now()}`,
+        [{ text: "hello" }],
+        { schema: computeSchema },
+      );
+      for (const route of ["auto", "vector"] as const) {
+        totalComputeCalls = 0;
+        const builder = computeTable.search("hello", route);
+        await expect(builder.toResult({ timeoutMs: 30 })).rejects.toThrow(
+          LanceTimeoutError,
+        );
+        expect(totalComputeCalls).toBe(1);
+        const retryPromise = builder.toResult({ timeoutMs: 5000 });
+        setTimeout(() => releaseCompute(), 30);
+        const retryResult = await retryPromise;
+        await retryResult.close();
+        expect(totalComputeCalls).toBe(1);
+      }
+      void SlowComputeEmbedding;
+    } finally {
+      registry.parseFunctions = origParseFunctions;
+    }
+    void SlowInitEmbedding;
+  });
+});

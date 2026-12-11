@@ -9,6 +9,7 @@ import json
 import math
 import os
 import pathlib
+import re
 import sys
 import warnings
 from datetime import date, datetime, time, timedelta
@@ -540,10 +541,22 @@ def _(value: timedelta):
     return f"arrow_cast({microseconds}, 'Duration(Microsecond)')"
 
 
+# The SQL forms of str, bytes, int, finite float, bool and None values.
+_SQL_LITERAL = re.compile(
+    r"'(?:[^']|'')*'|X'[0-9a-f]*'|-?\d+(?:\.\d+)?(?:e[+-]?\d+)?|TRUE|FALSE|NULL",
+    re.DOTALL,
+)
+
+
 @value_to_sql.register(list)
 @value_to_sql.register(tuple)
 def _(value: Union[list, tuple]):
-    return "[" + ", ".join(map(value_to_sql, value)) + "]"
+    elements = [value_to_sql(v) for v in value]
+    if all(_SQL_LITERAL.fullmatch(e) for e in elements):
+        return "[" + ", ".join(elements) + "]"
+    # Lance accepts only literal values inside [...], so build arrays of casts
+    # (NaN, infinity, times, durations), structs or nested lists with make_array.
+    return "make_array(" + ", ".join(elements) + ")"
 
 
 @value_to_sql.register(dict)
@@ -565,6 +578,24 @@ def _(value: dict):
 @value_to_sql.register(pa.Scalar)
 def _(value: pa.Scalar):
     return value_to_sql(value.as_py())
+
+
+@value_to_sql.register(pa.ListScalar)
+@value_to_sql.register(pa.LargeListScalar)
+@value_to_sql.register(pa.FixedSizeListScalar)
+def _(value: pa.ListScalar):
+    # Convert the typed children one by one: as_py() would round time64[ns]
+    # and duration[ns] children to Python time and timedelta first.
+    if not value.is_valid:
+        return value_to_sql(None)
+    return value_to_sql(list(value.values))
+
+
+@value_to_sql.register(pa.StructScalar)
+def _(value: pa.StructScalar):
+    if not value.is_valid:
+        return value_to_sql(None)
+    return value_to_sql({k: value[k] for k in value.keys()})
 
 
 _ARROW_TIME_UNITS = {

@@ -16,6 +16,7 @@ import {
     PyMultipleEmbeddingColumns,
     PyRegisterDevice,
     PyRegisterSecret,
+    PySwitchEmbeddingModel,
     TsOpenaiEmbeddings,
     TsCreateEmbeddingFunction,
     TsManualQuerySearch,
@@ -41,7 +42,7 @@ embedding generation, allowing you to focus on your application logic.
 
 ## Embedding Registry {#embedding-registry}
 
-You can get a supported embedding function from the registry, and then use it in your table schema. 
+You can get a supported embedding function from the registry, and then use it in your table schema.
 Once configured, the embedding function will automatically generate embeddings when you insert data
 into the table. Query-time behavior depends on SDK: Python/TypeScript can query with text directly,
 while Rust examples typically compute query embeddings explicitly before vector search.
@@ -91,13 +92,28 @@ to `OpenAIEmbeddingFunction::new_with_model` in Rust.
 | --- | --- | --- | --- |
 | Model | `name="text-embedding-3-small"` | `{ model: "text-embedding-3-small" }` | `new_with_model(api_key, "text-embedding-3-small")` |
 | Retry count | `max_retries=7` | Provider/client-specific | Provider/client-specific |
+| Batching | `batch_size=256`, `max_concurrency=4` | Provider/client-specific | Provider/client-specific |
 | API key | `api_key="..."`, environment variables, or `$var:` | `apiKey: "..."`, environment variables, or `$var:` | Constructor argument or environment variable |
 | Device | Provider-specific, for example `device="cuda"` | Provider-specific | Provider-specific |
 
-When ingesting data with an embedding definition, LanceDB only computes the vector column if that
-column is missing from the incoming batch or present but entirely null. If you provide any non-null
-values in the vector column, LanceDB treats the column as user-supplied and does not backfill the
-remaining rows in that batch.
+In Python, the source column is passed to the embedding function in slices of `batch_size` rows. Without
+`batch_size`, each incoming batch is one call; the OpenAI function defaults to 256 rows per request. Each slice
+is retried on its own, so a transient error does not repeat slices that already finished. Set `max_concurrency`
+above 1 to embed that many slices at the same time on separate threads. Use it only with providers whose client
+is safe to call from several threads and whose rate limits allow parallel requests. NVIDIA, AssetFeed, Cohere with
+a custom `base_url`, and Bedrock image models batch and retry on their own, so these two settings do not apply to
+them.
+
+When appending data to a table with an embedding definition, LanceDB only computes the vector column
+if that column is missing from the incoming batch or present but entirely null. If you provide any
+non-null values in the vector column on append, LanceDB treats the column as user-supplied and does
+not backfill the remaining rows in that batch. In Python, `table.add(..., mode="overwrite")` inherits
+compatible embedding definitions and backfills only the null rows when a vector column is partially
+supplied, preserving the provided non-null vectors.
+
+In TypeScript, the built-in `openai` and `huggingface` functions skip rows whose source text is null and store
+a null vector for them, so the vector column must be nullable if the source column can contain nulls. Custom
+embedding functions receive the null values and must handle them, for example by returning null for that row.
 
 For reusable runtime configuration, the registry also supports `$var:` placeholders in embedding-function config.
 This is useful for provider secrets and environment-specific settings in Python and TypeScript.
@@ -106,6 +122,7 @@ This is useful for provider secrets and environment-specific settings in Python 
 - TypeScript uses `registry.setVar(...)`.
 - You can provide a fallback with `$var:name:default`.
 - Sensitive values such as API keys should be passed through registry variables instead of hardcoding them in config.
+- In TypeScript, variables are secret by default, so they can only be used in sensitive keys such as API keys. Pass `{ secret: false }` to `setVar` for other settings, such as the model.
 
 <CodeGroup>
     <CodeBlock filename="Python" language="python" icon="python">
@@ -131,6 +148,28 @@ For non-sensitive settings such as inference device selection, you can also use 
 
 Find the full list of arguments for each provider in the [integrations](/integrations/embedding) section.
 
+### Switch embedding models {#switch-embedding-models}
+
+LanceDB keeps the vectors already stored in a table when you change a registry
+setting. If the table's embedding configuration references a registry variable,
+changing that variable can change how the SDK embeds new rows and text queries.
+Use the same model for stored vectors and queries, even when the old and new
+models return vectors of the same size.
+
+To migrate, create a new table with the new model's embedding configuration.
+Copy the source columns and any metadata you want to keep. Omit the old vector
+column from the input so LanceDB generates new vectors. If your original table
+uses a vector index, build an index on the new table after loading it.
+
+This Python example uses a small synthetic embedding function. It prints the
+original vector and the new vector for the same text without calling a provider.
+
+<CodeGroup>
+    <CodeBlock filename="Python" language="python" icon="python">
+    {PySwitchEmbeddingModel}
+    </CodeBlock>
+</CodeGroup>
+
 ### Trusting remote code and custom endpoints {#trusting-remote-code-and-custom-endpoints}
 
 In Python, the embedding definition is stored in the table, so anyone who can write to the table can change it.
@@ -155,6 +194,24 @@ registry.allow_endpoint("http://my-ollama-host:11434")
 </CodeGroup>
 
 Until then, computing embeddings raises `UntrustedEmbeddingConfigError`. Other operations on the table still work.
+
+In TypeScript, the same applies to a `huggingface` model or tokenizer other than the default, which is downloaded
+from the HuggingFace Hub, and to custom endpoints reported by an embedding function. For example, before reopening
+a table in a new process whose embedding function uses `Xenova/bge-small-en-v1.5`:
+
+<CodeGroup>
+```typescript TypeScript icon="square-js"
+import { getRegistry } from "@lancedb/lancedb/embedding";
+
+const registry = getRegistry();
+registry.allowModel("Xenova/bge-small-en-v1.5");
+registry.allowEndpoint("https://my-embedding-host.example/v1");
+
+const table = await db.openTable("docs");
+```
+</CodeGroup>
+
+Until then, computing embeddings throws `UntrustedEmbeddingConfigError`, which names the call to make.
 
 ## Multiple embedding columns {#multiple-embedding-columns}
 
@@ -297,3 +354,8 @@ You can always implement your own embedding function:
     {RsEmbeddingFunction}
     </CodeBlock>
 </CodeGroup>
+
+In TypeScript, anyone who can write a table controls the embedding options stored in it.
+When a table is opened in a new process, a custom embedding function only computes embeddings once you trust its options, with `getRegistry().allowFunction("my-embedder")`.
+If the function's options can't make it load an arbitrary model or send data to an arbitrary URL, register it with `register("my-embedder", { safeToRestore: true })` instead.
+A function that can should report those models from a static `loadedModels(options)` method, and those URLs from a static `endpoints(options)` method, so each one needs approval.

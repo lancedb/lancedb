@@ -7,6 +7,7 @@ use std::{
     sync::Arc,
 };
 
+mod fast_search;
 mod lsm;
 mod subquery_filter;
 mod tokenizer_models;
@@ -19,14 +20,14 @@ use crate::error::{Error, Result};
 use crate::expr::expr_to_sql_string;
 use crate::index::scalar::{FtsQuery, Operator as FullTextOperator};
 use crate::query::{
-    DEFAULT_TOP_K, MetadataRequest, QueryExecutionOptions, QueryFilter, QueryRequest, QueryResult,
-    Select, VectorQueryRequest,
+    DEFAULT_TOP_K, MetadataRequest, PaginationError, QueryExecutionOptions, QueryFilter,
+    QueryRequest, QueryResult, Select, VectorQueryRequest, validate_pagination_request,
 };
 use crate::utils::{MaxBatchLengthStream, TimeoutStream};
-use arrow::array::{AsArray, FixedSizeListBuilder, Float32Builder};
+use arrow::array::{AsArray, FixedSizeListArray, FixedSizeListBuilder, Float32Builder};
 use arrow::datatypes::{Float32Type, UInt8Type};
 use arrow_array::Array;
-use arrow_schema::{DataType, Schema};
+use arrow_schema::{DataType, Field, Schema};
 use datafusion_common::tree_node::TreeNode;
 use datafusion_common::{Column, DataFusionError, ScalarValue, SchemaError};
 use datafusion_expr::Operator;
@@ -142,11 +143,20 @@ pub async fn execute_query(
     query: &AnyQuery,
     options: QueryExecutionOptions,
 ) -> Result<DatasetRecordBatchStream> {
+    if query.base().pagination.is_some() {
+        return Err(Error::InvalidInput {
+            message: "paginated queries require execute_page() or execute_with_metadata() to receive next_page_token".to_string(),
+        });
+    }
+    options.validate_scan_memory_bounds()?;
     let query = query.canonicalized()?;
     // QueryTable pushdown runs the query server-side, but only on the main
     // branch: the namespace request carries no branch yet, so a branch handle
-    // must fall through to local execution.
-    if can_execute_namespace_query(table, query.as_ref()).await?
+    // must fall through to local execution. Explicit local scan memory bounds
+    // also require local Embedded execution because NsQueryTableRequest has no
+    // scanner memory fields.
+    if !options.has_scan_memory_bounds()
+        && can_execute_namespace_query(table, query.as_ref()).await?
         && let Some(ref namespace_client) = table.namespace_client
     {
         return execute_namespace_query(table, namespace_client.clone(), query.as_ref(), options)
@@ -237,6 +247,7 @@ pub fn uses_sql_subquery_filter(sql: &str) -> bool {
 pub(crate) async fn prepare_hybrid_subquery(
     table: &NativeTable,
     query: &QueryRequest,
+    options: &QueryExecutionOptions,
 ) -> Result<Option<Arc<PreparedSubquery>>> {
     let Some(predicate) = subquery_filter::predicate(query.filter.as_ref()) else {
         return Ok(None);
@@ -250,7 +261,7 @@ pub(crate) async fn prepare_hybrid_subquery(
         return Ok(None);
     }
     Ok(Some(Arc::new(
-        PreparedSubquery::try_new(table, dataset, query, predicate, true).await?,
+        PreparedSubquery::try_new(table, dataset, query, predicate, true, options).await?,
     )))
 }
 
@@ -409,7 +420,13 @@ async fn create_plan_canonical(
     query: &AnyQuery,
     options: QueryExecutionOptions,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    options.validate_scan_memory_bounds()?;
     validate_scan_in_order(query)?;
+    if query.base().pagination.is_some() {
+        return Err(Error::pagination_unsupported(
+            "create_plan, explain_plan, and analyze_plan do not support cursor pagination; use execute_page() or execute_with_metadata()",
+        ));
+    }
     if let AnyQuery::Query(request) = query
         && request.has_take()
     {
@@ -456,6 +473,9 @@ async fn create_plan_canonical(
         None => has_spec,
     };
     if use_rte {
+        options.reject_scan_memory_bounds_for(
+            "MemWAL LSM / RTE scans; set use_rte(false) to scan the base table with local scanner memory bounds",
+        )?;
         if with_row_address {
             return Err(Error::NotSupported {
                 message: "with_row_address() requires a base-table scan. Use use_rte(false) to read only the base table.".into(),
@@ -548,7 +568,7 @@ async fn create_plan_canonical(
 
     let mut scanner: Scanner = ds_ref.scan();
 
-    if let (Some(vq), Some(query_vector), Some((column, _, element_type))) =
+    if let (Some(vq), Some(query_vector), Some((column, vector_type, element_type))) =
         (vector_query, query_vector, vector_column)
     {
         let is_binary = matches!(element_type, DataType::UInt8);
@@ -560,11 +580,37 @@ async fn create_plan_canonical(
         let top_k = clamp_vector_top_k(&ds_ref, requested_top_k).await?;
 
         if is_binary {
-            let query_vector = arrow::compute::cast(&query_vector, &DataType::UInt8)?;
-            let query_vector = query_vector.as_primitive::<UInt8Type>();
-            scanner.nearest(&column, query_vector, top_k)?;
+            if let DataType::FixedSizeList(field, dim) = query_vector.data_type() {
+                let values = arrow::compute::cast(
+                    query_vector.as_fixed_size_list().values(),
+                    &DataType::UInt8,
+                )?;
+                let query_vector = FixedSizeListArray::try_new(
+                    Arc::new(Field::new(
+                        field.name(),
+                        DataType::UInt8,
+                        field.is_nullable(),
+                    )),
+                    *dim,
+                    values,
+                    query_vector.nulls().cloned(),
+                )?;
+                scanner.nearest(&column, &query_vector, top_k)?;
+            } else {
+                let query_vector = arrow::compute::cast(&query_vector, &DataType::UInt8)?;
+                let query_vector = query_vector.as_primitive::<UInt8Type>();
+                scanner.nearest(&column, query_vector, top_k)?;
+            }
         } else {
             scanner.nearest(&column, query_vector.as_ref(), top_k)?;
+        }
+
+        if base.fast_search
+            && vq.use_index
+            && let Some(metric) = vq.distance_type
+        {
+            fast_search::check_metric(&ds_ref, &column, &vector_type, &element_type, metric)
+                .await?;
         }
 
         if let Some(approx_mode) = vq.approx_mode {
@@ -632,7 +678,9 @@ async fn configure_scanner(
 
     // For a batch query, `nearest` already applies k to each query vector.
     // Adding Scanner's global limit would truncate the combined result to k rows.
-    if !is_batch_query {
+    // For a paginated query, `Scanner::paginate` controls page size / max_results
+    // and rejects scanner.limit/offset (so skip implicit search defaults).
+    if !is_batch_query && base.pagination.is_none() {
         let offset = base
             .offset
             .map(|offset| i64::try_from(offset).unwrap_or(i64::MAX));
@@ -693,6 +741,18 @@ async fn configure_scanner(
     if options.max_batch_length > 0 {
         scanner.batch_size(options.max_batch_length as usize);
     }
+    if let Some(io_buffer_size) = options.io_buffer_size {
+        scanner.io_buffer_size(io_buffer_size);
+    }
+    if let Some(batch_readahead) = options.batch_readahead {
+        scanner.batch_readahead(batch_readahead);
+    }
+    if let Some(fragment_readahead) = options.fragment_readahead {
+        scanner.fragment_readahead(fragment_readahead);
+    }
+    if let Some(batch_size_bytes) = options.batch_size_bytes {
+        scanner.batch_size_bytes(batch_size_bytes);
+    }
 
     if base.fast_search {
         scanner.fast_search();
@@ -711,6 +771,7 @@ async fn configure_scanner(
                                 base,
                                 predicate,
                                 false,
+                                options,
                             )
                             .await?,
                         ));
@@ -754,13 +815,66 @@ async fn configure_scanner(
     Ok(eligibility)
 }
 
-pub(crate) async fn execute_with_metadata(
+async fn resolve_paginated_dataset(
     table: &NativeTable,
-    query: &QueryRequest,
+    page_token: Option<&str>,
+) -> Result<Arc<lance::Dataset>> {
+    let mut dataset = table.dataset.get().await?;
+    if let Some(token) = page_token.filter(|token| !token.is_empty()) {
+        let decoded = lance::dataset::scanner::decode_page_token(token)
+            .map_err(|err| Error::pagination(err.into()))?;
+        if let Some(tok) = decoded {
+            let token_version = tok.snapshot_version;
+            if table.dataset.time_travel_version().is_none()
+                && dataset.manifest().version != token_version
+            {
+                let target_ref = lance::dataset::refs::Ref::Version(
+                    table.dataset.current_branch(),
+                    Some(token_version),
+                );
+                dataset =
+                    Arc::new(dataset.checkout_version(target_ref).await.map_err(
+                        |err| match err {
+                            lance_core::Error::DatasetNotFound { .. } => {
+                                Error::pagination(PaginationError::SnapshotExpired {
+                                    version: token_version,
+                                    message: err.to_string(),
+                                })
+                            }
+                            other => other.into(),
+                        },
+                    )?);
+            }
+            let snapshot_version = dataset.manifest().version;
+            let snapshot_id = dataset.snapshot_identity().ok_or_else(|| {
+                Error::pagination_unsupported(
+                    "cursor pagination requires a manifest with a stable snapshot identity",
+                )
+            })?;
+            if tok.snapshot_version != snapshot_version || tok.snapshot_id != snapshot_id.as_str() {
+                return Err(Error::pagination(PaginationError::SnapshotMismatch {
+                    message: format!(
+                        "token snapshot (version={}, id={}) does not match opened dataset (version={}, id={})",
+                        tok.snapshot_version,
+                        tok.snapshot_id,
+                        snapshot_version,
+                        snapshot_id.as_str()
+                    ),
+                }));
+            }
+        }
+    }
+    Ok(dataset)
+}
+
+pub(crate) async fn paginated_output_schema(
+    table: &NativeTable,
+    query: &AnyQuery,
     options: QueryExecutionOptions,
-    fields: MetadataRequest,
-) -> Result<QueryResult> {
-    let query = AnyQuery::Query(query.clone()).into_canonicalized()?;
+) -> Result<arrow_schema::SchemaRef> {
+    options.validate_scan_memory_bounds()?;
+    let pagination = validate_pagination_request(query)?;
+    let query = query.clone().into_canonicalized()?;
     validate_scan_in_order(&query)?;
     let request = query.base();
     request.check_filter()?;
@@ -770,25 +884,48 @@ pub(crate) async fn execute_with_metadata(
         || request.prepared_subquery.is_some()
         || subquery_filter::predicate(request.filter.as_ref()).is_some()
     {
-        return Err(Error::metadata_unsupported(
-            "total_hits requires a row-level scan or lexical predicate",
+        return Err(Error::pagination_unsupported(
+            "cursor pagination requires a row-level scan, ordered query, or lexical query without take, rerank, or subqueries",
         ));
     }
-    let dataset = table.dataset.get().await?;
+    if !options.has_scan_memory_bounds() && allows_namespace_query(table, &query) {
+        return Err(Error::pagination_unsupported(
+            "namespace query pushdown does not support cursor pagination",
+        ));
+    }
+
+    let dataset = resolve_paginated_dataset(
+        table,
+        pagination.as_ref().and_then(|p| p.page_token.as_deref()),
+    )
+    .await?;
+    let has_spec = dataset.mem_wal_index_details().await?.is_some();
     let uses_rte = match request.use_rte {
+        Some(true) if !has_spec => {
+            return Err(Error::InvalidInput {
+                message: "use_rte(true) was set but the table has no RTE write spec; \
+                    install one with enable_rte or leave use_rte unset"
+                    .to_string(),
+            });
+        }
         Some(enabled) => enabled,
-        None => dataset.mem_wal_index_details().await?.is_some(),
+        None => has_spec,
     };
     if uses_rte {
-        return Err(Error::metadata_unsupported(
-            "total_hits is unavailable for RTE scans",
+        options.reject_scan_memory_bounds_for(
+            "MemWAL LSM / RTE scans; set use_rte(false) to scan the base table with local scanner memory bounds",
+        )?;
+    }
+    if has_spec {
+        return Err(Error::pagination_unsupported(
+            "cursor pagination is unavailable for tables with an RTE write spec",
         ));
     }
-    if allows_namespace_query(table, &query) {
-        return Err(Error::metadata_unsupported(
-            "namespace query pushdown does not provide total_hits",
-        ));
+
+    if let Some(fts) = &request.full_text_search {
+        tokenizer_models::prepare(&dataset, &fts.query).await?;
     }
+
     let mut scanner = dataset.scan();
     let with_row_address = query.requests_row_address();
     if configure_scanner(
@@ -803,25 +940,193 @@ pub(crate) async fn execute_with_metadata(
     .await?
     .is_some()
     {
-        return Err(Error::metadata_unsupported(
-            "total_hits is unavailable for cross-table subqueries",
+        return Err(Error::pagination_unsupported(
+            "cursor pagination is unavailable for cross-table subqueries",
         ));
     }
-    let result = scanner
-        .try_into_stream_with_metadata(fields)
-        .await
-        .map_err(|error| match error {
-            lance::dataset::scanner::MetadataExecutionError::UnsupportedMetadata(message) => {
-                Error::metadata_unsupported(message)
+
+    let plan = create_scanner_plan(
+        &mut scanner,
+        dataset.schema(),
+        ScannerPlanOptions::from_vector_query(None),
+    )
+    .await?;
+    Ok(plan.schema())
+}
+
+pub(crate) async fn execute_with_metadata(
+    table: &NativeTable,
+    query: &QueryRequest,
+    options: QueryExecutionOptions,
+    fields: MetadataRequest,
+) -> Result<QueryResult> {
+    options.validate_scan_memory_bounds()?;
+    let raw_query = AnyQuery::Query(query.clone());
+    // Validate cursor pagination BEFORE canonicalization so `ordered_results(false)`
+    // is never silently coerced to `true` for non-ranked scans.
+    let pagination = validate_pagination_request(&raw_query)?;
+    let is_paginated = pagination.is_some();
+
+    let query = raw_query.into_canonicalized()?;
+    validate_scan_in_order(&query)?;
+    let request = query.base();
+    request.check_filter()?;
+    if request.has_take()
+        || request.reranker.is_some()
+        || request.norm.is_some()
+        || request.prepared_subquery.is_some()
+        || subquery_filter::predicate(request.filter.as_ref()).is_some()
+    {
+        if is_paginated {
+            return Err(Error::pagination_unsupported(
+                "cursor pagination requires a row-level scan, ordered query, or lexical query without take, rerank, or subqueries",
+            ));
+        }
+        return Err(Error::metadata_unsupported(
+            "total_hits requires a row-level scan or lexical predicate",
+        ));
+    }
+    if !options.has_scan_memory_bounds() && allows_namespace_query(table, &query) {
+        if is_paginated {
+            return Err(Error::pagination_unsupported(
+                "namespace query pushdown does not support cursor pagination",
+            ));
+        }
+        return Err(Error::metadata_unsupported(
+            "namespace query pushdown does not provide total_hits",
+        ));
+    }
+
+    if is_paginated
+        && let Some(timeout) = options.timeout
+        && timeout.is_zero()
+    {
+        return Err(Error::Timeout {
+            message: format!("Query timeout after {} ms", timeout.as_millis()),
+        });
+    }
+    let deadline = is_paginated
+        .then(|| {
+            options
+                .timeout
+                .map(|timeout| tokio::time::Instant::now() + timeout)
+        })
+        .flatten();
+
+    let execute_fut = async {
+        let dataset = resolve_paginated_dataset(
+            table,
+            pagination.as_ref().and_then(|p| p.page_token.as_deref()),
+        )
+        .await?;
+
+        let has_spec = dataset.mem_wal_index_details().await?.is_some();
+        let uses_rte = match request.use_rte {
+            Some(true) if !has_spec => {
+                return Err(Error::InvalidInput {
+                    message: "use_rte(true) was set but the table has no RTE write spec; \
+                        install one with enable_rte or leave use_rte unset"
+                        .to_string(),
+                });
             }
-            lance::dataset::scanner::MetadataExecutionError::Execution(source) => {
-                enrich_lance_field_not_found(source, dataset.schema())
+            Some(enabled) => enabled,
+            None => has_spec,
+        };
+        if uses_rte {
+            options.reject_scan_memory_bounds_for(
+                "MemWAL LSM / RTE scans; set use_rte(false) to scan the base table with local scanner memory bounds",
+            )?;
+        }
+        if is_paginated && has_spec {
+            return Err(Error::pagination_unsupported(
+                "cursor pagination is unavailable for tables with an RTE write spec",
+            ));
+        }
+        if uses_rte {
+            return Err(Error::metadata_unsupported(
+                "total_hits is unavailable for RTE scans",
+            ));
+        }
+
+        if let Some(fts) = &request.full_text_search {
+            tokenizer_models::prepare(&dataset, &fts.query).await?;
+        }
+
+        let mut scanner = dataset.scan();
+        let with_row_address = query.requests_row_address();
+        if configure_scanner(
+            table,
+            &dataset,
+            &query,
+            &mut scanner,
+            &options,
+            false,
+            with_row_address,
+        )
+        .await?
+        .is_some()
+        {
+            if is_paginated {
+                return Err(Error::pagination_unsupported(
+                    "cursor pagination is unavailable for cross-table subqueries",
+                ));
             }
-            other => Error::External {
-                source: Box::new(other),
-            },
-        })?;
-    Ok(QueryResult::from_embedded(result, options))
+            return Err(Error::metadata_unsupported(
+                "total_hits is unavailable for cross-table subqueries",
+            ));
+        }
+
+        if let Some(page) = pagination {
+            let mut page_req = lance::dataset::scanner::PageRequest::new(page.page_size);
+            if let Some(token) = page.page_token {
+                page_req = page_req.with_page_token(token);
+            }
+            if let Some(max_results) = page.max_results {
+                page_req = page_req.with_max_results(max_results);
+            }
+            let branch = table.dataset.current_branch();
+            let fp_context = serde_json::to_vec(&(branch.as_deref(), request.use_rte))
+                .expect("tuple serialization cannot fail");
+            page_req = page_req.with_query_fingerprint_context(fp_context);
+            scanner.paginate(page_req);
+        }
+
+        scanner
+            .try_into_stream_with_metadata(fields)
+            .await
+            .map_err(|error| match error {
+                lance::dataset::scanner::MetadataExecutionError::UnsupportedMetadata(message) => {
+                    Error::metadata_unsupported(message)
+                }
+                lance::dataset::scanner::MetadataExecutionError::Pagination(error) => {
+                    Error::pagination(error.into())
+                }
+                lance::dataset::scanner::MetadataExecutionError::Execution(source) => {
+                    enrich_lance_field_not_found(source, dataset.schema())
+                }
+                other => Error::External {
+                    source: Box::new(other),
+                },
+            })
+    };
+
+    let result = match (is_paginated, deadline) {
+        (true, Some(deadline_instant)) => tokio::time::timeout_at(deadline_instant, execute_fut)
+            .await
+            .map_err(|_| Error::Timeout {
+                message: format!(
+                    "Query timeout after {} ms",
+                    options
+                        .timeout
+                        .expect("deadline implies timeout")
+                        .as_millis()
+                ),
+            })??,
+        _ => execute_fut.await?,
+    };
+    Ok(QueryResult::from_embedded_with_deadline(
+        result, options, deadline,
+    ))
 }
 
 async fn create_scanner_plan(
@@ -1017,11 +1322,11 @@ impl<'a> AnnExecRef<'a> {
     }
 }
 
-/// Find ANN index segments whose scores use normalized squared L2 for cosine search.
+/// Find ANN index segments that still need LanceDB's cosine conversion.
 ///
-/// Cosine PQ/SQ/RQ indices normalize their vectors and use squared L2 internally.  This
-/// preserves ranking, but squared L2 over unit vectors is twice the cosine distance.  Flat
-/// cosine indices calculate cosine directly, so they are not included.
+/// Cosine PQ and SQ indices report squared L2 over unit vectors, which is twice
+/// the cosine distance. Lance's scanner already converts IVF_RQ scores and
+/// bounds, and flat indices calculate cosine directly.
 async fn normalized_l2_ann_indices(plan: &dyn ExecutionPlan) -> Result<HashSet<uuid::Uuid>> {
     let mut ann_plans = Vec::new();
     find_ann_plans(plan, &mut ann_plans);
@@ -1048,11 +1353,7 @@ async fn normalized_l2_ann_indices(plan: &dyn ExecutionPlan) -> Result<HashSet<u
         for (uuid, index_type) in uuids.into_iter().zip(types) {
             if matches!(
                 index_type,
-                IndexType::IvfPq
-                    | IndexType::IvfSq
-                    | IndexType::IvfRq
-                    | IndexType::IvfHnswPq
-                    | IndexType::IvfHnswSq
+                IndexType::IvfPq | IndexType::IvfSq | IndexType::IvfHnswPq | IndexType::IvfHnswSq
             ) {
                 normalized_l2.insert(uuid);
             }
@@ -1435,7 +1736,7 @@ fn convert_to_namespace_query(query: &AnyQuery) -> Result<NsQueryTableRequest> {
                 lower_bound: vq.lower_bound,
                 upper_bound: vq.upper_bound,
                 prefilter: Some(vq.base.prefilter),
-                fast_search: Some(vq.base.fast_search),
+                fast_search: vq.base.fast_search_override(),
                 with_row_id: Some(vq.base.with_row_id),
                 bypass_vector_index: Some(!vq.use_index),
                 full_text_query,
@@ -1503,7 +1804,7 @@ fn convert_to_namespace_query(query: &AnyQuery) -> Result<NsQueryTableRequest> {
                 filter,
                 columns,
                 prefilter: Some(q.prefilter),
-                fast_search: Some(q.fast_search),
+                fast_search: q.fast_search_override(),
                 offset: q.offset.map(|o| o as i32),
                 vector_column: None, // No vector column for plain queries
                 with_row_id: Some(q.with_row_id),
@@ -2110,6 +2411,59 @@ mod tests {
         let ns_request = convert_to_namespace_query(&any_query).unwrap();
 
         assert_eq!(ns_request.k, i32::MAX);
+    }
+
+    #[test]
+    fn test_convert_to_namespace_query_fast_search_override() {
+        let unset_plain = AnyQuery::Query(QueryRequest::default());
+        assert_eq!(
+            convert_to_namespace_query(&unset_plain)
+                .unwrap()
+                .fast_search,
+            None
+        );
+
+        let mut enabled_plain = QueryRequest::default();
+        enabled_plain.set_fast_search(true);
+        assert_eq!(
+            convert_to_namespace_query(&AnyQuery::Query(enabled_plain))
+                .unwrap()
+                .fast_search,
+            Some(true)
+        );
+
+        let mut disabled_plain = QueryRequest::default();
+        disabled_plain.set_fast_search(false);
+        assert_eq!(
+            convert_to_namespace_query(&AnyQuery::Query(disabled_plain))
+                .unwrap()
+                .fast_search,
+            Some(false)
+        );
+
+        let query_vector = Arc::new(Float32Array::from(vec![1.0, 2.0, 3.0, 4.0]));
+        let unset_vector = AnyQuery::VectorQuery(VectorQueryRequest {
+            query_vector: vec![query_vector.clone() as ArrayRef],
+            ..Default::default()
+        });
+        assert_eq!(
+            convert_to_namespace_query(&unset_vector)
+                .unwrap()
+                .fast_search,
+            None
+        );
+
+        let mut disabled_vector = VectorQueryRequest {
+            query_vector: vec![query_vector as ArrayRef],
+            ..Default::default()
+        };
+        disabled_vector.base.set_fast_search(false);
+        assert_eq!(
+            convert_to_namespace_query(&AnyQuery::VectorQuery(disabled_vector))
+                .unwrap()
+                .fast_search,
+            Some(false)
+        );
     }
 
     #[test]
@@ -2908,6 +3262,110 @@ mod tests {
         find_ann_plans(plan.as_ref(), &mut ann);
         assert_eq!(ann.len(), 1);
         assert_eq!(ann[0].query().metric_type, Some(LanceDistanceType::Cosine));
+    }
+
+    #[tokio::test]
+    async fn test_cosine_rq_distance_uses_lance_scanner_scale() {
+        use arrow_array::types::{Float32Type, Int32Type};
+
+        use crate::connect;
+        use crate::index::{Index, vector::IvfRqIndexBuilder};
+
+        fn scored_ids(batches: &[RecordBatch]) -> Vec<(i32, f32)> {
+            let mut scores = Vec::new();
+            for batch in batches {
+                let ids = batch["id"].as_primitive::<Int32Type>().values();
+                let distances = batch[DIST_COL].as_primitive::<Float32Type>().values();
+                scores.extend(ids.iter().copied().zip(distances.iter().copied()));
+            }
+            scores.sort_by_key(|(id, _)| *id);
+            scores
+        }
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let num_rows = 256;
+        let values = (0..num_rows)
+            .flat_map(|id| {
+                let angle = id as f32 * std::f32::consts::TAU / num_rows as f32;
+                [angle.cos(), angle.sin(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            })
+            .collect();
+        let vectors = Arc::new(fixed_size_list_array(values, 8));
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int32Array::from_iter_values(0..num_rows)) as ArrayRef,
+            ),
+            ("vector", vectors),
+        ])
+        .unwrap();
+        let table = conn.create_table("vectors", batch).execute().await.unwrap();
+        table
+            .create_index(
+                &["vector"],
+                Index::IvfRq(
+                    IvfRqIndexBuilder::default()
+                        .distance_type(crate::DistanceType::Cosine)
+                        .num_partitions(1),
+                ),
+            )
+            .execute()
+            .await
+            .unwrap();
+
+        let key = [1.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let bounds = (Some(0.25), Some(0.75));
+        for (refine, appended) in [(false, false), (true, false), (false, true)] {
+            if appended {
+                let values = vec![0.5, 0.75_f32.sqrt(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+                let vectors = Arc::new(fixed_size_list_array(values, 8));
+                let batch = RecordBatch::try_from_iter([
+                    ("id", Arc::new(Int32Array::from(vec![num_rows])) as ArrayRef),
+                    ("vector", vectors),
+                ])
+                .unwrap();
+                table.add(batch).execute().await.unwrap();
+            }
+            let dataset = table.dataset().unwrap().get().await.unwrap();
+            let mut scan = dataset.scan();
+            scan.nearest(
+                "vector",
+                &Float32Array::from(key.to_vec()),
+                num_rows as usize,
+            )
+            .unwrap()
+            .distance_metric(LanceDistanceType::Cosine)
+            .distance_range(bounds.0, bounds.1);
+            let mut search = table
+                .vector_search(key.as_slice())
+                .unwrap()
+                .distance_type(crate::DistanceType::Cosine)
+                .distance_range(bounds.0, bounds.1)
+                .limit(num_rows as usize);
+            if refine {
+                scan.refine(1);
+                search = search.refine_factor(1);
+            }
+            let expected = scored_ids(&[scan.try_into_batch().await.unwrap()]);
+            assert!(!expected.is_empty());
+            if appended {
+                let (id, distance) = *expected.last().unwrap();
+                assert_eq!(id, num_rows);
+                assert!((distance - 0.5).abs() < 1e-5);
+            }
+            let actual = search
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(
+                scored_ids(&actual),
+                expected,
+                "refine = {refine}, appended = {appended}"
+            );
+        }
     }
 
     #[rstest::rstest]
@@ -4168,6 +4626,130 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_binary_multivector_query_multiple_vectors() -> Result<()> {
+        use crate::DistanceType;
+        use arrow_array::types::Int32Type;
+        use arrow_select::concat::concat_batches;
+
+        let conn = crate::connect("memory://binary_multivectors")
+            .execute()
+            .await?;
+
+        // Two rows of List<FixedSizeList<UInt8, 2>>:
+        // row 0: [[0, 0], [255, 255]] -> exact match for both query vectors [0, 0] and [255, 255]
+        // row 1: [[0, 1], [1, 0]]     -> non-zero Hamming distance to both query vectors
+        let flat_vectors = FixedSizeListArray::from_iter_primitive::<UInt8Type, _, _>(
+            vec![
+                Some(vec![Some(0), Some(0)]),
+                Some(vec![Some(255), Some(255)]),
+                Some(vec![Some(0), Some(1)]),
+                Some(vec![Some(1), Some(0)]),
+            ],
+            2,
+        );
+        let offsets = arrow_buffer::OffsetBuffer::new(vec![0_i32, 2, 4].into());
+        let multivectors = arrow_array::ListArray::try_new(
+            Arc::new(Field::new("item", flat_vectors.data_type().clone(), true)),
+            offsets,
+            Arc::new(flat_vectors),
+            None,
+        )?;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("vector", multivectors.data_type().clone(), false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1])),
+                Arc::new(multivectors),
+            ],
+        )?;
+        let table = conn
+            .create_table("binary_multivectors", batch)
+            .execute()
+            .await?;
+
+        // Explicit Hamming distance with multiple query vectors (one multivector query)
+        let batches = table
+            .query()
+            .nearest_to(&[0.0_f32, 0.0])?
+            .add_query_vector(&[255.0_f32, 255.0])?
+            .distance_type(DistanceType::Hamming)
+            .limit(2)
+            .execute()
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        let result = concat_batches(&batches[0].schema(), &batches)?;
+        assert_eq!(result["id"].as_primitive::<Int32Type>().values(), &[0, 1]);
+        let distances = result[DIST_COL].as_primitive::<Float32Type>().values();
+        assert_eq!(distances[0], 0.0);
+        assert!(distances[1] > 0.0);
+
+        // Default distance type (Hamming for UInt8) with multiple query vectors
+        let batches = table
+            .query()
+            .nearest_to(&[0.0_f32, 0.0])?
+            .add_query_vector(&[255.0_f32, 255.0])?
+            .limit(1)
+            .execute()
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        let result = concat_batches(&batches[0].schema(), &batches)?;
+        assert_eq!(result["id"].as_primitive::<Int32Type>().values(), &[0]);
+
+        // Reversed multivector query proves both query vectors contribute to ranking
+        let batches = table
+            .query()
+            .nearest_to(&[0.0_f32, 1.0])?
+            .add_query_vector(&[1.0_f32, 0.0])?
+            .distance_type(DistanceType::Hamming)
+            .limit(2)
+            .execute()
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        let result = concat_batches(&batches[0].schema(), &batches)?;
+        assert_eq!(result["id"].as_primitive::<Int32Type>().values(), &[1, 0]);
+        let distances = result[DIST_COL].as_primitive::<Float32Type>().values();
+        assert_eq!(distances[0], 0.0);
+        assert!(distances[1] > 0.0);
+
+        // Out-of-range uint8 query values fail cleanly instead of panicking
+        let err = table
+            .query()
+            .nearest_to(&[0.0_f32, 0.0])?
+            .add_query_vector(&[300.0_f32, 0.0])?
+            .distance_type(DistanceType::Hamming)
+            .limit(1)
+            .execute()
+            .await
+            .err()
+            .expect("out-of-range uint8 query vector should fail");
+        assert!(
+            matches!(err, Error::InvalidInput { .. } | Error::Lance { .. }),
+            "expected clean error for out-of-range uint8 value, got {err:?}"
+        );
+
+        // Single query vector against the same binary multivector column continues to work
+        let batches = table
+            .query()
+            .nearest_to(&[0.0_f32, 1.0])?
+            .distance_type(DistanceType::Hamming)
+            .limit(1)
+            .execute()
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        let result = concat_batches(&batches[0].schema(), &batches)?;
+        assert_eq!(result["id"].as_primitive::<Int32Type>().values(), &[1]);
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_any_query_canonicalized_borrows_builder_filters_and_clones_on_mutation()
     -> Result<()> {
         use arrow_schema::{Field, Schema};
@@ -4417,5 +4999,645 @@ mod tests {
         assert!(canon_offset.base().ordered_results);
 
         Ok(())
+    }
+
+    fn find_filtered_read_exec(
+        plan: &Arc<dyn ExecutionPlan>,
+    ) -> Option<&lance::io::exec::filtered_read::FilteredReadExec> {
+        if let Some(filtered) = (plan.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<lance::io::exec::filtered_read::FilteredReadExec>()
+        {
+            return Some(filtered);
+        }
+        for child in plan.children() {
+            if let Some(filtered) = find_filtered_read_exec(child) {
+                return Some(filtered);
+            }
+        }
+        None
+    }
+
+    #[tokio::test]
+    async fn test_scan_memory_options_propagated_individually() {
+        use crate::connect;
+        use arrow_schema::{DataType, Field, Schema};
+        use lance::io::exec::filtered_read::FilteredReadThreadingMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1, 2, 3]))]).unwrap();
+        let table = conn
+            .create_table("scan_memory_indiv", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        // Default leaves all explicit memory bounds unset.
+        let default_plan = table
+            .query()
+            .create_plan(QueryExecutionOptions::default())
+            .await
+            .unwrap();
+        let default_read = find_filtered_read_exec(&default_plan).expect("FilteredReadExec");
+        assert_eq!(default_read.options().io_buffer_size_bytes, None);
+        assert_eq!(default_read.options().fragment_readahead, None);
+        assert_eq!(
+            default_read
+                .options()
+                .file_reader_options
+                .as_ref()
+                .and_then(|o| o.batch_size_bytes),
+            None
+        );
+
+        // 1. io_buffer_size alone
+        let opts = QueryExecutionOptions {
+            io_buffer_size: Some(4 * 1024 * 1024),
+            ..Default::default()
+        };
+        let plan = table.query().create_plan(opts).await.unwrap();
+        let read = find_filtered_read_exec(&plan).expect("FilteredReadExec");
+        assert_eq!(read.options().io_buffer_size_bytes, Some(4 * 1024 * 1024));
+        assert_eq!(read.options().fragment_readahead, None);
+
+        // 2. batch_readahead alone
+        let opts = QueryExecutionOptions {
+            batch_readahead: Some(3),
+            ..Default::default()
+        };
+        let plan = table.query().create_plan(opts).await.unwrap();
+        let read = find_filtered_read_exec(&plan).expect("FilteredReadExec");
+        assert_eq!(
+            read.options().threading_mode,
+            FilteredReadThreadingMode::OnePartitionMultipleThreads(3)
+        );
+        assert_eq!(read.options().io_buffer_size_bytes, None);
+
+        // 3. fragment_readahead alone
+        let opts = QueryExecutionOptions {
+            fragment_readahead: Some(2),
+            ..Default::default()
+        };
+        let plan = table.query().create_plan(opts).await.unwrap();
+        let read = find_filtered_read_exec(&plan).expect("FilteredReadExec");
+        assert_eq!(read.options().fragment_readahead, Some(2));
+        assert_eq!(read.options().io_buffer_size_bytes, None);
+
+        // 4. batch_size_bytes alone
+        let opts = QueryExecutionOptions {
+            batch_size_bytes: Some(16 * 1024),
+            ..Default::default()
+        };
+        let plan = table.query().create_plan(opts).await.unwrap();
+        let read = find_filtered_read_exec(&plan).expect("FilteredReadExec");
+        assert_eq!(
+            read.options()
+                .file_reader_options
+                .as_ref()
+                .and_then(|o| o.batch_size_bytes),
+            Some(16 * 1024)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_scan_memory_options_reject_zero() {
+        use crate::connect;
+        use arrow_schema::{DataType, Field, Schema};
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1, 2]))]).unwrap();
+        let table = conn
+            .create_table("scan_memory_zero", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        let cases = [
+            (
+                "io_buffer_size",
+                QueryExecutionOptions {
+                    io_buffer_size: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "batch_readahead",
+                QueryExecutionOptions {
+                    batch_readahead: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "fragment_readahead",
+                QueryExecutionOptions {
+                    fragment_readahead: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "batch_size_bytes",
+                QueryExecutionOptions {
+                    batch_size_bytes: Some(0),
+                    ..Default::default()
+                },
+            ),
+        ];
+
+        for (name, opts) in cases {
+            let err = table
+                .query()
+                .create_plan(opts.clone())
+                .await
+                .expect_err("zero must be rejected by create_plan");
+            assert!(
+                matches!(&err, Error::InvalidInput { message } if message.contains(name)),
+                "unexpected create_plan error for {name}: {err}"
+            );
+
+            let err = table
+                .query()
+                .execute_with_options(opts.clone())
+                .await
+                .err()
+                .expect("zero must be rejected by execute_with_options");
+            assert!(
+                matches!(&err, Error::InvalidInput { message } if message.contains(name)),
+                "unexpected execute error for {name}: {err}"
+            );
+
+            let err = table
+                .query()
+                .explain_plan_with_options(false, opts.clone())
+                .await
+                .expect_err("zero must be rejected by explain_plan_with_options");
+            assert!(
+                matches!(&err, Error::InvalidInput { message } if message.contains(name)),
+                "unexpected explain error for {name}: {err}"
+            );
+
+            let err = table
+                .query()
+                .analyze_plan_with_options(opts)
+                .await
+                .expect_err("zero must be rejected by analyze_plan_with_options");
+            assert!(
+                matches!(&err, Error::InvalidInput { message } if message.contains(name)),
+                "unexpected analyze error for {name}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_scan_memory_options_rejected_on_rte_and_allowed_with_use_rte_false() {
+        use crate::connect;
+        use crate::table::RTEWriteSpec;
+        use arrow_schema::{DataType, Field, Schema};
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![10, 20]))]).unwrap();
+        let table = conn
+            .create_table("scan_memory_rte", batch)
+            .execute()
+            .await
+            .unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+
+        let opts = QueryExecutionOptions {
+            batch_readahead: Some(2),
+            ..Default::default()
+        };
+
+        // Auto-routed RTE (use_rte = None) rejects explicit scan memory bounds.
+        let err = table
+            .query()
+            .execute_with_options(opts.clone())
+            .await
+            .err()
+            .expect("auto-routed RTE must reject scan memory bounds");
+        assert!(
+            matches!(&err, Error::NotSupported { message } if message.contains("use_rte(false)")),
+            "unexpected error: {err}"
+        );
+
+        // Explicit use_rte(true) also rejects.
+        let err = table
+            .query()
+            .use_rte(true)
+            .execute_with_options(opts.clone())
+            .await
+            .err()
+            .expect("explicit use_rte(true) must reject scan memory bounds");
+        assert!(
+            matches!(&err, Error::NotSupported { message } if message.contains("use_rte(false)")),
+            "unexpected error: {err}"
+        );
+
+        // Opting into base-table scan with use_rte(false) succeeds.
+        let batches = table
+            .query()
+            .use_rte(false)
+            .execute_with_options(opts)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_i32(&batches), vec![10, 20]);
+    }
+
+    #[tokio::test]
+    async fn test_scan_memory_options_with_namespace_pushdown_runs_locally() {
+        use crate::connect;
+        use arrow_schema::{DataType, Field, Schema};
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1, 2, 3]))]).unwrap();
+        let table = conn
+            .create_table("scan_memory_namespace", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        let namespace_client = Arc::new(CountingNamespaceClient::default());
+        let mut native_table = table.as_native().unwrap().clone();
+        native_table.namespace_client = Some(namespace_client.clone());
+        native_table
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+
+        let query = AnyQuery::Query(QueryRequest {
+            select: Select::columns(&["id"]),
+            ..Default::default()
+        });
+        let opts = QueryExecutionOptions {
+            io_buffer_size: Some(2 * 1024 * 1024),
+            ..Default::default()
+        };
+
+        let batches = execute_query(&native_table, &query, opts)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_i32(&batches), vec![1, 2, 3]);
+        assert_eq!(namespace_client.query_table_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_scan_memory_options_propagated_to_subquery_filter_eligibility() {
+        use crate::connect;
+        use arrow_schema::{DataType, Field, Schema};
+        use lance::io::exec::filtered_read::FilteredReadThreadingMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let main_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3, 4]))],
+        )
+        .unwrap();
+        let ref_batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![2, 4]))]).unwrap();
+        let main_tbl = conn
+            .create_table("subquery_main", main_batch)
+            .execute()
+            .await
+            .unwrap();
+        conn.create_table("subquery_ref", ref_batch)
+            .execute()
+            .await
+            .unwrap();
+
+        let opts = QueryExecutionOptions {
+            io_buffer_size: Some(2 * 1024 * 1024),
+            batch_readahead: Some(2),
+            fragment_readahead: Some(1),
+            batch_size_bytes: Some(4096),
+            ..Default::default()
+        };
+
+        // Verify the eligibility plan propagates all 4 options into BOTH the
+        // current-table scan and the referenced-table scan.
+        let req = main_tbl
+            .query()
+            .only_if("id IN (SELECT id FROM subquery_ref)")
+            .into_request();
+        let predicate = subquery_filter::predicate(req.filter.as_ref()).expect("subquery");
+        let native = main_tbl.as_native().unwrap();
+        let ds = native.dataset.get().await.unwrap();
+        let prepared = PreparedSubquery::try_new(native, ds, &req, predicate, false, &opts)
+            .await
+            .unwrap();
+        fn collect_filtered_reads<'a>(
+            plan: &'a Arc<dyn ExecutionPlan>,
+            out: &mut Vec<&'a lance::io::exec::filtered_read::FilteredReadExec>,
+        ) {
+            if let Some(filtered) = (plan.as_ref() as &dyn std::any::Any)
+                .downcast_ref::<lance::io::exec::filtered_read::FilteredReadExec>(
+            ) {
+                out.push(filtered);
+            }
+            for child in plan.children() {
+                collect_filtered_reads(child, out);
+            }
+        }
+        let mut reads = Vec::new();
+        collect_filtered_reads(prepared.plan(), &mut reads);
+        assert!(
+            reads.len() >= 2,
+            "expected at least 2 FilteredReadExec nodes (main + ref), got {}",
+            reads.len()
+        );
+        for read in reads {
+            assert_eq!(read.options().io_buffer_size_bytes, Some(2 * 1024 * 1024));
+            assert_eq!(
+                read.options().threading_mode,
+                FilteredReadThreadingMode::OnePartitionMultipleThreads(2)
+            );
+            assert_eq!(read.options().fragment_readahead, Some(1));
+            assert_eq!(
+                read.options()
+                    .file_reader_options
+                    .as_ref()
+                    .and_then(|o| o.batch_size_bytes),
+                Some(4096)
+            );
+        }
+
+        let batches = main_tbl
+            .query()
+            .only_if("id IN (SELECT id FROM subquery_ref)")
+            .execute_with_options(opts)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_i32(&batches), vec![2, 4]);
+    }
+
+    #[tokio::test]
+    async fn test_scan_memory_options_v1_multifragment_eof_and_v20_safe_degradation() {
+        use crate::connect;
+        use crate::database::listing::{ListingDatabaseOptions, NewTableConfig};
+        use arrow_schema::{DataType, Field, Schema};
+        use lance_file::version::LanceFileVersion;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let mk_batch = |vals: Vec<i32>| {
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vals))]).unwrap()
+        };
+
+        // V1 (Legacy) multi-fragment scan with fragment_readahead=1 must complete to EOF.
+        let v1_dir = tempfile::tempdir().unwrap();
+        let v1_conn = connect(v1_dir.path().to_str().unwrap())
+            .database_options(&ListingDatabaseOptions {
+                new_table_config: NewTableConfig {
+                    data_storage_version: Some(LanceFileVersion::Legacy),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .execute()
+            .await
+            .unwrap();
+        let v1_tbl = v1_conn
+            .create_table("v1_multifrag", mk_batch(vec![1, 2]))
+            .execute()
+            .await
+            .unwrap();
+        v1_tbl.add(mk_batch(vec![3, 4])).execute().await.unwrap();
+
+        let v1_opts = QueryExecutionOptions {
+            io_buffer_size: Some(1024 * 1024),
+            batch_readahead: Some(1),
+            fragment_readahead: Some(1),
+            ..Default::default()
+        };
+        let batches = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            v1_tbl
+                .query()
+                .scan_in_order(false)
+                .execute_with_options(v1_opts)
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+        })
+        .await
+        .expect("V1 multi-fragment scan must reach EOF without hanging");
+        let mut ids = collect_i32(&batches);
+        ids.sort();
+        assert_eq!(ids, vec![1, 2, 3, 4]);
+
+        // V2.0 table with batch_size_bytes degrades safely without error.
+        let v20_dir = tempfile::tempdir().unwrap();
+        let v20_conn = connect(v20_dir.path().to_str().unwrap())
+            .database_options(&ListingDatabaseOptions {
+                new_table_config: NewTableConfig {
+                    data_storage_version: Some(LanceFileVersion::V2_0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .execute()
+            .await
+            .unwrap();
+        let v20_tbl = v20_conn
+            .create_table("v20_table", mk_batch(vec![10, 20, 30]))
+            .execute()
+            .await
+            .unwrap();
+        let v20_opts = QueryExecutionOptions {
+            io_buffer_size: Some(1024 * 1024),
+            batch_readahead: Some(1),
+            fragment_readahead: Some(1),
+            batch_size_bytes: Some(4096),
+            ..Default::default()
+        };
+        let batches = v20_tbl
+            .query()
+            .execute_with_options(v20_opts)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_i32(&batches), vec![10, 20, 30]);
+    }
+
+    #[tokio::test]
+    async fn test_scan_memory_options_subquery_preserves_nested_blob_v2_metadata() {
+        use crate::connect;
+        use crate::database::listing::{ListingDatabaseOptions, NewTableConfig};
+        use arrow_array::StructArray;
+        use arrow_schema::{DataType, Field, Fields, Schema};
+        use lance::blob::BlobArrayBuilder;
+        use lance_file::version::LanceFileVersion;
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .database_options(&ListingDatabaseOptions {
+                new_table_config: NewTableConfig {
+                    data_storage_version: Some(LanceFileVersion::V2_2),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .execute()
+            .await
+            .unwrap();
+
+        let mut payload_field = lance::blob::blob_field("payload", true);
+        let mut meta = payload_field.metadata().clone();
+        meta.insert("fixture".to_string(), "nested-blob".to_string());
+        payload_field = payload_field.with_metadata(meta);
+
+        let mut builder = BlobArrayBuilder::new(2);
+        builder.push_bytes(b"hello").unwrap();
+        builder.push_bytes(b"world").unwrap();
+        let blobs = builder.finish().unwrap();
+
+        let nested_fields = Fields::from(vec![payload_field.clone()]);
+        let nested_array = StructArray::new(nested_fields.clone(), vec![blobs], None);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("nested", DataType::Struct(nested_fields), false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(nested_array),
+            ],
+        )
+        .unwrap();
+        let table = conn.create_table("docs", batch).execute().await.unwrap();
+
+        let filter = "id IN (SELECT id FROM docs WHERE arrow_metadata(nested['payload'], 'fixture') = 'nested-blob')";
+        let default_batches = table
+            .query()
+            .only_if(filter)
+            .select(Select::columns(&["id"]))
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let bounded_opts = QueryExecutionOptions {
+            io_buffer_size: Some(2 * 1024 * 1024),
+            batch_readahead: Some(1),
+            fragment_readahead: Some(1),
+            batch_size_bytes: Some(4096),
+            ..Default::default()
+        };
+        let bounded_batches = table
+            .query()
+            .only_if(filter)
+            .select(Select::columns(&["id"]))
+            .execute_with_options(bounded_opts)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+
+        let mut default_ids = collect_i32(&default_batches);
+        let mut bounded_ids = collect_i32(&bounded_batches);
+        default_ids.sort();
+        bounded_ids.sort();
+        assert_eq!(default_ids, vec![1, 2]);
+        assert_eq!(bounded_ids, default_ids);
+    }
+
+    #[tokio::test]
+    async fn test_scan_memory_options_oversized_single_row_forward_progress() {
+        use crate::connect;
+        use arrow_array::LargeBinaryArray;
+        use arrow_schema::{DataType, Field, Schema};
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("payload", DataType::LargeBinary, false),
+        ]));
+        let small = vec![b's'; 128];
+        let oversized = vec![b'L'; 256 * 1024]; // 8x larger than 32 KiB target
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3])),
+                Arc::new(LargeBinaryArray::from_vec(vec![
+                    small.as_slice(),
+                    oversized.as_slice(),
+                    small.as_slice(),
+                ])),
+            ],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("oversized_row", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        let opts = QueryExecutionOptions {
+            io_buffer_size: Some(1024 * 1024),
+            batch_readahead: Some(1),
+            fragment_readahead: Some(1),
+            batch_size_bytes: Some(32 * 1024),
+            ..Default::default()
+        };
+        let batches = table
+            .query()
+            .scan_in_order(true)
+            .execute_with_options(opts)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+
+        assert_eq!(collect_i32(&batches), vec![1, 2, 3]);
+        let mut payload_lens = Vec::new();
+        for b in &batches {
+            let col = b
+                .column_by_name("payload")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<LargeBinaryArray>()
+                .unwrap();
+            for i in 0..col.len() {
+                payload_lens.push(col.value(i).len());
+            }
+        }
+        assert_eq!(payload_lens, vec![128, 256 * 1024, 128]);
     }
 }

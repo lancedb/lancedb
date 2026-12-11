@@ -19,7 +19,12 @@ import {
   vectorFromArray,
 } from "./arrow";
 import { isBlobDescriptorField, isBlobField } from "./blob";
-import { UnsupportedMetadataError, bindErrorTranslator } from "./errors";
+import {
+  InvalidInputError,
+  TimeoutError as LanceTimeoutError,
+  UnsupportedMetadataError,
+  bindErrorTranslator,
+} from "./errors";
 import { Expr } from "./expr";
 import { type IvfPqOptions } from "./indices";
 import {
@@ -34,7 +39,11 @@ import {
   TakeQuery as NativeTakeQuery,
   VectorQuery as NativeVectorQuery,
 } from "./native";
-import { QueryResult, normalizeTrackTotalHits } from "./query_result";
+import {
+  QueryPage,
+  QueryResult,
+  normalizeTrackTotalHits,
+} from "./query_result";
 import { Reranker } from "./rerankers";
 
 export async function* RecordBatchIterator(
@@ -331,6 +340,166 @@ export interface QueryExecutionOptions {
    * ```
    */
   blobMode?: BlobMode;
+
+  /**
+   * Parse JSON extension columns into native JavaScript objects when calling
+   * {@link QueryBase.toArray}. Defaults to false.
+   *
+   * @example
+   * const defaultRows = await table.query().toArray();
+   * // defaultRows[0].metadata is '{"source":"api"}'
+   *
+   * const parsedRows = await table.query().toArray({ parseJson: true });
+   * // parsedRows[0].metadata is { source: "api" }
+   */
+  parseJson?: boolean;
+}
+
+function isJsonField(field: Field): boolean {
+  const extensionName = field.metadata?.get("ARROW:extension:name");
+  return extensionName === "arrow.json" || extensionName === "lance.json";
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isIterable(value: object): value is Iterable<unknown> {
+  return typeof (value as Iterable<unknown>)[Symbol.iterator] === "function";
+}
+
+function isMapRow(value: unknown): value is Iterable<[unknown, unknown]> {
+  return (
+    isObject(value) && typeof value.toArray === "function" && isIterable(value)
+  );
+}
+
+function isArrowVector(value: unknown): value is Iterable<unknown> {
+  return (
+    isObject(value) &&
+    typeof value.length === "number" &&
+    typeof value.get === "function" &&
+    isIterable(value)
+  );
+}
+
+function isMapEntry(value: unknown): value is [unknown, unknown] {
+  return Array.isArray(value) && value.length === 2;
+}
+
+function containsJsonField(field: Field): boolean {
+  return (
+    isJsonField(field) ||
+    (field.type.children?.some(containsJsonField) ?? false)
+  );
+}
+
+function parseJsonValue(value: unknown, field: Field): unknown {
+  if (value === null || value === undefined) {
+    return value;
+  }
+
+  if (!containsJsonField(field)) {
+    return value;
+  }
+
+  if (isJsonField(field)) {
+    if (typeof value !== "string") {
+      return value;
+    }
+    try {
+      return JSON.parse(value);
+    } catch (error) {
+      if (error instanceof SyntaxError) {
+        return value;
+      }
+      throw error;
+    }
+  }
+
+  const type = field.type;
+  if (DataType.isMap(type)) {
+    const entriesField = type.children?.[0];
+    const entryFields = entriesField?.type.children;
+    if (entryFields?.length !== 2) {
+      return value;
+    }
+    const [keyField, valueField] = entryFields;
+    const parseEntry = (key: unknown, item: unknown): [unknown, unknown] => [
+      parseJsonValue(key, keyField),
+      parseJsonValue(item, valueField),
+    ];
+
+    let entries: unknown[] | undefined;
+    if (value instanceof Map) {
+      entries = Array.from(value.entries());
+    } else if (isMapRow(value)) {
+      entries = Array.from(value);
+    } else if (Array.isArray(value)) {
+      entries = value;
+    }
+
+    if (entries !== undefined) {
+      const parsedEntries: Array<[unknown, unknown]> = [];
+      for (const entry of entries) {
+        if (isMapEntry(entry)) {
+          parsedEntries.push(parseEntry(entry[0], entry[1]));
+        } else if (isObject(entry) && "key" in entry && "value" in entry) {
+          parsedEntries.push(parseEntry(entry.key, entry.value));
+        } else {
+          return value;
+        }
+      }
+      return new Map(parsedEntries);
+    }
+
+    return value;
+  }
+
+  const isList =
+    DataType.isList(type) ||
+    DataType.isFixedSizeList(type) ||
+    // Arrow 15–20 do not expose the LargeList predicate.
+    ("isLargeList" in DataType &&
+      typeof DataType.isLargeList === "function" &&
+      DataType.isLargeList(type));
+  if (isList && type.children?.length === 1) {
+    const childField = type.children[0];
+    if (isArrowVector(value)) {
+      return Array.from(value, (item) => parseJsonValue(item, childField));
+    }
+    if (Array.isArray(value)) {
+      return value.map((item) => parseJsonValue(item, childField));
+    }
+  }
+
+  if (DataType.isStruct(type) && isObject(value)) {
+    const children = new Map(
+      (type.children ?? []).map((child) => [child.name, child]),
+    );
+    return Object.fromEntries(
+      Object.entries(value).map(([name, childValue]) => [
+        name,
+        children.has(name)
+          ? parseJsonValue(childValue, children.get(name)!)
+          : childValue,
+      ]),
+    );
+  }
+
+  return value;
+}
+
+function parseJsonColumns(table: ArrowTable): Array<Record<string, unknown>> {
+  const fields = table.schema.fields;
+  return (table.toArray() as Array<Record<string, unknown>>).map((row) =>
+    Object.fromEntries(
+      Object.entries(row).map(([name, value]) => {
+        const field = fields.find((candidate) => candidate.name === name);
+        return [name, field ? parseJsonValue(value, field) : value];
+      }),
+    ),
+  );
 }
 
 export type AnalyzePlanDistributedMetrics = "aggregate" | "per_worker" | "full";
@@ -365,6 +534,21 @@ function nearestToNative(
   return inner.nearestTo(Float32Array.from(vector as number[]));
 }
 
+type QueryEmbedding = {
+  column: string;
+  vector: Awaited<IntoVector>;
+};
+
+function nearestToEmbedding(inner: NativeQuery, embedding: QueryEmbedding) {
+  const query = nearestToNative(inner, embedding.vector);
+  const { column } = embedding;
+  // Embedding metadata stores a literal name, while column() accepts field paths.
+  query.column(
+    /[.`]/.test(column) ? `\`${column.replaceAll("`", "``")}\`` : column,
+  );
+  return query;
+}
+
 function addQueryVectorToNative(
   inner: NativeVectorQuery,
   vector: Awaited<IntoVector>,
@@ -377,7 +561,54 @@ function addQueryVectorToNative(
   }
 }
 
-type PrepareQuery<T> = (trackTotalHits: boolean) => Promise<T>;
+const MAX_NODE_TIMEOUT_MS = 0x7fffffff;
+
+async function awaitWithDeadline<T>(
+  promise: Promise<T>,
+  deadlineMs: number,
+  timeoutMs: number,
+): Promise<T> {
+  const remainingMs = deadlineMs - Date.now();
+  if (remainingMs <= 0) {
+    void promise.catch(() => undefined);
+    throw new LanceTimeoutError(`Query timeout after ${timeoutMs} ms`);
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let settled = false;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        const schedule = () => {
+          if (settled) {
+            return;
+          }
+          const left = deadlineMs - Date.now();
+          if (left <= 0) {
+            void promise.catch(() => undefined);
+            reject(
+              new LanceTimeoutError(`Query timeout after ${timeoutMs} ms`),
+            );
+            return;
+          }
+          timer = setTimeout(schedule, Math.min(left, MAX_NODE_TIMEOUT_MS));
+        };
+        schedule();
+      }),
+    ]);
+  } finally {
+    settled = true;
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+type PrepareQuery<T> = (
+  trackTotalHits: boolean,
+  hasPageToken?: boolean,
+  deadlineMs?: number,
+) => Promise<T>;
 
 /** Common methods supported by all query types
  *
@@ -450,15 +681,29 @@ export class QueryBase<
   }
 
   /**
+   * @hidden
+   */
+  protected hasPageToken(): boolean {
+    return false;
+  }
+
+  /**
    * Return the native query used by the next terminal operation.
    *
    * @hidden
    */
-  protected async getInner(trackTotalHits = false): Promise<NativeQueryType> {
+  protected async getInner(
+    trackTotalHits = false,
+    deadlineMs?: number,
+  ): Promise<NativeQueryType> {
     if (this.deferred) {
       const calls = [...this.deferred.calls];
       const inner = bindErrorTranslator(
-        await this.deferred.prepare(trackTotalHits),
+        await this.deferred.prepare(
+          trackTotalHits,
+          this.hasPageToken(),
+          deadlineMs,
+        ),
       );
       for (const call of calls) call(inner);
       return inner;
@@ -608,17 +853,43 @@ export class QueryBase<
    */
   async toResult(options?: {
     trackTotalHits?: boolean | number | bigint;
+    timeoutMs?: number;
   }): Promise<QueryResult> {
     for (const field of Object.keys(options ?? {})) {
-      if (field !== "trackTotalHits") {
+      if (field !== "trackTotalHits" && field !== "timeoutMs") {
         throw new UnsupportedMetadataError(
           `Unknown query metadata option: ${field}`,
         );
       }
     }
     const [track, cap] = normalizeTrackTotalHits(options?.trackTotalHits);
-    const query = await this.getInner(track);
-    return new QueryResult(await query.executeWithMetadata(track, cap));
+    const timeoutMs = options?.timeoutMs;
+    if (timeoutMs !== undefined) {
+      validateU32Integer(timeoutMs, "timeoutMs");
+      if (timeoutMs === 0) {
+        throw new LanceTimeoutError("Query timeout after 0 ms");
+      }
+    }
+    const deadlineMs =
+      timeoutMs !== undefined ? Date.now() + timeoutMs : undefined;
+    const query =
+      deadlineMs !== undefined
+        ? await awaitWithDeadline(
+            this.getInner(track, deadlineMs),
+            deadlineMs,
+            timeoutMs!,
+          )
+        : await this.getInner(track);
+    const remainingMs =
+      deadlineMs !== undefined
+        ? Math.max(0, Math.ceil(deadlineMs - Date.now()))
+        : undefined;
+    if (remainingMs === 0) {
+      throw new LanceTimeoutError(`Query timeout after ${timeoutMs} ms`);
+    }
+    return new QueryResult(
+      await query.executeWithMetadata(track, cap, remainingMs),
+    );
   }
 
   /**
@@ -743,7 +1014,7 @@ export class QueryBase<
   // biome-ignore lint/suspicious/noExplicitAny: arrow.toArrow() returns any[]
   async toArray(options?: Partial<QueryExecutionOptions>): Promise<any[]> {
     const tbl = await this.toArrow(options);
-    return tbl.toArray();
+    return options?.parseJson ? parseJsonColumns(tbl) : tbl.toArray();
   }
 
   /**
@@ -912,6 +1183,113 @@ export class StandardQueryBase<
     return this;
   }
 
+  private pageTokenSet = false;
+
+  /**
+   * @hidden
+   */
+  protected override hasPageToken(): boolean {
+    return this.pageTokenSet;
+  }
+
+  /**
+   * Execute one page of a cursor-paginated query.
+   *
+   * Requires {@link StandardQueryBase#paginate} to be configured on the query.
+   */
+  async toPage(options?: {
+    trackTotalHits?: boolean | number | bigint;
+    timeoutMs?: number;
+  }): Promise<QueryPage> {
+    for (const field of Object.keys(options ?? {})) {
+      if (field !== "trackTotalHits" && field !== "timeoutMs") {
+        throw new UnsupportedMetadataError(
+          `Unknown query metadata option: ${field}`,
+        );
+      }
+    }
+    const [track, cap] = normalizeTrackTotalHits(options?.trackTotalHits);
+    const timeoutMs = options?.timeoutMs;
+    if (timeoutMs !== undefined) {
+      validateU32Integer(timeoutMs, "timeoutMs");
+      if (timeoutMs === 0) {
+        throw new LanceTimeoutError("Query timeout after 0 ms");
+      }
+    }
+    const deadlineMs =
+      timeoutMs !== undefined ? Date.now() + timeoutMs : undefined;
+    const query =
+      deadlineMs !== undefined
+        ? await awaitWithDeadline(
+            this.getInner(track, deadlineMs),
+            deadlineMs,
+            timeoutMs!,
+          )
+        : await this.getInner(track);
+    const remainingMs =
+      deadlineMs !== undefined
+        ? Math.max(0, Math.ceil(deadlineMs - Date.now()))
+        : undefined;
+    if (remainingMs === 0) {
+      throw new LanceTimeoutError(`Query timeout after ${timeoutMs} ms`);
+    }
+    const result = new QueryResult(
+      await query.executePageWithMetadata(track, cap, remainingMs),
+    );
+    const batches: RecordBatch[] = [];
+    try {
+      for await (const batch of result) {
+        batches.push(batch);
+      }
+      return new QueryPage(batches, result.schema(), result.metadata());
+    } finally {
+      await result.close();
+    }
+  }
+
+  /**
+   * Enable snapshot-bound cursor pagination returning at most `pageSize` rows per page.
+   *
+   * Execute paginated queries with {@link toPage} or {@link toResult}.
+   * Cannot be combined with explicit {@link limit} or {@link offset};
+   * use `options.maxResults` or {@link maxResults} for a total cap across pages.
+   */
+  paginate(
+    pageSize: number,
+    options?: { pageToken?: string; maxResults?: number },
+  ): this {
+    validateU32Integer(pageSize, "pageSize");
+    if (pageSize <= 0) {
+      throw new InvalidInputError("pageSize must be greater than 0");
+    }
+    this.doCall((inner: NativeQueryType) => inner.paginate(pageSize));
+    if (options?.pageToken !== undefined) {
+      this.pageToken(options.pageToken);
+    }
+    if (options?.maxResults !== undefined) {
+      this.maxResults(options.maxResults);
+    }
+    return this;
+  }
+
+  /**
+   * Resume a cursor-paginated query from the previous page's opaque token.
+   */
+  pageToken(token: string): this {
+    this.pageTokenSet = token.length > 0;
+    this.doCall((inner: NativeQueryType) => inner.pageToken(token));
+    return this;
+  }
+
+  /**
+   * Cap the total number of rows emitted across all pages.
+   */
+  maxResults(maxResults: number): this {
+    validateU32Integer(maxResults, "maxResults");
+    this.doCall((inner: NativeQueryType) => inner.maxResults(maxResults));
+    return this;
+  }
+
   /**
    * Set the maximum number of results to return.
    *
@@ -1043,9 +1421,10 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
   /** @hidden */
   protected override async getInner(
     trackTotalHits = false,
+    deadlineMs?: number,
   ): Promise<NativeVectorQuery> {
     if (trackTotalHits) throw unsupportedVectorMetadata();
-    return super.getInner();
+    return super.getInner(false, deadlineMs);
   }
 
   /**
@@ -1215,11 +1594,15 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * use.  See @see {@link IvfPqOptions.distanceType} for more details on the different
    * distance metrics available.
    *
-   * Note: if there is a vector index then the distance type used MUST match the distance
-   * type used to train the vector index.  If this is not done then the results will be
-   * invalid.
+   * On an Embedded base-table search, Lance selects the first index configured
+   * for the requested metric. Ordinary queries can fall back to an exact
+   * scan. With `fastSearch` and index use enabled, the query fails if some
+   * vector index covers current fragments on the column but the selected index
+   * is missing or has no coverage. If no vector index covers current
+   * fragments, fast search returns no rows.
    *
-   * By default "l2" is used.
+   * Omit the metric to select the first index candidate. Set `fastSearch(false)`
+   * to allow an exact scan with a metric the column supports.
    */
   distanceType(
     distanceType: Required<IvfPqOptions>["distanceType"],
@@ -1282,13 +1665,12 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
   }
 
   /**
-   * If this is called then any vector index is skipped
+   * Skip the vector index.
    *
-   * An exhaustive (flat) search will be performed.  The query vector will
-   * be compared to every vector in the table.  At high scales this can be
-   * expensive.  However, this is often still useful.  For example, skipping
-   * the vector index can give you ground truth results which you can use to
-   * calculate your recall to select an appropriate value for nprobes.
+   * On an Embedded base-table search, disable `fastSearch` to scan eligible
+   * vectors exhaustively. With fast search enabled, bypassing the index
+   * returns no rows. An exact scan can provide ground truth for measuring
+   * index recall.
    */
   bypassVectorIndex(): VectorQuery {
     this.doVectorCall((inner) => inner.bypassVectorIndex());
@@ -1337,45 +1719,60 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
 
   /** Apply a reranker to this vector or hybrid query. */
   rerank(reranker: Reranker): VectorQuery {
-    this.doVectorCall((inner) => {
-      const rerankVector = reranker.rerankVector?.bind(reranker);
-      const outputSchema = reranker.outputSchema?.bind(reranker);
-      inner.rerank(
-        async (args) => {
-          const vecResults = await fromBufferToRecordBatch(args.vecResults);
-          const ftsResults = await fromBufferToRecordBatch(args.ftsResults);
-          const result = await reranker.rerankHybrid(
-            args.query,
-            vecResults as RecordBatch,
-            ftsResults as RecordBatch,
-          );
-          return fromRecordBatchToBuffer(result);
-        },
-        rerankVector
-          ? async (args) => {
-              const results = await fromBufferToRecordBatch(args.vecResults);
-              if (results === null) {
-                throw new Error(
-                  "Expected an Arrow record batch of vector results",
-                );
-              }
-              return fromRecordBatchToBuffer(
-                await rerankVector(args.query, results),
-              );
-            }
-          : undefined,
-        outputSchema
-          ? async (buffer) => {
-              const inputSchema = tableFromIPC(buffer).schema;
-              const result = await outputSchema(inputSchema);
-              return Buffer.from(tableToIPC(createEmptyTable(result), "file"));
-            }
-          : undefined,
-      );
-    });
-
+    this.doVectorCall((inner) =>
+      inner.rerank(...nativeRerankerCallbacks(reranker)),
+    );
     return this;
   }
+}
+
+function nativeRerankerCallbacks(
+  reranker: Reranker,
+): Parameters<NativeVectorQuery["rerank"]> {
+  const rerankVector = reranker.rerankVector?.bind(reranker);
+  const rerankFts = reranker.rerankFts?.bind(reranker);
+  const outputSchema = reranker.outputSchema?.bind(reranker);
+  return [
+    async (args) => {
+      const vecResults = await fromBufferToRecordBatch(args.vecResults);
+      const ftsResults = await fromBufferToRecordBatch(args.ftsResults);
+      const result = await reranker.rerankHybrid(
+        args.query,
+        vecResults as RecordBatch,
+        ftsResults as RecordBatch,
+      );
+      return fromRecordBatchToBuffer(result);
+    },
+    rerankVector
+      ? async (args) => {
+          const results = await fromBufferToRecordBatch(args.vecResults);
+          if (results === null) {
+            throw new Error("Expected an Arrow record batch of vector results");
+          }
+          return fromRecordBatchToBuffer(
+            await rerankVector(args.query, results),
+          );
+        }
+      : undefined,
+    outputSchema
+      ? async (buffer) => {
+          const inputSchema = tableFromIPC(buffer).schema;
+          const result = await outputSchema(inputSchema);
+          return Buffer.from(tableToIPC(createEmptyTable(result), "file"));
+        }
+      : undefined,
+    rerankFts
+      ? async (args) => {
+          const results = await fromBufferToRecordBatch(args.ftsResults);
+          if (results === null) {
+            throw new Error(
+              "Expected an Arrow record batch of full-text results",
+            );
+          }
+          return fromRecordBatchToBuffer(await rerankFts(args.query, results));
+        }
+      : undefined,
+  ];
 }
 
 /**
@@ -1384,22 +1781,99 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
  *
  * @hidden
  */
+type CachedEmbeddingEntry = {
+  metadata?: string;
+  embedding: Promise<QueryEmbedding>;
+  /**
+   * Latest deadline among callers sharing this in-flight preparation.
+   * `undefined` means at least one caller has no timeout.
+   */
+  deadlineMs: number | undefined;
+  /**
+   * True once initialization passed `checkDeadline` and entered
+   * `computeQueryEmbeddings()`, so retries must share the in-flight provider
+   * request instead of spawning a duplicate provider call.
+   */
+  startedCompute: boolean;
+  fulfilled: boolean;
+};
+
+function createEmbeddingCache() {
+  let cached: CachedEmbeddingEntry | undefined;
+
+  return async (
+    metadata: string | undefined,
+    deadlineMs: number | undefined,
+    start: (checkDeadline: () => void) => Promise<QueryEmbedding>,
+  ): Promise<QueryEmbedding> => {
+    if (cached !== undefined && cached.metadata === metadata) {
+      if (cached.fulfilled || cached.startedCompute) {
+        return cached.embedding;
+      }
+      if (cached.deadlineMs === undefined || Date.now() < cached.deadlineMs) {
+        if (deadlineMs === undefined) {
+          cached.deadlineMs = undefined;
+        } else if (cached.deadlineMs !== undefined) {
+          cached.deadlineMs = Math.max(cached.deadlineMs, deadlineMs);
+        }
+        return cached.embedding;
+      }
+      // The previous preparation already passed its deadline before starting
+      // provider compute and may reject asynchronously; start a fresh
+      // preparation bound to this caller's deadline instead of inheriting the
+      // expired one.
+    }
+
+    const entry: CachedEmbeddingEntry = {
+      metadata,
+      deadlineMs,
+      startedCompute: false,
+      fulfilled: false,
+      embedding: undefined as unknown as Promise<QueryEmbedding>,
+    };
+    const checkEntryDeadline = () => {
+      if (entry.deadlineMs !== undefined && Date.now() >= entry.deadlineMs) {
+        throw new LanceTimeoutError(
+          "Query timeout exceeded during preparation",
+        );
+      }
+      entry.startedCompute = true;
+    };
+    entry.embedding = Promise.resolve()
+      .then(() => start(checkEntryDeadline))
+      .then(
+        (result) => {
+          entry.fulfilled = true;
+          return result;
+        },
+        (error) => {
+          if (cached === entry) {
+            cached = undefined;
+          }
+          throw error;
+        },
+      );
+    void entry.embedding.catch(() => undefined);
+    cached = entry;
+    return entry.embedding;
+  };
+}
+
 export function createAutoQuery(
   table: NativeTable,
   query: string,
   columns: string[] | null,
-  getVector: (metadata: string) => Promise<Awaited<IntoVector>>,
+  getEmbedding: (
+    metadata: string,
+    checkDeadline?: () => void,
+  ) => Promise<QueryEmbedding>,
 ): AutoQuery {
   type RouteSnapshot = {
     table: NativeTable;
     embeddingMetadata: string | undefined;
   };
-  type CachedPreparation = {
-    metadata: string;
-    vector: Promise<Awaited<IntoVector>>;
-  };
 
-  let cachedPreparation: CachedPreparation | undefined;
+  const getCachedEmbedding = createEmbeddingCache();
 
   const snapshotRoute = async (): Promise<RouteSnapshot> => {
     const snapshot = await table.querySnapshot();
@@ -1412,13 +1886,33 @@ export function createAutoQuery(
 
   const createInner = async (
     trackTotalHits: boolean,
+    hasPageToken = false,
+    deadlineMs?: number,
   ): Promise<NativeQuery | NativeVectorQuery> => {
+    const checkDeadline = () => {
+      if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+        throw new LanceTimeoutError(
+          "Query timeout exceeded during preparation",
+        );
+      }
+    };
     if (trackTotalHits && !table.isNative()) {
       throw new UnsupportedMetadataError(
         "total_hits is unavailable on Enterprise tables",
       );
     }
+    checkDeadline();
+    if (hasPageToken) {
+      // Continuations must not resolve a fresh latest snapshot or re-route to
+      // vector search based on newer schema metadata; keep the table handle's
+      // version semantics (unpinned latest or caller's explicit checkout) so
+      // the token pins the original snapshot.
+      const inner = table.query();
+      inner.fullTextSearch({ query, columns });
+      return inner;
+    }
     const route = await snapshotRoute();
+    checkDeadline();
     if (route.embeddingMetadata === undefined) {
       const inner = route.table.query();
       inner.fullTextSearch({ query, columns });
@@ -1427,25 +1921,14 @@ export function createAutoQuery(
 
     if (trackTotalHits) throw unsupportedVectorMetadata();
     const metadata = route.embeddingMetadata;
-    if (cachedPreparation?.metadata !== metadata) {
-      cachedPreparation = {
-        metadata,
-        vector: Promise.resolve().then(() => getVector(metadata)),
-      };
-    }
+    const embedding = await getCachedEmbedding(
+      metadata,
+      deadlineMs,
+      (checkEntryDeadline) => getEmbedding(metadata, checkEntryDeadline),
+    );
+    checkDeadline();
 
-    const preparation = cachedPreparation;
-    let vector: Awaited<IntoVector>;
-    try {
-      vector = await preparation.vector;
-    } catch (error) {
-      if (cachedPreparation === preparation) {
-        cachedPreparation = undefined;
-      }
-      throw error;
-    }
-
-    return nearestToNative(route.table.query(), vector);
+    return nearestToEmbedding(route.table.query(), embedding);
   };
 
   return new AutoQuery(createInner, { table, withRowId: false });
@@ -1460,13 +1943,26 @@ function unsupportedVectorMetadata(): UnsupportedMetadataError {
 /** @hidden */
 export function createEmbeddingQuery(
   table: NativeTable,
-  getVector: () => Promise<Awaited<IntoVector>>,
+  getEmbedding: (checkDeadline?: () => void) => Promise<QueryEmbedding>,
 ): VectorQuery {
-  let vector: Promise<Awaited<IntoVector>> | undefined;
+  const getCachedEmbedding = createEmbeddingCache();
   return new VectorQuery(
-    async () => {
-      vector ??= getVector();
-      return nearestToNative(table.query(), await vector);
+    async (_trackTotalHits, _hasPageToken, deadlineMs) => {
+      const checkDeadline = () => {
+        if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+          throw new LanceTimeoutError(
+            "Query timeout exceeded during preparation",
+          );
+        }
+      };
+      checkDeadline();
+      const resolved = await getCachedEmbedding(
+        undefined,
+        deadlineMs,
+        (checkEntryDeadline) => getEmbedding(checkEntryDeadline),
+      );
+      checkDeadline();
+      return nearestToEmbedding(table.query(), resolved);
     },
     { table, withRowId: false },
   );
@@ -1533,6 +2029,27 @@ export class Query extends StandardQueryBase<NativeQuery> {
   }
 
   /**
+   * Apply a reranker to the candidates from a full-text search.
+   * Call `fullTextSearch` or `nearestToText` first. The reranker must implement
+   * {@link Reranker.rerankFts}.
+   *
+   * @example
+   * ```typescript
+   * const reranker = await rerankers.RRFReranker.create();
+   * const rows = await table.query().fullTextSearch("dog").rerank(reranker).toArray();
+   * ```
+   */
+  rerank(reranker: Reranker): this {
+    if (!reranker.rerankFts) {
+      throw new InvalidInputError(
+        "The reranker must implement rerankFts for full-text search",
+      );
+    }
+    this.doCall((inner) => inner.rerank(...nativeRerankerCallbacks(reranker)));
+    return this;
+  }
+
+  /**
    * Find the nearest vectors to the given query vector.
    *
    * This converts the query from a plain query to a vector query.
@@ -1571,19 +2088,24 @@ export class Query extends StandardQueryBase<NativeQuery> {
    */
   nearestTo(vector: IntoVector): VectorQuery {
     const inner = this.inner;
+    let vectorQuery: VectorQuery;
     if (inner instanceof Promise) {
       const nativeQuery = inner.then(async (resolvedInner) =>
         nearestToNative(resolvedInner, await vector),
       );
-      return new VectorQuery(nativeQuery, this.blobContext);
-    }
-    if (vector instanceof Promise) {
-      return new VectorQuery(
+      vectorQuery = new VectorQuery(nativeQuery, this.blobContext);
+    } else if (vector instanceof Promise) {
+      vectorQuery = new VectorQuery(
         vector.then((resolvedVector) => nearestToNative(inner, resolvedVector)),
         this.blobContext,
       );
+    } else {
+      vectorQuery = new VectorQuery(
+        nearestToNative(inner, vector),
+        this.blobContext,
+      );
     }
-    return new VectorQuery(nearestToNative(inner, vector), this.blobContext);
+    return vectorQuery;
   }
 
   nearestToText(query: string | FullTextQuery, columns?: string[]): Query {

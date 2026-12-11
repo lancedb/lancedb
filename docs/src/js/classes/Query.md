@@ -265,6 +265,28 @@ called then every valid row from the table will be returned.
 
 ***
 
+### maxResults()
+
+```ts
+maxResults(maxResults): this
+```
+
+Cap the total number of rows emitted across all pages.
+
+#### Parameters
+
+* **maxResults**: `number`
+
+#### Returns
+
+`this`
+
+#### Inherited from
+
+`StandardQueryBase.maxResults`
+
+***
+
 ### nearestTo()
 
 ```ts
@@ -434,6 +456,87 @@ An Arrow Schema describing the output columns.
 
 ***
 
+### pageToken()
+
+```ts
+pageToken(token): this
+```
+
+Resume a cursor-paginated query from the previous page's opaque token.
+
+#### Parameters
+
+* **token**: `string`
+
+#### Returns
+
+`this`
+
+#### Inherited from
+
+`StandardQueryBase.pageToken`
+
+***
+
+### paginate()
+
+```ts
+paginate(pageSize, options?): this
+```
+
+Enable snapshot-bound cursor pagination returning at most `pageSize` rows per page.
+
+Execute paginated queries with [toPage](Query.md#topage) or [toResult](Query.md#toresult).
+Cannot be combined with explicit [limit](Query.md#limit) or [offset](Query.md#offset);
+use `options.maxResults` or [maxResults](Query.md#maxresults) for a total cap across pages.
+
+#### Parameters
+
+* **pageSize**: `number`
+
+* **options?**
+
+* **options.maxResults?**: `number`
+
+* **options.pageToken?**: `string`
+
+#### Returns
+
+`this`
+
+#### Inherited from
+
+`StandardQueryBase.paginate`
+
+***
+
+### rerank()
+
+```ts
+rerank(reranker): this
+```
+
+Apply a reranker to the candidates from a full-text search.
+Call `fullTextSearch` or `nearestToText` first. The reranker must implement
+[Reranker.rerankFts](../namespaces/rerankers/interfaces/Reranker.md#rerankfts).
+
+#### Parameters
+
+* **reranker**: [`Reranker`](../namespaces/rerankers/interfaces/Reranker.md)
+
+#### Returns
+
+`this`
+
+#### Example
+
+```typescript
+const reranker = await rerankers.RRFReranker.create();
+const rows = await table.query().fullTextSearch("dog").rerank(reranker).toArray();
+```
+
+***
+
 ### select()
 
 ```ts
@@ -539,6 +642,34 @@ Empty results retain the query's output schema.
 
 ***
 
+### toPage()
+
+```ts
+toPage(options?): Promise<QueryPage>
+```
+
+Execute one page of a cursor-paginated query.
+
+Requires StandardQueryBase#paginate to be configured on the query.
+
+#### Parameters
+
+* **options?**
+
+* **options.timeoutMs?**: `number`
+
+* **options.trackTotalHits?**: `number` \| `bigint` \| `boolean`
+
+#### Returns
+
+`Promise`&lt;[`QueryPage`](QueryPage.md)&gt;
+
+#### Inherited from
+
+`StandardQueryBase.toPage`
+
+***
+
 ### toResult()
 
 ```ts
@@ -562,6 +693,8 @@ or await `result.finish()` before calling `result.metadata()`.
 #### Parameters
 
 * **options?**
+
+* **options.timeoutMs?**: `number`
 
 * **options.trackTotalHits?**: `number` \| `bigint` \| `boolean`
 

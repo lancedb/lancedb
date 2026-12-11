@@ -664,16 +664,111 @@ async fn execute_refresh_column_with_source(
     table.dataset.ensure_mutable()?;
     ensure_no_rte_spec(table).await?;
     let dataset = table.dataset.get().await?;
-
-    let expression = declared_expression(&dataset, column)?;
+    declared_expression(&dataset, column)?;
     let schema = Arc::new(ArrowSchema::from(dataset.schema()));
+    let bases = freshness::Bases::of(&dataset)?;
+
+    // An output group publishes together: every member's files land in one
+    // commit. Members never read one another, so all read the same snapshot.
+    let mut fills = Vec::new();
+    for member in super::computed_columns::output_group_members(&schema, column) {
+        let fill = stage_fill(&dataset, &schema, &bases, &member).await?;
+        fills.push((member, fill));
+    }
+    let rows_filled = fills
+        .iter()
+        .find(|(member, _)| member == column)
+        .map_or(0, |(_, fill)| fill.rows_filled);
+    let replacements = fills
+        .iter_mut()
+        .flat_map(|(_, fill)| std::mem::take(&mut fill.replacements))
+        .collect::<Vec<_>>();
+
+    let source_version = dataset.version().version;
+    if replacements.is_empty() {
+        // Nothing to fill; the stamp may still have something to record -- a
+        // column not yet enrolled, or fragments a compaction carried.
+        let mut latest = (*dataset).clone();
+        let mut stamped = None;
+        for (member, fill) in fills {
+            stamped = record(&mut latest, &dataset, &member, fill)
+                .await
+                .or(stamped);
+        }
+        if stamped.is_some() {
+            table.dataset.update(latest);
+        }
+        return Ok(RefreshExecution {
+            result: RefreshColumnResult {
+                rows_filled: 0,
+                version: stamped.unwrap_or(source_version),
+            },
+            source_version,
+            published_version: stamped,
+        });
+    }
+
+    // The dataset's own session, so registrations and caches survive the
+    // commit being installed on the handle.
+    let session = dataset.session();
+    let mut new_dataset = Dataset::commit(
+        WriteDestination::Dataset(dataset.clone()),
+        Operation::DataReplacement {
+            replacements,
+            data_change: true,
+        },
+        Some(source_version),
+        None,
+        None,
+        session,
+        false,
+    )
+    .await?;
+
+    let mut version = new_dataset.version().version;
+    for (member, fill) in fills {
+        if let Some(stamped) = record(&mut new_dataset, &dataset, &member, fill).await {
+            version = stamped;
+        }
+    }
+    table.dataset.update(new_dataset);
+    Ok(RefreshExecution {
+        result: RefreshColumnResult {
+            rows_filled,
+            version,
+        },
+        source_version,
+        published_version: Some(version),
+    })
+}
+
+/// One computed column's share of a refresh: the files it writes, read from
+/// `dataset`, and the input state to stamp once they commit.
+struct StagedFill {
+    /// Rows that gained a value.
+    rows_filled: u64,
+    replacements: Vec<lance::dataset::transaction::DataReplacementGroup>,
+    definition: String,
+    inputs: freshness::InputFields,
+    staleness: StalenessPlan,
+    /// Fragments computed in full, signed at the version read.
+    computed: SignatureMap,
+}
+
+async fn stage_fill(
+    dataset: &Dataset,
+    schema: &Arc<ArrowSchema>,
+    bases: &freshness::Bases,
+    column: &str,
+) -> Result<StagedFill> {
+    let expression = declared_expression(dataset, column)?;
     let bound = Arc::new(super::computed_columns::bind(
         schema.clone(),
         column,
         &expression,
         dataset.session().datafusion_session(),
     )?);
-    ensure_inputs_filled(&dataset, &schema, column, &bound).await?;
+    ensure_inputs_filled(dataset, schema, column, &bound).await?;
     let field = dataset
         .schema()
         .field(column)
@@ -692,13 +787,11 @@ async fn execute_refresh_column_with_source(
     // since they were computed, or the definition did. Decided once, from
     // the manifest the values are read from.
     let inputs = freshness::fields_for_paths(dataset.schema(), &bound.inputs)?;
-    let bases = freshness::Bases::of(&dataset)?;
     let definition = freshness::definition_version(&expression);
-    let staleness = freshness::staleness_against(&dataset, column, &definition, &inputs).await?;
+    let staleness = freshness::staleness_against(dataset, column, &definition, &inputs).await?;
 
     let mut rows_filled = 0u64;
     let mut replacements = Vec::new();
-    // Fragments this refresh computed in full, signed at the version read.
     let mut computed = SignatureMap::new();
     for fragment in dataset.get_fragments() {
         let fragment_id = u32::try_from(fragment.id()).map_err(|_| Error::Runtime {
@@ -712,7 +805,7 @@ async fn execute_refresh_column_with_source(
         let recompute = staleness.needs_recompute(fragment_id);
         let whole = recompute || {
             let (gained, unfilled) =
-                count_fragment_gains(&dataset, &fragment, &bound, column).await?;
+                count_fragment_gains(dataset, &fragment, &bound, column).await?;
             if gained == 0 {
                 continue;
             }
@@ -722,12 +815,12 @@ async fn execute_refresh_column_with_source(
         if whole {
             computed.insert(
                 fragment_id,
-                freshness::fragment_input_signature(&bases, fragment.metadata(), &inputs)?,
+                freshness::fragment_input_signature(bases, fragment.metadata(), &inputs)?,
             );
         }
         let gained = Arc::new(AtomicU64::new(0));
         let values = fill_stream(
-            &dataset,
+            dataset,
             &fragment,
             bound.clone(),
             column,
@@ -741,70 +834,13 @@ async fn execute_refresh_column_with_source(
             rows_filled += gained.load(Ordering::Relaxed);
         }
     }
-
-    let source_version = dataset.version().version;
-    if replacements.is_empty() {
-        // Nothing to fill; the stamp may still have something to record -- a
-        // column not yet enrolled, or fragments a compaction carried.
-        let mut latest = (*dataset).clone();
-        let stamped = record(
-            &mut latest,
-            (&dataset, &staleness),
-            column,
-            &definition,
-            &inputs,
-            computed,
-        )
-        .await;
-        if stamped.is_some() {
-            table.dataset.update(latest);
-        }
-        return Ok(RefreshExecution {
-            result: RefreshColumnResult {
-                rows_filled: 0,
-                version: stamped.unwrap_or(source_version),
-            },
-            source_version,
-            published_version: stamped,
-        });
-    }
-
-    // The dataset's own session, so registrations and caches survive the
-    // commit being installed on the handle.
-    let session = dataset.session();
-    let new_dataset = Dataset::commit(
-        WriteDestination::Dataset(dataset.clone()),
-        Operation::DataReplacement {
-            replacements,
-            data_change: true,
-        },
-        Some(source_version),
-        None,
-        None,
-        session,
-        false,
-    )
-    .await?;
-
-    let mut new_dataset = new_dataset;
-    let version = record(
-        &mut new_dataset,
-        (&dataset, &staleness),
-        column,
-        &definition,
-        &inputs,
+    Ok(StagedFill {
+        rows_filled,
+        replacements,
+        definition,
+        inputs,
+        staleness,
         computed,
-    )
-    .await
-    .unwrap_or(new_dataset.version().version);
-    table.dataset.update(new_dataset);
-    Ok(RefreshExecution {
-        result: RefreshColumnResult {
-            rows_filled,
-            version,
-        },
-        source_version,
-        published_version: Some(version),
     })
 }
 
@@ -814,14 +850,19 @@ async fn execute_refresh_column_with_source(
 /// are committed, and a missing stamp only costs a recompute next time.
 async fn record(
     latest: &mut Dataset,
-    pinned: (&Dataset, &StalenessPlan),
+    pinned: &Dataset,
     column: &str,
-    definition: &str,
-    inputs: &freshness::InputFields,
-    computed: SignatureMap,
+    fill: StagedFill,
 ) -> Option<u64> {
-    match freshness::record_freshness(latest, Some(pinned), column, definition, inputs, computed)
-        .await
+    match freshness::record_freshness(
+        latest,
+        Some((pinned, &fill.staleness)),
+        column,
+        &fill.definition,
+        &fill.inputs,
+        fill.computed,
+    )
+    .await
     {
         Ok(record) => record.version,
         Err(error) => {
@@ -1631,6 +1672,47 @@ mod tests {
         let settled = table.refresh_column("doubled").await.unwrap();
         assert_eq!(settled.rows_filled, 0);
         assert_eq!(settled.version, again.version);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn test_an_output_group_refreshes_in_one_commit() {
+        let table = table_with("output_group_refresh", vec![1, 2]).await;
+        let call = "named_struct('a', x + 1, 'b', x * 10)";
+        table
+            .add_columns()
+            .computed("a", format!("{call}['a']"))
+            .computed("b", format!("{call}['b']"))
+            .output_group()
+            .execute()
+            .await
+            .unwrap();
+        let before = table.version().await.unwrap();
+
+        let filled = table.refresh_column("a").await.unwrap();
+        assert_eq!(filled.rows_filled, 2);
+        assert_eq!(read(&table, "a").await, vec![Some(2), Some(3)]);
+        assert_eq!(read(&table, "b").await, vec![Some(10), Some(20)]);
+        // Both outputs land in the first commit; the freshness stamps follow.
+        table.checkout(before + 1).await.unwrap();
+        assert_eq!(read(&table, "a").await, vec![Some(2), Some(3)]);
+        assert_eq!(read(&table, "b").await, vec![Some(10), Some(20)]);
+        table.checkout_latest().await.unwrap();
+
+        table
+            .update()
+            .column("x", "7")
+            .only_if("x = 2")
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(table.refresh_column("b").await.unwrap().rows_filled, 1);
+        assert_eq!(read(&table, "a").await, vec![Some(2), Some(8)]);
+        assert_eq!(read(&table, "b").await, vec![Some(10), Some(70)]);
+        assert_eq!(table.refresh_column("a").await.unwrap().rows_filled, 0);
     }
 
     /// Each stamp is a sidecar under `_computed/`; pruning old versions

@@ -25,6 +25,7 @@ from lancedb.expr import col
 from lancedb.index import FTS
 from lancedb.query import AsyncQuery, Query
 from lancedb.rerankers import Reranker
+from lancedb.rerankers.rrf import RRFReranker
 from lancedb.schema import blob_column_paths, blob_v2_column_paths
 from test_eager_collector import _CountingInnerProxy
 
@@ -1254,6 +1255,79 @@ def test_merge_insert_writes_python_bytes():
     assert blobs.to_pylist() == [b"updated", b"inserted"]
 
 
+@pytest.mark.parametrize("with_ranges", [False, True], ids=["two-field", "four-field"])
+@pytest.mark.parametrize(
+    "source_type",
+    [
+        pytest.param(None, id="python-bytes"),
+        pa.binary(),
+        pa.large_binary(),
+        pa.binary_view(),
+        pa.string(),
+        pa.large_string(),
+        pa.string_view(),
+        pytest.param(pa.struct([("data", pa.large_binary())]), id="data-struct"),
+        pa.null(),
+    ],
+    ids=str,
+)
+def test_partial_merge_insert_coerces_blob_v2(tmp_path, source_type, with_ranges):
+    base_dir, clip, payload = _initial_base_payloads(tmp_path)
+    expected = payload
+    value = payload
+    if source_type in (pa.string(), pa.large_string(), pa.string_view()):
+        value = clip.as_uri()
+    elif source_type is not None and pa.types.is_struct(source_type):
+        value = {"data": payload}
+    elif source_type == pa.null():
+        expected = value = None
+
+    if source_type is None:
+        updates = [{"id": 1, "image": value}, {"id": 2, "image": value}]
+    else:
+        images = pa.array([value, value], type=source_type)
+        view_storage_types = {
+            pa.binary_view(): pa.large_binary(),
+            pa.string_view(): pa.string(),
+        }
+        if source_type in view_storage_types:
+            try:
+                images.cast(view_storage_types[source_type])
+            except pa.ArrowNotImplementedError:
+                pytest.skip(f"PyArrow does not support casting {source_type}")
+        updates = pa.table({"id": [1, 2], "image": images})
+
+    initial = _blob_layout_data([{"id": 1, "image": {"data": b"before"}}], with_ranges)
+    initial = initial.append_column("label", pa.array(["preserved"]))
+    db = lancedb.connect(tmp_path / "db")
+    table = db.create_table(
+        "partial_blob_merge",
+        data=initial,
+        initial_bases=[lancedb.BasePath(path=base_dir.as_uri(), name="source")],
+    )
+    original_schema = table.schema
+    assert isinstance(original_schema.field("image").type, pa.ExtensionType)
+    result = (
+        table.merge_insert("id")
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .execute(updates)
+    )
+
+    assert result.num_updated_rows == 1
+    assert result.num_inserted_rows == 1
+    assert table.schema.equals(original_schema, check_metadata=True)
+    rows = (
+        table.search()
+        .select(["id", "label"])
+        .with_row_id(True)
+        .to_arrow()
+        .sort_by("id")
+    )
+    assert rows["label"].to_pylist() == ["preserved", None]
+    assert table.fetch_blobs("image", rows["_rowid"]).to_pylist() == [expected] * 2
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.parametrize("input_type", ["extension", "struct", "reader"])
@@ -2360,6 +2434,61 @@ def _blob_query_shape(table, shape):
     return table.search(query_type="hybrid").vector([1.0, 0.0]).text("hello")
 
 
+@pytest.mark.parametrize("kind", ["fts", "reranked_fts", "hybrid"])
+def test_sync_ranked_blob_batches_fetch_at_query_snapshot(tmp_path, monkeypatch, kind):
+    db = lancedb.connect(
+        tmp_path, storage_options={"new_table_enable_stable_row_ids": "true"}
+    )
+    table = _hybrid_blob_table(db)
+    old_version = table.version
+    row_id = _row_ids_by_id(table)[1]
+    table.merge_insert("id").when_matched_update_all().execute(
+        [{**_HYBRID_BLOB_ROWS[0], "image": b"new alpha"}]
+    )
+    row_ids = _row_ids_by_id(table)
+    assert row_ids[1] == row_id
+    table.create_index("text", config=FTS(with_position=False), replace=True)
+    query_version = table.version
+    query = _blob_query_shape(table, "hybrid" if kind == "hybrid" else "fts")
+    if kind == "reranked_fts":
+        query = query.rerank(RRFReranker())
+    query = query.where("id < 3").select(["id", "image"]).limit(2)
+    lazy = query.to_batches(1).read_all()
+    assert "_rowid" in lazy.column_names
+    assert dict(
+        zip(lazy["id"].to_pylist(), table.fetch_blobs("image", lazy).to_pylist())
+    ) == {
+        1: b"new alpha",
+        2: b"beta",
+    }
+
+    fetch = type(table).fetch_blobs
+    calls = []
+
+    def record_fetch(handle, column, row_ids):
+        calls.append((handle.version, row_ids))
+        return fetch(handle, column, row_ids)
+
+    monkeypatch.setattr(type(table), "fetch_blobs", record_fetch)
+    reader = query.to_batches(1, blob_mode="bytes")
+    assert calls == []
+    table.checkout(old_version)
+    assert fetch(table, "image", [row_id]).to_pylist() == [b"alpha"]
+    first = next(reader)
+    assert calls == [(query_version, [row_ids[first["id"][0].as_py()]])]
+    batches = [first, *reader]
+
+    assert len(calls) == 2
+    assert calls[1] == (query_version, [row_ids[batches[1]["id"][0].as_py()]])
+    assert "_rowid" not in reader.schema.names
+    assert {
+        row["id"]: row["image"] for batch in batches for row in batch.to_pylist()
+    } == {
+        1: b"new alpha",
+        2: b"beta",
+    }
+
+
 @pytest.mark.parametrize("with_row_id", [None, True, False])
 @pytest.mark.parametrize("blob_mode", ["bytes", "descriptions"])
 @pytest.mark.parametrize("shape", ["scan", "vector", "fts", "hybrid"])
@@ -2381,10 +2510,9 @@ def test_blob_mode_for_every_query_shape(shape, blob_mode, with_row_id):
         assert all("_lance_row_id" not in image for image in images.values())
     df = query.to_pandas(blob_mode=blob_mode)
     assert dict(zip(df["id"], df["image"])) == images
-    if shape in ("scan", "vector"):
-        reader = query.to_batches(batch_size=1, blob_mode=blob_mode)
-        assert reader.schema == hits.schema
-        assert reader.read_all().equals(hits)
+    reader = query.to_batches(batch_size=1, blob_mode=blob_mode)
+    assert reader.schema == hits.schema
+    assert reader.read_all().equals(hits)
 
 
 @pytest.mark.asyncio
@@ -2693,6 +2821,7 @@ def test_blob_file_matches_file_error_and_range_contract():
     assert handle.tell() == 2
 
     handle.close()
+    assert repr(handle) == f"<BlobFile size={len(payload)}>"
     with pytest.raises(ValueError, match="read of closed file"):
         handle.read(1)
     with pytest.raises(ValueError, match="read of closed file"):
@@ -2703,10 +2832,24 @@ def test_blob_file_matches_file_error_and_range_contract():
         handle.readall()
     with pytest.raises(ValueError, match="readinto of closed file"):
         handle.readinto(bytearray(1))
+    with pytest.raises(ValueError, match="seek of closed file"):
+        handle.seek(0)
+    with pytest.raises(ValueError, match="seek of closed file"):
+        handle.seek(0, io.SEEK_CUR)
+    with pytest.raises(ValueError, match="seek of closed file"):
+        handle.seek(0, io.SEEK_END)
+    with pytest.raises(ValueError, match="tell of closed file"):
+        handle.tell()
+    with pytest.raises(ValueError, match="closed"):
+        handle.readable()
+    with pytest.raises(ValueError, match="closed"):
+        handle.seekable()
     with pytest.raises(ValueError):
         handle.read_range(0, 1)
     with pytest.raises(ValueError):
         handle.read_ranges([])
+    with pytest.raises(RuntimeError, match="blob file is already closed"):
+        handle._inner.read_ranges([(0, 1)])
 
 
 def test_fetch_blob_files_from_query_partial_read():
@@ -2732,6 +2875,64 @@ def test_blob_file_buffered_reader():
     assert reader.read(8) == payload[:8]
     assert reader.read(8) == payload[8:16]
     assert reader.read() == payload[16:]
+    reader.close()
+    with pytest.raises(ValueError, match="closed"):
+        reader.tell()
+    with pytest.raises(ValueError, match="closed"):
+        reader.seek(0)
+
+
+def test_blob_file_large_read_does_not_overallocate():
+    import tracemalloc
+
+    payload = b"hello world"
+    table = _blob_table("large_read", [{"id": 1, "image": payload}])
+    handle = table.take_blob_files("image", [0])[0]
+
+    # Reading with a requested size far larger than the blob must not pre-allocate
+    # a bytearray of the requested size or overflow usize.
+    tracemalloc.start()
+    try:
+        assert handle.read(50_000_000) == payload
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 1_000_000
+
+    handle.seek(0)
+    assert handle.read(10**15) == payload
+    handle.seek(0)
+    assert handle.read(10**30) == payload
+    handle.seek(0)
+    assert handle.read1(10**30) == payload
+    handle.seek(0)
+    assert handle.read(0) == b""
+    assert handle.tell() == 0
+
+    with pytest.raises(TypeError):
+        handle.read(1.5)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        handle.read1(1.5)  # type: ignore[arg-type]
+
+    # readinto must release its memoryview even if the underlying read fails.
+    from lancedb._blob import BlobFile
+
+    class _FailingInner:
+        def is_closed(self) -> bool:
+            return False
+
+        def read_up_to(self, _n: int) -> bytes:
+            raise RuntimeError("boom")
+
+        def close(self) -> None:
+            pass
+
+    failing = BlobFile(_FailingInner())
+    buf = bytearray(8)
+    with pytest.raises(RuntimeError, match="boom"):
+        failing.readinto(buf)
+    buf.clear()
+    assert buf == bytearray()
 
 
 def test_fetch_blob_files_cross_fragment_nulls_and_dups():

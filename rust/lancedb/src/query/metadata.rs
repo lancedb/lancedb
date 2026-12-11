@@ -100,25 +100,42 @@ pub struct QueryResult {
     schema: SchemaRef,
     completion: MetadataHandle,
     core_metadata: Option<scanner::MetadataHandle>,
+    eof_metadata: Option<QueryMetadata>,
     timeout: Option<Duration>,
+    deadline_instant: Option<tokio::time::Instant>,
     deadline: Option<Pin<Box<Sleep>>>,
 }
 
 impl QueryResult {
-    pub(super) fn from_batches(batches: SendableRecordBatchStream) -> Self {
+    pub(crate) fn from_batches(batches: SendableRecordBatchStream) -> Self {
         Self {
             schema: batches.schema(),
             batches: Some(batches),
             completion: MetadataHandle::default(),
             core_metadata: None,
+            eof_metadata: None,
             timeout: None,
+            deadline_instant: None,
             deadline: None,
         }
     }
 
-    pub(crate) fn from_embedded(
+    #[cfg(feature = "remote")]
+    pub(crate) fn from_remote(
+        batches: SendableRecordBatchStream,
+        next_page_token: Option<String>,
+    ) -> Self {
+        let mut metadata = QueryMetadata::default();
+        metadata.next_page_token = next_page_token;
+        let mut result = Self::from_batches(batches);
+        result.eof_metadata = Some(metadata);
+        result
+    }
+
+    pub(crate) fn from_embedded_with_deadline(
         result: scanner::QueryResult,
         options: QueryExecutionOptions,
+        deadline_instant: Option<tokio::time::Instant>,
     ) -> Self {
         let metadata = result.metadata_handle();
         let schema = result.schema();
@@ -134,6 +151,7 @@ impl QueryResult {
         )));
         result.core_metadata = Some(metadata);
         result.timeout = options.timeout;
+        result.deadline_instant = deadline_instant;
         result
     }
 
@@ -156,6 +174,7 @@ impl QueryResult {
     pub fn close(&mut self) {
         self.batches = None;
         self.core_metadata = None;
+        self.eof_metadata = None;
         self.deadline = None;
         let _ = self.completion.0.set(Err(MetadataAccessError::Cancelled));
     }
@@ -197,10 +216,21 @@ impl Stream for QueryResult {
             return Poll::Ready(None);
         }
         if let Some(timeout) = self.timeout {
-            let sleep = self
-                .deadline
-                .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
-            if timeout.is_zero() || sleep.as_mut().poll(cx).is_ready() {
+            if timeout.is_zero()
+                || self
+                    .deadline_instant
+                    .is_some_and(|instant| tokio::time::Instant::now() >= instant)
+            {
+                return self.fail(Error::Timeout {
+                    message: format!("Query timeout after {} ms", timeout.as_millis()),
+                });
+            }
+            let deadline_instant = self.deadline_instant;
+            let sleep = self.deadline.get_or_insert_with(|| match deadline_instant {
+                Some(instant) => Box::pin(tokio::time::sleep_until(instant)),
+                None => Box::pin(tokio::time::sleep(timeout)),
+            });
+            if sleep.as_mut().poll(cx).is_ready() {
                 return self.fail(Error::Timeout {
                     message: format!("Query timeout after {} ms", timeout.as_millis()),
                 });
@@ -220,7 +250,7 @@ impl Stream for QueryResult {
                             });
                         }
                     },
-                    None => QueryMetadata::default(),
+                    None => self.eof_metadata.take().unwrap_or_default(),
                 };
                 let _ = self.completion.0.set(Ok(metadata));
                 self.close();

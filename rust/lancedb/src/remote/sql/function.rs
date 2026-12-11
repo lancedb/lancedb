@@ -9,7 +9,7 @@ use super::{
 use crate::{
     database::ExecuteQueryRequest,
     error::{Error, Result},
-    function::{FunctionRegistrationRequest, FunctionVersion},
+    function::{FunctionRegistrationRequest, FunctionResultStability, FunctionVersion},
     job::Job,
     listing::{ListingOptions, ListingPage},
     utils::{validate_function_name, validate_namespace},
@@ -59,6 +59,7 @@ impl SqlClient {
         &self,
         request: FunctionRegistrationRequest,
         namespace: &[String],
+        result_stability: Option<FunctionResultStability>,
     ) -> Result<Job<FunctionVersion>> {
         request.validate()?;
         validate_function_name(&request.name)?;
@@ -72,8 +73,12 @@ impl SqlClient {
         let mut body = serde_json::to_value(request).map_err(|error| Error::Runtime {
             message: error.to_string(),
         })?;
-        body.as_object_mut().unwrap().remove("name");
-        body.as_object_mut().unwrap().remove("exist_ok");
+        let fields = body.as_object_mut().unwrap();
+        fields.remove("name");
+        fields.remove("exist_ok");
+        if let Some(stability) = result_stability {
+            fields.insert("result_stability".into(), serde_json::json!(stability));
+        }
         let submitted = self
             .execute_with_submission(
                 ExecuteQueryRequest {

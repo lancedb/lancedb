@@ -47,7 +47,7 @@ import {
 } from '/snippets/search.mdx';
 
 import { PyVectorSearch, TsVectorSearchBody, TsVectorSearchTail } from '/snippets/search_examples.mdx';
-import { RsExampleBody as RsVectorSearchBody, RsExampleTail as RsVectorSearchTail } from '/snippets/search_vector_search.mdx';
+import { RsExampleBody, RsExampleTail } from '/snippets/search_vector_search.mdx';
 import { PyVectorIndexAuto, PyVectorIndexSearchEffort, PyVectorIndexFixedProbes } from '/snippets/indexing.mdx';
 
 Vector search finds similar items by comparing their embeddings: numerical
@@ -84,7 +84,7 @@ an embedding model. The temporary table is removed when the program finishes.
 {TsVectorSearchBody + "\n" + TsVectorSearchTail}
 </CodeBlock>
 <CodeBlock filename="Rust" language="rust" icon="rust">
-{RsVectorSearchBody + "\n" + RsVectorSearchTail}
+{RsExampleBody + "\n" + RsExampleTail}
 </CodeBlock>
 </CodeGroup>
 
@@ -129,17 +129,25 @@ For indexed search, supported distance metrics vary by index type:
 | `IVF_HNSW_PQ` | `["l2", "cosine", "dot"]` |
 | `IVF_HNSW_SQ` | `["l2", "cosine", "dot"]` |
 
-### Configure Distance Metric
+### Configure Distance Metric {#configure-distance-metric}
 
 Without a vector index, searches use `l2` by default. You can specify `cosine` or
 `dot` instead. For binary vectors, specify `hamming` even without an index. If
 you build an index for Hamming search, use `IVF_FLAT`.
 
-When a vector index exists, the search metric must match the metric used to build
-the index. If you explicitly request a different metric, LanceDB cannot use that
-index and falls back to an exhaustive (brute-force) search. On LanceDB Cloud (legacy hosted service), the
-brute-force KNN safety limit can reject that search on a large table instead of
-executing it. LanceDB Enterprise doesn't have the limit.
+On an Embedded base-table search, Lance selects the first index configured for
+the requested metric. An ordinary search falls back to an exact scan when the
+requested metric cannot use an index. With `fast_search` and index use enabled,
+the search raises an error if a vector index on the column covers current
+fragments but the selected index is missing or has no coverage. When no
+vector index covers current fragments, `fast_search` returns no rows.
+
+Omit the metric to select the first index candidate. If that candidate has
+coverage, this can recover the indexed search with its metric. Disable
+`fast_search` to allow an exact scan with a metric the column supports. The
+brute-force KNN safety limit can reject exact scans on large tables in LanceDB
+Cloud (legacy hosted service) and Enterprise deployments configured to use the
+limit.
 
 If you omit the search metric, current SDKs use the index metric when an index is
 available. Some older SDK versions sent `l2` when the metric was omitted; with a
@@ -597,7 +605,7 @@ too high, add an ANN index and compare its results with the exhaustive baseline.
 
 ### Bypass the Vector Index
 
-Use `bypass_vector_index` to get exact, ground-truth results by performing exhaustive searches across all vectors. Instead of relying on approximate methods, the system directly compares your query against every vector in the table, ensuring 100% recall at the cost of increased query time.
+Use `bypass_vector_index` with `fast_search` disabled to scan eligible vectors exhaustively for ground-truth results. On an Embedded base-table search, bypassing the index while `fast_search` is enabled returns no rows.
 
 <CodeGroup>
 <CodeBlock filename="Python" language="python" icon="python">

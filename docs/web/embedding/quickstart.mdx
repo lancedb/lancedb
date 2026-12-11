@@ -119,9 +119,10 @@ The `table.add()` call automatically:
 - Generates embeddings using your chosen model
 - Stores both the original text and the vector embeddings
 
-If your input already includes the vector column, automatic embedding only runs when that column is
-absent or entirely null for the batch. Partially supplied vectors are treated as manual data, so
-LanceDB preserves them instead of filling only the missing rows.
+When appending rows, if your input already includes the vector column, automatic embedding only runs
+when that column is absent or entirely null for the batch; partially supplied vectors are treated as
+manual data and preserved as-is. In Python, `table.add(..., mode="overwrite")` preserves provided
+vectors while backfilling any null rows with generated embeddings.
 
 ## Step 6: Query with Automatic Embedding {#step-6-query-with-automatic-embedding}
 

@@ -404,6 +404,8 @@ pub struct RestfulLanceDbClient<S: HttpSend = Sender> {
     pub(crate) blob_presign_threshold_bytes: u64,
     pub(crate) sender: S,
     pub(crate) header_provider: Option<Arc<dyn HeaderProvider>>,
+    /// Shorter of the resolved overall and response-read timeouts.
+    pub(crate) request_timeout: Duration,
     /// Connection-level read consistency interval. Drives the
     /// `x-lancedb-min-timestamp` freshness header sent on read requests.
     pub(crate) read_consistency_interval: Option<Duration>,
@@ -744,6 +746,7 @@ impl RestfulLanceDbClient<Sender> {
             blob_presign_threshold_bytes: DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES,
             sender: Sender,
             header_provider: client_config.header_provider,
+            request_timeout: timeout.map_or(read_timeout, |timeout| timeout.min(read_timeout)),
             read_consistency_interval,
             max_bytes_per_request,
             max_request_duration,
@@ -1179,9 +1182,10 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
                         .check_response(&retry_counter.request_id, response)
                         .await
                         .unwrap_err();
-                    // A structured resource error is a domain result, not a
+                    // A structured resource or pagination error is a domain result, not a
                     // transient failure. Retrying it would hide the typed error.
-                    if source.http_error_details().is_some() {
+                    if source.http_error_details().is_some() || source.pagination_error().is_some()
+                    {
                         return Err(source);
                     }
                     retry_counter.increment_request_failures(source)?;
@@ -1266,8 +1270,14 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
         if status.is_success() {
             Ok(response)
         } else {
-            let metadata = RemoteErrorMetadata::from_headers(response.headers());
+            let headers = response.headers().clone();
+            let metadata = RemoteErrorMetadata::from_headers(&headers);
             let response_text = response.text().await.ok();
+            if let Some(pagination_error) =
+                decode_structured_pagination_error(&headers, &metadata, response_text.as_deref())
+            {
+                return Err(Error::pagination(pagination_error));
+            }
             let source = match response_text {
                 Some(response_text) => HttpErrorSource::new(
                     format!("{}: {}", status, response_text),
@@ -1282,6 +1292,51 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
                 status_code: Some(status),
             })
         }
+    }
+}
+
+fn decode_structured_pagination_error(
+    headers: &reqwest::header::HeaderMap,
+    metadata: &RemoteErrorMetadata,
+    response_text: Option<&str>,
+) -> Option<crate::query::PaginationError> {
+    use crate::query::PaginationError;
+
+    let code = metadata.error_code.as_deref()?;
+    let trimmed_body = response_text.map(str::trim).filter(|text| !text.is_empty());
+    let parsed_json =
+        trimmed_body.and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
+    let message = parsed_json
+        .as_ref()
+        .and_then(|value| {
+            value
+                .get("message")
+                .or_else(|| value.get("error"))
+                .and_then(|field| field.as_str())
+        })
+        .or(trimmed_body)
+        .unwrap_or(code)
+        .to_string();
+
+    match code {
+        "pagination_invalid_token" => Some(PaginationError::InvalidPageToken { message }),
+        "pagination_query_mismatch" => Some(PaginationError::QueryMismatch { message }),
+        "pagination_unsupported" => Some(PaginationError::Unsupported { reason: message }),
+        "pagination_snapshot_mismatch" => Some(PaginationError::SnapshotMismatch { message }),
+        "pagination_snapshot_expired" => {
+            let version = headers
+                .get("x-lancedb-pagination-snapshot-version")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+                .or_else(|| {
+                    parsed_json
+                        .as_ref()
+                        .and_then(|value| value.get("version").and_then(|v| v.as_u64()))
+                })
+                .unwrap_or(0);
+            Some(PaginationError::SnapshotExpired { version, message })
+        }
+        _ => None,
     }
 }
 
@@ -1414,6 +1469,7 @@ pub mod test_utils {
                 f: Arc::new(wrapper),
             },
             header_provider: None,
+            request_timeout: Duration::from_secs(300),
             read_consistency_interval,
             max_bytes_per_request: None,
             max_request_duration: None,
@@ -1452,6 +1508,7 @@ pub mod test_utils {
                 f: Arc::new(wrapper),
             },
             header_provider: config.header_provider,
+            request_timeout: Duration::from_secs(300),
             read_consistency_interval: None,
             max_bytes_per_request: config
                 .max_bytes_per_request
@@ -2520,6 +2577,7 @@ mod tests {
             blob_presign_threshold_bytes: DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES,
             sender: Sender,
             header_provider: Some(Arc::new(provider) as Arc<dyn HeaderProvider>),
+            request_timeout: Duration::from_secs(300),
             read_consistency_interval: None,
             max_bytes_per_request: None,
             max_request_duration: None,
@@ -2564,6 +2622,7 @@ mod tests {
             blob_presign_threshold_bytes: DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES,
             sender: Sender,
             header_provider: Some(Arc::new(provider) as Arc<dyn HeaderProvider>),
+            request_timeout: Duration::from_secs(300),
             read_consistency_interval: None,
             max_bytes_per_request: None,
             max_request_duration: None,
@@ -2634,6 +2693,7 @@ mod tests {
             blob_presign_threshold_bytes: DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES,
             sender: Sender,
             header_provider: Some(Arc::new(provider) as Arc<dyn HeaderProvider>),
+            request_timeout: Duration::from_secs(300),
             read_consistency_interval: None,
             max_bytes_per_request: None,
             max_request_duration: None,

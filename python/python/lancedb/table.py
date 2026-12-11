@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import deprecation
 import warnings
 from abc import ABC, abstractmethod
@@ -26,6 +27,7 @@ from typing import (
     List,
     Literal,
     Optional,
+    Protocol,
     Sequence,
     Tuple,
     TypedDict,
@@ -75,7 +77,11 @@ import pyarrow.fs as pa_fs
 import numpy as np
 
 from .common import DATA, VEC, VECTOR_COLUMN_NAME
-from .embeddings import EmbeddingFunctionConfig, EmbeddingFunctionRegistry
+from .embeddings import (
+    EmbeddingFunction,
+    EmbeddingFunctionConfig,
+    EmbeddingFunctionRegistry,
+)
 from .embeddings.registry import _embedding_column_pairs, _embedding_for_column
 from .index import (
     BTree,
@@ -108,6 +114,7 @@ from .functions import (
 from .merge import LanceMergeInsertBuilder
 from .pydantic import LanceModel, _model_value_to_arrow_compatible, model_to_dict
 from .query import (
+    _VECTOR_QUERY_TYPES,
     FullTextOperator,
     AnalyzePlanDistributedMetrics,
     AsyncFTSQuery,
@@ -135,6 +142,9 @@ from .util import (
 )
 from .index import lang_mapping
 from .schema import (
+    BasePath,
+    _field_extension_name,
+    _is_json_field,
     _restore_blob_extensions,
     blob_v2_column_paths,
     is_blob_v2_field,
@@ -189,6 +199,11 @@ def _requires_local_namespace_execution(
         # A hybrid vector subquery carries this sentinel when its FTS sibling
         # requires local execution, ensuring both legs use the same snapshot.
         or query._force_local_namespace
+        # Namespace QueryTable requests have no local scanner memory bound fields.
+        or query.io_buffer_size is not None
+        or query.batch_readahead is not None
+        or query.fragment_readahead is not None
+        or query.batch_size_bytes is not None
     )
 
 
@@ -219,7 +234,31 @@ def _validate_index_accelerator(accelerator: Any) -> None:
         raise RuntimeError(_CUDA_UNAVAILABLE_MESSAGE) from err
 
 
-def _create_accelerated_index(dataset, *, exist_ok=False, name=None, **options):
+def _create_accelerated_index(
+    dataset, *, exist_ok=False, name=None, progress=None, **options
+):
+    if progress is not None:
+        if not callable(progress):
+            raise TypeError("progress must be a callable")
+
+        def report(event):
+            try:
+                progress(
+                    {
+                        "event": event.event,
+                        "stage": event.stage,
+                        "completed": event.completed,
+                        "total": event.total,
+                        "unit": event.unit or None,
+                    }
+                )
+            except Exception:
+                logging.getLogger(__name__).warning(
+                    "Index progress callback failed", exc_info=True
+                )
+
+        options["progress_callback"] = report
+
     if exist_ok:
         parts = _parse_field_path(options["column"])
         default_name = ".".join(parts)
@@ -271,8 +310,13 @@ def _optimize_cleanup_since_ms(
     # names the user's call site rather than the background event loop.
     cleanup_since_ms: Optional[int] = None
     if cleanup_older_than is not None:
-        cleanup_since_ms = round(cleanup_older_than.total_seconds() * 1000)
-        if cleanup_since_ms <= 0:
+        if cleanup_older_than < timedelta(0):
+            raise ValueError("cleanup_older_than must be non-negative")
+        total_us = cleanup_older_than // timedelta(microseconds=1)
+        # Round sub-millisecond positive values up so a positive retention
+        # window never collapses to 0 and prunes every older version.
+        cleanup_since_ms = (total_us + 999) // 1000
+        if cleanup_since_ms == 0:
             warnings.warn(
                 "optimize(cleanup_older_than=0) removes every version except "
                 "the latest. Any concurrent reader or writer still using an "
@@ -359,7 +403,7 @@ if TYPE_CHECKING:
     )
     from .index import IndexConfig
     import pandas
-    import PIL
+    import PIL.Image
     from .types import (
         QueryType,
         OnBadVectorsType,
@@ -368,6 +412,28 @@ if TYPE_CHECKING:
         ScalarIndexType,
         BaseTokenizerType,
     )
+
+
+# Keep optional image and Arrow type information from widening search overloads
+# when Pillow or PyArrow stubs are absent from the caller's environment.
+class _ImageSearchInput(Protocol):
+    @property
+    def size(self) -> Tuple[int, int]: ...
+
+    def getbands(self) -> Tuple[str, ...]: ...
+
+
+class _ArrowSearchInput(Protocol):
+    @property
+    def type(self) -> pa.DataType: ...
+
+    def to_pylist(self) -> List[Any]: ...
+
+
+_VectorSearchInput = Union[
+    list, np.ndarray, Tuple, PathLike[str], _ImageSearchInput, _ArrowSearchInput
+]
+
 
 # Type alias for index configuration objects
 IndexConfigType = Union[
@@ -792,6 +858,7 @@ def _into_pyarrow_reader(
                 table if table is not None else pa.Table.from_pylist(data)
             ).to_reader()
     elif _check_for_pandas(data) and isinstance(data, pd.DataFrame):
+        data = _serialize_json_values(data, schema)
         table = _rows_to_arrow(data, schema)
         if table is None:
             table = pa.Table.from_pandas(data, preserve_index=False)
@@ -844,13 +911,16 @@ def _iterator_to_reader(
         if schema is None:
             raise ValueError("Cannot create table from empty iterable without a schema")
         return pa.RecordBatchReader.from_batches(schema, [])
-    first = _into_pyarrow_reader(first_batch)
+    # Each batch gets the target schema, so JSON, map and blob values in a batch
+    # of rows are converted the same way as in a single list of rows.
+    target_schema = schema
+    first = _into_pyarrow_reader(first_batch, target_schema)
     schema = first.schema
 
     def gen():
         yield from first
         for batch in data:
-            table: pa.Table = _into_pyarrow_reader(batch).read_all()
+            table: pa.Table = _into_pyarrow_reader(batch, target_schema).read_all()
             if table.schema != schema:
                 try:
                     table = table.cast(schema)
@@ -865,17 +935,33 @@ def _iterator_to_reader(
     return pa.RecordBatchReader.from_batches(schema, gen())
 
 
+def _typed_batches(batches: Iterator, schema: pa.Schema) -> Iterator:
+    """Convert each batch of an iterator like a single list of rows or DataFrame.
+
+    JSON values are serialized and map and blob columns take the table's types,
+    which Arrow cannot infer from Python values.
+    """
+    for batch in batches:
+        batch = _serialize_json_values(batch, schema)
+        table = _rows_to_arrow(batch, schema)
+        yield batch if table is None else table
+
+
 async def _prepare_add_data(
     data: DATA,
     schema: pa.Schema,
     mode: AddMode,
     on_bad_vectors: Optional[OnBadVectorsType],
     fill_value: Optional[float],
+    *,
+    inherit_embeddings_on_overwrite: bool = True,
 ) -> Scannable:
     data = _serialize_json_values(data, schema)
     typed_table = _rows_to_arrow(data, schema)
     if typed_table is not None:
         data = typed_table
+    elif isinstance(data, Iterator) and not isinstance(data, pa.RecordBatchReader):
+        data = _typed_batches(data, schema)
     if on_bad_vectors is None:
         on_bad_vectors = "error"
     if fill_value is None:
@@ -892,7 +978,9 @@ async def _prepare_add_data(
             None,
             on_bad_vectors=on_bad_vectors,
             fill_value=fill_value,
-            overwrite_schema=schema,
+            overwrite_schema=(
+                schema if inherit_embeddings_on_overwrite else schema.remove_metadata()
+            ),
         )
         if blob_v2_column_paths(schema):
             # Plain bytes cannot be inferred as blob v2. Keep matching blob
@@ -916,6 +1004,60 @@ async def _prepare_add_data(
     # that iterator schedules work on LOOP, so peeking on LOOP's own thread
     # would deadlock waiting for itself.
     return await asyncio.to_thread(to_scannable, data)
+
+
+def _overwrite_embedding_schema(
+    incoming: pa.Schema, previous: pa.Schema
+) -> Optional[pa.Schema]:
+    key = b"embedding_functions"
+    raw = (previous.metadata or {}).get(key)
+    if raw is None or key in (incoming.metadata or {}):
+        return None
+
+    configs = json.loads(raw)
+    incoming_fields = {field.name: field for field in incoming}
+    previous_fields = {field.name: field for field in previous}
+    retained = []
+    fields: dict[str, pa.Field] = {}
+    for config in configs:
+        name = config["vector_column"]
+        field = previous_fields.get(name)
+        if config["source_column"] not in incoming_fields or field is None:
+            continue
+        if not _is_list_like(field.type):
+            continue
+        replacement = incoming_fields.get(name)
+        if replacement is not None and not _compatible_overwrite_vector_type(
+            replacement.type, field.type
+        ):
+            continue
+        retained.append(config)
+        fields[name] = field
+
+    if not retained:
+        return None
+    # Keep the serialized model arguments, including any $var references.
+    if len(retained) != len(configs):
+        raw = json.dumps(retained).encode("utf-8")
+    return pa.schema(fields.values(), metadata={key: raw})
+
+
+def _compatible_overwrite_vector_type(incoming: pa.DataType, old: pa.DataType) -> bool:
+    if pa.types.is_null(incoming):
+        return True
+    if _is_list_like(old):
+        if not _is_list_like(incoming):
+            return False
+        if (
+            pa.types.is_fixed_size_list(incoming)
+            and pa.types.is_fixed_size_list(old)
+            and incoming.list_size != old.list_size
+        ):
+            return False
+        return _compatible_overwrite_vector_type(incoming.value_type, old.value_type)
+    return (pa.types.is_floating(incoming) or pa.types.is_integer(incoming)) and (
+        pa.types.is_floating(old) or pa.types.is_integer(old)
+    )
 
 
 def _sanitize_data(
@@ -949,9 +1091,9 @@ def _sanitize_data(
         The target schema will be filtered to only include columns that are present
         in the input table before casting.
     overwrite_schema : Optional[pa.Schema], default None
-        For an overwrite, use existing fixed-size vector fields as a fallback
-        for parent nullability. Infer the replacement types and dimensions from
-        the incoming data.
+        For an overwrite, inherit applicable embedding metadata and use its
+        vector fields for generated columns. Use existing fixed-size vector
+        fields as a fallback for parent nullability during inference.
     metadata : Optional[dict], default None
         The embedding metadata to add to the schema.
     on_bad_vectors : Literal["error", "drop", "fill", "null"], default "error"
@@ -967,7 +1109,20 @@ def _sanitize_data(
     # 2. If `allow_subschemas` is True, there might be columns missing.
     reader = _into_pyarrow_reader(data, target_schema)
 
-    reader = _append_vector_columns(reader, target_schema, metadata=metadata)
+    inherited_embeddings = None
+    if overwrite_schema is not None and target_schema is None and metadata is None:
+        inherited_embeddings = _overwrite_embedding_schema(
+            reader.schema, overwrite_schema
+        )
+        if inherited_embeddings is not None:
+            metadata = inherited_embeddings.metadata
+
+    reader = _append_vector_columns(
+        reader,
+        inherited_embeddings if inherited_embeddings is not None else target_schema,
+        metadata=metadata,
+        fill_partial_vectors=overwrite_schema is not None,
+    )
 
     # This happens before the cast so we can fix vector columns with
     # incorrect lengths before they are cast to FSL.
@@ -981,7 +1136,19 @@ def _sanitize_data(
     )
 
     if target_schema is None:
-        target_schema, reader = _infer_target_schema(reader)
+        vector_columns = (
+            inherited_embeddings.names if inherited_embeddings is not None else ()
+        )
+        inferred_schema, reader = _infer_target_schema(reader, vector_columns)
+        if inherited_embeddings is not None and not inferred_schema.equals(
+            reader.schema
+        ):
+            # Inference can give a list a different width from the prior vector.
+            retained = _overwrite_embedding_schema(
+                inferred_schema, inherited_embeddings
+            )
+            metadata = retained.metadata if retained is not None else None
+        target_schema = inferred_schema
 
     if metadata:
         target_schema = target_schema.with_metadata(
@@ -1306,24 +1473,6 @@ def _is_binary_like(data_type: pa.DataType) -> bool:
     )
 
 
-def _field_extension_name(field: pa.Field) -> Optional[str]:
-    extension_name = getattr(field.type, "extension_name", None)
-    if extension_name is not None:
-        return extension_name
-
-    metadata = field.metadata or {}
-    extension_name = metadata.get(b"ARROW:extension:name") or metadata.get(
-        "ARROW:extension:name"
-    )
-    if isinstance(extension_name, bytes):
-        return extension_name.decode()
-    return extension_name
-
-
-def _is_json_field(field: pa.Field) -> bool:
-    return _field_extension_name(field) in ("arrow.json", "lance.json")
-
-
 @dataclass(frozen=True)
 class _JsonSerializationPlan:
     arrow_field: pa.Field
@@ -1397,12 +1546,18 @@ def _serialize_json_value(value: Any, plan: _JsonSerializationPlan) -> Any:
 
 
 def _serialize_json_values(data: Any, target_schema: Optional[pa.Schema]) -> Any:
-    if target_schema is None or not isinstance(data, list):
+    if target_schema is None:
+        return data
+    is_frame = _check_for_pandas(data) and isinstance(data, pd.DataFrame)
+    if not (isinstance(data, list) or is_frame):
         return data
 
     plans = _json_serialization_plans(target_schema)
     if not plans:
         return data
+
+    if is_frame:
+        return _serialize_json_frame(data, plans)
 
     serialized_rows = []
     for row in data:
@@ -1420,6 +1575,28 @@ def _serialize_json_values(data: Any, target_schema: Optional[pa.Schema]) -> Any
                 serialized_row[field_name] = value
         serialized_rows.append(serialized_row if serialized_row is not None else row)
     return serialized_rows
+
+
+def _serialize_json_frame(
+    frame: "pd.DataFrame", plans: Dict[str, _JsonSerializationPlan]
+) -> "pd.DataFrame":
+    """Serialize dict and list values in the JSON columns of a DataFrame.
+
+    Arrow would otherwise infer a struct or list type for a column of Python
+    objects, which cannot be written to a JSON column.
+    """
+    serialized = None
+    for field_name, plan in plans.items():
+        if field_name not in frame.columns or frame[field_name].dtype != object:
+            continue
+        column = frame[field_name]
+        values = [_serialize_json_value(value, plan) for value in column]
+        if all(new is old for new, old in zip(values, column)):
+            continue
+        if serialized is None:
+            serialized = frame.copy(deep=False)
+        serialized[field_name] = pd.Series(values, index=frame.index, dtype=object)
+    return serialized if serialized is not None else frame
 
 
 def _align_field_types(
@@ -1604,22 +1781,16 @@ def _infer_subschema(
         if reference is None:
             raise ValueError("Unexpected field in schema: {}".format(field))
 
-        if pa.types.is_struct(reference.type):
+        if pa.types.is_struct(field.type) and pa.types.is_struct(reference.type):
             new_type = pa.struct(
                 _infer_subschema(
-                    field.type.fields,
-                    reference.type.fields,
+                    list(field.type),
+                    list(reference.type),
                 )
             )
-            new_field = pa.field(
-                field.name,
-                new_type,
-                reference.nullable,
-            )
-        else:
-            new_field = reference
+            reference = reference.with_type(new_type)
 
-        fields.append(new_field)
+        fields.append(reference)
 
     return fields
 
@@ -1708,71 +1879,146 @@ def _append_vector_columns(
     schema: Optional[pa.Schema] = None,
     *,
     metadata: Optional[dict] = None,
+    fill_partial_vectors: bool = False,
 ) -> pa.RecordBatchReader:
     """
     Use the embedding function to automatically embed the source columns and add the
     vector columns to the table.
     """
     if schema is None:
-        metadata = _merge_metadata(metadata)
+        metadata = _merge_metadata(reader.schema.metadata, metadata)
     else:
         metadata = _merge_metadata(schema.metadata, metadata)
-    functions = EmbeddingFunctionRegistry.get_instance().parse_functions(metadata)
-
-    if not functions:
+    configs = {
+        config["vector_column"]: config
+        for config in json.loads(metadata.get(b"embedding_functions", b"[]"))
+    }
+    active_functions = {
+        vector_column: config
+        for vector_column, config in configs.items()
+        if config["source_column"] in reader.schema.names
+    }
+    if not active_functions:
         return reader
 
+    # Fully precomputed vectors do not need the model or its credentials.
+    functions: dict[str, EmbeddingFunction] = {}
+
+    def embedding_function(vector_column: str) -> EmbeddingFunction:
+        if vector_column not in functions:
+            config = active_functions[vector_column]
+            registry = EmbeddingFunctionRegistry.get_instance()
+            functions[vector_column] = registry._restore(
+                config["name"], config["model"]
+            )
+        return functions[vector_column]
+
     fields = list(reader.schema)
-    for vector_column, conf in functions.items():
-        if vector_column not in reader.schema.names:
-            if schema is not None:
-                field = schema.field(vector_column)
+    for vector_column in active_functions:
+        col_idx = reader.schema.get_field_index(vector_column)
+        input_type = pa.null() if col_idx == -1 else fields[col_idx].type
+        target_field = (
+            schema.field(vector_column)
+            if schema is not None and vector_column in schema.names
+            else None
+        )
+        if pa.types.is_null(input_type):
+            if target_field is None:
+                dim = embedding_function(vector_column).ndims()
+                target_field = pa.field(vector_column, pa.list_(pa.float32(), dim))
+            if col_idx == -1:
+                fields.append(target_field)
             else:
-                dtype = pa.list_(pa.float32(), conf.function.ndims())
-                field = pa.field(vector_column, type=dtype, nullable=True)
-            fields.append(field)
+                fields[col_idx] = target_field
+        elif fill_partial_vectors and target_field is not None:
+            promoted = _promote_integer_vector_type(input_type, target_field.type)
+            if promoted is not None:
+                fields[col_idx] = fields[col_idx].with_type(promoted)
     output_schema = pa.schema(fields, metadata=reader.schema.metadata)
 
     def gen():
         for batch in reader:
-            for vector_column, conf in functions.items():
-                func = conf.function
+            for vector_column, config in active_functions.items():
                 no_vector_column = vector_column not in batch.column_names
-                if no_vector_column or pc.all(pc.is_null(batch[vector_column])).as_py():
-                    col_data = func.compute_source_embeddings_with_retry(
-                        batch[conf.source_column]
-                    )
-                    field = output_schema.field(vector_column)
+                field = output_schema.field(vector_column)
+                vector_type = field.type
+                vectors = None if no_vector_column else batch[vector_column]
+                if vectors is not None:
+                    if pa.types.is_null(vectors.type):
+                        vectors = None
+                    elif vectors.type != vector_type:
+                        vectors = vectors.cast(vector_type)
+                        batch = batch.set_column(
+                            batch.schema.get_field_index(vector_column), field, vectors
+                        )
+                if batch.num_rows == 0:
+                    if vectors is None:
+                        array = pa.array([], type=vector_type)
+                        if no_vector_column:
+                            batch = batch.append_column(field, array)
+                        else:
+                            batch = batch.set_column(
+                                batch.column_names.index(vector_column), field, array
+                            )
+                    continue
+                if (
+                    vectors is None
+                    or vectors.null_count == batch.num_rows
+                    or (fill_partial_vectors and vectors.null_count)
+                ):
+                    func = embedding_function(vector_column)
+                    source = batch[config["source_column"]]
+                    missing_rows = None
+                    if vectors is not None and vectors.null_count < batch.num_rows:
+                        missing_rows = pc.is_null(vectors)
+                        source = source.filter(missing_rows)
+                    col_data = func.compute_source_embeddings_with_retry(source)
                     sanitize_type = (
                         schema.field(vector_column).type
                         if schema is not None and vector_column in schema.names
-                        else field.type
+                        else vector_type
                     )
-                    # A fixed-size input array must be built at its own width.
-                    # Sanitization can then apply the target column's width.
-                    if pa.types.is_fixed_size_list(field.type):
-                        expected_ndims = field.type.list_size
-                    elif pa.types.is_fixed_size_list(sanitize_type):
-                        expected_ndims = sanitize_type.list_size
+                    if (
+                        pa.types.is_list(sanitize_type)
+                        or pa.types.is_large_list(sanitize_type)
+                    ) and pa.types.is_fixed_size_list(sanitize_type.value_type):
+                        dim = sanitize_type.value_type.list_size
+                        col_data = [_sanitize_multivector(v, dim) for v in col_data]
                     else:
-                        expected_ndims = func.ndims()
-                    # Only floating-point vectors go through bad-vector
-                    # sanitization. Use a marker that lets it distinguish
-                    # generation failures from valid null parents. For types
-                    # it skips, such as binary vectors, keep a null parent so
-                    # the failure is never stored as a searchable vector.
-                    invalid_vector = (
-                        [None] * expected_ndims
-                        if _is_floating_list_type(sanitize_type)
-                        else None
-                    )
-                    col_data = [
-                        v
-                        if v is not None and len(v) == expected_ndims
-                        else invalid_vector
-                        for v in col_data
-                    ]
-                    array = pa.array(col_data, type=field.type)
+                        # A fixed-size input array must be built at its own width.
+                        # Sanitization can then apply the target column's width.
+                        if pa.types.is_fixed_size_list(vector_type):
+                            expected_ndims = vector_type.list_size
+                        elif pa.types.is_fixed_size_list(sanitize_type):
+                            expected_ndims = sanitize_type.list_size
+                        else:
+                            expected_ndims = func.ndims()
+                        # Only floating-point vectors go through bad-vector
+                        # sanitization. Use a marker that lets it distinguish
+                        # generation failures from valid null parents. For types
+                        # it skips, such as binary vectors, keep a null parent so
+                        # the failure is never stored as a searchable vector.
+                        invalid_vector = (
+                            [None] * expected_ndims
+                            if _is_floating_list_type(sanitize_type)
+                            else None
+                        )
+                        col_data = [
+                            v
+                            if v is not None and len(v) == expected_ndims
+                            else invalid_vector
+                            for v in col_data
+                        ]
+                    if _is_half_float_vector_type(vector_type):
+                        col_data = [_to_half_float(v) for v in col_data]
+                    array = pa.array(col_data, type=vector_type)
+                    if vectors is not None and missing_rows is not None:
+                        # Select generated vectors only for null vector rows.
+                        indices = np.arange(batch.num_rows)
+                        indices[missing_rows.to_numpy(zero_copy_only=False)] = (
+                            np.arange(batch.num_rows, batch.num_rows + len(array))
+                        )
+                        array = pc.take(pa.concat_arrays([vectors, array]), indices)
                     if no_vector_column:
                         batch = batch.append_column(field, array)
                     else:
@@ -1782,6 +2028,50 @@ def _append_vector_columns(
             yield batch
 
     return pa.RecordBatchReader.from_batches(output_schema, gen())
+
+
+def _is_half_float_vector_type(data_type: pa.DataType) -> bool:
+    while _is_list_like(data_type):
+        data_type = data_type.value_type
+    return pa.types.is_float16(data_type)
+
+
+def _to_half_float(vector: Any) -> Any:
+    """Convert a generated vector, or the tokens of a multivector, to ``np.float16``.
+
+    Arrow does not build half-float arrays from ``np.float32``, which many embedding
+    functions return, and older releases do not accept Python floats either.
+    """
+    if vector is None or len(vector) == 0:
+        return vector
+    if isinstance(vector[0], (list, tuple, np.ndarray)):
+        return [_to_half_float(token) for token in vector]
+    return np.asarray(vector, dtype=np.float16)
+
+
+def _sanitize_multivector(vector, dim: int):
+    """Check token widths and use an Arrow-compatible representation for NumPy rows."""
+    if isinstance(vector, np.ndarray):
+        if vector.ndim != 2 or vector.shape[1] != dim:
+            return None
+        # Arrow accepts the 1D token arrays but rejects a 2D array as a list item.
+        return list(np.asarray(vector))
+
+    if not isinstance(vector, Sequence) or isinstance(vector, (str, bytes, bytearray)):
+        return None
+
+    for token in vector:
+        if isinstance(token, np.ndarray):
+            valid = token.shape == (dim,)
+        else:
+            valid = (
+                isinstance(token, Sequence)
+                and not isinstance(token, str)
+                and len(token) == dim
+            )
+        if not valid:
+            return None
+    return vector
 
 
 def _table_path(base: str, table_name: str) -> str:
@@ -2002,6 +2292,21 @@ class Table(ABC):
         Get a mapping from vector column name to it's configured embedding function.
         """
 
+    _embedding_functions_cache: (
+        tuple[bytes | None, Dict[str, EmbeddingFunctionConfig]] | None
+    ) = None
+
+    def _get_embedding_functions(self) -> Dict[str, EmbeddingFunctionConfig]:
+        metadata = self.schema.metadata
+        raw = (metadata or {}).get(b"embedding_functions")
+        cached = self._embedding_functions_cache
+        if cached is None or cached[0] != raw:
+            functions = EmbeddingFunctionRegistry.get_instance().parse_functions(
+                metadata
+            )
+            cached = self._embedding_functions_cache = (raw, functions)
+        return cached[1]
+
     @abstractmethod
     def count_rows(self, filter: Optional[str] = None) -> int:
         """
@@ -2016,6 +2321,13 @@ class Table(ABC):
 
     def to_pandas(self, blob_mode: BlobMode = "lazy", **kwargs) -> "pandas.DataFrame":
         """Return the table as a pandas DataFrame.
+
+        This method raises ``NotImplementedError`` on LanceDB Enterprise tables.
+        Use ``table.search().limit(100).to_pandas()`` to read at most 100 rows,
+        or ``table.head(5).to_pandas()`` for a preview.
+        Query ``to_pandas()`` collects the entire result in memory.
+        For larger results, iterate over ``table.search().to_batches()``
+        and convert each batch with ``batch.to_pandas()``.
 
         Parameters
         ----------
@@ -2034,6 +2346,12 @@ class Table(ABC):
     @abstractmethod
     def to_arrow(self, *, blob_mode: BlobMode = "lazy") -> pa.Table:
         """Return the table as a pyarrow Table.
+
+        This method raises ``NotImplementedError`` on LanceDB Enterprise tables.
+        Use ``table.search().limit(100).to_arrow()`` to read at most 100 rows,
+        or ``table.head(5)`` for a preview.
+        Query ``to_arrow()`` collects the entire result in memory.
+        For larger results, iterate over ``table.search().to_batches()``.
 
         Parameters
         ----------
@@ -2301,6 +2619,7 @@ class Table(ABC):
         name: Optional[str] = ...,
         exist_ok: bool = ...,
         train: bool = ...,
+        progress: Optional[Callable[[dict[str, Any]], None]] = ...,
     ) -> None: ...
 
     # Legacy API overload (deprecated)
@@ -2328,6 +2647,7 @@ class Table(ABC):
         exist_ok: bool = ...,
         train: bool = ...,
         target_partition_size: Optional[int] = ...,
+        progress: Optional[Callable[[dict[str, Any]], None]] = ...,
     ) -> None: ...
 
     def create_index(
@@ -2360,6 +2680,7 @@ class Table(ABC):
         exist_ok: bool = False,
         train: bool = True,
         target_partition_size: Optional[int] = None,
+        progress: Optional[Callable[[dict[str, Any]], None]] = None,
     ):
         """Create an index on a column.
 
@@ -2392,6 +2713,14 @@ class Table(ABC):
             Custom name for the index.
         train : bool, default True
             Whether to train the index with existing data.
+        progress : callable, optional
+            A synchronous callback for LanceDB Embedded index builds. Each event
+            is a dict with ``event`` ("start", "progress", or "complete"), ``stage``,
+            ``completed``, ``total``, and ``unit``. Unavailable counts and units
+            are ``None``. Updates and completion keep the stage's known total
+            and unit. Completion includes its most recently reported count.
+            The callback runs on the indexing worker. Exceptions from the
+            callback are logged, and the build continues.
 
         Notes
         -----
@@ -2423,6 +2752,9 @@ class Table(ABC):
         ... )
         >>> table.create_index("category", config=BTree())  # doctest: +SKIP
         >>> table.create_index("content", config=FTS())  # doctest: +SKIP
+        >>> table.create_index(  # doctest: +SKIP
+        ...     "vector", config=IvfFlat(), progress=print
+        ... )
 
         Legacy API (deprecated):
 
@@ -2999,12 +3331,159 @@ class Table(ABC):
 
         return LanceMergeInsertBuilder(self, on)
 
-    @abstractmethod
+    @overload
     def search(
         self,
-        query: Optional[
-            Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple, FullTextQuery]
-        ] = None,
+        query: None = None,
+        vector_column_name: Optional[str] = None,
+        query_type: Literal["auto", "vector", "fts"] = "auto",
+        ordering_field_name: Optional[str] = None,
+        fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
+        *,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
+    ) -> LanceEmptyQueryBuilder: ...
+
+    @overload
+    def search(
+        self,
+        query: FullTextQuery,
+        vector_column_name: Optional[str] = None,
+        query_type: QueryType = "auto",
+        ordering_field_name: Optional[str] = None,
+        fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
+        *,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
+    ) -> LanceFtsQueryBuilder: ...
+
+    @overload
+    def search(
+        self,
+        query: _VectorSearchInput,
+        vector_column_name: Optional[str] = None,
+        query_type: Literal["auto", "vector"] = "auto",
+        ordering_field_name: Optional[str] = None,
+        fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
+        *,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
+    ) -> LanceVectorQueryBuilder: ...
+
+    @overload
+    def search(
+        self,
+        query: str,
+        vector_column_name: Optional[str] = None,
+        query_type: Literal["auto"] = "auto",
+        ordering_field_name: Optional[str] = None,
+        fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
+        *,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
+    ) -> Union[LanceFtsQueryBuilder, LanceVectorQueryBuilder]: ...
+
+    # A required query_type distinguishes explicit modes from the default auto
+    # mode. Provide both forms to keep vector_column_name optional by keyword.
+    @overload
+    def search(
+        self,
+        query: str,
+        vector_column_name: Optional[str],
+        query_type: Literal["vector"],
+        /,
+        ordering_field_name: Optional[str] = None,
+        fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
+        *,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
+    ) -> LanceVectorQueryBuilder: ...
+
+    @overload
+    def search(
+        self,
+        query: str,
+        vector_column_name: Optional[str] = None,
+        *,
+        query_type: Literal["vector"],
+        ordering_field_name: Optional[str] = None,
+        fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
+    ) -> LanceVectorQueryBuilder: ...
+
+    @overload
+    def search(
+        self,
+        query: str,
+        vector_column_name: Optional[str],
+        query_type: Literal["fts"],
+        /,
+        ordering_field_name: Optional[str] = None,
+        fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
+        *,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
+    ) -> LanceFtsQueryBuilder: ...
+
+    @overload
+    def search(
+        self,
+        query: str,
+        vector_column_name: Optional[str] = None,
+        *,
+        query_type: Literal["fts"],
+        ordering_field_name: Optional[str] = None,
+        fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
+    ) -> LanceFtsQueryBuilder: ...
+
+    @overload
+    def search(
+        self,
+        query: Optional[Union[_VectorSearchInput, str]],
+        vector_column_name: Optional[str],
+        query_type: Literal["hybrid"],
+        /,
+        ordering_field_name: Optional[str] = None,
+        fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
+        *,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
+    ) -> LanceHybridQueryBuilder: ...
+
+    @overload
+    def search(
+        self,
+        query: Optional[Union[_VectorSearchInput, str]] = None,
+        vector_column_name: Optional[str] = None,
+        *,
+        query_type: Literal["hybrid"],
+        ordering_field_name: Optional[str] = None,
+        fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
+    ) -> LanceHybridQueryBuilder: ...
+
+    # A dynamic mode is valid for vector inputs. The builder validates whether
+    # the chosen mode can use that input.
+    @overload
+    def search(
+        self,
+        query: _VectorSearchInput,
+        vector_column_name: Optional[str] = None,
+        query_type: QueryType = "auto",
+        ordering_field_name: Optional[str] = None,
+        fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
+        *,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
+    ) -> Union[LanceHybridQueryBuilder, LanceVectorQueryBuilder]: ...
+
+    def search(
+        self,
+        query: Optional[Union[_VectorSearchInput, str, FullTextQuery]] = None,
         vector_column_name: Optional[str] = None,
         query_type: QueryType = "auto",
         ordering_field_name: Optional[str] = None,
@@ -3072,8 +3551,8 @@ class Table(ABC):
 
             - If "auto" then the query type is inferred from the query;
 
-                - If `query` is a list/np.ndarray then the query type is
-                "vector";
+                - If `query` is a list, tuple, NumPy array, or Arrow array, the
+                query type is "vector";
 
                 - If `query` is a PIL.Image.Image then either do vector search,
                 or raise an error if no corresponding embedding function is found.
@@ -3082,6 +3561,21 @@ class Table(ABC):
               vector column has an embedding function. Otherwise, it uses the
               embedding function for the inferred or specified vector column,
               when available.
+
+        fts_columns: str or list of str, optional
+            Full-text columns to search. The default uses all indexed columns.
+            When ``query`` is a structured :class:`~lancedb.query.FullTextQuery`,
+            ``fts_columns`` binds unbound leaf queries and raises ``ValueError``
+            if it conflicts with explicit column(s) already set on the query
+            (omit ``fts_columns`` or omit the explicit column on the query
+            object to resolve).
+
+        fast_search: bool, optional
+            Skip a flat search of unindexed data. This may improve
+            search performance but search results will not include unindexed data.
+
+            Pass ``False`` to include unindexed data. The default, ``None``,
+            uses the server's fast search setting on Enterprise.
 
         operator: "AND" or "OR", optional
             Combine terms in a string full-text query; the default is OR.
@@ -3100,7 +3594,33 @@ class Table(ABC):
             - and also the "_distance" column which is the distance between the query
             vector and the returned vector.
         """
-        raise NotImplementedError("search is not supported for this table type")
+        if isinstance(query, FullTextQuery):
+            query_type = "fts"
+        if (
+            vector_column_name is None
+            and query_type != "fts"
+            and not (query is None and query_type != "hybrid")
+        ):
+            schema = self.schema
+        else:
+            schema = None
+        vector_column_name = infer_vector_column_name(
+            schema=schema,
+            query_type=query_type,
+            query=query,
+            vector_column_name=vector_column_name,
+        )
+
+        return LanceQueryBuilder.create(
+            self,
+            query,
+            query_type,
+            vector_column_name=vector_column_name,
+            ordering_field_name=ordering_field_name,
+            fts_columns=fts_columns or [],
+            fast_search=fast_search,
+            operator=operator,
+        )
 
     @abstractmethod
     def take_offsets(
@@ -3239,6 +3759,36 @@ class Table(ABC):
         Struct-nested blobs use dotted paths. Blobs inside lists are omitted
         because a row id does not identify an individual list element.
         """
+
+    def add_bases(self, bases: Any) -> None:
+        """Register storage bases on the latest version of an Embedded table.
+
+        Accepts one base or a sequence of bases. A URI string registers a
+        non-root base with no name. ``BasePath`` objects, equivalent dictionaries,
+        and ``lance.DatasetBasePath`` objects can specify a name or dataset-root
+        layout. Lance assigns IDs for bases supplied without an ID.
+
+        Examples
+        --------
+        >>> table.add_bases("s3://bucket/media/")  # doctest: +SKIP
+        """
+        raise NotImplementedError(
+            "Registering table bases is only supported in LanceDB Embedded"
+        )
+
+    def list_bases(self) -> list[BasePath]:
+        """List registered bases and their IDs in the current Embedded checkout.
+
+        The result reflects the current snapshot. Ordering is unspecified.
+
+        ```python
+        for base in table.list_bases():
+            print(base.id, base.path)
+        ```
+        """
+        raise NotImplementedError(
+            "Listing table bases is only supported in LanceDB Embedded"
+        )
 
     @abstractmethod
     def fetch_blobs(
@@ -3957,6 +4507,7 @@ class Table(ABC):
         total_gpu_count: Optional[int] = None,
         gpu_class: Optional[str] = None,
         gpu_count: Optional[int] = None,
+        output_group: bool = False,
     ):
         """
         Add new columns with defined values.
@@ -4032,6 +4583,13 @@ class Table(ABC):
             Default total memory budget for these refreshes, in bytes.
         total_gpu_count: int, optional
             Default total GPU budget across the Function workers.
+        output_group: bool, default False
+            Declare the ``computed`` columns as one output group, such as the
+            fields of one struct-returning call: refreshing any of them fills
+            all of them in one commit. Requires at least two columns, none
+            reading another, and a LanceDB Embedded build with
+            ``experimental-functions``; LanceDB Enterprise does not support
+            output groups yet.
         Returns
         -------
         AddColumnsResult
@@ -5241,6 +5799,11 @@ class LanceTable(Table):
 
         branch = self.current_branch()
         version = None if branch is not None else self.version
+        # Pass caller options and let Lance resolve and refresh namespace credentials.
+        storage_options = self._conn.storage_options
+        if self._storage_options:
+            storage_options = {**(storage_options or {}), **self._storage_options}
+
         namespace_client = self._namespace_client
         if namespace_client is None:
             conn_uri = getattr(self._conn, "uri", "")
@@ -5252,7 +5815,7 @@ class LanceTable(Table):
             table_id = self._namespace_path + [self.name]
             ds = lance.dataset(
                 version=version,
-                storage_options=self._conn.storage_options,
+                storage_options=storage_options,
                 namespace_client=namespace_client,
                 table_id=table_id,
                 **kwargs,
@@ -5261,7 +5824,7 @@ class LanceTable(Table):
             ds = lance.dataset(
                 self._dataset_path,
                 version=version,
-                storage_options=self._conn.storage_options,
+                storage_options=storage_options,
                 **kwargs,
             )
         if branch is not None:
@@ -5329,6 +5892,12 @@ class LanceTable(Table):
 
     def blob_columns(self) -> list[str]:
         return LOOP.run(self._table.blob_columns())
+
+    def add_bases(self, bases: Any) -> None:
+        return LOOP.run(self._table.add_bases(bases))
+
+    def list_bases(self) -> list[BasePath]:
+        return LOOP.run(self._table.list_bases())
 
     def fetch_blobs(
         self,
@@ -5703,6 +6272,7 @@ class LanceTable(Table):
         name: Optional[str] = ...,
         exist_ok: bool = ...,
         train: bool = ...,
+        progress: Optional[Callable[[dict[str, Any]], None]] = ...,
     ) -> None: ...
 
     # Legacy API overload (deprecated)
@@ -5730,6 +6300,7 @@ class LanceTable(Table):
         exist_ok: bool = ...,
         train: bool = ...,
         target_partition_size: Optional[int] = ...,
+        progress: Optional[Callable[[dict[str, Any]], None]] = ...,
     ) -> None: ...
 
     def create_index(
@@ -5762,6 +6333,7 @@ class LanceTable(Table):
         exist_ok: bool = False,
         train: bool = True,
         target_partition_size: Optional[int] = None,
+        progress: Optional[Callable[[dict[str, Any]], None]] = None,
     ):
         """Create an index on a column.
 
@@ -5793,6 +6365,10 @@ class LanceTable(Table):
             Custom name for the index.
         train : bool, default True
             Whether to train the index with existing data.
+        progress : callable, optional
+            A synchronous callback for LanceDB Embedded index builds. See
+            [Table.create_index][lancedb.table.Table.create_index] for the event
+            fields and callback behavior.
 
         Examples
         --------
@@ -5826,6 +6402,20 @@ class LanceTable(Table):
             target_partition_size=target_partition_size,
         )
         is_legacy = self._is_legacy_create_index_call(metric, config, legacy_params)
+        if "CreateTableIndex" in self._pushdown_operations:
+            if (
+                accelerator is not None
+                or getattr(config, "accelerator", None) is not None
+            ):
+                self._ensure_mutable()
+                raise NotImplementedError(
+                    "CreateTableIndex namespace pushdown does not support accelerator"
+                )
+            if index_cache_size is not None:
+                raise NotImplementedError(
+                    "CreateTableIndex namespace pushdown does not support "
+                    "index_cache_size"
+                )
 
         if is_legacy:
             warnings.warn(
@@ -5866,6 +6456,7 @@ class LanceTable(Table):
                 dataset = self.to_lance()
                 _create_accelerated_index(
                     dataset,
+                    progress=progress,
                     exist_ok=exist_ok,
                     name=name,
                     column=column,
@@ -5912,6 +6503,7 @@ class LanceTable(Table):
 
                     _create_accelerated_index(
                         dataset,
+                        progress=progress,
                         exist_ok=exist_ok,
                         name=name,
                         column=column,
@@ -5940,6 +6532,7 @@ class LanceTable(Table):
                 wait_timeout=wait_timeout,
                 name=name,
                 train=train,
+                progress=progress,
             )
         )
 
@@ -5965,6 +6558,14 @@ class LanceTable(Table):
         ``wait_for_index`` and account for the replacement caveat described in
         [create_index][lancedb.table.Table.create_index].
         """
+        if (
+            "CreateTableIndex" in self._pushdown_operations
+            and getattr(config, "accelerator", None) is not None
+        ):
+            self._ensure_mutable()
+            raise NotImplementedError(
+                "CreateTableIndex namespace pushdown does not support accelerator"
+            )
         return Job(
             LOOP.run(
                 self._table.create_index_async(
@@ -6434,7 +7035,7 @@ class LanceTable(Table):
         )
         self.checkout_latest()
 
-    @cached_property
+    @property
     def embedding_functions(self) -> Dict[str, EmbeddingFunctionConfig]:
         """
         Get the embedding functions for the table
@@ -6445,180 +7046,7 @@ class LanceTable(Table):
             A mapping of the vector column to the embedding function
             or empty dict if not configured.
         """
-        return EmbeddingFunctionRegistry.get_instance().parse_functions(
-            self.schema.metadata
-        )
-
-    @overload
-    def search(  # type: ignore
-        self,
-        query: Optional[
-            Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple]
-        ] = None,
-        vector_column_name: Optional[str] = None,
-        query_type: Literal["vector"] = "vector",
-        ordering_field_name: Optional[str] = None,
-        fts_columns: Optional[Union[str, List[str]]] = None,
-        fast_search: Optional[bool] = None,
-        *,
-        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
-    ) -> LanceVectorQueryBuilder: ...
-
-    @overload
-    def search(
-        self,
-        query: Optional[Union[VEC, str, "PIL.Image.Image", Tuple]] = None,
-        vector_column_name: Optional[str] = None,
-        query_type: Literal["fts"] = "fts",
-        ordering_field_name: Optional[str] = None,
-        fts_columns: Optional[Union[str, List[str]]] = None,
-        fast_search: Optional[bool] = None,
-        *,
-        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
-    ) -> LanceFtsQueryBuilder: ...
-
-    @overload
-    def search(
-        self,
-        query: Optional[
-            Union[VEC, str, "PIL.Image.Image", Tuple, FullTextQuery]
-        ] = None,
-        vector_column_name: Optional[str] = None,
-        query_type: Literal["hybrid"] = "hybrid",
-        ordering_field_name: Optional[str] = None,
-        fts_columns: Optional[Union[str, List[str]]] = None,
-        fast_search: Optional[bool] = None,
-        *,
-        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
-    ) -> LanceHybridQueryBuilder: ...
-
-    @overload
-    def search(
-        self,
-        query: None = None,
-        vector_column_name: Optional[str] = None,
-        query_type: QueryType = "auto",
-        ordering_field_name: Optional[str] = None,
-        fts_columns: Optional[Union[str, List[str]]] = None,
-        fast_search: Optional[bool] = None,
-        *,
-        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
-    ) -> LanceEmptyQueryBuilder: ...
-
-    def search(
-        self,
-        query: Optional[
-            Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple, FullTextQuery]
-        ] = None,
-        vector_column_name: Optional[str] = None,
-        query_type: QueryType = "auto",
-        ordering_field_name: Optional[str] = None,
-        fts_columns: Optional[Union[str, List[str]]] = None,
-        fast_search: Optional[bool] = None,
-        *,
-        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
-    ) -> LanceQueryBuilder:
-        """Create a search query to find the nearest neighbors
-        of the given query vector. We currently support [vector search](https://lancedb.com/docs/search/vector-search/)
-        and [full-text search](https://lancedb.com/docs/search/full-text-search/).
-
-        Examples
-        --------
-        >>> import lancedb
-        >>> db = lancedb.connect("./.lancedb")
-        >>> data = [
-        ...    {"original_width": 100, "caption": "bar", "vector": [0.1, 2.3, 4.5]},
-        ...    {"original_width": 2000, "caption": "foo",  "vector": [0.5, 3.4, 1.3]},
-        ...    {"original_width": 3000, "caption": "test", "vector": [0.3, 6.2, 2.6]}
-        ... ]
-        >>> table = db.create_table("my_table", data)
-        >>> query = [0.4, 1.4, 2.4]
-        >>> (table.search(query)
-        ...     .where("original_width > 1000", prefilter=True)
-        ...     .select(["caption", "original_width", "vector"])
-        ...     .limit(2)
-        ...     .to_pandas())
-          caption  original_width           vector  _distance
-        0     foo            2000  [0.5, 3.4, 1.3]   5.220000
-        1    test            3000  [0.3, 6.2, 2.6]  23.089996
-
-        Parameters
-        ----------
-        query: list/np.ndarray/str/PIL.Image.Image, default None
-            The targeted vector to search for.
-
-            - *default None*.
-            Acceptable types are: list, np.ndarray, PIL.Image.Image
-            Use a path object with `query_type="vector"` when the embedding
-            function supports image files.
-
-            - If None then the
-            select/[where][lancedb.query.LanceQueryBuilder.where]/limit clauses
-            are applied to filter the table
-        vector_column_name: str, optional
-            The name of the vector column to search.
-
-            The vector column needs to be a pyarrow fixed size list type
-            *default "vector"*
-
-            - If not specified then the vector column is inferred from
-            the table schema
-
-            - If the table has multiple vector columns and the query needs a
-            vector column, specify *vector_column_name* to resolve ambiguity.
-        query_type: str, default "auto"
-            "vector", "fts", or "auto"
-            If "auto" then the query type is inferred from the query;
-            If `query` is a list/np.ndarray then the query type is "vector";
-            If `query` is a PIL.Image.Image then either do vector search
-            or raise an error if no corresponding embedding function is found.
-            If `query` is a string, it uses full-text search when no vector
-            column has an embedding function. Otherwise, it uses the embedding
-            function for the inferred or specified vector column, when available.
-        fts_columns: str or list of str, default None
-            The column(s) to search in for full-text search.
-            If None then the search is performed on all indexed columns.
-            For now, only one column can be searched at a time.
-
-        operator: "AND" or "OR", optional
-            Combine terms in a string full-text query; the default is OR.
-            Use ``query_type="fts"`` when the table also has embeddings.
-
-        Returns
-        -------
-        LanceQueryBuilder
-            A query builder object representing the query.
-            Once executed, the query returns selected columns, the vector,
-            and also the "_distance" column which is the distance between the query
-            vector and the returned vector.
-        """
-        if isinstance(query, FullTextQuery):
-            query_type = "fts"
-        if (
-            vector_column_name is None
-            and query_type != "fts"
-            and not (query is None and query_type != "hybrid")
-        ):
-            schema = self.schema
-        else:
-            schema = None
-        vector_column_name = infer_vector_column_name(
-            schema=schema,
-            query_type=query_type,
-            query=query,
-            vector_column_name=vector_column_name,
-        )
-
-        return LanceQueryBuilder.create(
-            self,
-            query,
-            query_type,
-            vector_column_name=vector_column_name,
-            ordering_field_name=ordering_field_name,
-            fts_columns=fts_columns or [],
-            fast_search=fast_search,
-            operator=operator,
-        )
+        return self._get_embedding_functions()
 
     @classmethod
     def create(
@@ -7183,6 +7611,7 @@ class LanceTable(Table):
         total_gpu_count: Optional[int] = None,
         gpu_class: Optional[str] = None,
         gpu_count: Optional[int] = None,
+        output_group: bool = False,
     ) -> AddColumnsResult:
         _resource_options(
             total_cpu_millis,
@@ -7202,6 +7631,7 @@ class LanceTable(Table):
                 total_gpu_count=total_gpu_count,
                 gpu_class=gpu_class,
                 gpu_count=gpu_count,
+                output_group=output_group,
             )
         )
 
@@ -7617,11 +8047,13 @@ def _find_vector_columns(
     overwrite_schema: Optional[pa.Schema] = None,
 ) -> List[dict]:
     active_metadata = _merge_metadata(
-        target_schema.metadata if target_schema is not None else None, metadata
+        reader_schema.metadata if target_schema is None else target_schema.metadata,
+        metadata,
     )
-    embedding_function_columns = set(
-        EmbeddingFunctionRegistry.get_instance().parse_functions(active_metadata).keys()
-    )
+    embedding_function_columns = {
+        config["vector_column"]
+        for config in json.loads(active_metadata.get(b"embedding_functions", b"[]"))
+    }
     if target_schema is None:
         existing_fields = (
             {field.name: field for field in overwrite_schema}
@@ -7915,6 +8347,36 @@ def _is_floating_list_type(data_type: pa.DataType) -> bool:
     return _is_list_like(data_type) and pa.types.is_floating(data_type.value_type)
 
 
+def _promote_integer_vector_type(
+    input_type: pa.DataType, target_type: pa.DataType
+) -> Optional[pa.DataType]:
+    """Promote integer vector lists so generated float embeddings are not truncated."""
+    if _is_floating_list_type(target_type) and _is_list_like(input_type):
+        if not pa.types.is_integer(input_type.value_type):
+            return None
+        if pa.types.is_fixed_size_list(input_type):
+            return pa.list_(target_type.value_type, input_type.list_size)
+        make_list = pa.large_list if pa.types.is_large_list(input_type) else pa.list_
+        return make_list(pa.float64())
+    if _is_list_like(target_type) and _is_list_like(input_type):
+        promoted_inner = _promote_integer_vector_type(
+            input_type.value_type, target_type.value_type
+        )
+        if promoted_inner is not None:
+            if pa.types.is_fixed_size_list(input_type) and pa.types.is_fixed_size_list(
+                target_type
+            ):
+                return pa.list_(promoted_inner, input_type.list_size)
+            make_list = (
+                pa.large_list
+                if pa.types.is_large_list(input_type)
+                or pa.types.is_large_list(target_type)
+                else pa.list_
+            )
+            return make_list(promoted_inner)
+    return None
+
+
 def _merge_metadata(*metadata_dicts: Optional[dict]) -> dict:
     merged = {}
     for metadata in metadata_dicts:
@@ -7937,6 +8399,7 @@ def _name_suggests_vector_column(field_name: str) -> bool:
 
 def _infer_target_schema(
     reader: pa.RecordBatchReader,
+    embedding_columns: Sequence[str] = (),
 ) -> Tuple[pa.Schema, pa.RecordBatchReader]:
     schema = reader.schema
     peeked = None
@@ -7946,7 +8409,9 @@ def _infer_target_schema(
             field.type
         )
 
-        if _name_suggests_vector_column(field.name) and is_list_type:
+        if is_list_type and (
+            field.name in embedding_columns or _name_suggests_vector_column(field.name)
+        ):
             if peeked is None:
                 # Sanitization can remove every row in an earlier batch. Peek
                 # at the first surviving batch rather than inferring from no rows.
@@ -7990,6 +8455,27 @@ def _infer_target_schema(
                         target_type = pa.list_(pa.float32(), dim)
                     else:
                         target_type = pa.list_(pa.uint8(), dim)
+            elif (
+                field.name in embedding_columns
+                and (
+                    pa.types.is_list(field.type.value_type)
+                    or pa.types.is_large_list(field.type.value_type)
+                )
+                and pa.types.is_floating(field.type.value_type.value_type)
+            ):
+                values = peeked.column(i)
+                if isinstance(values, pa.ChunkedArray):
+                    values = values.combine_chunks()
+                inner_lengths = pc.list_value_length(values.flatten())
+                min_max = pc.min_max(inner_lengths)
+                min_len = min_max["min"].as_py()
+                max_len = min_max["max"].as_py()
+                if min_len is None or min_len != max_len or min_len <= 0:
+                    continue
+                make_outer = (
+                    pa.large_list if pa.types.is_large_list(field.type) else pa.list_
+                )
+                target_type = make_outer(pa.list_(pa.float32(), min_len))
             else:
                 continue  # Skip non-numeric types
 
@@ -8595,6 +9081,7 @@ class AsyncTable:
         name: Optional[str] = None,
         exist_ok: bool = False,
         train: bool = True,
+        progress: Optional[Callable[[dict[str, Any]], None]] = None,
     ):
         """Create an index to speed up queries
 
@@ -8630,6 +9117,10 @@ class AsyncTable:
         train: bool, default True
             Whether to train the index with existing data. Vector indices always train
             with existing data.
+        progress: callable, optional
+            A synchronous callback for LanceDB Embedded index builds. See
+            [Table.create_index][lancedb.table.Table.create_index] for the event
+            fields and callback behavior.
 
         Notes
         -----
@@ -8680,6 +9171,13 @@ class AsyncTable:
                     " BTree, Bitmap, LabelList, Fm, NGram, ZoneMap, RTree,"
                     " ScalarPlugin, BloomFilter, or FTS, but got " + str(type(config))
                 )
+        if (
+            "CreateTableIndex" in self._pushdown_operations
+            and getattr(config, "accelerator", None) is not None
+        ):
+            raise NotImplementedError(
+                "CreateTableIndex namespace pushdown does not support accelerator"
+            )
         try:
             await self._inner.create_index(
                 column,
@@ -8689,6 +9187,7 @@ class AsyncTable:
                 wait_timeout=wait_timeout,
                 name=name,
                 train=train,
+                progress=progress,
             )
         except (ValueError, RuntimeError) as e:
             if isinstance(config, FTS):
@@ -8741,6 +9240,13 @@ class AsyncTable:
         ``wait_for_index`` and account for the replacement caveat described in
         [create_index][lancedb.table.AsyncTable.create_index].
         """
+        if (
+            "CreateTableIndex" in self._pushdown_operations
+            and getattr(config, "accelerator", None) is not None
+        ):
+            raise NotImplementedError(
+                "CreateTableIndex namespace pushdown does not support accelerator"
+            )
         job = await self._inner.create_index_async(
             column,
             index=config,
@@ -9131,6 +9637,7 @@ class AsyncTable:
         query_type: QueryType = "auto",
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
         *,
         operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> AsyncQuery: ...
@@ -9143,6 +9650,7 @@ class AsyncTable:
         query_type: Literal["auto"] = ...,
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
         *,
         operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> Union[AsyncHybridQuery, AsyncFTSQuery, AsyncVectorQuery]: ...
@@ -9155,6 +9663,7 @@ class AsyncTable:
         query_type: Literal["hybrid"] = ...,
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
         *,
         operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> AsyncHybridQuery: ...
@@ -9167,6 +9676,7 @@ class AsyncTable:
         query_type: Literal["auto"] = ...,
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
         *,
         operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> AsyncVectorQuery: ...
@@ -9179,6 +9689,7 @@ class AsyncTable:
         query_type: Literal["fts"] = ...,
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
         *,
         operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> AsyncFTSQuery: ...
@@ -9191,6 +9702,7 @@ class AsyncTable:
         query_type: Literal["vector"] = ...,
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
         *,
         operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> AsyncVectorQuery: ...
@@ -9204,6 +9716,7 @@ class AsyncTable:
         query_type: QueryType = "auto",
         ordering_field_name: Optional[str] = None,
         fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: Optional[bool] = None,
         *,
         operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
     ) -> Union[AsyncQuery, AsyncHybridQuery, AsyncFTSQuery, AsyncVectorQuery]:
@@ -9246,8 +9759,8 @@ class AsyncTable:
 
             - If "auto" then the query type is inferred from the query;
 
-                - If `query` is a list/np.ndarray then the query type is
-                "vector";
+                - If `query` is a list, tuple, NumPy array, or Arrow array, the
+                query type is "vector";
 
                 - If `query` is a PIL.Image.Image then either do vector search,
                 or raise an error if no corresponding embedding function is found.
@@ -9257,6 +9770,21 @@ class AsyncTable:
               embedding function for the inferred or specified vector column,
               when available. If an FTS index exists on the embedding source
               column, it uses hybrid search.
+
+        fts_columns: str or list of str, optional
+            Full-text columns to search. The default uses all indexed columns.
+            When ``query`` is a structured :class:`~lancedb.query.FullTextQuery`,
+            ``fts_columns`` binds unbound leaf queries and raises ``ValueError``
+            if it conflicts with explicit column(s) already set on the query
+            (omit ``fts_columns`` or omit the explicit column on the query
+            object to resolve).
+
+        fast_search: bool, optional
+            Skip a flat search of unindexed data. This may improve
+            search performance but search results will not include unindexed data.
+
+            Pass ``False`` to include unindexed data. The default, ``None``,
+            uses the server's fast search setting on Enterprise.
 
         operator: "AND" or "OR", optional
             Combine terms in a string full-text query; the default is OR.
@@ -9273,10 +9801,10 @@ class AsyncTable:
             if not isinstance(query, str) or query_type not in ("auto", "fts"):
                 raise ValueError("operator requires a string full-text query")
         if query is None:
-            return self.query()
-
-        def is_embedding(query):
-            return isinstance(query, (list, np.ndarray, pa.Array, pa.ChunkedArray))
+            builder = self.query()
+            if fast_search is not None:
+                builder = builder.fast_search(fast_search)
+            return builder
 
         async def get_embedding_func(
             vector_column_name: Optional[str],
@@ -9335,44 +9863,32 @@ class AsyncTable:
             else:
                 return None
 
-        if query_type == "auto":
-            # Infer the query type.
-            if is_embedding(query):
-                vector_query = query
-                query_type = "vector"
-            elif isinstance(query, FullTextQuery):
+        if query_type == "auto" and isinstance(query, FullTextQuery):
+            query_type = "fts"
+        elif query_type == "auto" and isinstance(query, str):
+            vector_column_name, embedding_conf = await get_embedding_func(
+                vector_column_name, query_type, query
+            )
+            if embedding_conf is None:
                 query_type = "fts"
-            elif isinstance(query, str):
-                vector_column_name, embedding_conf = await get_embedding_func(
-                    vector_column_name, query_type, query
-                )
-                if embedding_conf is None:
-                    query_type = "fts"
-                else:
-                    indices = await self.list_indices()
-                    vector_query = await make_embedding(embedding_conf, query)
-                    if any(
-                        i.columns[0] == embedding_conf.source_column
-                        and i.index_type == "FTS"
-                        for i in indices
-                    ):
-                        query_type = "hybrid"
-                    else:
-                        query_type = "vector"
             else:
-                # it's an image or something else embeddable.
-                query_type = "vector"
-        elif query_type == "vector":
-            if is_embedding(query):
-                vector_query = query
-            else:
-                vector_column_name, embedding_conf = await get_embedding_func(
-                    vector_column_name, query_type, query
-                )
+                indices = await self.list_indices()
                 vector_query = await make_embedding(embedding_conf, query)
-        elif query_type == "hybrid":
-            if is_embedding(query):
-                raise ValueError("Hybrid search requires a text query")
+                if any(
+                    i.columns[0] == embedding_conf.source_column
+                    and i.index_type == "FTS"
+                    for i in indices
+                ):
+                    query_type = "hybrid"
+                else:
+                    query_type = "vector"
+        elif query_type in ("auto", "vector", "hybrid"):
+            if query_type == "auto":
+                query_type = "vector"
+            if isinstance(query, _VECTOR_QUERY_TYPES):
+                if query_type == "hybrid":
+                    raise ValueError("Hybrid search requires a text query")
+                vector_query = query
             else:
                 vector_column_name, embedding_conf = await get_embedding_func(
                     vector_column_name, query_type, query
@@ -9383,18 +9899,28 @@ class AsyncTable:
             raise ValueError("operator requires a string full-text query")
         if query_type == "vector":
             builder = self.query().nearest_to(vector_query)
+            if isinstance(query, str):
+                builder._query_string = query
             if vector_column_name:
                 builder = builder.column(vector_column_name)
+            if fast_search is not None:
+                builder = builder.fast_search(fast_search)
             return builder
         elif query_type == "fts":
-            return self.query().nearest_to_text(
+            builder = self.query().nearest_to_text(
                 query, columns=fts_columns, operator=operator
             )
+            if fast_search is not None:
+                builder = builder.fast_search(fast_search)
+            return builder
         elif query_type == "hybrid":
             builder = self.query().nearest_to(vector_query)
             if vector_column_name:
                 builder = builder.column(vector_column_name)
-            return builder.nearest_to_text(query, columns=fts_columns)
+            builder = builder.nearest_to_text(query, columns=fts_columns)
+            if fast_search is not None:
+                builder = builder.fast_search(fast_search)
+            return builder
         else:
             raise ValueError(f"Unknown query type: '{query_type}'")
 
@@ -9448,15 +9974,38 @@ class AsyncTable:
                 take_query = take_query.select(columns)
             if query.use_rte is not None:
                 take_query = take_query.use_rte(query.use_rte)
+            if query.io_buffer_size is not None:
+                take_query = take_query.io_buffer_size(query.io_buffer_size)
+            if query.batch_readahead is not None:
+                take_query = take_query.batch_readahead(query.batch_readahead)
+            if query.fragment_readahead is not None:
+                take_query = take_query.fragment_readahead(query.fragment_readahead)
+            if query.batch_size_bytes is not None:
+                take_query = take_query.batch_size_bytes(query.batch_size_bytes)
             if query.with_row_id:
                 take_query = take_query.with_row_id()
             return take_query
 
         async_query = self.query()
-        if query.limit is not None:
+        is_paginated = (
+            query.page_size is not None
+            or query.page_token is not None
+            or query.max_results is not None
+        )
+        if query.limit is not None and (not is_paginated or query._explicit_limit):
             async_query = async_query.limit(query.limit)
-        if query.offset is not None:
+        elif is_paginated and query._explicit_limit:
+            async_query = async_query.limit(0)
+        if query.offset is not None and (not is_paginated or query._explicit_offset):
             async_query = async_query.offset(query.offset)
+        elif is_paginated and query._explicit_offset:
+            async_query = async_query.offset(0)
+        if query.page_size is not None:
+            async_query = async_query.paginate(query.page_size)
+        if query.page_token is not None:
+            async_query = async_query.page_token(query.page_token)
+        if query.max_results is not None:
+            async_query = async_query.max_results(query.max_results)
         if query.columns:
             columns = query.columns
             if isinstance(columns, list) and columns and isinstance(columns[0], tuple):
@@ -9464,10 +10013,8 @@ class AsyncTable:
             async_query = async_query.select(columns)
         if query.filter is not None:
             async_query = async_query.where(query.filter)
-        if query.fast_search is False:
-            async_query._inner._disable_fast_search()
-        elif query.fast_search:
-            async_query = async_query.fast_search()
+        if query.fast_search is not None:
+            async_query = async_query.fast_search(query.fast_search)
         if query.use_rte is not None:
             async_query = async_query.use_rte(query.use_rte)
         if query.with_row_id:
@@ -9476,6 +10023,14 @@ class AsyncTable:
             async_query = async_query.order_by(query.order_by)
         if query.scan_in_order is not None:
             async_query = async_query.scan_in_order(query.scan_in_order)
+        if query.io_buffer_size is not None:
+            async_query = async_query.io_buffer_size(query.io_buffer_size)
+        if query.batch_readahead is not None:
+            async_query = async_query.batch_readahead(query.batch_readahead)
+        if query.fragment_readahead is not None:
+            async_query = async_query.fragment_readahead(query.fragment_readahead)
+        if query.batch_size_bytes is not None:
+            async_query = async_query.batch_size_bytes(query.batch_size_bytes)
 
         if query.vector is not None and len(query.vector) > 0:
             async_query = async_query.nearest_to(query.vector)
@@ -9526,10 +10081,11 @@ class AsyncTable:
         if query.with_row_address and isinstance(async_query, AsyncQuery):
             async_query = async_query.with_row_address()
 
-        if query.ordered is False and isinstance(
-            async_query, (AsyncFTSQuery, AsyncVectorQuery)
-        ):
-            async_query.ordered_results(False)
+        if query.ordered is False:
+            if isinstance(async_query, (AsyncFTSQuery, AsyncVectorQuery)):
+                async_query.ordered_results(False)
+            elif is_paginated and isinstance(async_query, AsyncQuery):
+                async_query._inner.ordered_results(False)
         return async_query
 
     async def _execute_query(
@@ -9558,6 +10114,10 @@ class AsyncTable:
         async_query = self._sync_query_to_async(query)
         async_query._blob_row_id_prepared = query._blob_row_id_prepared
 
+        if query._stream_fts_batches and isinstance(async_query, AsyncFTSQuery):
+            return await async_query._stream_batches(
+                max_batch_length=batch_size, timeout=timeout
+            )
         return await async_query.to_batches(
             max_batch_length=batch_size, timeout=timeout
         )
@@ -9804,6 +10364,7 @@ class AsyncTable:
         total_gpu_count: Optional[int] = None,
         gpu_class: Optional[str] = None,
         gpu_count: Optional[int] = None,
+        output_group: bool = False,
     ) -> AddColumnsResult:
         """
         Add new columns with defined values.
@@ -9877,6 +10438,13 @@ class AsyncTable:
             Default total memory budget for these refreshes, in bytes.
         total_gpu_count: int, optional
             Default total GPU budget across the Function workers.
+        output_group: bool, default False
+            Declare the ``computed`` columns as one output group, such as the
+            fields of one struct-returning call: refreshing any of them fills
+            all of them in one commit. Requires at least two columns, none
+            reading another, and a LanceDB Embedded build with
+            ``experimental-functions``; LanceDB Enterprise does not support
+            output groups yet.
         Examples
         --------
         >>> await table.add_columns(  # doctest: +SKIP
@@ -9917,6 +10485,10 @@ class AsyncTable:
             or gpu_class is not None
             or gpu_count is not None
         )
+        if type(output_group) is not bool:
+            raise ValueError("output_group must be a boolean")
+        if output_group and not computed:
+            raise ValueError("output_group requires computed columns")
         bindings: list[tuple[FunctionApplication, str | None]] = []
         if isinstance(transforms, FunctionApplication):
             bindings.append((transforms, None))
@@ -9973,6 +10545,7 @@ class AsyncTable:
                 total_gpu_count,
                 gpu_class,
                 gpu_count,
+                output_group,
             )
         if options_supplied:
             raise ValueError(
@@ -10864,6 +11437,31 @@ class AsyncTable:
     async def blob_columns(self) -> list[str]:
         return await self._inner.blob_columns()
 
+    async def add_bases(self, bases: Any) -> None:
+        """Register storage bases on the latest version of an Embedded table.
+
+        See [Table.add_bases][lancedb.table.Table.add_bases] for accepted inputs.
+        """
+        if isinstance(bases, str) or not isinstance(bases, Sequence):
+            bases = [bases]
+        await self._inner.add_bases(
+            [BasePath(path=base) if isinstance(base, str) else base for base in bases]
+        )
+
+    async def list_bases(self) -> list[BasePath]:
+        """List registered bases and their IDs in the current Embedded checkout.
+
+        Ordering is unspecified.
+
+        ```python
+        for base in await table.list_bases():
+            print(base.id, base.path)
+        ```
+        """
+        return [
+            BasePath._from_manifest(*entry) for entry in await self._inner.list_bases()
+        ]
+
     async def fetch_blobs(
         self,
         column: str,
@@ -11692,7 +12290,13 @@ class AsyncStagedWrite:
                 else chain((first,), data)
             )
         prepared = await _prepare_add_data(
-            data, schema, self._inner.mode(), on_bad_vectors, fill_value
+            data,
+            schema,
+            self._inner.mode(),
+            on_bad_vectors,
+            fill_value,
+            # Enterprise staged overwrites require empty schema metadata.
+            inherit_embeddings_on_overwrite=False,
         )
         try:
             await self._inner.add(prepared, idempotency_key)

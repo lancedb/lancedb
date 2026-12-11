@@ -96,9 +96,10 @@ class AssetFeedReranker(Reranker):
             *[(item["index"], item["relevance_score"]) for item in results]
         )
         result_set = result_set.take(list(indices))
-        return result_set.append_column(
+        result_set = result_set.append_column(
             "_relevance_score", pa.array(scores, type=pa.float32())
         )
+        return self._sort_by_relevance_score(result_set)
 
     def rerank_hybrid(
         self,

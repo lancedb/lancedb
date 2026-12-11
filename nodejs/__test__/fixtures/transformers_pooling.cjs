@@ -51,6 +51,8 @@ async function main() {
       unk_token: "[UNK]",
       // biome-ignore lint/style/useNamingConvention: tokenizer configuration schema.
       pad_token: "[PAD]",
+      // biome-ignore lint/style/useNamingConvention: tokenizer configuration schema.
+      model_max_length: 2,
     },
   );
   transformers.AutoTokenizer.from_pretrained = async () => tokenizer;
@@ -83,6 +85,16 @@ async function main() {
     await embedding.computeSourceEmbeddings(["short", "long longer"]),
     [individual, [4, 8]],
   );
+  // Tokens past the tokenizer's maximum length must not reach the model.
+  assert.deepEqual(
+    await embedding.computeSourceEmbeddings(["short", "long longer short"]),
+    [individual, [4, 8]],
+  );
+
+  assert.deepEqual(
+    await embedding.computeSourceEmbeddings([null, "short", null]),
+    [null, individual, null],
+  );
 
   const texts = ["", "long longer"];
   const attentionMask = tokenizer(texts, { padding: true }).attention_mask;
@@ -106,6 +118,13 @@ async function main() {
     await table.add([{ text: "long longer" }]);
     const [row] = await table.query().toArray();
     assert.deepEqual([...row.vector], [4, 8]);
+    await table.add([{ text: null }, { text: "short" }]);
+    const nullRows = await table.query().where("text IS NULL").toArray();
+    assert.deepEqual(
+      nullRows.map((nullRow) => nullRow.vector),
+      [null],
+    );
+    assert.equal(await table.countRows("vector IS NOT NULL"), 2);
   } finally {
     db.close();
     rmSync(directory, { recursive: true, force: true });
