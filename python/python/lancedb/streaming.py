@@ -371,6 +371,12 @@ def _checkout_private_snapshot(table, version: Optional[int], branch: Optional[s
                 )
             handle = table._private_copy()
         else:
+            current_branch_fn = getattr(table, "current_branch", None)
+            current_branch = (
+                current_branch_fn() if callable(current_branch_fn) else None
+            )
+            if branch != current_branch:
+                return table.branches.checkout(branch or "main", version)
             handle = deepcopy(table)
         handle.checkout(version)
         return handle
