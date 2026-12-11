@@ -5,7 +5,7 @@ import { RecordBatch, Schema } from "apache-arrow";
 
 export * from "./rrf";
 
-/** Reranks vector or hybrid search results. */
+/** Reranks vector, full-text, or hybrid search results. */
 export interface Reranker {
   rerankHybrid(
     query: string,
@@ -16,9 +16,13 @@ export interface Reranker {
   /** Rerank one vector result list. The query string is empty for vector queries. */
   rerankVector?(query: string, results: RecordBatch): Promise<RecordBatch>;
 
+  /** Rerank one full-text result list using the original search query. */
+  rerankFts?(query: string, results: RecordBatch): Promise<RecordBatch>;
+
   /**
-   * Declare the output fields for vector reranking. The default keeps the
-   * input fields and appends a non-nullable Float32 `_relevance_score` field.
+   * Declare the output fields for vector or full-text reranking. The default
+   * keeps the input fields and appends a non-nullable Float32
+   * `_relevance_score` field.
    */
   outputSchema?(input: Schema): Schema | Promise<Schema>;
 }

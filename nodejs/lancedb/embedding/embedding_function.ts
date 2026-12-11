@@ -445,6 +445,31 @@ export class UntrustedEmbeddingFunction extends EmbeddingFunction {
   }
 }
 
+/**
+ * Embed only the texts that aren't null, in one `embed` call, and return null
+ * in place of the others. Callers that pass no nulls get none back.
+ * @internal
+ */
+export async function embedNonNullTexts(
+  texts: string[],
+  embed: (texts: string[]) => Promise<number[][]>,
+): Promise<number[][]> {
+  const present = texts.filter((text) => text != null);
+  if (present.length === texts.length) {
+    return embed(texts);
+  }
+  const vectors = present.length > 0 ? await embed(present) : [];
+  if (vectors.length !== present.length) {
+    throw new Error(
+      "Embedding function did not return an embedding for each input element",
+    );
+  }
+  let next = 0;
+  return texts.map((text) =>
+    text == null ? null : vectors[next++],
+  ) as number[][];
+}
+
 export interface FieldOptions<T extends DataType = DataType> {
   datatype: T;
   dims?: number;

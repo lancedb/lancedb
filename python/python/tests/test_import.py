@@ -130,3 +130,26 @@ assert callable(lancedb.connect_namespace_async)
     )
 
     assert result.returncode == 0, result.stderr or result.stdout
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "lancedb.remote.errors.HttpError",
+        "lancedb.namespace.connect_namespace",
+    ],
+)
+def test_lazy_submodules_resolve_after_plain_import(expression):
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(path for path in sys.path if path)
+
+    # A fresh process, so no other test has imported the submodule already.
+    result = subprocess.run(
+        [sys.executable, "-c", f"import lancedb; assert callable({expression})"],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+    assert result.returncode == 0, result.stderr or result.stdout

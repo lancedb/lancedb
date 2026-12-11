@@ -95,6 +95,11 @@ async function main() {
     [individual, [4, 8]],
   );
 
+  assert.deepEqual(
+    await embedding.computeSourceEmbeddings([null, "short", null]),
+    [null, individual, null],
+  );
+
   const texts = ["", "long longer"];
   const attentionMask = tokenizer(texts, { padding: true }).attention_mask;
   assert.deepEqual(attentionMask.tolist(), [
@@ -125,6 +130,14 @@ async function main() {
       await assert.rejects(table.search("", mode).limit(1).toArray(), error);
       assert.equal(tokenizerCalls - callsBeforeSearch, 1);
     }
+
+    await table.add([{ text: null }, { text: "short" }]);
+    const nullRows = await table.query().where("text IS NULL").toArray();
+    assert.deepEqual(
+      nullRows.map((nullRow) => nullRow.vector),
+      [null],
+    );
+    assert.equal(await table.countRows("vector IS NOT NULL"), 2);
   } finally {
     db.close();
     rmSync(directory, { recursive: true, force: true });

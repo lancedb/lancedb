@@ -40,6 +40,19 @@ export class RRFReranker {
     return recordBatch;
   }
 
+  /** Score full-text search results by their one-based rank. */
+  async rerankFts(query: string, results: RecordBatch): Promise<RecordBatch> {
+    const buffer = await this.inner.rerankFts(
+      query,
+      await fromRecordBatchToBuffer(results),
+    );
+    const recordBatch = await fromBufferToRecordBatch(buffer);
+    if (recordBatch === null) {
+      throw new Error("Expected an Arrow record batch from the RRF reranker");
+    }
+    return recordBatch;
+  }
+
   async rerankHybrid(
     query: string,
     vecResults: RecordBatch,
