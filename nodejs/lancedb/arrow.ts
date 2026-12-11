@@ -43,7 +43,7 @@ import {
   makeData,
 } from "apache-arrow";
 import { Buffers } from "apache-arrow/data";
-import { typedArrayToArrowType } from "./arrow_type";
+import { isLargeList, typedArrayToArrowType } from "./arrow_type";
 import {
   blobToRead,
   coerceBlobValue,
@@ -563,15 +563,6 @@ function listValueLength(value: object): number | undefined {
   return typeof length === "number" ? length : undefined;
 }
 
-/** Arrow 15–20 do not expose the LargeList predicate. */
-function isLargeList(type: DataType): boolean {
-  return (
-    "isLargeList" in DataType &&
-    typeof DataType.isLargeList === "function" &&
-    DataType.isLargeList(type)
-  );
-}
-
 /** True for a list, at any depth, of FixedSizeList. */
 function holdsFixedSizeList(type: DataType): type is List | FixedSizeList {
   if (!isList(type) && !isLargeList(type) && !isFixedSizeList(type)) {
@@ -748,6 +739,9 @@ export class MakeArrowTableOptions {
  * A value that only some records leave out is null.  Writing it to a column that
  * is not nullable fails, like an explicit null.  The same applies to a field that a
  * struct inside a list or map leaves out.
+ *
+ * A field that is not part of the provided schema is an error, at any depth.  A
+ * field whose value is `undefined` is ignored.
  *
  * If the input is empty then a schema must be provided to create an empty table.
  *

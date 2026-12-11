@@ -987,6 +987,79 @@ describe.each(arrowVersions)(
       },
     );
 
+    it("rejects unknown fields of structs inside lists and maps", async () => {
+      const db = await connect(tmpDir.name);
+      const item = new arrow.Struct([
+        new arrow.Field("id", new arrow.Int32(), true),
+        new arrow.Field("name", new arrow.Utf8(), true),
+      ]);
+      const list = new arrow.List(new arrow.Field("item", item, true));
+      const entry = new arrow.Struct([
+        new arrow.Field("key", new arrow.Utf8(), false),
+        new arrow.Field("value", item, true),
+      ]);
+      const schema = new arrow.Schema([
+        new arrow.Field("id", new arrow.Int32(), true),
+        new arrow.Field("list", list, true),
+        new arrow.Field(
+          "fixed",
+          new arrow.FixedSizeList(1, new arrow.Field("item", item, true)),
+          true,
+        ),
+        new arrow.Field(
+          "nested",
+          new arrow.List(new arrow.Field("item", list, true)),
+          true,
+        ),
+        new arrow.Field(
+          "struct",
+          new arrow.Struct([new arrow.Field("list", list, true)]),
+          true,
+        ),
+        new arrow.Field(
+          "map",
+          new arrow.Map_(new arrow.Field("entries", entry, false)),
+          true,
+        ),
+      ]);
+      const known = { id: 1, name: "a" };
+      const unknown = { id: 2, title: "b" };
+      const rowsWith = (second: Record<string, unknown>) => [
+        { id: 1, list: [known] },
+        { id: 2, ...second },
+      ];
+
+      const table = await db.createEmptyTable("unknown_fields", schema);
+      for (const [second, path] of [
+        [{ list: [known, unknown] }, "list[1].title"],
+        [{ fixed: [unknown] }, "fixed[0].title"],
+        [{ nested: [[], [unknown]] }, "nested[1][0].title"],
+        [{ struct: { list: [unknown] } }, "struct.list[0].title"],
+        [{ map: new Map([["k", unknown]]) }, "map[k].title"],
+      ] as [Record<string, unknown>, string][]) {
+        const message = `Found field not in schema: ${path} at row 1`;
+        const rows = rowsWith(second);
+        await expect(table.add(rows)).rejects.toThrow(message);
+        await expect(
+          table.mergeInsert("id").whenNotMatchedInsertAll().execute(rows),
+        ).rejects.toThrow(message);
+        await expect(
+          db.createTable("unknown_fields_create", rows, { schema }),
+        ).rejects.toThrow(message);
+      }
+      expect(await table.countRows()).toBe(0);
+
+      // An undefined value is the same as a field that is left out, and the
+      // keys of a map are not fields.
+      await table.add(
+        rowsWith({
+          list: [null, { ...known, title: undefined }],
+          map: new Map([["title", known]]),
+        }),
+      );
+      expect(await table.countRows()).toBe(2);
+    });
+
     it("should support take queries", async () => {
       await table.add([{ id: 1 }, { id: 2 }, { id: 3 }]);
       const res = await table.takeOffsets([1, 2]).toArrow();

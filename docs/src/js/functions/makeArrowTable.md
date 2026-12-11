@@ -39,6 +39,9 @@ A value that only some records leave out is null.  Writing it to a column that
 is not nullable fails, like an explicit null.  The same applies to a field that a
 struct inside a list or map leaves out.
 
+A field that is not part of the provided schema is an error, at any depth.  A
+field whose value is `undefined` is ignored.
+
 If the input is empty then a schema must be provided to create an empty table.
 
 When a schema is not specified then data types will be inferred.  The inference
