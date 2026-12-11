@@ -2179,9 +2179,10 @@ pub(crate) fn ensure_batch_writes_no_computed_values(
 /// Validate every computed-column declaration `schema` carries against the
 /// schema itself: every field with declaration metadata is a complete
 /// declaration, a SQL declaration re-plans to the field it declares, a
-/// Function declaration satisfies the binding contract, and no SQL
-/// declaration reads another computed column. What passes here is what
-/// `refresh_column` can execute.
+/// Function declaration satisfies the binding contract, no output-group
+/// member reads another member of the same group, no SQL declaration reads
+/// an internal Function assignment column, and the dependency graph is
+/// acyclic.
 pub(crate) fn ensure_declarations_are_planned(
     schema: &ArrowSchema,
     session: Option<&SessionContext>,
@@ -2199,11 +2200,21 @@ pub(crate) fn ensure_declarations_are_planned(
             )));
         }
     }
-    let declared: HashSet<String> = computed_columns(schema)
-        .into_iter()
-        .map(|c| c.name)
+    let columns = computed_columns(schema);
+    let declared_by_name: HashMap<&str, &ComputedColumn> = columns
+        .iter()
+        .map(|column| (column.name.as_str(), column))
         .collect();
-    for column in computed_columns(schema) {
+    let assignment_columns: HashSet<String> = function_bindings(schema)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|binding| {
+            binding
+                .assignment()
+                .map(|assignment| assignment.output_name.clone())
+        })
+        .collect();
+    for column in &columns {
         let field = schema.field_with_name(&column.name)?;
         if !field.is_nullable() {
             return Err(invalid(format!(
@@ -2225,11 +2236,36 @@ pub(crate) fn ensure_declarations_are_planned(
                     expression,
                     session,
                 )?;
-                if let Some(input) = bound.roots.iter().find(|r| declared.contains(*r)) {
-                    return Err(invalid(format!(
-                        "computed column '{}' reads computed column '{input}'",
-                        column.name
-                    )));
+                for input in &bound.roots {
+                    let is_assignment = assignment_columns.contains(input)
+                        || declared_by_name
+                            .get(input.as_str())
+                            .is_some_and(|upstream| {
+                                matches!(
+                                    upstream.kind,
+                                    ComputedColumnKind::Function { output_ordinal, .. }
+                                        if output_ordinal == FUNCTION_ASSIGNMENT_OUTPUT_ORDINAL
+                                )
+                            });
+                    if is_assignment {
+                        return Err(invalid(format!(
+                            "computed column '{}' reads internal Function assignment column \
+                             '{input}'",
+                            column.name
+                        )));
+                    }
+                    if let Some(group) = &column.output_group
+                        && declared_by_name
+                            .get(input.as_str())
+                            .and_then(|upstream| upstream.output_group.as_ref())
+                            == Some(group)
+                    {
+                        return Err(invalid(format!(
+                            "'{}' reads '{input}', another column of the same output group; \
+                             declare it separately",
+                            column.name
+                        )));
+                    }
                 }
                 if &bound.data_type != field.data_type() {
                     return Err(invalid(format!(
@@ -6325,6 +6361,112 @@ mod tests {
         let err = ensure_computed_inputs_acyclic(&schema, &bindings).unwrap_err();
         assert!(
             matches!(&err, Error::InvalidInput { message } if message.contains("depends on itself")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn test_ensure_declarations_are_planned_allows_acyclic_sql_chains() {
+        let base = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "x",
+            DataType::Int32,
+            true,
+        )]));
+        let planned = plan(
+            base.clone(),
+            &[("a".into(), "x + 1".into()), ("b".into(), "a * 2".into())],
+            None,
+        )
+        .unwrap();
+        let mut fields = base.fields().to_vec();
+        fields.extend(planned.into_iter().map(Arc::new));
+        let schema = ArrowSchema::new(fields);
+        ensure_declarations_are_planned(&schema, None).unwrap();
+
+        // Output-group members may read an earlier computed column and be read
+        // by a later one, but may not read another member of the same group.
+        let group_fields = with_output_group(
+            &ArrowSchema::new(
+                plan(
+                    Arc::new(schema.clone()),
+                    &[("g1".into(), "a + 1".into()), ("g2".into(), "b + 1".into())],
+                    None,
+                )
+                .unwrap(),
+            ),
+            "grp-1",
+        )
+        .unwrap();
+        let mut with_group_fields = schema.fields().to_vec();
+        with_group_fields.extend(group_fields.fields().iter().cloned());
+        let with_group = ArrowSchema::new(with_group_fields);
+        let downstream = plan(
+            Arc::new(with_group.clone()),
+            &[("after_group".into(), "g1 + g2".into())],
+            None,
+        )
+        .unwrap();
+        let mut full_fields = with_group.fields().to_vec();
+        full_fields.extend(downstream.into_iter().map(Arc::new));
+        ensure_declarations_are_planned(&ArrowSchema::new(full_fields), None).unwrap();
+
+        // Same-group read crafted directly in schema metadata is refused.
+        let bad_group_field = |name: &str, expr: &str, inputs: &[&str]| {
+            let mut metadata = computed_column_metadata(
+                expr,
+                &inputs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(),
+            );
+            metadata.insert(KIND_META_KEY.into(), SQL_OUTPUT_KIND.into());
+            metadata.insert(OUTPUT_GROUP_META_KEY.into(), "grp-bad".into());
+            ArrowField::new(name, DataType::Int32, true).with_metadata(metadata)
+        };
+        let bad_group = ArrowSchema::new(vec![
+            ArrowField::new("x", DataType::Int32, true),
+            bad_group_field("g1", "x + 1", &["x"]),
+            bad_group_field("g2", "g1 + 1", &["g1"]),
+        ]);
+        let err = ensure_declarations_are_planned(&bad_group, None).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message }
+                if message.contains("another column of the same output group")),
+            "{err:?}"
+        );
+
+        // Cyclic SQL computed columns are refused.
+        let cyclic = ArrowSchema::new(vec![
+            ArrowField::new("a", DataType::Int32, true)
+                .with_metadata(computed_column_metadata("b + 1", &["b".into()])),
+            ArrowField::new("b", DataType::Int32, true)
+                .with_metadata(computed_column_metadata("a + 1", &["a".into()])),
+        ]);
+        let err = ensure_declarations_are_planned(&cyclic, None).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("depends on itself")),
+            "{err:?}"
+        );
+
+        // A SQL computed column cannot read an internal Function assignment column.
+        let assignment_field =
+            ArrowField::new("__function_assignment_fb_1", DataType::Boolean, true).with_metadata(
+                function_computed_column_metadata(
+                    "fb_1",
+                    FUNCTION_ASSIGNMENT_OUTPUT_ORDINAL,
+                    &["x".into()],
+                ),
+            );
+        let reads_assignment = ArrowSchema::new(vec![
+            ArrowField::new("x", DataType::Int32, true),
+            assignment_field,
+            ArrowField::new("leaked", DataType::Boolean, true).with_metadata(
+                computed_column_metadata(
+                    "NOT __function_assignment_fb_1",
+                    &["__function_assignment_fb_1".into()],
+                ),
+            ),
+        ]);
+        let err = ensure_declarations_are_planned(&reads_assignment, None).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("assignment")),
             "{err:?}"
         );
     }
