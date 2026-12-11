@@ -1368,6 +1368,11 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     async fn base_storage_options(&self) -> Result<HashMap<String, HashMap<String, String>>> {
         Ok(HashMap::new())
     }
+    /// Return the authoritative `(base_id -> base_path)` mapping from the current manifest.
+    #[doc(hidden)]
+    async fn manifest_base_paths(&self) -> Result<HashMap<u32, String>> {
+        Ok(HashMap::new())
+    }
     /// Poll until the columns are fully indexed. Will return Error::Timeout if the columns
     /// are not fully indexed within the timeout.
     async fn wait_for_index(
@@ -3643,6 +3648,12 @@ impl Table {
         self.inner.base_storage_options().await
     }
 
+    /// Return the authoritative `(base_id -> base_path)` mapping from the current manifest.
+    #[doc(hidden)]
+    pub async fn manifest_base_paths(&self) -> Result<HashMap<u32, String>> {
+        self.inner.manifest_base_paths().await
+    }
+
     /// Get statistics about an index.
     /// Returns None if the index does not exist.
     /// Remote tables reject empty names, `.` and `..` to prevent URL normalization.
@@ -4645,6 +4656,11 @@ impl NativeTable {
 
         let namespace_storage_options = response.storage_options;
         let namespace_base_scoped_options = namespace_storage_options.clone();
+        let caller_base_scoped_options = params
+            .store_options
+            .as_ref()
+            .and_then(ObjectStoreParams::storage_options)
+            .cloned();
 
         // Preserve an explicit caller provider/accessor; otherwise layer static
         // caller options onto the live namespace provider so refresh keeps
@@ -4700,15 +4716,19 @@ impl NativeTable {
         if let Some(store_options) = store_options {
             builder = builder.with_store_params(store_options);
         }
-        let authorized_base_store_params =
-            if namespace_base_scoped_options.as_ref().is_some_and(|opts| {
-                opts.keys()
+        let has_base_scoped = |opts: &Option<HashMap<String, String>>| {
+            opts.as_ref().is_some_and(|o| {
+                o.keys()
                     .any(|k| lance_io::object_store::parse_base_scoped_key(k).is_some())
-            }) {
-                Some(base_store_params.clone())
-            } else {
-                None
-            };
+            })
+        };
+        let authorized_base_store_params = if has_base_scoped(&namespace_base_scoped_options)
+            || has_base_scoped(&caller_base_scoped_options)
+        {
+            Some(base_store_params.clone())
+        } else {
+            None
+        };
         for (base_path, store_params) in base_store_params {
             let store_params = match write_store_wrapper.clone() {
                 Some(wrapper) => Some(store_params)
@@ -4737,23 +4757,26 @@ impl NativeTable {
                 e => e.into(),
             })?;
 
-        if let (Some(ns_opts), Some(caller_grants)) =
-            (namespace_base_scoped_options, authorized_base_store_params)
-        {
-            let mut refreshed_bases = HashMap::new();
-            for base in dataset.manifest().base_paths.values() {
-                let ns_scoped: HashMap<String, String> = ns_opts
-                    .iter()
+        if let Some(caller_grants) = authorized_base_store_params {
+            let extract_scoped = |opts: &Option<HashMap<String, String>>, target_id: u32| {
+                opts.as_ref()
+                    .into_iter()
+                    .flatten()
                     .filter_map(|(key, value)| {
                         let (id, name) = lance_io::object_store::parse_base_scoped_key(key)?;
-                        (id == base.id).then(|| (name.to_owned(), value.clone()))
+                        (id == target_id).then(|| (name.to_owned(), value.clone()))
                     })
-                    .collect();
-                if ns_scoped.is_empty() {
+                    .collect::<HashMap<String, String>>()
+            };
+            let mut refreshed_bases = HashMap::new();
+            for base in dataset.manifest().base_paths.values() {
+                let ns_scoped = extract_scoped(&namespace_base_scoped_options, base.id);
+                let caller_scoped = extract_scoped(&caller_base_scoped_options, base.id);
+                if ns_scoped.is_empty() && caller_scoped.is_empty() {
                     continue;
                 }
-                // Only layer fresh namespace base_<id>.* options onto bases
-                // already authorized by the caller's base_store_params.
+                // Bind base_<id>.* strictly onto authoritative manifest IDs/paths
+                // already authorized by the caller's approved prefix set.
                 let matched_grant = caller_grants
                     .iter()
                     .filter_map(|(prefix, grant_params)| {
@@ -4767,12 +4790,35 @@ impl NativeTable {
                     })
                     .max_by_key(|(specificity, _)| *specificity);
                 if let Some((_, grant_params)) = matched_grant {
-                    let mut merged = grant_params.storage_options().cloned().unwrap_or_default();
-                    merged.extend(ns_scoped);
-                    let mut updated = grant_params.clone();
+                    let grant_opts = grant_params.storage_options().cloned().unwrap_or_default();
                     let provider = grant_params
                         .get_accessor()
                         .and_then(|accessor| accessor.provider().cloned());
+                    let has_explicit_grant_config = !grant_opts.is_empty() || provider.is_some();
+                    let merged = if has_explicit_grant_config {
+                        // Explicit caller base_store_params keep precedence over
+                        // base_<id>.* while still allowing non-overlapping fresh
+                        // namespace credentials to overlay.
+                        if ns_scoped.is_empty() {
+                            continue;
+                        }
+                        let mut merged = grant_opts;
+                        for (k, v) in ns_scoped {
+                            merged.entry(k).or_insert(v);
+                        }
+                        merged
+                    } else {
+                        // Pure path authorization (e.g. ExistOk initial_bases or
+                        // durable reopen): match first-create precedence where
+                        // fresh namespace base_<id>.* overlays caller storage_options.
+                        let mut merged = caller_scoped;
+                        merged.extend(ns_scoped);
+                        merged
+                    };
+                    if merged.is_empty() && provider.is_none() {
+                        continue;
+                    }
+                    let mut updated = grant_params.clone();
                     updated.storage_options_accessor = Some(Arc::new(match provider {
                         Some(provider) => {
                             StorageOptionsAccessor::with_initial_and_provider(merged, provider)
@@ -4808,7 +4854,9 @@ impl NativeTable {
             .into());
         }
 
-        let uri = dataset.uri().to_string();
+        // Retain the catalog-resolved table root URI (matching listing opens and
+        // checkout_branch), rather than dataset.uri() which carries `/tree/<branch>`.
+        let uri = table_uri;
         let dataset = if version.is_some() {
             DatasetConsistencyWrapper::new_time_travel(dataset, read_consistency_interval)
         } else {
@@ -6105,6 +6153,16 @@ impl BaseTable for NativeTable {
     async fn base_storage_options(&self) -> Result<HashMap<String, HashMap<String, String>>> {
         let dataset = self.dataset.get().await?;
         Ok(dataset.base_storage_options())
+    }
+
+    async fn manifest_base_paths(&self) -> Result<HashMap<u32, String>> {
+        let dataset = self.dataset.get().await?;
+        Ok(dataset
+            .manifest()
+            .base_paths
+            .values()
+            .map(|base| (base.id, base.path.clone()))
+            .collect())
     }
 
     async fn index_stats(&self, index_name: &str) -> Result<Option<IndexStatistics>> {

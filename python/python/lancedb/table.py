@@ -5438,6 +5438,48 @@ def _normalize_base_store_params(
     return {prefix: dict(opts) for prefix, opts in base_store_params.items()}
 
 
+def _caller_base_store_params_for_namespace(
+    explicit_base_store_params: Optional[Dict[str, Dict[str, str]]],
+    resolved_prefixes: Iterable[str],
+    manifest_base_paths: Dict[int, str],
+    caller_storage_options: Optional[Dict[str, str]],
+    *,
+    include_caller_scoped: bool,
+) -> Optional[Dict[str, Dict[str, str]]]:
+    """Build caller-originated ``base_store_params`` for a namespace-backed table.
+
+    - Explicit caller ``base_store_params`` are preserved verbatim.
+    - Non-explicit authorized prefixes never copy live namespace-vended options.
+      When ``include_caller_scoped`` is True (for ``to_lance()``), only caller
+      ``base_<id>.*`` keys matching the authoritative manifest ``base.id`` are
+      included. When False (for durable pickle state), bare ``{}`` path grants
+      are recorded so caller ``storage_options`` travel separately and are bound
+      by manifest ID on reopen alongside fresh namespace metadata.
+    """
+    result = _normalize_base_store_params(explicit_base_store_params) or {}
+    path_to_id = {path: base_id for base_id, path in manifest_base_paths.items()}
+    caller_by_id: Dict[int, Dict[str, str]] = {}
+    if include_caller_scoped and caller_storage_options:
+        for key, value in caller_storage_options.items():
+            if key.startswith("base_"):
+                dot = key.find(".")
+                if dot > 5 and key[5:dot].isdigit():
+                    base_id = int(key[5:dot])
+                    caller_by_id.setdefault(base_id, {})[key[dot + 1 :]] = value
+
+    for prefix in resolved_prefixes:
+        if prefix in result:
+            continue
+        if include_caller_scoped:
+            base_id = path_to_id.get(prefix)
+            result[prefix] = (
+                dict(caller_by_id.get(base_id, {})) if base_id is not None else {}
+            )
+        else:
+            result[prefix] = {}
+    return result or None
+
+
 def _open_lance_dataset_at_branch(
     lance_mod: Any,
     root_uri: Optional[str],
@@ -5455,8 +5497,11 @@ def _open_lance_dataset_at_branch(
     if namespace_client is not None:
         from lance.namespace import DescribeTableRequest
 
+        # Match PyLance `lance.dataset(namespace_client=...)`: fetch location,
+        # managed_versioning, and non-vended catalog metadata, then let PyLance's
+        # LanceNamespaceStorageOptionsProvider handle dynamic refresh.
         resp = namespace_client.describe_table(
-            DescribeTableRequest(id=table_id, vend_credentials=True)
+            DescribeTableRequest(id=table_id, version=None)
         )
         root_uri = resp.location
         ns_opts = resp.storage_options or {}
@@ -5756,51 +5801,45 @@ class LanceTable(Table):
             }
         return _normalize_base_store_params(resolved)
 
-    def _durable_base_store_params(self) -> Optional[Dict[str, Dict[str, str]]]:
-        """Static per-base grants safe to persist in durable pickle state.
+    def _caller_storage_options(self) -> Optional[Dict[str, str]]:
+        merged: Dict[str, str] = {}
+        conn_opts = getattr(self._conn, "storage_options", None)
+        if conn_opts:
+            merged.update(conn_opts)
+        if self._storage_options:
+            merged.update(self._storage_options)
+        return merged or None
+
+    def _durable_base_store_params(
+        self, *, include_caller_scoped: bool = False
+    ) -> Optional[Dict[str, Dict[str, str]]]:
+        """Caller-originated per-base grants safe for durable state or ``to_lance()``.
 
         For non-namespace tables this exports the live handle's resolved caller
         grants (excluding the implicit connection DB root). For namespace-backed
-        tables, namespace-vended ``base_<id>.*`` credentials are stripped so
-        workers re-fetch fresh namespace credentials on reopen while retaining
-        caller-supplied grants and static overrides.
+        tables, live namespace-vended ``base_<id>.*`` options are never copied;
+        explicit caller ``base_store_params`` are kept verbatim and non-explicit
+        manifest bases use either bare path grants (pickle) or caller-only
+        ``base_<id>.*`` matched by authoritative manifest ``base.id`` (``to_lance``).
         """
         if not self._is_namespace_backed():
             return self._effective_base_store_params(include_connection_root=False)
         if not self._table._inner._is_native():
             return _normalize_base_store_params(self._base_store_params)
 
-        explicit = _normalize_base_store_params(self._base_store_params) or {}
         resolved = LOOP.run(self._table._base_storage_options())
-        if not resolved:
-            return explicit or None
-
-        # Collect caller-only static base_<id>.* overrides from table and
-        # connection storage_options so namespace-vended credentials never enter
-        # durable pickle state.
-        caller_raw: Dict[str, str] = {}
-        conn_opts = getattr(self._conn, "storage_options", None)
-        if conn_opts:
-            caller_raw.update(conn_opts)
-        if self._storage_options:
-            caller_raw.update(self._storage_options)
-        caller_scoped_values: Dict[str, set[str]] = {}
-        for key, value in caller_raw.items():
-            if key.startswith("base_"):
-                dot = key.find(".")
-                if dot > 5 and key[5:dot].isdigit():
-                    scoped_name = key[dot + 1 :]
-                    caller_scoped_values.setdefault(scoped_name, set()).add(value)
-
-        result: Dict[str, Dict[str, str]] = dict(explicit)
-        for prefix, opts in resolved.items():
-            if prefix in result:
-                continue
-            caller_only = {
-                k: v for k, v in opts.items() if v in caller_scoped_values.get(k, ())
-            }
-            result[prefix] = caller_only
-        return result or None
+        manifest_base_paths = (
+            LOOP.run(self._table._manifest_base_paths())
+            if include_caller_scoped
+            else {}
+        )
+        return _caller_base_store_params_for_namespace(
+            self._base_store_params,
+            resolved.keys(),
+            manifest_base_paths,
+            self._caller_storage_options(),
+            include_caller_scoped=include_caller_scoped,
+        )
 
     def _reopen_state(self) -> dict[str, Any]:
         """Arguments for ``_open_from_pickle_state``, minus the connection."""
@@ -5978,6 +6017,13 @@ class LanceTable(Table):
 
         Use PyLance 16.0.0b13 or later for cosine distances from dense PQ/SQ
         indexes in the same units as LanceDB search.
+
+        For namespace-backed tables, caller-supplied ``base_store_params`` and
+        static caller ``base_<id>.*`` overrides are forwarded; namespace-vended
+        per-base credentials are not exported into PyLance's static
+        ``base_store_params`` map because PyLance serializes them in
+        ``LanceDataset.__getstate__``. Pass explicit ``base_store_params`` in
+        ``kwargs`` when local-only static base credentials are required.
         """
         try:
             import lance
@@ -5990,9 +6036,7 @@ class LanceTable(Table):
         branch = self.current_branch()
         table_version = self.version
         # Pass caller options and let Lance resolve and refresh namespace credentials.
-        storage_options = self._conn.storage_options
-        if self._storage_options:
-            storage_options = {**(storage_options or {}), **self._storage_options}
+        storage_options = self._caller_storage_options()
 
         namespace_client = self._namespace_client
         if namespace_client is None:
@@ -6002,9 +6046,14 @@ class LanceTable(Table):
                 self._namespace_client = namespace_client
 
         if "base_store_params" not in kwargs:
-            resolved_base_params = self._effective_base_store_params(
-                include_connection_root=True
-            )
+            if self._is_namespace_backed():
+                resolved_base_params = self._durable_base_store_params(
+                    include_caller_scoped=True
+                )
+            else:
+                resolved_base_params = self._effective_base_store_params(
+                    include_connection_root=True
+                )
             if resolved_base_params:
                 kwargs["base_store_params"] = resolved_base_params
         if self._allow_external_blob_outside_bases:
@@ -8829,10 +8878,12 @@ class AsyncTable:
         *,
         namespace_path: Optional[List[str]] = None,
         namespace_client: Optional[Any] = None,
+        namespace_conn: Optional[Any] = None,
         pushdown_operations: Optional[set] = None,
         route_pushdown_to_rust: bool = False,
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
         allow_external_blob_outside_bases: bool = False,
+        storage_options: Optional[Dict[str, str]] = None,
     ):
         """Create a new AsyncTable object.
 
@@ -8844,25 +8895,32 @@ class AsyncTable:
         self._inner = table
         self._namespace_path = namespace_path or []
         self._namespace_client = namespace_client
+        self._namespace_conn = namespace_conn
         self._pushdown_operations = pushdown_operations or set()
         # See LanceTable.__init__: defer QueryTable pushdown to Rust (which emits
         # the read-freshness header) for natively-built namespace clients.
         self._route_pushdown_to_rust = route_pushdown_to_rust
         self._base_store_params = _normalize_base_store_params(base_store_params)
         self._allow_external_blob_outside_bases = allow_external_blob_outside_bases
+        self._storage_options = dict(storage_options) if storage_options else None
 
     def _set_namespace_context(
         self,
         *,
         namespace_path: Optional[List[str]] = None,
         namespace_client: Optional[Any] = None,
+        namespace_conn: Optional[Any] = None,
         pushdown_operations: Optional[set] = None,
         route_pushdown_to_rust: bool = False,
+        storage_options: Optional[Dict[str, str]] = None,
     ) -> "AsyncTable":
         self._namespace_path = namespace_path or []
         self._namespace_client = namespace_client
+        self._namespace_conn = namespace_conn
         self._pushdown_operations = pushdown_operations or set()
         self._route_pushdown_to_rust = route_pushdown_to_rust
+        if storage_options is not None:
+            self._storage_options = dict(storage_options)
         return self
 
     def __repr__(self):
@@ -9198,16 +9256,53 @@ class AsyncTable:
 
         branch = self.current_branch()
         table_version = await self.version()
+        namespace_client = self._namespace_client
+        if namespace_client is None and self._namespace_conn is not None:
+            namespace_client = await self._namespace_conn.namespace_client()
+            self._namespace_client = namespace_client
         if "base_store_params" not in kwargs:
-            resolved_base_params = _normalize_base_store_params(
-                await self._base_storage_options()
-            )
+            if namespace_client is not None:
+                resolved = await self._base_storage_options()
+                manifest_base_paths = await self._manifest_base_paths()
+                resolved_base_params = _caller_base_store_params_for_namespace(
+                    self._base_store_params,
+                    resolved.keys(),
+                    manifest_base_paths,
+                    self._storage_options,
+                    include_caller_scoped=True,
+                )
+            else:
+                resolved_base_params = _normalize_base_store_params(
+                    await self._base_storage_options()
+                )
             if resolved_base_params:
                 kwargs["base_store_params"] = resolved_base_params
         if self._allow_external_blob_outside_bases:
             read_params = dict(kwargs.get("read_params") or {})
             read_params.setdefault("allow_external_blob_outside_bases", True)
             kwargs["read_params"] = read_params
+
+        if namespace_client is not None:
+            table_id = self._namespace_path + [self.name]
+            storage_options = self._storage_options
+            if branch is not None:
+                return _open_lance_dataset_at_branch(
+                    lance,
+                    None,
+                    branch,
+                    table_version,
+                    storage_options=storage_options,
+                    namespace_client=namespace_client,
+                    table_id=table_id,
+                    **kwargs,
+                )
+            return lance.dataset(
+                version=table_version,
+                storage_options=storage_options,
+                namespace_client=namespace_client,
+                table_id=table_id,
+                **kwargs,
+            )
 
         root_uri = await self.uri()
         storage_options = await self.latest_storage_options()
@@ -9229,6 +9324,9 @@ class AsyncTable:
 
     async def _base_storage_options(self) -> Dict[str, Dict[str, str]]:
         return await self._inner.base_storage_options()
+
+    async def _manifest_base_paths(self) -> Dict[int, str]:
+        return await self._inner._manifest_base_paths()
 
     async def _set_tracking_branch(self, branch: Optional[str] = None) -> None:
         await self._inner._set_tracking_branch(branch)
@@ -11824,8 +11922,14 @@ class AsyncTable:
         """
         return AsyncBranches(
             self._inner,
+            namespace_path=self._namespace_path,
+            namespace_client=self._namespace_client,
+            namespace_conn=self._namespace_conn,
+            pushdown_operations=self._pushdown_operations,
+            route_pushdown_to_rust=self._route_pushdown_to_rust,
             base_store_params=self._base_store_params,
             allow_external_blob_outside_bases=self._allow_external_blob_outside_bases,
+            storage_options=self._storage_options,
         )
 
     def current_branch(self) -> Optional[str]:
@@ -12755,12 +12859,24 @@ class AsyncBranches:
         self,
         table,
         *,
+        namespace_path: Optional[List[str]] = None,
+        namespace_client: Optional[Any] = None,
+        namespace_conn: Optional[Any] = None,
+        pushdown_operations: Optional[set] = None,
+        route_pushdown_to_rust: bool = False,
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
         allow_external_blob_outside_bases: bool = False,
+        storage_options: Optional[Dict[str, str]] = None,
     ):
         self._table = table
+        self._namespace_path = namespace_path or []
+        self._namespace_client = namespace_client
+        self._namespace_conn = namespace_conn
+        self._pushdown_operations = pushdown_operations or set()
+        self._route_pushdown_to_rust = route_pushdown_to_rust
         self._base_store_params = _normalize_base_store_params(base_store_params)
         self._allow_external_blob_outside_bases = allow_external_blob_outside_bases
+        self._storage_options = dict(storage_options) if storage_options else None
 
     async def list(self) -> Dict[str, Any]:
         """List all branches, mapping name to branch metadata."""
@@ -12799,8 +12915,14 @@ class AsyncBranches:
         )
         return AsyncTable(
             inner,
+            namespace_path=self._namespace_path,
+            namespace_client=self._namespace_client,
+            namespace_conn=self._namespace_conn,
+            pushdown_operations=self._pushdown_operations,
+            route_pushdown_to_rust=self._route_pushdown_to_rust,
             base_store_params=self._base_store_params,
             allow_external_blob_outside_bases=self._allow_external_blob_outside_bases,
+            storage_options=self._storage_options,
         )
 
     async def checkout(self, name: str, version: Optional[int] = None) -> "AsyncTable":
@@ -12817,8 +12939,14 @@ class AsyncBranches:
         """
         return AsyncTable(
             await self._table.branches.checkout(name, version),
+            namespace_path=self._namespace_path,
+            namespace_client=self._namespace_client,
+            namespace_conn=self._namespace_conn,
+            pushdown_operations=self._pushdown_operations,
+            route_pushdown_to_rust=self._route_pushdown_to_rust,
             base_store_params=self._base_store_params,
             allow_external_blob_outside_bases=self._allow_external_blob_outside_bases,
+            storage_options=self._storage_options,
         )
 
     async def delete(self, name: str) -> None:

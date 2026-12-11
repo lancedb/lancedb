@@ -4112,6 +4112,30 @@ async def test_branch_to_lance_and_pickle_ignore_later_main_external_base(tmp_pa
     async_branch = await async_db.open_table("items", branch="exp")
     assert (await async_branch.to_lance()).to_table()["id"].to_pylist() == [1, 2]
 
+    # Async namespace connection must also open named branches via the
+    # catalog-resolved table root and preserve namespace_client/table_id
+    # instead of double-appending `/tree/<branch>`.
+    ns_root = str(tmp_path / "ns")
+    async_ns_db = lancedb.connect_namespace_async("dir", {"root": ns_root})
+    ns_main = await async_ns_db.create_table("ns_items", data=[{"id": 1}])
+    ns_branch = await ns_main.branches.create("exp")
+    await ns_branch.add([{"id": 2}])
+    # Mutate `main` with an external base after `exp` forked.
+    sync_ns_db = lancedb.connect_namespace("dir", {"root": ns_root})
+    sync_ns_db.open_table("ns_items").add_bases(later_base.as_uri())
+
+    # Convert both the handle returned by branches.create() and a handle opened
+    # directly at branch="exp" through the async namespace connection.
+    for handle in (
+        ns_branch,
+        await async_ns_db.open_table("ns_items", branch="exp"),
+    ):
+        ds = await handle.to_lance()
+        assert ds.to_table()["id"].to_pylist() == [1, 2]
+        assert ds._namespace_client is not None
+        assert ds._table_id == ["ns_items"]
+        assert "/tree/exp/tree/exp" not in ds.uri
+
 
 def test_namespace_reopen_state_omits_vended_base_credentials(tmp_path):
     from lance_namespace import (
@@ -4120,6 +4144,8 @@ def test_namespace_reopen_state_omits_vended_base_credentials(tmp_path):
         LanceNamespace,
     )
     from lancedb.namespace import LanceNamespaceDBConnection
+
+    pytest.importorskip("lance")
 
     class BaseVendingNamespace(LanceNamespace):
         def __init__(self, location):
@@ -4132,63 +4158,125 @@ def test_namespace_reopen_state_omits_vended_base_credentials(tmp_path):
             return DeclareTableResponse(
                 location=self.location,
                 storage_options={
-                    "base_1.vended_secret": "ephemeral-v1",
+                    "base_1.vended_opt": "ephemeral-b1-v1",
                     "base_1.shared_key": "namespace-wins",
+                    "base_2.vended_opt": "ephemeral-b2-v1",
+                    "base_2.same_value_key": "same-static-value",
                 },
             )
 
         def describe_table(self, request):
+            opts = (
+                {
+                    "base_1.vended_opt": "ephemeral-b1-v2",
+                    "base_1.shared_key": "namespace-fresh",
+                    "base_2.vended_opt": "ephemeral-b2-v2",
+                    "base_2.same_value_key": "same-static-value",
+                }
+                if getattr(request, "vend_credentials", False)
+                else None
+            )
             return DescribeTableResponse(
                 location=self.location,
-                storage_options={
-                    "base_1.vended_secret": "ephemeral-v2",
-                    "base_1.shared_key": "namespace-fresh",
-                },
+                storage_options=opts,
             )
 
-    base_dir, clip, payload = _initial_base_payloads(tmp_path)
+    base1 = tmp_path / "base1"
+    base2 = tmp_path / "base2"
+    base1.mkdir()
+    base2.mkdir()
+    clip1 = base1 / "clip1.bin"
+    clip2 = base2 / "clip2.bin"
+    clip1.write_bytes(b"first-payload")
+    clip2.write_bytes(b"second-payload")
     schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("video")])
     rows = pa.RecordBatch.from_arrays(
         [
-            pa.array([1], pa.int64()),
-            lancedb.blob_uri_array([clip.as_uri()], positions=[0], sizes=[6]),
+            pa.array([1, 2], pa.int64()),
+            lancedb.blob_uri_array([clip1.as_uri(), clip2.as_uri()]),
         ],
         schema=schema,
     )
     ns = BaseVendingNamespace((tmp_path / "table.lance").as_uri())
     db = LanceNamespaceDBConnection(ns)
 
+    # First create assigns base_1 -> base1, base_2 -> base2.
+    # Caller sets `base_1.same_value_key = "same-static-value"`, matching the
+    # key/value that namespace vends for base_2 — durable state and to_lance()
+    # must track provenance by authoritative manifest base ID, never by value.
     table = db.create_table(
         "videos",
         data=rows,
         schema=schema,
-        initial_bases=[lancedb.BasePath(base_dir.as_uri(), name="base", id=1)],
-        storage_options={"base_1.caller_only": "keep-caller"},
+        initial_bases=[
+            lancedb.BasePath(base1.as_uri(), name="b1"),
+            lancedb.BasePath(base2.as_uri(), name="b2"),
+        ],
+        storage_options={
+            "base_1.caller_only": "keep-caller",
+            "base_1.same_value_key": "same-static-value",
+        },
     )
     durable = table._reopen_state()["base_store_params"]
-    assert durable == {base_dir.as_uri(): {"caller_only": "keep-caller"}}
-    assert "vended_secret" not in durable[base_dir.as_uri()]
+    assert durable == {base1.as_uri(): {}, base2.as_uri(): {}}
+    assert table._reopen_state()["storage_options"] == {
+        "base_1.caller_only": "keep-caller",
+        "base_1.same_value_key": "same-static-value",
+    }
 
-    # Reopening via ExistOk with the same request must still succeed and read bytes.
+    # Converted PyLance dataset must retain caller's base_1.* options by
+    # authoritative manifest ID, must NOT bleed same_value_key onto base_2,
+    # and must NOT persist namespace-vended base options into its pickle state.
+    ds = table.to_lance()
+    ds_base_opts = ds._ds._base_storage_options()
+    assert ds_base_opts[base1.as_uri()] == {
+        "caller_only": "keep-caller",
+        "same_value_key": "same-static-value",
+    }
+    assert ds_base_opts[base2.as_uri()] == {}
+    ds_state_repr = repr(ds.__getstate__())
+    assert "ephemeral-b1" not in ds_state_repr
+    assert "ephemeral-b2" not in ds_state_repr
+    ds_hits = ds.take_blobs("video", indices=[0, 1])
+    assert [blob.readall() for blob in ds_hits] == [b"first-payload", b"second-payload"]
+
+    # Reopening via ExistOk with SWAPPED initial_bases order must bind fresh
+    # namespace options strictly by authoritative manifest IDs (1->b1, 2->b2).
     retried = db.create_table(
         "videos",
         data=rows,
         schema=schema,
-        initial_bases=[lancedb.BasePath(base_dir.as_uri(), name="base", id=1)],
-        storage_options={"base_1.caller_only": "keep-caller"},
+        initial_bases=[
+            lancedb.BasePath(base2.as_uri(), name="b2"),
+            lancedb.BasePath(base1.as_uri(), name="b1"),
+        ],
+        storage_options={
+            "base_1.caller_only": "keep-caller",
+            "base_1.same_value_key": "same-static-value",
+        },
         exist_ok=True,
     )
     hits = retried.search().with_row_id(True).to_arrow()
-    assert retried.fetch_blobs("video", hits).to_pylist() == [payload[:6]]
-    # Live effective options reflect fresh describe_table metadata, while
-    # durable reopen state still omits namespace-vended credentials.
+    assert retried.fetch_blobs("video", hits).to_pylist() == [
+        b"first-payload",
+        b"second-payload",
+    ]
     effective = retried._effective_base_store_params()
-    assert effective[base_dir.as_uri()]["vended_secret"] == "ephemeral-v2"
-    assert effective[base_dir.as_uri()]["shared_key"] == "namespace-fresh"
-    assert effective[base_dir.as_uri()]["caller_only"] == "keep-caller"
+    assert effective[base1.as_uri()]["vended_opt"] == "ephemeral-b1-v2"
+    assert effective[base1.as_uri()]["shared_key"] == "namespace-fresh"
+    assert effective[base1.as_uri()]["caller_only"] == "keep-caller"
+    assert effective[base2.as_uri()]["vended_opt"] == "ephemeral-b2-v2"
+    assert "caller_only" not in effective[base2.as_uri()]
     assert retried._reopen_state()["base_store_params"] == {
-        base_dir.as_uri(): {"caller_only": "keep-caller"}
+        base1.as_uri(): {},
+        base2.as_uri(): {},
     }
+    # Verify LanceDataset.__getstate__() (used by pickle) contains no vended
+    # per-base credentials and preserves exact per-ID caller base bindings.
+    ds_state = ds.__getstate__()
+    assert ds_state[6] == ds_base_opts
+    assert "ephemeral-b1" not in repr(ds_state)
+    assert "ephemeral-b2" not in repr(ds_state)
 
 
 @pytest.mark.asyncio

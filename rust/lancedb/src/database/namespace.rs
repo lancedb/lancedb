@@ -363,7 +363,6 @@ impl Database for LanceNamespaceDatabase {
                 let describe_request = DescribeTableRequest {
                     id: Some(table_id.clone()),
                     check_declared: Some(true),
-                    vend_credentials: Some(true),
                     ..Default::default()
                 };
                 let describe_result = self.namespace.describe_table(describe_request).await;
@@ -373,11 +372,10 @@ impl Database for LanceNamespaceDatabase {
                     .as_ref()
                     .is_ok_and(|r| r.is_only_declared != Some(true));
                 if is_realized {
-                    let describe_storage_options = describe_result
+                    let namespace_returned_options = describe_result
                         .ok()
                         .and_then(|r| r.storage_options)
-                        .or_else(|| Some(self.storage_options.clone()))
-                        .filter(|o| !o.is_empty());
+                        .is_some();
                     let CreateTableMode::ExistOk(callback) =
                         std::mem::replace(&mut request.mode, CreateTableMode::Create)
                     else {
@@ -392,29 +390,85 @@ impl Database for LanceNamespaceDatabase {
                         namespace_client: None,
                         managed_versioning: None,
                     };
-                    let req = (callback)(req);
+                    let mut req = (callback)(req);
+                    // Separate path authorization from credential resolution:
+                    // authorize explicit caller prefix grants (preserving their
+                    // params intact) plus bare path grants for requested
+                    // initial_bases without guessing manifest IDs from the new
+                    // request order. Forward caller static base_<id>.* options
+                    // so open_from_namespace binds both caller and fresh
+                    // namespace base_<id>.* strictly by authoritative existing
+                    // manifest base IDs.
                     let exist_ok_grants = if let Some(write_params) =
                         request.write_options.lance_write_params.as_ref()
                     {
-                        // Match first-create option sources and precedence:
-                        // caller options overlaid by fresh namespace options
-                        // (or connection options when namespace returns none).
-                        let mut effective_options = write_params
+                        let mut caller_scoped_opts: HashMap<String, String> = write_params
                             .store_params
                             .as_ref()
                             .and_then(ObjectStoreParams::storage_options)
-                            .cloned()
-                            .unwrap_or_default();
-                        if let Some(ns_opts) = describe_storage_options {
-                            effective_options.extend(ns_opts);
+                            .into_iter()
+                            .flatten()
+                            .filter(|(k, _)| {
+                                lance_io::object_store::parse_base_scoped_key(k).is_some()
+                            })
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        if !namespace_returned_options {
+                            for (k, v) in &self.storage_options {
+                                if lance_io::object_store::parse_base_scoped_key(k).is_some() {
+                                    caller_scoped_opts.insert(k.clone(), v.clone());
+                                }
+                            }
                         }
+                        if !caller_scoped_opts.is_empty() {
+                            let store_options = req
+                                .lance_read_params
+                                .get_or_insert_with(Default::default)
+                                .store_options
+                                .get_or_insert_with(ObjectStoreParams::default);
+                            let mut merged =
+                                store_options.storage_options().cloned().unwrap_or_default();
+                            for (k, v) in caller_scoped_opts {
+                                merged.entry(k).or_insert(v);
+                            }
+                            let provider = store_options
+                                .get_accessor()
+                                .and_then(|a| a.provider().cloned());
+                            store_options.storage_options_accessor =
+                                Some(Arc::new(match provider {
+                                    Some(provider) => {
+                                        StorageOptionsAccessor::with_initial_and_provider(
+                                            merged, provider,
+                                        )
+                                    }
+                                    None => StorageOptionsAccessor::with_static_options(merged),
+                                }));
+                        }
+
                         let caller_grants =
                             write_params.base_store_params.clone().unwrap_or_default();
-                        crate::database::base_store_params_for_initial_bases(
-                            &caller_grants,
-                            write_params.initial_bases.as_deref(),
-                            &effective_options,
-                        )
+                        let mut grants = caller_grants.clone();
+                        if let Some(initial_bases) = write_params.initial_bases.as_deref() {
+                            for base in initial_bases {
+                                let already_granted =
+                                    caller_grants.iter().any(|(prefix, params)| {
+                                        lance_io::object_store::storage_prefix_match(
+                                            prefix,
+                                            &base.path,
+                                            params.storage_options(),
+                                        )
+                                        .ok()
+                                        .flatten()
+                                        .is_some()
+                                    });
+                                if !already_granted {
+                                    grants
+                                        .entry(base.path.clone())
+                                        .or_insert_with(ObjectStoreParams::default);
+                                }
+                            }
+                        }
+                        grants
                     } else {
                         HashMap::new()
                     };
@@ -2788,5 +2842,183 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, crate::Error::Schema { .. }), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn namespace_exist_ok_reordered_initial_bases_binds_by_manifest_id_and_preserves_explicit_grant()
+     {
+        use lance_namespace::models::{
+            DeclareTableRequest, DeclareTableResponse, DescribeTableRequest, DescribeTableResponse,
+        };
+
+        #[derive(Debug)]
+        struct VendingBaseNamespace {
+            inner: Arc<dyn LanceNamespace>,
+            vended_options: HashMap<String, String>,
+        }
+
+        #[async_trait::async_trait]
+        impl LanceNamespace for VendingBaseNamespace {
+            fn namespace_id(&self) -> String {
+                format!("vending:{}", self.inner.namespace_id())
+            }
+
+            async fn declare_table(
+                &self,
+                request: DeclareTableRequest,
+            ) -> lance_core::Result<DeclareTableResponse> {
+                let mut resp = self.inner.declare_table(request).await?;
+                resp.storage_options = Some(self.vended_options.clone());
+                Ok(resp)
+            }
+
+            async fn describe_table(
+                &self,
+                request: DescribeTableRequest,
+            ) -> lance_core::Result<DescribeTableResponse> {
+                let mut resp = self.inner.describe_table(request).await?;
+                resp.storage_options = Some(self.vended_options.clone());
+                Ok(resp)
+            }
+        }
+
+        let ns_dir = tempfile::tempdir().unwrap();
+        let base_a = tempfile::tempdir().unwrap();
+        let base_b = tempfile::tempdir().unwrap();
+        let uri_a = url::Url::from_directory_path(base_a.path())
+            .unwrap()
+            .to_string();
+        let uri_b = url::Url::from_directory_path(base_b.path())
+            .unwrap()
+            .to_string();
+
+        let inner_ns = Arc::new(
+            lance_namespace_impls::DirectoryNamespaceBuilder::new(ns_dir.path().to_str().unwrap())
+                .build()
+                .await
+                .unwrap(),
+        );
+        let ns: Arc<dyn LanceNamespace> = Arc::new(VendingBaseNamespace {
+            inner: inner_ns,
+            vended_options: HashMap::from([
+                ("base_1.only_for_a".to_string(), "token-a".to_string()),
+                ("base_1.shared".to_string(), "ns-a".to_string()),
+                ("base_2.only_for_b".to_string(), "token-b".to_string()),
+                ("base_2.shared".to_string(), "ns-b".to_string()),
+            ]),
+        });
+        let db = LanceNamespaceDatabase::from_namespace_client(
+            ns,
+            "reordered-exist-ok".into(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            None,
+            HashSet::new(),
+        );
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![10, 20]))]).unwrap();
+
+        // First create registers auto-IDs: base_1 = uri_a, base_2 = uri_b.
+        db.create_table(crate::database::CreateTableRequest {
+            name: "items".into(),
+            namespace_path: vec![],
+            data: Box::new(batch.clone()),
+            mode: crate::database::CreateTableMode::Create,
+            write_options: crate::table::WriteOptions {
+                lance_write_params: Some(lance::dataset::WriteParams {
+                    initial_bases: Some(vec![
+                        lance_table::format::BasePath {
+                            id: 0,
+                            name: Some("a".to_string()),
+                            path: uri_a.clone(),
+                            is_dataset_root: false,
+                        },
+                        lance_table::format::BasePath {
+                            id: 0,
+                            name: Some("b".to_string()),
+                            path: uri_b.clone(),
+                            is_dataset_root: false,
+                        },
+                    ]),
+                    ..Default::default()
+                }),
+            },
+            location: None,
+            namespace_client: None,
+        })
+        .await
+        .unwrap();
+
+        // Retry with SWAPPED auto-ID order [uri_b, uri_a] AND an explicit
+        // caller grant for uri_a with `shared = "caller-explicit"`.
+        let retried = db
+            .create_table(crate::database::CreateTableRequest {
+                name: "items".into(),
+                namespace_path: vec![],
+                data: Box::new(batch),
+                mode: crate::database::CreateTableMode::exist_ok(|req| req),
+                write_options: crate::table::WriteOptions {
+                    lance_write_params: Some(lance::dataset::WriteParams {
+                        initial_bases: Some(vec![
+                            lance_table::format::BasePath {
+                                id: 0,
+                                name: Some("b".to_string()),
+                                path: uri_b.clone(),
+                                is_dataset_root: false,
+                            },
+                            lance_table::format::BasePath {
+                                id: 0,
+                                name: Some("a".to_string()),
+                                path: uri_a.clone(),
+                                is_dataset_root: false,
+                            },
+                        ]),
+                        base_store_params: Some(HashMap::from([(
+                            uri_a.clone(),
+                            ObjectStoreParams {
+                                storage_options_accessor: Some(Arc::new(
+                                    StorageOptionsAccessor::with_static_options(HashMap::from([(
+                                        "shared".to_string(),
+                                        "caller-explicit".to_string(),
+                                    )])),
+                                )),
+                                ..Default::default()
+                            },
+                        )])),
+                        ..Default::default()
+                    }),
+                },
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap();
+
+        let opts = retried.base_storage_options().await.unwrap();
+        let opts_a = opts.get(&uri_a).expect("uri_a should be bound");
+        let opts_b = opts.get(&uri_b).expect("uri_b should be bound");
+
+        // Authoritative manifest IDs must bind base_1.* to uri_a and base_2.*
+        // to uri_b (never cross-bound despite swapped request order), and the
+        // explicit caller grant key must keep precedence over namespace.
+        assert_eq!(
+            opts_a.get("only_for_a").map(String::as_str),
+            Some("token-a")
+        );
+        assert!(!opts_a.contains_key("only_for_b"));
+        assert_eq!(
+            opts_a.get("shared").map(String::as_str),
+            Some("caller-explicit")
+        );
+
+        assert_eq!(
+            opts_b.get("only_for_b").map(String::as_str),
+            Some("token-b")
+        );
+        assert!(!opts_b.contains_key("only_for_a"));
+        assert_eq!(opts_b.get("shared").map(String::as_str), Some("ns-b"));
     }
 }

@@ -1392,11 +1392,17 @@ class AsyncLanceNamespaceDBConnection:
             initial_bases=initial_bases,
             allow_external_blob_outside_bases=allow_external_blob_outside_bases,
         )
+        caller_storage_options = {
+            **(self.storage_options or {}),
+            **(storage_options or {}),
+        } or None
         return table._set_namespace_context(
             namespace_path=namespace_path,
             namespace_client=self._namespace_client,
+            namespace_conn=self,
             pushdown_operations=self._namespace_client_pushdown_operations,
             route_pushdown_to_rust=self._route_pushdown_to_rust,
+            storage_options=caller_storage_options,
         )
 
     async def open_table(
@@ -1431,11 +1437,17 @@ class AsyncLanceNamespaceDBConnection:
                 table_id = namespace_path + [name]
                 raise TableNotFoundError(f"Table not found: {'$'.join(table_id)}")
             raise
+        caller_storage_options = {
+            **(self.storage_options or {}),
+            **(storage_options or {}),
+        } or None
         return table._set_namespace_context(
             namespace_path=namespace_path,
             namespace_client=self._namespace_client,
+            namespace_conn=self,
             pushdown_operations=self._namespace_client_pushdown_operations,
             route_pushdown_to_rust=self._route_pushdown_to_rust,
+            storage_options=caller_storage_options,
         )
 
     async def create_materialized_view(

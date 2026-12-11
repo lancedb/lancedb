@@ -1239,53 +1239,81 @@ impl Database for ListingDatabase {
             .lance_write_params
             .clone()
             .unwrap_or_default();
-        let caller_base_store_params = write_params.base_store_params.clone().unwrap_or_default();
+        let caller_had_db_root_grant = write_params
+            .base_store_params
+            .as_ref()
+            .is_some_and(|grants| grants.contains_key(&self.uri));
         let overrides = take_request_creation_overrides(&mut write_params)?;
         let write_params = self.prepare_write_params(&request, write_params, overrides);
         let exist_ok_base_store_params = if matches!(request.mode, CreateTableMode::ExistOk(_)) {
+            // Evaluate initial_bases against the effective base_store_params
+            // produced by prepare_write_params (including the implicit DB-root
+            // grant when the table lives under the DB root), so under-root
+            // initial_bases match the DB root just like first create instead of
+            // getting shadowed by a narrower empty binding.
+            let effective_grants = write_params.base_store_params.clone().unwrap_or_default();
             let effective_options = write_params
                 .store_params
                 .as_ref()
                 .and_then(ObjectStoreParams::storage_options)
                 .cloned()
                 .unwrap_or_default();
-            crate::database::base_store_params_for_initial_bases(
-                &caller_base_store_params,
+            let mut grants = crate::database::base_store_params_for_initial_bases(
+                &effective_grants,
                 write_params.initial_bases.as_deref(),
                 &effective_options,
-            )
+            );
+            // If the DB-root entry was synthesized by prepare_write_params
+            // rather than supplied explicitly by the caller, let
+            // open_table_with_base_grants synthesize it from the reopened
+            // ReadParams so ExistOk callback read params take effect.
+            if !caller_had_db_root_grant {
+                grants.remove(&self.uri);
+            }
+            grants
         } else {
             HashMap::new()
         };
 
         let data_schema = request.data.arrow_schema();
 
-        // For ExistOk with initial_bases, check whether the table already exists
-        // before invoking Dataset::write so Lance's fresh-create write_params stay
-        // unmodified (allowing Lance to assign final IDs and derive per-base
-        // bindings) while retries on an existing table still authorize initial_bases.
-        if matches!(request.mode, CreateTableMode::ExistOk(_))
+        // When initial_bases are present in Create/ExistOk mode, check table
+        // existence via the commit handler's latest-location lookup rather than
+        // opening the dataset: this avoids validating external bases before an
+        // ExistOk callback can supply OpenTableRequest read params, while
+        // keeping fresh-create write_params unmodified for Lance to assign IDs.
+        if !matches!(request.mode, CreateTableMode::Overwrite)
             && write_params.initial_bases.is_some()
         {
-            let probe_req = OpenTableRequest {
-                name: request.name.clone(),
-                namespace_path: request.namespace_path.clone(),
-                index_cache_size: None,
-                lance_read_params: None,
-                location: request.location.clone(),
-                namespace_client: None,
-                managed_versioning: None,
+            use crate::utils::PatchStoreParam;
+
+            let probe_store_params = match self.store_wrapper.clone() {
+                Some(wrapper) => Some(write_params.store_params.clone().unwrap_or_default())
+                    .patch_with_store_wrapper(wrapper)?
+                    .unwrap_or_default(),
+                None => write_params.store_params.clone().unwrap_or_default(),
             };
-            let probe = if exist_ok_base_store_params.is_empty() {
-                self.open_table(probe_req).await
-            } else {
-                self.open_table_with_base_store_params(
-                    probe_req,
-                    exist_ok_base_store_params.clone(),
-                )
+            let (probe_store, probe_base_path) = ObjectStore::from_uri_and_params(
+                self.session.store_registry(),
+                &table_uri,
+                &probe_store_params,
+            )
+            .await?;
+            let commit_handler = match write_params.commit_handler.clone() {
+                Some(handler) => handler,
+                None => {
+                    lance_table::io::commit::commit_handler_from_url_and_store(
+                        &table_uri,
+                        &Some(probe_store_params),
+                        &probe_store,
+                    )
+                    .await?
+                }
+            };
+            match commit_handler
+                .resolve_latest_location(&probe_base_path, &probe_store)
                 .await
-            };
-            match probe {
+            {
                 Ok(_) => {
                     return self
                         .handle_table_exists(
@@ -1298,8 +1326,8 @@ impl Database for ListingDatabase {
                         )
                         .await;
                 }
-                Err(Error::TableNotFound { .. }) => {}
-                Err(err) => return Err(err),
+                Err(lance::Error::NotFound { .. } | lance::Error::DatasetNotFound { .. }) => {}
+                Err(err) => return Err(err.into()),
             }
         }
 
@@ -4658,7 +4686,7 @@ mod tests {
             .to_string();
 
         let db = ListingDatabase::connect_with_options(&ConnectRequest {
-            uri: db_dir.path().to_str().unwrap().to_string(),
+            uri: format!("file://{}", db_dir.path().to_str().unwrap()),
             #[cfg(feature = "remote")]
             client_config: Default::default(),
             options: HashMap::new(),
@@ -4826,5 +4854,135 @@ mod tests {
             .unwrap();
         assert_eq!(branch_table.count_rows(None).await.unwrap(), 2);
         assert_eq!(branch_table.version().await.unwrap(), v1);
+    }
+
+    #[tokio::test]
+    async fn create_table_exist_ok_preserves_db_root_grant_and_runs_callback_with_initial_bases() {
+        let db_dir = tempdir().unwrap();
+        let under_root_base = db_dir.path().join("shared_media");
+        std::fs::create_dir_all(&under_root_base).unwrap();
+        let under_root_uri = url::Url::from_directory_path(&under_root_base)
+            .unwrap()
+            .to_string();
+        let extra_external_dir = tempdir().unwrap();
+        let extra_external_uri = url::Url::from_directory_path(extra_external_dir.path())
+            .unwrap()
+            .to_string();
+
+        let db = ListingDatabase::connect_with_options(&ConnectRequest {
+            uri: format!("file://{}", db_dir.path().to_str().unwrap()),
+            #[cfg(feature = "remote")]
+            client_config: Default::default(),
+            options: HashMap::from([("db_root_opt".to_string(), "from-db-root".to_string())]),
+            namespace_client_properties: Default::default(),
+            manifest_enabled: false,
+            read_consistency_interval: None,
+            session: None,
+        })
+        .await
+        .unwrap();
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![1, 2]))])
+                .unwrap();
+        let initial_bases = vec![lance_table::format::BasePath {
+            id: 1,
+            name: Some("under_root".to_string()),
+            path: under_root_uri.clone(),
+            is_dataset_root: false,
+        }];
+        let make_write_options = || crate::table::WriteOptions {
+            lance_write_params: Some(lance::dataset::WriteParams {
+                initial_bases: Some(initial_bases.clone()),
+                ..Default::default()
+            }),
+        };
+
+        let created = db
+            .create_table(CreateTableRequest {
+                name: "items".to_string(),
+                namespace_path: vec![],
+                data: Box::new(batch.clone()),
+                mode: CreateTableMode::Create,
+                write_options: make_write_options(),
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap();
+        let created_native = created.as_any().downcast_ref::<NativeTable>().unwrap();
+        let created_base_opts = created_native.base_storage_options().await.unwrap();
+        assert!(
+            !created_base_opts.contains_key(&under_root_uri),
+            "under-root initial_base should rely on DB root grant on first create: {created_base_opts:?}"
+        );
+
+        // Retry with ExistOk must also inherit the DB root grant without
+        // shadowing under_root_uri with a narrower empty binding.
+        let retried = db
+            .create_table(CreateTableRequest {
+                name: "items".to_string(),
+                namespace_path: vec![],
+                data: Box::new(batch.clone()),
+                mode: CreateTableMode::exist_ok(|req| req),
+                write_options: make_write_options(),
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap();
+        let retried_native = retried.as_any().downcast_ref::<NativeTable>().unwrap();
+        let retried_base_opts = retried_native.base_storage_options().await.unwrap();
+        assert!(
+            !retried_base_opts.contains_key(&under_root_uri),
+            "ExistOk must not shadow DB root grant with a narrower empty binding: {retried_base_opts:?}"
+        );
+        assert_eq!(
+            retried_base_opts
+                .get(&db.uri)
+                .and_then(|opts| opts.get("db_root_opt"))
+                .map(String::as_str),
+            Some("from-db-root")
+        );
+
+        // Now attach an external base that the initial_bases request does NOT
+        // authorize; ExistOk callback must still be invoked so it can supply
+        // ReadParams (e.g. allow_external_blob_outside_bases) to open the table.
+        created_native
+            .add_bases(vec![lance_table::format::BasePath {
+                id: 0,
+                name: Some("later_external".to_string()),
+                path: extra_external_uri,
+                is_dataset_root: false,
+            }])
+            .await
+            .unwrap();
+
+        let callback_invoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = callback_invoked.clone();
+        let reopened_via_callback = db
+            .create_table(CreateTableRequest {
+                name: "items".to_string(),
+                namespace_path: vec![],
+                data: Box::new(batch),
+                mode: CreateTableMode::exist_ok(move |mut req| {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let mut read_params = req.lance_read_params.unwrap_or_default();
+                    read_params.allow_external_blob_outside_bases = true;
+                    req.lance_read_params = Some(read_params);
+                    req
+                }),
+                write_options: make_write_options(),
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            callback_invoked.load(std::sync::atomic::Ordering::SeqCst),
+            "ExistOk callback must run before opening an existing table"
+        );
+        assert_eq!(reopened_via_callback.count_rows(None).await.unwrap(), 2);
     }
 }
