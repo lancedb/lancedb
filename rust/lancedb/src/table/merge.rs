@@ -2368,6 +2368,81 @@ mod lsm_tests {
     }
 
     #[tokio::test]
+    async fn lsm_merge_insert_rejects_empty_json_input_with_missing_column() {
+        use arrow_array::ArrayRef;
+        use lance_arrow::json::{JsonArray, json_field};
+
+        let table_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            json_field("payload", true),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let seed_json: ArrayRef = Arc::new(
+            JsonArray::try_from_iter([Some(r#"{"k":1}"#)])
+                .unwrap()
+                .into_inner(),
+        );
+        let seed = RecordBatch::try_new(
+            table_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                seed_json,
+                Arc::new(Int64Array::from(vec![10])),
+            ],
+        )
+        .unwrap();
+
+        let dir = tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let table = conn.create_table("t", seed).execute().await.unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+
+        // Empty input with a JSON text column but missing required column `value`
+        // must still be rejected upfront, matching non-JSON RTE inputs.
+        let missing_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("payload", DataType::Utf8, true),
+        ]));
+        let missing_reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            vec![Ok(RecordBatch::new_empty(missing_schema.clone()))],
+            missing_schema,
+        ));
+        let mut builder = table.merge_insert(&["id"]);
+        builder
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let error = builder
+            .execute(missing_reader)
+            .await
+            .expect_err("empty JSON RTE merge_insert with missing column must fail");
+        assert!(
+            matches!(error, Error::InvalidInput { ref message } if message.contains("missing column 'value'")),
+            "{error}"
+        );
+
+        // A valid empty input with JSON text still succeeds with 0 rows.
+        let valid_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("payload", DataType::Utf8, true),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let valid_reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            vec![Ok(RecordBatch::new_empty(valid_schema.clone()))],
+            valid_schema,
+        ));
+        let mut builder = table.merge_insert(&["id"]);
+        builder
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let result = builder.execute(valid_reader).await.unwrap();
+        assert_eq!(result.num_rows, 0);
+    }
+
+    #[tokio::test]
     async fn lsm_merge_insert_validates_nested_json_before_writing() {
         use arrow_array::{Array, ArrayRef, LargeBinaryArray, ListArray, NullArray, StructArray};
         use arrow_buffer::OffsetBuffer;

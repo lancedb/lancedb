@@ -819,11 +819,16 @@ pub(crate) async fn execute_lsm_merge_insert(
         .fields()
         .iter()
         .any(|field| has_arrow_json_fields(field));
-    if !encode_json {
-        // Validate the source schema upfront so empty inputs with missing,
-        // unknown, duplicate, or mistyped columns are rejected too.
-        align_batch_schema(RecordBatch::new_empty(stream_schema), &target_schema)?;
-    }
+    // Validate the source schema upfront (after converting Arrow JSON fields to
+    // their physical JSONB storage type) so empty inputs with missing, unknown,
+    // duplicate, or mistyped columns are rejected too.
+    let empty_batch = RecordBatch::new_empty(stream_schema);
+    let empty_batch = if encode_json {
+        convert_json_columns(&empty_batch).map_err(|source| Error::Arrow { source })?
+    } else {
+        empty_batch
+    };
+    align_batch_schema(empty_batch, &target_schema)?;
 
     // Collect, align and shard-validate the whole input before writing
     // anything. `ShardWriter::put` is atomic over the batch vector, so any
