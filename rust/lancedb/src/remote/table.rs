@@ -4653,6 +4653,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
     }
 
     async fn flush_rte(&self) -> Result<()> {
+        self.check_mutable().await?;
         let request = self
             .client
             .post(&format!("/v1/table/{}/flush_rte/", self.identifier));
@@ -4661,6 +4662,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
     }
 
     async fn compact_rte(&self) -> Result<()> {
+        self.check_mutable().await?;
         let request = self
             .client
             .post(&format!("/v1/table/{}/compact_rte/", self.identifier));
@@ -17111,6 +17113,66 @@ mod tests {
                 .unwrap()
         });
         assert!(table.get_rte_stats(false).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_flush_compact_checkpoint_rte_rejected_when_checked_out() {
+        let flush_calls = Arc::new(AtomicUsize::new(0));
+        let compact_calls = Arc::new(AtomicUsize::new(0));
+        let stats_calls = Arc::new(AtomicUsize::new(0));
+        let flush_calls_clone = flush_calls.clone();
+        let compact_calls_clone = compact_calls.clone();
+        let stats_calls_clone = stats_calls.clone();
+
+        let table =
+            Table::new_with_handler("my_table", move |request| match request.url().path() {
+                "/v1/table/my_table/describe/" => http::Response::builder()
+                    .status(200)
+                    .body(r#"{"version":42,"schema":{"fields":[]}}"#.to_string())
+                    .unwrap(),
+                "/v1/table/my_table/flush_rte/" => {
+                    flush_calls_clone.fetch_add(1, Ordering::SeqCst);
+                    accepted()
+                }
+                "/v1/table/my_table/compact_rte/" => {
+                    compact_calls_clone.fetch_add(1, Ordering::SeqCst);
+                    accepted()
+                }
+                "/v1/table/my_table/get_rte_stats/" => {
+                    stats_calls_clone.fetch_add(1, Ordering::SeqCst);
+                    ok_json(stats_body(&[], false))
+                }
+                path => panic!("unexpected request path: {path}"),
+            });
+
+        table.checkout(42).await.unwrap();
+
+        for err in [
+            table.flush_rte().await.unwrap_err(),
+            table.compact_rte().await.unwrap_err(),
+            table.checkpoint_rte().await.unwrap_err(),
+        ] {
+            assert!(
+                matches!(
+                    &err,
+                    Error::NotSupported { message }
+                        if message.contains("Cannot mutate table reference fixed at version 42")
+                ),
+                "unexpected error: {err:?}"
+            );
+        }
+        assert_eq!(flush_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(compact_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(stats_calls.load(Ordering::SeqCst), 0);
+
+        // Once checked out back to latest, flush/compact/checkpoint succeed as expected.
+        table.checkout_latest().await.unwrap();
+        table.flush_rte().await.unwrap();
+        table.compact_rte().await.unwrap();
+        table.checkpoint_rte().await.unwrap();
+        assert_eq!(flush_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(compact_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(stats_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
