@@ -6842,6 +6842,49 @@ def test_checkpoint_provenance_enterprise_cross_branch_external_plan(tmp_path):
             ds_main_on_main.load_state_dict(ckpt_exp_on_main)
             assert exp_tbl.current_branch() == "exp"
             assert main_tbl.current_branch() is None
+
+            # Cross-branch checkout failure must surface instead of recording
+            # the caller branch's generation.
+            with patch.object(
+                type(main_tbl.branches),
+                "checkout",
+                side_effect=IOError("transient remote branch failure"),
+            ):
+                with pytest.raises(IOError, match="transient remote branch failure"):
+                    StreamingDataset(main_tbl, permutation_table=exp_plan)
         finally:
             srv.shutdown()
             thread.join()
+
+
+def test_cross_branch_checkpoint_after_reopen_failure(tmp_path):
+    """Cross-branch checkout errors surface instead of poisoning checkpoints."""
+    from lancedb.permutation import permutation_builder
+    from lancedb.table import LanceTable
+
+    db = lancedb.connect(tmp_path)
+    main = db.create_table("items", pa.table({"id": list(range(8))}))
+    exp = main.branches.create("exp")
+    exp.add_columns({"doubled": "id * 2"})
+    main.add_columns({"tripled": "id * 3"})
+    permutation_builder(exp).split_sequential(fixed=2).persist(db, "exp_plan").execute()
+    plan = db.open_table("exp_plan")
+
+    with patch.object(
+        LanceTable,
+        "_open_from_pickle_state",
+        side_effect=IOError("transient read failure"),
+    ):
+        with pytest.raises(IOError, match="transient read failure"):
+            StreamingDataset(main, permutation_table=plan)
+
+    # Lazy schema fingerprint computation must also surface cross-branch errors.
+    ds = StreamingDataset(main, permutation_table=plan)
+    ds._output_schema_fingerprint = None
+    with patch.object(
+        LanceTable,
+        "_open_from_pickle_state",
+        side_effect=IOError("transient lazy schema failure"),
+    ):
+        with pytest.raises(IOError, match="transient lazy schema failure"):
+            ds.state_dict()

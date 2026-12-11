@@ -355,29 +355,35 @@ def _checkout_private_snapshot(table, version: Optional[int], branch: Optional[s
     conn_uri = getattr(getattr(table, "_conn", None), "uri", "")
     if str(conn_uri).startswith("memory://"):
         return table
-    try:
-        if isinstance(table, LanceTable):
-            if branch != table.current_branch():
-                return type(table)._open_from_pickle_state(
-                    table._conn,
-                    {
-                        **table._reopen_state(),
-                        "branch": branch,
-                        "tracking_branch": branch,
-                        "tracking_branch_identifier": None,
-                        "checkout_version": version,
-                        "namespace_client": table._table_namespace_client(),
-                    },
-                )
-            handle = table._private_copy()
-        else:
-            current_branch_fn = getattr(table, "current_branch", None)
-            current_branch = (
-                current_branch_fn() if callable(current_branch_fn) else None
+    if isinstance(table, LanceTable):
+        if branch != table.current_branch():
+            # Do not fall back to the caller's handle across branches: reading
+            # generation or schema from the wrong branch would poison saved
+            # checkpoints.
+            return type(table)._open_from_pickle_state(
+                table._conn,
+                {
+                    **table._reopen_state(),
+                    "branch": branch,
+                    "tracking_branch": branch,
+                    "tracking_branch_identifier": None,
+                    "checkout_version": version,
+                    "namespace_client": table._table_namespace_client(),
+                },
             )
-            if branch != current_branch:
-                return table.branches.checkout(branch or "main", version)
-            handle = deepcopy(table)
+        try:
+            handle = table._private_copy()
+            handle.checkout(version)
+            return handle
+        except Exception:
+            return table
+
+    current_branch_fn = getattr(table, "current_branch", None)
+    current_branch = current_branch_fn() if callable(current_branch_fn) else None
+    if branch != current_branch:
+        return table.branches.checkout(branch or "main", version)
+    try:
+        handle = deepcopy(table)
         handle.checkout(version)
         return handle
     except Exception:
