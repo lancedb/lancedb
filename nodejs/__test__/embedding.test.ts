@@ -213,6 +213,82 @@ describe("embedding functions", () => {
     expect(vectorsDefined).toEqual(new Array(5).fill(true));
   });
 
+  it("keeps the columns a mergeInsert source leaves out", async () => {
+    @register()
+    class LengthEmbedding extends EmbeddingFunction<string> {
+      ndims() {
+        return 1;
+      }
+      embeddingDataType() {
+        return new Float32();
+      }
+      async computeSourceEmbeddings(texts: string[]) {
+        return texts.map((text) => [text.length]);
+      }
+    }
+    const func = new LengthEmbedding();
+    const db = await connect(tmpDir.name);
+    const table = await db.createTable(
+      "partial_merge",
+      [
+        { id: 1, text: "hello", title: "a" },
+        { id: 2, text: "world", title: "b" },
+      ],
+      { embeddingFunction: { function: func, sourceColumn: "text" } },
+    );
+    const rows = async () => {
+      const result = await table.query().toArray();
+      return result
+        .map(({ id, text, title, vector }) => ({
+          id,
+          text,
+          title,
+          vector: vector && [...vector],
+        }))
+        .sort((x, y) => x.id - y.id);
+    };
+    const merge = () => table.mergeInsert("id").whenMatchedUpdateAll();
+
+    await merge().execute([{ id: 1, text: "hello again" }]);
+    expect(await rows()).toEqual([
+      { id: 1, text: "hello again", title: "a", vector: [11] },
+      { id: 2, text: "world", title: "b", vector: [5] },
+    ]);
+
+    await merge().execute([{ id: 1, title: "c" }]);
+    expect((await rows())[0]).toEqual({
+      id: 1,
+      text: "hello again",
+      title: "c",
+      vector: [11],
+    });
+
+    await merge().execute([{ id: 1, vector: [7] }]);
+    expect((await rows())[0]).toEqual({
+      id: 1,
+      text: "hello again",
+      title: "c",
+      vector: [7],
+    });
+
+    await merge()
+      .whenNotMatchedInsertAll()
+      .execute([
+        { id: 2, text: "hi" },
+        { id: 3, text: "new" },
+      ]);
+    expect((await rows()).slice(1)).toEqual([
+      { id: 2, text: "hi", title: "b", vector: [2] },
+      { id: 3, text: "new", title: null, vector: [3] },
+    ]);
+
+    await table
+      .mergeInsert("id")
+      .whenNotMatchedBySourceDelete({ where: "id = 3" })
+      .execute([]);
+    expect((await rows()).map(({ id }) => id)).toEqual([1, 2]);
+  });
+
   it("uses the incoming Arrow schema when overwriting an embedding table", async () => {
     @register("overwrite-schema")
     class TestEmbedding extends EmbeddingFunction<string> {
