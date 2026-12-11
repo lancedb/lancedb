@@ -442,3 +442,58 @@ def test_sync_plain_query_forwards_postfilter(tmp_path):
 
     with pytest.raises(NotImplementedError, match="prefiltering"):
         table.search().where("id IN (SELECT id FROM acl)", prefilter=False).to_list()
+
+
+def test_sync_negative_limit_rejected_with_pagination(tmp_path):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "items",
+        data=[
+            {"id": 1, "text": "hello"},
+            {"id": 2, "text": "hello world"},
+            {"id": 3, "text": "world"},
+        ],
+    )
+    table.create_index("text", config=lancedb.index.FTS())
+
+    # Non-paginated limit(-1) keeps its legacy "no limit" behavior.
+    assert len(table.search().limit(-1).to_list()) == 3
+
+    for query in [
+        table.search().limit(-1).paginate(2),
+        table.search().paginate(2).limit(-1),
+        table.search("hello", query_type="fts").limit(-1).paginate(2),
+    ]:
+        with pytest.raises(ValueError, match="limit"):
+            query.to_page()
+
+
+@pytest.mark.asyncio
+async def test_paginate_validation_error_leaves_builder_unchanged(tmp_path):
+    sync_db = lancedb.connect(tmp_path / "sync")
+    sync_table = sync_db.create_table("items", data=[{"id": 1}, {"id": 2}])
+
+    sync_q = sync_table.search()
+    with pytest.raises(ValueError, match="max_results"):
+        sync_q.paginate(2, max_results=-1)
+    with pytest.raises(TypeError, match="page_token"):
+        sync_q.paginate(2, page_token=123)  # type: ignore[arg-type]
+    with pytest.raises(OverflowError, match="max_results"):
+        sync_q.paginate(2, max_results=2**100)
+    assert not sync_q._has_pagination()
+    assert sync_q.to_query_object().page_size is None
+    assert [row["id"] for row in sync_q.to_list()] == [1, 2]
+
+    async_db = await lancedb.connect_async(tmp_path / "async")
+    async_table = await async_db.create_table("items", data=pa.table({"id": [1, 2]}))
+
+    async_q = async_table.query()
+    with pytest.raises(ValueError, match="max_results"):
+        async_q.paginate(2, max_results=-1)
+    with pytest.raises(TypeError, match="page_token"):
+        async_q.paginate(2, page_token=123)  # type: ignore[arg-type]
+    with pytest.raises(OverflowError, match="max_results"):
+        async_q.paginate(2, max_results=2**100)
+    assert not async_q._has_pagination()
+    assert async_q.to_query_object().page_size is None
+    assert [row["id"] for row in await async_q.to_list()] == [1, 2]
