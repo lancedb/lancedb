@@ -1051,9 +1051,7 @@ pub(crate) fn authorize_initial_base_paths(
             .is_some()
         });
         if !already_granted {
-            grants
-                .entry(base.path.clone())
-                .or_insert_with(ObjectStoreParams::default);
+            grants.entry(base.path.clone()).or_default();
         }
     }
 

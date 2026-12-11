@@ -282,6 +282,12 @@ impl std::fmt::Display for ListingDatabase {
 
 const LANCE_EXTENSION: &str = "lance";
 
+#[derive(Default)]
+struct ExistOkBaseAuthorization {
+    base_store_params: HashMap<String, ObjectStoreParams>,
+    base_scoped_options: HashMap<String, String>,
+}
+
 /// The table a listed child of the database names, or `None` if the child is not a table.
 ///
 /// A table is the directory `<name>.lance`; a loose file or any other directory under the
@@ -901,8 +907,7 @@ impl ListingDatabase {
         location: Option<String>,
         mode: CreateTableMode,
         data_schema: &arrow_schema::Schema,
-        exist_ok_base_store_params: HashMap<String, ObjectStoreParams>,
-        exist_ok_base_scoped_options: HashMap<String, String>,
+        base_auth: ExistOkBaseAuthorization,
     ) -> Result<Arc<dyn BaseTable>> {
         match mode {
             CreateTableMode::Create | CreateTableMode::Overwrite => {
@@ -925,14 +930,14 @@ impl ListingDatabase {
                 // any options or provider supplied by the ExistOk callback so
                 // NativeTable resolves them strictly against the verified
                 // existing manifest's (id, path) pairs.
-                if !exist_ok_base_scoped_options.is_empty() {
+                if !base_auth.base_scoped_options.is_empty() {
                     let store_options = req
                         .lance_read_params
                         .get_or_insert_with(Default::default)
                         .store_options
                         .get_or_insert_with(ObjectStoreParams::default);
                     let mut merged = store_options.storage_options().cloned().unwrap_or_default();
-                    for (k, v) in exist_ok_base_scoped_options {
+                    for (k, v) in base_auth.base_scoped_options {
                         merged.entry(k).or_insert(v);
                     }
                     let provider = store_options
@@ -945,10 +950,10 @@ impl ListingDatabase {
                         None => StorageOptionsAccessor::with_static_options(merged),
                     }));
                 }
-                let table = if exist_ok_base_store_params.is_empty() {
+                let table = if base_auth.base_store_params.is_empty() {
                     self.open_table(req).await?
                 } else {
-                    self.open_table_with_base_store_params(req, exist_ok_base_store_params)
+                    self.open_table_with_base_store_params(req, base_auth.base_store_params)
                         .await?
                 };
 
@@ -1270,39 +1275,39 @@ impl Database for ListingDatabase {
             .is_some_and(|grants| grants.contains_key(&self.uri));
         let overrides = take_request_creation_overrides(&mut write_params)?;
         let write_params = self.prepare_write_params(&request, write_params, overrides);
-        let (exist_ok_base_store_params, exist_ok_base_scoped_options) =
-            if matches!(request.mode, CreateTableMode::ExistOk(_)) {
-                // Separate path authorization from credential resolution:
-                // authorize requested initial_bases against effective_grants
-                // (including the implicit DB-root grant when the table lives
-                // under the DB root) as bare exact-path grants, without
-                // guessing manifest IDs from the retry's initial_bases order.
-                // Static base_<id>.* options are forwarded to open_table and
-                // bound strictly by the verified existing manifest's (id, path).
-                let effective_grants = write_params.base_store_params.clone().unwrap_or_default();
-                let mut grants = crate::database::authorize_initial_base_paths(
-                    &effective_grants,
-                    write_params.initial_bases.as_deref(),
-                );
-                // If the DB-root entry was synthesized by prepare_write_params
-                // rather than supplied explicitly by the caller, let
-                // open_table_with_base_grants synthesize it from the reopened
-                // ReadParams so ExistOk callback read params take effect.
-                if !caller_had_db_root_grant {
-                    grants.remove(&self.uri);
-                }
-                let scoped_options = write_params
-                    .store_params
-                    .as_ref()
-                    .and_then(ObjectStoreParams::storage_options)
-                    .map(
-                        crate::connection::BaseScopedOnlyStorageOptionsProvider::filter_base_scoped,
-                    )
-                    .unwrap_or_default();
-                (grants, scoped_options)
-            } else {
-                (HashMap::new(), HashMap::new())
-            };
+        let exist_ok_base_auth = if matches!(request.mode, CreateTableMode::ExistOk(_)) {
+            // Separate path authorization from credential resolution:
+            // authorize requested initial_bases against effective_grants
+            // (including the implicit DB-root grant when the table lives
+            // under the DB root) as bare exact-path grants, without
+            // guessing manifest IDs from the retry's initial_bases order.
+            // Static base_<id>.* options are forwarded to open_table and
+            // bound strictly by the verified existing manifest's (id, path).
+            let effective_grants = write_params.base_store_params.clone().unwrap_or_default();
+            let mut grants = crate::database::authorize_initial_base_paths(
+                &effective_grants,
+                write_params.initial_bases.as_deref(),
+            );
+            // If the DB-root entry was synthesized by prepare_write_params
+            // rather than supplied explicitly by the caller, let
+            // open_table_with_base_grants synthesize it from the reopened
+            // ReadParams so ExistOk callback read params take effect.
+            if !caller_had_db_root_grant {
+                grants.remove(&self.uri);
+            }
+            let scoped_options = write_params
+                .store_params
+                .as_ref()
+                .and_then(ObjectStoreParams::storage_options)
+                .map(crate::connection::BaseScopedOnlyStorageOptionsProvider::filter_base_scoped)
+                .unwrap_or_default();
+            ExistOkBaseAuthorization {
+                base_store_params: grants,
+                base_scoped_options: scoped_options,
+            }
+        } else {
+            ExistOkBaseAuthorization::default()
+        };
 
         let data_schema = request.data.arrow_schema();
 
@@ -1351,8 +1356,7 @@ impl Database for ListingDatabase {
                             request.location,
                             request.mode,
                             &data_schema,
-                            exist_ok_base_store_params,
-                            exist_ok_base_scoped_options,
+                            exist_ok_base_auth,
                         )
                         .await;
                 }
@@ -1412,8 +1416,7 @@ impl Database for ListingDatabase {
                     request.location,
                     request.mode,
                     &data_schema,
-                    exist_ok_base_store_params,
-                    exist_ok_base_scoped_options,
+                    exist_ok_base_auth,
                 )
                 .await
             }

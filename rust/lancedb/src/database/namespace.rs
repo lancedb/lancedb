@@ -3315,6 +3315,8 @@ mod tests {
         );
     }
 
+    type ObservedStoreOptions = Arc<std::sync::Mutex<Vec<(String, HashMap<String, String>)>>>;
+
     #[tokio::test]
     async fn namespace_open_refreshes_expired_base_scoped_credentials_without_primary_fallback() {
         use arrow_array::{Int32Array, RecordBatch};
@@ -3329,7 +3331,7 @@ mod tests {
         #[derive(Debug)]
         struct SpyStoreProvider {
             inner: Arc<dyn lance_io::object_store::ObjectStoreProvider>,
-            observed: Arc<Mutex<Vec<(String, HashMap<String, String>)>>>,
+            observed: ObservedStoreOptions,
         }
 
         #[async_trait::async_trait]
@@ -3629,7 +3631,7 @@ mod tests {
         #[derive(Debug)]
         struct SpyStoreProvider {
             inner: Arc<dyn lance_io::object_store::ObjectStoreProvider>,
-            observed: Arc<Mutex<Vec<(String, HashMap<String, String>)>>>,
+            observed: ObservedStoreOptions,
         }
 
         #[async_trait::async_trait]
