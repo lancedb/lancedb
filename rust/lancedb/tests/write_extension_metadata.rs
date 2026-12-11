@@ -295,6 +295,21 @@ async fn validates_blob_extensions_before_coercion() {
     )
     .await;
     append(bytes, make_bytes(), destination.clone(), None).await;
+    let payload = StructArray::from(vec![(
+        Arc::new(Field::new("data", DataType::Binary, true)),
+        make_bytes() as ArrayRef,
+    )]);
+    for (parameters, conflict_path) in [("", None), ("unexpected", Some("col"))] {
+        let mut metadata = destination.metadata().clone();
+        metadata.insert(EXTENSION_TYPE_METADATA_KEY.into(), parameters.into());
+        append(
+            Field::new("col", payload.data_type().clone(), true).with_metadata(metadata),
+            Arc::new(payload.clone()),
+            destination.clone(),
+            conflict_path,
+        )
+        .await;
+    }
     append(
         Field::new("col", DataType::Null, true),
         Arc::new(NullArray::new(1)),
@@ -302,6 +317,38 @@ async fn validates_blob_extensions_before_coercion() {
         None,
     )
     .await;
+}
+
+#[tokio::test]
+async fn nullable_input_can_append_to_a_non_nullable_primary_key() {
+    use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY_POSITION;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = connect(dir.path().to_str().unwrap())
+        .execute()
+        .await
+        .unwrap();
+    let key = Field::new("id", DataType::Utf8, false).with_metadata(HashMap::from([(
+        LANCE_UNENFORCED_PRIMARY_KEY_POSITION.into(),
+        "1".into(),
+    )]));
+    let table = db
+        .create_empty_table("keys", Arc::new(Schema::new(vec![key.clone()])))
+        .execute()
+        .await
+        .unwrap();
+    let source = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, true)]));
+    let batch = |value| {
+        RecordBatch::try_new(
+            source.clone(),
+            vec![Arc::new(StringArray::from(vec![value]))],
+        )
+        .unwrap()
+    };
+    table.add(batch(Some("a"))).execute().await.unwrap();
+    assert_eq!(table.schema().await.unwrap().field(0), &key);
+    assert!(table.add(batch(None)).execute().await.is_err());
+    assert_eq!(table.count_rows(None).await.unwrap(), 1);
 }
 
 #[tokio::test]

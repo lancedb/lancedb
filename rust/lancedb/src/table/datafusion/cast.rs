@@ -22,6 +22,7 @@ use datafusion_physical_plan::projection::ProjectionExec;
 use datafusion_physical_plan::{ExecutionPlan, PhysicalExpr};
 use lance_arrow::json::{ARROW_JSON_EXT_NAME, has_json_fields, is_arrow_json_field, is_json_field};
 use lance_arrow::{ARROW_EXT_NAME_KEY, FieldExt};
+use lance_core::datatypes::{LANCE_UNENFORCED_PRIMARY_KEY, LANCE_UNENFORCED_PRIMARY_KEY_POSITION};
 
 use super::blob_coerce::{coerce_blob_expr, coerce_blob_list_expr};
 use crate::data::list_cast::AlignListCast;
@@ -80,6 +81,7 @@ pub(super) fn build_field_exprs(
 
         let input_field = &input_fields[input_idx];
         let input_expr = get_input_expr(input_idx);
+        let table_field = &write_projection_field(input_field, table_field);
 
         // PyArrow's pa.json_() is already labelled arrow.json, which is what lance-core wants
         // to see, so pass it straight through once its extension metadata matches the table's
@@ -272,6 +274,29 @@ pub(super) fn build_field_exprs(
     Ok(result)
 }
 
+fn write_projection_field(input: &Field, target: &FieldRef) -> FieldRef {
+    let primary_key_keys = [
+        LANCE_UNENFORCED_PRIMARY_KEY,
+        LANCE_UNENFORCED_PRIMARY_KEY_POSITION,
+    ];
+    // CastExpr can expose a nullable input as nullable even with an explicit
+    // non-nullable target. Lance validates primary-key declarations on incoming
+    // schemas before it can check the actual values against the stored schema.
+    if input.is_nullable()
+        && primary_key_keys
+            .iter()
+            .any(|key| target.metadata().contains_key(*key))
+    {
+        let mut metadata = target.metadata().clone();
+        for key in primary_key_keys {
+            metadata.remove(key);
+        }
+        Arc::new(target.as_ref().clone().with_metadata(metadata))
+    } else {
+        target.clone()
+    }
+}
+
 fn align_list_cast_input(
     input: Arc<dyn PhysicalExpr>,
     field: &FieldRef,
@@ -434,16 +459,20 @@ fn validate_field_extension(input: &Field, target: &Field, path: &str) -> Result
     let input_metadata = input.extension_type_metadata();
     let target_name = target.extension_type_name();
     let target_metadata = target.extension_type_metadata();
-    // Arrow JSON text encodes to Lance JSONB at write time. PyArrow can export
-    // an empty metadata value for the same declaration Rust represents as absent.
+    // Arrow JSON text encodes to Lance JSONB at write time.
     let json_text = is_arrow_json_field(input);
     let json_conversion = json_text && is_json_field(target);
-    let empty_json_metadata = json_text
-        && (json_conversion || is_arrow_json_field(target))
+    // PyArrow exports an empty metadata value for parameterless JSON and blob
+    // declarations that Rust represents with an absent metadata key.
+    let empty_extension_metadata = ((json_text
+        && (json_conversion || is_arrow_json_field(target)))
+        || (input.is_blob_v2() && target.is_blob_v2()))
         && input_metadata == Some("")
         && target_metadata.is_none();
     if (input_name.is_some() && input_name != target_name && !json_conversion)
-        || (input_metadata.is_some() && input_metadata != target_metadata && !empty_json_metadata)
+        || (input_metadata.is_some()
+            && input_metadata != target_metadata
+            && !empty_extension_metadata)
     {
         return Err(Error::InvalidInput {
             message: format!(
