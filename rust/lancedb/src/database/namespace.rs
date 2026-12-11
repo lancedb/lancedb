@@ -3613,4 +3613,381 @@ mod tests {
             "base_2 must remain isolated to valid-b2 without leaking primary keys: {b2_seen:?}"
         );
     }
+
+    #[tokio::test]
+    async fn namespace_open_trailing_slash_grant_canonicalizes_key_without_primary_fallback() {
+        use arrow_array::{Int32Array, RecordBatch};
+        use arrow_schema::{DataType, Field, Schema};
+        use futures::TryStreamExt;
+        use lance_io::object_store::StorageOptionsProvider;
+        use lance_namespace::models::{
+            DeclareTableRequest, DeclareTableResponse, DescribeTableRequest, DescribeTableResponse,
+        };
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct SpyStoreProvider {
+            inner: Arc<dyn lance_io::object_store::ObjectStoreProvider>,
+            observed: Arc<Mutex<Vec<(String, HashMap<String, String>)>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl lance_io::object_store::ObjectStoreProvider for SpyStoreProvider {
+            async fn new_store(
+                &self,
+                base_path: url::Url,
+                params: &ObjectStoreParams,
+            ) -> lance::Result<lance_io::object_store::ObjectStore> {
+                let resolved = if let Some(accessor) = params.get_accessor() {
+                    accessor.get_storage_options().await?.0
+                } else {
+                    HashMap::new()
+                };
+                self.observed
+                    .lock()
+                    .unwrap()
+                    .push((base_path.to_string(), resolved));
+                self.inner.new_store(base_path, params).await
+            }
+
+            fn extract_path(&self, url: &url::Url) -> lance::Result<object_store::path::Path> {
+                self.inner.extract_path(url)
+            }
+
+            fn calculate_object_store_prefix(
+                &self,
+                url: &url::Url,
+                storage_options: Option<&HashMap<String, String>>,
+            ) -> lance::Result<String> {
+                self.inner
+                    .calculate_object_store_prefix(url, storage_options)
+            }
+        }
+
+        #[derive(Debug)]
+        struct ExplicitSpyProvider {
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl StorageOptionsProvider for ExplicitSpyProvider {
+            async fn fetch_storage_options(
+                &self,
+            ) -> lance_core::Result<Option<HashMap<String, String>>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(HashMap::from([(
+                    "provider_key".to_string(),
+                    "from-explicit-spy".to_string(),
+                )])))
+            }
+
+            fn provider_id(&self) -> String {
+                "trailing-slash-explicit-spy".to_string()
+            }
+        }
+
+        #[derive(Debug)]
+        struct SlashVendingNamespace {
+            inner: Arc<dyn LanceNamespace>,
+            base1_token: Mutex<String>,
+            base1_expiry: Mutex<String>,
+            primary_expiry: String,
+            describe_calls: AtomicUsize,
+        }
+
+        impl SlashVendingNamespace {
+            fn current_options(&self) -> HashMap<String, String> {
+                HashMap::from([
+                    ("primary_marker".to_string(), "primary-only".to_string()),
+                    ("expires_at_millis".to_string(), self.primary_expiry.clone()),
+                    (
+                        "base_1.session_marker".to_string(),
+                        self.base1_token.lock().unwrap().clone(),
+                    ),
+                    (
+                        "base_1.expires_at_millis".to_string(),
+                        self.base1_expiry.lock().unwrap().clone(),
+                    ),
+                ])
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl LanceNamespace for SlashVendingNamespace {
+            fn namespace_id(&self) -> String {
+                format!("slash-vending:{}", self.inner.namespace_id())
+            }
+
+            async fn declare_table(
+                &self,
+                request: DeclareTableRequest,
+            ) -> lance_core::Result<DeclareTableResponse> {
+                let mut resp = self.inner.declare_table(request).await?;
+                resp.storage_options = Some(self.current_options());
+                Ok(resp)
+            }
+
+            async fn describe_table(
+                &self,
+                request: DescribeTableRequest,
+            ) -> lance_core::Result<DescribeTableResponse> {
+                self.describe_calls.fetch_add(1, Ordering::SeqCst);
+                let mut resp = self.inner.describe_table(request).await?;
+                resp.storage_options = Some(self.current_options());
+                Ok(resp)
+            }
+        }
+
+        let future_expiry = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 3_600_000)
+            .to_string();
+
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let make_session = || {
+            let registry = lance_io::object_store::ObjectStoreRegistry::default();
+            let base_provider = registry
+                .get_provider("shared-memory")
+                .expect("shared-memory provider should be registered");
+            registry.insert(
+                "spy-slash",
+                Arc::new(SpyStoreProvider {
+                    inner: base_provider,
+                    observed: observed.clone(),
+                }),
+            );
+            Arc::new(lance::session::Session::new(0, 0, Arc::new(registry)))
+        };
+
+        let ns_dir = tempfile::tempdir().unwrap();
+        let inner_ns = Arc::new(
+            lance_namespace_impls::DirectoryNamespaceBuilder::new(ns_dir.path().to_str().unwrap())
+                .build()
+                .await
+                .unwrap(),
+        );
+        let ns = Arc::new(SlashVendingNamespace {
+            inner: inner_ns,
+            base1_token: Mutex::new("expired-b1".to_string()),
+            base1_expiry: Mutex::new("1".to_string()),
+            primary_expiry: future_expiry.clone(),
+            describe_calls: AtomicUsize::new(0),
+        });
+        let ns_client: Arc<dyn LanceNamespace> = ns.clone();
+
+        let run_id = uuid::Uuid::new_v4();
+        let parent_uri = format!("spy-slash://bucket-a-{run_id}");
+        let base1_without_slash = format!("{parent_uri}/media");
+        let base1_with_slash = format!("{base1_without_slash}/");
+
+        let make_db = || {
+            LanceNamespaceDatabase::from_namespace_client(
+                ns_client.clone(),
+                "trailing-slash-isolation".into(),
+                HashMap::new(),
+                HashMap::new(),
+                None,
+                Some(make_session()),
+                HashSet::new(),
+            )
+        };
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![7, 8]))]).unwrap();
+
+        // Register base_1 WITH a trailing slash in the manifest.
+        make_db()
+            .create_table(crate::database::CreateTableRequest {
+                name: "items".into(),
+                namespace_path: vec![],
+                data: Box::new(batch),
+                mode: crate::database::CreateTableMode::Create,
+                write_options: crate::table::WriteOptions {
+                    lance_write_params: Some(lance::dataset::WriteParams {
+                        initial_bases: Some(vec![lance_table::format::BasePath {
+                            id: 1,
+                            name: Some("media".to_string()),
+                            path: base1_with_slash.clone(),
+                            is_dataset_root: false,
+                        }]),
+                        target_bases: Some(vec![1]),
+                        ..Default::default()
+                    }),
+                },
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap();
+
+        let read_ids = |table: Arc<dyn BaseTable>| async move {
+            let mut stream = table
+                .query(
+                    &crate::table::AnyQuery::Query(Default::default()),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            let mut ids = Vec::new();
+            while let Some(batch) = stream.try_next().await.unwrap() {
+                let col = batch
+                    .column_by_name("id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap();
+                ids.extend(col.values().iter().copied());
+            }
+            ids.sort();
+            ids
+        };
+
+        // (A) Bare exact grant WITHOUT trailing slash vs manifest WITH trailing slash:
+        // key must be canonicalized to `base1_with_slash` (so Lance `store_params_for_base`
+        // exact string lookup hits without primary fallback, and `matching_base_params`
+        // sees no duplicate prefix), and expired base_1 credentials must refresh cleanly.
+        observed.lock().unwrap().clear();
+        let opened_bare = make_db()
+            .open_table_with_base_store_params(
+                OpenTableRequest {
+                    name: "items".into(),
+                    namespace_path: vec![],
+                    index_cache_size: None,
+                    lance_read_params: None,
+                    location: None,
+                    namespace_client: None,
+                    managed_versioning: None,
+                },
+                HashMap::from([(base1_without_slash.clone(), ObjectStoreParams::default())]),
+            )
+            .await
+            .unwrap();
+        let bare_opts = opened_bare.base_storage_options().await.unwrap();
+        assert!(
+            bare_opts.contains_key(&base1_with_slash)
+                && !bare_opts.contains_key(&base1_without_slash),
+            "bare exact grant key must canonicalize to manifest base.path: {bare_opts:?}"
+        );
+        assert!(
+            !bare_opts[&base1_with_slash].contains_key("primary_marker"),
+            "primary options must not enter canonicalized base binding: {bare_opts:?}"
+        );
+        let calls_before = ns.describe_calls.load(Ordering::SeqCst);
+        *ns.base1_token.lock().unwrap() = "fresh-b1".to_string();
+        *ns.base1_expiry.lock().unwrap() = future_expiry.clone();
+        observed.lock().unwrap().clear();
+        assert_eq!(read_ids(opened_bare.clone()).await, vec![7, 8]);
+        assert!(ns.describe_calls.load(Ordering::SeqCst) > calls_before);
+        let bare_seen = observed.lock().unwrap().clone();
+        assert!(!bare_seen.is_empty());
+        assert!(
+            bare_seen.iter().all(|(_, opts)| {
+                opts.get("session_marker").map(String::as_str) == Some("fresh-b1")
+                    && !opts.contains_key("primary_marker")
+            }),
+            "canonicalized bare base must refresh to fresh-b1 without primary keys: {bare_seen:?}"
+        );
+
+        // (B) Explicit caller provider grant WITHOUT trailing slash:
+        // key canonicalizes to manifest `base1_with_slash` while keeping the caller's
+        // provider authoritative (no namespace overlay, no primary fallback).
+        observed.lock().unwrap().clear();
+        let provider_calls = Arc::new(AtomicUsize::new(0));
+        let opened_provider = make_db()
+            .open_table_with_base_store_params(
+                OpenTableRequest {
+                    name: "items".into(),
+                    namespace_path: vec![],
+                    index_cache_size: None,
+                    lance_read_params: None,
+                    location: None,
+                    namespace_client: None,
+                    managed_versioning: None,
+                },
+                HashMap::from([(
+                    base1_without_slash.clone(),
+                    ObjectStoreParams {
+                        storage_options_accessor: Some(Arc::new(
+                            StorageOptionsAccessor::with_provider(Arc::new(ExplicitSpyProvider {
+                                calls: provider_calls.clone(),
+                            })),
+                        )),
+                        ..Default::default()
+                    },
+                )]),
+            )
+            .await
+            .unwrap();
+        let provider_opts = opened_provider.base_storage_options().await.unwrap();
+        assert!(
+            provider_opts.contains_key(&base1_with_slash)
+                && !provider_opts.contains_key(&base1_without_slash),
+            "explicit provider grant key must canonicalize without losing authority: {provider_opts:?}"
+        );
+        assert_eq!(read_ids(opened_provider).await, vec![7, 8]);
+        assert!(provider_calls.load(Ordering::SeqCst) > 0);
+        let provider_seen = observed.lock().unwrap().clone();
+        assert!(!provider_seen.is_empty());
+        assert!(
+            provider_seen.iter().all(|(_, opts)| {
+                opts.get("provider_key").map(String::as_str) == Some("from-explicit-spy")
+                    && !opts.contains_key("session_marker")
+                    && !opts.contains_key("primary_marker")
+            }),
+            "explicit provider grant must stay authoritative: {provider_seen:?}"
+        );
+
+        // (C) Explicit parent prefix grant remains untouched (no child key synthesized).
+        observed.lock().unwrap().clear();
+        let opened_parent = make_db()
+            .open_table_with_base_store_params(
+                OpenTableRequest {
+                    name: "items".into(),
+                    namespace_path: vec![],
+                    index_cache_size: None,
+                    lance_read_params: None,
+                    location: None,
+                    namespace_client: None,
+                    managed_versioning: None,
+                },
+                HashMap::from([(
+                    parent_uri.clone(),
+                    ObjectStoreParams {
+                        storage_options_accessor: Some(Arc::new(
+                            StorageOptionsAccessor::with_static_options(HashMap::from([(
+                                "parent_key".to_string(),
+                                "from-parent".to_string(),
+                            )])),
+                        )),
+                        ..Default::default()
+                    },
+                )]),
+            )
+            .await
+            .unwrap();
+        let parent_opts = opened_parent.base_storage_options().await.unwrap();
+        assert_eq!(
+            parent_opts,
+            HashMap::from([(
+                parent_uri,
+                HashMap::from([("parent_key".to_string(), "from-parent".to_string())]),
+            )]),
+            "parent prefix grant must not synthesize a child binding: {parent_opts:?}"
+        );
+        assert_eq!(read_ids(opened_parent).await, vec![7, 8]);
+        let parent_seen = observed.lock().unwrap().clone();
+        assert!(!parent_seen.is_empty());
+        assert!(
+            parent_seen.iter().all(|(_, opts)| {
+                opts.get("parent_key").map(String::as_str) == Some("from-parent")
+                    && !opts.contains_key("session_marker")
+                    && !opts.contains_key("primary_marker")
+            }),
+            "parent prefix grant must stay authoritative without primary or namespace keys: {parent_seen:?}"
+        );
+    }
 }

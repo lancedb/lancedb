@@ -4296,29 +4296,30 @@ impl NativeTable {
             }
         }
 
-        let authorized_base_store_params =
-            (Self::has_base_scoped_options(namespace_base_scoped_options.as_ref())
-                || Self::has_base_scoped_options(caller_base_scoped_options.as_ref()))
-            .then(|| base_store_params.clone());
-
-        let mut builder = DatasetBuilder::from_uri(uri).with_read_params(params);
-        for (base_path, store_params) in base_store_params {
-            let store_params = match write_store_wrapper.clone() {
-                Some(wrapper) => Some(store_params)
-                    .patch_with_store_wrapper(wrapper)?
-                    .expect("patching Some(ObjectStoreParams) returns Some"),
-                None => store_params,
-            };
-            builder = builder.with_base_store_params(base_path, store_params);
-        }
+        let caller_grants = (!base_store_params.is_empty()).then(|| base_store_params.clone());
         if let Some(branch) = branch {
             Self::validate_branch_name(branch, "branch name")?;
-            builder = builder.with_branch(branch, version);
-        } else if let Some(version) = version {
-            builder = builder.with_version(version);
         }
+        let build_dataset = |grants: HashMap<String, ObjectStoreParams>| -> Result<DatasetBuilder> {
+            let mut builder = DatasetBuilder::from_uri(uri).with_read_params(params.clone());
+            for (base_path, store_params) in grants {
+                let store_params = match write_store_wrapper.clone() {
+                    Some(wrapper) => Some(store_params)
+                        .patch_with_store_wrapper(wrapper)?
+                        .expect("patching Some(ObjectStoreParams) returns Some"),
+                    None => store_params,
+                };
+                builder = builder.with_base_store_params(base_path, store_params);
+            }
+            if let Some(branch) = branch {
+                builder = builder.with_branch(branch, version);
+            } else if let Some(version) = version {
+                builder = builder.with_version(version);
+            }
+            Ok(builder)
+        };
 
-        let mut dataset = match builder.load().await {
+        let mut dataset = match build_dataset(base_store_params)?.load().await {
             Ok(dataset) => dataset,
             Err(e @ lance::Error::DatasetNotFound { .. }) => {
                 // The manifest load is the existence check. A physical prefix may be
@@ -4330,14 +4331,15 @@ impl NativeTable {
             }
             Err(e) => return Err(e.into()),
         };
-        if let Some(caller_grants) = authorized_base_store_params {
+        if let Some(caller_grants) = caller_grants {
             dataset = Self::reconfigure_manifest_base_store_params(
                 dataset,
                 &caller_grants,
                 caller_base_scoped_options.as_ref(),
                 namespace_base_scoped_options.as_ref(),
                 namespace_refresh_provider,
-                write_store_wrapper,
+                write_store_wrapper.clone(),
+                build_dataset,
             )
             .await?;
         }
@@ -4654,37 +4656,39 @@ impl NativeTable {
         })?;
         let table_uri = Self::canonicalize_namespace_table_uri(&raw_location);
 
-        let mut builder = DatasetBuilder::from_uri(&table_uri);
         let managed_store_active =
             response.managed_versioning == Some(true) && params.commit_handler.is_none();
-        if managed_store_active {
-            #[allow(deprecated)]
-            let table_root = match params
-                .store_options
-                .as_ref()
-                .and_then(|opts| opts.object_store.as_ref())
-            {
-                Some((_, url)) => object_store::path::Path::from(url.path()),
-                None => {
-                    let registry = params
-                        .session
-                        .as_ref()
-                        .map(|s| s.store_registry())
-                        .unwrap_or_default();
-                    lance_io::object_store::ObjectStore::extract_path_from_uri(
-                        registry, &table_uri,
-                    )?
-                }
+        let managed_commit_handler: Option<Arc<dyn lance_table::io::commit::CommitHandler>> =
+            if managed_store_active {
+                #[allow(deprecated)]
+                let table_root = match params
+                    .store_options
+                    .as_ref()
+                    .and_then(|opts| opts.object_store.as_ref())
+                {
+                    Some((_, url)) => object_store::path::Path::from(url.path()),
+                    None => {
+                        let registry = params
+                            .session
+                            .as_ref()
+                            .map(|s| s.store_registry())
+                            .unwrap_or_default();
+                        lance_io::object_store::ObjectStore::extract_path_from_uri(
+                            registry, &table_uri,
+                        )?
+                    }
+                };
+                let external_store = LanceNamespaceExternalManifestStore::new(
+                    namespace_client.clone(),
+                    table_id.clone(),
+                    table_root,
+                );
+                Some(Arc::new(ExternalManifestCommitHandler {
+                    external_manifest_store: Arc::new(external_store),
+                }))
+            } else {
+                None
             };
-            let external_store = LanceNamespaceExternalManifestStore::new(
-                namespace_client.clone(),
-                table_id.clone(),
-                table_root,
-            );
-            builder = builder.with_commit_handler(Arc::new(ExternalManifestCommitHandler {
-                external_manifest_store: Arc::new(external_store),
-            }));
-        }
 
         let namespace_storage_options = response.storage_options;
         let namespace_base_scoped_options = namespace_storage_options.clone();
@@ -4745,31 +4749,36 @@ impl NativeTable {
                 ..Default::default()
             }),
         };
-        if let Some(store_options) = store_options {
-            builder = builder.with_store_params(store_options);
-        }
-        let authorized_base_store_params =
-            (Self::has_base_scoped_options(namespace_base_scoped_options.as_ref())
-                || Self::has_base_scoped_options(caller_base_scoped_options.as_ref()))
-            .then(|| base_store_params.clone());
-        for (base_path, store_params) in base_store_params {
-            let store_params = match write_store_wrapper.clone() {
-                Some(wrapper) => Some(store_params)
-                    .patch_with_store_wrapper(wrapper)?
-                    .expect("patching Some(ObjectStoreParams) returns Some"),
-                None => store_params,
-            };
-            builder = builder.with_base_store_params(base_path, store_params);
-        }
+        let caller_grants = (!base_store_params.is_empty()).then(|| base_store_params.clone());
         if let Some(branch) = branch {
             Self::validate_branch_name(branch, "branch name")?;
-            builder = builder.with_branch(branch, version);
-        } else if let Some(version) = version {
-            builder = builder.with_version(version);
         }
+        let build_dataset = |grants: HashMap<String, ObjectStoreParams>| -> Result<DatasetBuilder> {
+            let mut builder = DatasetBuilder::from_uri(&table_uri);
+            if let Some(commit_handler) = managed_commit_handler.clone() {
+                builder = builder.with_commit_handler(commit_handler);
+            }
+            if let Some(store_options) = store_options.clone() {
+                builder = builder.with_store_params(store_options);
+            }
+            for (base_path, store_params) in grants {
+                let store_params = match write_store_wrapper.clone() {
+                    Some(wrapper) => Some(store_params)
+                        .patch_with_store_wrapper(wrapper)?
+                        .expect("patching Some(ObjectStoreParams) returns Some"),
+                    None => store_params,
+                };
+                builder = builder.with_base_store_params(base_path, store_params);
+            }
+            if let Some(branch) = branch {
+                builder = builder.with_branch(branch, version);
+            } else if let Some(version) = version {
+                builder = builder.with_version(version);
+            }
+            Ok(builder.with_read_params(params.clone()))
+        };
 
-        let mut dataset = builder
-            .with_read_params(params)
+        let mut dataset = build_dataset(base_store_params)?
             .load()
             .await
             .map_err(|e| match e {
@@ -4780,7 +4789,7 @@ impl NativeTable {
                 e => e.into(),
             })?;
 
-        if let Some(caller_grants) = authorized_base_store_params {
+        if let Some(caller_grants) = caller_grants {
             let namespace_refresh_provider: Arc<dyn StorageOptionsProvider> = Arc::new(
                 LanceNamespaceStorageOptionsProvider::new(namespace_client.clone(), table_id),
             );
@@ -4790,7 +4799,8 @@ impl NativeTable {
                 caller_base_scoped_options.as_ref(),
                 namespace_base_scoped_options.as_ref(),
                 Some(namespace_refresh_provider),
-                write_store_wrapper,
+                write_store_wrapper.clone(),
+                build_dataset,
             )
             .await?;
         }
@@ -4831,40 +4841,41 @@ impl NativeTable {
         })
     }
 
-    fn has_base_scoped_options(opts: Option<&HashMap<String, String>>) -> bool {
-        opts.is_some_and(|o| {
-            o.keys()
-                .any(|k| lance_io::object_store::parse_base_scoped_key(k).is_some())
-        })
-    }
-
     /// Resolve `base_<id>.*` storage options onto bare exact-path caller grants
-    /// using the already-loaded manifest's authoritative `(id, path)` entries.
+    /// and canonicalize exact-grant URI spellings to the verified manifest's
+    /// authoritative `(id, path)` entries.
     ///
     /// - Explicit caller grants (any parent prefix grant, any non-empty static
-    ///   options, or any credential provider) remain authoritative untouched.
+    ///   options, or any credential provider) keep their options/provider
+    ///   authoritative and untouched.
+    /// - When a caller exact grant differs from the manifest `base.path` only
+    ///   in normalized URI spelling (e.g. trailing slash), replaces the caller
+    ///   key with `base.path` via a clean reload so Lance's exact string lookup
+    ///   in `store_params_for_base` never misses and falls back to primary
+    ///   store options, and `matching_base_params` sees no duplicate prefix.
     /// - When a namespace provider vended `base_<id>.*`, attaches a live
     ///   [`StorageOptionsAccessor::scoped_to_base`] backed by
     ///   [`BaseScopedOnlyStorageOptionsProvider`] so expired per-base
     ///   credentials refresh from the namespace without ever falling back to
     ///   primary-store or sibling-base credentials.
-    async fn reconfigure_manifest_base_store_params(
+    async fn reconfigure_manifest_base_store_params<F>(
         dataset: lance::Dataset,
         caller_grants: &HashMap<String, ObjectStoreParams>,
         caller_base_scoped_options: Option<&HashMap<String, String>>,
         namespace_base_scoped_options: Option<&HashMap<String, String>>,
         namespace_refresh_provider: Option<Arc<dyn StorageOptionsProvider>>,
         write_store_wrapper: Option<Arc<dyn WrappingObjectStore>>,
-    ) -> Result<lance::Dataset> {
+        build_dataset: F,
+    ) -> Result<lance::Dataset>
+    where
+        F: FnOnce(HashMap<String, ObjectStoreParams>) -> Result<DatasetBuilder>,
+    {
         let caller_scoped_all = caller_base_scoped_options
             .map(BaseScopedOnlyStorageOptionsProvider::filter_base_scoped)
             .unwrap_or_default();
         let ns_scoped_all = namespace_base_scoped_options
             .map(BaseScopedOnlyStorageOptionsProvider::filter_base_scoped)
             .unwrap_or_default();
-        if caller_scoped_all.is_empty() && ns_scoped_all.is_empty() {
-            return Ok(dataset);
-        }
 
         let base_only_parent = (!ns_scoped_all.is_empty())
             .then(|| {
@@ -4887,13 +4898,8 @@ impl NativeTable {
                 .collect::<HashMap<String, String>>()
         };
 
-        let mut refreshed_bases = HashMap::new();
+        let mut updates: Vec<(String, String, ObjectStoreParams)> = Vec::new();
         for base in dataset.manifest().base_paths.values() {
-            let ns_scoped = extract_scoped(&ns_scoped_all, base.id);
-            let caller_scoped = extract_scoped(&caller_scoped_all, base.id);
-            if ns_scoped.is_empty() && caller_scoped.is_empty() {
-                continue;
-            }
             let matched_grant = caller_grants
                 .iter()
                 .filter_map(|(prefix, grant_params)| {
@@ -4904,64 +4910,106 @@ impl NativeTable {
                     )
                     .ok()??;
                     let is_exact = prefix == &base.path
-                        || lance_io::object_store::storage_prefix_match(
-                            &base.path,
+                        || lance_io::object_store::normalized_storage_location(
                             prefix,
                             grant_params.storage_options(),
                         )
                         .ok()
-                        .flatten()
-                        .is_some();
+                        .zip(
+                            lance_io::object_store::normalized_storage_location(
+                                &base.path,
+                                grant_params.storage_options(),
+                            )
+                            .ok(),
+                        )
+                        .is_some_and(|(a, b)| a == b);
                     Some(((components, is_exact), prefix, grant_params))
                 })
                 .max_by_key(|(specificity, _, _)| *specificity);
             let Some(((_, is_exact), matched_prefix, grant_params)) = matched_grant else {
                 continue;
             };
+            if !is_exact {
+                continue;
+            }
+
             let has_explicit_opts = grant_params
                 .storage_options()
                 .is_some_and(|opts| !opts.is_empty());
             let has_provider = grant_params
                 .get_accessor()
                 .is_some_and(|accessor| accessor.provider().is_some());
-            if !is_exact || has_explicit_opts || has_provider {
+            let ns_scoped = extract_scoped(&ns_scoped_all, base.id);
+            let caller_scoped = extract_scoped(&caller_scoped_all, base.id);
+            let needs_rebind = !has_explicit_opts
+                && !has_provider
+                && (!ns_scoped.is_empty() || !caller_scoped.is_empty());
+            let needs_key_rename = matched_prefix != &base.path;
+            if !needs_rebind && !needs_key_rename {
                 continue;
             }
 
-            let accessor = if !ns_scoped.is_empty()
-                && let Some(parent) = &base_only_parent
-            {
-                parent.scoped_to_base(Some(base.id))
+            let updated = if needs_rebind {
+                let accessor = if !ns_scoped.is_empty()
+                    && let Some(parent) = &base_only_parent
+                {
+                    parent.scoped_to_base(Some(base.id))
+                } else {
+                    let mut merged = caller_scoped;
+                    merged.extend(ns_scoped);
+                    Arc::new(StorageOptionsAccessor::with_static_options(merged))
+                };
+                let mut updated = grant_params.clone();
+                updated.storage_options_accessor = Some(accessor);
+                updated
             } else {
-                let mut merged = caller_scoped;
-                merged.extend(ns_scoped);
-                if merged.is_empty() {
-                    continue;
-                }
-                Arc::new(StorageOptionsAccessor::with_static_options(merged))
+                // Preserve explicit caller options/provider (or bare default
+                // params) intact; only canonicalize the map key to `base.path`.
+                grant_params.clone()
             };
 
-            let mut updated = grant_params.clone();
-            updated.storage_options_accessor = Some(accessor);
-            let updated = match write_store_wrapper.clone() {
-                Some(wrapper) => Some(updated)
-                    .patch_with_store_wrapper(wrapper)?
-                    .expect("patching Some(ObjectStoreParams) returns Some"),
-                None => updated,
-            };
-            refreshed_bases.insert(matched_prefix.clone(), updated);
+            updates.push((matched_prefix.clone(), base.path.clone(), updated));
         }
 
-        if refreshed_bases.is_empty() {
+        if updates.is_empty() {
             return Ok(dataset);
         }
 
-        Ok(dataset
-            .reconfigure(lance::dataset::DatasetRuntimeConfig {
-                base_store_params: refreshed_bases,
-                ..Default::default()
-            })
-            .await?)
+        // Fast path: every updated grant already uses the manifest's exact string key.
+        if updates
+            .iter()
+            .all(|(matched_prefix, base_path, _)| matched_prefix == base_path)
+        {
+            let mut refreshed_bases = HashMap::with_capacity(updates.len());
+            for (_, base_path, updated) in updates {
+                let updated = match write_store_wrapper.clone() {
+                    Some(wrapper) => Some(updated)
+                        .patch_with_store_wrapper(wrapper)?
+                        .expect("patching Some(ObjectStoreParams) returns Some"),
+                    None => updated,
+                };
+                refreshed_bases.insert(base_path, updated);
+            }
+            return Ok(dataset
+                .reconfigure(lance::dataset::DatasetRuntimeConfig {
+                    base_store_params: refreshed_bases,
+                    ..Default::default()
+                })
+                .await?);
+        }
+
+        // Spelling-canonicalization path: `Dataset::reconfigure` only extends
+        // `base_store_params`, so inserting `base.path` alongside a trailing-slash
+        // variant would trigger duplicate-specificity ambiguity in
+        // `matching_base_params`. Reload cleanly with the replaced canonical key.
+        let mut canonical_grants = caller_grants.clone();
+        for (matched_prefix, _, _) in &updates {
+            canonical_grants.remove(matched_prefix);
+        }
+        for (_, base_path, updated) in updates {
+            canonical_grants.insert(base_path, updated);
+        }
+        Ok(build_dataset(canonical_grants)?.load().await?)
     }
 
     fn get_table_name(uri: &str) -> Result<String> {
