@@ -36,7 +36,8 @@ If not all fields are found in the data, then a subset of the schema will be
 returned.
 
 A value that only some records leave out is null.  Writing it to a column that
-is not nullable fails, like an explicit null.
+is not nullable fails, like an explicit null.  The same applies to a field that a
+struct inside a list or map leaves out.
 
 If the input is empty then a schema must be provided to create an empty table.
 

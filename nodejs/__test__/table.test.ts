@@ -907,6 +907,86 @@ describe.each(arrowVersions)(
       },
     );
 
+    it.each([
+      ["Int32", new arrow.Int32(), 7],
+      ["Int64", new arrow.Int64(), 7n],
+      ["Float64", new arrow.Float64(), 7.5],
+      ["Utf8", new arrow.Utf8(), "seven"],
+      ["Bool", new arrow.Bool(), true],
+      ["Binary", new arrow.Binary(), Buffer.from("seven")],
+      ["Date32", new arrow.DateDay(), new Date("2026-12-11")],
+      [
+        "List",
+        new arrow.List(new arrow.Field("item", new arrow.Int32(), true)),
+        [7],
+      ],
+    ])(
+      "stores null for a %s field that a struct in a list or map leaves out",
+      async (_name, type, value) => {
+        const db = await connect(tmpDir.name);
+        const schemaWith = (nullable: boolean) => {
+          const struct = new arrow.Struct([
+            new arrow.Field("key", new arrow.Int32(), true),
+            new arrow.Field("value", type, nullable),
+          ]);
+          const entry = new arrow.Struct([
+            new arrow.Field("key", new arrow.Utf8(), false),
+            new arrow.Field("value", struct, true),
+          ]);
+          return new arrow.Schema([
+            new arrow.Field("id", new arrow.Int32(), true),
+            new arrow.Field(
+              "list",
+              new arrow.List(new arrow.Field("item", struct, true)),
+              true,
+            ),
+            new arrow.Field(
+              "map",
+              new arrow.Map_(new arrow.Field("entries", entry, false)),
+              true,
+            ),
+          ]);
+        };
+        const full = { key: 1, value };
+        const partial = { key: 2 };
+        const rows = [
+          { id: 1, list: [full, partial], map: new Map([["a", full]]) },
+          { id: 2, list: [partial], map: new Map([["a", partial]]) },
+        ];
+
+        const table = await db.createTable("partial", rows, {
+          schema: schemaWith(true),
+        });
+        await table.add(rows);
+        const stored = await table.query().toArray();
+        expect(stored).toHaveLength(4);
+        for (const row of stored) {
+          const items = [...row.list];
+          const last = items[items.length - 1];
+          expect(last.key).toBe(2);
+          expect(last.value).toBeNull();
+          const [[, inMap]] = [...row.map];
+          if (row.id === 1) {
+            expect(items[0].value).not.toBeNull();
+            expect(inMap.value).not.toBeNull();
+          } else {
+            expect(inMap.key).toBe(2);
+            expect(inMap.value).toBeNull();
+          }
+        }
+
+        for (const column of ["list", "map"] as const) {
+          await expect(
+            db.createTable(
+              "partial_required",
+              rows.map((row) => ({ id: row.id, [column]: row[column] })),
+              { schema: schemaWith(false) },
+            ),
+          ).rejects.toThrow(/non-nullable/);
+        }
+      },
+    );
+
     it("should support take queries", async () => {
       await table.add([{ id: 1 }, { id: 2 }, { id: 3 }]);
       const res = await table.takeOffsets([1, 2]).toArrow();

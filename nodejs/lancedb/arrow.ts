@@ -650,6 +650,16 @@ function vectorFromArray(
     if (isFixedSizeList(type)) {
       checkFixedSizeListLengths(data, type.listSize, column);
     }
+    if (isList(type) || isLargeList(type) || DataType.isMap(type)) {
+      // Arrow's own vectorFromArray only treats null as null.  For a field that
+      // a struct inside the list or map leaves out, it would store 0, "" or
+      // false.
+      const builder = makeBuilder({ type, nullValues: [null, undefined] });
+      for (const value of data) {
+        builder.append(value);
+      }
+      return builder.finish().toVector();
+    }
     return badVectorFromArray(data, type);
   }
 }
@@ -736,7 +746,8 @@ export class MakeArrowTableOptions {
  * returned.
  *
  * A value that only some records leave out is null.  Writing it to a column that
- * is not nullable fails, like an explicit null.
+ * is not nullable fails, like an explicit null.  The same applies to a field that a
+ * struct inside a list or map leaves out.
  *
  * If the input is empty then a schema must be provided to create an empty table.
  *

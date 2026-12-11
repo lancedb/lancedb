@@ -144,6 +144,9 @@ omitted or written with null values. Without an explicit schema, Python infers l
 values as fixed-size `float32` vector fields from the observed dimension. For images, audio, video, or
 other binary columns whose payloads should load on demand, declare a [blob column](/management/table#multimodal-blob-v2) in the schema.
 
+The same applies to the fields of structs inside lists and maps. In TypeScript, a field that such a
+struct leaves out is stored as null. If you need a default like `0` or `""`, set it in the data.
+
 For Python ingestion, malformed vectors fail by default (`on_bad_vectors="error"`). This includes
 vectors with incorrect sizes, NaNs, or null components, including pandas NaNs converted to Arrow
 nulls. Use `"drop"` to remove affected rows, or `"null"` to replace affected vectors with nulls.
