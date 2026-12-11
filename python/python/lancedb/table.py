@@ -10,6 +10,7 @@ import logging
 import deprecation
 import warnings
 from abc import ABC, abstractmethod
+from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -586,16 +587,19 @@ def _legacy_create_index_params(**params: Any) -> List[str]:
     return names
 
 
-_BLOB_DESCRIPTOR_FIELD_NAMES = frozenset(
+_BLOB_DESCRIPTOR_REQUIRED_FIELDS = frozenset(
     {"kind", "position", "size", "blob_id", "blob_uri"}
 )
-_BLOB_DESCRIPTOR_WITH_ROW_ID_FIELD_NAMES = _BLOB_DESCRIPTOR_FIELD_NAMES | {
-    "_lance_row_id"
-}
+_BLOB_DESCRIPTOR_OPTIONAL_FIELDS = frozenset({"_lance_row_id", "source"})
+_BLOB_DESCRIPTOR_ALLOWED_FIELDS = (
+    _BLOB_DESCRIPTOR_REQUIRED_FIELDS | _BLOB_DESCRIPTOR_OPTIONAL_FIELDS
+)
 _BLOB_DESCRIPTOR_ERROR = (
     "Cannot write blob query descriptors back into a blob column. "
     "Read blob payloads with blob_mode='bytes' or open_blob_files() before writing."
 )
+_OVERWRITE_LOOKAHEAD_MAX_BATCHES = 8
+_OVERWRITE_LOOKAHEAD_MAX_BYTES = 4 * 1024 * 1024
 
 
 def _is_blob_descriptor_int(value: Any) -> bool:
@@ -605,12 +609,11 @@ def _is_blob_descriptor_int(value: Any) -> bool:
 
 
 def _is_blob_descriptor_dict(value: Any) -> bool:
-    if not isinstance(value, dict):
+    if not isinstance(value, Mapping):
         return False
-    keys = value.keys()
-    if keys not in (
-        _BLOB_DESCRIPTOR_FIELD_NAMES,
-        _BLOB_DESCRIPTOR_WITH_ROW_ID_FIELD_NAMES,
+    keys = set(value.keys())
+    if not (
+        _BLOB_DESCRIPTOR_REQUIRED_FIELDS <= keys <= _BLOB_DESCRIPTOR_ALLOWED_FIELDS
     ):
         return False
     return (
@@ -623,6 +626,11 @@ def _is_blob_descriptor_dict(value: Any) -> bool:
             "_lance_row_id" not in value
             or _is_blob_descriptor_int(value["_lance_row_id"])
         )
+        and (
+            "source" not in value
+            or value["source"] is None
+            or isinstance(value["source"], Mapping)
+        )
     )
 
 
@@ -630,9 +638,8 @@ def _is_blob_descriptor_struct(data_type: pa.DataType) -> bool:
     if not pa.types.is_struct(data_type):
         return False
     names = set(data_type.names)
-    if names not in (
-        _BLOB_DESCRIPTOR_FIELD_NAMES,
-        _BLOB_DESCRIPTOR_WITH_ROW_ID_FIELD_NAMES,
+    if not (
+        _BLOB_DESCRIPTOR_REQUIRED_FIELDS <= names <= _BLOB_DESCRIPTOR_ALLOWED_FIELDS
     ):
         return False
     validators = {
@@ -642,6 +649,7 @@ def _is_blob_descriptor_struct(data_type: pa.DataType) -> bool:
         "blob_id": pa.types.is_integer,
         "blob_uri": _is_string_like,
         "_lance_row_id": pa.types.is_integer,
+        "source": pa.types.is_struct,
     }
     return all(
         pa.types.is_null(field.type) or validators[field.name](field.type)
@@ -1242,6 +1250,96 @@ def _finalize_overwrite_nulls(
     )
 
 
+def _collect_provisional_overwrite_columns(
+    schema: pa.Schema, overwrite_schema: pa.Schema
+) -> set[str]:
+    existing_fields = {field.name: field for field in overwrite_schema}
+    return {
+        field.name
+        for field in schema
+        if field.name in existing_fields
+        and _field_has_provisional_overwrite_null(field, existing_fields[field.name])
+    }
+
+
+def _validate_lossless_provisional_array(
+    source: pa.Array, cast: pa.Array, target_field: pa.Field
+) -> None:
+    src_type = source.type
+    dst_type = cast.type
+    if pa.types.is_null(src_type) or src_type == dst_type:
+        return
+    if len(source) == 0 or source.null_count == len(source):
+        return
+    if is_blob_v2_field(target_field) and (
+        _can_coerce_to_blob(src_type) or _is_blob_input_struct(src_type)
+    ):
+        return
+    if pa.types.is_map(src_type) and pa.types.is_map(dst_type):
+        _validate_lossless_provisional_array(
+            source.keys, cast.keys, target_field.type.key_field
+        )
+        _validate_lossless_provisional_array(
+            source.items, cast.items, target_field.type.item_field
+        )
+        return
+    if _is_list_like(src_type) and _is_list_like(dst_type):
+        _validate_lossless_provisional_array(
+            pc.list_flatten(source),
+            pc.list_flatten(cast),
+            target_field.type.value_field,
+        )
+        return
+    if pa.types.is_struct(src_type) and pa.types.is_struct(dst_type):
+        dst_children = {field.name: field for field in target_field.type}
+        for child in src_type:
+            if child.name in dst_children:
+                _validate_lossless_provisional_array(
+                    source.field(child.name),
+                    cast.field(child.name),
+                    dst_children[child.name],
+                )
+        return
+    if _is_string_like(src_type) and _is_string_like(dst_type):
+        return
+    if (pa.types.is_floating(src_type) and pa.types.is_floating(dst_type)) or (
+        pa.types.is_integer(src_type) and pa.types.is_integer(dst_type)
+    ):
+        roundtrip = cast.cast(src_type)
+        non_null = pc.invert(pc.is_null(source))
+        if pa.types.is_floating(src_type):
+            finite = pc.and_kleene(non_null, pc.is_finite(source))
+            preserved = pc.or_kleene(
+                pc.invert(finite),
+                pc.and_kleene(pc.is_finite(cast), pc.equal(roundtrip, source)),
+            )
+        else:
+            preserved = pc.or_kleene(pc.invert(non_null), pc.equal(roundtrip, source))
+        if not pc.all(preserved).as_py():
+            raise ValueError(
+                f"Lossy cast from {src_type} to provisional overwrite type {dst_type}"
+            )
+        return
+    raise ValueError(
+        f"Conflicting cast from {src_type} to provisional overwrite type {dst_type}"
+    )
+
+
+def _validate_provisional_cast(
+    source_table: pa.Table, cast_table: pa.Table, provisional_columns: set[str]
+) -> None:
+    for name in provisional_columns:
+        src_idx = source_table.schema.get_field_index(name)
+        dst_idx = cast_table.schema.get_field_index(name)
+        if src_idx == -1 or dst_idx == -1:
+            continue
+        _validate_lossless_provisional_array(
+            source_table.column(src_idx).combine_chunks(),
+            cast_table.column(dst_idx).combine_chunks(),
+            cast_table.schema.field(dst_idx),
+        )
+
+
 def _iterator_to_reader(
     data: Iterable,
     schema: Optional[pa.Schema] = None,
@@ -1268,10 +1366,17 @@ def _iterator_to_reader(
         resolve_null_hints=not defer_nulls,
     )
     schema = first.schema
-    buffered_tables: Optional[list[pa.Table]] = None
+    buffered_tables: Optional[deque[pa.Table]] = None
+    provisional_columns: set[str] = set()
     if defer_nulls and _has_provisional_overwrite_null(schema, overwrite_schema):
-        buffered_tables = [first.read_all()]
-        while _has_provisional_overwrite_null(schema, overwrite_schema):
+        first_table = first.read_all()
+        buffered_tables = deque([first_table])
+        buffered_bytes = first_table.nbytes
+        while (
+            _has_provisional_overwrite_null(schema, overwrite_schema)
+            and len(buffered_tables) < _OVERWRITE_LOOKAHEAD_MAX_BATCHES
+            and buffered_bytes < _OVERWRITE_LOOKAHEAD_MAX_BYTES
+        ):
             try:
                 next_batch = next(data)
             except StopIteration:
@@ -1284,7 +1389,11 @@ def _iterator_to_reader(
             ).read_all()
             schema = _unify_provisional_schema(schema, next_table.schema)
             buffered_tables.append(next_table)
+            buffered_bytes += next_table.nbytes
         if _has_provisional_overwrite_null(schema, overwrite_schema):
+            provisional_columns = _collect_provisional_overwrite_columns(
+                schema, overwrite_schema
+            )
             schema = _finalize_overwrite_nulls(schema, overwrite_schema)
 
     def _cast_batch_table(table: pa.Table) -> pa.Table:
@@ -1294,7 +1403,10 @@ def _iterator_to_reader(
             if overwrite_schema is not None:
                 # Arrow's struct cast can discard fields added in later batches.
                 _align_field_types(list(table.schema), list(schema))
-            return _cast_to_target_schema(table.to_reader(), schema).read_all()
+            cast_table = _cast_to_target_schema(table.to_reader(), schema).read_all()
+            if provisional_columns:
+                _validate_provisional_cast(table, cast_table, provisional_columns)
+            return cast_table
         except (ValueError, pa.ArrowNotImplementedError, pa.ArrowTypeError):
             raise ValueError(
                 f"Input iterator yielded a batch with schema that "
@@ -1304,8 +1416,10 @@ def _iterator_to_reader(
 
     def gen():
         if buffered_tables is not None:
-            for table in buffered_tables:
+            while buffered_tables:
+                table = buffered_tables.popleft()
                 yield from _cast_batch_table(table).to_batches()
+                del table
         else:
             yield from first
         for batch in data:

@@ -316,3 +316,171 @@ async def test_overwrite_map_iterator_rejects_conflicting_empty_map(overwrite_ta
 
     with pytest.raises((ValueError, RuntimeError)):
         await overwrite_table(schema, batches)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("layout", ["top_level", "nested_struct", "list"])
+@pytest.mark.parametrize("input_type", ["rows", "dataframe", "iterator", "arrow"])
+async def test_overwrite_rejects_source_bearing_blob_descriptors(
+    tmp_path, use_async, layout, input_type
+):
+    if layout == "top_level":
+        schema = pa.schema([("id", pa.int64()), lancedb.blob("payload")])
+        seed = [{"id": 1, "payload": b"x" * 200_000}]
+        expected_blob_cols = ["payload"]
+    elif layout == "nested_struct":
+        schema = pa.schema(
+            [
+                ("id", pa.int64()),
+                pa.field("nested", pa.struct([lancedb.blob("payload")])),
+            ]
+        )
+        seed = [{"id": 1, "nested": {"payload": b"x" * 200_000}}]
+        expected_blob_cols = ["nested.payload"]
+    else:
+        schema = pa.schema(
+            [("id", pa.int64()), pa.field("blobs", pa.list_(lancedb.blob("item")))]
+        )
+        seed = [{"id": 1, "blobs": [b"x" * 200_000]}]
+        expected_blob_cols = ["blobs.item"]
+
+    if use_async:
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.create_table("t", schema=schema)
+        await table.add(seed)
+        version_before = await table.version()
+        row = (
+            await table.query().with_row_id().to_arrow(blob_mode="descriptions")
+        ).to_pylist()[0]
+    else:
+        db = lancedb.connect(tmp_path)
+        table = db.create_table("t", schema=schema)
+        table.add(seed)
+        version_before = table.version
+        row = (
+            table.search()
+            .with_row_id(True)
+            .to_arrow(blob_mode="descriptions")
+            .to_pylist()[0]
+        )
+
+    source = {
+        "uri": str(tmp_path / "t.lance"),
+        "version": version_before,
+        "committed_at_micros": 1_700_000_000_000_000,
+        "branch": None,
+        "column": expected_blob_cols[0],
+        "row_reference": row["_rowid"],
+        "row_is_address": False,
+    }
+    if layout == "top_level":
+        rows = [{"id": 1, "payload": {**row["payload"], "source": source}}]
+    elif layout == "nested_struct":
+        rows = [
+            {
+                "id": 1,
+                "nested": {"payload": {**row["nested"]["payload"], "source": source}},
+            }
+        ]
+    else:
+        rows = [{"id": 1, "blobs": [{**row["blobs"][0], "source": source}]}]
+
+    if input_type == "arrow":
+        data = pa.Table.from_pylist(rows)
+    elif input_type == "dataframe":
+        pytest.importorskip("pandas")
+        data = pa.Table.from_pylist(rows).to_pandas()
+    elif input_type == "iterator":
+        data = iter([rows])
+    else:
+        data = rows
+
+    with pytest.raises(ValueError, match="descriptor"):
+        if use_async:
+            await table.add(data, mode="overwrite")
+        else:
+            table.add(data, mode="overwrite")
+
+    if use_async:
+        assert await table.version() == version_before
+        assert (
+            lancedb.schema.blob_v2_column_paths(await table.schema())
+            == expected_blob_cols
+        )
+    else:
+        assert table.version == version_before
+        assert lancedb.schema.blob_v2_column_paths(table.schema) == expected_blob_cols
+
+
+@pytest.mark.parametrize(
+    ("column_field", "empty_value"),
+    [
+        (_json_field("optional"), None),
+        (lancedb.blob("optional"), None),
+        (pa.field("optional", pa.map_(pa.int64(), pa.float32())), {}),
+    ],
+    ids=["json_null", "blob_null", "map_empty"],
+)
+def test_overwrite_null_prefix_has_bounded_memory(column_field, empty_value):
+    from lancedb.table import _into_pyarrow_reader
+
+    schema = pa.schema([("id", pa.int64()), column_field, ("payload", pa.binary())])
+    payload = b"x" * 65536
+    batches = (
+        [
+            {"id": i * 32 + j, "optional": empty_value, "payload": payload}
+            for j in range(32)
+        ]
+        for i in range(64)
+    )
+
+    before = pa.total_allocated_bytes()
+    reader = _into_pyarrow_reader(batches, overwrite_schema=schema)
+    retained = pa.total_allocated_bytes() - before
+    assert retained < 16 * 1024 * 1024, retained
+    total_rows = sum(batch.num_rows for batch in reader)
+    assert total_rows == 2048
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("old_value_type", "bad_value"),
+    [
+        (pa.float32(), 1e100),
+        (pa.string(), 123),
+    ],
+    ids=["float32_overflow", "string_coercion"],
+)
+async def test_overwrite_map_iterator_rejects_lossy_cast_past_lookahead(
+    overwrite_table, old_value_type, bad_value
+):
+    schema = pa.schema(
+        [("id", pa.int64()), ("value", pa.map_(pa.int64(), old_value_type))]
+    )
+    batches = iter(
+        [[{"id": i, "value": {}}] for i in range(10)]
+        + [[{"id": 10, "value": {8: bad_value}}]]
+    )
+
+    with pytest.raises((ValueError, RuntimeError)):
+        await overwrite_table(schema, batches)
+
+
+@pytest.mark.asyncio
+async def test_overwrite_map_iterator_allows_lossless_cast_past_lookahead(
+    write_overwrite,
+):
+    schema = pa.schema(
+        [("id", pa.int64()), ("value", pa.map_(pa.int64(), pa.float32()))]
+    )
+    batches = iter(
+        [[{"id": i, "value": {}}] for i in range(10)]
+        + [[{"id": 10, "value": {8: 1.5}}]]
+    )
+
+    actual_schema, actual_rows = await write_overwrite(schema, batches)
+
+    assert actual_schema.field("value").type == pa.map_(pa.int64(), pa.float32())
+    rows_by_id = {row["id"]: row["value"] for row in actual_rows}
+    assert rows_by_id[10] == [(8, 1.5)]
