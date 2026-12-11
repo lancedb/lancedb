@@ -1023,7 +1023,7 @@ describe.each(arrowVersions)(
         ),
       ]);
       const known = { id: 1, name: "a" };
-      const unknown = { id: 2, nmae: "b" };
+      const unknown = { id: 2, title: "b" };
       const rowsWith = (second: Record<string, unknown>) => [
         { id: 1, list: [known] },
         { id: 2, ...second },
@@ -1031,11 +1031,11 @@ describe.each(arrowVersions)(
 
       const table = await db.createEmptyTable("unknown_fields", schema);
       for (const [second, path] of [
-        [{ list: [known, unknown] }, "list[1].nmae"],
-        [{ fixed: [unknown] }, "fixed[0].nmae"],
-        [{ nested: [[], [unknown]] }, "nested[1][0].nmae"],
-        [{ struct: { list: [unknown] } }, "struct.list[0].nmae"],
-        [{ map: new Map([["k", unknown]]) }, "map[k].nmae"],
+        [{ list: [known, unknown] }, "list[1].title"],
+        [{ fixed: [unknown] }, "fixed[0].title"],
+        [{ nested: [[], [unknown]] }, "nested[1][0].title"],
+        [{ struct: { list: [unknown] } }, "struct.list[0].title"],
+        [{ map: new Map([["k", unknown]]) }, "map[k].title"],
       ] as [Record<string, unknown>, string][]) {
         const message = `Found field not in schema: ${path} at row 1`;
         const rows = rowsWith(second);
@@ -1053,8 +1053,8 @@ describe.each(arrowVersions)(
       // keys of a map are not fields.
       await table.add(
         rowsWith({
-          list: [null, { ...known, nmae: undefined }],
-          map: new Map([["nmae", known]]),
+          list: [null, { ...known, title: undefined }],
+          map: new Map([["title", known]]),
         }),
       );
       expect(await table.countRows()).toBe(2);
