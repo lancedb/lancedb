@@ -653,6 +653,9 @@ export class MakeArrowTableOptions {
  * If not all fields are found in the data, then a subset of the schema will be
  * returned.
  *
+ * A value that only some records leave out is null.  Writing it to a column that
+ * is not nullable fails, like an explicit null.
+ *
  * If the input is empty then a schema must be provided to create an empty table.
  *
  * When a schema is not specified then data types will be inferred.  The inference
@@ -1023,6 +1026,30 @@ function valueAtPath(datum: Record<string, unknown>, path: string[]): unknown {
   return current;
 }
 
+/**
+ * Replaces the values a record leaves out with null.  Arrow's builder would
+ * store 0, "" or false for them, so a non-nullable column would silently
+ * receive made-up data instead of being rejected.
+ *
+ * Not replaced are the children of a struct that is itself left out, and
+ * vectors, for which the builder already throws.
+ */
+function nullsForMissingValues(
+  values: unknown[],
+  data: Record<string, unknown>[],
+  field: Field,
+  path: string[],
+): unknown[] {
+  if (isFixedSizeList(field.type)) {
+    return values;
+  }
+  return values.map((value, row) =>
+    value === undefined && valueAtPath(data[row], path) !== undefined
+      ? null
+      : value,
+  );
+}
+
 function transposeData(
   data: Record<string, unknown>[],
   field: Field,
@@ -1076,7 +1103,7 @@ function transposeData(
     return arrowMakeVector(structData);
   } else {
     return makeVector(
-      values,
+      nullsForMissingValues(values, data, field, path),
       field.type,
       undefined,
       field.nullable,

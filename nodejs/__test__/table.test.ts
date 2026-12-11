@@ -771,6 +771,64 @@ describe.each(arrowVersions)(
       expect(res2[1].id).toEqual(data2.id);
     });
 
+    it.each([
+      ["Int32", new arrow.Int32(), 7],
+      ["Int64", new arrow.Int64(), 7n],
+      ["Float64", new arrow.Float64(), 7.5],
+      ["Utf8", new arrow.Utf8(), "seven"],
+      ["Bool", new arrow.Bool(), true],
+      ["Binary", new arrow.Binary(), Buffer.from("seven")],
+      ["Date32", new arrow.DateDay(), new Date("2026-12-11")],
+      [
+        "List",
+        new arrow.List(new arrow.Field("item", new arrow.Int32(), true)),
+        [7],
+      ],
+      [
+        "Struct child",
+        new arrow.Struct([
+          new arrow.Field("child", new arrow.Int32(), false),
+          new arrow.Field("other", new arrow.Int32(), true),
+        ]),
+        { child: 7, other: 8 },
+      ],
+    ])(
+      "rejects rows that omit a non-nullable %s value",
+      async (_name, type, value) => {
+        const db = await connect(tmpDir.name);
+        const schema = new arrow.Schema([
+          new arrow.Field("id", new arrow.Int32(), true),
+          new arrow.Field("required", type, false),
+        ]);
+        const full = { id: 1, required: value };
+        const omitted =
+          type instanceof arrow.Struct
+            ? { id: 2, required: { other: 8 } }
+            : { id: 2 };
+        const table = await db.createTable("required", [full], { schema });
+        const before = (await table.query().toArrow()).toString();
+
+        for (const rows of [
+          [full, omitted],
+          [omitted, full],
+        ]) {
+          const error = /non-nullable/;
+          await expect(table.add(rows)).rejects.toThrow(error);
+          await expect(
+            table
+              .mergeInsert("id")
+              .whenMatchedUpdateAll()
+              .whenNotMatchedInsertAll()
+              .execute(rows),
+          ).rejects.toThrow(error);
+          await expect(
+            db.createTable("required_new", rows, { schema }),
+          ).rejects.toThrow(error);
+        }
+        expect((await table.query().toArrow()).toString()).toEqual(before);
+      },
+    );
+
     it("should support take queries", async () => {
       await table.add([{ id: 1 }, { id: 2 }, { id: 3 }]);
       const res = await table.takeOffsets([1, 2]).toArrow();
