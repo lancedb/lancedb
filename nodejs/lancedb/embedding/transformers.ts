@@ -2,7 +2,11 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import { Float, Float32 } from "../arrow";
-import { EmbeddingFunction, type FunctionOptions } from "./embedding_function";
+import {
+  EmbeddingFunction,
+  type FunctionOptions,
+  embedNonNullTexts,
+} from "./embedding_function";
 import { registerBuiltIn } from "./registry";
 
 const DEFAULT_MODEL = "Xenova/all-MiniLM-L6-v2";
@@ -150,6 +154,10 @@ export class TransformersEmbeddingFunction extends EmbeddingFunction<
         ),
       );
     }
+    return embedNonNullTexts(data, (texts) => this.#embed(texts));
+  }
+
+  async #embed(data: string[]): Promise<number[][]> {
     const tokenizer = this.#tokenizer!;
     const model = this.#model!;
 

@@ -1193,6 +1193,34 @@ def _validate_positive_scan_memory_bound(
     return value
 
 
+def _validate_page_size(page_size: int) -> int:
+    if isinstance(page_size, bool) or not isinstance(page_size, int) or page_size <= 0:
+        raise ValueError("page_size must be a positive integer")
+    if page_size > _USIZE_MAX:
+        raise OverflowError(f"page_size exceeds maximum supported value ({_USIZE_MAX})")
+    return page_size
+
+
+def _validate_page_token(token: Optional[str]) -> Optional[str]:
+    if token is not None and not isinstance(token, str):
+        raise TypeError("page_token must be a str or None")
+    return token
+
+
+def _validate_max_results(max_results: int) -> int:
+    if (
+        isinstance(max_results, bool)
+        or not isinstance(max_results, int)
+        or max_results < 0
+    ):
+        raise ValueError("max_results must be a non-negative integer")
+    if max_results > _USIZE_MAX:
+        raise OverflowError(
+            f"max_results exceeds maximum supported value ({_USIZE_MAX})"
+        )
+    return max_results
+
+
 def _has_scan_memory_bounds(
     io_buffer_size: Optional[int],
     batch_readahead: Optional[int],
@@ -2972,34 +3000,27 @@ class LanceQueryBuilder(ABC):
         Cannot be combined with explicit :meth:`limit` or :meth:`offset`;
         use ``max_results`` or :meth:`max_results` for a total cap across pages.
         """
-        if (
-            isinstance(page_size, bool)
-            or not isinstance(page_size, int)
-            or page_size <= 0
-        ):
-            raise ValueError("page_size must be a positive integer")
+        _validate_page_size(page_size)
+        if page_token is not None:
+            _validate_page_token(page_token)
+        if max_results is not None:
+            _validate_max_results(max_results)
         self._page_size = page_size
         if page_token is not None:
-            self.page_token(page_token)
+            self._page_token = page_token
         if max_results is not None:
-            self.max_results(max_results)
+            self._max_results = max_results
         return self
 
     def page_token(self, token: Optional[str]) -> Self:
         """Resume a cursor-paginated query from the previous page's token."""
-        if token is not None and not isinstance(token, str):
-            raise TypeError("page_token must be a str or None")
+        _validate_page_token(token)
         self._page_token = token
         return self
 
     def max_results(self, max_results: int) -> Self:
         """Cap the total number of rows emitted across all pages."""
-        if (
-            isinstance(max_results, bool)
-            or not isinstance(max_results, int)
-            or max_results < 0
-        ):
-            raise ValueError("max_results must be a non-negative integer")
+        _validate_max_results(max_results)
         self._max_results = max_results
         return self
 
@@ -4875,6 +4896,7 @@ class LanceEmptyQueryBuilder(LanceQueryBuilder):
                 columns=self._columns,
                 filter=self._where,
                 limit=self._limit,
+                postfilter=True if self._postfilter else None,
                 with_row_id=self._with_row_id,
                 with_row_address=self._with_row_address,
                 fragments=self._fragments,
@@ -7185,37 +7207,32 @@ class AsyncStandardQuery(AsyncQueryBase):
         Cannot be combined with explicit :meth:`limit` or :meth:`offset`;
         use ``max_results`` or :meth:`max_results` for a total cap across pages.
         """
-        if (
-            isinstance(page_size, bool)
-            or not isinstance(page_size, int)
-            or page_size <= 0
-        ):
-            raise ValueError("page_size must be a positive integer")
+        _validate_page_size(page_size)
+        if page_token is not None:
+            _validate_page_token(page_token)
+        if max_results is not None:
+            _validate_max_results(max_results)
         self._clear_blob_auto_row_id()
         self._page_size = page_size
         self._inner.paginate(page_size)
         if page_token is not None:
-            self.page_token(page_token)
+            self._page_token = page_token
+            self._inner.page_token(page_token)
         if max_results is not None:
-            self.max_results(max_results)
+            self._max_results = max_results
+            self._inner.max_results(max_results)
         return self
 
     def page_token(self, token: Optional[str]) -> Self:
         """Resume a cursor-paginated query from the previous page's token."""
-        if token is not None and not isinstance(token, str):
-            raise TypeError("page_token must be a str or None")
+        _validate_page_token(token)
         self._page_token = token
         self._inner.page_token(token)
         return self
 
     def max_results(self, max_results: int) -> Self:
         """Cap the total number of rows emitted across all pages."""
-        if (
-            isinstance(max_results, bool)
-            or not isinstance(max_results, int)
-            or max_results < 0
-        ):
-            raise ValueError("max_results must be a non-negative integer")
+        _validate_max_results(max_results)
         self._max_results = max_results
         self._inner.max_results(max_results)
         return self
