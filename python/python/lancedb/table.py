@@ -10331,8 +10331,12 @@ class AsyncTable:
         )
         if query.limit is not None and (not is_paginated or query._explicit_limit):
             async_query = async_query.limit(query.limit)
+        elif is_paginated and query._explicit_limit:
+            async_query = async_query.limit(0)
         if query.offset is not None and (not is_paginated or query._explicit_offset):
             async_query = async_query.offset(query.offset)
+        elif is_paginated and query._explicit_offset:
+            async_query = async_query.offset(0)
         if query.page_size is not None:
             async_query = async_query.paginate(query.page_size)
         if query.page_token is not None:
