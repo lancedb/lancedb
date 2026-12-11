@@ -475,7 +475,10 @@ class LanceNamespaceDBConnection(DBConnection):
     A LanceDB connection that uses a namespace for table management.
 
     This connection delegates table URI resolution to a lance_namespace instance,
-    while using the standard LanceTable for actual table operations.
+    while using the standard LanceTable for actual table operations. Insert and
+    merge pushdown buffer the entire input in memory. See
+    [connect_namespace][lancedb.connect_namespace] for input sizing and commit
+    behavior.
     """
 
     def __init__(
@@ -514,6 +517,15 @@ class LanceNamespaceDBConnection(DBConnection):
               execute on the client and require access to the table storage.
             - "CreateTable": Execute table creation on the namespace server via
               namespace.create_table() instead of using declare_table + local write.
+
+            - "InsertIntoTable": Push down appends and overwrites.
+            - "DeleteFromTable": Push down deletes with a SQL predicate.
+            - "UpdateTable": Push down updates.
+            - "MergeInsertIntoTable": Push down merge inserts.
+            - "CreateTableIndex": Push down index creation.
+
+            Pushed-down writes target the table handle's branch. Checked-out versions
+            are read-only, and unsupported options are rejected before writing.
 
             Default is None (no pushdown, all operations run locally).
         namespace_client_impl : Optional[str]
@@ -689,11 +701,14 @@ class LanceNamespaceDBConnection(DBConnection):
         namespace_path: Optional[List[str]] = None,
         storage_options: Optional[Dict[str, str]] = None,
         index_cache_size: Optional[int] = None,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        allow_external_blob_outside_bases: bool = False,
         branch: Optional[str] = None,
         version: Optional[int] = None,
     ) -> Table:
         if namespace_path is None:
             namespace_path = []
+        target_branch = branch if (branch is not None and branch != "main") else None
         try:
             async_table = LOOP.run(
                 self._inner.open_table(
@@ -701,6 +716,10 @@ class LanceNamespaceDBConnection(DBConnection):
                     namespace_path=namespace_path,
                     storage_options=storage_options,
                     index_cache_size=index_cache_size,
+                    base_store_params=base_store_params,
+                    allow_external_blob_outside_bases=allow_external_blob_outside_bases,
+                    branch=target_branch,
+                    version=version,
                 )
             )
         except (RuntimeError, ValueError) as e:
@@ -717,12 +736,12 @@ class LanceNamespaceDBConnection(DBConnection):
             namespace_client=self._namespace_client,
             pushdown_operations=self._namespace_client_pushdown_operations,
             route_pushdown_to_rust=self._route_pushdown_to_rust,
+            base_store_params=base_store_params,
+            allow_external_blob_outside_bases=allow_external_blob_outside_bases,
             _async=async_table,
         )
-        if branch is not None:
-            tbl = tbl.branches.checkout(branch, version)
-        elif version is not None:
-            tbl.checkout(version)
+        if version is not None:
+            tbl._checkout_version = version
         return tbl
 
     @override
@@ -1202,7 +1221,10 @@ class AsyncLanceNamespaceDBConnection:
     An async LanceDB connection that uses a namespace for table management.
 
     This connection delegates table URI resolution to a lance_namespace instance,
-    while providing async methods for all operations.
+    while providing async methods for all operations. Insert and merge pushdown
+    buffer the entire input in memory. See
+    [connect_namespace_async][lancedb.connect_namespace_async] for input sizing
+    and commit behavior.
     """
 
     def __init__(
@@ -1241,6 +1263,15 @@ class AsyncLanceNamespaceDBConnection:
               execute on the client and require access to the table storage.
             - "CreateTable": Execute table creation on the namespace server via
               namespace.create_table() instead of using declare_table + local write.
+
+            - "InsertIntoTable": Push down appends and overwrites.
+            - "DeleteFromTable": Push down deletes with a SQL predicate.
+            - "UpdateTable": Push down updates.
+            - "MergeInsertIntoTable": Push down merge inserts.
+            - "CreateTableIndex": Push down index creation.
+
+            Pushed-down writes target the table handle's branch. Checked-out versions
+            are read-only, and unsupported options are rejected before writing.
 
             Default is None (no pushdown, all operations run locally).
         namespace_client_impl : Optional[str]
@@ -1361,11 +1392,17 @@ class AsyncLanceNamespaceDBConnection:
             initial_bases=initial_bases,
             allow_external_blob_outside_bases=allow_external_blob_outside_bases,
         )
+        caller_storage_options = {
+            **(self.storage_options or {}),
+            **(storage_options or {}),
+        } or None
         return table._set_namespace_context(
             namespace_path=namespace_path,
             namespace_client=self._namespace_client,
+            namespace_conn=self,
             pushdown_operations=self._namespace_client_pushdown_operations,
             route_pushdown_to_rust=self._route_pushdown_to_rust,
+            storage_options=caller_storage_options,
         )
 
     async def open_table(
@@ -1375,35 +1412,42 @@ class AsyncLanceNamespaceDBConnection:
         namespace_path: Optional[List[str]] = None,
         storage_options: Optional[Dict[str, str]] = None,
         index_cache_size: Optional[int] = None,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        allow_external_blob_outside_bases: bool = False,
         branch: Optional[str] = None,
         version: Optional[int] = None,
     ) -> AsyncTable:
         """Open an existing table from the namespace."""
         if namespace_path is None:
             namespace_path = []
+        target_branch = branch if (branch is not None and branch != "main") else None
         try:
             table = await self._inner.open_table(
                 name,
                 namespace_path=namespace_path,
                 storage_options=storage_options,
                 index_cache_size=index_cache_size,
+                base_store_params=base_store_params,
+                allow_external_blob_outside_bases=allow_external_blob_outside_bases,
+                branch=target_branch,
+                version=version,
             )
         except (RuntimeError, ValueError) as e:
             if "Table not found" in str(e) or "was not found" in str(e):
                 table_id = namespace_path + [name]
                 raise TableNotFoundError(f"Table not found: {'$'.join(table_id)}")
             raise
-        # "main" is the default branch, so treat it as no branch (mirrors the
-        # sync remote path); the version still applies.
-        if branch is not None and branch != "main":
-            table = await table.branches.checkout(branch, version)
-        elif version is not None:
-            await table.checkout(version)
+        caller_storage_options = {
+            **(self.storage_options or {}),
+            **(storage_options or {}),
+        } or None
         return table._set_namespace_context(
             namespace_path=namespace_path,
             namespace_client=self._namespace_client,
+            namespace_conn=self,
             pushdown_operations=self._namespace_client_pushdown_operations,
             route_pushdown_to_rust=self._route_pushdown_to_rust,
+            storage_options=caller_storage_options,
         )
 
     async def create_materialized_view(
@@ -1885,6 +1929,29 @@ def connect_namespace(
         - "CreateTable": Execute table creation on the namespace server via
           namespace.create_table() instead of using declare_table + local write.
 
+        - "InsertIntoTable": Push down appends and overwrites.
+        - "DeleteFromTable": Push down deletes with a SQL predicate.
+        - "UpdateTable": Push down updates.
+        - "MergeInsertIntoTable": Push down merge inserts.
+        - "CreateTableIndex": Push down index creation.
+
+        Pushed-down writes target the table handle's branch. Checked-out versions
+        are read-only, and unsupported options are rejected before writing.
+
+        ``"InsertIntoTable"`` and ``"MergeInsertIntoTable"`` buffer the complete
+        Arrow IPC payload in client memory before sending a single request, even
+        with a ``pyarrow.RecordBatchReader``. Use a bounded input whose encoded
+        size fits comfortably in client memory and within any server request size
+        limit. For larger sources, omit the corresponding pushdown option and use
+        direct LanceDB Embedded ingestion on a connection with write access to the
+        table storage.
+
+        Splitting an append across calls creates separate commits. Readers can
+        see partial results, and earlier appends remain committed if a later call
+        fails. Each merge treats its input as the entire source. Splitting it can
+        change the result. For example, ``when_not_matched_by_source_delete`` can
+        delete a row whose match appears in another call.
+
         Default is None (no pushdown, all operations run locally).
 
     Returns
@@ -1977,6 +2044,29 @@ def connect_namespace_async(
           client and require access to the table storage.
         - "CreateTable": Execute table creation on the namespace server via
           namespace.create_table() instead of using declare_table + local write.
+
+        - "InsertIntoTable": Push down appends and overwrites.
+        - "DeleteFromTable": Push down deletes with a SQL predicate.
+        - "UpdateTable": Push down updates.
+        - "MergeInsertIntoTable": Push down merge inserts.
+        - "CreateTableIndex": Push down index creation.
+
+        Pushed-down writes target the table handle's branch. Checked-out versions
+        are read-only, and unsupported options are rejected before writing.
+
+        ``"InsertIntoTable"`` and ``"MergeInsertIntoTable"`` buffer the complete
+        Arrow IPC payload in client memory before sending a single request, even
+        with a ``pyarrow.RecordBatchReader``. Use a bounded input whose encoded
+        size fits comfortably in client memory and within any server request size
+        limit. For larger sources, omit the corresponding pushdown option and use
+        direct LanceDB Embedded ingestion on a connection with write access to the
+        table storage.
+
+        Splitting an append across calls creates separate commits. Readers can
+        see partial results, and earlier appends remain committed if a later call
+        fails. Each merge treats its input as the entire source. Splitting it can
+        change the result. For example, ``when_not_matched_by_source_delete`` can
+        delete a row whose match appears in another call.
 
         Default is None (no pushdown, all operations run locally).
 

@@ -12,6 +12,7 @@ import warnings
 import http.server
 import json
 from urllib.parse import parse_qs, unquote, urlparse
+from unittest.mock import Mock
 import pytest
 import builtins
 import copy
@@ -232,6 +233,55 @@ def test_namespace_to_lance_preserves_storage_options_and_refresh(tmp_path, entr
     assert dataset.to_table()["id"].to_pylist() == [1]
 
 
+def test_namespace_to_lance_keeps_refresh_provider_when_filtered_to_empty(tmp_path):
+    pytest.importorskip("lance")
+    location = str(tmp_path / "filtered.lance")
+    table_id = ["events"]
+
+    class BaseOnlyVendingNamespace(LanceNamespace):
+        options = {"base_1.vended_opt": "ephemeral-only"}
+
+        def namespace_id(self):
+            return f"to-lance-filtered-empty:{location}"
+
+        def declare_table(self, request):
+            assert request.model_dump()["id"] == table_id
+            return DeclareTableResponse(location=location, storage_options=self.options)
+
+        def describe_table(self, request):
+            assert request.model_dump()["id"] == table_id
+            return DescribeTableResponse(
+                location=location, storage_options=self.options
+            )
+
+    namespace = BaseOnlyVendingNamespace()
+    db = LanceNamespaceDBConnection(namespace)
+    table = db.create_table("events", [{"id": 1}])
+
+    # When describe_table returns only base_<id>.* options (filtering down to {}),
+    # storage_options must stay Some({}) so PyLance still attaches its namespace
+    # refresh provider without serializing scoped values.
+    ds_empty = table.to_lance()
+    accessor = ds_empty._ds.storage_options_accessor()
+    assert accessor is not None and accessor.has_provider()
+    assert ds_empty.initial_storage_options == {}
+    assert ds_empty.__getstate__()[1] == {}
+    assert "ephemeral-only" not in repr(ds_empty.__getstate__())
+
+    # With an expired primary marker alongside filtered base_<id>.* options,
+    # latest_storage_options() refreshes from the namespace provider while
+    # keeping serialized state free of scoped values.
+    namespace.options = {
+        "base_1.vended_opt": "ephemeral-only",
+        "expires_at_millis": "1",
+    }
+    ds_refresh = table.to_lance()
+    assert "ephemeral-only" not in repr(ds_refresh.__getstate__())
+    namespace.options = {"vended": "refreshed"}
+    assert ds_refresh.latest_storage_options()["vended"] == "refreshed"
+    assert ds_refresh.to_table()["id"].to_pylist() == [1]
+
+
 def test_table_pickle_allows_declared_namespace_without_properties(tmp_path):
     pytest.importorskip("lance")
 
@@ -419,15 +469,16 @@ class _NamespaceClient:
 
 
 def _namespace_lance_table(namespace_client: _NamespaceClient) -> LanceTable:
-    table = LanceTable.__new__(LanceTable)
-    table._table = _FailingSyncInner()
-    table._namespace_path = ["geneva"]
-    table._namespace_client = namespace_client
-    table._pushdown_operations = {"QueryTable"}
-    # This test exercises the Python-side pushdown path (non-native client), so
-    # pushdown is not routed to Rust.
-    table._route_pushdown_to_rust = False
-    return table
+    inner = _FailingSyncInner()
+    return LanceTable(
+        Mock(),
+        inner.name,
+        namespace_path=["geneva"],
+        namespace_client=namespace_client,
+        pushdown_operations={"QueryTable"},
+        route_pushdown_to_rust=False,
+        _async=inner,
+    )
 
 
 @pytest.mark.asyncio
@@ -1913,6 +1964,50 @@ class TestPushdownOperations:
         assert result.column("id").to_pylist() == [3, 1]
         assert namespace_client.requests == []
 
+    @pytest.mark.parametrize(
+        "bound_kwargs",
+        [
+            {"io_buffer_size": 1024 * 1024},
+            {"batch_readahead": 1},
+            {"fragment_readahead": 1},
+            {"batch_size_bytes": 4096},
+        ],
+    )
+    def test_lance_table_scan_memory_bounds_are_not_pushed_down(
+        self, tmp_path, bound_kwargs
+    ):
+        namespace_client = _NamespaceClient()
+        db = lancedb.connect(str(tmp_path / "db"))
+        table = db.create_table("hist", data=[{"id": 3}, {"id": 1}, {"id": 2}])
+        table._namespace_path = ["geneva"]
+        table._namespace_client = namespace_client
+        table._pushdown_operations = {"QueryTable"}
+        table._route_pushdown_to_rust = False
+
+        result = table._execute_query(
+            Query(limit=3, columns=["id"], **bound_kwargs)
+        ).read_all()
+
+        assert sorted(result.column("id").to_pylist()) == [1, 2, 3]
+        assert namespace_client.requests == []
+
+    def test_pyarrow_adapter_readahead_preserves_namespace_pushdown(self, tmp_path):
+        from lancedb.integrations.pyarrow import PyarrowDatasetAdapter
+
+        namespace_client = _NamespaceClient()
+        db = lancedb.connect(str(tmp_path / "db"))
+        table = db.create_table("hist", data=[{"id": 99}])
+        table._namespace_path = ["geneva"]
+        table._namespace_client = namespace_client
+        table._pushdown_operations = {"QueryTable"}
+        table._route_pushdown_to_rust = False
+
+        adapter = PyarrowDatasetAdapter(table)
+        result = adapter.to_table(batch_readahead=1, fragment_readahead=1)
+
+        assert result.equals(PUSHDOWN_DATA)
+        assert len(namespace_client.requests) == 1
+
     def test_lance_table_row_addresses_use_embedded_scan(self, tmp_path):
         namespace_client = _NamespaceClient()
         db = lancedb.connect(tmp_path)
@@ -2038,6 +2133,38 @@ class TestAsyncPushdownOperations:
 
         batches = await result.read_all()
         assert pa.Table.from_batches(batches).column("id").to_pylist() == [3, 1]
+        assert namespace_client.requests == []
+
+    @pytest.mark.parametrize(
+        "bound_kwargs",
+        [
+            {"io_buffer_size": 1024 * 1024},
+            {"batch_readahead": 1},
+            {"fragment_readahead": 1},
+            {"batch_size_bytes": 4096},
+        ],
+    )
+    async def test_async_table_scan_memory_bounds_are_not_pushed_down(
+        self, tmp_path, bound_kwargs
+    ):
+        namespace_client = _NamespaceClient()
+        db = await lancedb.connect_async(str(tmp_path / "db"))
+        table = await db.create_table("hist", data=[{"id": 3}, {"id": 1}, {"id": 2}])
+        table._namespace_path = ["geneva"]
+        table._namespace_client = namespace_client
+        table._pushdown_operations = {"QueryTable"}
+        table._route_pushdown_to_rust = False
+
+        result = await table._execute_query(
+            Query(limit=3, columns=["id"], **bound_kwargs)
+        )
+
+        batches = await result.read_all()
+        assert sorted(pa.Table.from_batches(batches).column("id").to_pylist()) == [
+            1,
+            2,
+            3,
+        ]
         assert namespace_client.requests == []
 
     async def test_async_table_row_addresses_use_embedded_scan(self, tmp_path):

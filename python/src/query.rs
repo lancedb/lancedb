@@ -22,6 +22,7 @@ use lancedb::ApproxMode;
 use lancedb::index::scalar::{
     BooleanQuery, BoostQuery, CombinedFieldsQuery, DocumentGranularity, FtsQuery,
     FullTextSearchQuery, MatchQuery, MultiMatchQuery, Occur, Operator, PhraseQuery,
+    fill_fts_query_column,
 };
 use lancedb::query::AnalyzePlanDistributedMetrics;
 use lancedb::query::QueryExecutionOptions;
@@ -48,7 +49,67 @@ use pyo3::{Borrowed, FromPyObject, exceptions::PyRuntimeError};
 use pyo3::{PyErr, pyclass};
 use pyo3::{exceptions::PyValueError, intern};
 
-fn analyze_plan_options(distributed_metrics: Option<&str>) -> PyResult<QueryExecutionOptions> {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ScanMemoryOptions {
+    pub(crate) io_buffer_size: Option<u64>,
+    pub(crate) batch_readahead: Option<usize>,
+    pub(crate) fragment_readahead: Option<usize>,
+    pub(crate) batch_size_bytes: Option<u64>,
+}
+
+impl ScanMemoryOptions {
+    pub(crate) fn apply_to(&self, options: &mut QueryExecutionOptions) {
+        options.io_buffer_size = self.io_buffer_size;
+        options.batch_readahead = self.batch_readahead;
+        options.fragment_readahead = self.fragment_readahead;
+        options.batch_size_bytes = self.batch_size_bytes;
+    }
+
+    fn set_io_buffer_size(&mut self, size: Option<u64>) -> PyResult<()> {
+        if size == Some(0) {
+            return Err(PyValueError::new_err(
+                "io_buffer_size must be greater than 0",
+            ));
+        }
+        self.io_buffer_size = size;
+        Ok(())
+    }
+
+    fn set_batch_readahead(&mut self, nbatches: Option<usize>) -> PyResult<()> {
+        if nbatches == Some(0) {
+            return Err(PyValueError::new_err(
+                "batch_readahead must be greater than 0",
+            ));
+        }
+        self.batch_readahead = nbatches;
+        Ok(())
+    }
+
+    fn set_fragment_readahead(&mut self, nfragments: Option<usize>) -> PyResult<()> {
+        if nfragments == Some(0) {
+            return Err(PyValueError::new_err(
+                "fragment_readahead must be greater than 0",
+            ));
+        }
+        self.fragment_readahead = nfragments;
+        Ok(())
+    }
+
+    fn set_batch_size_bytes(&mut self, size: Option<u64>) -> PyResult<()> {
+        if size == Some(0) {
+            return Err(PyValueError::new_err(
+                "batch_size_bytes must be greater than 0",
+            ));
+        }
+        self.batch_size_bytes = size;
+        Ok(())
+    }
+}
+
+fn analyze_plan_options(
+    distributed_metrics: Option<&str>,
+    scan_memory: ScanMemoryOptions,
+) -> PyResult<QueryExecutionOptions> {
     let analyze_plan_distributed_metrics = match distributed_metrics.unwrap_or("aggregate") {
         "aggregate" => AnalyzePlanDistributedMetrics::Aggregate,
         "per_worker" => AnalyzePlanDistributedMetrics::PerWorker,
@@ -64,6 +125,7 @@ fn analyze_plan_options(distributed_metrics: Option<&str>) -> PyResult<QueryExec
 
     let mut options = QueryExecutionOptions::default();
     options.analyze_plan_distributed_metrics = analyze_plan_distributed_metrics;
+    scan_memory.apply_to(&mut options);
     Ok(options)
 }
 
@@ -89,22 +151,26 @@ fn execute_to_reader_sync<Q>(
     query: Q,
     max_batch_length: Option<u32>,
     timeout: Option<Duration>,
+    scan_memory: ScanMemoryOptions,
 ) -> PyResult<Py<PyAny>>
 where
     Q: ExecutableQuery + Send + 'static,
 {
-    let reader =
-        py.detach(move || crate::arrow::execute_to_reader_sync(query, max_batch_length, timeout))?;
+    let reader = py.detach(move || {
+        crate::arrow::execute_to_reader_sync(query, max_batch_length, timeout, scan_memory)
+    })?;
     Python::attach(|py| reader.into_pyarrow(py).map(|obj| obj.unbind()))
 }
 
 pub(crate) fn query_execution_options(
     max_batch_length: Option<u32>,
     timeout: Option<Duration>,
+    scan_memory: ScanMemoryOptions,
 ) -> QueryExecutionOptions {
     let mut options =
         QueryExecutionOptions::default().with_optional_max_batch_length(max_batch_length);
     options.timeout = timeout;
+    scan_memory.apply_to(&mut options);
     options
 }
 
@@ -403,6 +469,7 @@ pub struct PyQueryRequest {
     pub preserve_order: Option<bool>,
     pub filter: Option<PyQueryFilter>,
     pub full_text_search: Option<PyLanceDB<FtsQuery>>,
+    pub full_text_search_columns: Option<Vec<String>>,
     pub wand_factor: Option<f32>,
     pub select: PySelect,
     pub select_source_columns: Option<HashMap<String, String>>,
@@ -427,96 +494,135 @@ pub struct PyQueryRequest {
     pub order_by: Option<Vec<PyColumnOrdering>>,
     pub scan_in_order: Option<bool>,
     pub ordered_results: bool,
+    pub page_size: Option<usize>,
+    pub page_token: Option<String>,
+    pub max_results: Option<usize>,
+    pub io_buffer_size: Option<u64>,
+    pub batch_readahead: Option<usize>,
+    pub fragment_readahead: Option<usize>,
+    pub batch_size_bytes: Option<u64>,
+}
+
+impl PyQueryRequest {
+    fn with_scan_memory(mut self, scan_memory: ScanMemoryOptions) -> Self {
+        self.io_buffer_size = scan_memory.io_buffer_size;
+        self.batch_readahead = scan_memory.batch_readahead;
+        self.fragment_readahead = scan_memory.fragment_readahead;
+        self.batch_size_bytes = scan_memory.batch_size_bytes;
+        self
+    }
 }
 
 impl From<AnyQuery> for PyQueryRequest {
     fn from(query: AnyQuery) -> Self {
         match query {
-            AnyQuery::Query(query_request) => Self {
-                fast_search: query_request.fast_search_override(),
-                limit: query_request.limit,
-                offset: query_request.offset,
-                take_offsets: query_request.take_offsets,
-                take_row_ids: query_request.take_row_ids,
-                preserve_order: query_request.preserve_order.then_some(true),
-                filter: query_request.filter.map(PyQueryFilter),
-                full_text_search: query_request
-                    .full_text_search
-                    .as_ref()
-                    .map(|fts| PyLanceDB(fts.query.clone())),
-                wand_factor: query_request
-                    .full_text_search
-                    .as_ref()
-                    .and_then(|fts| fts.wand_factor),
-                select_source_columns: PySelect::source_columns(&query_request.select),
-                select: PySelect(query_request.select),
-                with_row_id: Some(query_request.with_row_id),
-                use_rte: query_request.use_rte,
-                column: None,
-                query_vector: None,
-                nprobes: None,
-                minimum_nprobes: None,
-                maximum_nprobes: None,
-                search_effort: None,
-                lower_bound: None,
-                upper_bound: None,
-                ef: None,
-                approx_mode: None,
-                refine_factor: None,
-                distance_type: None,
-                bypass_vector_index: None,
-                postfilter: (!query_request.prefilter).then_some(true),
-                norm: None,
-                order_by: query_request
-                    .order_by
-                    .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
-                scan_in_order: query_request.scan_in_order,
-                ordered_results: query_request.ordered_results,
-            },
-            AnyQuery::VectorQuery(vector_query) => Self {
-                fast_search: vector_query.base.fast_search_override(),
-                limit: vector_query.base.limit,
-                offset: vector_query.base.offset,
-                take_offsets: vector_query.base.take_offsets,
-                take_row_ids: vector_query.base.take_row_ids,
-                preserve_order: vector_query.base.preserve_order.then_some(true),
-                filter: vector_query.base.filter.map(PyQueryFilter),
-                full_text_search: vector_query
-                    .base
-                    .full_text_search
-                    .as_ref()
-                    .map(|fts| PyLanceDB(fts.query.clone())),
-                wand_factor: vector_query
-                    .base
-                    .full_text_search
-                    .as_ref()
-                    .and_then(|fts| fts.wand_factor),
-                select_source_columns: PySelect::source_columns(&vector_query.base.select),
-                select: PySelect(vector_query.base.select),
-                with_row_id: Some(vector_query.base.with_row_id),
-                use_rte: vector_query.base.use_rte,
-                column: vector_query.column,
-                query_vector: Some(PyQueryVectors(vector_query.query_vector)),
-                nprobes: vector_query.nprobes,
-                minimum_nprobes: vector_query.minimum_nprobes,
-                maximum_nprobes: vector_query.maximum_nprobes,
-                search_effort: vector_query.search_effort,
-                lower_bound: vector_query.lower_bound,
-                upper_bound: vector_query.upper_bound,
-                ef: vector_query.ef,
-                approx_mode: vector_query.approx_mode.map(|m| m.to_string()),
-                refine_factor: vector_query.refine_factor,
-                distance_type: vector_query.distance_type.map(|d| d.to_string()),
-                bypass_vector_index: Some(!vector_query.use_index),
-                postfilter: Some(!vector_query.base.prefilter),
-                norm: vector_query.base.norm.map(|n| n.to_string()),
-                order_by: vector_query
-                    .base
-                    .order_by
-                    .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
-                scan_in_order: vector_query.base.scan_in_order,
-                ordered_results: vector_query.base.ordered_results,
-            },
+            AnyQuery::Query(query_request) => {
+                let (page_size, page_token, max_results) = query_request.pagination_params();
+                Self {
+                    fast_search: query_request.fast_search_override(),
+                    limit: query_request.limit,
+                    offset: query_request.offset,
+                    take_offsets: query_request.take_offsets,
+                    take_row_ids: query_request.take_row_ids,
+                    preserve_order: query_request.preserve_order.then_some(true),
+                    filter: query_request.filter.map(PyQueryFilter),
+                    full_text_search: query_request
+                        .full_text_search
+                        .as_ref()
+                        .map(|fts| PyLanceDB(fts.query.clone())),
+                    full_text_search_columns: None,
+                    wand_factor: query_request
+                        .full_text_search
+                        .as_ref()
+                        .and_then(|fts| fts.wand_factor),
+                    select_source_columns: PySelect::source_columns(&query_request.select),
+                    select: PySelect(query_request.select),
+                    with_row_id: Some(query_request.with_row_id),
+                    use_rte: query_request.use_rte,
+                    column: None,
+                    query_vector: None,
+                    nprobes: None,
+                    minimum_nprobes: None,
+                    maximum_nprobes: None,
+                    search_effort: None,
+                    lower_bound: None,
+                    upper_bound: None,
+                    ef: None,
+                    approx_mode: None,
+                    refine_factor: None,
+                    distance_type: None,
+                    bypass_vector_index: None,
+                    postfilter: (!query_request.prefilter).then_some(true),
+                    norm: None,
+                    order_by: query_request
+                        .order_by
+                        .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
+                    scan_in_order: query_request.scan_in_order,
+                    ordered_results: query_request.ordered_results,
+                    page_size,
+                    page_token,
+                    max_results,
+                    io_buffer_size: None,
+                    batch_readahead: None,
+                    fragment_readahead: None,
+                    batch_size_bytes: None,
+                }
+            }
+            AnyQuery::VectorQuery(vector_query) => {
+                let (page_size, page_token, max_results) = vector_query.base.pagination_params();
+                Self {
+                    fast_search: vector_query.base.fast_search_override(),
+                    limit: vector_query.base.limit,
+                    offset: vector_query.base.offset,
+                    take_offsets: vector_query.base.take_offsets,
+                    take_row_ids: vector_query.base.take_row_ids,
+                    preserve_order: vector_query.base.preserve_order.then_some(true),
+                    filter: vector_query.base.filter.map(PyQueryFilter),
+                    full_text_search: vector_query
+                        .base
+                        .full_text_search
+                        .as_ref()
+                        .map(|fts| PyLanceDB(fts.query.clone())),
+                    full_text_search_columns: None,
+                    wand_factor: vector_query
+                        .base
+                        .full_text_search
+                        .as_ref()
+                        .and_then(|fts| fts.wand_factor),
+                    select_source_columns: PySelect::source_columns(&vector_query.base.select),
+                    select: PySelect(vector_query.base.select),
+                    with_row_id: Some(vector_query.base.with_row_id),
+                    use_rte: vector_query.base.use_rte,
+                    column: vector_query.column,
+                    query_vector: Some(PyQueryVectors(vector_query.query_vector)),
+                    nprobes: vector_query.nprobes,
+                    minimum_nprobes: vector_query.minimum_nprobes,
+                    maximum_nprobes: vector_query.maximum_nprobes,
+                    search_effort: vector_query.search_effort,
+                    lower_bound: vector_query.lower_bound,
+                    upper_bound: vector_query.upper_bound,
+                    ef: vector_query.ef,
+                    approx_mode: vector_query.approx_mode.map(|m| m.to_string()),
+                    refine_factor: vector_query.refine_factor,
+                    distance_type: vector_query.distance_type.map(|d| d.to_string()),
+                    bypass_vector_index: Some(!vector_query.use_index),
+                    postfilter: Some(!vector_query.base.prefilter),
+                    norm: vector_query.base.norm.map(|n| n.to_string()),
+                    order_by: vector_query
+                        .base
+                        .order_by
+                        .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
+                    scan_in_order: vector_query.base.scan_in_order,
+                    ordered_results: vector_query.base.ordered_results,
+                    page_size,
+                    page_token,
+                    max_results,
+                    io_buffer_size: None,
+                    batch_readahead: None,
+                    fragment_readahead: None,
+                    batch_size_bytes: None,
+                }
+            }
         }
     }
 }
@@ -660,7 +766,11 @@ fn import_query_vector_list(vectors: Vec<Bound<'_, PyAny>>) -> PyResult<Vec<Arra
         .collect()
 }
 
-fn build_vector_query(base: LanceDbQuery, vectors: Vec<ArrayRef>) -> PyResult<VectorQuery> {
+fn build_vector_query(
+    base: LanceDbQuery,
+    vectors: Vec<ArrayRef>,
+    scan_memory: ScanMemoryOptions,
+) -> PyResult<VectorQuery> {
     let mut iter = vectors.into_iter();
     let first = iter
         .next()
@@ -673,17 +783,21 @@ fn build_vector_query(base: LanceDbQuery, vectors: Vec<ArrayRef>) -> PyResult<Ve
             .add_query_vector(prepare_query_vector(vec)?)
             .infer_error()?;
     }
-    Ok(VectorQuery { inner })
+    Ok(VectorQuery { inner, scan_memory })
 }
 
 #[pyclass]
 pub struct Query {
     inner: LanceDbQuery,
+    scan_memory: ScanMemoryOptions,
 }
 
 impl Query {
     pub fn new(query: LanceDbQuery) -> Self {
-        Self { inner: query }
+        Self {
+            inner: query,
+            scan_memory: ScanMemoryOptions::default(),
+        }
     }
 }
 
@@ -719,6 +833,25 @@ impl Query {
         self.inner = self.inner.clone().offset(offset as usize);
     }
 
+    pub fn paginate(&mut self, page_size: usize) {
+        self.inner = self.inner.clone().paginate(page_size);
+    }
+
+    pub fn page_token(&mut self, token: Option<String>) {
+        match token {
+            Some(token) => self.inner = self.inner.clone().page_token(token),
+            None => self.inner.mut_query().clear_page_token(),
+        }
+    }
+
+    pub fn max_results(&mut self, max_results: usize) {
+        self.inner = self.inner.clone().max_results(max_results);
+    }
+
+    pub fn ordered_results(&mut self, ordered: bool) {
+        self.inner = self.inner.clone().ordered_results(ordered);
+    }
+
     #[pyo3(signature = (enabled=None))]
     pub fn fast_search(&mut self, enabled: Option<bool>) {
         self.inner
@@ -734,6 +867,10 @@ impl Query {
         self.inner = self.inner.clone().with_row_id();
     }
 
+    pub fn _set_with_row_id(&mut self, enabled: bool) {
+        self.inner.mut_query().with_row_id = enabled;
+    }
+
     pub fn _with_row_address(&mut self, enabled: bool) {
         self.inner = self.inner.clone().with_row_address(enabled);
     }
@@ -744,12 +881,12 @@ impl Query {
 
     pub fn nearest_to(&mut self, vector: Bound<'_, PyAny>) -> PyResult<VectorQuery> {
         let vectors = import_query_vectors(vector)?;
-        build_vector_query(self.inner.clone(), vectors)
+        build_vector_query(self.inner.clone(), vectors, self.scan_memory)
     }
 
     pub fn nearest_to_many(&mut self, vectors: Vec<Bound<'_, PyAny>>) -> PyResult<VectorQuery> {
         let arrays = import_query_vector_list(vectors)?;
-        build_vector_query(self.inner.clone(), arrays)
+        build_vector_query(self.inner.clone(), arrays, self.scan_memory)
     }
 
     pub fn nearest_to_text(&mut self, query: Bound<'_, PyDict>) -> PyResult<FTSQuery> {
@@ -764,12 +901,14 @@ impl Query {
             .map(|wf| wf.extract::<f32>())
             .transpose()?;
 
-        let mut query = if let Ok(query_text) = fts_query.cast::<PyString>() {
+        let columns = query
+            .get_item("columns")?
+            .filter(|columns| !columns.is_none())
+            .map(|columns| columns.extract::<Vec<String>>())
+            .transpose()?;
+
+        let (mut query, export_fts_query) = if let Ok(query_text) = fts_query.cast::<PyString>() {
             let mut query_text = query_text.to_string();
-            let columns = query
-                .get_item("columns")?
-                .map(|columns| columns.extract::<Vec<String>>())
-                .transpose()?;
 
             let is_phrase =
                 query_text.len() >= 2 && query_text.starts_with('"') && query_text.ends_with('"');
@@ -811,10 +950,23 @@ impl Query {
                 }
                 _ => {}
             }
-            query
+            (query, None)
         } else {
-            let query = fts_query.extract::<PyLanceDB<FtsQuery>>()?;
-            FullTextSearchQuery::new_query(query.0)
+            let fts_query = fts_query.extract::<PyLanceDB<FtsQuery>>()?.0;
+            let (bound_query, export_fts_query) = match columns.as_deref() {
+                Some(cols) if !cols.is_empty() => {
+                    let bound = apply_fts_query_columns(fts_query.clone(), cols)
+                        .map_err(PyValueError::new_err)?;
+                    let export = fts_query_loses_options_on_py_export(&bound)
+                        .then(|| (fts_query, cols.to_vec()));
+                    (bound, export)
+                }
+                _ => (fts_query, None),
+            };
+            (
+                FullTextSearchQuery::new_query(bound_query),
+                export_fts_query,
+            )
         };
 
         if let Some(wf) = validate_wand_factor(wand_factor)? {
@@ -824,6 +976,8 @@ impl Query {
         Ok(FTSQuery {
             inner: self.inner.clone().with_row_address(false),
             fts_query: query,
+            export_fts_query,
+            scan_memory: self.scan_memory,
         })
     }
 
@@ -838,11 +992,30 @@ impl Query {
         self.inner = self.inner.clone().scan_in_order(ordered);
     }
 
+    pub fn io_buffer_size(&mut self, size: Option<u64>) -> PyResult<()> {
+        self.scan_memory.set_io_buffer_size(size)
+    }
+
+    pub fn batch_readahead(&mut self, nbatches: Option<usize>) -> PyResult<()> {
+        self.scan_memory.set_batch_readahead(nbatches)
+    }
+
+    pub fn fragment_readahead(&mut self, nfragments: Option<usize>) -> PyResult<()> {
+        self.scan_memory.set_fragment_readahead(nfragments)
+    }
+
+    pub fn batch_size_bytes(&mut self, size: Option<u64>) -> PyResult<()> {
+        self.scan_memory.set_batch_size_bytes(size)
+    }
+
     #[pyo3(signature = ())]
     pub fn output_schema(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
+        let scan_memory = self_.scan_memory;
         future_into_py(self_.py(), async move {
-            let schema = inner.output_schema().await.infer_error()?;
+            let mut opts = QueryExecutionOptions::default();
+            scan_memory.apply_to(&mut opts);
+            let schema = inner.output_schema_with_options(opts).await.infer_error()?;
             Python::attach(|py| schema.to_pyarrow(py).map(|obj| obj.unbind()))
         })
     }
@@ -854,7 +1027,13 @@ impl Query {
         track: bool,
         cap: Option<std::num::NonZeroU64>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        crate::query_result::execute_with_metadata(py, self.inner.clone(), track, cap)
+        crate::query_result::execute_with_metadata(
+            py,
+            self.inner.clone(),
+            track,
+            cap,
+            self.scan_memory,
+        )
     }
 
     #[pyo3(signature = (max_batch_length=None, timeout=None))]
@@ -864,8 +1043,9 @@ impl Query {
         timeout: Option<Duration>,
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
+        let scan_memory = self_.scan_memory;
         future_into_py(self_.py(), async move {
-            let opts = query_execution_options(max_batch_length, timeout);
+            let opts = query_execution_options(max_batch_length, timeout, scan_memory);
             let inner_stream = inner.execute_with_options(opts).await.infer_error()?;
             Ok(RecordBatchStream::new(inner_stream))
         })
@@ -885,7 +1065,7 @@ impl Query {
         timeout: Option<Duration>,
     ) -> PyResult<SyncRecordBatchStream> {
         let inner = self_.inner.clone();
-        let opts = query_execution_options(max_batch_length, timeout);
+        let opts = query_execution_options(max_batch_length, timeout, self_.scan_memory);
         let stream = py.detach(move || {
             crate::runtime::block_on_interruptible(async move {
                 inner.execute_with_options(opts).await.infer_error()
@@ -905,7 +1085,13 @@ impl Query {
         max_batch_length: Option<u32>,
         timeout: Option<Duration>,
     ) -> PyResult<Bound<'_, PyAny>> {
-        crate::arrow::execute_to_reader(self_.py(), self_.inner.clone(), max_batch_length, timeout)
+        crate::arrow::execute_to_reader(
+            self_.py(),
+            self_.inner.clone(),
+            max_batch_length,
+            timeout,
+            self_.scan_memory,
+        )
     }
 
     #[pyo3(signature = (max_batch_length=None, timeout=None))]
@@ -914,16 +1100,23 @@ impl Query {
         max_batch_length: Option<u32>,
         timeout: Option<Duration>,
     ) -> PyResult<Py<PyAny>> {
-        execute_to_reader_sync(self_.py(), self_.inner.clone(), max_batch_length, timeout)
+        execute_to_reader_sync(
+            self_.py(),
+            self_.inner.clone(),
+            max_batch_length,
+            timeout,
+            self_.scan_memory,
+        )
     }
 
     pub fn explain_plan(self_: PyRef<'_, Self>, verbose: bool) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
+        let options = query_execution_options(None, None, self_.scan_memory);
         future_into_py(self_.py(), async move {
             inner
-                .explain_plan(verbose)
+                .explain_plan_with_options(verbose, options)
                 .await
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+                .infer_error()
         })
     }
 
@@ -933,17 +1126,15 @@ impl Query {
         distributed_metrics: Option<String>,
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
-        let options = analyze_plan_options(distributed_metrics.as_deref())?;
+        let options = analyze_plan_options(distributed_metrics.as_deref(), self_.scan_memory)?;
         future_into_py(self_.py(), async move {
-            inner
-                .analyze_plan_with_options(options)
-                .await
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            inner.analyze_plan_with_options(options).await.infer_error()
         })
     }
 
     pub fn to_query_request(&self) -> PyQueryRequest {
         PyQueryRequest::from(AnyQuery::Query(self.inner.clone().into_request()))
+            .with_scan_memory(self.scan_memory)
     }
 
     pub fn _projection(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -954,11 +1145,15 @@ impl Query {
 #[pyclass]
 pub struct TakeQuery {
     inner: LanceDbTakeQuery,
+    scan_memory: ScanMemoryOptions,
 }
 
 impl TakeQuery {
     pub fn new(query: LanceDbTakeQuery) -> Self {
-        Self { inner: query }
+        Self {
+            inner: query,
+            scan_memory: ScanMemoryOptions::default(),
+        }
     }
 }
 
@@ -976,6 +1171,10 @@ impl TakeQuery {
         self.inner = self.inner.clone().with_row_id();
     }
 
+    pub fn _set_with_row_id(&mut self, enabled: bool) {
+        self.inner.mut_query().with_row_id = enabled;
+    }
+
     pub fn preserve_order(&mut self) {
         self.inner = self.inner.clone().preserve_order();
     }
@@ -984,11 +1183,30 @@ impl TakeQuery {
         self.inner = self.inner.clone().use_rte(enable);
     }
 
+    pub fn io_buffer_size(&mut self, size: Option<u64>) -> PyResult<()> {
+        self.scan_memory.set_io_buffer_size(size)
+    }
+
+    pub fn batch_readahead(&mut self, nbatches: Option<usize>) -> PyResult<()> {
+        self.scan_memory.set_batch_readahead(nbatches)
+    }
+
+    pub fn fragment_readahead(&mut self, nfragments: Option<usize>) -> PyResult<()> {
+        self.scan_memory.set_fragment_readahead(nfragments)
+    }
+
+    pub fn batch_size_bytes(&mut self, size: Option<u64>) -> PyResult<()> {
+        self.scan_memory.set_batch_size_bytes(size)
+    }
+
     #[pyo3(signature = ())]
     pub fn output_schema(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
+        let scan_memory = self_.scan_memory;
         future_into_py(self_.py(), async move {
-            let schema = inner.output_schema().await.infer_error()?;
+            let mut opts = QueryExecutionOptions::default();
+            scan_memory.apply_to(&mut opts);
+            let schema = inner.output_schema_with_options(opts).await.infer_error()?;
             Python::attach(|py| schema.to_pyarrow(py).map(|obj| obj.unbind()))
         })
     }
@@ -1000,7 +1218,13 @@ impl TakeQuery {
         track: bool,
         cap: Option<std::num::NonZeroU64>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        crate::query_result::execute_with_metadata(py, self.inner.clone(), track, cap)
+        crate::query_result::execute_with_metadata(
+            py,
+            self.inner.clone(),
+            track,
+            cap,
+            self.scan_memory,
+        )
     }
 
     #[pyo3(signature = (max_batch_length=None, timeout=None))]
@@ -1010,6 +1234,7 @@ impl TakeQuery {
         timeout: Option<Duration>,
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
+        let scan_memory = self_.scan_memory;
         future_into_py(self_.py(), async move {
             let mut opts = QueryExecutionOptions::default();
             if let Some(max_batch_length) = max_batch_length {
@@ -1018,6 +1243,7 @@ impl TakeQuery {
             if let Some(timeout) = timeout {
                 opts.timeout = Some(timeout);
             }
+            scan_memory.apply_to(&mut opts);
             let inner_stream = inner.execute_with_options(opts).await.infer_error()?;
             Ok(RecordBatchStream::new(inner_stream))
         })
@@ -1034,16 +1260,23 @@ impl TakeQuery {
         max_batch_length: Option<u32>,
         timeout: Option<Duration>,
     ) -> PyResult<Bound<'_, PyAny>> {
-        crate::arrow::execute_to_reader(self_.py(), self_.inner.clone(), max_batch_length, timeout)
+        crate::arrow::execute_to_reader(
+            self_.py(),
+            self_.inner.clone(),
+            max_batch_length,
+            timeout,
+            self_.scan_memory,
+        )
     }
 
     pub fn explain_plan(self_: PyRef<'_, Self>, verbose: bool) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
+        let options = query_execution_options(None, None, self_.scan_memory);
         future_into_py(self_.py(), async move {
             inner
-                .explain_plan(verbose)
+                .explain_plan_with_options(verbose, options)
                 .await
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+                .infer_error()
         })
     }
 
@@ -1053,17 +1286,15 @@ impl TakeQuery {
         distributed_metrics: Option<String>,
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
-        let options = analyze_plan_options(distributed_metrics.as_deref())?;
+        let options = analyze_plan_options(distributed_metrics.as_deref(), self_.scan_memory)?;
         future_into_py(self_.py(), async move {
-            inner
-                .analyze_plan_with_options(options)
-                .await
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            inner.analyze_plan_with_options(options).await.infer_error()
         })
     }
 
     pub fn to_query_request(&self) -> PyQueryRequest {
         PyQueryRequest::from(AnyQuery::Query(self.inner.clone().into_request()))
+            .with_scan_memory(self.scan_memory)
     }
 
     pub fn _projection(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -1076,6 +1307,8 @@ impl TakeQuery {
 pub struct FTSQuery {
     inner: LanceDbQuery,
     fts_query: FullTextSearchQuery,
+    export_fts_query: Option<(FtsQuery, Vec<String>)>,
+    scan_memory: ScanMemoryOptions,
 }
 
 impl FTSQuery {
@@ -1127,6 +1360,21 @@ impl FTSQuery {
         self.inner = self.inner.clone().offset(offset as usize);
     }
 
+    pub fn paginate(&mut self, page_size: usize) {
+        self.inner = self.inner.clone().paginate(page_size);
+    }
+
+    pub fn page_token(&mut self, token: Option<String>) {
+        match token {
+            Some(token) => self.inner = self.inner.clone().page_token(token),
+            None => self.inner.mut_query().clear_page_token(),
+        }
+    }
+
+    pub fn max_results(&mut self, max_results: usize) {
+        self.inner = self.inner.clone().max_results(max_results);
+    }
+
     pub fn order_by(&mut self, ordering: Option<Vec<PyColumnOrdering>>) -> PyResult<()> {
         let ordering =
             ordering.map(|ordering| ordering.into_iter().map(ColumnOrdering::from).collect());
@@ -1149,15 +1397,38 @@ impl FTSQuery {
         self.inner = self.inner.clone().with_row_id();
     }
 
+    pub fn _set_with_row_id(&mut self, enabled: bool) {
+        self.inner.mut_query().with_row_id = enabled;
+    }
+
     pub fn postfilter(&mut self) {
         self.inner = self.inner.clone().postfilter();
+    }
+
+    pub fn io_buffer_size(&mut self, size: Option<u64>) -> PyResult<()> {
+        self.scan_memory.set_io_buffer_size(size)
+    }
+
+    pub fn batch_readahead(&mut self, nbatches: Option<usize>) -> PyResult<()> {
+        self.scan_memory.set_batch_readahead(nbatches)
+    }
+
+    pub fn fragment_readahead(&mut self, nfragments: Option<usize>) -> PyResult<()> {
+        self.scan_memory.set_fragment_readahead(nfragments)
+    }
+
+    pub fn batch_size_bytes(&mut self, size: Option<u64>) -> PyResult<()> {
+        self.scan_memory.set_batch_size_bytes(size)
     }
 
     #[pyo3(signature = ())]
     pub fn output_schema(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
+        let scan_memory = self_.scan_memory;
         future_into_py(self_.py(), async move {
-            let schema = inner.output_schema().await.infer_error()?;
+            let mut opts = QueryExecutionOptions::default();
+            scan_memory.apply_to(&mut opts);
+            let schema = inner.output_schema_with_options(opts).await.infer_error()?;
             Python::attach(|py| schema.to_pyarrow(py).map(|obj| obj.unbind()))
         })
     }
@@ -1176,6 +1447,7 @@ impl FTSQuery {
                 .full_text_search(self.fts_query_for_execution()),
             track,
             cap,
+            self.scan_memory,
         )
     }
 
@@ -1189,9 +1461,10 @@ impl FTSQuery {
             .inner
             .clone()
             .full_text_search(self_.fts_query_for_execution());
+        let scan_memory = self_.scan_memory;
 
         future_into_py(self_.py(), async move {
-            let opts = query_execution_options(max_batch_length, timeout);
+            let opts = query_execution_options(max_batch_length, timeout, scan_memory);
             let inner_stream = inner.execute_with_options(opts).await.infer_error()?;
             Ok(RecordBatchStream::new(inner_stream))
         })
@@ -1216,6 +1489,7 @@ impl FTSQuery {
                 .full_text_search(self_.fts_query_for_execution()),
             max_batch_length,
             timeout,
+            self_.scan_memory,
         )
     }
 
@@ -1233,6 +1507,7 @@ impl FTSQuery {
                 .full_text_search(self_.fts_query_for_execution()),
             max_batch_length,
             timeout,
+            self_.scan_memory,
         )
     }
 
@@ -1244,12 +1519,14 @@ impl FTSQuery {
         let request = inner.mut_query();
         request.limit = None;
         request.offset = None;
+        request.clear_pagination();
         request.select = Select::columns(&["_score"]);
         request.order_by = None;
         request.with_row_id = false;
         request.reranker = None;
+        let opts = query_execution_options(None, None, self_.scan_memory);
         future_into_py(self_.py(), async move {
-            let mut stream = inner.execute().await.infer_error()?;
+            let mut stream = inner.execute_with_options(opts).await.infer_error()?;
             let mut count = 0_u64;
             while let Some(batch) = stream.try_next().await.infer_error()? {
                 count += batch.num_rows() as u64;
@@ -1260,7 +1537,7 @@ impl FTSQuery {
 
     pub fn nearest_to(&mut self, vector: Bound<'_, PyAny>) -> PyResult<HybridQuery> {
         let vectors = import_query_vectors(vector)?;
-        let vector_query = build_vector_query(self.inner.clone(), vectors)?;
+        let vector_query = build_vector_query(self.inner.clone(), vectors, self.scan_memory)?;
         Ok(HybridQuery {
             inner_fts: self.clone(),
             inner_vec: vector_query,
@@ -1269,7 +1546,7 @@ impl FTSQuery {
 
     pub fn nearest_to_many(&mut self, vectors: Vec<Bound<'_, PyAny>>) -> PyResult<HybridQuery> {
         let arrays = import_query_vector_list(vectors)?;
-        let vector_query = build_vector_query(self.inner.clone(), arrays)?;
+        let vector_query = build_vector_query(self.inner.clone(), arrays, self.scan_memory)?;
         Ok(HybridQuery {
             inner_fts: self.clone(),
             inner_vec: vector_query,
@@ -1281,11 +1558,12 @@ impl FTSQuery {
             .inner
             .clone()
             .full_text_search(self_.fts_query_for_execution());
+        let options = query_execution_options(None, None, self_.scan_memory);
         future_into_py(self_.py(), async move {
             inner
-                .explain_plan(verbose)
+                .explain_plan_with_options(verbose, options)
                 .await
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+                .infer_error()
         })
     }
 
@@ -1298,12 +1576,9 @@ impl FTSQuery {
             .inner
             .clone()
             .full_text_search(self_.fts_query_for_execution());
-        let options = analyze_plan_options(distributed_metrics.as_deref())?;
+        let options = analyze_plan_options(distributed_metrics.as_deref(), self_.scan_memory)?;
         future_into_py(self_.py(), async move {
-            inner
-                .analyze_plan_with_options(options)
-                .await
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            inner.analyze_plan_with_options(options).await.infer_error()
         })
     }
 
@@ -1323,7 +1598,13 @@ impl FTSQuery {
     pub fn to_query_request(&self) -> PyQueryRequest {
         let mut req = self.inner.clone().into_request();
         req.full_text_search = Some(self.fts_query.clone());
-        PyQueryRequest::from(AnyQuery::Query(req))
+        let mut py_req =
+            PyQueryRequest::from(AnyQuery::Query(req)).with_scan_memory(self.scan_memory);
+        if let Some((export_query, export_columns)) = &self.export_fts_query {
+            py_req.full_text_search = Some(PyLanceDB(export_query.clone()));
+            py_req.full_text_search_columns = Some(export_columns.clone());
+        }
+        py_req
     }
 
     pub fn _projection(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -1343,6 +1624,7 @@ impl FTSQuery {
 #[derive(Clone)]
 pub struct VectorQuery {
     inner: LanceDbVectorQuery,
+    scan_memory: ScanMemoryOptions,
 }
 
 #[pymethods]
@@ -1388,6 +1670,21 @@ impl VectorQuery {
         self.inner = self.inner.clone().offset(offset as usize);
     }
 
+    pub fn paginate(&mut self, page_size: usize) {
+        self.inner = self.inner.clone().paginate(page_size);
+    }
+
+    pub fn page_token(&mut self, token: Option<String>) {
+        match token {
+            Some(token) => self.inner = self.inner.clone().page_token(token),
+            None => self.inner.mut_query().clear_page_token(),
+        }
+    }
+
+    pub fn max_results(&mut self, max_results: usize) {
+        self.inner = self.inner.clone().max_results(max_results);
+    }
+
     pub fn order_by(&mut self, ordering: Option<Vec<PyColumnOrdering>>) -> PyResult<()> {
         let ordering =
             ordering.map(|ordering| ordering.into_iter().map(ColumnOrdering::from).collect());
@@ -1408,6 +1705,10 @@ impl VectorQuery {
 
     pub fn with_row_id(&mut self) {
         self.inner = self.inner.clone().with_row_id();
+    }
+
+    pub fn _set_with_row_id(&mut self, enabled: bool) {
+        self.inner.mut_query().with_row_id = enabled;
     }
 
     pub fn column(&mut self, column: String) {
@@ -1484,11 +1785,30 @@ impl VectorQuery {
         self.inner = self.inner.clone().bypass_vector_index()
     }
 
+    pub fn io_buffer_size(&mut self, size: Option<u64>) -> PyResult<()> {
+        self.scan_memory.set_io_buffer_size(size)
+    }
+
+    pub fn batch_readahead(&mut self, nbatches: Option<usize>) -> PyResult<()> {
+        self.scan_memory.set_batch_readahead(nbatches)
+    }
+
+    pub fn fragment_readahead(&mut self, nfragments: Option<usize>) -> PyResult<()> {
+        self.scan_memory.set_fragment_readahead(nfragments)
+    }
+
+    pub fn batch_size_bytes(&mut self, size: Option<u64>) -> PyResult<()> {
+        self.scan_memory.set_batch_size_bytes(size)
+    }
+
     #[pyo3(signature = ())]
     pub fn output_schema(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
+        let scan_memory = self_.scan_memory;
         future_into_py(self_.py(), async move {
-            let schema = inner.output_schema().await.infer_error()?;
+            let mut opts = QueryExecutionOptions::default();
+            scan_memory.apply_to(&mut opts);
+            let schema = inner.output_schema_with_options(opts).await.infer_error()?;
             Python::attach(|py| schema.to_pyarrow(py).map(|obj| obj.unbind()))
         })
     }
@@ -1500,7 +1820,13 @@ impl VectorQuery {
         track: bool,
         cap: Option<std::num::NonZeroU64>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        crate::query_result::execute_with_metadata(py, self.inner.clone(), track, cap)
+        crate::query_result::execute_with_metadata(
+            py,
+            self.inner.clone(),
+            track,
+            cap,
+            self.scan_memory,
+        )
     }
 
     #[pyo3(signature = (max_batch_length=None, timeout=None))]
@@ -1510,8 +1836,9 @@ impl VectorQuery {
         timeout: Option<Duration>,
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
+        let scan_memory = self_.scan_memory;
         future_into_py(self_.py(), async move {
-            let opts = query_execution_options(max_batch_length, timeout);
+            let opts = query_execution_options(max_batch_length, timeout, scan_memory);
             let inner_stream = inner.execute_with_options(opts).await.infer_error()?;
             Ok(RecordBatchStream::new(inner_stream))
         })
@@ -1528,7 +1855,13 @@ impl VectorQuery {
         max_batch_length: Option<u32>,
         timeout: Option<Duration>,
     ) -> PyResult<Bound<'_, PyAny>> {
-        crate::arrow::execute_to_reader(self_.py(), self_.inner.clone(), max_batch_length, timeout)
+        crate::arrow::execute_to_reader(
+            self_.py(),
+            self_.inner.clone(),
+            max_batch_length,
+            timeout,
+            self_.scan_memory,
+        )
     }
 
     #[pyo3(signature = (max_batch_length=None, timeout=None))]
@@ -1537,16 +1870,23 @@ impl VectorQuery {
         max_batch_length: Option<u32>,
         timeout: Option<Duration>,
     ) -> PyResult<Py<PyAny>> {
-        execute_to_reader_sync(self_.py(), self_.inner.clone(), max_batch_length, timeout)
+        execute_to_reader_sync(
+            self_.py(),
+            self_.inner.clone(),
+            max_batch_length,
+            timeout,
+            self_.scan_memory,
+        )
     }
 
     pub fn explain_plan(self_: PyRef<'_, Self>, verbose: bool) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
+        let options = query_execution_options(None, None, self_.scan_memory);
         future_into_py(self_.py(), async move {
             inner
-                .explain_plan(verbose)
+                .explain_plan_with_options(verbose, options)
                 .await
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+                .infer_error()
         })
     }
 
@@ -1556,18 +1896,17 @@ impl VectorQuery {
         distributed_metrics: Option<String>,
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
-        let options = analyze_plan_options(distributed_metrics.as_deref())?;
+        let options = analyze_plan_options(distributed_metrics.as_deref(), self_.scan_memory)?;
         future_into_py(self_.py(), async move {
-            inner
-                .analyze_plan_with_options(options)
-                .await
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            inner.analyze_plan_with_options(options).await.infer_error()
         })
     }
 
     pub fn nearest_to_text(&mut self, query: Bound<'_, PyDict>) -> PyResult<HybridQuery> {
         let base_query = self.inner.clone().into_plain();
-        let fts_query = Query::new(base_query).nearest_to_text(query)?;
+        let mut base_py = Query::new(base_query);
+        base_py.scan_memory = self.scan_memory;
+        let fts_query = base_py.nearest_to_text(query)?;
         Ok(HybridQuery {
             inner_vec: self.clone(),
             inner_fts: fts_query,
@@ -1576,6 +1915,7 @@ impl VectorQuery {
 
     pub fn to_query_request(&self) -> PyQueryRequest {
         PyQueryRequest::from(AnyQuery::VectorQuery(self.inner.clone().into_request()))
+            .with_scan_memory(self.scan_memory)
     }
 
     pub fn _projection(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -1635,6 +1975,21 @@ impl HybridQuery {
         self.inner_fts.offset(offset);
     }
 
+    pub fn paginate(&mut self, page_size: usize) {
+        self.inner_vec.paginate(page_size);
+        self.inner_fts.paginate(page_size);
+    }
+
+    pub fn page_token(&mut self, token: Option<String>) {
+        self.inner_vec.page_token(token.clone());
+        self.inner_fts.page_token(token);
+    }
+
+    pub fn max_results(&mut self, max_results: usize) {
+        self.inner_vec.max_results(max_results);
+        self.inner_fts.max_results(max_results);
+    }
+
     pub fn order_by(&mut self, ordering: Option<Vec<PyColumnOrdering>>) -> PyResult<()> {
         self.inner_vec.order_by(ordering.clone())?;
         self.inner_fts.order_by(ordering)?;
@@ -1652,6 +2007,11 @@ impl HybridQuery {
         self.inner_vec.with_row_id();
     }
 
+    pub fn _set_with_row_id(&mut self, enabled: bool) {
+        self.inner_fts._set_with_row_id(enabled);
+        self.inner_vec._set_with_row_id(enabled);
+    }
+
     pub fn postfilter(&mut self) {
         self.inner_vec.postfilter();
         self.inner_fts.postfilter();
@@ -1660,6 +2020,30 @@ impl HybridQuery {
     pub fn use_rte(&mut self, enable: bool) {
         self.inner_vec.use_rte(enable);
         self.inner_fts.use_rte(enable);
+    }
+
+    pub fn io_buffer_size(&mut self, size: Option<u64>) -> PyResult<()> {
+        self.inner_vec.io_buffer_size(size)?;
+        self.inner_fts.io_buffer_size(size)?;
+        Ok(())
+    }
+
+    pub fn batch_readahead(&mut self, nbatches: Option<usize>) -> PyResult<()> {
+        self.inner_vec.batch_readahead(nbatches)?;
+        self.inner_fts.batch_readahead(nbatches)?;
+        Ok(())
+    }
+
+    pub fn fragment_readahead(&mut self, nfragments: Option<usize>) -> PyResult<()> {
+        self.inner_vec.fragment_readahead(nfragments)?;
+        self.inner_fts.fragment_readahead(nfragments)?;
+        Ok(())
+    }
+
+    pub fn batch_size_bytes(&mut self, size: Option<u64>) -> PyResult<()> {
+        self.inner_vec.batch_size_bytes(size)?;
+        self.inner_fts.batch_size_bytes(size)?;
+        Ok(())
     }
 
     pub fn add_query_vector(&mut self, vector: Bound<'_, PyAny>) -> PyResult<()> {
@@ -1714,6 +2098,7 @@ impl HybridQuery {
     pub fn to_vector_query(&mut self) -> PyResult<VectorQuery> {
         Ok(VectorQuery {
             inner: self.inner_vec.inner.clone().ordered_results(true),
+            scan_memory: self.inner_vec.scan_memory,
         })
     }
 
@@ -1721,6 +2106,8 @@ impl HybridQuery {
         Ok(FTSQuery {
             inner: self.inner_fts.inner.clone().ordered_results(true),
             fts_query: self.inner_fts.fts_query.clone(),
+            export_fts_query: self.inner_fts.export_fts_query.clone(),
+            scan_memory: self.inner_fts.scan_memory,
         })
     }
 
@@ -1792,10 +2179,11 @@ pub fn _share_hybrid_subquery_filter(
     mut fts: FTSQuery,
     mut vector: VectorQuery,
 ) -> PyResult<Bound<'_, PyAny>> {
+    let options = query_execution_options(None, None, vector.scan_memory);
     future_into_py(py, async move {
         vector
             .inner
-            .share_subquery_filter_with(&mut fts.inner)
+            .share_subquery_filter_with_options(&mut fts.inner, &options)
             .await
             .infer_error()?;
         Ok((fts, vector))
@@ -1883,6 +2271,119 @@ fn hybrid_limit_offset(
         .or(vec_req.offset)
         .unwrap_or(0);
     (limit, offset)
+}
+
+fn validate_fts_query_columns(query: &FtsQuery, columns: &[String]) -> Result<(), String> {
+    match query {
+        FtsQuery::Match(match_query) => {
+            if let Some(column) = &match_query.column
+                && (columns.len() != 1 || columns[0] != *column)
+            {
+                return Err(format!(
+                    "Conflicting columns {columns:?} for MatchQuery with explicit column {column:?}."
+                ));
+            }
+            Ok(())
+        }
+        FtsQuery::Phrase(phrase_query) => match &phrase_query.column {
+            Some(column) if columns.len() != 1 || columns[0] != *column => Err(format!(
+                "Conflicting columns {columns:?} for PhraseQuery with explicit column {column:?}."
+            )),
+            Some(_) => Ok(()),
+            None if columns.len() > 1 => {
+                Err("Phrase queries cannot be used with multiple columns.".to_string())
+            }
+            None => Ok(()),
+        },
+        FtsQuery::Boost(boost_query) => {
+            validate_fts_query_columns(&boost_query.positive, columns)?;
+            validate_fts_query_columns(&boost_query.negative, columns)?;
+            Ok(())
+        }
+        FtsQuery::Boolean(bool_query) => {
+            for sub_query in bool_query
+                .must
+                .iter()
+                .chain(bool_query.should.iter())
+                .chain(bool_query.must_not.iter())
+            {
+                validate_fts_query_columns(sub_query, columns)?;
+            }
+            Ok(())
+        }
+        FtsQuery::MultiMatch(multi_match_query) => {
+            let existing: Vec<&str> = multi_match_query
+                .match_queries
+                .iter()
+                .filter_map(|q| q.column.as_deref())
+                .collect();
+            let matches = existing.len() == multi_match_query.match_queries.len()
+                && existing.len() == columns.len()
+                && existing
+                    .iter()
+                    .zip(columns.iter())
+                    .all(|(existing_col, col)| *existing_col == col.as_str());
+            if !matches {
+                return Err(format!(
+                    "Conflicting columns {columns:?} for MultiMatchQuery with explicit columns {existing:?}."
+                ));
+            }
+            Ok(())
+        }
+        FtsQuery::CombinedFields(combined_query) => {
+            let existing: Vec<&str> = combined_query
+                .weighted_columns()
+                .map(|(col, _)| col)
+                .collect();
+            let matches = existing.len() == columns.len()
+                && existing
+                    .iter()
+                    .zip(columns.iter())
+                    .all(|(existing_col, col)| *existing_col == col.as_str());
+            if !matches {
+                return Err(format!(
+                    "Conflicting columns {columns:?} for CombinedFieldsQuery with explicit columns {existing:?}."
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn match_query_has_non_multimatch_options(query: &MatchQuery) -> bool {
+    query.fuzziness != Some(0)
+        || query.max_expansions != 50
+        || query.prefix_length != 0
+        || query.document_granularity.is_some()
+}
+
+fn fts_query_loses_options_on_py_export(query: &FtsQuery) -> bool {
+    match query {
+        FtsQuery::Match(_) | FtsQuery::Phrase(_) | FtsQuery::CombinedFields(_) => false,
+        FtsQuery::MultiMatch(mm) => mm
+            .match_queries
+            .iter()
+            .any(match_query_has_non_multimatch_options),
+        FtsQuery::Boost(b) => {
+            fts_query_loses_options_on_py_export(&b.positive)
+                || fts_query_loses_options_on_py_export(&b.negative)
+        }
+        FtsQuery::Boolean(b) => b
+            .must
+            .iter()
+            .chain(b.should.iter())
+            .chain(b.must_not.iter())
+            .any(fts_query_loses_options_on_py_export),
+    }
+}
+
+fn apply_fts_query_columns(query: FtsQuery, columns: &[String]) -> Result<FtsQuery, String> {
+    if columns.is_empty() {
+        return Ok(query);
+    }
+    validate_fts_query_columns(&query, columns)?;
+    fill_fts_query_column(&query, columns, false)
+        .map_err(|e| format!("Failed to set full text search columns: {e}"))
 }
 
 #[cfg(test)]
@@ -2015,6 +2516,90 @@ mod tests {
         assert_eq!(
             fts_query_reranker_text(&nested_boolean),
             "must one \"should phrase\" nested must nested should"
+        );
+    }
+
+    #[test]
+    fn test_apply_fts_query_columns_preserves_multimatch_options_and_validates_conflicts() {
+        let cols = vec!["title".to_string(), "body".to_string()];
+        let custom_match = MatchQuery::new("apple".to_string())
+            .with_boost(2.5)
+            .with_fuzziness(Some(1))
+            .with_max_expansions(51)
+            .with_operator(Operator::And)
+            .with_prefix_length(2)
+            .with_document_granularity(DocumentGranularity::Row);
+
+        let bound = apply_fts_query_columns(FtsQuery::Match(custom_match.clone()), &cols).unwrap();
+        assert!(fts_query_loses_options_on_py_export(&bound));
+        match bound {
+            FtsQuery::MultiMatch(mm) => {
+                assert_eq!(mm.match_queries.len(), 2);
+                assert_eq!(
+                    mm.match_queries[0],
+                    custom_match.clone().with_column(Some("title".to_string()))
+                );
+                assert_eq!(
+                    mm.match_queries[1],
+                    custom_match.with_column(Some("body".to_string()))
+                );
+            }
+            other => panic!("expected MultiMatch, got {other:?}"),
+        }
+
+        // Default MatchQuery expands to MultiMatch without losing options on Python export.
+        let default_bound =
+            apply_fts_query_columns(FtsQuery::Match(MatchQuery::new("apple".to_string())), &cols)
+                .unwrap();
+        assert!(!fts_query_loses_options_on_py_export(&default_bound));
+
+        // Nested BooleanQuery with fuzzy multi-column MatchQuery flags Python export loss.
+        let nested_fuzzy = FtsQuery::Boolean(BooleanQuery::new(vec![(
+            Occur::Must,
+            MatchQuery::new("aple".to_string())
+                .with_fuzziness(Some(2))
+                .into(),
+        )]));
+        let bound_nested = apply_fts_query_columns(nested_fuzzy, &cols).unwrap();
+        assert!(fts_query_loses_options_on_py_export(&bound_nested));
+
+        // Matching explicit MultiMatchQuery is preserved without duplicating leaves.
+        let explicit_mm = MultiMatchQuery::try_new("apple".to_string(), cols.clone()).unwrap();
+        let bound_mm =
+            apply_fts_query_columns(FtsQuery::MultiMatch(explicit_mm.clone()), &cols).unwrap();
+        assert_eq!(bound_mm, FtsQuery::MultiMatch(explicit_mm));
+
+        // PhraseQuery binds a single column and rejects multiple columns.
+        let phrase = FtsQuery::Phrase(PhraseQuery::new("apple pie".to_string()));
+        let bound_phrase = apply_fts_query_columns(phrase.clone(), &["title".to_string()]).unwrap();
+        assert_eq!(
+            bound_phrase,
+            FtsQuery::Phrase(
+                PhraseQuery::new("apple pie".to_string()).with_column(Some("title".to_string()))
+            )
+        );
+        assert!(
+            apply_fts_query_columns(phrase, &cols)
+                .unwrap_err()
+                .contains("multiple columns")
+        );
+
+        // Explicit column conflicts fail with an informative error.
+        let conflict_match =
+            FtsQuery::Match(MatchQuery::new("apple".to_string()).with_column(Some("title".into())));
+        assert!(
+            apply_fts_query_columns(conflict_match, &["body".to_string()])
+                .unwrap_err()
+                .contains("Conflicting columns")
+        );
+
+        let conflict_combined = FtsQuery::CombinedFields(
+            CombinedFieldsQuery::try_new("apple".to_string(), cols).unwrap(),
+        );
+        assert!(
+            apply_fts_query_columns(conflict_combined, &["title".to_string()])
+                .unwrap_err()
+                .contains("Conflicting columns")
         );
     }
 }

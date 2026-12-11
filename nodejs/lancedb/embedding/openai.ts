@@ -4,7 +4,7 @@
 import type OpenAI from "openai";
 import type { EmbeddingCreateParams } from "openai/resources/index";
 import { Float, Float32 } from "../arrow";
-import { EmbeddingFunction } from "./embedding_function";
+import { EmbeddingFunction, embedNonNullTexts } from "./embedding_function";
 import { registerBuiltIn } from "./registry";
 
 // Maximum number of inputs the OpenAI embeddings API accepts per request.
@@ -78,6 +78,10 @@ export class OpenAIEmbeddingFunction extends EmbeddingFunction<
   }
 
   async computeSourceEmbeddings(data: string[]): Promise<number[][]> {
+    return embedNonNullTexts(data, (texts) => this.#embed(texts));
+  }
+
+  async #embed(data: string[]): Promise<number[][]> {
     const embeddings: number[][] = [];
     // The OpenAI embeddings endpoint accepts at most 2048 inputs per request.
     for (let start = 0; start < data.length; start += MAX_INPUTS_PER_REQUEST) {

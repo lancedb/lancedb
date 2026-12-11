@@ -117,7 +117,13 @@ def test_sync_remote_create_rejects_write_options(options):
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(
-    "options", [{"index_cache_size": 10}, {"storage_options": {"x": "y"}}]
+    "options",
+    [
+        {"index_cache_size": 10},
+        {"storage_options": {"x": "y"}},
+        {"base_store_params": {"s3://bucket/prefix": {}}},
+        {"allow_external_blob_outside_bases": True},
+    ],
 )
 @pytest.mark.asyncio
 async def test_remote_open_rejects_local_options(options, asynchronous):

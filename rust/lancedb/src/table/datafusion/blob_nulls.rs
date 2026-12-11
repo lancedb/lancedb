@@ -176,11 +176,12 @@ fn mask_array(array: &ArrayRef, field: &Field, ancestors: Option<&NullBuffer>) -
         }
         DataType::FixedSizeList(item, size) => {
             let list = array.as_fixed_size_list();
-            Ok(Arc::new(FixedSizeListArray::try_new(
+            Ok(Arc::new(FixedSizeListArray::try_new_with_length(
                 item.clone(),
                 *size,
                 mask_array(list.values(), item, None)?,
                 list.nulls().cloned(),
+                list.len(),
             )?))
         }
         _ => Ok(array.clone()),
@@ -392,5 +393,45 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[test]
+    fn test_sliced_fixed_size_list_descriptor_masks() {
+        let (item, values) = descriptor();
+        for nulls in [
+            None,
+            Some(NullBuffer::from(vec![true, false, true, true, false])),
+        ] {
+            let full = FixedSizeListArray::new(item.clone(), 1, values.clone(), nulls.clone());
+            let sliced: ArrayRef = Arc::new(full.slice(1, 3));
+            let field = Field::new("blobs", sliced.data_type().clone(), true);
+            let masked = mask_array(&sliced, &field, None).unwrap();
+            let masked_list = masked.as_fixed_size_list();
+            assert_eq!(masked_list.len(), 3);
+            assert_eq!(masked_list.nulls(), sliced.nulls());
+            let size = masked_list
+                .values()
+                .as_struct()
+                .column_by_name("size")
+                .unwrap()
+                .as_primitive::<arrow_array::types::UInt64Type>();
+            assert_eq!(size, &UInt64Array::from(vec![Some(5), Some(0), None]));
+        }
+    }
+
+    #[test]
+    fn test_zero_width_fixed_size_list_preserves_length() {
+        let (item, values) = descriptor();
+        let empty_values = values.slice(0, 0);
+        let list: ArrayRef = Arc::new(
+            FixedSizeListArray::try_new_with_length(item.clone(), 0, empty_values, None, 3)
+                .unwrap(),
+        );
+        let field = Field::new("blobs", list.data_type().clone(), true);
+        let masked = mask_array(&list, &field, None).unwrap();
+        let masked_list = masked.as_fixed_size_list();
+        assert_eq!(masked_list.len(), 3);
+        assert_eq!(masked_list.values().len(), 0);
+        assert!(masked_list.nulls().is_none());
     }
 }

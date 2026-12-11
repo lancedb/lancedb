@@ -88,6 +88,10 @@ resumes a listing. Drain the iterator's cached results before saving its token.
 
 ::: lancedb.Session
 
+::: lancedb.ObjectStoreRegistry
+
+::: lancedb.ObjectStoreProvider
+
 ## Catalogs (Synchronous)
 
 Remote catalogs manage databases through a server's root namespace. Opened databases
@@ -823,6 +827,8 @@ with BlobReader(read_range, len(payload)) as reader:
 
 ::: lancedb.functions.LiteralInputBinding
 
+::: lancedb.functions.ExpressionInputBinding
+
 ::: lancedb.functions.OutputMapping
 
 ::: lancedb.functions.AssignmentMapping
@@ -997,6 +1003,8 @@ with table.search().where("year >= 2020").limit(10).to_result(track_total_hits=1
 
 ::: lancedb.query_result.QueryResult
 
+::: lancedb.query_result.QueryPage
+
 ::: lancedb.query_result.QueryMetadata
 
 ::: lancedb.query_result.TotalHits
@@ -1043,6 +1051,26 @@ and combined with [BooleanQuery][lancedb.query.BooleanQuery].
 ::: lancedb.query.Occur
 
 ## Embeddings
+
+The `open-clip`, `siglip`, `jina`, and `colpali` functions share the image download
+settings documented on [ImageEmbeddingFunction][lancedb.embeddings.ImageEmbeddingFunction].
+HTTP(S) image downloads default to a 10-second connect/read inactivity timeout and
+a 50 MiB response limit. Configure these when creating the function:
+
+```python
+from lancedb.embeddings import get_registry
+
+func = get_registry().get("jina").create(
+    image_download_timeout=5.0,
+    image_download_max_bytes=10 * 1024 * 1024,
+)
+```
+
+Set `allow_image_downloads=False` to reject image URLs while continuing to accept
+local paths, bytes, and PIL images. Applications must still validate untrusted
+image references, including hosts and redirect destinations. The timeout applies
+to socket inactivity rather than the total download duration; the size limit
+applies to each response rather than the decoded image or a batch of images.
 
 ::: lancedb.embeddings
     options:
@@ -1200,6 +1228,35 @@ db.create_table(
     initial_bases=[BasePath("s3://bucket")],
 )
 ```
+
+External base reads are **default-deny**: when reopening a table whose registered
+bases live outside the database root, explicitly authorize each external prefix
+with independent storage options (primary table credentials never inherit into
+external bases):
+
+- **Python**: `db.open_table("videos", base_store_params={"s3://bucket": {...}})`
+- **TypeScript**: `await db.openTable("videos", undefined, { baseStoreParams: { "s3://bucket": { ... } } })`
+- **Rust**: `db.open_table("videos").with_base_storage_options("s3://bucket", opts).execute().await?`
+
+The legacy `allow_external_blob_outside_bases` opt-in has two separate,
+independent surfaces — enabling one does not enable the other:
+
+- **Write opt-in** (`create_table(..., allow_external_blob_outside_bases=True)` /
+  `table.add(..., allow_external_blob_outside_bases=True)` /
+  `table.merge_insert(...).execute(..., allow_external_blob_outside_bases=True)`
+  in Python,
+  `allowExternalBlobOutsideBases: true` on `createTable`/`add` in TypeScript,
+  and `WriteParams { allow_external_blob_outside_bases: true, .. }` or the
+  `allow_external_blob_outside_bases` setter on the add and merge-insert
+  builders in Rust):
+  allows writing an unregistered external blob URI (`base_id = 0`) for that
+  single write only.
+- **Read opt-in** (`db.open_table(..., allow_external_blob_outside_bases=True)`
+  in Python, `db.openTable(..., { allowExternalBlobOutsideBases: true })` in
+  TypeScript, and `db.open_table(...).allow_external_blob_outside_bases(true)`
+  in Rust): allows opening and reading trusted legacy tables that contain
+  unregistered `base_id = 0` external blobs or ungranted storage bases. Prefer
+  `base_store_params` whenever bases are registered.
 
 LanceDB Enterprise SQL returns blob bytes by default. Select `blob_descriptor(video)` to
 return an openable reference instead, then use
@@ -1393,6 +1450,18 @@ generic HTTP/SQL exceptions with their transport status and current request ID.
 ::: lancedb.exceptions.JobFailedError
 
 ::: lancedb.exceptions.JobCancelledError
+
+::: lancedb.exceptions.PaginationError
+
+::: lancedb.exceptions.InvalidPageTokenError
+
+::: lancedb.exceptions.SnapshotExpiredError
+
+::: lancedb.exceptions.SnapshotMismatchError
+
+::: lancedb.exceptions.QueryMismatchError
+
+::: lancedb.exceptions.PaginationUnsupportedError
 
 ## Integrations
 

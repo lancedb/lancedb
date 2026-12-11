@@ -1137,7 +1137,10 @@ export abstract class Table {
    *   - A single Arrow Field defining one column with its data type (column will be initialized with null values)
    *   - An array of Arrow Fields defining columns with their data types (columns will be initialized with null values)
    *   - An Arrow Schema defining columns with their data types (columns will be initialized with null values)
-   *   - `{ computed }`, declaring columns defined by a SQL expression whose type and inputs are derived from it
+   *   - `{ computed }`, declaring columns defined by a SQL expression whose type and inputs are derived from it;
+   *     with `outputGroup: true` they form one output group, such as the fields of one
+   *     struct-returning call, and refreshing any of them fills all of them in one commit
+   *     (LanceDB Embedded with `experimental-functions` only; Enterprise does not support it yet)
    * @returns {Promise<AddColumnsResult>} A promise that resolves to an object
    * containing the new version number of the table after adding the columns.
    * @example
@@ -1152,7 +1155,7 @@ export abstract class Table {
       | Field
       | Field[]
       | Schema
-      | { computed: AddColumnsSql[] },
+      | { computed: AddColumnsSql[]; outputGroup?: boolean },
   ): Promise<AddColumnsResult>;
 
   /**
@@ -2253,25 +2256,32 @@ export class LocalTable extends Table {
 
       const columns =
         typeof ftsColumns === "string" ? [ftsColumns] : (ftsColumns ?? null);
-      return createAutoQuery(this.inner, query, columns, async (metadata) => {
-        const functions = await getRegistry().parseFunctions(
-          new Map([["embedding_functions", metadata]]),
-        );
-        // TODO: Support multiple embedding functions
-        const embeddingFunc = functions.values().next().value;
-        // The route only calls this callback when embedding metadata exists.
-        // parseFunctions either yields a provider or reports malformed metadata.
-        if (!embeddingFunc)
-          throw new Error("Invalid embedding function metadata");
-        return {
-          column: embeddingFunc.vectorColumn,
-          vector: await embeddingFunc.function.computeQueryEmbeddings(query),
-        };
-      });
+      return createAutoQuery(
+        this.inner,
+        query,
+        columns,
+        async (metadata, checkDeadline) => {
+          const functions = await getRegistry().parseFunctions(
+            new Map([["embedding_functions", metadata]]),
+          );
+          checkDeadline?.();
+          // TODO: Support multiple embedding functions
+          const embeddingFunc = functions.values().next().value;
+          // The route only calls this callback when embedding metadata exists.
+          // parseFunctions either yields a provider or reports malformed metadata.
+          if (!embeddingFunc)
+            throw new Error("Invalid embedding function metadata");
+          return {
+            column: embeddingFunc.vectorColumn,
+            vector: await embeddingFunc.function.computeQueryEmbeddings(query),
+          };
+        },
+      );
     }
 
-    return createEmbeddingQuery(this.inner, async () => {
+    return createEmbeddingQuery(this.inner, async (checkDeadline) => {
       const functions = await this.getEmbeddingFunctions();
+      checkDeadline?.();
       // TODO: Support multiple embedding functions
       const embeddingFunc = functions.values().next().value;
       if (!embeddingFunc) {
@@ -2304,7 +2314,7 @@ export class LocalTable extends Table {
       | Field
       | Field[]
       | Schema
-      | { computed: AddColumnsSql[] },
+      | { computed: AddColumnsSql[]; outputGroup?: boolean },
   ): Promise<AddColumnsResult> {
     // Columns defined by an expression are declared, not materialized here.
     if (
@@ -2312,7 +2322,10 @@ export class LocalTable extends Table {
       !Array.isArray(newColumnTransforms) &&
       "computed" in newColumnTransforms
     ) {
-      return await this.inner.addComputedColumns(newColumnTransforms.computed);
+      return await this.inner.addComputedColumns(
+        newColumnTransforms.computed,
+        newColumnTransforms.outputGroup,
+      );
     }
 
     // Handle single Field -> convert to array of Fields

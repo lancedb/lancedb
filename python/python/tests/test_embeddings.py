@@ -25,7 +25,8 @@ from lancedb.embeddings import (
 from lancedb.embeddings.base import TextEmbeddingFunction
 from lancedb.embeddings.registry import get_registry, register
 from lancedb.embeddings.utils import retry
-from lancedb.pydantic import LanceModel, Vector
+from lancedb.pydantic import LanceModel, MultiVector, Vector
+from lancedb.remote.table import RemoteTable
 
 
 @pytest.fixture(autouse=True)
@@ -48,6 +49,467 @@ def embedding_schema():
         vector: Vector(func.ndims()) = func.VectorField()
 
     return Doc
+
+
+@pytest.fixture
+def overwrite_embedder():
+    @register("overwrite-testing")
+    class OverwriteEmbeddingFunction(TextEmbeddingFunction):
+        value: Union[int, float] = 1
+        multi_vector: bool = False
+        token: Optional[str] = None
+
+        @staticmethod
+        def sensitive_keys():
+            return ["token"]
+
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts):
+            if self.multi_vector:
+                return [[[self.value, len(text)], [self.value, 0]] for text in texts]
+            return [[self.value, len(text)] for text in texts]
+
+    return OverwriteEmbeddingFunction
+
+
+def _overwrite_embedding_metadata(function, source="text", *, vector_column="vector"):
+    return get_registry().get_table_metadata(
+        [
+            EmbeddingFunctionConfig(
+                source_column=source, vector_column=vector_column, function=function
+            )
+        ]
+    )
+
+
+def _overwrite_embedding_schema(
+    function,
+    vector_type=pa.list_(pa.float32(), 2),
+    *,
+    nullable=True,
+    vector_column="vector",
+):
+    return pa.schema(
+        [
+            pa.field("text", pa.string()),
+            pa.field(vector_column, vector_type, nullable=nullable),
+        ],
+        metadata=_overwrite_embedding_metadata(function, vector_column=vector_column),
+    )
+
+
+def test_overwrite_reuses_embedding_function(tmp_db, overwrite_embedder):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create())
+    table = tmp_db.create_table("docs", [{"text": "old"}], schema=schema)
+
+    table.add([{"text": "new"}], mode="overwrite")
+
+    assert table.to_arrow().to_pylist() == [{"text": "new", "vector": [1, 3]}]
+    assert table.schema.metadata == schema.metadata
+    reopened = tmp_db.open_table("docs")
+    reopened.add([{"text": "newer"}])
+    result = reopened.search("newer", query_type="vector").limit(1).to_list()
+    assert result[0]["text"] == "newer"
+
+
+@pytest.mark.asyncio
+async def test_async_overwrite_reuses_embedding_function(
+    tmp_db_async, overwrite_embedder
+):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create())
+    table = await tmp_db_async.create_table("docs", [{"text": "old"}], schema=schema)
+
+    await table.add([{"text": "new"}], mode="overwrite")
+
+    assert (await table.to_arrow()).to_pylist() == [{"text": "new", "vector": [1, 3]}]
+    assert (await table.schema()).metadata == schema.metadata
+    reopened = await tmp_db_async.open_table("docs")
+    await reopened.add([{"text": "newer"}])
+    query = await reopened.search("newer", query_type="vector")
+    result = await query.limit(1).to_list()
+    assert result[0]["text"] == "newer"
+
+
+@pytest.mark.parametrize(
+    "second_vector", [[8.0, 9.0], None], ids=["precomputed", "null"]
+)
+def test_overwrite_preserves_provided_embeddings(
+    tmp_db, overwrite_embedder, second_vector
+):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create())
+    table = tmp_db.create_table("docs", schema=schema)
+    replacement = pa.table(
+        {"text": ["first", "second"], "vector": [[6.0, 7.0], second_vector]},
+        schema=schema.with_metadata({b"origin": b"replacement"}),
+    )
+
+    table.add(replacement, mode="overwrite")
+
+    expected_second = [1.0, 6.0] if second_vector is None else second_vector
+    assert table.to_arrow()["vector"].to_pylist() == [[6.0, 7.0], expected_second]
+    assert table.schema.metadata == {b"origin": b"replacement", **schema.metadata}
+
+
+def test_overwrite_fills_null_vectors_with_fractional_embeddings(
+    tmp_db, overwrite_embedder
+):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create(value=1.5))
+    table = tmp_db.create_table("docs", schema=schema)
+
+    table.add(
+        [{"text": "first", "vector": [6, 7]}, {"text": "second", "vector": None}],
+        mode="overwrite",
+    )
+
+    assert table.to_arrow()["vector"].to_pylist() == [[6.0, 7.0], [1.5, 6.0]]
+    assert table.schema.metadata == schema.metadata
+
+
+@pytest.mark.parametrize(
+    "target_scalar,input_scalar",
+    [
+        (pa.float32(), pa.uint8()),
+        (pa.float16(), pa.uint8()),
+        (pa.float64(), pa.int64()),
+    ],
+    ids=["float32-from-uint8", "float16-from-uint8", "float64-from-int64"],
+)
+def test_overwrite_partial_fixed_integer_vectors(
+    tmp_db, overwrite_embedder, target_scalar, input_scalar
+):
+    schema = _overwrite_embedding_schema(
+        overwrite_embedder.create(value=0.25), pa.list_(target_scalar, 2)
+    )
+    table = tmp_db.create_table("docs", schema=schema)
+    data = pa.table(
+        {
+            "text": ["manual", "new"],
+            "vector": pa.array([[6, 7], None], type=pa.list_(input_scalar, 2)),
+        }
+    )
+
+    table.add(data, mode="overwrite")
+
+    reopened = tmp_db.open_table("docs")
+    assert reopened.schema.field("vector").type == pa.list_(target_scalar, 2)
+    assert reopened.to_arrow()["vector"].to_pylist() == [[6.0, 7.0], [0.25, 3.0]]
+    assert reopened.schema.metadata == schema.metadata
+    reopened.add([{"text": "later"}])
+    assert reopened.to_arrow()["vector"].to_pylist() == [
+        [6.0, 7.0],
+        [0.25, 3.0],
+        [0.25, 5.0],
+    ]
+
+
+def test_overwrite_partial_fixed_integer_multivectors(tmp_db, overwrite_embedder):
+    schema = _overwrite_embedding_schema(
+        overwrite_embedder.create(value=0.25, multi_vector=True),
+        pa.list_(pa.list_(pa.float32(), 2)),
+    )
+    table = tmp_db.create_table("docs", schema=schema)
+    data = pa.table(
+        {
+            "text": ["manual", "new"],
+            "vector": pa.array(
+                [[[6, 7]], None], type=pa.list_(pa.list_(pa.uint8(), 2))
+            ),
+        }
+    )
+
+    table.add(data, mode="overwrite")
+
+    reopened = tmp_db.open_table("docs")
+    assert reopened.schema.field("vector").type == pa.list_(pa.list_(pa.float32(), 2))
+    assert reopened.to_arrow()["vector"].to_pylist() == [
+        [[6.0, 7.0]],
+        [[0.25, 3.0], [0.25, 0.0]],
+    ]
+    assert reopened.schema.metadata == schema.metadata
+
+
+def test_overwrite_partial_python_integer_multivectors(tmp_db, overwrite_embedder):
+    schema = _overwrite_embedding_schema(
+        overwrite_embedder.create(value=0.25, multi_vector=True),
+        pa.list_(pa.list_(pa.float32(), 2)),
+    )
+    table = tmp_db.create_table("docs", schema=schema)
+
+    table.add(
+        [
+            {"text": "manual", "vector": [[6, 7], [8, 9]]},
+            {"text": "new", "vector": None},
+        ],
+        mode="overwrite",
+    )
+
+    reopened = tmp_db.open_table("docs")
+    assert reopened.schema.field("vector").type == pa.list_(pa.list_(pa.float32(), 2))
+    assert reopened.to_arrow()["vector"].to_pylist() == [
+        [[6.0, 7.0], [8.0, 9.0]],
+        [[0.25, 3.0], [0.25, 0.0]],
+    ]
+    assert reopened.schema.metadata == schema.metadata
+
+    # Overwriting with wider nested integer lists replaces the schema cleanly
+    # and drops the stale 2-D multivector embedding binding.
+    table.add([{"text": "wider", "vector": [[1, 2, 3]]}], mode="overwrite")
+    reopened = tmp_db.open_table("docs")
+    assert reopened.schema.field("vector").type == pa.list_(pa.list_(pa.float32(), 3))
+    assert reopened.to_arrow()["vector"].to_pylist() == [[[1.0, 2.0, 3.0]]]
+    assert b"embedding_functions" not in (reopened.schema.metadata or {})
+
+
+@pytest.mark.parametrize(
+    "vector_array,expected_first",
+    [
+        (
+            pa.array(
+                [[[6, 7], [8, 9]], None],
+                type=pa.list_(pa.list_(pa.uint8(), 2), 2),
+            ),
+            [[6.0, 7.0], [8.0, 9.0]],
+        ),
+        (
+            pa.array(
+                [[[6, 7]], None],
+                type=pa.list_(pa.list_(pa.uint8(), 2), 1),
+            ),
+            [[6.0, 7.0]],
+        ),
+        (
+            pa.array(
+                [[[6, 7], [8, 9]], None],
+                type=pa.list_(pa.list_(pa.int64()), 2),
+            ),
+            [[6.0, 7.0], [8.0, 9.0]],
+        ),
+    ],
+    ids=[
+        "fixed-outer-2-fixed-inner",
+        "fixed-outer-1-fixed-inner",
+        "fixed-outer-var-inner",
+    ],
+)
+def test_overwrite_partial_fixed_outer_integer_multivectors(
+    tmp_db, overwrite_embedder, vector_array, expected_first
+):
+    schema = _overwrite_embedding_schema(
+        overwrite_embedder.create(value=0.25, multi_vector=True),
+        pa.list_(pa.list_(pa.float32(), 2)),
+    )
+    table = tmp_db.create_table("docs", schema=schema)
+    data = pa.table({"text": ["manual", "new"], "vector": vector_array})
+
+    table.add(data, mode="overwrite")
+
+    reopened = tmp_db.open_table("docs")
+    assert reopened.schema.field("vector").type == pa.list_(pa.list_(pa.float32(), 2))
+    assert reopened.to_arrow()["vector"].to_pylist() == [
+        expected_first,
+        [[0.25, 3.0], [0.25, 0.0]],
+    ]
+    assert reopened.schema.metadata == schema.metadata
+
+
+def test_overwrite_partial_uint8_vectors_preserved_for_uint8_schema(
+    tmp_db, overwrite_embedder
+):
+    schema = _overwrite_embedding_schema(
+        overwrite_embedder.create(value=1), pa.list_(pa.uint8(), 2)
+    )
+    table = tmp_db.create_table("docs", schema=schema)
+    data = pa.table(
+        {
+            "text": ["manual", "new"],
+            "vector": pa.array([[6, 7], None], type=pa.list_(pa.uint8(), 2)),
+        }
+    )
+
+    table.add(data, mode="overwrite")
+
+    reopened = tmp_db.open_table("docs")
+    assert reopened.schema.field("vector").type == pa.list_(pa.uint8(), 2)
+    assert reopened.to_arrow()["vector"].to_pylist() == [[6, 7], [1, 3]]
+    assert reopened.schema.metadata == schema.metadata
+
+
+def test_overwrite_keeps_named_vector_searchable(tmp_db, overwrite_embedder):
+    schema = _overwrite_embedding_schema(
+        overwrite_embedder.create(), vector_column="feature"
+    )
+    table = tmp_db.create_table("docs", schema=schema)
+
+    table.add([{"text": "new", "feature": [1.0, 3.0]}], mode="overwrite")
+
+    assert table.schema.field("feature").type == pa.list_(pa.float32(), 2)
+    assert table.schema.metadata == schema.metadata
+    reopened = tmp_db.open_table("docs")
+    result = reopened.search("new", vector_column_name="feature", query_type="vector")
+    assert result.limit(1).to_list()[0]["feature"] == [1.0, 3.0]
+
+
+@pytest.mark.parametrize(
+    "vector_type,expected",
+    [
+        (pa.list_(pa.float16(), 2), [[1.0, 3.0]]),
+        (pa.list_(pa.float64(), 2), [[1.0, 3.0]]),
+        (pa.list_(pa.uint8(), 2), [[1, 3]]),
+        (pa.list_(pa.list_(pa.float32(), 2)), [[[1.0, 3.0], [1.0, 0.0]]]),
+    ],
+    ids=["float16", "float64", "uint8", "multivector"],
+)
+def test_overwrite_preserves_embedding_vector_field(
+    tmp_db, overwrite_embedder, vector_type, expected
+):
+    function = overwrite_embedder.create(multi_vector=pa.types.is_list(vector_type))
+    schema = _overwrite_embedding_schema(function, vector_type, nullable=False)
+    table = tmp_db.create_table("docs", schema=schema)
+
+    table.add([{"text": "new"}], mode="overwrite")
+
+    assert "vector" in table.schema.names
+    assert table.schema.field("vector") == schema.field("vector")
+    assert table.to_arrow()["vector"].to_pylist() == expected
+
+
+@pytest.mark.parametrize("precomputed", [False, True], ids=["generated", "precomputed"])
+def test_overwrite_preserves_embedding_variable_reference(
+    tmp_db, overwrite_embedder, monkeypatch, precomputed
+):
+    variables = get_registry()._variables
+    monkeypatch.setitem(variables, "overwrite_test_token", "test-token")
+    function = overwrite_embedder.create(token="$var:overwrite_test_token")
+    schema = _overwrite_embedding_schema(function)
+    table = tmp_db.create_table("docs", schema=schema)
+
+    if precomputed:
+        monkeypatch.delitem(variables, "overwrite_test_token")
+        data = [{"text": "new", "vector": [6.0, 7.0]}]
+    else:
+        data = [{"text": "new"}]
+    table.add(data, mode="overwrite")
+
+    stored = (table.schema.metadata or {}).get(b"embedding_functions")
+    assert stored == schema.metadata[b"embedding_functions"]
+    assert b"$var:overwrite_test_token" in stored
+    assert b"test-token" not in stored
+    assert table.to_arrow()["vector"].to_pylist() == (
+        [[6.0, 7.0]] if precomputed else [[1.0, 3.0]]
+    )
+    if precomputed:
+        monkeypatch.setitem(variables, "overwrite_test_token", "test-token")
+    reopened = tmp_db.open_table("docs")
+    assert reopened.embedding_functions["vector"].function.token == "test-token"
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        {"title": "unrelated"},
+        {"text": "scalar", "vector": "label"},
+        {"text": "scalar", "vector": 42},
+    ],
+    ids=["unrelated", "string", "integer"],
+)
+def test_overwrite_drops_stale_embedding_function(
+    tmp_db, overwrite_embedder, replacement
+):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create())
+    table = tmp_db.create_table("docs", schema=schema)
+    assert table.embedding_functions["vector"].source_column == "text"
+
+    table.add([replacement], mode="overwrite")
+
+    assert table.to_arrow().to_pylist() == [replacement]
+    assert b"embedding_functions" not in (table.schema.metadata or {})
+    assert table.embedding_functions == {}
+
+
+def test_overwrite_drops_embeddings_when_vector_width_changes(
+    tmp_db, overwrite_embedder
+):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create())
+    table = tmp_db.create_table("docs", schema=schema)
+    assert "vector" in table.embedding_functions
+    replacement = [{"text": "wider", "vector": [1.0, 2.0, 3.0]}]
+
+    table.add(replacement, mode="overwrite")
+
+    assert table.schema.field("vector").type == pa.list_(pa.float32(), 3)
+    assert table.to_arrow().to_pylist() == replacement
+    assert b"embedding_functions" not in (table.schema.metadata or {})
+    assert table.embedding_functions == {}
+
+
+@pytest.mark.parametrize(
+    "enterprise_wrapper", [False, True], ids=["embedded", "enterprise"]
+)
+@pytest.mark.parametrize("clear", [False, True], ids=["replace", "clear"])
+def test_overwrite_respects_explicit_embedding_metadata(
+    tmp_db, overwrite_embedder, enterprise_wrapper, clear
+):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create())
+    embedded = tmp_db.create_table("docs", schema=schema)
+    table = RemoteTable(embedded._table, "test_db") if enterprise_wrapper else embedded
+    before = table.embedding_functions
+    assert before["vector"].source_column == "text"
+    assert table.embedding_functions is before
+    metadata = (
+        {b"embedding_functions": b"[]"}
+        if clear
+        else _overwrite_embedding_metadata(
+            overwrite_embedder.create(value=4), source="replacement"
+        )
+    )
+    replacement = pa.table(
+        {"text": ["old"], "replacement": ["newer"]}, metadata=metadata
+    )
+
+    table.add(replacement, mode="overwrite")
+
+    assert table.schema.metadata == replacement.schema.metadata
+    after = table.embedding_functions
+    if clear:
+        assert after == {}
+        assert "vector" not in table.schema.names
+    else:
+        assert after["vector"].source_column == "replacement"
+        assert embedded.to_arrow()["vector"].to_pylist() == [[4.0, 5.0]]
+    assert table.embedding_functions is after
+
+
+def test_overwrite_retains_only_compatible_embeddings(tmp_db, overwrite_embedder):
+    function = overwrite_embedder.create()
+    schema = pa.schema(
+        [
+            pa.field("text", pa.string()),
+            pa.field("vector", pa.list_(pa.float32(), 2)),
+            pa.field("other_text", pa.string()),
+            pa.field("other_vector", pa.list_(pa.float32(), 2)),
+        ],
+        metadata=get_registry().get_table_metadata(
+            [
+                EmbeddingFunctionConfig(
+                    source_column="text", vector_column="vector", function=function
+                ),
+                EmbeddingFunctionConfig(
+                    source_column="other_text",
+                    vector_column="other_vector",
+                    function=function,
+                ),
+            ]
+        ),
+    )
+    table = tmp_db.create_table("docs", schema=schema)
+
+    table.add([{"text": "new"}], mode="overwrite")
+
+    assert table.to_arrow().to_pylist() == [{"text": "new", "vector": [1, 3]}]
+    stored = json.loads(table.schema.metadata[b"embedding_functions"])
+    assert stored == json.loads(schema.metadata[b"embedding_functions"])[:1]
 
 
 @pytest.mark.parametrize("column", ["text", "vector", "`text`", "`vector`"])
@@ -246,6 +708,164 @@ def test_embedding_function_variables():
     assert func.safe_model_dump()["secret_key"] == "$var:secret"
 
 
+@pytest.mark.parametrize(
+    "name,kwargs,key",
+    [
+        (
+            "openai",
+            {"default_headers": {"Authorization": "Bearer sk-1"}},
+            "Authorization",
+        ),
+        ("openai", {"default_headers": {"x-api-key": "sk-1"}}, "x-api-key"),
+        (
+            "ollama",
+            {"ollama_client_kwargs": {"headers": {"Authorization": "Bearer sk-1"}}},
+            "Authorization",
+        ),
+        ("ollama", {"ollama_client_kwargs": {"auth": ["user", "pw"]}}, "auth"),
+    ],
+)
+def test_nested_credentials_cannot_be_hardcoded(name, kwargs, key):
+    registry = EmbeddingFunctionRegistry.get_instance()
+
+    with pytest.raises(
+        ValueError, match=f"Sensitive key '{key}' cannot be set to a hardcoded value"
+    ):
+        registry.get(name).create(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "name,kwargs,key",
+    [
+        ("openai", {"api_key": "$var:missing_key:sk-inline"}, "api_key"),
+        (
+            "openai",
+            {"default_headers": {"Authorization": "$var:missing_tok:Bearer sk-1"}},
+            "Authorization",
+        ),
+        (
+            "ollama",
+            {"ollama_client_kwargs": {"headers": {"X-Api-Key": "$var:k:sk-1"}}},
+            "X-Api-Key",
+        ),
+    ],
+)
+def test_credentials_cannot_carry_an_inline_default(name, kwargs, key):
+    registry = EmbeddingFunctionRegistry.get_instance()
+
+    with pytest.raises(
+        ValueError,
+        match=f"Sensitive key '{key}' must use a registry variable without a default",
+    ):
+        registry.get(name).create(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "kwargs,key",
+    [
+        # The names inside a credential-like setting need not look like one.
+        ({"ollama_client_kwargs": {"cookies": {"session": "abc123"}}}, "cookies"),
+        ({"ollama_client_kwargs": {"auth": {"user": "u", "pass": "p"}}}, "auth"),
+        (
+            {"ollama_client_kwargs": {"cookies": {"session": "$var:c:abc123"}}},
+            "cookies",
+        ),
+    ],
+)
+def test_values_under_a_credential_setting_are_credentials(kwargs, key):
+    registry = EmbeddingFunctionRegistry.get_instance()
+
+    with pytest.raises(ValueError, match=f"Sensitive key '{key}' "):
+        registry.get("ollama").create(**kwargs)
+
+
+def test_credentials_under_a_credential_setting_stay_out_of_table_metadata():
+    registry = EmbeddingFunctionRegistry.get_instance()
+    registry.set_var("session_cookie", "session-secret-xyz")
+    registry.set_var("gateway_token", "Bearer token-secret-xyz")
+
+    functions = [
+        registry.get("ollama").create(
+            ollama_client_kwargs={"cookies": {"session": "$var:session_cookie"}}
+        ),
+        registry.get("openai").create(
+            default_headers={"Authorization": "$var:gateway_token"}
+        ),
+    ]
+
+    for i, func in enumerate(functions):
+        conf = EmbeddingFunctionConfig(
+            function=func, source_column="text", vector_column=f"vector{i}"
+        )
+        table_metadata = registry.get_table_metadata([conf])
+        stored = str(table_metadata["embedding_functions"])
+        assert "secret-xyz" not in stored
+        assert "$var:" in stored
+
+
+def test_table_metadata_is_a_snapshot_of_the_creation_arguments():
+    registry = EmbeddingFunctionRegistry.get_instance()
+    headers = {"X-Request-Source": "ci"}
+    func = registry.get("openai").create(default_headers=headers)
+
+    headers["X-Request-Source"] = "edited-later"
+    headers["X-Added-Later"] = "yes"
+
+    conf = EmbeddingFunctionConfig(
+        function=func, source_column="text", vector_column="vector"
+    )
+    stored = str(registry.get_table_metadata([conf])["embedding_functions"])
+    assert "edited-later" not in stored
+    assert "X-Added-Later" not in stored
+    assert "'ci'" in stored or '"ci"' in stored
+
+
+def test_non_credential_variables_may_still_have_defaults():
+    registry = EmbeddingFunctionRegistry.get_instance()
+
+    func = registry.get("openai").create(
+        default_headers={"X-Request-Source": "$var:missing_src:ci"}
+    )
+
+    assert func.default_headers["X-Request-Source"] == "ci"
+
+
+def test_nested_credentials_use_variables_and_are_not_serialized():
+    registry = EmbeddingFunctionRegistry.get_instance()
+    registry.set_var("gateway_token", "Bearer sk-secret")
+
+    func = registry.get("openai").create(
+        default_headers={
+            "Authorization": "$var:gateway_token",
+            "X-Request-Source": "ci",
+        }
+    )
+
+    assert func.default_headers["Authorization"] == "Bearer sk-secret"
+    dumped = func.safe_model_dump()
+    assert dumped["default_headers"]["Authorization"] == "$var:gateway_token"
+    assert "sk-secret" not in str(dumped)
+
+
+def test_nested_settings_that_are_not_credentials_are_allowed():
+    registry = EmbeddingFunctionRegistry.get_instance()
+
+    registry.get("openai").create(default_headers={"X-Request-Source": "ci"})
+    func = registry.get("ollama").create(
+        options={"num_predict": 8, "max_tokens": 5}, ollama_client_kwargs={"timeout": 5}
+    )
+    assert func.options["max_tokens"] == 5
+
+
+def test_restoring_existing_metadata_with_nested_credentials_still_works():
+    # Tables written before this check may already hold a hardcoded header.
+    # Opening them must keep working; only creating a new config is checked.
+    cls = EmbeddingFunctionRegistry.get_instance().get("openai")
+    args = {"default_headers": {"Authorization": "Bearer old"}}
+
+    assert cls._resolve_variables(args) == args
+
+
 def test_openai_variables_survive_metadata_round_trip():
     registry = EmbeddingFunctionRegistry.get_instance()
 
@@ -288,6 +908,24 @@ def test_openai_variables_survive_metadata_round_trip():
     import_openai.return_value.OpenAI.assert_called_once_with(
         api_key="sk-test-key-12345", base_url="https://api.example.com"
     )
+
+
+@pytest.mark.parametrize("key", ["embedding_functions", b"embedding_functions"])
+@pytest.mark.parametrize("as_bytes", [False, True])
+def test_parse_functions_accepts_str_and_bytes_metadata(key, as_bytes):
+    registry = EmbeddingFunctionRegistry.get_instance()
+    func = MockTextEmbeddingFunction.create()
+    conf = EmbeddingFunctionConfig(
+        vector_column="vector", source_column="text", function=func
+    )
+    raw = registry.get_table_metadata([conf])["embedding_functions"]
+    value = raw if as_bytes else raw.decode("utf-8")
+
+    configs = registry.parse_functions({key: value})
+    assert "vector" in configs
+    assert configs["vector"].source_column == "text"
+    assert configs["vector"].vector_column == "vector"
+    assert isinstance(configs["vector"].function, MockTextEmbeddingFunction)
 
 
 def test_embedding_with_bad_results(tmp_path):
@@ -1273,27 +1911,6 @@ def test_ollama_embeddings_pickle():
     assert "_ollama_client" not in restored.__dict__
 
 
-def test_url_retrieve_downloads_image():
-    """
-    Embedding functions like open-clip, siglip, and jinaai use url_retrieve()
-    to download images from HTTP URLs. For example, open_clip._to_pil() calls:
-
-        PIL_Image.open(io.BytesIO(url_retrieve(image)))
-
-    Verify that url_retrieve() can download an image and open it as PIL Image,
-    matching the real usage pattern in embedding functions.
-    """
-    import io
-
-    Image = pytest.importorskip("PIL.Image")
-    from lancedb.embeddings.utils import url_retrieve
-
-    image_url = "http://farm1.staticflickr.com/53/167798175_7c7845bbbd_z.jpg"
-    image_bytes = url_retrieve(image_url)
-    img = Image.open(io.BytesIO(image_bytes))
-    assert img.size[0] > 0 and img.size[1] > 0
-
-
 def test_open_clip_opens_percent_encoded_file_uri(tmp_path):
     """OpenCLIP should decode local file URIs before opening them."""
     Image = pytest.importorskip("PIL.Image")
@@ -1306,7 +1923,8 @@ def test_open_clip_opens_percent_encoded_file_uri(tmp_path):
         assert image.size == (4, 4)
 
 
-def test_open_clip_preserves_image_inputs(tmp_path, monkeypatch):
+@pytest.mark.parametrize("allow_image_downloads", [True, False])
+def test_open_clip_preserves_image_inputs(tmp_path, monkeypatch, allow_image_downloads):
     Image = pytest.importorskip("PIL.Image")
     from lancedb.embeddings import open_clip
 
@@ -1315,12 +1933,22 @@ def test_open_clip_preserves_image_inputs(tmp_path, monkeypatch):
     encoded = image_path.read_bytes()
     url = "https://example.org/image.png"
     retrieve = MagicMock(return_value=encoded)
-    monkeypatch.setattr(open_clip, "url_retrieve", retrieve)
+    monkeypatch.setattr("lancedb.embeddings.base.url_retrieve", retrieve)
+    embedder = open_clip.OpenClipEmbeddings.model_construct(
+        allow_image_downloads=allow_image_downloads
+    )
 
-    for source in (str(image_path), image_path, encoded, url):
-        with open_clip.OpenClipEmbeddings._to_pil(None, source) as image:
+    for source in (str(image_path), image_path, encoded):
+        with embedder._to_pil(source) as image:
             assert image.size == (4, 4)
-    retrieve.assert_called_once_with(url)
+    if allow_image_downloads:
+        with embedder._to_pil(url) as image:
+            assert image.size == (4, 4)
+        retrieve.assert_called_once_with(url, timeout=10.0, max_bytes=52428800)
+    else:
+        with pytest.raises(ValueError, match="URL downloads are disabled"):
+            embedder._to_pil(url)
+        retrieve.assert_not_called()
 
 
 @pytest.fixture
@@ -1494,6 +2122,190 @@ def test_siglip_source_embeddings_skip_null_rows(tmp_path, monkeypatch):
     assert processor.call_count == 2
 
 
+@pytest.fixture
+def fake_imagebind(monkeypatch):
+    """An imagebind embedder with two-dimensional embeddings and no real model."""
+    from lancedb.embeddings import imagebind
+
+    class FakeFeatures:
+        def __init__(self, inputs):
+            self.array = np.array([[len(value), 0.0] for value in inputs])
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return self.array
+
+    def load(inputs, device):
+        assert None not in inputs
+        return inputs
+
+    modality = SimpleNamespace(VISION="vision", AUDIO="audio", TEXT="text")
+    model = MagicMock()
+    model.side_effect = lambda inputs: {k: FakeFeatures(v) for k, v in inputs.items()}
+    modules = {
+        "torch": SimpleNamespace(no_grad=nullcontext),
+        "imagebind": SimpleNamespace(
+            imagebind_model=SimpleNamespace(
+                ModalityType=modality, imagebind_huge=lambda pretrained: model
+            )
+        ),
+        "imagebind.data": SimpleNamespace(
+            load_and_transform_vision_data=load,
+            load_and_transform_audio_data=load,
+            load_and_transform_text=load,
+        ),
+    }
+    monkeypatch.setattr(
+        imagebind, "attempt_import_or_raise", lambda name, *_: modules[name]
+    )
+    embedder = get_registry().get("imagebind").create(max_retries=0)
+    embedder._ndims = 2
+    return embedder
+
+
+@pytest.mark.parametrize("suffix", ["", ".png", ".wav"])
+@pytest.mark.parametrize(
+    "source, expected",
+    [
+        (["a"], [1.0]),
+        (["a", "bb"], [1.0, 2.0]),
+        (["a", None, "bb"], [1.0, None, 2.0]),
+        ([None, "a"], [None, 1.0]),
+        ([None, None], [None, None]),
+    ],
+)
+def test_imagebind_source_embeddings(fake_imagebind, suffix, source, expected):
+    source = [None if value is None else value + suffix for value in source]
+
+    embeddings = fake_imagebind.compute_source_embeddings(pa.array(source, pa.string()))
+
+    assert [None if e is None else e.tolist() for e in embeddings] == [
+        None if length is None else [length + len(suffix), 0.0] for length in expected
+    ]
+
+
+@pytest.mark.parametrize(
+    "texts, expected",
+    [(["a"], [[1.0, 0.0]]), (["a", None], [[1.0, 0.0], None])],
+)
+def test_imagebind_add(tmp_path, fake_imagebind, texts, expected):
+    class Docs(LanceModel):
+        text: Optional[str] = fake_imagebind.SourceField()
+        vector: Vector(2) = fake_imagebind.VectorField(default=None)
+
+    # The table restores its embedding function from the schema metadata.
+    with patch.object(type(fake_imagebind), "ndims", return_value=2):
+        table = lancedb.connect(tmp_path).create_table("docs", schema=Docs)
+        table.add([{"text": text} for text in texts], on_bad_vectors="null")
+
+    assert table.to_arrow()["vector"].to_pylist() == expected
+
+
+def test_colpali_source_embeddings_skip_null_rows(monkeypatch):
+    from lancedb.embeddings import colpali
+
+    def generate_image_embeddings(self, images):
+        assert None not in images
+        return [[[float(len(image)), 0.0]] for image in images]
+
+    cls = colpali.ColPaliEmbeddings
+    monkeypatch.setattr(colpali, "attempt_import_or_raise", lambda *_: MagicMock())
+    monkeypatch.setattr(cls, "_load_model", lambda *_: (MagicMock(), None, None))
+    monkeypatch.setattr(cls, "generate_image_embeddings", generate_image_embeddings)
+    embedder = get_registry().get("colpali").create(device="cpu", max_retries=0)
+
+    images = pa.array([b"a", None, b"bb"], type=pa.binary())
+    assert embedder.compute_source_embeddings(images) == [
+        [[1.0, 0.0]],
+        None,
+        [[2.0, 0.0]],
+    ]
+
+
+class _FakeColPaliBatch(dict):
+    def to(self, device):
+        return self
+
+
+def _fake_colpali_batch(lengths):
+    import torch
+
+    # ColPali processors pad on the left.
+    width = max(lengths)
+    mask = [[0] * (width - n) + [1] * n for n in lengths]
+    return _FakeColPaliBatch(attention_mask=torch.tensor(mask))
+
+
+class _FakeColPaliModel:
+    device = "cpu"
+
+    def __call__(self, attention_mask):
+        import torch
+
+        # Token k of an input of n tokens embeds as [n, k + 1]. Like the
+        # ColPali models, padding positions come out as zero rows.
+        lengths = attention_mask.sum(dim=1, keepdim=True)
+        positions = attention_mask.cumsum(dim=1)
+        rows = torch.stack([lengths.expand_as(positions), positions], dim=-1)
+        return (rows * attention_mask.unsqueeze(-1)).float()
+
+
+@pytest.fixture
+def fake_colpali(monkeypatch):
+    pytest.importorskip("torch")
+    from lancedb.embeddings import colpali
+
+    # Fake images are token counts; fake queries have one token per word.
+    processor = SimpleNamespace(
+        tokenizer=SimpleNamespace(padding_side="left"),
+        process_images=_fake_colpali_batch,
+        process_queries=lambda texts: _fake_colpali_batch(
+            [len(text.split()) for text in texts]
+        ),
+    )
+    pooler = MagicMock()
+    pooler.pool_embeddings.side_effect = lambda embeddings, **_: [
+        item[::2] for item in embeddings
+    ]
+
+    monkeypatch.setattr(
+        colpali.ColPaliEmbeddings,
+        "_load_model",
+        lambda *_: (_FakeColPaliModel(), processor, pooler),
+    )
+    return pooler
+
+
+def test_colpali_does_not_pool_queries(fake_colpali):
+    func = get_registry().get("colpali").create(device="cpu", max_retries=0)
+
+    embeddings = func.compute_query_embeddings("three word query")
+    fake_colpali.pool_embeddings.assert_not_called()
+    assert embeddings == [[[3.0, 1.0], [3.0, 2.0], [3.0, 3.0]]]
+
+
+@pytest.mark.parametrize(
+    "pooling_strategy, short_rows, long_rows",
+    [(None, [1, 2, 3], [1, 2, 3, 4, 5]), ("hierarchical", [1, 3], [1, 3, 5])],
+)
+def test_colpali_pages_store_only_their_own_rows(
+    fake_colpali, pooling_strategy, short_rows, long_rows
+):
+    func = (
+        get_registry()
+        .get("colpali")
+        .create(device="cpu", pooling_strategy=pooling_strategy, max_retries=0)
+    )
+
+    # The pages share one batch, so the shorter one is padded by two rows.
+    short_page, long_page = func.generate_image_embeddings([3, 5])
+    assert short_page == [[3.0, k] for k in short_rows]
+    assert long_page == [[5.0, k] for k in long_rows]
+    assert func.generate_image_embeddings([3]) == [short_page]
+
+
 def test_open_clip_model_in_eval_mode():
     """
     open_clip.create_model_and_transforms returns the model in training mode,
@@ -1527,7 +2339,8 @@ def test_open_clip_model_in_eval_mode():
     assert func._model.training is False
 
 
-def test_jina_generate_image_input_dict_local_path(tmp_path):
+@pytest.mark.parametrize("allow_image_downloads", [True, False])
+def test_jina_generate_image_input_dict_local_path(tmp_path, allow_image_downloads):
     """
     JinaEmbeddings._generate_image_input_dict must accept a local image path
     (str or Path), not just bytes. Previously it crashed with
@@ -1541,13 +2354,15 @@ def test_jina_generate_image_input_dict_local_path(tmp_path):
     image_path = tmp_path / "test image #1.png"
     Image.new("RGB", (4, 4), color="red").save(image_path, format="PNG")
 
+    embedding = JinaEmbeddings(allow_image_downloads=allow_image_downloads)
     for image in (str(image_path), image_path):
-        image_dict = JinaEmbeddings._generate_image_input_dict(image)
+        image_dict = embedding._generate_image_input_dict(image)
         assert "image" in image_dict
         assert isinstance(image_dict["image"], str) and len(image_dict["image"]) > 0
 
 
-def test_jina_embeds_a_file_uri_as_an_image(tmp_path):
+@pytest.mark.parametrize("allow_image_downloads", [True, False])
+def test_jina_embeds_a_file_uri_as_an_image(tmp_path, allow_image_downloads):
     image_module = pytest.importorskip("PIL.Image")
     from lancedb.embeddings.jinaai import JinaEmbeddings
 
@@ -1555,8 +2370,8 @@ def test_jina_embeds_a_file_uri_as_an_image(tmp_path):
     image = image_module.new("RGB", (4, 4), color="red")
     image.save(image_path)
     image_uri = image_path.as_uri()
-    expected_input = JinaEmbeddings._generate_image_input_dict(image)
-    embedding = JinaEmbeddings()
+    embedding = JinaEmbeddings(allow_image_downloads=allow_image_downloads)
+    expected_input = embedding._generate_image_input_dict(image)
 
     with patch.object(
         JinaEmbeddings, "_generate_embeddings", return_value=[[0.0]]
@@ -1675,3 +2490,35 @@ def test_cohere_embed_v4_is_supported():
     cohere = get_registry().get("cohere").create(name="embed-v4.0")
 
     assert cohere.ndims() == 1536
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64, None])
+@pytest.mark.parametrize("multivector", [False, True])
+def test_embeddings_in_half_float_column(tmp_db, dtype, multivector):
+    # Arrow builds half-float arrays from np.float16, but not from np.float32, and
+    # not from Python floats in older releases.
+    expected = [[1.5, -2.0], [0.5, 4.0]] if multivector else [1.5, -2.0]
+    generated = expected if dtype is None else np.array(expected, dtype=dtype)
+
+    @register("half-float-testing")
+    class HalfFloatEmbedding(TextEmbeddingFunction):
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts):
+            return [None if text == "bad" else generated for text in texts]
+
+    func = get_registry().get("half-float-testing").create()
+    vector_type = MultiVector if multivector else Vector
+
+    class Schema(LanceModel):
+        text: str = func.SourceField()
+        vector: vector_type(2, pa.float16()) = func.VectorField()
+
+    table = tmp_db.create_table("half_float", schema=Schema)
+    table.add([{"text": "good"}, {"text": "bad"}], on_bad_vectors="null")
+
+    vectors = table.to_arrow().column("vector")
+    value_type = vectors.type.value_type
+    assert (value_type.value_type if multivector else value_type) == pa.float16()
+    assert vectors.to_pylist() == [expected, None]

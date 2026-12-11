@@ -309,6 +309,12 @@ impl DatasetConsistencyWrapper {
     /// A foreign snapshot can still be read, but reattachment and restore must
     /// validate against this identity rather than the newly opened branch.
     #[doc(hidden)]
+    pub fn set_tracking_branch(&self, tracking_branch: Option<String>) -> Result<()> {
+        self.state.lock()?.tracking_branch = tracking_branch;
+        Ok(())
+    }
+
+    #[doc(hidden)]
     pub async fn set_tracking_branch_identifier(
         &self,
         identifier: refs::BranchIdentifier,
