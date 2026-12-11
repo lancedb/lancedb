@@ -880,16 +880,6 @@ impl ListingDatabase {
                 .flatten()
                 .is_some()
             });
-        let initial_base_grants =
-            crate::database::base_store_params_for_create_request(Some(&write_params), None, None);
-        if !initial_base_grants.is_empty() {
-            let map = write_params
-                .base_store_params
-                .get_or_insert_with(HashMap::new);
-            for (prefix, params) in initial_base_grants {
-                map.entry(prefix).or_insert(params);
-            }
-        }
         if table_under_db_root {
             write_params
                 .base_store_params
@@ -960,9 +950,20 @@ impl ListingDatabase {
         mut request: OpenTableRequest,
         explicit_base_store_params: HashMap<String, ObjectStoreParams>,
         fallback_base_store_params: HashMap<String, ObjectStoreParams>,
+        branch: Option<&str>,
+        version: Option<u64>,
     ) -> Result<Arc<dyn BaseTable>> {
         if !request.namespace_path.is_empty() {
-            return if explicit_base_store_params.is_empty() {
+            return if branch.is_some() || version.is_some() {
+                self.namespace_database()
+                    .open_table_at_snapshot(
+                        request,
+                        explicit_base_store_params,
+                        branch.map(str::to_owned),
+                        version,
+                    )
+                    .await
+            } else if explicit_base_store_params.is_empty() {
                 self.namespace_database().open_table(request).await
             } else {
                 self.namespace_database()
@@ -1049,7 +1050,7 @@ impl ListingDatabase {
             base_store_params.entry(prefix).or_insert(params);
         }
 
-        let native_table = match NativeTable::open_with_base_store_params(
+        let native_table = match NativeTable::open_at_snapshot_with_base_store_params(
             &table_uri,
             &request.name,
             request.namespace_path,
@@ -1059,6 +1060,8 @@ impl ListingDatabase {
             request.namespace_client,
             HashSet::new(), // listing database doesn't support server-side queries
             request.managed_versioning, // Pass through managed_versioning from request
+            branch,
+            version,
             base_store_params,
         )
         .await
@@ -1236,19 +1239,69 @@ impl Database for ListingDatabase {
             .lance_write_params
             .clone()
             .unwrap_or_default();
+        let caller_base_store_params = write_params.base_store_params.clone().unwrap_or_default();
         let overrides = take_request_creation_overrides(&mut write_params)?;
         let write_params = self.prepare_write_params(&request, write_params, overrides);
         let exist_ok_base_store_params = if matches!(request.mode, CreateTableMode::ExistOk(_)) {
-            crate::database::base_store_params_for_create_request(
-                Some(&write_params),
-                None,
-                Some(&self.uri),
+            let effective_options = write_params
+                .store_params
+                .as_ref()
+                .and_then(ObjectStoreParams::storage_options)
+                .cloned()
+                .unwrap_or_default();
+            crate::database::base_store_params_for_initial_bases(
+                &caller_base_store_params,
+                write_params.initial_bases.as_deref(),
+                &effective_options,
             )
         } else {
             HashMap::new()
         };
 
         let data_schema = request.data.arrow_schema();
+
+        // For ExistOk with initial_bases, check whether the table already exists
+        // before invoking Dataset::write so Lance's fresh-create write_params stay
+        // unmodified (allowing Lance to assign final IDs and derive per-base
+        // bindings) while retries on an existing table still authorize initial_bases.
+        if matches!(request.mode, CreateTableMode::ExistOk(_))
+            && write_params.initial_bases.is_some()
+        {
+            let probe_req = OpenTableRequest {
+                name: request.name.clone(),
+                namespace_path: request.namespace_path.clone(),
+                index_cache_size: None,
+                lance_read_params: None,
+                location: request.location.clone(),
+                namespace_client: None,
+                managed_versioning: None,
+            };
+            let probe = if exist_ok_base_store_params.is_empty() {
+                self.open_table(probe_req).await
+            } else {
+                self.open_table_with_base_store_params(
+                    probe_req,
+                    exist_ok_base_store_params.clone(),
+                )
+                .await
+            };
+            match probe {
+                Ok(_) => {
+                    return self
+                        .handle_table_exists(
+                            &request.name,
+                            request.namespace_path.clone(),
+                            request.location,
+                            request.mode,
+                            &data_schema,
+                            exist_ok_base_store_params,
+                        )
+                        .await;
+                }
+                Err(Error::TableNotFound { .. }) => {}
+                Err(err) => return Err(err),
+            }
+        }
 
         let create_result = if let Some(target) =
             super::listing_staging::resolve_stageable_local_target(
@@ -1490,6 +1543,8 @@ impl Database for ListingDatabase {
                             },
                             HashMap::new(),
                             extra_base_store_params,
+                            None,
+                            None,
                         )
                         .await;
                 }
@@ -1515,12 +1570,14 @@ impl Database for ListingDatabase {
             },
             HashMap::new(),
             extra_base_store_params,
+            None,
+            None,
         )
         .await
     }
 
     async fn open_table(&self, request: OpenTableRequest) -> Result<Arc<dyn BaseTable>> {
-        self.open_table_with_base_grants(request, HashMap::new(), HashMap::new())
+        self.open_table_with_base_grants(request, HashMap::new(), HashMap::new(), None, None)
             .await
     }
 
@@ -1529,8 +1586,25 @@ impl Database for ListingDatabase {
         request: OpenTableRequest,
         base_store_params: HashMap<String, ObjectStoreParams>,
     ) -> Result<Arc<dyn BaseTable>> {
-        self.open_table_with_base_grants(request, base_store_params, HashMap::new())
+        self.open_table_with_base_grants(request, base_store_params, HashMap::new(), None, None)
             .await
+    }
+
+    async fn open_table_at_snapshot(
+        &self,
+        request: OpenTableRequest,
+        base_store_params: HashMap<String, ObjectStoreParams>,
+        branch: Option<String>,
+        version: Option<u64>,
+    ) -> Result<Arc<dyn BaseTable>> {
+        self.open_table_with_base_grants(
+            request,
+            base_store_params,
+            HashMap::new(),
+            branch.as_deref(),
+            version,
+        )
+        .await
     }
 
     async fn rename_table(
@@ -4667,5 +4741,90 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Schema { .. }), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn open_table_at_snapshot_branch_ignores_later_main_external_base() {
+        let (_dir, db) = setup_database().await;
+        let extra_base_dir = tempdir().unwrap();
+        let extra_base_uri = url::Url::from_directory_path(extra_base_dir.path())
+            .unwrap()
+            .to_string();
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1, 2]))]).unwrap();
+        let created = db
+            .create_table(CreateTableRequest {
+                name: "branched".to_string(),
+                namespace_path: vec![],
+                data: Box::new(batch),
+                mode: CreateTableMode::Create,
+                write_options: Default::default(),
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap();
+        let v1 = created.version().await.unwrap();
+        created
+            .create_branch("feature", lance::dataset::refs::Ref::from((None, Some(v1))))
+            .await
+            .unwrap();
+
+        // Mutate `main` to register an external base that default opens do not grant.
+        let main_native = created
+            .as_any()
+            .downcast_ref::<NativeTable>()
+            .expect("listing table should be native");
+        main_native
+            .add_bases(vec![lance_table::format::BasePath {
+                id: 0,
+                name: Some("later_external".to_string()),
+                path: extra_base_uri,
+                is_dataset_root: false,
+            }])
+            .await
+            .unwrap();
+
+        // Opening latest `main` without grants must fail closed.
+        let main_err = db
+            .open_table(OpenTableRequest {
+                name: "branched".to_string(),
+                namespace_path: vec![],
+                index_cache_size: None,
+                lance_read_params: None,
+                location: None,
+                namespace_client: None,
+                managed_versioning: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            main_err,
+            Error::InvalidInput { ref message } if message.contains("base_store_params")
+        ));
+
+        // Opening the `feature` branch at snapshot must load the branch directly
+        // without touching latest `main`.
+        let branch_table = db
+            .open_table_at_snapshot(
+                OpenTableRequest {
+                    name: "branched".to_string(),
+                    namespace_path: vec![],
+                    index_cache_size: None,
+                    lance_read_params: None,
+                    location: None,
+                    namespace_client: None,
+                    managed_versioning: None,
+                },
+                HashMap::new(),
+                Some("feature".to_string()),
+                Some(v1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(branch_table.count_rows(None).await.unwrap(), 2);
+        assert_eq!(branch_table.version().await.unwrap(), v1);
     }
 }

@@ -1419,7 +1419,8 @@ async def test_add_overwrite_adopts_explicit_blob_layout(
     data = _blob_layout_data(
         [{"id": 1, "image": {"data": b"before"}}], not source_with_ranges
     )
-    table = lancedb.connect("memory:///").create_table("overwrite_layouts", data=data)
+    db = lancedb.connect(tmp_path / "db" if source_with_ranges else "memory:///")
+    table = db.create_table("overwrite_layouts", data=data)
     payload = b"0123456789abcdef"
     path = tmp_path / "payload.bin"
     path.write_bytes(payload)
@@ -1449,10 +1450,21 @@ async def test_add_overwrite_adopts_explicit_blob_layout(
     assert table.blob_columns() == ["image"]
     assert table.count_rows() == 2
     by_id = _row_ids_by_id(table)
-    assert table.fetch_blobs("image", [by_id[2], by_id[3]]).to_pylist() == [
-        payload[4:10] if source_with_ranges else b"updated",
-        None,
-    ]
+    if source_with_ranges:
+        with pytest.raises(ValueError, match="allow_external_blob_outside_bases"):
+            table.fetch_blobs("image", [by_id[2], by_id[3]])
+        readable = db.open_table(
+            "overwrite_layouts", allow_external_blob_outside_bases=True
+        )
+        assert readable.fetch_blobs("image", [by_id[2], by_id[3]]).to_pylist() == [
+            payload[4:10],
+            None,
+        ]
+    else:
+        assert table.fetch_blobs("image", [by_id[2], by_id[3]]).to_pylist() == [
+            b"updated",
+            None,
+        ]
 
 
 @pytest.mark.parametrize("write", ["merge_insert", "create_table"])
@@ -4022,6 +4034,161 @@ def test_create_table_initial_bases_exist_ok_reuses_authority(tmp_path, use_name
             initial_bases=bases,
             exist_ok=True,
         )
+
+
+def test_initial_bases_auto_id_and_nested_keep_independent_options(tmp_path):
+    parent = tmp_path / "parent"
+    child = parent / "child"
+    child.mkdir(parents=True)
+    clip_p = parent / "p.mp4"
+    clip_c = child / "c.mp4"
+    clip_p.write_bytes(b"parent-bytes")
+    clip_c.write_bytes(b"child-bytes")
+    schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("video")])
+    db = lancedb.connect(tmp_path / "db")
+
+    # Auto-assigned base ID gets ID 1; base_1.* must still be honored by Lance.
+    auto_rows = pa.RecordBatch.from_arrays(
+        [pa.array([1], pa.int64()), lancedb.blob_uri_array([clip_p.as_uri()])],
+        schema=schema,
+    )
+    with pytest.raises(ValueError, match="scheduler_error_mode"):
+        db.create_table(
+            "auto_id",
+            data=auto_rows,
+            schema=schema,
+            initial_bases=[lancedb.BasePath(path=parent.as_uri(), name="p")],
+            storage_options={"base_1.scheduler_error_mode": "invalid"},
+        )
+
+    # Nested [parent(id=1), child(id=2)] in one create must keep base_2.*
+    # independent of parent's generated binding.
+    nested_rows = pa.RecordBatch.from_arrays(
+        [
+            pa.array([1, 2], pa.int64()),
+            lancedb.blob_uri_array([clip_p.as_uri(), clip_c.as_uri()]),
+        ],
+        schema=schema,
+    )
+    with pytest.raises(ValueError, match="scheduler_error_mode"):
+        db.create_table(
+            "nested",
+            data=nested_rows,
+            schema=schema,
+            initial_bases=[
+                lancedb.BasePath(path=parent.as_uri(), name="p", id=1),
+                lancedb.BasePath(path=child.as_uri(), name="c", id=2),
+            ],
+            storage_options={
+                "base_1.region": "parent-region",
+                "base_2.scheduler_error_mode": "invalid",
+            },
+        )
+
+
+@pytest.mark.asyncio
+async def test_branch_to_lance_and_pickle_ignore_later_main_external_base(tmp_path):
+    import pickle
+
+    pytest.importorskip("lance")
+    later_base = tmp_path / "later_external"
+    later_base.mkdir()
+
+    db = lancedb.connect(tmp_path / "db")
+    main_tbl = db.create_table("items", data=[{"id": 1}])
+    branch_tbl = main_tbl.branches.create("exp")
+    branch_tbl.add([{"id": 2}])
+
+    # Adding an external base to `main` after `exp` forked must not break
+    # `to_lance()` or `pickle` reopen of `exp`.
+    main_tbl.add_bases(later_base.as_uri())
+
+    assert branch_tbl.to_lance().to_table()["id"].to_pylist() == [1, 2]
+    restored = pickle.loads(pickle.dumps(branch_tbl))
+    assert restored.current_branch() == "exp"
+    assert restored.to_arrow()["id"].to_pylist() == [1, 2]
+
+    async_db = await lancedb.connect_async(tmp_path / "db")
+    async_branch = await async_db.open_table("items", branch="exp")
+    assert (await async_branch.to_lance()).to_table()["id"].to_pylist() == [1, 2]
+
+
+def test_namespace_reopen_state_omits_vended_base_credentials(tmp_path):
+    from lance_namespace import (
+        DeclareTableResponse,
+        DescribeTableResponse,
+        LanceNamespace,
+    )
+    from lancedb.namespace import LanceNamespaceDBConnection
+
+    class BaseVendingNamespace(LanceNamespace):
+        def __init__(self, location):
+            self.location = location
+
+        def namespace_id(self):
+            return self.location
+
+        def declare_table(self, request):
+            return DeclareTableResponse(
+                location=self.location,
+                storage_options={
+                    "base_1.vended_secret": "ephemeral-v1",
+                    "base_1.shared_key": "namespace-wins",
+                },
+            )
+
+        def describe_table(self, request):
+            return DescribeTableResponse(
+                location=self.location,
+                storage_options={
+                    "base_1.vended_secret": "ephemeral-v2",
+                    "base_1.shared_key": "namespace-fresh",
+                },
+            )
+
+    base_dir, clip, payload = _initial_base_payloads(tmp_path)
+    schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("video")])
+    rows = pa.RecordBatch.from_arrays(
+        [
+            pa.array([1], pa.int64()),
+            lancedb.blob_uri_array([clip.as_uri()], positions=[0], sizes=[6]),
+        ],
+        schema=schema,
+    )
+    ns = BaseVendingNamespace((tmp_path / "table.lance").as_uri())
+    db = LanceNamespaceDBConnection(ns)
+
+    table = db.create_table(
+        "videos",
+        data=rows,
+        schema=schema,
+        initial_bases=[lancedb.BasePath(base_dir.as_uri(), name="base", id=1)],
+        storage_options={"base_1.caller_only": "keep-caller"},
+    )
+    durable = table._reopen_state()["base_store_params"]
+    assert durable == {base_dir.as_uri(): {"caller_only": "keep-caller"}}
+    assert "vended_secret" not in durable[base_dir.as_uri()]
+
+    # Reopening via ExistOk with the same request must still succeed and read bytes.
+    retried = db.create_table(
+        "videos",
+        data=rows,
+        schema=schema,
+        initial_bases=[lancedb.BasePath(base_dir.as_uri(), name="base", id=1)],
+        storage_options={"base_1.caller_only": "keep-caller"},
+        exist_ok=True,
+    )
+    hits = retried.search().with_row_id(True).to_arrow()
+    assert retried.fetch_blobs("video", hits).to_pylist() == [payload[:6]]
+    # Live effective options reflect fresh describe_table metadata, while
+    # durable reopen state still omits namespace-vended credentials.
+    effective = retried._effective_base_store_params()
+    assert effective[base_dir.as_uri()]["vended_secret"] == "ephemeral-v2"
+    assert effective[base_dir.as_uri()]["shared_key"] == "namespace-fresh"
+    assert effective[base_dir.as_uri()]["caller_only"] == "keep-caller"
+    assert retried._reopen_state()["base_store_params"] == {
+        base_dir.as_uri(): {"caller_only": "keep-caller"}
+    }
 
 
 @pytest.mark.asyncio

@@ -363,6 +363,7 @@ impl Database for LanceNamespaceDatabase {
                 let describe_request = DescribeTableRequest {
                     id: Some(table_id.clone()),
                     check_declared: Some(true),
+                    vend_credentials: Some(true),
                     ..Default::default()
                 };
                 let describe_result = self.namespace.describe_table(describe_request).await;
@@ -372,6 +373,11 @@ impl Database for LanceNamespaceDatabase {
                     .as_ref()
                     .is_ok_and(|r| r.is_only_declared != Some(true));
                 if is_realized {
+                    let describe_storage_options = describe_result
+                        .ok()
+                        .and_then(|r| r.storage_options)
+                        .or_else(|| Some(self.storage_options.clone()))
+                        .filter(|o| !o.is_empty());
                     let CreateTableMode::ExistOk(callback) =
                         std::mem::replace(&mut request.mode, CreateTableMode::Create)
                     else {
@@ -387,11 +393,31 @@ impl Database for LanceNamespaceDatabase {
                         managed_versioning: None,
                     };
                     let req = (callback)(req);
-                    let exist_ok_grants = crate::database::base_store_params_for_create_request(
-                        request.write_options.lance_write_params.as_ref(),
-                        (!self.storage_options.is_empty()).then_some(&self.storage_options),
-                        None,
-                    );
+                    let exist_ok_grants = if let Some(write_params) =
+                        request.write_options.lance_write_params.as_ref()
+                    {
+                        // Match first-create option sources and precedence:
+                        // caller options overlaid by fresh namespace options
+                        // (or connection options when namespace returns none).
+                        let mut effective_options = write_params
+                            .store_params
+                            .as_ref()
+                            .and_then(ObjectStoreParams::storage_options)
+                            .cloned()
+                            .unwrap_or_default();
+                        if let Some(ns_opts) = describe_storage_options {
+                            effective_options.extend(ns_opts);
+                        }
+                        let caller_grants =
+                            write_params.base_store_params.clone().unwrap_or_default();
+                        crate::database::base_store_params_for_initial_bases(
+                            &caller_grants,
+                            write_params.initial_bases.as_deref(),
+                            &effective_options,
+                        )
+                    } else {
+                        HashMap::new()
+                    };
                     let table = if exist_ok_grants.is_empty() {
                         self.open_table(req).await?
                     } else {
@@ -565,18 +591,6 @@ impl Database for LanceNamespaceDatabase {
             params.commit_handler = Some(commit_handler);
         }
 
-        let initial_base_grants = crate::database::base_store_params_for_create_request(
-            Some(&params),
-            (!self.storage_options.is_empty()).then_some(&self.storage_options),
-            None,
-        );
-        if !initial_base_grants.is_empty() {
-            let map = params.base_store_params.get_or_insert_with(HashMap::new);
-            for (prefix, store_params) in initial_base_grants {
-                map.entry(prefix).or_insert(store_params);
-            }
-        }
-
         let write_params = Some(params);
 
         let native_table = NativeTable::create_from_namespace(
@@ -607,7 +621,18 @@ impl Database for LanceNamespaceDatabase {
         request: OpenTableRequest,
         base_store_params: HashMap<String, ObjectStoreParams>,
     ) -> Result<Arc<dyn BaseTable>> {
-        let native_table = NativeTable::open_from_namespace_with_base_store_params(
+        self.open_table_at_snapshot(request, base_store_params, None, None)
+            .await
+    }
+
+    async fn open_table_at_snapshot(
+        &self,
+        request: OpenTableRequest,
+        base_store_params: HashMap<String, ObjectStoreParams>,
+        branch: Option<String>,
+        version: Option<u64>,
+    ) -> Result<Arc<dyn BaseTable>> {
+        let native_table = NativeTable::open_from_namespace_at_snapshot_with_base_store_params(
             self.namespace.clone(),
             &request.name,
             request.namespace_path.clone(),
@@ -616,6 +641,8 @@ impl Database for LanceNamespaceDatabase {
             self.read_consistency_interval,
             self.pushdown_operations.clone(),
             self.session.clone(),
+            branch.as_deref(),
+            version,
             base_store_params,
         )
         .await?

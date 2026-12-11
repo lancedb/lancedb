@@ -581,7 +581,7 @@ impl Connection {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (name, namespace_path=None, storage_options=None, index_cache_size=None, location=None, namespace_client=None, managed_versioning=None, base_store_params=None, allow_external_blob_outside_bases=false))]
+    #[pyo3(signature = (name, namespace_path=None, storage_options=None, index_cache_size=None, location=None, namespace_client=None, managed_versioning=None, base_store_params=None, allow_external_blob_outside_bases=false, branch=None, version=None))]
     pub fn open_table(
         self_: PyRef<'_, Self>,
         name: String,
@@ -593,6 +593,8 @@ impl Connection {
         managed_versioning: Option<bool>,
         base_store_params: Option<HashMap<String, HashMap<String, String>>>,
         allow_external_blob_outside_bases: bool,
+        branch: Option<String>,
+        version: Option<u64>,
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.get_inner()?.clone();
         let py = self_.py();
@@ -632,6 +634,12 @@ impl Connection {
         }
         if allow_external_blob_outside_bases {
             builder = builder.allow_external_blob_outside_bases(true);
+        }
+        if let Some(branch) = branch {
+            builder = builder.branch(branch);
+        }
+        if let Some(version) = version {
+            builder = builder.version(version);
         }
 
         future_into_py(self_.py(), async move {

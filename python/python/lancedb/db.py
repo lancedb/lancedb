@@ -2393,6 +2393,8 @@ class LanceDBConnection(DBConnection):
                 location=location,
                 base_store_params=base_store_params,
                 allow_external_blob_outside_bases=allow_external_blob_outside_bases,
+                branch=branch,
+                version=version,
             )
         except (RuntimeError, ValueError) as e:
             if namespace_path and (
@@ -2406,10 +2408,6 @@ class LanceDBConnection(DBConnection):
                 ) from e
             raise
 
-        if branch is not None:
-            tbl = tbl.branches.checkout(branch, version)
-        elif version is not None:
-            tbl.checkout(version)
         return tbl
 
     @override
@@ -3838,6 +3836,9 @@ class AsyncConnection(object):
         """
         if namespace_path is None:
             namespace_path = []
+        # "main" is the default branch, so treat it as no branch: remote rejects
+        # every branch checkout (even "main"), and the version still applies.
+        target_branch = branch if (branch is not None and branch != "main") else None
         table = await self._inner.open_table(
             name,
             namespace_path=namespace_path,
@@ -3848,19 +3849,14 @@ class AsyncConnection(object):
             managed_versioning=managed_versioning,
             base_store_params=base_store_params,
             allow_external_blob_outside_bases=allow_external_blob_outside_bases,
+            branch=target_branch,
+            version=version,
         )
-        tbl = AsyncTable(
+        return AsyncTable(
             table,
             base_store_params=base_store_params,
             allow_external_blob_outside_bases=allow_external_blob_outside_bases,
         )
-        # "main" is the default branch, so treat it as no branch: remote rejects
-        # every branch checkout (even "main"), and the version still applies.
-        if branch is not None and branch != "main":
-            tbl = await tbl.branches.checkout(branch, version)
-        elif version is not None:
-            await tbl.checkout(version)
-        return tbl
 
     async def _materialized_view_source(
         self,

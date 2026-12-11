@@ -708,6 +708,7 @@ class LanceNamespaceDBConnection(DBConnection):
     ) -> Table:
         if namespace_path is None:
             namespace_path = []
+        target_branch = branch if (branch is not None and branch != "main") else None
         try:
             async_table = LOOP.run(
                 self._inner.open_table(
@@ -717,6 +718,8 @@ class LanceNamespaceDBConnection(DBConnection):
                     index_cache_size=index_cache_size,
                     base_store_params=base_store_params,
                     allow_external_blob_outside_bases=allow_external_blob_outside_bases,
+                    branch=target_branch,
+                    version=version,
                 )
             )
         except (RuntimeError, ValueError) as e:
@@ -737,10 +740,8 @@ class LanceNamespaceDBConnection(DBConnection):
             allow_external_blob_outside_bases=allow_external_blob_outside_bases,
             _async=async_table,
         )
-        if branch is not None:
-            tbl = tbl.branches.checkout(branch, version)
-        elif version is not None:
-            tbl.checkout(version)
+        if version is not None:
+            tbl._checkout_version = version
         return tbl
 
     @override
@@ -1413,6 +1414,7 @@ class AsyncLanceNamespaceDBConnection:
         """Open an existing table from the namespace."""
         if namespace_path is None:
             namespace_path = []
+        target_branch = branch if (branch is not None and branch != "main") else None
         try:
             table = await self._inner.open_table(
                 name,
@@ -1421,18 +1423,14 @@ class AsyncLanceNamespaceDBConnection:
                 index_cache_size=index_cache_size,
                 base_store_params=base_store_params,
                 allow_external_blob_outside_bases=allow_external_blob_outside_bases,
+                branch=target_branch,
+                version=version,
             )
         except (RuntimeError, ValueError) as e:
             if "Table not found" in str(e) or "was not found" in str(e):
                 table_id = namespace_path + [name]
                 raise TableNotFoundError(f"Table not found: {'$'.join(table_id)}")
             raise
-        # "main" is the default branch, so treat it as no branch (mirrors the
-        # sync remote path); the version still applies.
-        if branch is not None and branch != "main":
-            table = await table.branches.checkout(branch, version)
-        elif version is not None:
-            await table.checkout(version)
         return table._set_namespace_context(
             namespace_path=namespace_path,
             namespace_client=self._namespace_client,

@@ -2240,6 +2240,21 @@ impl Table {
         })
     }
 
+    /// Restore the original tracking branch after reopening a pinned snapshot.
+    #[pyo3(signature = (branch=None))]
+    pub fn _set_tracking_branch(
+        self_: PyRef<'_, Self>,
+        branch: Option<String>,
+    ) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let dataset = inner.dataset().ok_or_else(|| {
+                PyValueError::new_err("branch identity is only available for Embedded tables")
+            })?;
+            dataset.set_tracking_branch(branch).infer_error()
+        })
+    }
+
     /// Restore the original branch identity after reopening the visible snapshot.
     pub fn _set_tracking_branch_identifier(
         self_: PyRef<'_, Self>,

@@ -509,26 +509,23 @@ impl OpenTableBuilder {
 
     /// Open the table
     pub async fn execute(self) -> Result<Table> {
-        let table = if self.base_store_params.is_empty() {
+        // "main" is the default branch, so treat it as no branch.
+        let branch = self.branch.filter(|b| b.as_str() != MAIN_BRANCH);
+        let table = if branch.is_some() || self.version.is_some() {
+            self.parent
+                .open_table_at_snapshot(self.request, self.base_store_params, branch, self.version)
+                .await?
+        } else if self.base_store_params.is_empty() {
             self.parent.open_table(self.request).await?
         } else {
             self.parent
                 .open_table_with_base_store_params(self.request, self.base_store_params)
                 .await?
         };
-        let table = Table::new_with_embedding_registry(table, self.parent, self.embedding_registry)
-            .with_source_collect_threshold_bytes(self.source_collect_threshold_bytes);
-        // "main" is the default branch, so treat it as no branch.
-        let branch = self.branch.filter(|b| b.as_str() != MAIN_BRANCH);
-        match branch {
-            Some(branch) => table.checkout_branch(&branch, self.version).await,
-            None => {
-                if let Some(version) = self.version {
-                    table.checkout(version).await?;
-                }
-                Ok(table)
-            }
-        }
+        Ok(
+            Table::new_with_embedding_registry(table, self.parent, self.embedding_registry)
+                .with_source_collect_threshold_bytes(self.source_collect_threshold_bytes),
+        )
     }
 }
 

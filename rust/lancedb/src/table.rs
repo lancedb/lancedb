@@ -4055,6 +4055,7 @@ impl NativeTable {
             None,
             HashSet::new(),
             None,
+            None,
             Some(version),
             base_store_params,
         )
@@ -4153,6 +4154,39 @@ impl NativeTable {
             pushdown_operations,
             managed_versioning,
             None,
+            None,
+            base_store_params,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn open_at_snapshot_with_base_store_params(
+        uri: &str,
+        name: &str,
+        namespace: Vec<String>,
+        write_store_wrapper: Option<Arc<dyn WrappingObjectStore>>,
+        params: Option<ReadParams>,
+        read_consistency_interval: Option<std::time::Duration>,
+        namespace_client: Option<Arc<dyn LanceNamespace>>,
+        pushdown_operations: HashSet<NamespaceClientPushdownOperation>,
+        managed_versioning: Option<bool>,
+        branch: Option<&str>,
+        version: Option<u64>,
+        base_store_params: HashMap<String, ObjectStoreParams>,
+    ) -> Result<Self> {
+        Self::open_native(
+            uri,
+            name,
+            namespace,
+            write_store_wrapper,
+            params,
+            read_consistency_interval,
+            namespace_client,
+            pushdown_operations,
+            managed_versioning,
+            branch,
+            version,
             base_store_params,
         )
         .await
@@ -4169,6 +4203,7 @@ impl NativeTable {
         namespace_client: Option<Arc<dyn LanceNamespace>>,
         pushdown_operations: HashSet<NamespaceClientPushdownOperation>,
         managed_versioning: Option<bool>,
+        branch: Option<&str>,
         version: Option<u64>,
         base_store_params: HashMap<String, ObjectStoreParams>,
     ) -> Result<Self> {
@@ -4244,7 +4279,10 @@ impl NativeTable {
             };
             builder = builder.with_base_store_params(base_path, store_params);
         }
-        if let Some(version) = version {
+        if let Some(branch) = branch {
+            Self::validate_branch_name(branch, "branch name")?;
+            builder = builder.with_branch(branch, version);
+        } else if let Some(version) = version {
             builder = builder.with_version(version);
         }
 
@@ -4499,6 +4537,38 @@ impl NativeTable {
         session: Option<Arc<lance::session::Session>>,
         base_store_params: HashMap<String, ObjectStoreParams>,
     ) -> Result<Self> {
+        Self::open_from_namespace_at_snapshot_with_base_store_params(
+            namespace_client,
+            name,
+            namespace,
+            write_store_wrapper,
+            params,
+            read_consistency_interval,
+            pushdown_operations,
+            session,
+            None,
+            None,
+            base_store_params,
+        )
+        .await
+    }
+
+    /// Opens a table from a Lance namespace directly at an optional `(branch, version)`
+    /// snapshot with explicit external base grants.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn open_from_namespace_at_snapshot_with_base_store_params(
+        namespace_client: Arc<dyn LanceNamespace>,
+        name: &str,
+        namespace: Vec<String>,
+        write_store_wrapper: Option<Arc<dyn WrappingObjectStore>>,
+        params: Option<ReadParams>,
+        read_consistency_interval: Option<std::time::Duration>,
+        pushdown_operations: HashSet<NamespaceClientPushdownOperation>,
+        session: Option<Arc<lance::session::Session>>,
+        branch: Option<&str>,
+        version: Option<u64>,
+        base_store_params: HashMap<String, ObjectStoreParams>,
+    ) -> Result<Self> {
         let mut params = params.unwrap_or_default();
 
         // Set the session in read params
@@ -4574,6 +4644,7 @@ impl NativeTable {
         }
 
         let namespace_storage_options = response.storage_options;
+        let namespace_base_scoped_options = namespace_storage_options.clone();
 
         // Preserve an explicit caller provider/accessor; otherwise layer static
         // caller options onto the live namespace provider so refresh keeps
@@ -4629,6 +4700,15 @@ impl NativeTable {
         if let Some(store_options) = store_options {
             builder = builder.with_store_params(store_options);
         }
+        let authorized_base_store_params =
+            if namespace_base_scoped_options.as_ref().is_some_and(|opts| {
+                opts.keys()
+                    .any(|k| lance_io::object_store::parse_base_scoped_key(k).is_some())
+            }) {
+                Some(base_store_params.clone())
+            } else {
+                None
+            };
         for (base_path, store_params) in base_store_params {
             let store_params = match write_store_wrapper.clone() {
                 Some(wrapper) => Some(store_params)
@@ -4638,8 +4718,14 @@ impl NativeTable {
             };
             builder = builder.with_base_store_params(base_path, store_params);
         }
+        if let Some(branch) = branch {
+            Self::validate_branch_name(branch, "branch name")?;
+            builder = builder.with_branch(branch, version);
+        } else if let Some(version) = version {
+            builder = builder.with_version(version);
+        }
 
-        let dataset = builder
+        let mut dataset = builder
             .with_read_params(params)
             .load()
             .await
@@ -4651,7 +4737,70 @@ impl NativeTable {
                 e => e.into(),
             })?;
 
-        if managed_store_active && let Some(resolved_branch) = dataset.manifest().branch.as_deref()
+        if let (Some(ns_opts), Some(caller_grants)) =
+            (namespace_base_scoped_options, authorized_base_store_params)
+        {
+            let mut refreshed_bases = HashMap::new();
+            for base in dataset.manifest().base_paths.values() {
+                let ns_scoped: HashMap<String, String> = ns_opts
+                    .iter()
+                    .filter_map(|(key, value)| {
+                        let (id, name) = lance_io::object_store::parse_base_scoped_key(key)?;
+                        (id == base.id).then(|| (name.to_owned(), value.clone()))
+                    })
+                    .collect();
+                if ns_scoped.is_empty() {
+                    continue;
+                }
+                // Only layer fresh namespace base_<id>.* options onto bases
+                // already authorized by the caller's base_store_params.
+                let matched_grant = caller_grants
+                    .iter()
+                    .filter_map(|(prefix, grant_params)| {
+                        let components = lance_io::object_store::storage_prefix_match(
+                            prefix,
+                            &base.path,
+                            grant_params.storage_options(),
+                        )
+                        .ok()??;
+                        Some(((components, prefix == &base.path), grant_params))
+                    })
+                    .max_by_key(|(specificity, _)| *specificity);
+                if let Some((_, grant_params)) = matched_grant {
+                    let mut merged = grant_params.storage_options().cloned().unwrap_or_default();
+                    merged.extend(ns_scoped);
+                    let mut updated = grant_params.clone();
+                    let provider = grant_params
+                        .get_accessor()
+                        .and_then(|accessor| accessor.provider().cloned());
+                    updated.storage_options_accessor = Some(Arc::new(match provider {
+                        Some(provider) => {
+                            StorageOptionsAccessor::with_initial_and_provider(merged, provider)
+                        }
+                        None => StorageOptionsAccessor::with_static_options(merged),
+                    }));
+                    let updated = match write_store_wrapper.clone() {
+                        Some(wrapper) => Some(updated)
+                            .patch_with_store_wrapper(wrapper)?
+                            .expect("patching Some(ObjectStoreParams) returns Some"),
+                        None => updated,
+                    };
+                    refreshed_bases.insert(base.path.clone(), updated);
+                }
+            }
+            if !refreshed_bases.is_empty() {
+                dataset = dataset
+                    .reconfigure(lance::dataset::DatasetRuntimeConfig {
+                        base_store_params: refreshed_bases,
+                        ..Default::default()
+                    })
+                    .await?;
+            }
+        }
+
+        if branch.is_none()
+            && managed_store_active
+            && let Some(resolved_branch) = dataset.manifest().branch.as_deref()
         {
             return Err(lance::Error::internal(format!(
                 "open of branch 'main' resolved a manifest belonging to branch '{resolved_branch}'"
@@ -4660,7 +4809,11 @@ impl NativeTable {
         }
 
         let uri = dataset.uri().to_string();
-        let dataset = DatasetConsistencyWrapper::new_latest(dataset, read_consistency_interval);
+        let dataset = if version.is_some() {
+            DatasetConsistencyWrapper::new_time_travel(dataset, read_consistency_interval)
+        } else {
+            DatasetConsistencyWrapper::new_latest(dataset, read_consistency_interval)
+        };
         let id = Self::build_id(&namespace, name);
 
         let stored_namespace_client = (!pushdown_operations.is_empty()).then_some(namespace_client);
