@@ -1975,6 +1975,11 @@ export async function fromDataToBuffer(
     // before applying embeddings, since applyEmbeddingsFromMetadata expects all columns
     // to be present in the table
     if (schema && schema.metadata?.has("embedding_functions")) {
+      const names = new Set(schema.fields.map((field) => field.name));
+      const unknown = table.schema.fields.find(({ name }) => !names.has(name));
+      if (unknown !== undefined) {
+        throw new Error(`Found field not in schema: ${unknown.name}`);
+      }
       const alignedTable = alignTableToSchema(table, schema);
       return fromTableToBuffer(alignedTable, embeddings, schema);
     } else {
@@ -2201,14 +2206,15 @@ function validateSchemaEmbeddings(
 
 /**
  * Ensures that all nested fields defined in the schema exist in the data,
- * filling missing fields with null values.
+ * filling missing fields with null values.  Fields that the schema does not
+ * define are kept, so that schema inference rejects them.
  */
 export function ensureNestedFieldsExist(
   data: Array<Record<string, unknown>>,
   schema: Schema,
 ): Array<Record<string, unknown>> {
   return data.map((row) => {
-    const completeRow: Record<string, unknown> = {};
+    const completeRow: Record<string, unknown> = { ...row };
 
     for (const field of schema.fields) {
       if (field.name in row) {
@@ -2257,7 +2263,7 @@ function ensureStructFieldsExist(
   data: Record<string, unknown>,
   structType: Struct,
 ): Record<string, unknown> {
-  const completeStruct: Record<string, unknown> = {};
+  const completeStruct: Record<string, unknown> = { ...data };
 
   for (const childField of structType.children) {
     if (childField.name in data) {
