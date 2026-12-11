@@ -130,12 +130,13 @@ pub(crate) async fn execute_add_columns(
     commit_add_columns(table, transforms, read_columns).await
 }
 
-/// Declare validated computed columns. The only admission path for
-/// declaration metadata.
+/// Declare validated computed columns, as one output group when `group` is
+/// set. The only admission path for declaration metadata.
 pub(crate) async fn execute_declare(
     table: &NativeTable,
     columns: &[(String, String)],
     options: computed_columns::ComputedColumnOptions,
+    group: Option<&str>,
 ) -> Result<AddColumnsResult> {
     use lance::dataset::mem_wal::DatasetMemWalExt;
 
@@ -172,8 +173,11 @@ pub(crate) async fn execute_declare(
     let NewColumnTransform::AllNulls(schema) = transform else {
         unreachable!("declarations are all-null")
     };
-    let transform = NewColumnTransform::AllNulls(Arc::new(options.apply_to_schema(&schema)?));
-    commit_add_columns(table, transform, None).await
+    let mut schema = options.apply_to_schema(&schema)?;
+    if let Some(group) = group {
+        schema = computed_columns::with_output_group(&schema, group)?;
+    }
+    commit_add_columns(table, NewColumnTransform::AllNulls(Arc::new(schema)), None).await
 }
 
 /// The top-level columns `transforms` adds.

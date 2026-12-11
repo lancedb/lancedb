@@ -137,6 +137,8 @@ pub struct f32x8([f32; 8]);
 impl std::fmt::Debug for f32x8 {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let mut arr = [0.0_f32; 8];
+        // SAFETY: `arr` has 8 elements, exactly matching this store; the active backend satisfies
+        // its own target-feature requirements.
         unsafe {
             self.store_unaligned(arr.as_mut_ptr());
         }
@@ -176,6 +178,8 @@ impl f32x8 {
         #[cfg(target_arch = "x86_64")]
         {
             if is_x86_feature_detected!("avx2") {
+                // SAFETY: All indices were checked above, and AVX2 was detected before calling the
+                // gather kernel.
                 unsafe { gather_avx2(slice, indices) }
             } else {
                 gather_scalar_x86(slice, indices)
@@ -183,6 +187,8 @@ impl f32x8 {
         }
 
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: All indices were checked above; the scalar reads are in bounds, and `values` has
+        // eight initialized elements for the final load.
         unsafe {
             // aarch64 does not have relevant SIMD instructions.
             let ptr = slice.as_ptr();
@@ -260,12 +266,14 @@ impl From<&[f32]> for f32x8 {
             "f32x8 requires at least 8 values, got {}",
             value.len()
         );
+        // SAFETY: The assertion above proves that `value` contains at least 8 elements.
         unsafe { Self::load_unaligned(value.as_ptr()) }
     }
 }
 
 impl<'a> From<&'a [f32; 8]> for f32x8 {
     fn from(value: &'a [f32; 8]) -> Self {
+        // SAFETY: `value` is an array of exactly 8 initialized elements.
         unsafe { Self::load_unaligned(value.as_ptr()) }
     }
 }
@@ -274,11 +282,15 @@ impl SIMD<f32, 8> for f32x8 {
     fn splat(val: f32) -> Self {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx") {
+            // SAFETY: The runtime check above proves AVX support, and all operands are initialized
+            // SIMD registers.
             unsafe { Self(_mm256_set1_ps(val)) }
         } else {
             Self::from(&[val; 8])
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline, and all operands are initialized SIMD
+        // register values.
         unsafe {
             Self(float32x4x2_t(vdupq_n_f32(val), vdupq_n_f32(val)))
         }
@@ -295,6 +307,8 @@ impl SIMD<f32, 8> for f32x8 {
     fn zeros() -> Self {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx") {
+            // SAFETY: The runtime check above proves AVX support, and all operands are initialized
+            // SIMD registers.
             unsafe { Self(_mm256_setzero_ps()) }
         } else {
             Self::splat(0.0)
@@ -316,6 +330,8 @@ impl SIMD<f32, 8> for f32x8 {
     #[inline]
     unsafe fn load(ptr: *const f32) -> Self {
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: The caller guarantees vector alignment and 8 readable elements at `ptr`; this
+        // plain-data read requires no additional CPU features.
         unsafe {
             Self(ptr.cast::<__m256>().read())
         }
@@ -329,6 +345,8 @@ impl SIMD<f32, 8> for f32x8 {
         }
         #[cfg(simd_fallback)]
         {
+            // SAFETY: The caller guarantees an aligned pointer readable for 8 elements, which also
+            // satisfies the unaligned fallback load.
             unsafe { Self::load_unaligned(ptr) }
         }
     }
@@ -336,6 +354,8 @@ impl SIMD<f32, 8> for f32x8 {
     #[inline]
     unsafe fn load_unaligned(ptr: *const f32) -> Self {
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: The caller guarantees 8 readable elements at `ptr`; this plain-data read permits
+        // unaligned addresses.
         unsafe {
             // Treat the register as plain data so this load remains valid on
             // pre-AVX hosts. LLVM still lowers this to an AVX move when AVX is
@@ -352,16 +372,22 @@ impl SIMD<f32, 8> for f32x8 {
         }
         #[cfg(simd_fallback)]
         {
+            // SAFETY: The caller guarantees that `ptr` is readable for 8 elements; `read_unaligned`
+            // requires no alignment.
             unsafe { Self(std::ptr::read_unaligned(ptr as *const [f32; 8])) }
         }
     }
 
     unsafe fn store(&self, ptr: *mut f32) {
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: The caller guarantees vector alignment and 8 writable elements at `ptr`; this
+        // plain-data write requires no additional CPU features.
         unsafe {
             ptr.cast::<__m256>().write(self.0);
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: The caller guarantees that `ptr` is aligned and writable for 8 elements; NEON is
+        // part of the aarch64 baseline.
         unsafe {
             vst1q_f32_x2(ptr, self.0);
         }
@@ -371,16 +397,22 @@ impl SIMD<f32, 8> for f32x8 {
         }
         #[cfg(simd_fallback)]
         {
+            // SAFETY: The caller guarantees an aligned pointer writable for 8 elements, which also
+            // satisfies the unaligned fallback store.
             unsafe { self.store_unaligned(ptr) }
         }
     }
 
     unsafe fn store_unaligned(&self, ptr: *mut f32) {
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: The caller guarantees 8 writable elements at `ptr`; this plain-data write permits
+        // unaligned addresses.
         unsafe {
             ptr.cast::<__m256>().write_unaligned(self.0);
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: The caller guarantees that `ptr` is writable for 8 elements; NEON stores permit
+        // unaligned addresses.
         unsafe {
             vst1q_f32_x2(ptr, self.0);
         }
@@ -390,6 +422,8 @@ impl SIMD<f32, 8> for f32x8 {
         }
         #[cfg(simd_fallback)]
         {
+            // SAFETY: The caller guarantees that `ptr` is writable for 8 elements;
+            // `write_unaligned` requires no alignment.
             unsafe { std::ptr::write_unaligned(ptr as *mut [f32; 8], self.0) }
         }
     }
@@ -398,11 +432,15 @@ impl SIMD<f32, 8> for f32x8 {
     fn reduce_sum(&self) -> f32 {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx") {
+            // SAFETY: The runtime check above proves AVX support, and all operands are initialized
+            // SIMD registers.
             unsafe { reduce_sum_x8_avx(*self) }
         } else {
             self.as_array().iter().sum()
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline, and all operands are initialized SIMD
+        // register values.
         unsafe {
             let sum = vaddq_f32(self.0.0, self.0.1);
             vaddvq_f32(sum)
@@ -421,12 +459,16 @@ impl SIMD<f32, 8> for f32x8 {
         #[cfg(target_arch = "x86_64")]
         {
             if is_x86_feature_detected!("avx") {
+                // SAFETY: The runtime check above proves AVX support, and all operands are
+                // initialized SIMD registers.
                 unsafe { reduce_min_x8_avx(*self) }
             } else {
                 reduce_min_x8_x86(self.as_array())
             }
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline, and all operands are initialized SIMD
+        // register values.
         unsafe {
             let m = vminq_f32(self.0.0, self.0.1);
             vminvq_f32(m)
@@ -450,6 +492,8 @@ impl SIMD<f32, 8> for f32x8 {
     fn min(&self, rhs: &Self) -> Self {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx") {
+            // SAFETY: The runtime check above proves AVX support, and all operands are initialized
+            // SIMD registers.
             unsafe { Self(_mm256_min_ps(self.0, rhs.0)) }
         } else {
             let lhs = self.as_array();
@@ -458,6 +502,8 @@ impl SIMD<f32, 8> for f32x8 {
             Self::from(&values)
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline, and all operands are initialized SIMD
+        // register values.
         unsafe {
             Self(float32x4x2_t(
                 vminq_f32(self.0.0, rhs.0.0),
@@ -476,6 +522,7 @@ impl SIMD<f32, 8> for f32x8 {
 
     fn find(&self, val: f32) -> Option<i32> {
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: The loop bound is 8, matching the fixed-size array returned by `as_array`.
         unsafe {
             for i in 0..8 {
                 if self.as_array().get_unchecked(i) == &val {
@@ -484,6 +531,8 @@ impl SIMD<f32, 8> for f32x8 {
             }
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: The loop bound is 8, matching the fixed-size array, and every NEON store remains
+        // within that array.
         unsafe {
             let tgt = vdupq_n_f32(val);
             let mut arr = [0; 8];
@@ -519,6 +568,8 @@ impl FloatSimd<f32, 8> for f32x8 {
     fn multiply_add(&mut self, a: Self, b: Self) {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx") && is_x86_feature_detected!("fma") {
+            // SAFETY: The runtime checks above prove AVX and FMA support, which are the helper's
+            // only preconditions.
             unsafe { multiply_add_x8_avx_fma(self, a, b) }
         } else {
             let acc = self.as_array();
@@ -528,6 +579,8 @@ impl FloatSimd<f32, 8> for f32x8 {
             *self = Self::from(&values)
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline, and all operands are initialized SIMD
+        // register values.
         unsafe {
             self.0.0 = vfmaq_f32(self.0.0, a.0.0, b.0.0);
             self.0.1 = vfmaq_f32(self.0.1, a.0.1, b.0.1);
@@ -552,6 +605,8 @@ impl Add for f32x8 {
     fn add(self, rhs: Self) -> Self::Output {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx") {
+            // SAFETY: The runtime check above proves AVX support, and all operands are initialized
+            // SIMD registers.
             unsafe { Self(_mm256_add_ps(self.0, rhs.0)) }
         } else {
             let lhs = self.as_array();
@@ -560,6 +615,8 @@ impl Add for f32x8 {
             Self::from(&values)
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline, and all operands are initialized SIMD
+        // register values.
         unsafe {
             Self(float32x4x2_t(
                 vaddq_f32(self.0.0, rhs.0.0),
@@ -582,6 +639,8 @@ impl AddAssign for f32x8 {
     fn add_assign(&mut self, rhs: Self) {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx") {
+            // SAFETY: The runtime check above proves AVX support, and all operands are initialized
+            // SIMD registers.
             unsafe { self.0 = _mm256_add_ps(self.0, rhs.0) }
         } else {
             let lhs = self.as_array();
@@ -590,6 +649,8 @@ impl AddAssign for f32x8 {
             *self = Self::from(&values)
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline, and all operands are initialized SIMD
+        // register values.
         unsafe {
             self.0.0 = vaddq_f32(self.0.0, rhs.0.0);
             self.0.1 = vaddq_f32(self.0.1, rhs.0.1);
@@ -614,6 +675,8 @@ impl Sub for f32x8 {
     fn sub(self, rhs: Self) -> Self::Output {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx") {
+            // SAFETY: The runtime check above proves AVX support, and all operands are initialized
+            // SIMD registers.
             unsafe { Self(_mm256_sub_ps(self.0, rhs.0)) }
         } else {
             let lhs = self.as_array();
@@ -622,6 +685,8 @@ impl Sub for f32x8 {
             Self::from(&values)
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline, and all operands are initialized SIMD
+        // register values.
         unsafe {
             Self(float32x4x2_t(
                 vsubq_f32(self.0.0, rhs.0.0),
@@ -644,6 +709,8 @@ impl SubAssign for f32x8 {
     fn sub_assign(&mut self, rhs: Self) {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx") {
+            // SAFETY: The runtime check above proves AVX support, and all operands are initialized
+            // SIMD registers.
             unsafe { self.0 = _mm256_sub_ps(self.0, rhs.0) }
         } else {
             let lhs = self.as_array();
@@ -652,6 +719,8 @@ impl SubAssign for f32x8 {
             *self = Self::from(&values)
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline, and all operands are initialized SIMD
+        // register values.
         unsafe {
             self.0.0 = vsubq_f32(self.0.0, rhs.0.0);
             self.0.1 = vsubq_f32(self.0.1, rhs.0.1);
@@ -676,6 +745,8 @@ impl Mul for f32x8 {
     fn mul(self, rhs: Self) -> Self::Output {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx") {
+            // SAFETY: The runtime check above proves AVX support, and all operands are initialized
+            // SIMD registers.
             unsafe { Self(_mm256_mul_ps(self.0, rhs.0)) }
         } else {
             let lhs = self.as_array();
@@ -684,6 +755,8 @@ impl Mul for f32x8 {
             Self::from(&values)
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline, and all operands are initialized SIMD
+        // register values.
         unsafe {
             Self(float32x4x2_t(
                 vmulq_f32(self.0.0, rhs.0.0),
@@ -733,6 +806,8 @@ pub struct f32x16([f32; 16]);
 impl std::fmt::Debug for f32x16 {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let mut arr = [0.0_f32; 16];
+        // SAFETY: `arr` has 16 elements, exactly matching this store; the active backend satisfies
+        // its own target-feature requirements.
         unsafe {
             self.store_unaligned(arr.as_mut_ptr());
         }
@@ -752,12 +827,14 @@ impl From<&[f32]> for f32x16 {
             "f32x16 requires at least 16 values, got {}",
             value.len()
         );
+        // SAFETY: The assertion above proves that `value` contains at least 16 elements.
         unsafe { Self::load_unaligned(value.as_ptr()) }
     }
 }
 
 impl<'a> From<&'a [f32; 16]> for f32x16 {
     fn from(value: &'a [f32; 16]) -> Self {
+        // SAFETY: `value` is an array of exactly 16 initialized elements.
         unsafe { Self::load_unaligned(value.as_ptr()) }
     }
 }
@@ -767,11 +844,15 @@ impl SIMD<f32, 16> for f32x16 {
     fn splat(val: f32) -> Self {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx") {
+            // SAFETY: The runtime check above proves AVX support, and all operands are initialized
+            // SIMD registers.
             unsafe { Self(_mm256_set1_ps(val), _mm256_set1_ps(val)) }
         } else {
             Self::from(&[val; 16])
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline, and all operands are initialized SIMD
+        // register values.
         unsafe {
             Self(float32x4x4_t(
                 vdupq_n_f32(val),
@@ -797,6 +878,8 @@ impl SIMD<f32, 16> for f32x16 {
     fn zeros() -> Self {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx") {
+            // SAFETY: The runtime check above proves AVX support, and all operands are initialized
+            // SIMD registers.
             unsafe { Self(_mm256_setzero_ps(), _mm256_setzero_ps()) }
         } else {
             Self::splat(0.0)
@@ -818,6 +901,8 @@ impl SIMD<f32, 16> for f32x16 {
     #[inline]
     unsafe fn load(ptr: *const f32) -> Self {
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: The caller guarantees vector alignment and 16 readable elements at `ptr`; this
+        // plain-data read requires no additional CPU features.
         unsafe {
             Self(
                 ptr.cast::<__m256>().read(),
@@ -837,6 +922,8 @@ impl SIMD<f32, 16> for f32x16 {
         }
         #[cfg(simd_fallback)]
         {
+            // SAFETY: The caller guarantees an aligned pointer readable for 16 elements, which also
+            // satisfies the unaligned fallback load.
             unsafe { Self::load_unaligned(ptr) }
         }
     }
@@ -844,6 +931,8 @@ impl SIMD<f32, 16> for f32x16 {
     #[inline]
     unsafe fn load_unaligned(ptr: *const f32) -> Self {
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: The caller guarantees 16 readable elements at `ptr`; this plain-data read permits
+        // unaligned addresses.
         unsafe {
             // Treat the registers as plain data so this load remains valid on
             // pre-AVX hosts. LLVM still lowers these to AVX moves when AVX is
@@ -864,6 +953,8 @@ impl SIMD<f32, 16> for f32x16 {
         }
         #[cfg(simd_fallback)]
         {
+            // SAFETY: The caller guarantees that `ptr` is readable for 16 elements;
+            // `read_unaligned` requires no alignment.
             unsafe { Self(std::ptr::read_unaligned(ptr as *const [f32; 16])) }
         }
     }
@@ -871,11 +962,15 @@ impl SIMD<f32, 16> for f32x16 {
     #[inline]
     unsafe fn store(&self, ptr: *mut f32) {
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: The caller guarantees vector alignment and 16 writable elements at `ptr`; this
+        // plain-data write requires no additional CPU features.
         unsafe {
             ptr.cast::<__m256>().write(self.0);
             ptr.add(8).cast::<__m256>().write(self.1);
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: The caller guarantees that `ptr` is aligned and writable for 16 elements; NEON is
+        // part of the aarch64 baseline.
         unsafe {
             vst1q_f32_x4(ptr, self.0);
         }
@@ -886,6 +981,8 @@ impl SIMD<f32, 16> for f32x16 {
         }
         #[cfg(simd_fallback)]
         {
+            // SAFETY: The caller guarantees an aligned pointer writable for 16 elements, which also
+            // satisfies the unaligned fallback store.
             unsafe { self.store_unaligned(ptr) }
         }
     }
@@ -893,11 +990,15 @@ impl SIMD<f32, 16> for f32x16 {
     #[inline]
     unsafe fn store_unaligned(&self, ptr: *mut f32) {
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: The caller guarantees 16 writable elements at `ptr`; this plain-data write
+        // permits unaligned addresses.
         unsafe {
             ptr.cast::<__m256>().write_unaligned(self.0);
             ptr.add(8).cast::<__m256>().write_unaligned(self.1);
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: The caller guarantees that `ptr` is writable for 16 elements; NEON stores permit
+        // unaligned addresses.
         unsafe {
             vst1q_f32_x4(ptr, self.0);
         }
@@ -908,6 +1009,8 @@ impl SIMD<f32, 16> for f32x16 {
         }
         #[cfg(simd_fallback)]
         {
+            // SAFETY: The caller guarantees that `ptr` is writable for 16 elements;
+            // `write_unaligned` requires no alignment.
             unsafe { std::ptr::write_unaligned(ptr as *mut [f32; 16], self.0) }
         }
     }
@@ -916,11 +1019,15 @@ impl SIMD<f32, 16> for f32x16 {
     fn reduce_sum(&self) -> f32 {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx") {
+            // SAFETY: The runtime check above proves AVX support, and all operands are initialized
+            // SIMD registers.
             unsafe { reduce_sum_x16_avx(*self) }
         } else {
             self.as_array().iter().sum()
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline, and all operands are initialized SIMD
+        // register values.
         unsafe {
             let mut sum1 = vaddq_f32(self.0.0, self.0.1);
             let sum2 = vaddq_f32(self.0.2, self.0.3);
@@ -941,12 +1048,16 @@ impl SIMD<f32, 16> for f32x16 {
     fn reduce_min(&self) -> f32 {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx") {
+            // SAFETY: The runtime check above proves AVX support, and all operands are initialized
+            // SIMD registers.
             unsafe { reduce_min_x16_avx(*self) }
         } else {
             reduce_min_x16_x86(self.as_array())
         }
 
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline, and all operands are initialized SIMD
+        // register values.
         unsafe {
             let m1 = vminq_f32(self.0.0, self.0.1);
             let m2 = vminq_f32(self.0.2, self.0.3);
@@ -974,6 +1085,8 @@ impl SIMD<f32, 16> for f32x16 {
     fn min(&self, rhs: &Self) -> Self {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx") {
+            // SAFETY: The runtime check above proves AVX support, and all operands are initialized
+            // SIMD registers.
             unsafe { Self(_mm256_min_ps(self.0, rhs.0), _mm256_min_ps(self.1, rhs.1)) }
         } else {
             let lhs = self.as_array();
@@ -982,6 +1095,8 @@ impl SIMD<f32, 16> for f32x16 {
             Self::from(&values)
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline, and all operands are initialized SIMD
+        // register values.
         unsafe {
             Self(float32x4x4_t(
                 vminq_f32(self.0.0, rhs.0.0),
@@ -1003,6 +1118,7 @@ impl SIMD<f32, 16> for f32x16 {
     #[inline]
     fn find(&self, val: f32) -> Option<i32> {
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: The loop bound is 16, matching the fixed-size array returned by `as_array`.
         unsafe {
             // _mm256_cmpeq_ps_mask requires AVX-512 (avx512f); use a scalar scan here
             // since we only require AVX2.
@@ -1015,6 +1131,8 @@ impl SIMD<f32, 16> for f32x16 {
             None
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: The loop bound is 16, matching the fixed-size array, and every NEON store remains
+        // within that array.
         unsafe {
             let tgt = vdupq_n_f32(val);
             let mut arr = [0; 16];
@@ -1056,6 +1174,8 @@ impl FloatSimd<f32, 16> for f32x16 {
     fn multiply_add(&mut self, a: Self, b: Self) {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx") && is_x86_feature_detected!("fma") {
+            // SAFETY: The runtime checks above prove AVX and FMA support, which are the helper's
+            // only preconditions.
             unsafe { multiply_add_x16_avx_fma(self, a, b) }
         } else {
             let acc = self.as_array();
@@ -1065,6 +1185,8 @@ impl FloatSimd<f32, 16> for f32x16 {
             *self = Self::from(&values)
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline, and all operands are initialized SIMD
+        // register values.
         unsafe {
             self.0.0 = vfmaq_f32(self.0.0, a.0.0, b.0.0);
             self.0.1 = vfmaq_f32(self.0.1, a.0.1, b.0.1);
@@ -1092,6 +1214,8 @@ impl Add for f32x16 {
     fn add(self, rhs: Self) -> Self::Output {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx") {
+            // SAFETY: The runtime check above proves AVX support, and all operands are initialized
+            // SIMD registers.
             unsafe { Self(_mm256_add_ps(self.0, rhs.0), _mm256_add_ps(self.1, rhs.1)) }
         } else {
             let lhs = self.as_array();
@@ -1100,6 +1224,8 @@ impl Add for f32x16 {
             Self::from(&values)
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline, and all operands are initialized SIMD
+        // register values.
         unsafe {
             Self(float32x4x4_t(
                 vaddq_f32(self.0.0, rhs.0.0),
@@ -1124,6 +1250,8 @@ impl AddAssign for f32x16 {
     fn add_assign(&mut self, rhs: Self) {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx") {
+            // SAFETY: The runtime check above proves AVX support, and all operands are initialized
+            // SIMD registers.
             unsafe {
                 self.0 = _mm256_add_ps(self.0, rhs.0);
                 self.1 = _mm256_add_ps(self.1, rhs.1);
@@ -1135,6 +1263,8 @@ impl AddAssign for f32x16 {
             *self = Self::from(&values)
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline, and all operands are initialized SIMD
+        // register values.
         unsafe {
             self.0.0 = vaddq_f32(self.0.0, rhs.0.0);
             self.0.1 = vaddq_f32(self.0.1, rhs.0.1);
@@ -1162,6 +1292,8 @@ impl Mul for f32x16 {
     fn mul(self, rhs: Self) -> Self::Output {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx") {
+            // SAFETY: The runtime check above proves AVX support, and all operands are initialized
+            // SIMD registers.
             unsafe { Self(_mm256_mul_ps(self.0, rhs.0), _mm256_mul_ps(self.1, rhs.1)) }
         } else {
             let lhs = self.as_array();
@@ -1170,6 +1302,8 @@ impl Mul for f32x16 {
             Self::from(&values)
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline, and all operands are initialized SIMD
+        // register values.
         unsafe {
             Self(float32x4x4_t(
                 vmulq_f32(self.0.0, rhs.0.0),
@@ -1196,6 +1330,8 @@ impl Sub for f32x16 {
     fn sub(self, rhs: Self) -> Self::Output {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx") {
+            // SAFETY: The runtime check above proves AVX support, and all operands are initialized
+            // SIMD registers.
             unsafe { Self(_mm256_sub_ps(self.0, rhs.0), _mm256_sub_ps(self.1, rhs.1)) }
         } else {
             let lhs = self.as_array();
@@ -1204,6 +1340,8 @@ impl Sub for f32x16 {
             Self::from(&values)
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline, and all operands are initialized SIMD
+        // register values.
         unsafe {
             Self(float32x4x4_t(
                 vsubq_f32(self.0.0, rhs.0.0),
@@ -1228,6 +1366,8 @@ impl SubAssign for f32x16 {
     fn sub_assign(&mut self, rhs: Self) {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx") {
+            // SAFETY: The runtime check above proves AVX support, and all operands are initialized
+            // SIMD registers.
             unsafe {
                 self.0 = _mm256_sub_ps(self.0, rhs.0);
                 self.1 = _mm256_sub_ps(self.1, rhs.1);
@@ -1239,6 +1379,8 @@ impl SubAssign for f32x16 {
             *self = Self::from(&values)
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline, and all operands are initialized SIMD
+        // register values.
         unsafe {
             self.0.0 = vsubq_f32(self.0.0, rhs.0.0);
             self.0.1 = vsubq_f32(self.0.1, rhs.0.1);
@@ -1295,6 +1437,8 @@ mod tests {
 
         let input8 = Aligned(values8);
         let mut output8 = Aligned([0.0; 8]);
+        // SAFETY: `Aligned` provides 32-byte alignment, and the input and output arrays contain
+        // exactly 8 elements for this load and store.
         unsafe {
             let vector = f32x8::load(input8.0.as_ptr());
             vector.store(output8.0.as_mut_ptr());
@@ -1303,6 +1447,8 @@ mod tests {
 
         let input16 = Aligned(values16);
         let mut output16 = Aligned([0.0; 16]);
+        // SAFETY: `Aligned` provides 32-byte alignment, and the input and output arrays contain
+        // exactly 16 elements for this load and store.
         unsafe {
             let vector = f32x16::load(input16.0.as_ptr());
             vector.store(output16.0.as_mut_ptr());
@@ -1316,7 +1462,9 @@ mod tests {
         let a = (0..8).map(|f| f as f32).collect::<Vec<_>>();
         let b = (10..18).map(|f| f as f32).collect::<Vec<_>>();
 
+        // SAFETY: Each input vector contains 8 elements, exactly matching this unaligned load.
         let mut simd_a = unsafe { f32x8::load_unaligned(a.as_ptr()) };
+        // SAFETY: Each input vector contains 8 elements, exactly matching this unaligned load.
         let simd_b = unsafe { f32x8::load_unaligned(b.as_ptr()) };
 
         let simd_add = simd_a + simd_b;
@@ -1414,7 +1562,9 @@ mod tests {
         let a = (0..16).map(|f| f as f32).collect::<Vec<_>>();
         let b = (10..26).map(|f| f as f32).collect::<Vec<_>>();
 
+        // SAFETY: Each input vector contains 16 elements, exactly matching this unaligned load.
         let mut simd_a = unsafe { f32x16::load_unaligned(a.as_ptr()) };
+        // SAFETY: Each input vector contains 16 elements, exactly matching this unaligned load.
         let simd_b = unsafe { f32x16::load_unaligned(b.as_ptr()) };
 
         let simd_add = simd_a + simd_b;

@@ -34,10 +34,14 @@ impl u8x16 {
     #[inline]
     pub fn bit_and(self, mask: u8) -> Self {
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is part of the x86_64 baseline, and all operands are initialized SIMD
+        // registers.
         unsafe {
             Self(_mm_and_si128(self.0, _mm_set1_epi8(mask as i8)))
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline, and all operands are initialized SIMD
+        // register values.
         unsafe {
             Self(vandq_u8(self.0, vdupq_n_u8(mask)))
         }
@@ -54,12 +58,16 @@ impl u8x16 {
     #[inline]
     pub fn right_shift<const N: i32>(self) -> Self {
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is part of the x86_64 baseline, and all operands are initialized SIMD
+        // registers.
         unsafe {
             let shifted = _mm_srli_epi16(self.0, N);
             let mask = _mm_set1_epi8((1_i8 << (8 - N)) - 1);
             Self(_mm_and_si128(shifted, mask))
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline, and all operands are initialized SIMD
+        // register values.
         unsafe {
             Self(vshrq_n_u8::<N>(self.0))
         }
@@ -77,6 +85,8 @@ impl u8x16 {
 impl std::fmt::Debug for u8x16 {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let mut arr = [0u8; 16];
+        // SAFETY: `arr` has 16 elements, exactly matching this store; the active backend satisfies
+        // its own target-feature requirements.
         unsafe {
             self.store_unaligned(arr.as_mut_ptr());
         }
@@ -96,12 +106,14 @@ impl From<&[u8]> for u8x16 {
             "u8x16 requires at least 16 values, got {}",
             value.len()
         );
+        // SAFETY: The assertion above proves that `value` contains at least 16 elements.
         unsafe { Self::load_unaligned(value.as_ptr()) }
     }
 }
 
 impl<'a> From<&'a [u8; 16]> for u8x16 {
     fn from(value: &'a [u8; 16]) -> Self {
+        // SAFETY: `value` is an array of exactly 16 initialized elements.
         unsafe { Self::load_unaligned(value.as_ptr()) }
     }
 }
@@ -110,10 +122,14 @@ impl SIMD<u8, 16> for u8x16 {
     #[inline]
     fn splat(val: u8) -> Self {
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is part of the x86_64 baseline, and all operands are initialized SIMD
+        // registers.
         unsafe {
             Self(_mm_set1_epi8(val as i8))
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline, and all operands are initialized SIMD
+        // register values.
         unsafe {
             Self(vdupq_n_u8(val))
         }
@@ -130,6 +146,8 @@ impl SIMD<u8, 16> for u8x16 {
     #[inline]
     fn zeros() -> Self {
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is part of the x86_64 baseline, and all operands are initialized SIMD
+        // registers.
         unsafe {
             Self(_mm_setzero_si128())
         }
@@ -146,6 +164,8 @@ impl SIMD<u8, 16> for u8x16 {
     #[inline]
     unsafe fn load(ptr: *const u8) -> Self {
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: The caller guarantees 16 readable elements at `ptr`; this unaligned load requires
+        // only SSE2, which x86_64 guarantees.
         unsafe {
             Self(_mm_loadu_si128(ptr as *const __m128i))
         }
@@ -162,6 +182,8 @@ impl SIMD<u8, 16> for u8x16 {
     #[inline]
     unsafe fn load_unaligned(ptr: *const u8) -> Self {
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: The caller guarantees 16 readable elements at `ptr`; this unaligned load requires
+        // only SSE2, which x86_64 guarantees.
         unsafe {
             Self(_mm_loadu_si128(ptr as *const __m128i))
         }
@@ -182,10 +204,14 @@ impl SIMD<u8, 16> for u8x16 {
     #[inline]
     unsafe fn store(&self, ptr: *mut u8) {
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: The caller guarantees 16 writable elements at `ptr`; this unaligned store
+        // requires only SSE2, which x86_64 guarantees.
         unsafe {
             _mm_storeu_si128(ptr as *mut __m128i, self.0)
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: The caller guarantees that `ptr` is aligned and writable for 16 elements; NEON is
+        // part of the aarch64 baseline.
         unsafe {
             vst1q_u8(ptr, self.0)
         }
@@ -198,10 +224,14 @@ impl SIMD<u8, 16> for u8x16 {
     #[inline]
     unsafe fn store_unaligned(&self, ptr: *mut u8) {
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: The caller guarantees 16 writable elements at `ptr`; this unaligned store
+        // requires only SSE2, which x86_64 guarantees.
         unsafe {
             _mm_storeu_si128(ptr as *mut __m128i, self.0)
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: The caller guarantees that `ptr` is writable for 16 elements; NEON stores permit
+        // unaligned addresses.
         unsafe {
             vst1q_u8(ptr, self.0)
         }
@@ -220,6 +250,8 @@ impl SIMD<u8, 16> for u8x16 {
     #[inline]
     fn reduce_min(&self) -> u8 {
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is part of the x86_64 baseline, and all operands are initialized SIMD
+        // registers.
         unsafe {
             let low = _mm_and_si128(self.0, _mm_set1_epi8(0xFF_u8 as i8));
             let high = _mm_srli_si128(self.0, 8);
@@ -230,6 +262,8 @@ impl SIMD<u8, 16> for u8x16 {
             _mm_cvtsi128_si32(min_low) as u8
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline, and all operands are initialized SIMD
+        // register values.
         unsafe {
             vminvq_u8(self.0)
         }
@@ -246,10 +280,14 @@ impl SIMD<u8, 16> for u8x16 {
     #[inline]
     fn min(&self, rhs: &Self) -> Self {
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is part of the x86_64 baseline, and all operands are initialized SIMD
+        // registers.
         unsafe {
             Self(_mm_min_epu8(self.0, rhs.0))
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline, and all operands are initialized SIMD
+        // register values.
         unsafe {
             Self(vminq_u8(self.0, rhs.0))
         }
@@ -285,6 +323,8 @@ impl Shuffle for u8x16 {
         #[cfg(target_arch = "x86_64")]
         {
             if is_x86_feature_detected!("ssse3") {
+                // SAFETY: SSSE3 was detected before this call, and both operands are initialized
+                // SIMD registers.
                 unsafe { Self(_mm_shuffle_epi8(self.0, indices.0)) }
             } else {
                 let values = self.as_array();
@@ -293,6 +333,8 @@ impl Shuffle for u8x16 {
             }
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline, and all operands are initialized SIMD
+        // register values.
         unsafe {
             Self(vqtbl1q_u8(self.0, indices.0))
         }
@@ -314,10 +356,14 @@ impl Add for u8x16 {
     #[inline]
     fn add(self, rhs: Self) -> Self::Output {
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is part of the x86_64 baseline, and all operands are initialized SIMD
+        // registers.
         unsafe {
             Self(_mm_adds_epu8(self.0, rhs.0))
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline, and all operands are initialized SIMD
+        // register values.
         unsafe {
             Self(vqaddq_u8(self.0, rhs.0))
         }
@@ -337,10 +383,14 @@ impl AddAssign for u8x16 {
     #[inline]
     fn add_assign(&mut self, rhs: Self) {
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is part of the x86_64 baseline, and all operands are initialized SIMD
+        // registers.
         unsafe {
             self.0 = _mm_adds_epu8(self.0, rhs.0)
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline, and all operands are initialized SIMD
+        // register values.
         unsafe {
             self.0 = vqaddq_u8(self.0, rhs.0)
         }
@@ -362,6 +412,8 @@ impl Mul for u8x16 {
     #[inline]
     fn mul(self, rhs: Self) -> Self::Output {
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is part of the x86_64 baseline, and all operands are initialized SIMD
+        // registers.
         unsafe {
             let a_lo = _mm_unpacklo_epi8(self.0, _mm_setzero_si128());
             let a_hi = _mm_unpackhi_epi8(self.0, _mm_setzero_si128());
@@ -377,6 +429,8 @@ impl Mul for u8x16 {
             Self(_mm_packus_epi16(res_lo, res_hi))
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline, and all operands are initialized SIMD
+        // register values.
         unsafe {
             Self(vmulq_u8(self.0, rhs.0))
         }
@@ -397,10 +451,14 @@ impl Sub for u8x16 {
     #[inline]
     fn sub(self, rhs: Self) -> Self::Output {
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is part of the x86_64 baseline, and all operands are initialized SIMD
+        // registers.
         unsafe {
             Self(_mm_sub_epi8(self.0, rhs.0))
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline, and all operands are initialized SIMD
+        // register values.
         unsafe {
             Self(vsubq_u8(self.0, rhs.0))
         }
@@ -419,10 +477,14 @@ impl SubAssign for u8x16 {
     #[inline]
     fn sub_assign(&mut self, rhs: Self) {
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is part of the x86_64 baseline, and all operands are initialized SIMD
+        // registers.
         unsafe {
             self.0 = _mm_sub_epi8(self.0, rhs.0)
         }
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline, and all operands are initialized SIMD
+        // register values.
         unsafe {
             self.0 = vsubq_u8(self.0, rhs.0)
         }
@@ -450,7 +512,9 @@ mod tests {
         let a = (0..16).map(|f| f as u8).collect::<Vec<_>>();
         let b = (16..32).map(|f| f as u8).collect::<Vec<_>>();
 
+        // SAFETY: Each input vector contains 16 elements, exactly matching this unaligned load.
         let simd_a = unsafe { u8x16::load_unaligned(a.as_ptr()) };
+        // SAFETY: Each input vector contains 16 elements, exactly matching this unaligned load.
         let simd_b = unsafe { u8x16::load_unaligned(b.as_ptr()) };
 
         let simd_add = simd_a + simd_b;

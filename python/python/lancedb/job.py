@@ -36,7 +36,6 @@ from .compaction import CompactionResult
 from .cleanup import CleanupResult
 from .prewarm import PrewarmDataResult
 from .profiling import FunctionProfile, FunctionProfileKind, FunctionProfileStatus
-from .remote.errors import HttpError, RetryError
 
 T = TypeVar("T")
 
@@ -461,6 +460,8 @@ class AsyncJob(Generic[T]):
         last_error = None
 
         async def wait_with_retries():
+            from .remote.errors import HttpError, RetryError
+
             nonlocal last_error
             delay = 0.25
             while True:

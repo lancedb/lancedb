@@ -196,7 +196,11 @@ impl<R: RecordBatchReader> MaybeEmbedded<R> {
             }
 
             if !embeddings.is_empty() {
-                return Ok(Self::Yes(WithEmbeddings { inner, embeddings }));
+                let wrapped = WithEmbeddings::new(inner, embeddings);
+                // Validate source columns and destination types upfront so the
+                // infallible `RecordBatchReader::schema()` cannot panic later.
+                wrapped.table_definition()?;
+                return Ok(Self::Yes(wrapped));
             }
         };
 
@@ -334,7 +338,15 @@ impl<R: RecordBatchReader> WithEmbeddings<R> {
         self.embeddings
             .iter()
             .map(|(ed, func)| {
-                let src_field = schema.field_with_name(&ed.source_column).unwrap();
+                let src_field =
+                    schema
+                        .field_with_name(&ed.source_column)
+                        .map_err(|_| Error::InvalidInput {
+                            message: format!(
+                                "Source column '{}' not found in schema",
+                                ed.source_column
+                            ),
+                        })?;
 
                 let field_name = ed
                     .dest_column
@@ -523,5 +535,161 @@ mod tests {
             "expected InvalidInput error when source column is missing"
         );
         assert_eq!(embedding_function.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[derive(Debug)]
+    struct FailingDestTypeEmbedding;
+
+    impl EmbeddingFunction for FailingDestTypeEmbedding {
+        fn name(&self) -> &str {
+            "failing_dest_type"
+        }
+
+        fn source_type(&self) -> Result<Cow<'_, DataType>> {
+            Ok(Cow::Owned(DataType::Utf8))
+        }
+
+        fn dest_type(&self) -> Result<Cow<'_, DataType>> {
+            Err(Error::InvalidInput {
+                message: "invalid destination type".to_string(),
+            })
+        }
+
+        fn compute_source_embeddings(&self, _source: Arc<dyn Array>) -> Result<Arc<dyn Array>> {
+            unreachable!("dest_type fails before compute_source_embeddings")
+        }
+
+        fn compute_query_embeddings(&self, _input: Arc<dyn Array>) -> Result<Arc<dyn Array>> {
+            unreachable!("query embeddings are not exercised by this test")
+        }
+    }
+
+    #[test]
+    fn with_embeddings_table_definition_rejects_missing_source_column() {
+        let embedding_function = Arc::new(FailingEmbedding {
+            calls: AtomicUsize::new(0),
+        });
+        let schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+            "text",
+            DataType::Utf8,
+            false,
+        )]));
+        let reader = arrow_array::RecordBatchIterator::new(vec![], schema);
+        let with_embeddings = WithEmbeddings::new(
+            reader,
+            vec![(
+                EmbeddingDefinition::new("missing_column", "failing", Some("text_embedding")),
+                embedding_function as Arc<dyn EmbeddingFunction>,
+            )],
+        );
+
+        let err = with_embeddings
+            .table_definition()
+            .expect_err("missing source column should return InvalidInput");
+        assert!(
+            matches!(err, Error::InvalidInput { ref message } if message.contains("missing_column")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn maybe_embedded_try_new_rejects_missing_source_column() {
+        let registry = Arc::new(MemoryRegistry::new());
+        registry
+            .register(
+                "failing",
+                Arc::new(FailingEmbedding {
+                    calls: AtomicUsize::new(0),
+                }),
+            )
+            .unwrap();
+
+        let table_schema = Arc::new(arrow_schema::Schema::new(vec![
+            Field::new("missing_column", DataType::Utf8, false),
+            Field::new(
+                "text_embedding",
+                DataType::new_fixed_size_list(DataType::Float32, 3, false),
+                false,
+            ),
+        ]));
+        let table_def = TableDefinition::new(
+            table_schema,
+            vec![
+                ColumnDefinition {
+                    kind: ColumnKind::Physical,
+                },
+                ColumnDefinition {
+                    kind: ColumnKind::Embedding(EmbeddingDefinition::new(
+                        "missing_column",
+                        "failing",
+                        Some("text_embedding"),
+                    )),
+                },
+            ],
+        );
+
+        let input_schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+            "text",
+            DataType::Utf8,
+            false,
+        )]));
+        let reader = arrow_array::RecordBatchIterator::new(vec![], input_schema);
+
+        let err = match MaybeEmbedded::try_new(reader, table_def, Some(registry)) {
+            Ok(_) => panic!("missing source column should fail in MaybeEmbedded::try_new"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, Error::InvalidInput { ref message } if message.contains("missing_column")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn maybe_embedded_try_new_rejects_failing_dest_type() {
+        let registry = Arc::new(MemoryRegistry::new());
+        registry
+            .register("failing_dest_type", Arc::new(FailingDestTypeEmbedding))
+            .unwrap();
+
+        let table_schema = Arc::new(arrow_schema::Schema::new(vec![
+            Field::new("text", DataType::Utf8, false),
+            Field::new(
+                "text_embedding",
+                DataType::new_fixed_size_list(DataType::Float32, 3, false),
+                false,
+            ),
+        ]));
+        let table_def = TableDefinition::new(
+            table_schema,
+            vec![
+                ColumnDefinition {
+                    kind: ColumnKind::Physical,
+                },
+                ColumnDefinition {
+                    kind: ColumnKind::Embedding(EmbeddingDefinition::new(
+                        "text",
+                        "failing_dest_type",
+                        Some("text_embedding"),
+                    )),
+                },
+            ],
+        );
+
+        let input_schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+            "text",
+            DataType::Utf8,
+            false,
+        )]));
+        let reader = arrow_array::RecordBatchIterator::new(vec![], input_schema);
+
+        let err = match MaybeEmbedded::try_new(reader, table_def, Some(registry)) {
+            Ok(_) => panic!("failing dest_type should fail in MaybeEmbedded::try_new"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, Error::InvalidInput { ref message } if message.contains("invalid destination type")),
+            "{err}"
+        );
     }
 }

@@ -716,6 +716,8 @@ mod x86 {
             let mut row = 0;
 
             if dimension == 128 {
+                // SAFETY: `Dot::dot_batch_into` enforces `x.len() == dimension`;
+                // with `dimension == 128`, all eight 16-float loads fit in `x`.
                 let (q0, q1, q2, q3, q4, q5, q6, q7) = unsafe {
                     let xp = x.as_ptr();
                     (
@@ -731,6 +733,8 @@ mod x86 {
                 };
                 let bp = batch.as_ptr();
                 while row + 4 <= num_rows {
+                    // SAFETY: The caller guarantees `batch.len() == num_rows * dimension`; `row + 4
+                    // <= num_rows` bounds all four row loads and the four-lane output store.
                     unsafe {
                         let p0 = bp.add(row * 128);
                         let p1 = p0.add(128);
@@ -775,6 +779,8 @@ mod x86 {
                     let y2 = &batch[(row + 2) * dimension..(row + 3) * dimension];
                     let y3 = &batch[(row + 3) * dimension..(row + 4) * dimension];
                     for i in (0..unrolled_len).step_by(16) {
+                        // SAFETY: The caller guarantees `x.len() == dimension`; each batch row
+                        // also has `dimension` elements, and the unrolled loop bound keeps every load in bounds.
                         unsafe {
                             let q = _mm512_loadu_ps(x.as_ptr().add(i));
                             acc0 = _mm512_fmadd_ps(q, _mm512_loadu_ps(y0.as_ptr().add(i)), acc0);
@@ -784,6 +790,8 @@ mod x86 {
                         }
                     }
                     if !has_tail {
+                        // SAFETY: `row + 4 <= num_rows`, so the four-lane unaligned store fits in
+                        // `output`; AVX-512 is enabled for this kernel.
                         unsafe {
                             _mm_storeu_ps(
                                 output.as_mut_ptr().add(row),
@@ -792,6 +800,8 @@ mod x86 {
                         }
                     } else {
                         let mut sums = [0.0f32; 4];
+                        // SAFETY: `sums` has four elements, exactly matching the four-lane
+                        // unaligned store.
                         unsafe {
                             _mm_storeu_ps(
                                 sums.as_mut_ptr(),
@@ -823,6 +833,8 @@ mod x86 {
                 {
                     let mut acc = _mm512_setzero_ps();
                     for i in (0..unrolled_len).step_by(16) {
+                        // SAFETY: The caller guarantees `x.len() == dimension`; each batch row
+                        // also has `dimension` elements, and the unrolled loop bound keeps every load in bounds.
                         unsafe {
                             acc = _mm512_fmadd_ps(
                                 _mm512_loadu_ps(x.as_ptr().add(i)),
@@ -831,6 +843,8 @@ mod x86 {
                             );
                         }
                     }
+                    // SAFETY: The enclosing `target_kernel!` enables the target features required
+                    // by this horizontal reduction.
                     let sum = unsafe { _mm_cvtss_f32(hsum4_512_ps(acc, zero, zero, zero)) };
                     if unrolled_len < dimension {
                         let mut tail = 0.0f32;
@@ -869,6 +883,8 @@ mod x86 {
                 let y2 = &batch[(row + 2) * dimension..(row + 3) * dimension];
                 let y3 = &batch[(row + 3) * dimension..(row + 4) * dimension];
                 for i in (0..unrolled_len).step_by(8) {
+                    // SAFETY: The caller guarantees `x.len() == dimension`; each batch row also
+                    // has `dimension` elements, and the unrolled loop bound keeps every load in bounds.
                     unsafe {
                         let q = _mm256_loadu_ps(x.as_ptr().add(i));
                         acc0 = _mm256_fmadd_ps(q, _mm256_loadu_ps(y0.as_ptr().add(i)), acc0);
@@ -877,6 +893,8 @@ mod x86 {
                         acc3 = _mm256_fmadd_ps(q, _mm256_loadu_ps(y3.as_ptr().add(i)), acc3);
                     }
                 }
+                // SAFETY: AVX is enabled for this kernel, which is the only requirement of
+                // `hsum256_ps`.
                 let (s0, s1, s2, s3) = unsafe {
                     (
                         hsum256_ps(acc0),
@@ -905,6 +923,8 @@ mod x86 {
             {
                 let mut acc = _mm256_setzero_ps();
                 for i in (0..unrolled_len).step_by(8) {
+                    // SAFETY: The caller guarantees `x.len() == dimension`; each batch row also
+                    // has `dimension` elements, and the unrolled loop bound keeps every load in bounds.
                     unsafe {
                         acc = _mm256_fmadd_ps(
                             _mm256_loadu_ps(x.as_ptr().add(i)),
@@ -917,6 +937,8 @@ mod x86 {
                 for i in unrolled_len..dimension {
                     tail += x[i] * y[i];
                 }
+                // SAFETY: The enclosing `target_kernel!` enables the target features required by
+                // this horizontal reduction.
                 *distance = unsafe { hsum256_ps(acc) } + tail;
             }
         }
@@ -941,9 +963,15 @@ mod x86 {
             if dimension == 8
                 && let Ok(key) = <&[f32; 8]>::try_from(x)
             {
+                // SAFETY: `key` is an eight-element array, so this unaligned load reads exactly
+                // eight floats.
                 let key = unsafe { _mm256_loadu_ps(key.as_ptr()) };
                 for (distance, y) in output.iter_mut().zip(batch.as_chunks::<8>().0) {
+                    // SAFETY: `y` is a fixed-size array with exactly as many elements as this
+                    // unaligned load reads.
                     let product = _mm256_mul_ps(key, unsafe { _mm256_loadu_ps(y.as_ptr()) });
+                    // SAFETY: The enclosing `target_kernel!` enables the target features required
+                    // by this horizontal reduction.
                     *distance = unsafe { hsum256_ps(product) };
                 }
             } else if dimension <= 16 {
@@ -970,9 +998,15 @@ mod x86 {
             if dimension == 8
                 && let Ok(key) = <&[f32; 8]>::try_from(x)
             {
+                // SAFETY: `key` is an eight-element array, so this unaligned load reads exactly
+                // eight floats.
                 let key = unsafe { _mm256_loadu_ps(key.as_ptr()) };
                 for (distance, y) in output.iter_mut().zip(batch.as_chunks::<8>().0) {
+                    // SAFETY: `y` is a fixed-size array with exactly as many elements as this
+                    // unaligned load reads.
                     let product = _mm256_mul_ps(key, unsafe { _mm256_loadu_ps(y.as_ptr()) });
+                    // SAFETY: The enclosing `target_kernel!` enables the target features required
+                    // by this horizontal reduction.
                     *distance = unsafe { hsum256_ps(product) };
                 }
             } else {
@@ -1163,6 +1197,8 @@ mod x86 {
 
             let mut acc = _mm512_setzero_ps();
             for i in (0..unrolled_len).step_by(16) {
+                // SAFETY: The unrolled loop bound is derived from `min(x.len(), y.len())`, so both
+                // unaligned loads remain in bounds.
                 let (a, b) = unsafe {
                     (
                         _mm512_loadu_ps(x.as_ptr().add(i)),
@@ -1194,6 +1230,8 @@ mod x86 {
 
             let mut acc = _mm256_setzero_ps();
             for i in (0..unrolled_len).step_by(8) {
+                // SAFETY: The unrolled loop bound is derived from `min(x.len(), y.len())`, so both
+                // unaligned loads remain in bounds.
                 let (a, b) = unsafe {
                     (
                         _mm256_loadu_ps(x.as_ptr().add(i)),
@@ -1209,6 +1247,8 @@ mod x86 {
                 .map(|(&a, &b)| a * b)
                 .sum();
 
+            // SAFETY: The enclosing `target_kernel!` enables the target features required by this
+            // horizontal reduction.
             let sum = unsafe { hsum256_ps(acc) };
             sum + tail
         }
@@ -1226,6 +1266,8 @@ mod x86 {
 
             let mut acc = _mm256_setzero_ps();
             for i in (0..unrolled_len).step_by(8) {
+                // SAFETY: The unrolled loop bound is derived from `min(x.len(), y.len())`, so both
+                // unaligned loads remain in bounds.
                 let (a, b) = unsafe {
                     (
                         _mm256_loadu_ps(x.as_ptr().add(i)),
@@ -1241,6 +1283,8 @@ mod x86 {
                 .map(|(&a, &b)| a * b)
                 .sum();
 
+            // SAFETY: The enclosing `target_kernel!` enables the target features required by this
+            // horizontal reduction.
             let sum = unsafe { hsum256_ps(acc) };
             sum + tail
         }

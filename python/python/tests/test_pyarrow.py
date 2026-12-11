@@ -65,3 +65,124 @@ def test_dataset_adapter_expression_filter(tmp_path):
     # The filter can reference a column that is not projected
     assert adapter.to_table(columns=["y"], filter=filt) == pa.table({"y": [7, 8]})
     assert adapter.scanner(filter=filt).count_rows() == 2
+
+
+def test_dataset_adapter_readahead_forwarding_and_validation(tmp_path, monkeypatch):
+    import pytest
+
+    data = pa.table({"x": list(range(50)), "y": [f"row-{i}" for i in range(50)]})
+    conn = lancedb.connect(tmp_path)
+    tbl = conn.create_table("readahead_test", data.slice(0, 25))
+    tbl.add(data.slice(25, 25))
+    adapter = PyarrowDatasetAdapter(tbl)
+
+    # PyArrow validation semantics: reject < 0 and non-int, accept 0/bool/positive.
+    for kw in ("batch_readahead", "fragment_readahead"):
+        with pytest.raises(ValueError, match="non-negative"):
+            adapter.scanner(**{kw: -1})
+        with pytest.raises(TypeError, match="integer"):
+            adapter.scanner(**{kw: "1"})
+
+    # 0 and bool values must work (clamped to 1 for Lance) on both SQL and
+    # Expression filter paths, and None must be omitted from Scanner.from_batches.
+    for br, fr in [(0, 0), (False, True), (1, 1), (None, 2), (2, None)]:
+        sql_tbl = adapter.to_table(
+            filter="x >= 10", batch_readahead=br, fragment_readahead=fr
+        )
+        assert sql_tbl["x"].to_pylist() == list(range(10, 50))
+        expr_tbl = adapter.to_table(
+            filter=pc.field("x") >= 10, batch_readahead=br, fragment_readahead=fr
+        )
+        assert expr_tbl["x"].to_pylist() == list(range(10, 50))
+
+    # Local native table to_reader(limit=None) must not issue a redundant
+    # table.count_rows() pre-scan on either SQL or Expression filter paths.
+    def fail_count_rows(*args, **kwargs):
+        raise AssertionError("redundant table.count_rows() pre-scan must not run")
+
+    monkeypatch.setattr(tbl, "count_rows", fail_count_rows)
+    assert adapter.scanner(
+        filter="x >= 40", batch_readahead=1, fragment_readahead=1
+    ).to_table()["x"].to_pylist() == list(range(40, 50))
+    assert adapter.scanner(
+        filter=pc.field("x") >= 40, batch_readahead=1, fragment_readahead=1
+    ).to_table()["x"].to_pylist() == list(range(40, 50))
+
+    # Verify hints are actually forwarded onto the LanceDB query builder.
+    recorded = {}
+    orig_search = tbl.search
+
+    def spy_search(*args, **kwargs):
+        q = orig_search(*args, **kwargs)
+        orig_br = q.batch_readahead
+        orig_fr = q.fragment_readahead
+
+        def capture_br(val):
+            recorded["batch_readahead"] = val
+            return orig_br(val)
+
+        def capture_fr(val):
+            recorded["fragment_readahead"] = val
+            return orig_fr(val)
+
+        q.batch_readahead = capture_br
+        q.fragment_readahead = capture_fr
+        return q
+
+    monkeypatch.setattr(tbl, "search", spy_search)
+    adapter.to_table(batch_readahead=0, fragment_readahead=2)
+    assert recorded == {"batch_readahead": 1, "fragment_readahead": 2}
+
+
+def test_dataset_adapter_readahead_ignored_on_rte_table(tmp_path):
+    from lancedb._lancedb import RTEWriteSpec
+
+    conn = lancedb.connect(tmp_path)
+    schema = pa.schema(
+        [pa.field("id", pa.int64(), nullable=False), pa.field("val", pa.string())]
+    )
+    tbl = conn.create_table(
+        "rte_pyarrow",
+        pa.table({"id": [1, 2], "val": ["a", "b"]}, schema=schema),
+    )
+    tbl.set_unenforced_primary_key(["id"])
+    tbl.enable_rte(RTEWriteSpec.unsharded())
+
+    adapter = PyarrowDatasetAdapter(tbl)
+    out = adapter.to_table(batch_readahead=1, fragment_readahead=1)
+    assert sorted(out["id"].to_pylist()) == [1, 2]
+
+
+def test_dataset_adapter_readahead_survives_concurrent_rte_enable(
+    tmp_path, monkeypatch
+):
+    from datetime import timedelta
+    from lancedb._lancedb import RTEWriteSpec
+
+    conn = lancedb.connect(tmp_path, read_consistency_interval=timedelta(0))
+    schema = pa.schema(
+        [pa.field("id", pa.int64(), nullable=False), pa.field("val", pa.string())]
+    )
+    tbl = conn.create_table(
+        "rte_race_pyarrow",
+        pa.table({"id": [1, 2, 3], "val": ["a", "b", "c"]}, schema=schema),
+    )
+    tbl.set_unenforced_primary_key(["id"])
+
+    scanner = PyarrowDatasetAdapter(tbl).scanner(
+        batch_readahead=1, fragment_readahead=1
+    )
+    orig_can_forward = scanner._can_forward_readahead_hints
+
+    def enable_rte_after_hint_check():
+        can_forward = orig_can_forward()
+        assert can_forward is True
+        writer = conn.open_table("rte_race_pyarrow")
+        writer.enable_rte(RTEWriteSpec.unsharded())
+        return can_forward
+
+    monkeypatch.setattr(
+        scanner, "_can_forward_readahead_hints", enable_rte_after_hint_check
+    )
+    out = scanner.to_table()
+    assert sorted(out["id"].to_pylist()) == [1, 2, 3]

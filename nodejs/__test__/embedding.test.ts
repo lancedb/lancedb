@@ -369,7 +369,7 @@ describe("embedding functions", () => {
     expect(vector0).toEqual([1, 2, 3]);
   });
   it("should append multiple Python embeddings with the same alias", async () => {
-    @register("python-mock")
+    @register("python-mock", { safeToRestore: true })
     // biome-ignore lint/correctness/noUnusedVariables: the decorator registers this class
     class MockEmbeddingFunction extends EmbeddingFunction<string> {
       ndims() {
@@ -601,6 +601,45 @@ describe("embedding functions", () => {
       expect(row.vector).toBeDefined();
       expect(JSON.parse(JSON.stringify(row.vector))).toEqual([1, 2, 3]);
     }
+  });
+
+  it("should store a null vector when the function returns null", async () => {
+    class MockEmbeddingFunction extends EmbeddingFunction<string> {
+      ndims() {
+        return 2;
+      }
+      embeddingDataType(): Float {
+        return new Float32();
+      }
+      async computeSourceEmbeddings(data: string[]) {
+        return data.map((text) =>
+          text === null ? null : [text.length, 1],
+        ) as number[][];
+      }
+    }
+    const embeddingFunction = {
+      function: new MockEmbeddingFunction(),
+      sourceColumn: "text",
+    };
+    const schema = new Schema([
+      new Field("text", new Utf8(), true),
+      new Field(
+        "vector",
+        new FixedSizeList(2, new Field("item", new Float32(), true)),
+        true,
+      ),
+    ]);
+    const vectorsOf = async (data: { text: string | null }[]) => {
+      const table = await convertToTable(data, embeddingFunction, { schema });
+      return table.toArray().map((row) => row.vector && [...row.vector]);
+    };
+
+    // The dimension must not depend on the first row having an embedding.
+    expect(await vectorsOf([{ text: null }, { text: "abc" }])).toEqual([
+      null,
+      [3, 1],
+    ]);
+    expect(await vectorsOf([{ text: null }])).toEqual([null]);
   });
 
   test.each([new Float16(), new Float32(), new Float64()])(

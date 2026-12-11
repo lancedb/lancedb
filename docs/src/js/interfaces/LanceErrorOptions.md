@@ -204,6 +204,14 @@ optional retryable: boolean;
 
 ***
 
+### snapshotVersion?
+
+```ts
+optional snapshotVersion: number;
+```
+
+***
+
 ### sqlJobId?
 
 ```ts

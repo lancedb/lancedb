@@ -135,6 +135,8 @@ unsafe extern "C" {
     target_os = "linux"
 ))]
 pub(crate) unsafe fn clobber_tile_state_for_test() {
+    // SAFETY: the caller must uphold this function's `amx_supported` contract,
+    // which grants permission to execute TILERELEASE.
     unsafe { lance_amx_tile_clobber_for_test() };
 }
 
@@ -220,6 +222,8 @@ pub(crate) fn amx_supported() -> bool {
         }
         // Request XTILEDATA permission; without a 0 return, any tile instruction
         // would SIGILL, so treat anything else as unavailable.
+        // SAFETY: the C wrapper only issues the idempotent arch_prctl request
+        // and takes no pointers or other memory preconditions.
         unsafe { lance_amx_fp16_request_perm() == 0 }
     })
 }
@@ -234,9 +238,11 @@ pub(crate) fn amx_supported() -> bool {
 fn detect_amx_fp16() -> bool {
     use std::arch::x86_64::__cpuid_count;
     // `__cpuid_count` is safe on nightly but `unsafe` on stable; allow both.
+    // SAFETY: CPUID is available on x86_64 and this intrinsic accesses no memory.
     #[allow(unused_unsafe)]
     let leaf7_0 = unsafe { __cpuid_count(7, 0) };
     let amx_tile = (leaf7_0.edx & (1 << 24)) != 0;
+    // SAFETY: CPUID is available on x86_64 and this intrinsic accesses no memory.
     #[allow(unused_unsafe)]
     let leaf7_1 = unsafe { __cpuid_count(7, 1) };
     let amx_fp16 = (leaf7_1.eax & (1 << 21)) != 0;
@@ -290,6 +296,8 @@ pub(crate) unsafe fn dot_f16_batch_16_amx(
         rows[i] = cand.as_ptr() as *const u16;
     }
     let mut out = [0f32; 16];
+    // SAFETY: the caller guarantees AMX support, `len` in `1..=16`, and 16
+    // candidate slices of `dim` elements. `rows` and `out` have 16 slots each.
     unsafe {
         lance_amx_dot_f16_batch_16(
             query.as_ptr() as *const u16,
@@ -439,6 +447,8 @@ pub(crate) unsafe fn dot_f16_gemm_amx(
     );
     // half::f16 is #[repr(transparent)] over u16, so these casts reinterpret the
     // identical IEEE binary16 bit patterns the kernel expects.
+    // SAFETY: the caller guarantees AMX support, whole tile dimensions, packed
+    // B layout, and slices long enough for both checked strided shapes.
     unsafe {
         lance_amx_dot_f16_gemm(
             data.as_ptr() as *const u16,

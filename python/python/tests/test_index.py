@@ -743,6 +743,25 @@ async def test_create_zonemap_index(db_async):
     assert sorted(result["id"].to_pylist()) == list(range(90, 100))
 
 
+def test_index_module_all_exports_all_public_classes():
+    import inspect
+    import lancedb.index as index_module
+
+    exported = set(index_module.__all__)
+    assert "ZoneMap" in exported
+
+    public_classes = {
+        name
+        for name, obj in vars(index_module).items()
+        if not name.startswith("_")
+        and inspect.isclass(obj)
+        and obj.__module__ == index_module.__name__
+    }
+    assert public_classes <= exported
+    for name in index_module.__all__:
+        assert hasattr(index_module, name)
+
+
 def plugin_table_data():
     return pa.table(
         {"id": [1, 2, 3, 4], "text": ["abc", "xyz", None, ""]},
@@ -1096,6 +1115,16 @@ async def test_create_ivfrq_index(some_table: AsyncTable, config, expected_bits)
     assert indices[0].columns == ["vector"]
     assert indices[0].name == "vector_idx"
     assert indices[0].index_details["compression"]["num_bits"] == expected_bits
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("num_bits", [0, 10, 256, 257, 261])
+async def test_create_ivfrq_invalid_num_bits(some_table: AsyncTable, num_bits):
+    with pytest.raises(
+        ValueError, match=f"IVF_RQ num_bits must be in .*got {num_bits}"
+    ):
+        await some_table.create_index("vector", config=IvfRq(num_bits=num_bits))
+    assert await some_table.list_indices() == []
 
 
 @pytest.mark.asyncio

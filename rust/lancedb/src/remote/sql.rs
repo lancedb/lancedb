@@ -208,11 +208,46 @@ impl std::fmt::Debug for SqlClient {
 }
 
 impl SqlClient {
+    /// Open the transport, then wait for one reply from the server.
+    ///
+    /// Opening a plaintext HTTP/2 connection does not wait for the server, so a
+    /// listener that accepts and never answers would pass a transport-only
+    /// check and then stall the first query. Any gRPC status counts as a
+    /// reply, including `Unimplemented` and `Unauthenticated`: the check is
+    /// for a live server, not for a permitted request. `Unavailable` means the
+    /// transport failed, and no reply within the connect timeout fails.
     pub(super) async fn check_connection(&self) -> Result<()> {
-        self.inner
-            .connection(&Uuid::new_v4().to_string())
-            .await
-            .map(|_| ())
+        let request_id = Uuid::new_v4().to_string();
+        let connection = self.inner.connection(&request_id).await?;
+        let reply_timeout = resolve_timeout(
+            self.inner.client_config.timeout_config.connect_timeout,
+            "LANCE_CLIENT_CONNECT_TIMEOUT",
+            Some(DEFAULT_CONNECT_TIMEOUT),
+        )?
+        .unwrap();
+        let reply = tokio::time::timeout(
+            reply_timeout,
+            connection
+                .client
+                .clone()
+                .list_actions(Request::new(arrow_flight::Empty {})),
+        )
+        .await
+        .map_err(|_| {
+            sql_error(
+                &request_id,
+                format!(
+                    "SQL server accepted the connection but sent no reply within {reply_timeout:?}{}",
+                    self.inner.endpoint_hint
+                ),
+            )
+        })?;
+        match reply {
+            Err(status) if status.code() == tonic::Code::Unavailable => {
+                Err(sql_status_error(&request_id, &status))
+            }
+            _ => Ok(()),
+        }
     }
 
     pub(super) fn new(

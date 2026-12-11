@@ -8,6 +8,35 @@
 
 ## Properties
 
+### allowExternalBlobOutsideBases?
+
+```ts
+optional allowExternalBlobOutsideBases: boolean;
+```
+
+Allow reading unregistered external blob references (`base_id = 0`) and
+ungranted storage bases from trusted legacy tables.
+
+Prefer [OpenTableOptions.baseStoreParams](OpenTableOptions.md#basestoreparams) for tables with registered
+storage bases. Not supported for LanceDB Enterprise connections.
+
+***
+
+### baseStoreParams?
+
+```ts
+optional baseStoreParams: Record<string, Record<string, string>>;
+```
+
+Explicit external storage prefix grants and independent storage options
+for shallow clones or multi-base tables.
+
+Unlike [OpenTableOptions.storageOptions](OpenTableOptions.md#storageoptions), each entry applies only
+to its matching base prefix and never inherits primary table credentials.
+Not supported for LanceDB Enterprise connections.
+
+***
+
 ### branch?
 
 ```ts

@@ -50,7 +50,9 @@ use lance::io::ObjectStoreParams;
 pub use lance_file::version::LanceFileVersion;
 #[cfg(feature = "remote")]
 use lance_io::object_store::StorageOptions;
-use lance_io::object_store::{StorageOptionsAccessor, StorageOptionsProvider};
+use lance_io::object_store::{
+    LanceNamespaceStorageOptionsProvider, StorageOptionsAccessor, StorageOptionsProvider,
+};
 
 mod create_secret;
 mod create_table;
@@ -114,6 +116,27 @@ impl LayeredStorageOptionsProvider {
         }
     }
 
+    pub(crate) fn namespace_accessor(
+        namespace_client: Arc<dyn lance_namespace::LanceNamespace>,
+        table_id: Vec<String>,
+        caller_options: HashMap<String, String>,
+        initial_namespace_options: Option<HashMap<String, String>>,
+    ) -> Arc<StorageOptionsAccessor> {
+        let provider = Self::new(
+            caller_options,
+            Arc::new(LanceNamespaceStorageOptionsProvider::new(
+                namespace_client,
+                table_id,
+            )),
+        );
+        let initial_options = provider.layer(initial_namespace_options);
+        let provider = Arc::new(provider);
+        Arc::new(match initial_options {
+            Some(options) => StorageOptionsAccessor::with_initial_and_provider(options, provider),
+            None => StorageOptionsAccessor::with_provider(provider),
+        })
+    }
+
     fn layer(
         &self,
         mut options: Option<HashMap<String, String>>,
@@ -154,6 +177,86 @@ impl StorageOptionsProvider for LayeredStorageOptionsProvider {
         }
         format!(
             "layered(caller_options={:x},{})",
+            hasher.finish(),
+            self.inner.provider_id()
+        )
+    }
+}
+
+/// Filter a table-level [`StorageOptionsProvider`] down to base-scoped keys
+/// (`base_<id>.<key>`) only, layering caller static base-scoped options
+/// underneath so primary-store credentials never enter external base scopes.
+#[derive(Debug)]
+pub(crate) struct BaseScopedOnlyStorageOptionsProvider {
+    caller_base_scoped_options: HashMap<String, String>,
+    inner: Arc<dyn StorageOptionsProvider>,
+}
+
+impl BaseScopedOnlyStorageOptionsProvider {
+    pub(crate) fn new(
+        caller_base_scoped_options: HashMap<String, String>,
+        inner: Arc<dyn StorageOptionsProvider>,
+    ) -> Self {
+        Self {
+            caller_base_scoped_options: Self::filter_base_scoped(&caller_base_scoped_options),
+            inner,
+        }
+    }
+
+    pub(crate) fn filter_base_scoped(options: &HashMap<String, String>) -> HashMap<String, String> {
+        options
+            .iter()
+            .filter(|(key, _)| lance_io::object_store::parse_base_scoped_key(key).is_some())
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    }
+
+    pub(crate) fn parent_accessor(
+        caller_base_scoped_options: HashMap<String, String>,
+        initial_namespace_options: &HashMap<String, String>,
+        inner: Arc<dyn StorageOptionsProvider>,
+    ) -> Arc<StorageOptionsAccessor> {
+        let provider = Self::new(caller_base_scoped_options, inner);
+        let mut initial = provider.caller_base_scoped_options.clone();
+        initial.extend(Self::filter_base_scoped(initial_namespace_options));
+        Arc::new(StorageOptionsAccessor::with_initial_and_provider(
+            initial,
+            Arc::new(provider),
+        ))
+    }
+
+    fn layer(&self, options: Option<HashMap<String, String>>) -> Option<HashMap<String, String>> {
+        let options = options?;
+        let mut merged = self.caller_base_scoped_options.clone();
+        merged.extend(Self::filter_base_scoped(&options));
+        Some(merged)
+    }
+}
+
+#[async_trait::async_trait]
+impl StorageOptionsProvider for BaseScopedOnlyStorageOptionsProvider {
+    async fn fetch_storage_options(&self) -> lance_core::Result<Option<HashMap<String, String>>> {
+        Ok(self.layer(self.inner.fetch_storage_options().await?))
+    }
+
+    async fn force_fetch_storage_options(
+        &self,
+    ) -> lance_core::Result<Option<HashMap<String, String>>> {
+        Ok(self.layer(self.inner.force_fetch_storage_options().await?))
+    }
+
+    fn provider_id(&self) -> String {
+        use std::hash::{Hash, Hasher};
+
+        let mut entries: Vec<_> = self.caller_base_scoped_options.iter().collect();
+        entries.sort_by_key(|(key, _)| *key);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for (key, value) in entries {
+            key.hash(&mut hasher);
+            value.hash(&mut hasher);
+        }
+        format!(
+            "base-scoped-only(caller_options={:x},{})",
             hasher.finish(),
             self.inner.provider_id()
         )
@@ -205,14 +308,35 @@ impl TableNamesBuilder {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OpenTableBuilder {
     parent: Arc<dyn Database>,
     request: OpenTableRequest,
+    base_store_params: HashMap<String, ObjectStoreParams>,
     embedding_registry: Arc<dyn EmbeddingRegistry>,
     source_collect_threshold_bytes: usize,
     branch: Option<String>,
     version: Option<u64>,
+}
+
+impl std::fmt::Debug for OpenTableBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenTableBuilder")
+            .field("parent", &self.parent)
+            .field("request", &self.request)
+            .field(
+                "base_store_params",
+                &self.base_store_params.keys().collect::<Vec<_>>(),
+            )
+            .field("embedding_registry", &self.embedding_registry)
+            .field(
+                "source_collect_threshold_bytes",
+                &self.source_collect_threshold_bytes,
+            )
+            .field("branch", &self.branch)
+            .field("version", &self.version)
+            .finish()
+    }
 }
 
 impl OpenTableBuilder {
@@ -232,6 +356,7 @@ impl OpenTableBuilder {
                 namespace_client: None,
                 managed_versioning: None,
             },
+            base_store_params: HashMap::new(),
             embedding_registry,
             source_collect_threshold_bytes:
                 crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
@@ -268,6 +393,73 @@ impl OpenTableBuilder {
     /// If set, these will take precedence over any overlapping `OpenTableOptions` options
     pub fn lance_read_params(mut self, params: ReadParams) -> Self {
         self.request.lance_read_params = Some(params);
+        self
+    }
+
+    /// Authorize an external storage prefix and its independent store parameters
+    /// when opening a shallow clone or multi-base table.
+    ///
+    /// LanceDB Enterprise connections reject this parameter with [`Error::NotSupported`].
+    pub fn with_base_store_params(
+        mut self,
+        base_path: impl Into<String>,
+        store_params: ObjectStoreParams,
+    ) -> Self {
+        self.base_store_params
+            .insert(base_path.into(), store_params);
+        self
+    }
+
+    /// Authorize an external storage prefix with independent static storage
+    /// options when opening a shallow clone or multi-base table.
+    ///
+    /// Unlike [`Self::storage_options`], these options apply only to the
+    /// matching external base and never inherit primary table credentials.
+    /// LanceDB Enterprise connections reject this parameter with [`Error::NotSupported`].
+    pub fn with_base_storage_options(
+        self,
+        base_path: impl Into<String>,
+        storage_options: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
+    ) -> Self {
+        let options: HashMap<String, String> = storage_options
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        let store_params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                options,
+            ))),
+            ..Default::default()
+        };
+        self.with_base_store_params(base_path, store_params)
+    }
+
+    /// Authorize multiple external storage prefixes and their independent store
+    /// parameters when opening a shallow clone or multi-base table.
+    ///
+    /// LanceDB Enterprise connections reject this parameter with [`Error::NotSupported`].
+    pub fn base_store_params(
+        mut self,
+        base_store_params: impl IntoIterator<Item = (impl Into<String>, ObjectStoreParams)>,
+    ) -> Self {
+        self.base_store_params.extend(
+            base_store_params
+                .into_iter()
+                .map(|(prefix, params)| (prefix.into(), params)),
+        );
+        self
+    }
+
+    /// Allow reading unregistered External Blob references (`base_id = 0`) and
+    /// ungranted storage bases from trusted legacy tables.
+    ///
+    /// Prefer [`Self::with_base_store_params`] for tables with registered storage bases.
+    /// LanceDB Enterprise connections reject this parameter with [`Error::NotSupported`].
+    pub fn allow_external_blob_outside_bases(mut self, allow: bool) -> Self {
+        self.request
+            .lance_read_params
+            .get_or_insert_with(Default::default)
+            .allow_external_blob_outside_bases = allow;
         self
     }
 
@@ -341,7 +533,11 @@ impl OpenTableBuilder {
         self
     }
 
-    /// Set a namespace client for managed versioning support.
+    /// Set a namespace client for storage options and managed versioning.
+    ///
+    /// The namespace can vend and refresh storage options when there is no
+    /// explicit storage options provider. Vended values override caller options
+    /// for matching keys.
     ///
     /// When a namespace client is provided and the table has `managed_versioning` enabled,
     /// the table will use the namespace's commit handler to notify the namespace of
@@ -357,8 +553,8 @@ impl OpenTableBuilder {
     /// When set to `Some(false)`, the table will use local commits even if namespace_client is set.
     /// When set to `None` (default), the value will be fetched from the namespace if namespace_client is set.
     ///
-    /// This is typically set when the caller has already queried the namespace and knows the
-    /// managed_versioning status, avoiding a redundant describe_table call.
+    /// A known value skips managed-versioning discovery. Opening can still fetch
+    /// storage options from the namespace when no explicit provider is set.
     pub fn managed_versioning(mut self, enabled: bool) -> Self {
         self.request.managed_versioning = Some(enabled);
         self
@@ -393,20 +589,23 @@ impl OpenTableBuilder {
 
     /// Open the table
     pub async fn execute(self) -> Result<Table> {
-        let table = self.parent.open_table(self.request).await?;
-        let table = Table::new_with_embedding_registry(table, self.parent, self.embedding_registry)
-            .with_source_collect_threshold_bytes(self.source_collect_threshold_bytes);
         // "main" is the default branch, so treat it as no branch.
         let branch = self.branch.filter(|b| b.as_str() != MAIN_BRANCH);
-        match branch {
-            Some(branch) => table.checkout_branch(&branch, self.version).await,
-            None => {
-                if let Some(version) = self.version {
-                    table.checkout(version).await?;
-                }
-                Ok(table)
-            }
-        }
+        let table = if branch.is_some() || self.version.is_some() {
+            self.parent
+                .open_table_at_snapshot(self.request, self.base_store_params, branch, self.version)
+                .await?
+        } else if self.base_store_params.is_empty() {
+            self.parent.open_table(self.request).await?
+        } else {
+            self.parent
+                .open_table_with_base_store_params(self.request, self.base_store_params)
+                .await?
+        };
+        Ok(
+            Table::new_with_embedding_registry(table, self.parent, self.embedding_registry)
+                .with_source_collect_threshold_bytes(self.source_collect_threshold_bytes),
+        )
     }
 }
 
@@ -592,7 +791,8 @@ impl CloneTableBuilder {
         self
     }
 
-    /// Set a namespace client for managed versioning support.
+    /// Set a namespace client for storage options and managed versioning when
+    /// opening the cloned table.
     pub fn namespace_client(mut self, client: Arc<dyn lance_namespace::LanceNamespace>) -> Self {
         self.request.namespace_client = Some(client);
         self
@@ -680,8 +880,14 @@ impl Connection {
         ExecuteQueryAsyncBuilder::new(self.internal.clone(), query.into())
     }
 
-    /// Establish the remote SQL transport without executing a statement.
-    /// This checks connectivity and TLS; authentication is checked by subsequent requests.
+    /// Establish the remote SQL transport and wait for one reply from the
+    /// server, without executing a statement.
+    ///
+    /// This checks connectivity, TLS, and that the server answers within the
+    /// connect timeout (`ClientConfig::timeout_config.connect_timeout`), so a
+    /// server that accepts connections but never responds is reported here
+    /// rather than stalling the first query. Authentication is checked by
+    /// subsequent requests.
     pub async fn check_sql_connection(&self) -> Result<()> {
         self.internal.check_sql_connection().await
     }
@@ -2241,6 +2447,24 @@ pub enum NamespaceClientPushdownOperation {
     /// Execute table creation on the namespace server via `create_table()`
     /// instead of using `declare_table` + local write.
     CreateTable,
+    /// Execute appends and overwrites via `namespace.insert_into_table()`.
+    ///
+    /// The complete input is buffered in client memory as one Arrow IPC payload.
+    /// See [`ConnectNamespaceBuilder::pushdown_operation`] for input sizing
+    /// and commit behavior.
+    InsertIntoTable,
+    /// Execute deletes with a SQL predicate via `namespace.delete_from_table()`.
+    DeleteFromTable,
+    /// Execute updates via `namespace.update_table()`.
+    UpdateTable,
+    /// Execute merge inserts via `namespace.merge_insert_into_table()`.
+    ///
+    /// The complete input is buffered in client memory as one Arrow IPC payload.
+    /// See [`ConnectNamespaceBuilder::pushdown_operation`] for input sizing
+    /// and merge semantics.
+    MergeInsertIntoTable,
+    /// Create indexes via `namespace.create_table_index()`.
+    CreateTableIndex,
 }
 
 pub struct ConnectNamespaceBuilder {
@@ -2360,6 +2584,27 @@ impl ConnectNamespaceBuilder {
     /// Available operations:
     /// - [`NamespaceClientPushdownOperation::QueryTable`]: Execute queries via `namespace.query_table()`
     /// - [`NamespaceClientPushdownOperation::CreateTable`]: Execute table creation via `namespace.create_table()`
+    /// - [`NamespaceClientPushdownOperation::InsertIntoTable`]: Execute appends and overwrites
+    /// - [`NamespaceClientPushdownOperation::DeleteFromTable`]: Execute SQL deletes
+    /// - [`NamespaceClientPushdownOperation::UpdateTable`]: Execute updates
+    /// - [`NamespaceClientPushdownOperation::MergeInsertIntoTable`]: Execute merge inserts
+    /// - [`NamespaceClientPushdownOperation::CreateTableIndex`]: Execute index creation
+    ///
+    /// Mutations with unsupported namespace options return an error before the write.
+    /// Mutations target the handle's branch, and version-pinned handles are read-only.
+    ///
+    /// Insert and merge pushdown buffer the complete Arrow IPC payload in client
+    /// memory before sending a single request, even with a `RecordBatchReader`.
+    /// Use a bounded input whose encoded size fits comfortably in client memory
+    /// and within any server request size limit. For larger sources, omit the
+    /// corresponding pushdown option and use direct LanceDB Embedded ingestion
+    /// on a connection with write access to the table storage.
+    ///
+    /// Splitting an append across calls creates separate commits. Readers can see
+    /// partial results, and earlier appends remain committed if a later call fails.
+    /// Each merge treats its input as the entire source. Splitting it can change
+    /// the result. For example, `when_not_matched_by_source_delete` can delete
+    /// a row whose match appears in another call.
     ///
     /// Some query options cannot be represented in the namespace request. A query
     /// with a nonempty `order_by` executes locally and requires client access to
@@ -2413,11 +2658,13 @@ impl ConnectNamespaceBuilder {
 
 /// Connect to a LanceDB database through a namespace.
 ///
+/// See [`ConnectNamespaceBuilder::pushdown_operation`] for execution options
+/// and input size guidance for pushed-down writes.
+///
 /// # Arguments
 ///
 /// * `ns_impl` - The namespace implementation to use (e.g., "dir" for directory-based, "rest" for REST API)
 /// * `properties` - Configuration properties for the namespace implementation
-/// ```
 pub fn connect_namespace(
     ns_impl: &str,
     properties: HashMap<String, String>,
@@ -3280,5 +3527,166 @@ mod tests {
         let source_count = source_table.count_rows(None).await.unwrap();
         let cloned_count = cloned_table.count_rows(None).await.unwrap();
         assert_eq!(source_count, cloned_count);
+    }
+
+    #[tokio::test]
+    async fn base_scoped_only_provider_isolates_scopes_refreshes_expired_and_propagates_force() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct ControlledProvider {
+            next: Mutex<Option<HashMap<String, String>>>,
+            fetch_calls: AtomicUsize,
+            force_calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl StorageOptionsProvider for ControlledProvider {
+            async fn fetch_storage_options(
+                &self,
+            ) -> lance_core::Result<Option<HashMap<String, String>>> {
+                self.fetch_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.next.lock().unwrap().clone())
+            }
+
+            async fn force_fetch_storage_options(
+                &self,
+            ) -> lance_core::Result<Option<HashMap<String, String>>> {
+                self.force_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.next.lock().unwrap().clone())
+            }
+
+            fn provider_id(&self) -> String {
+                "controlled-base-scoped-spy".to_string()
+            }
+        }
+
+        let future_expiry = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 3_600_000)
+            .to_string();
+
+        let initial_ns = HashMap::from([
+            ("primary_marker".to_string(), "primary-only".to_string()),
+            ("expires_at_millis".to_string(), future_expiry.clone()),
+            ("base_1.marker".to_string(), "expired-b1".to_string()),
+            ("base_1.expires_at_millis".to_string(), "1".to_string()),
+            ("base_2.marker".to_string(), "valid-b2".to_string()),
+            (
+                "base_2.expires_at_millis".to_string(),
+                future_expiry.clone(),
+            ),
+        ]);
+        let caller_static = HashMap::from([
+            ("primary_caller".to_string(), "drop-me".to_string()),
+            ("base_1.caller_opt".to_string(), "keep-b1".to_string()),
+        ]);
+
+        let inner = Arc::new(ControlledProvider {
+            next: Mutex::new(Some(HashMap::from([
+                (
+                    "primary_marker".to_string(),
+                    "primary-refreshed".to_string(),
+                ),
+                ("base_1.marker".to_string(), "fresh-b1".to_string()),
+                (
+                    "base_1.expires_at_millis".to_string(),
+                    future_expiry.clone(),
+                ),
+                ("base_2.marker".to_string(), "fresh-b2".to_string()),
+                (
+                    "base_2.expires_at_millis".to_string(),
+                    future_expiry.clone(),
+                ),
+            ]))),
+            fetch_calls: AtomicUsize::new(0),
+            force_calls: AtomicUsize::new(0),
+        });
+
+        let parent = BaseScopedOnlyStorageOptionsProvider::parent_accessor(
+            caller_static,
+            &initial_ns,
+            inner.clone(),
+        );
+        let base1 = parent.scoped_to_base(Some(1));
+        let base2 = parent.scoped_to_base(Some(2));
+
+        // Initial options must be isolated per base and drop all primary keys.
+        let init1 = base1.initial_storage_options().unwrap();
+        assert_eq!(init1.get("marker").map(String::as_str), Some("expired-b1"));
+        assert_eq!(init1.get("caller_opt").map(String::as_str), Some("keep-b1"));
+        assert!(!init1.contains_key("primary_marker"));
+        assert!(!init1.contains_key("primary_caller"));
+
+        // Reading fresh base_2 must hit initial cache without refreshing.
+        let b2_opts = base2.get_storage_options().await.unwrap().0;
+        assert_eq!(b2_opts.get("marker").map(String::as_str), Some("valid-b2"));
+        assert!(!b2_opts.contains_key("primary_marker"));
+        assert!(!b2_opts.contains_key("caller_opt"));
+        assert_eq!(inner.fetch_calls.load(Ordering::SeqCst), 0);
+
+        // Reading expired base_1 triggers a single refresh and preserves caller_opt.
+        let b1_opts = base1.get_storage_options().await.unwrap().0;
+        assert_eq!(b1_opts.get("marker").map(String::as_str), Some("fresh-b1"));
+        assert_eq!(
+            b1_opts.get("caller_opt").map(String::as_str),
+            Some("keep-b1")
+        );
+        assert!(!b1_opts.contains_key("primary_marker"));
+        assert_eq!(inner.fetch_calls.load(Ordering::SeqCst), 1);
+
+        // Second read of now-fresh base_1 hits cache.
+        let b1_cached = base1.get_storage_options().await.unwrap().0;
+        assert_eq!(
+            b1_cached.get("marker").map(String::as_str),
+            Some("fresh-b1")
+        );
+        assert_eq!(inner.fetch_calls.load(Ordering::SeqCst), 1);
+
+        // Forced refresh propagates through scoped provider -> BaseScopedOnly -> inner,
+        // and omitting base_1.* in the response must never fall back to primary or base_2.
+        *inner.next.lock().unwrap() = Some(HashMap::from([
+            ("primary_marker".to_string(), "must-not-leak".to_string()),
+            ("base_2.marker".to_string(), "only-b2".to_string()),
+        ]));
+        let forced = base1
+            .provider()
+            .unwrap()
+            .force_fetch_storage_options()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(inner.force_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            forced.get("caller_opt").map(String::as_str),
+            Some("keep-b1")
+        );
+        assert!(!forced.contains_key("marker"));
+        assert!(!forced.contains_key("primary_marker"));
+
+        // If the inner provider returns None while base_1's initial credentials are expired,
+        // a fresh accessor must reject instead of serving expired credentials.
+        let expired_inner = Arc::new(ControlledProvider {
+            next: Mutex::new(None),
+            fetch_calls: AtomicUsize::new(0),
+            force_calls: AtomicUsize::new(0),
+        });
+        let expired_parent = BaseScopedOnlyStorageOptionsProvider::parent_accessor(
+            HashMap::new(),
+            &initial_ns,
+            expired_inner,
+        );
+        let err = expired_parent
+            .scoped_to_base(Some(1))
+            .get_storage_options()
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("expired"),
+            "expected expiration error when provider returns None, got: {err}"
+        );
     }
 }

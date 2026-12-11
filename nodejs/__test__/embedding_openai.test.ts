@@ -37,4 +37,27 @@ describe("OpenAIEmbeddingFunction", () => {
       2048, 2048, 904,
     ]);
   });
+
+  it("returns null for null texts without sending them", async () => {
+    getRegistry().setVar("openai_api_key", "sk-test");
+    const func = new OpenAIEmbeddingFunction({
+      apiKey: "$var:openai_api_key",
+      model: "text-embedding-3-small",
+    });
+
+    const texts = [null, "a", null, "b"] as string[];
+    expect(await func.computeSourceEmbeddings(texts)).toEqual([
+      null,
+      [0],
+      null,
+      [1],
+    ]);
+    expect(create.mock.calls.map(([args]) => args.input)).toEqual([["a", "b"]]);
+
+    create.mockClear();
+    expect(
+      await func.computeSourceEmbeddings([null, null] as unknown as string[]),
+    ).toEqual([null, null]);
+    expect(create).not.toHaveBeenCalled();
+  });
 });

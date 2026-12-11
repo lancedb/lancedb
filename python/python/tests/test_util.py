@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
+import math
 import os
 import pathlib
 import sys
@@ -437,6 +438,90 @@ def test_value_to_sql_nan_and_infinity(tmp_path):
     assert rows[2]["f64"] == math.inf and rows[2]["f32"] == math.inf
     assert rows[3]["f64"] == -math.inf and rows[3]["f32"] == -math.inf
     assert rows[4]["f64"] == 4.0 and rows[4]["f32"] == 4.0
+
+
+def test_value_to_sql_list_of_non_literals(tmp_path):
+    # Lists of plain literals keep the [...] array literal syntax.
+    assert value_to_sql([1, -2.5, "a", None]) == "[1, -2.5, 'a', NULL]"
+    assert value_to_sql([]) == "[]"
+    # Lance only accepts literal values inside [...], so a list containing
+    # NaN, infinity, times, durations, structs or other lists must be built
+    # with make_array instead.
+    assert value_to_sql([float("nan"), 1.0]) == (
+        "make_array(CAST('NaN' AS DOUBLE), 1.0)"
+    )
+    assert value_to_sql([[1], [2, 3]]) == "make_array([1], [2, 3])"
+    assert value_to_sql([{"a": 1}]) == "make_array(named_struct('a', 1))"
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "test",
+        pa.table(
+            {
+                "id": [1, 2],
+                "floats": pa.array([[0.0], [0.0]], pa.list_(pa.float64())),
+                "vec": pa.array([[0.0, 0.0], [0.0, 0.0]], pa.list_(pa.float32(), 2)),
+                "nested": pa.array([[[0]], [[0]]], pa.list_(pa.list_(pa.int64()))),
+                "structs": pa.array(
+                    [[{"a": 0}], [{"a": 0}]], pa.list_(pa.struct([("a", pa.int64())]))
+                ),
+                "times": pa.array([[time(0)], [time(0)]], pa.list_(pa.time64("us"))),
+                "durations": pa.array(
+                    [[timedelta(0)], [timedelta(0)]], pa.list_(pa.duration("us"))
+                ),
+            }
+        ),
+    )
+    table.update(
+        where="id = 1",
+        values={
+            "floats": [float("nan"), math.inf, -math.inf, 1.5],
+            "vec": np.array([np.nan, 2.0], dtype=np.float32),
+            "nested": [[1], [2, 3]],
+            "structs": [{"a": 1}, {"a": 2}],
+            "times": [time(9, 30), time(10, 45, 0, 250)],
+            "durations": [timedelta(seconds=1), timedelta(minutes=-2)],
+        },
+    )
+    rows = {row["id"]: row for row in table.to_arrow().to_pylist()}
+    floats = rows[1]["floats"]
+    assert math.isnan(floats[0]) and floats[1:] == [math.inf, -math.inf, 1.5]
+    assert math.isnan(rows[1]["vec"][0]) and rows[1]["vec"][1] == 2.0
+    assert rows[1]["nested"] == [[1], [2, 3]]
+    assert rows[1]["structs"] == [{"a": 1}, {"a": 2}]
+    assert rows[1]["times"] == [time(9, 30), time(10, 45, 0, 250)]
+    assert rows[1]["durations"] == [timedelta(seconds=1), timedelta(minutes=-2)]
+    assert rows[2]["nested"] == [[0]] and rows[2]["floats"] == [0.0]
+
+
+def test_value_to_sql_arrow_list_keeps_nanoseconds(tmp_path):
+    # Copying a stored list must not round its time64[ns] / duration[ns]
+    # children to the microseconds of Python time / timedelta.
+    times = pa.time64("ns")
+    durations = pa.duration("ns")
+    table = lancedb.connect(tmp_path).create_table(
+        "t",
+        pa.table(
+            {
+                "id": [1, 2],
+                "list": pa.array([[0], [1001]], pa.list_(times)),
+                "large": pa.array([[0], [1001]], pa.large_list(times)),
+                "fixed": pa.array([[0], [1001]], pa.list_(times, 1)),
+                "nested": pa.array([[[0]], [[1001]]], pa.list_(pa.list_(times))),
+                "structs": pa.array(
+                    [[{"t": 0, "d": 0}], [{"t": 1001, "d": -1001}]],
+                    pa.list_(pa.struct([("t", times), ("d", durations)])),
+                ),
+            }
+        ),
+    )
+    source = table.to_arrow().sort_by("id")
+    columns = ["list", "large", "fixed", "nested", "structs"]
+    table.update(where="id = 1", values={c: source[c][1] for c in columns})
+
+    result = table.to_arrow().sort_by("id")
+    for c in columns:
+        assert result[c][0] == result[c][1], c
 
 
 def test_value_to_sql_enum_members(tmp_path):

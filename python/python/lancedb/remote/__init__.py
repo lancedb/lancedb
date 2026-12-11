@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
+import importlib
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import List, Optional
@@ -32,6 +33,14 @@ __all__ = [
     "OAuthSession",
     "TokenCacheOptions",
 ]
+
+
+def __getattr__(name: str):
+    if name == "errors":
+        # Loaded on first use because it imports the namespace client, which
+        # `import lancedb` must not do.
+        return importlib.import_module(".errors", __name__)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @dataclass

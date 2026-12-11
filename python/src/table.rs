@@ -9,6 +9,7 @@ use std::{
     },
 };
 
+use crate::connection::parse_base_paths;
 use crate::runtime::{block_on, block_on_interruptible, future_into_py, spawn_background};
 use crate::{
     connection::Connection,
@@ -1392,6 +1393,7 @@ impl PyBlobFile {
 
     /// Read blob-local byte ranges without moving the cursor.
     fn read_ranges(self_: PyRef<'_, Self>, ranges: Vec<(u64, u64)>) -> PyResult<Vec<Py<PyBytes>>> {
+        self_.ensure_open()?;
         let ranges = ranges
             .into_iter()
             .map(|(offset, length)| {
@@ -1572,6 +1574,37 @@ impl Table {
     /// Whether this table has a local Lance dataset that the client may open.
     pub fn _is_native(&self) -> PyResult<bool> {
         Ok(self.inner_ref()?.as_native().is_some())
+    }
+
+    /// Whether this table is a local native table with an installed RTE write spec.
+    ///
+    /// When `version` is provided, checks that exact dataset version.
+    #[pyo3(signature = (version=None))]
+    pub fn _has_rte_spec(
+        self_: PyRef<'_, Self>,
+        version: Option<u64>,
+    ) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let Some(native) = inner.as_native() else {
+                return Ok(false);
+            };
+            native.has_rte_spec(version).await.infer_error()
+        })
+    }
+
+    /// Synchronous counterpart of `_has_rte_spec`.
+    #[pyo3(signature = (version=None))]
+    pub fn _has_rte_spec_sync(self_: PyRef<'_, Self>, version: Option<u64>) -> PyResult<bool> {
+        let inner = self_.inner_ref()?.clone();
+        self_.py().detach(move || {
+            block_on_interruptible(async move {
+                let Some(native) = inner.as_native() else {
+                    return Ok(false);
+                };
+                native.has_rte_spec(version).await.infer_error()
+            })
+        })
     }
 
     /// Closes the table, releasing any resources associated with it.
@@ -2061,6 +2094,20 @@ impl Table {
         })
     }
 
+    pub fn base_storage_options(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            inner.base_storage_options().await.infer_error()
+        })
+    }
+
+    pub fn _manifest_base_paths(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            inner.manifest_base_paths().await.infer_error()
+        })
+    }
+
     pub fn __repr__(&self) -> String {
         match &self.inner {
             None => format!("ClosedTable({})", self.name),
@@ -2200,6 +2247,21 @@ impl Table {
         })
     }
 
+    /// Restore the original tracking branch after reopening a pinned snapshot.
+    #[pyo3(signature = (branch=None))]
+    pub fn _set_tracking_branch(
+        self_: PyRef<'_, Self>,
+        branch: Option<String>,
+    ) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let dataset = inner.dataset().ok_or_else(|| {
+                PyValueError::new_err("branch identity is only available for Embedded tables")
+            })?;
+            dataset.set_tracking_branch(branch).infer_error()
+        })
+    }
+
     /// Restore the original branch identity after reopening the visible snapshot.
     pub fn _set_tracking_branch_identifier(
         self_: PyRef<'_, Self>,
@@ -2300,6 +2362,28 @@ impl Table {
         let inner = self_.inner_ref()?.clone();
         future_into_py(self_.py(), async move {
             inner.blob_columns().await.infer_error()
+        })
+    }
+
+    pub fn add_bases<'py>(
+        self_: PyRef<'py, Self>,
+        bases: Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let bases = parse_base_paths(&bases, "bases")?;
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            inner.add_bases(bases).await.infer_error()
+        })
+    }
+
+    pub fn list_bases(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let bases = inner.list_bases().await.infer_error()?;
+            Ok(bases
+                .into_iter()
+                .map(|base| (base.path, base.name, base.is_dataset_root, base.id))
+                .collect::<Vec<_>>())
         })
     }
 
@@ -2522,17 +2606,22 @@ impl Table {
             .transpose()?
             .unwrap_or(false);
         let compaction_options = parse_compaction_options(compaction_options)?;
-        let older_than = if let Some(ms) = cleanup_since_ms {
-            if ms > i64::MAX as u64 {
-                return Err(PyValueError::new_err(format!(
-                    "cleanup_since_ms must be between {} and -{}",
-                    i32::MAX,
-                    i32::MAX
-                )));
+        let older_than = match cleanup_since_ms {
+            Some(ms) => {
+                let ms = i64::try_from(ms).map_err(|_| {
+                    PyValueError::new_err(format!(
+                        "cleanup_since_ms must be between 0 and {}",
+                        i64::MAX
+                    ))
+                })?;
+                Some(Duration::try_milliseconds(ms).ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "cleanup_since_ms must be between 0 and {}",
+                        i64::MAX
+                    ))
+                })?)
             }
-            Duration::try_milliseconds(ms as i64)
-        } else {
-            None
+            None => None,
         };
         future_into_py(self_.py(), async move {
             let stats = if inner.as_native().is_some() {
@@ -2869,7 +2958,7 @@ impl Table {
         })
     }
 
-    #[pyo3(signature = (columns, auto_refresh_enabled=None, auto_refresh_interval_seconds=None, total_cpu_millis=None, total_memory_bytes=None, total_gpu_count=None, gpu_class=None, gpu_count=None))]
+    #[pyo3(signature = (columns, auto_refresh_enabled=None, auto_refresh_interval_seconds=None, total_cpu_millis=None, total_memory_bytes=None, total_gpu_count=None, gpu_class=None, gpu_count=None, output_group=false))]
     #[allow(clippy::too_many_arguments)]
     pub fn add_computed_columns<'py>(
         self_: PyRef<'py, Self>,
@@ -2881,6 +2970,7 @@ impl Table {
         total_gpu_count: Option<u32>,
         gpu_class: Option<String>,
         gpu_count: Option<u32>,
+        output_group: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self_.inner_ref()?.clone();
         let options = ComputedColumnOptions {
@@ -2897,6 +2987,9 @@ impl Table {
             let mut builder = inner.add_columns();
             for (name, expression) in columns {
                 builder = builder.computed(name, expression);
+            }
+            if output_group {
+                builder = builder.output_group();
             }
             let result = builder
                 .computed_options(options)

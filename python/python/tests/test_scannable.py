@@ -5,7 +5,9 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
+import pytest
 
+from lancedb.arrow import to_arrow
 from lancedb.scannable import (
     _PA_DEFAULT_BATCH_ROWS,
     _SAMPLE_ROWS,
@@ -17,6 +19,40 @@ from lancedb.scannable import (
     _sample_head,
     to_scannable,
 )
+
+
+def test_to_arrow_recordbatch_list():
+    expected = pa.table({"id": [1, 2]})
+    batches = expected.to_batches(max_chunksize=1)
+
+    assert to_arrow(batches) == expected
+
+
+@pytest.mark.parametrize(
+    "batch_values", [[[]], [[1]], [[1], [2]]], ids=["zero_rows", "one", "two"]
+)
+def test_to_scannable_recordbatch_list(batch_values):
+    batches = [
+        pa.record_batch({"id": pa.array(values, type=pa.int64())})
+        for values in batch_values
+    ]
+    expected = pa.Table.from_batches(batches)
+
+    scannable = to_scannable(batches)
+
+    assert scannable.schema == expected.schema
+    assert scannable.num_rows == expected.num_rows
+    assert scannable.rescannable
+    assert scannable.reader().read_all() == expected
+    assert scannable.reader().read_all() == expected
+
+
+@pytest.mark.parametrize("convert", [to_arrow, to_scannable])
+def test_recordbatch_list_rejects_mixed_items(convert):
+    batch = pa.record_batch({"id": [1]})
+
+    with pytest.raises(TypeError):
+        convert([batch, {"id": 2}])
 
 
 def test_estimate_bytes_per_row():

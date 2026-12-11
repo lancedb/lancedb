@@ -71,6 +71,8 @@ mod tests {
         if !std::is_x86_feature_detected!("avx") {
             return;
         }
+        // SAFETY: AVX was detected above, and `lanes` has exactly eight floats
+        // for the unaligned load and horizontal reduction.
         let sum = unsafe { hsum256_ps(_mm256_loadu_ps(lanes.as_ptr())) };
         assert_eq!(sum, expected);
     }
@@ -84,6 +86,8 @@ mod tests {
         if !std::is_x86_feature_detected!("avx") {
             return;
         }
+        // SAFETY: AVX was detected above, and `lanes` has exactly four `f64`
+        // values for the unaligned load and horizontal reduction.
         let sum = unsafe { hsum256_pd(_mm256_loadu_pd(lanes.as_ptr())) };
         assert_eq!(sum, expected);
     }

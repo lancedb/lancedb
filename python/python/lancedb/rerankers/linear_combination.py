@@ -86,7 +86,9 @@ class LinearCombinationReranker(Reranker):
                 "_relevance_score",
                 pa.array(
                     [
-                        self._combine_score(
+                        None
+                        if distance is None
+                        else self._combine_score(
                             self._invert_score(distance), missing_fts_score
                         )
                         for distance in vector_results["_distance"].to_pylist()

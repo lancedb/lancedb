@@ -91,6 +91,8 @@ mod x86 {
             let mut i = 0usize;
 
             while i + 32 <= n {
+                // SAFETY: `n` bounds both slices, so both unaligned 32-byte
+                // loads at offset `i` remain within their respective slice.
                 let (av, bv) = unsafe {
                     (
                         _mm256_loadu_si256(a.as_ptr().add(i) as *const __m256i),
@@ -144,6 +146,8 @@ mod x86 {
             let mut i = 0usize;
 
             while i + 64 <= n {
+                // SAFETY: `n` bounds both slices, so both unaligned 64-byte
+                // loads at offset `i` remain within their respective slice.
                 let (av, bv) = unsafe {
                     (
                         _mm512_loadu_si512(a.as_ptr().add(i) as *const __m512i),

@@ -10,6 +10,26 @@ Reranks the results using the Reciprocal Rank Fusion (RRF) algorithm.
 
 ## Methods
 
+### rerankFts()
+
+```ts
+rerankFts(query, results): Promise<RecordBatch<any>>
+```
+
+Score full-text search results by their one-based rank.
+
+#### Parameters
+
+* **query**: `string`
+
+* **results**: `RecordBatch`&lt;`any`&gt;
+
+#### Returns
+
+`Promise`&lt;`RecordBatch`&lt;`any`&gt;&gt;
+
+***
+
 ### rerankHybrid()
 
 ```ts

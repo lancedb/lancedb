@@ -59,6 +59,11 @@ pub const EXPRESSION_META_KEY: &str = "computed_column.expression";
 /// Field metadata key holding the column's inputs, as a JSON array of names.
 pub const INPUTS_META_KEY: &str = "computed_column.inputs";
 
+/// Field metadata key holding the id shared by SQL computed columns declared
+/// as one output group: a refresh of any of them fills them all and publishes
+/// them in one commit.
+pub const OUTPUT_GROUP_META_KEY: &str = "computed_column.output_group";
+
 /// Whether the server may automatically refresh this output.
 pub const AUTO_REFRESH_ENABLED_META_KEY: &str = "computed_column.auto_refresh_enabled";
 /// Minimum interval between successful automatic refreshes, in seconds.
@@ -249,6 +254,65 @@ impl ComputedColumnOptions {
     }
 }
 
+/// `schema` with every field marked as a member of output group `group`.
+///
+/// A refresh computes every member from one snapshot, so no member may read
+/// another: it would read the placeholder, not the new value.
+pub(crate) fn with_output_group(schema: &ArrowSchema, group: &str) -> Result<ArrowSchema> {
+    let members = schema
+        .fields()
+        .iter()
+        .map(|field| field.name().as_str())
+        .collect::<HashSet<_>>();
+    for declaration in computed_columns(schema) {
+        if let Some(input) = declaration
+            .inputs
+            .iter()
+            .find(|input| members.contains(root(input).as_str()))
+        {
+            return Err(Error::InvalidInput {
+                message: format!(
+                    "'{}' reads '{input}', another column of the same output group; \
+                     declare it separately",
+                    declaration.name
+                ),
+            });
+        }
+    }
+    let fields = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let mut metadata = field.metadata().clone();
+            metadata.insert(KIND_META_KEY.into(), SQL_OUTPUT_KIND.into());
+            metadata.insert(OUTPUT_GROUP_META_KEY.into(), group.into());
+            Arc::new(field.as_ref().clone().with_metadata(metadata))
+        })
+        .collect::<Vec<_>>();
+    Ok(ArrowSchema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    ))
+}
+
+/// The SQL computed columns a refresh of `column` fills, in schema order:
+/// every member of its output group, or `column` alone.
+pub(crate) fn output_group_members(schema: &ArrowSchema, column: &str) -> Vec<String> {
+    let group = schema
+        .field_with_name(column)
+        .ok()
+        .and_then(computed_column_from_field)
+        .and_then(|declaration| declaration.output_group);
+    let Some(group) = group else {
+        return vec![column.to_string()];
+    };
+    computed_columns(schema)
+        .into_iter()
+        .filter(|declaration| declaration.output_group.as_ref() == Some(&group))
+        .map(|declaration| declaration.name)
+        .collect()
+}
+
 /// Field metadata key holding the Function binding identity.
 pub const FUNCTION_BINDING_ID_META_KEY: &str = "computed_column.function.binding_id";
 
@@ -268,6 +332,10 @@ pub const FUNCTION_BINDINGS_VERSION: u32 = 1;
 /// Envelope version required when a Function binding contains constant inputs.
 /// Older readers reject this version instead of dropping those inputs.
 pub const FUNCTION_LITERAL_BINDINGS_VERSION: u32 = 2;
+
+/// Envelope version required when a Function binding contains expression
+/// inputs, for the same reason.
+pub const FUNCTION_EXPRESSION_BINDINGS_VERSION: u32 = 3;
 
 /// Field metadata key holding `{fragment id -> input signature}` as JSON,
 /// recorded by the refresh that last computed each fragment. Outside the
@@ -292,6 +360,10 @@ pub const RECORDED_AT_VERSION_META_KEY: &str = "computed_refresh.recorded_at_ver
 
 /// Value of [`KIND_META_KEY`] for a column defined by a SQL expression.
 pub const SQL_KIND: &str = "sql";
+
+/// Value of [`KIND_META_KEY`] for a SQL column declared in an output group,
+/// so that versions which cannot refresh the group together refuse it.
+pub const SQL_OUTPUT_KIND: &str = "sql_output";
 
 /// Value of [`KIND_META_KEY`] for a registered Function binding.
 pub const FUNCTION_KIND: &str = "function";
@@ -346,6 +418,9 @@ pub struct ComputedColumn {
     /// settled at declaration: derived from a SQL expression, supplied by the
     /// caller for a kind that cannot be parsed.
     pub inputs: Vec<String>,
+    /// The output group the column was declared in, if any: the columns
+    /// carrying the same [`OUTPUT_GROUP_META_KEY`] refresh together.
+    pub output_group: Option<String>,
 }
 
 /// Build the field metadata recording a SQL binding.
@@ -400,6 +475,11 @@ pub fn function_bindings_metadata(bindings: &[FunctionBinding]) -> Result<String
         .try_for_each(FunctionBinding::validate_inputs)?;
     let version = if bindings
         .iter()
+        .any(|binding| !binding.expression_inputs().is_empty())
+    {
+        FUNCTION_EXPRESSION_BINDINGS_VERSION
+    } else if bindings
+        .iter()
         .any(|binding| !binding.literal_inputs().is_empty())
     {
         FUNCTION_LITERAL_BINDINGS_VERSION
@@ -450,7 +530,9 @@ fn function_binding_envelope(schema: &ArrowSchema) -> Result<Option<FunctionBind
         })?;
     if !matches!(
         envelope.version,
-        FUNCTION_BINDINGS_VERSION | FUNCTION_LITERAL_BINDINGS_VERSION
+        FUNCTION_BINDINGS_VERSION
+            | FUNCTION_LITERAL_BINDINGS_VERSION
+            | FUNCTION_EXPRESSION_BINDINGS_VERSION
     ) {
         return Err(Error::NotSupported {
             message: format!(
@@ -459,16 +541,22 @@ fn function_binding_envelope(schema: &ArrowSchema) -> Result<Option<FunctionBind
             ),
         });
     }
-    if envelope.version == FUNCTION_BINDINGS_VERSION
-        && envelope.bindings.iter().any(|binding| {
+    let holds = |key: &str| {
+        envelope.bindings.iter().any(|binding| {
             binding
-                .get("literal_inputs")
+                .get(key)
                 .and_then(Value::as_array)
                 .is_some_and(|inputs| !inputs.is_empty())
         })
-    {
+    };
+    if envelope.version < FUNCTION_LITERAL_BINDINGS_VERSION && holds("literal_inputs") {
         return Err(invalid_function(
             "literal Function bindings require metadata version 2",
+        ));
+    }
+    if envelope.version < FUNCTION_EXPRESSION_BINDINGS_VERSION && holds("expression_inputs") {
+        return Err(invalid_function(
+            "expression Function bindings require metadata version 3",
         ));
     }
     Ok(Some(envelope))
@@ -675,8 +763,8 @@ pub(crate) fn ensure_not_bound_by<S: AsRef<str>>(
 fn protected_roots(bindings: &[FunctionBinding]) -> Result<BTreeSet<String>> {
     let mut protected = BTreeSet::new();
     for binding in bindings {
-        for input in binding.inputs() {
-            protected.insert(field_root(&input.field_path)?);
+        for path in binding.input_columns() {
+            protected.insert(field_root(&path)?);
         }
         protected.extend(
             binding
@@ -807,9 +895,24 @@ pub fn computed_column_from_field(field: &ArrowField) -> Option<ComputedColumn> 
     if metadata.get(COMPUTED_COLUMN_META_KEY).map(String::as_str) != Some("true") {
         return None;
     }
+    let group = metadata
+        .get(OUTPUT_GROUP_META_KEY)
+        .filter(|group| !group.is_empty());
+    let mut output_group = None;
     let kind = match metadata.get(KIND_META_KEY)?.as_str() {
         SQL_KIND => ComputedColumnKind::Sql {
             expression: metadata.get(EXPRESSION_META_KEY)?.clone(),
+        },
+        SQL_OUTPUT_KIND => match group {
+            Some(group) => {
+                output_group = Some(group.clone());
+                ComputedColumnKind::Sql {
+                    expression: metadata.get(EXPRESSION_META_KEY)?.clone(),
+                }
+            }
+            None => ComputedColumnKind::Unrecognized {
+                kind: SQL_OUTPUT_KIND.to_string(),
+            },
         },
         FUNCTION_KIND => match (
             metadata.get(FUNCTION_BINDING_ID_META_KEY),
@@ -839,6 +942,7 @@ pub fn computed_column_from_field(field: &ArrowField) -> Option<ComputedColumn> 
         name: field.name().clone(),
         kind,
         inputs,
+        output_group,
     })
 }
 
@@ -919,6 +1023,7 @@ fn ensure_known_binding_shape(value: &Value) -> Result<()> {
             "function",
             "inputs",
             "literal_inputs",
+            "expression_inputs",
             "outputs",
             "assignment",
             "input_schema",
@@ -958,6 +1063,18 @@ fn ensure_known_binding_shape(value: &Value) -> Result<()> {
                 "nullable",
             ],
             "input binding",
+        )?;
+    }
+    for input in object
+        .get("expression_inputs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        reject_unknown_object_fields(
+            input,
+            &["parameter", "expression", "columns"],
+            "expression input",
         )?;
     }
     for output in object
@@ -1092,10 +1209,10 @@ pub fn computed_function_inputs(
     binding: &FunctionBinding,
 ) -> Result<Vec<String>> {
     let mut computed = Vec::new();
-    for input in binding.inputs() {
-        let resolved = resolve_field_path(schema, &input.field_path)?;
-        if function_input_is_computed(resolved.root, &input.field_path)? {
-            computed.push(input.field_path.clone());
+    for path in binding.input_columns() {
+        let resolved = resolve_field_path(schema, &path)?;
+        if function_input_is_computed(resolved.root, &path)? {
+            computed.push(path);
         }
     }
     Ok(computed)
@@ -1122,13 +1239,7 @@ fn ensure_computed_inputs_acyclic(
         let paths = match &column.kind {
             ComputedColumnKind::Function { binding_id, .. } => bindings_by_id
                 .get(binding_id.as_str())
-                .map(|binding| {
-                    binding
-                        .inputs()
-                        .iter()
-                        .map(|input| input.field_path.clone())
-                        .collect::<Vec<_>>()
-                })
+                .map(|binding| binding.input_columns())
                 .unwrap_or_default(),
             _ => column.inputs.clone(),
         };
@@ -1458,12 +1569,13 @@ fn ensure_binding_matches_schema(schema: &ArrowSchema, binding: &FunctionBinding
         }
         input_fields.push(parameter_field);
     }
-    if !binding.literal_inputs().is_empty() {
-        // Column types still come from the table. Literal types come from the
-        // complete signature schema persisted by the Enterprise service.
+    if !binding.literal_inputs().is_empty() || !binding.expression_inputs().is_empty() {
+        // Column types still come from the table. Literal and expression types
+        // come from the complete signature schema persisted by the Enterprise
+        // service.
         let declared: JsonArrowSchema =
             serde_json::from_value(binding.input_schema().cloned().ok_or_else(|| {
-                invalid_function("literal Function binding requires an input schema")
+                invalid_function("literal or expression Function binding requires an input schema")
             })?)
             .map_err(|e| invalid_function(format!("invalid Function input schema: {e}")))?;
         let mut columns = input_fields
@@ -1475,6 +1587,11 @@ fn ensure_binding_matches_schema(schema: &ArrowSchema, binding: &FunctionBinding
             .iter()
             .map(|input| (input.parameter.as_str(), &input.value))
             .collect::<HashMap<_, _>>();
+        let mut expressions = binding
+            .expression_inputs()
+            .iter()
+            .map(|input| input.parameter.as_str())
+            .collect::<HashSet<_>>();
         input_fields = Vec::with_capacity(declared.fields.len());
         for field in &declared.fields {
             if let Some(column) = columns.remove(&field.name) {
@@ -1491,6 +1608,12 @@ fn ensure_binding_matches_schema(schema: &ArrowSchema, binding: &FunctionBinding
                     )));
                 }
                 input_fields.push(field);
+            } else if expressions.remove(field.name.as_str()) {
+                input_fields.push(
+                    lance_namespace::schema::convert_json_arrow_field(field).map_err(|e| {
+                        invalid_function(format!("invalid Function expression field: {e}"))
+                    })?,
+                );
             } else {
                 return Err(invalid_function(format!(
                     "Function input schema has an unknown or duplicate parameter '{}'",
@@ -1498,7 +1621,7 @@ fn ensure_binding_matches_schema(schema: &ArrowSchema, binding: &FunctionBinding
                 )));
             }
         }
-        if !columns.is_empty() || !literals.is_empty() {
+        if !columns.is_empty() || !literals.is_empty() || !expressions.is_empty() {
             return Err(invalid_function(
                 "Function input schema is missing bound parameters",
             ));
@@ -1517,11 +1640,7 @@ fn ensure_binding_matches_schema(schema: &ArrowSchema, binding: &FunctionBinding
         )));
     }
 
-    let expected_inputs = binding
-        .inputs()
-        .iter()
-        .map(|input| input.field_path.clone())
-        .collect::<Vec<_>>();
+    let expected_inputs = binding.input_columns();
     let mut output_fields = Vec::with_capacity(binding.outputs().len());
     for output in binding.outputs() {
         let field = schema.field_with_name(&output.output_name).map_err(|_| {
@@ -3241,6 +3360,7 @@ mod tests {
                     expression: "x * 2".into()
                 },
                 inputs: vec!["x".into()],
+                output_group: None,
             }]
         );
     }
@@ -3608,6 +3728,7 @@ mod tests {
                 name: "embedding".into(),
                 kind: ComputedColumnKind::Unrecognized { kind: "udf".into() },
                 inputs: vec!["x".into()],
+                output_group: None,
             }]
         );
 
@@ -4385,11 +4506,7 @@ mod tests {
             .iter()
             .map(|field| field.as_ref().clone())
             .collect::<Vec<_>>();
-        let inputs = binding
-            .inputs()
-            .iter()
-            .map(|input| input.field_path.clone())
-            .collect::<Vec<_>>();
+        let inputs = binding.input_columns();
         for output in binding.outputs() {
             let index = fields
                 .iter()
@@ -4959,6 +5076,87 @@ mod tests {
         }));
 
         ensure_binding_matches_schema(&ArrowSchema::new(fields), &binding).unwrap();
+    }
+
+    /// The fixture binding with `body` bound to an expression under `parameter`.
+    fn expression_input_binding(parameter: &str) -> Value {
+        let mut raw: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/first_class_functions/v1/remote_function_binding.json"
+        ))
+        .unwrap();
+        raw.as_object_mut().unwrap().remove("future_binding");
+        raw["inputs"].as_array_mut().unwrap().pop();
+        raw["input_schema"]["fields"][1]["type"] = serde_json::json!({
+            "type": "list",
+            "fields": [{"name": "item", "nullable": true, "type": {
+                "type": "struct",
+                "fields": [{"name": "t", "nullable": false, "type": {"type": "int64"}}],
+            }}],
+        });
+        raw["expression_inputs"] = serde_json::json!([{
+            "parameter": parameter,
+            "expression": "windows(body, title)",
+            "columns": ["body", "title"],
+        }]);
+        raw
+    }
+
+    #[rstest::rstest]
+    #[case::bound_parameter("body", true)]
+    #[case::parameter_absent_from_the_input_schema("other", false)]
+    fn test_expression_inputs_take_their_field_from_the_input_schema(
+        #[case] parameter: &str,
+        #[case] valid: bool,
+    ) {
+        let raw = expression_input_binding(parameter);
+        ensure_known_binding_shape(&raw).unwrap();
+        let binding: FunctionBinding = serde_json::from_value(raw).unwrap();
+        assert_eq!(binding.input_columns(), ["title", "body"]);
+        let schema = valid_function_binding_schema(true, true, &binding);
+        let checked = ensure_binding_matches_schema(&schema, &binding);
+        assert_eq!(checked.is_ok(), valid, "{checked:?}");
+    }
+
+    #[test]
+    fn test_expression_inputs_reject_fields_from_a_newer_contract() {
+        let mut raw = expression_input_binding("body");
+        raw["expression_inputs"][0]["dialect"] = Value::String("v2".to_string());
+        let err = ensure_known_binding_shape(&raw).unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }), "{err:?}");
+    }
+
+    /// Mirrors the literal case: a reader that predates expression inputs
+    /// refuses the envelope instead of dropping the columns they read.
+    #[rstest::rstest]
+    #[case::expression_only(false)]
+    #[case::beside_a_literal(true)]
+    fn test_expression_function_bindings_use_envelope_version_3(#[case] literal: bool) {
+        let mut raw = expression_input_binding("body");
+        if literal {
+            raw["input_schema"]["fields"].as_array_mut().unwrap().push(
+                serde_json::json!({"name": "limit", "nullable": true, "type": {"type": "int64"}}),
+            );
+            raw["literal_inputs"] = serde_json::json!([{"parameter": "limit", "value": 3}]);
+        }
+        let binding: FunctionBinding = serde_json::from_value(raw).unwrap();
+        let metadata = function_bindings_metadata(std::slice::from_ref(&binding)).unwrap();
+        let mut envelope: Value = serde_json::from_str(&metadata).unwrap();
+        assert_eq!(envelope["version"], 3);
+        let schema = valid_function_binding_schema(true, true, &binding).with_metadata(
+            HashMap::from([(FUNCTION_BINDINGS_META_KEY.to_string(), metadata.clone())]),
+        );
+        ensure_supported_function_metadata(&schema).unwrap();
+        let decoded = function_bindings(&schema).unwrap();
+        assert_eq!(function_bindings_metadata(&decoded).unwrap(), metadata);
+        assert!(protected_roots(&decoded).unwrap().contains("body"));
+
+        envelope["version"] = serde_json::json!(2);
+        let downgraded = schema.with_metadata(HashMap::from([(
+            FUNCTION_BINDINGS_META_KEY.to_string(),
+            envelope.to_string(),
+        )]));
+        let err = function_bindings(&downgraded).unwrap_err().to_string();
+        assert!(err.contains("require metadata version 3"), "{err}");
     }
 
     #[test]
@@ -5778,7 +5976,7 @@ mod tests {
             function_input_schema().fields().to_vec(),
             HashMap::from([(
                 FUNCTION_BINDINGS_META_KEY.to_string(),
-                r#"{"version":3,"bindings":[]}"#.to_string(),
+                r#"{"version":4,"bindings":[]}"#.to_string(),
             )]),
         );
         let err = plan_function_application(&mixed_schema, &named_struct_application("{}"), None)
@@ -6002,6 +6200,33 @@ mod tests {
         assert!(
             matches!(&err, Error::InvalidInput { message } if message.contains("non-nullable")),
             "{err:?}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::grouped(SQL_OUTPUT_KIND, Some("g"), Some("g"), true)]
+    #[case::grouped_without_an_id(SQL_OUTPUT_KIND, None, None, false)]
+    #[case::plain_sql_ignores_a_stray_id(SQL_KIND, Some("g"), None, true)]
+    fn test_output_group_is_read_only_from_its_kind(
+        #[case] kind: &str,
+        #[case] group: Option<&str>,
+        #[case] expected_group: Option<&str>,
+        #[case] is_sql: bool,
+    ) {
+        let mut metadata = HashMap::from([
+            (COMPUTED_COLUMN_META_KEY.to_string(), "true".to_string()),
+            (KIND_META_KEY.to_string(), kind.to_string()),
+            (EXPRESSION_META_KEY.to_string(), "x".to_string()),
+        ]);
+        if let Some(group) = group {
+            metadata.insert(OUTPUT_GROUP_META_KEY.to_string(), group.to_string());
+        }
+        let field = ArrowField::new("a", DataType::Int32, true).with_metadata(metadata);
+        let declaration = computed_column_from_field(&field).unwrap();
+        assert_eq!(declaration.output_group.as_deref(), expected_group);
+        assert_eq!(
+            matches!(declaration.kind, ComputedColumnKind::Sql { .. }),
+            is_sql
         );
     }
 

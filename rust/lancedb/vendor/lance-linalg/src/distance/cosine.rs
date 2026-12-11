@@ -526,6 +526,8 @@ pub(super) mod x86 {
     /// intrinsics are `#[target_feature(enable = "sse")]`.
     #[inline]
     unsafe fn hsum128_ps(values: __m128) -> f32 {
+        // SAFETY: SSE is part of the x86_64 baseline, and `values` is an
+        // initialized SIMD register.
         unsafe {
             let sum64 = _mm_add_ps(values, _mm_movehl_ps(values, values));
             let sum32 = _mm_add_ss(sum64, _mm_shuffle_ps(sum64, sum64, 0x55));

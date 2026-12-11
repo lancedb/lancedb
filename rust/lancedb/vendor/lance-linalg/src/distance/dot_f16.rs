@@ -71,6 +71,8 @@ pub fn dot_f16_batch_16(query: &[f16], candidates: &[&[f16]; 16], len: usize) ->
         // AMX only earns its tile-config overhead once there is at least one
         // full 32-wide pass; for tiny dims the fallback is cheaper anyway.
         if query.len() >= 32 && crate::simd::amx_fp16::amx_supported() {
+            // SAFETY: AMX support was checked, `len` is in `1..=16`, and the
+            // assertions above require every candidate to match `query.len()`.
             return unsafe { crate::simd::amx_fp16::dot_f16_batch_16_amx(query, candidates, len) };
         }
     }
@@ -673,6 +675,8 @@ mod tests {
         for &dim in BATCH_DIMS.iter().filter(|&&d| d >= 32) {
             let (query, cands) = make_batch(dim, &mut rng);
             let candidates: [&[f16]; 16] = std::array::from_fn(|i| cands[i].as_slice());
+            // SAFETY: `amx_supported()` succeeded, `make_batch` created 16
+            // candidates of `query.len()` elements, and the batch length is 16.
             let amx =
                 unsafe { crate::simd::amx_fp16::dot_f16_batch_16_amx(&query, &candidates, 16) };
             for i in 0..16 {
@@ -719,6 +723,8 @@ mod tests {
         let (query, cands) = make_batch(256, &mut rng);
         let candidates: [&[f16]; 16] = std::array::from_fn(|i| cands[i].as_slice());
 
+        // SAFETY: `amx_supported()` succeeded, and `make_batch` supplies 16
+        // equal-length candidates for this full batch.
         let before = unsafe { dot_f16_batch_16_amx(&query, &candidates, 16) };
         // SAFETY: the `amx_supported()` check above granted XTILEDATA, so
         // TILERELEASE is legal here.
@@ -727,6 +733,8 @@ mod tests {
         // under the bug it raised #UD and killed the test process. Comparing the
         // results additionally catches the quieter variant, where a foreign
         // configuration supplies the wrong shapes instead of none.
+        // SAFETY: AMX remains available after TILERELEASE, and the same valid
+        // full batch is passed again.
         let after = unsafe { dot_f16_batch_16_amx(&query, &candidates, 16) };
         assert_eq!(
             before, after,
@@ -877,6 +885,8 @@ mod tests {
         let mut packed = Vec::new();
         pack_centroids_vnni(centroids, n, dim, &mut packed);
         let mut out = vec![f32::NAN; m * out_stride];
+        // SAFETY: every caller checks AMX support and supplies whole 32-row and
+        // 32-column tiles, valid packed centroids, and sufficient strided slices.
         unsafe {
             dot_f16_gemm_amx(
                 data,
@@ -1099,6 +1109,8 @@ mod tests {
         for round in 0..20 {
             let (query, cands) = make_batch(dim, &mut rng);
             let candidates: [&[f16]; 16] = std::array::from_fn(|i| cands[i].as_slice());
+            // SAFETY: `amx_supported()` succeeded, and `make_batch` created a
+            // full batch of 16 candidates with matching dimensions.
             let batch =
                 unsafe { crate::simd::amx_fp16::dot_f16_batch_16_amx(&query, &candidates, 16) };
             for i in 0..16 {
@@ -1150,6 +1162,8 @@ mod tests {
                             let (query, cands) = make_batch(dim, &mut rng);
                             let candidates: [&[f16]; 16] =
                                 std::array::from_fn(|i| cands[i].as_slice());
+                            // SAFETY: `amx_supported()` succeeded before spawning
+                            // these threads, and each full batch has matching lengths.
                             let batch = unsafe {
                                 crate::simd::amx_fp16::dot_f16_batch_16_amx(&query, &candidates, 16)
                             };
