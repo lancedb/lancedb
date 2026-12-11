@@ -2040,7 +2040,24 @@ export async function fromTableToStreamBuffer(
 }
 
 /**
+ * `schema` with the column types that `source` really has.  Labeling a column's
+ * buffers with another type does not convert them, it makes readers
+ * misinterpret them.  LanceDB casts the columns to the table's types on write.
+ */
+function withSourceTypes(schema: Schema, source: Schema): Schema {
+  const types = new Map(source.fields.map((f) => [f.name, f.type]));
+  const fields = schema.fields.map((field) => {
+    const type = types.get(field.name);
+    return type === undefined || type === field.type
+      ? field
+      : new Field(field.name, type, field.nullable, field.metadata);
+  });
+  return new Schema(fields, schema.metadata);
+}
+
+/**
  * Build an Arrow table from named vectors without reordering their values.
+ * The columns keep their own types, see `withSourceTypes`.
  */
 function tableFromNamedColumns(
   schema: Schema,
@@ -2050,17 +2067,20 @@ function tableFromNamedColumns(
   // which moves integer-like names before other names. Only take that fast
   // path if it already agrees with the schema.
   const names = Object.keys(columns);
+  const table = new ArrowTable(columns);
   if (
     names.length === schema.fields.length &&
     names.every((name, index) => name === schema.fields[index].name)
   ) {
-    return new ArrowTable(schema, columns);
+    return new ArrowTable(withSourceTypes(schema, table.schema), columns);
   }
-  return alignTable(new ArrowTable(columns), schema);
+  return alignTable(table, schema);
 }
 
 /**
  * Reorder the columns in `batch` so that they agree with the field order in `schema`
+ *
+ * The types in `schema` must be those of the columns, see `withSourceTypes`.
  */
 function alignBatch(batch: RecordBatch, schema: Schema): RecordBatch {
   const alignedChildren = [];
@@ -2088,6 +2108,7 @@ function alignBatch(batch: RecordBatch, schema: Schema): RecordBatch {
  * Reorder the columns in `table` so that they agree with the field order in `schema`
  */
 function alignTable(table: ArrowTable, schema: Schema): ArrowTable {
+  schema = withSourceTypes(schema, table.schema);
   const alignedBatches = table.batches.map((batch) =>
     alignBatch(batch, schema),
   );
