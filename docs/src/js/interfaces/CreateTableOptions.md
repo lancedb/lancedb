@@ -8,6 +8,17 @@
 
 ## Properties
 
+### allowExternalBlobOutsideBases?
+
+```ts
+optional allowExternalBlobOutsideBases: boolean;
+```
+
+Allow writing external blob URIs whose path falls outside the connection's
+registered `base_paths`. Defaults to `false`.
+
+***
+
 ### ~~dataStorageVersion?~~
 
 ```ts
