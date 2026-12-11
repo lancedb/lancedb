@@ -2267,12 +2267,22 @@ pub(crate) fn ensure_declarations_are_planned(
                         )));
                     }
                 }
-                if &bound.data_type != field.data_type() {
+                let expected_type = bound
+                    .projected_blob_field
+                    .as_ref()
+                    .map_or(&bound.data_type, ArrowField::data_type);
+                if expected_type != field.data_type() {
                     return Err(invalid(format!(
                         "computed column '{}' is declared as {} but its expression yields {}",
                         column.name,
                         field.data_type(),
-                        bound.data_type
+                        expected_type
+                    )));
+                }
+                if bound.projected_blob_field.is_some() != field.is_blob_v2() {
+                    return Err(invalid(format!(
+                        "computed column '{}' has mismatched Blob v2 semantics for its expression",
+                        column.name
                     )));
                 }
                 let mut declared_inputs = column.inputs.clone();
@@ -3426,6 +3436,100 @@ mod tests {
                 .map(String::as_str),
             Some("first")
         );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn test_create_empty_table_accepts_direct_blob_projection_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let base_schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            crate::blob("image", true),
+        ]));
+        let t1 = db
+            .create_empty_table("blob_source", base_schema)
+            .execute()
+            .await
+            .unwrap();
+        t1.add_columns()
+            .computed("first", "image")
+            .computed("second", "first")
+            .execute()
+            .await
+            .unwrap();
+
+        let schema = t1.schema().await.unwrap();
+        let t2 = db
+            .create_empty_table("blob_clone", schema.clone())
+            .execute()
+            .await
+            .unwrap();
+        let cloned = t2.schema().await.unwrap();
+        assert!(cloned.field_with_name("first").unwrap().is_blob_v2());
+        assert!(cloned.field_with_name("second").unwrap().is_blob_v2());
+
+        // A forged LargeBinary declaration for a direct Blob v2 projection is rejected.
+        let forged_binary_fields: Vec<ArrowField> = schema
+            .fields()
+            .iter()
+            .map(|field| {
+                if field.name() == "first" {
+                    let meta = field
+                        .metadata()
+                        .iter()
+                        .filter(|(k, _)| !k.starts_with("ARROW:extension:"))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    ArrowField::new("first", DataType::LargeBinary, true).with_metadata(meta)
+                } else {
+                    field.as_ref().clone()
+                }
+            })
+            .collect();
+        let err = db
+            .create_empty_table(
+                "blob_forged_binary",
+                Arc::new(ArrowSchema::new(forged_binary_fields)),
+            )
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+
+        // A forged Struct declaration missing Blob v2 extension metadata is also rejected.
+        let forged_struct_fields: Vec<ArrowField> = schema
+            .fields()
+            .iter()
+            .map(|field| {
+                if field.name() == "first" {
+                    let meta = field
+                        .metadata()
+                        .iter()
+                        .filter(|(k, _)| !k.starts_with("ARROW:extension:"))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    field.as_ref().clone().with_metadata(meta)
+                } else {
+                    field.as_ref().clone()
+                }
+            })
+            .collect();
+        let err = db
+            .create_empty_table(
+                "blob_forged_struct",
+                Arc::new(ArrowSchema::new(forged_struct_fields)),
+            )
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
     }
 
     #[test]
