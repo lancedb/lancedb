@@ -469,6 +469,7 @@ pub struct PyQueryRequest {
     pub preserve_order: Option<bool>,
     pub filter: Option<PyQueryFilter>,
     pub full_text_search: Option<PyLanceDB<FtsQuery>>,
+    pub full_text_search_columns: Option<Vec<String>>,
     pub wand_factor: Option<f32>,
     pub select: PySelect,
     pub select_source_columns: Option<HashMap<String, String>>,
@@ -529,6 +530,7 @@ impl From<AnyQuery> for PyQueryRequest {
                         .full_text_search
                         .as_ref()
                         .map(|fts| PyLanceDB(fts.query.clone())),
+                    full_text_search_columns: None,
                     wand_factor: query_request
                         .full_text_search
                         .as_ref()
@@ -581,6 +583,7 @@ impl From<AnyQuery> for PyQueryRequest {
                         .full_text_search
                         .as_ref()
                         .map(|fts| PyLanceDB(fts.query.clone())),
+                    full_text_search_columns: None,
                     wand_factor: vector_query
                         .base
                         .full_text_search
@@ -904,7 +907,7 @@ impl Query {
             .map(|columns| columns.extract::<Vec<String>>())
             .transpose()?;
 
-        let mut query = if let Ok(query_text) = fts_query.cast::<PyString>() {
+        let (mut query, export_fts_query) = if let Ok(query_text) = fts_query.cast::<PyString>() {
             let mut query_text = query_text.to_string();
 
             let is_phrase =
@@ -947,16 +950,23 @@ impl Query {
                 }
                 _ => {}
             }
-            query
+            (query, None)
         } else {
             let fts_query = fts_query.extract::<PyLanceDB<FtsQuery>>()?.0;
-            let bound_query = match columns.as_deref() {
+            let (bound_query, export_fts_query) = match columns.as_deref() {
                 Some(cols) if !cols.is_empty() => {
-                    apply_fts_query_columns(fts_query, cols).map_err(PyValueError::new_err)?
+                    let bound = apply_fts_query_columns(fts_query.clone(), cols)
+                        .map_err(PyValueError::new_err)?;
+                    let export = fts_query_loses_options_on_py_export(&bound)
+                        .then(|| (fts_query, cols.to_vec()));
+                    (bound, export)
                 }
-                _ => fts_query,
+                _ => (fts_query, None),
             };
-            FullTextSearchQuery::new_query(bound_query)
+            (
+                FullTextSearchQuery::new_query(bound_query),
+                export_fts_query,
+            )
         };
 
         if let Some(wf) = validate_wand_factor(wand_factor)? {
@@ -966,6 +976,7 @@ impl Query {
         Ok(FTSQuery {
             inner: self.inner.clone().with_row_address(false),
             fts_query: query,
+            export_fts_query,
             scan_memory: self.scan_memory,
         })
     }
@@ -1296,6 +1307,7 @@ impl TakeQuery {
 pub struct FTSQuery {
     inner: LanceDbQuery,
     fts_query: FullTextSearchQuery,
+    export_fts_query: Option<(FtsQuery, Vec<String>)>,
     scan_memory: ScanMemoryOptions,
 }
 
@@ -1585,7 +1597,13 @@ impl FTSQuery {
     pub fn to_query_request(&self) -> PyQueryRequest {
         let mut req = self.inner.clone().into_request();
         req.full_text_search = Some(self.fts_query.clone());
-        PyQueryRequest::from(AnyQuery::Query(req)).with_scan_memory(self.scan_memory)
+        let mut py_req =
+            PyQueryRequest::from(AnyQuery::Query(req)).with_scan_memory(self.scan_memory);
+        if let Some((export_query, export_columns)) = &self.export_fts_query {
+            py_req.full_text_search = Some(PyLanceDB(export_query.clone()));
+            py_req.full_text_search_columns = Some(export_columns.clone());
+        }
+        py_req
     }
 
     pub fn _projection(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -2087,6 +2105,7 @@ impl HybridQuery {
         Ok(FTSQuery {
             inner: self.inner_fts.inner.clone().ordered_results(true),
             fts_query: self.inner_fts.fts_query.clone(),
+            export_fts_query: self.inner_fts.export_fts_query.clone(),
             scan_memory: self.inner_fts.scan_memory,
         })
     }
@@ -2330,6 +2349,33 @@ fn validate_fts_query_columns(query: &FtsQuery, columns: &[String]) -> Result<()
     }
 }
 
+fn match_query_has_non_multimatch_options(query: &MatchQuery) -> bool {
+    query.fuzziness != Some(0)
+        || query.max_expansions != 50
+        || query.prefix_length != 0
+        || query.document_granularity.is_some()
+}
+
+fn fts_query_loses_options_on_py_export(query: &FtsQuery) -> bool {
+    match query {
+        FtsQuery::Match(_) | FtsQuery::Phrase(_) | FtsQuery::CombinedFields(_) => false,
+        FtsQuery::MultiMatch(mm) => mm
+            .match_queries
+            .iter()
+            .any(match_query_has_non_multimatch_options),
+        FtsQuery::Boost(b) => {
+            fts_query_loses_options_on_py_export(&b.positive)
+                || fts_query_loses_options_on_py_export(&b.negative)
+        }
+        FtsQuery::Boolean(b) => b
+            .must
+            .iter()
+            .chain(b.should.iter())
+            .chain(b.must_not.iter())
+            .any(fts_query_loses_options_on_py_export),
+    }
+}
+
 fn apply_fts_query_columns(query: FtsQuery, columns: &[String]) -> Result<FtsQuery, String> {
     if columns.is_empty() {
         return Ok(query);
@@ -2484,6 +2530,7 @@ mod tests {
             .with_document_granularity(DocumentGranularity::Row);
 
         let bound = apply_fts_query_columns(FtsQuery::Match(custom_match.clone()), &cols).unwrap();
+        assert!(fts_query_loses_options_on_py_export(&bound));
         match bound {
             FtsQuery::MultiMatch(mm) => {
                 assert_eq!(mm.match_queries.len(), 2);
@@ -2498,6 +2545,22 @@ mod tests {
             }
             other => panic!("expected MultiMatch, got {other:?}"),
         }
+
+        // Default MatchQuery expands to MultiMatch without losing options on Python export.
+        let default_bound =
+            apply_fts_query_columns(FtsQuery::Match(MatchQuery::new("apple".to_string())), &cols)
+                .unwrap();
+        assert!(!fts_query_loses_options_on_py_export(&default_bound));
+
+        // Nested BooleanQuery with fuzzy multi-column MatchQuery flags Python export loss.
+        let nested_fuzzy = FtsQuery::Boolean(BooleanQuery::new(vec![(
+            Occur::Must,
+            MatchQuery::new("aple".to_string())
+                .with_fuzziness(Some(2))
+                .into(),
+        )]));
+        let bound_nested = apply_fts_query_columns(nested_fuzzy, &cols).unwrap();
+        assert!(fts_query_loses_options_on_py_export(&bound_nested));
 
         // Matching explicit MultiMatchQuery is preserved without duplicating leaves.
         let explicit_mm = MultiMatchQuery::try_new("apple".to_string(), cols.clone()).unwrap();

@@ -2238,7 +2238,7 @@ class Query(pydantic.BaseModel):
         query.batch_size_bytes = req.batch_size_bytes
         if req.full_text_search is not None:
             query.full_text_query = FullTextSearchQuery(
-                columns=None,
+                columns=getattr(req, "full_text_search_columns", None),
                 query=req.full_text_search,
                 wand_factor=getattr(req, "wand_factor", None),
             )

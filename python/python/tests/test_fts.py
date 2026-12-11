@@ -2336,3 +2336,72 @@ def test_explicit_fts_columns_preserve_match_ranking(tmp_path, query):
     )
     assert explicit == implicit
     assert explicit[0]["id"] != 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query",
+    [
+        MatchQuery("aple", fuzziness=2),
+        BooleanQuery(
+            [
+                (Occur.MUST, MatchQuery("aple", fuzziness=2)),
+                (Occur.MUST_NOT, MatchQuery("missing")),
+            ]
+        ),
+        BoostQuery(MatchQuery("aple", fuzziness=2), MatchQuery("missing")),
+    ],
+)
+async def test_bound_match_query_survives_python_round_trip(tmp_path, query):
+    db = await ldb.connect_async(str(tmp_path))
+    table = await db.create_table(
+        "docs",
+        [
+            {
+                "id": 1,
+                "vector": [0.0, 0.0],
+                "title": "apple pie",
+                "body": "banana split",
+            },
+            {
+                "id": 2,
+                "vector": [0.0, 0.0],
+                "title": "banana split",
+                "body": "apple pie",
+            },
+        ],
+    )
+    for column in ("title", "body"):
+        await table.create_index(column, config=FTS())
+
+    builder = table.query().nearest_to_text(query, columns=["title", "body"])
+    direct = await builder.to_list()
+    exported = builder.to_query_object().full_text_query
+    assert exported.columns == ["title", "body"]
+    replayed = (
+        await table.query()
+        .nearest_to_text(exported.query, columns=exported.columns)
+        .to_list()
+    )
+    assert {row["id"] for row in direct} == {1, 2}
+    assert {row["id"] for row in replayed} == {row["id"] for row in direct}
+
+    # Hybrid query export also preserves structured query options and columns.
+    hybrid_builder = (
+        table.query()
+        .nearest_to([0.0, 0.0])
+        .nearest_to_text(query, columns=["title", "body"])
+    )
+    hybrid_direct = await hybrid_builder.to_list()
+    hybrid_exported = hybrid_builder.to_query_object().full_text_query
+    assert hybrid_exported.columns == ["title", "body"]
+    hybrid_replayed = (
+        await table.query()
+        .nearest_to([0.0, 0.0])
+        .nearest_to_text(hybrid_exported.query, columns=hybrid_exported.columns)
+        .to_list()
+    )
+    assert {row["id"] for row in hybrid_direct} == {1, 2}
+    assert {row["id"] for row in hybrid_replayed} == {
+        row["id"] for row in hybrid_direct
+    }
