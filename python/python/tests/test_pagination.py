@@ -423,3 +423,22 @@ def test_namespace_reopened_handle_resumes_page_token(tmp_path, pushdown):
         q3 = q3.batch_readahead(1)
     with pytest.raises(SnapshotMismatchError):
         q3.paginate(4, page_token=p1.next_page_token).to_page()
+
+
+def test_sync_plain_query_forwards_postfilter(tmp_path):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("items", data=[{"id": 1}, {"id": 2}, {"id": 3}])
+    db.create_table("acl", data=[{"id": 1}, {"id": 2}])
+
+    assert table.search().to_query_object().postfilter is None
+    assert table.search().where("id > 0").to_query_object().postfilter is None
+    assert (
+        table.search().where("id > 0", prefilter=False).to_query_object().postfilter
+        is True
+    )
+
+    with pytest.raises(PaginationUnsupportedError, match="postfilter"):
+        table.search().where("id > 0", prefilter=False).paginate(2).to_page()
+
+    with pytest.raises(NotImplementedError, match="prefiltering"):
+        table.search().where("id IN (SELECT id FROM acl)", prefilter=False).to_list()

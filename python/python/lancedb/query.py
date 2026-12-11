@@ -4875,6 +4875,7 @@ class LanceEmptyQueryBuilder(LanceQueryBuilder):
                 columns=self._columns,
                 filter=self._where,
                 limit=self._limit,
+                postfilter=True if self._postfilter else None,
                 with_row_id=self._with_row_id,
                 with_row_address=self._with_row_address,
                 fragments=self._fragments,
