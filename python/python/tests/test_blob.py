@@ -3381,6 +3381,63 @@ def test_merge_insert_mixed_python_blobs_validates_external_uri(tmp_path, as_pan
     assert table.count_rows() == 1
 
 
+def test_merge_insert_external_uri_round_trips_with_flag(tmp_path):
+    uris = []
+    for name in ["updated", "inserted"]:
+        blob_path = tmp_path / f"{name}.bin"
+        blob_path.write_bytes(name.encode())
+        uris.append(blob_path.as_uri())
+    db, table, rows = _external_uri_table_and_rows(
+        "merge_external", uris, db_uri=tmp_path / "db"
+    )
+    table.add([{"id": 0, "image": b"before"}])
+    merge = (
+        table.merge_insert("id").when_matched_update_all().when_not_matched_insert_all()
+    )
+
+    with pytest.raises(ValueError, match="outside registered external bases"):
+        merge.execute(rows)
+    assert table.count_rows() == 1
+
+    result = merge.execute(rows, allow_external_blob_outside_bases=True)
+    assert result.num_updated_rows == 1
+    assert result.num_inserted_rows == 1
+
+    readable = db.open_table("merge_external", allow_external_blob_outside_bases=True)
+    hits = readable.search().with_row_id(True).to_arrow().sort_by("id")
+    blobs = readable.fetch_blobs("image", hits)
+    assert blobs.to_pylist() == [b"updated", b"inserted"]
+
+    # The opt-in covers one execution, even when the builder is reused.
+    with pytest.raises(ValueError, match="outside registered external bases"):
+        merge.execute(rows)
+
+
+@pytest.mark.asyncio
+async def test_merge_insert_external_uri_round_trips_with_flag_async(tmp_path):
+    blob_path = tmp_path / "payload.bin"
+    blob_path.write_bytes(b"external-uri-bytes")
+    _, _, rows = _external_uri_table_and_rows(
+        "merge_external", [blob_path.as_uri()], db_uri=tmp_path / "db"
+    )
+    db = await lancedb.connect_async(tmp_path / "db")
+    table = await db.open_table("merge_external")
+    merge = table.merge_insert("id").when_not_matched_insert_all()
+
+    with pytest.raises(ValueError, match="outside registered external bases"):
+        await merge.execute(rows)
+    assert await table.count_rows() == 0
+
+    await merge.execute(rows, allow_external_blob_outside_bases=True)
+
+    readable = await db.open_table(
+        "merge_external", allow_external_blob_outside_bases=True
+    )
+    hits = await readable.query().with_row_id().to_arrow()
+    blobs = await readable.fetch_blobs("image", hits)
+    assert blobs.to_pylist() == [b"external-uri-bytes"]
+
+
 @pytest.mark.parametrize("as_pandas", [False, True])
 def test_merge_insert_python_blob_dicts_and_objects(as_pandas):
     Blob = pytest.importorskip("lance.blob").Blob

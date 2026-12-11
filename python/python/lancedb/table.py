@@ -10590,6 +10590,7 @@ class AsyncTable:
                 use_index=merge._use_index,
                 use_rte=merge._use_rte,
                 validate_single_shard=merge._validate_single_shard,
+                allow_external_blob_outside_bases=merge._allow_external_blob_outside_bases,
             ),
             retries=retries,
         )
