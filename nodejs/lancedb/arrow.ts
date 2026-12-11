@@ -751,8 +751,8 @@ export class MakeArrowTableOptions {
  * A `Date` is rounded down to the unit of its timestamp column, including dates
  * before 1970.  For example, a column in seconds drops the milliseconds.
  *
- * Integer columns of any width accept both `number` and `bigint` values, also inside
- * lists, maps and structs.
+ * Integer, time and duration columns of any width accept both `number` and
+ * `bigint` values, also inside lists, maps and structs.
  *
  * If a schema is not provided then the types will be inferred and the field order
  * will be controlled by the order of properties in the first record.  If a type
@@ -1438,17 +1438,34 @@ function makeTimestampListVector(
 }
 
 /**
+ * The bit width of the integers that store a value of `type`, for integer,
+ * time and duration types; undefined for other types.
+ */
+function integerBitWidth(type: DataType): number | undefined {
+  if (DataType.isInt(type) || DataType.isTime(type)) {
+    return type.bitWidth;
+  }
+  if (DataType.isDuration(type)) {
+    return 64;
+  }
+  return undefined;
+}
+
+/**
  * Returns a function that converts the integers in a value of type `type` to
  * the JS type Arrow's builder needs: bigint for 64-bit columns and number for
- * the others.  Integers inside lists, maps and structs are included.
+ * the others.  Time and duration columns are stored as integers, so they are
+ * converted the same way.  Integers inside lists, maps and structs are
+ * included.
  *
  * Returns undefined when the type holds no integers.
  */
 function integerConverter(
   type: DataType,
 ): ((value: unknown) => unknown) | undefined {
-  if (DataType.isInt(type)) {
-    return type.bitWidth === 64
+  const bitWidth = integerBitWidth(type);
+  if (bitWidth !== undefined) {
+    return bitWidth === 64
       ? // wrap in BigInt to avoid bug: https://github.com/apache/arrow/issues/40051
         (value) => (typeof value === "number" ? BigInt(value) : value)
       : // Similarly, bigint isn't supported for 16 or 32-bit ints.

@@ -1176,6 +1176,65 @@ describe.each(arrowVersions)(
       },
     );
 
+    it.each([
+      ["Duration", new arrow.DurationMillisecond(), 64],
+      ["Time64", new arrow.TimeNanosecond(), 64],
+      ["Time32", new arrow.TimeMillisecond(), 32],
+    ])(
+      "accepts number and bigint for %s values",
+      async (_name, type, bitWidth) => {
+        const db = await connect(tmpDir.name);
+        const schema = new arrow.Schema([
+          new arrow.Field("id", new arrow.Int32(), true),
+          new arrow.Field("value", type, true),
+          new arrow.Field(
+            "list",
+            new arrow.List(new arrow.Field("item", type, true)),
+            true,
+          ),
+          new arrow.Field(
+            "struct",
+            new arrow.Struct([new arrow.Field("v", type, true)]),
+            true,
+          ),
+        ]);
+        const rows = [
+          { id: 1, value: 5, list: [1, 2n, null], struct: { v: 3 } },
+          { id: 2, value: 6n, list: null, struct: { v: 4n } },
+        ];
+
+        const table = await db.createTable("times", rows, { schema });
+        await table.add(rows);
+        await table
+          .mergeInsert("id")
+          .whenMatchedUpdateAll()
+          .execute([{ ...rows[0], value: 7 }]);
+
+        const int = (value: number) =>
+          bitWidth === 64 ? BigInt(value) : value;
+        const first = await table.query().where("id = 1").toArray();
+        expect(first).toHaveLength(2);
+        for (const row of first) {
+          expect(row.value).toEqual(int(7));
+          expect([...row.list]).toEqual([int(1), int(2), null]);
+          expect(row.struct.v).toEqual(int(3));
+        }
+        const second = await table.query().where("id = 2").toArray();
+        expect(second).toHaveLength(2);
+        for (const row of second) {
+          expect(row.value).toEqual(int(6));
+          expect(row.list).toBeNull();
+          expect(row.struct.v).toEqual(int(4));
+        }
+
+        if (bitWidth === 64) {
+          await expect(table.add([{ id: 3, value: 1.5 }])).rejects.toThrow(
+            "not an integer",
+          );
+        }
+      },
+    );
+
     it("keeps all properties of structs whose integers are converted", async () => {
       const struct = new arrow.Struct([
         new arrow.Field("n", new arrow.Int64(), true),
