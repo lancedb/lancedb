@@ -2284,3 +2284,55 @@ async def test_structured_fts_query_respects_columns_async_and_hybrid(tmp_path):
             table.query().nearest_to([0.0, 0.0]).nearest_to_text(
                 query, columns=bad_cols
             )
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        MatchQuery("apple", max_expansions=51),
+        MatchQuery("apple", fuzziness=1),
+        MatchQuery("apple", document_granularity=DocumentGranularity.ROW),
+    ],
+)
+def test_explicit_fts_columns_preserve_match_ranking(tmp_path, query):
+    table = ldb.connect(tmp_path).create_table(
+        "docs",
+        [
+            {
+                "id": 1,
+                "vector": [0.0, 0.0],
+                "title": "apple filler filler filler filler",
+                "body": "apple filler filler filler filler",
+            },
+            {
+                "id": 2,
+                "vector": [0.0, 0.0],
+                "title": "apple apple filler filler filler",
+                "body": "banana filler filler filler filler",
+            },
+            {
+                "id": 3,
+                "vector": [0.0, 0.0],
+                "title": "banana filler filler filler filler",
+                "body": "apple apple filler filler filler",
+            },
+            {
+                "id": 4,
+                "vector": [0.0, 0.0],
+                "title": "banana filler filler filler filler",
+                "body": "banana filler filler filler filler",
+            },
+        ],
+    )
+    for col in ("title", "body"):
+        table.create_index(col, config=FTS())
+
+    implicit = table.search(query).select(["id", "_score"]).limit(1).to_list()
+    explicit = (
+        table.search(query, fts_columns=["title", "body"])
+        .select(["id", "_score"])
+        .limit(1)
+        .to_list()
+    )
+    assert explicit == implicit
+    assert explicit[0]["id"] != 1
