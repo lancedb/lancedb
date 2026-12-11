@@ -396,6 +396,75 @@ impl ScalarUDFImpl for RestoreValidityUdf {
 }
 
 /// `data_type` with every field nested inside it marked nullable.
+fn list_item_field(data_type: &DataType) -> Option<&FieldRef> {
+    match data_type {
+        DataType::List(item)
+        | DataType::LargeList(item)
+        | DataType::FixedSizeList(item, _)
+        | DataType::ListView(item)
+        | DataType::LargeListView(item) => Some(item),
+        _ => None,
+    }
+}
+
+fn has_explicit_extension(field: &Field) -> bool {
+    if field.extension_type_name().is_some() || field.extension_type_metadata().is_some() {
+        return true;
+    }
+    match field.data_type() {
+        DataType::List(item)
+        | DataType::LargeList(item)
+        | DataType::FixedSizeList(item, _)
+        | DataType::ListView(item)
+        | DataType::LargeListView(item)
+        | DataType::Map(item, _)
+        | DataType::RunEndEncoded(_, item) => has_explicit_extension(item),
+        DataType::Struct(children) => children.iter().any(|c| has_explicit_extension(c)),
+        DataType::Union(fields, _) => fields.iter().any(|(_, f)| has_explicit_extension(f)),
+        _ => false,
+    }
+}
+
+fn unwrap_dictionary(data_type: &DataType) -> &DataType {
+    match data_type {
+        DataType::Dictionary(_, value) => unwrap_dictionary(value),
+        other => other,
+    }
+}
+
+fn has_conflicting_extension_types(input: &Field, in_dt: &DataType, tbl_dt: &DataType) -> bool {
+    let in_dt = unwrap_dictionary(in_dt);
+    let tbl_dt = unwrap_dictionary(tbl_dt);
+
+    match (in_dt, tbl_dt) {
+        (DataType::RunEndEncoded(_, in_val), DataType::RunEndEncoded(_, tbl_val)) => {
+            has_conflicting_extension(in_val, tbl_val)
+        }
+        (DataType::RunEndEncoded(_, in_val), _) => {
+            has_conflicting_extension_types(in_val, in_val.data_type(), tbl_dt)
+        }
+        (_, DataType::RunEndEncoded(_, tbl_val)) => {
+            has_conflicting_extension_types(input, in_dt, tbl_val.data_type())
+        }
+        (DataType::Map(in_entry, _), DataType::Map(tbl_entry, _)) => {
+            has_conflicting_extension(in_entry, tbl_entry)
+        }
+        (DataType::Struct(in_children), DataType::Struct(tbl_children)) => {
+            tbl_children.iter().any(|tbl_child| {
+                in_children
+                    .iter()
+                    .find(|in_child| in_child.name() == tbl_child.name())
+                    .is_some_and(|in_child| has_conflicting_extension(in_child, tbl_child))
+            })
+        }
+        _ => match (list_item_field(in_dt), list_item_field(tbl_dt)) {
+            (Some(in_item), Some(tbl_item)) => has_conflicting_extension(in_item, tbl_item),
+            (None, None) if !in_dt.is_nested() && !tbl_dt.is_nested() => false,
+            _ => has_explicit_extension(input),
+        },
+    }
+}
+
 fn has_conflicting_extension(input: &Field, target: &Field) -> bool {
     if is_json_field(target) || target.is_blob_v2() {
         return false;
@@ -409,25 +478,7 @@ fn has_conflicting_extension(input: &Field, target: &Field) -> bool {
     if name_conflict || meta_conflict {
         return true;
     }
-    match (input.data_type(), target.data_type()) {
-        (DataType::List(in_item), DataType::List(tbl_item))
-        | (DataType::LargeList(in_item), DataType::LargeList(tbl_item))
-        | (DataType::FixedSizeList(in_item, _), DataType::FixedSizeList(tbl_item, _))
-        | (DataType::ListView(in_item), DataType::ListView(tbl_item))
-        | (DataType::LargeListView(in_item), DataType::LargeListView(tbl_item))
-        | (DataType::Map(in_item, _), DataType::Map(tbl_item, _)) => {
-            has_conflicting_extension(in_item, tbl_item)
-        }
-        (DataType::Struct(in_children), DataType::Struct(tbl_children)) => {
-            tbl_children.iter().any(|tbl_child| {
-                in_children
-                    .iter()
-                    .find(|in_child| in_child.name() == tbl_child.name())
-                    .is_some_and(|in_child| has_conflicting_extension(in_child, tbl_child))
-            })
-        }
-        _ => false,
-    }
+    has_conflicting_extension_types(input, input.data_type(), target.data_type())
 }
 
 fn relax_nested_nullability(data_type: &DataType) -> DataType {
@@ -2195,6 +2246,68 @@ mod tests {
         assert!(
             matches!(err, crate::Error::InvalidInput { .. }),
             "expected InvalidInput for conflicting nested extension metadata, got: {err}"
+        );
+        assert_eq!(table.count_rows(None).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_table_add_rejects_cross_list_conflicting_extension_metadata_on_cast() {
+        use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
+
+        let ext = |name: &str, meta: Option<&str>| {
+            let mut m = HashMap::from([(EXTENSION_TYPE_NAME_KEY.to_string(), name.to_string())]);
+            if let Some(meta) = meta {
+                m.insert(EXTENSION_TYPE_METADATA_KEY.to_string(), meta.to_string());
+            }
+            m
+        };
+
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let db = crate::connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let outer_meta = ext("my.geometry_list", None);
+        let table_item = Arc::new(
+            Field::new("item", DataType::LargeBinary, true)
+                .with_metadata(ext("geoarrow.wkb", Some(r#"{"crs":"EPSG:4326"}"#))),
+        );
+        let table_schema = Arc::new(Schema::new(vec![
+            Field::new("geoms", DataType::List(table_item), true).with_metadata(outer_meta.clone()),
+        ]));
+        let table = db
+            .create_empty_table("cross_list_geo_table", table_schema)
+            .execute()
+            .await
+            .unwrap();
+
+        let input_item = Arc::new(
+            Field::new("item", DataType::Binary, true)
+                .with_metadata(ext("geoarrow.wkb", Some(r#"{"crs":"EPSG:3857"}"#))),
+        );
+        let values = Arc::new(arrow_array::BinaryArray::from(vec![Some(
+            b"\x01\x01\x00\x00\x00".as_slice(),
+        )]));
+        let list = arrow_array::LargeListArray::new(
+            input_item.clone(),
+            OffsetBuffer::new(vec![0, 1].into()),
+            values,
+            None,
+        );
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("geoms", DataType::LargeList(input_item), true)
+                    .with_metadata(outer_meta),
+            ])),
+            vec![Arc::new(list)],
+        )
+        .unwrap();
+
+        let err = table.add(batch).execute().await.unwrap_err();
+        assert!(
+            matches!(err, crate::Error::InvalidInput { .. }),
+            "expected InvalidInput for conflicting cross-list extension metadata, got: {err}"
         );
         assert_eq!(table.count_rows(None).await.unwrap(), 0);
     }
