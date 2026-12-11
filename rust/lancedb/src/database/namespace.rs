@@ -447,28 +447,10 @@ impl Database for LanceNamespaceDatabase {
 
                         let caller_grants =
                             write_params.base_store_params.clone().unwrap_or_default();
-                        let mut grants = caller_grants.clone();
-                        if let Some(initial_bases) = write_params.initial_bases.as_deref() {
-                            for base in initial_bases {
-                                let already_granted =
-                                    caller_grants.iter().any(|(prefix, params)| {
-                                        lance_io::object_store::storage_prefix_match(
-                                            prefix,
-                                            &base.path,
-                                            params.storage_options(),
-                                        )
-                                        .ok()
-                                        .flatten()
-                                        .is_some()
-                                    });
-                                if !already_granted {
-                                    grants
-                                        .entry(base.path.clone())
-                                        .or_insert_with(ObjectStoreParams::default);
-                                }
-                            }
-                        }
-                        grants
+                        crate::database::authorize_initial_base_paths(
+                            &caller_grants,
+                            write_params.initial_bases.as_deref(),
+                        )
                     } else {
                         HashMap::new()
                     };
@@ -3315,6 +3297,305 @@ mod tests {
                         && !opts.contains_key("vended_key")
                 ),
             "child base read must use parent grant without namespace overlay: {parent_observed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn namespace_open_refreshes_expired_base_scoped_credentials_without_primary_fallback() {
+        use arrow_array::{Int32Array, RecordBatch};
+        use arrow_schema::{DataType, Field, Schema};
+        use futures::TryStreamExt;
+        use lance_namespace::models::{
+            DeclareTableRequest, DeclareTableResponse, DescribeTableRequest, DescribeTableResponse,
+        };
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct SpyStoreProvider {
+            inner: Arc<dyn lance_io::object_store::ObjectStoreProvider>,
+            observed: Arc<Mutex<Vec<(String, HashMap<String, String>)>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl lance_io::object_store::ObjectStoreProvider for SpyStoreProvider {
+            async fn new_store(
+                &self,
+                base_path: url::Url,
+                params: &ObjectStoreParams,
+            ) -> lance::Result<lance_io::object_store::ObjectStore> {
+                let resolved = if let Some(accessor) = params.get_accessor() {
+                    accessor.get_storage_options().await?.0
+                } else {
+                    HashMap::new()
+                };
+                self.observed
+                    .lock()
+                    .unwrap()
+                    .push((base_path.to_string(), resolved));
+                self.inner.new_store(base_path, params).await
+            }
+
+            fn extract_path(&self, url: &url::Url) -> lance::Result<object_store::path::Path> {
+                self.inner.extract_path(url)
+            }
+
+            fn calculate_object_store_prefix(
+                &self,
+                url: &url::Url,
+                storage_options: Option<&HashMap<String, String>>,
+            ) -> lance::Result<String> {
+                self.inner
+                    .calculate_object_store_prefix(url, storage_options)
+            }
+        }
+
+        #[derive(Debug)]
+        struct ExpiringBaseVendingNamespace {
+            inner: Arc<dyn LanceNamespace>,
+            base1_token: Mutex<String>,
+            base1_expiry: Mutex<String>,
+            base2_expiry: String,
+            describe_calls: AtomicUsize,
+        }
+
+        impl ExpiringBaseVendingNamespace {
+            fn current_options(&self) -> HashMap<String, String> {
+                HashMap::from([
+                    ("primary_marker".to_string(), "primary-only".to_string()),
+                    ("expires_at_millis".to_string(), self.base2_expiry.clone()),
+                    (
+                        "base_1.session_marker".to_string(),
+                        self.base1_token.lock().unwrap().clone(),
+                    ),
+                    (
+                        "base_1.expires_at_millis".to_string(),
+                        self.base1_expiry.lock().unwrap().clone(),
+                    ),
+                    ("base_2.session_marker".to_string(), "valid-b2".to_string()),
+                    (
+                        "base_2.expires_at_millis".to_string(),
+                        self.base2_expiry.clone(),
+                    ),
+                ])
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl LanceNamespace for ExpiringBaseVendingNamespace {
+            fn namespace_id(&self) -> String {
+                format!("expiring-base-vending:{}", self.inner.namespace_id())
+            }
+
+            async fn declare_table(
+                &self,
+                request: DeclareTableRequest,
+            ) -> lance_core::Result<DeclareTableResponse> {
+                let mut resp = self.inner.declare_table(request).await?;
+                resp.storage_options = Some(self.current_options());
+                Ok(resp)
+            }
+
+            async fn describe_table(
+                &self,
+                request: DescribeTableRequest,
+            ) -> lance_core::Result<DescribeTableResponse> {
+                self.describe_calls.fetch_add(1, Ordering::SeqCst);
+                let mut resp = self.inner.describe_table(request).await?;
+                resp.storage_options = Some(self.current_options());
+                Ok(resp)
+            }
+        }
+
+        let future_expiry = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 3_600_000)
+            .to_string();
+
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let make_session = || {
+            let registry = lance_io::object_store::ObjectStoreRegistry::default();
+            let base_provider = registry
+                .get_provider("shared-memory")
+                .expect("shared-memory provider should be registered");
+            registry.insert(
+                "spy-refresh",
+                Arc::new(SpyStoreProvider {
+                    inner: base_provider,
+                    observed: observed.clone(),
+                }),
+            );
+            Arc::new(lance::session::Session::new(0, 0, Arc::new(registry)))
+        };
+
+        let ns_dir = tempfile::tempdir().unwrap();
+        let inner_ns = Arc::new(
+            lance_namespace_impls::DirectoryNamespaceBuilder::new(ns_dir.path().to_str().unwrap())
+                .build()
+                .await
+                .unwrap(),
+        );
+        let ns = Arc::new(ExpiringBaseVendingNamespace {
+            inner: inner_ns,
+            base1_token: Mutex::new("expired-b1".to_string()),
+            base1_expiry: Mutex::new("1".to_string()),
+            base2_expiry: future_expiry.clone(),
+            describe_calls: AtomicUsize::new(0),
+        });
+        let ns_client: Arc<dyn LanceNamespace> = ns.clone();
+
+        let run_id = uuid::Uuid::new_v4();
+        let base1_uri = format!("spy-refresh://bucket-a-{run_id}/media");
+        let base2_uri = format!("spy-refresh://bucket-b-{run_id}/archive");
+
+        let make_db = || {
+            LanceNamespaceDatabase::from_namespace_client(
+                ns_client.clone(),
+                "expiring-base-refresh".into(),
+                HashMap::new(),
+                HashMap::new(),
+                None,
+                Some(make_session()),
+                HashSet::new(),
+            )
+        };
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch1 = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![10, 11]))],
+        )
+        .unwrap();
+        let batch2 =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![20, 21]))]).unwrap();
+
+        let created = make_db()
+            .create_table(crate::database::CreateTableRequest {
+                name: "items".into(),
+                namespace_path: vec![],
+                data: Box::new(batch1),
+                mode: crate::database::CreateTableMode::Create,
+                write_options: crate::table::WriteOptions {
+                    lance_write_params: Some(lance::dataset::WriteParams {
+                        initial_bases: Some(vec![
+                            lance_table::format::BasePath {
+                                id: 1,
+                                name: Some("media".to_string()),
+                                path: base1_uri.clone(),
+                                is_dataset_root: false,
+                            },
+                            lance_table::format::BasePath {
+                                id: 2,
+                                name: Some("archive".to_string()),
+                                path: base2_uri.clone(),
+                                is_dataset_root: false,
+                            },
+                        ]),
+                        target_bases: Some(vec![1]),
+                        ..Default::default()
+                    }),
+                },
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap();
+        crate::table::AddDataBuilder::new(created.clone(), Box::new(batch2), None)
+            .write_options(crate::table::WriteOptions {
+                lance_write_params: Some(lance::dataset::WriteParams {
+                    mode: lance::dataset::WriteMode::Append,
+                    target_bases: Some(vec![2]),
+                    session: Some(make_session()),
+                    ..Default::default()
+                }),
+            })
+            .execute()
+            .await
+            .unwrap();
+
+        // Open with bare exact-path grants while base_1 is initially expired.
+        observed.lock().unwrap().clear();
+        let opened = make_db()
+            .open_table_with_base_store_params(
+                OpenTableRequest {
+                    name: "items".into(),
+                    namespace_path: vec![],
+                    index_cache_size: None,
+                    lance_read_params: None,
+                    location: None,
+                    namespace_client: None,
+                    managed_versioning: None,
+                },
+                HashMap::from([
+                    (base1_uri.clone(), ObjectStoreParams::default()),
+                    (base2_uri.clone(), ObjectStoreParams::default()),
+                ]),
+            )
+            .await
+            .unwrap();
+
+        // Rotate base_1 to fresh credentials before the first read.
+        let calls_before_read = ns.describe_calls.load(Ordering::SeqCst);
+        *ns.base1_token.lock().unwrap() = "fresh-b1".to_string();
+        *ns.base1_expiry.lock().unwrap() = future_expiry;
+        observed.lock().unwrap().clear();
+
+        let mut stream = opened
+            .query(
+                &crate::table::AnyQuery::Query(Default::default()),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        while let Some(batch) = stream.try_next().await.unwrap() {
+            let col = batch
+                .column_by_name("id")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            ids.extend(col.values().iter().copied());
+        }
+        ids.sort();
+        assert_eq!(ids, vec![10, 11, 20, 21]);
+        assert!(
+            ns.describe_calls.load(Ordering::SeqCst) > calls_before_read,
+            "expired base_1 credentials must trigger namespace describe_table refresh"
+        );
+
+        let recorded = observed.lock().unwrap().clone();
+        let b1_seen: Vec<_> = recorded
+            .iter()
+            .filter(|(uri, _)| uri.starts_with(&base1_uri))
+            .collect();
+        let b2_seen: Vec<_> = recorded
+            .iter()
+            .filter(|(uri, _)| uri.starts_with(&base2_uri))
+            .collect();
+        assert!(
+            !b1_seen.is_empty(),
+            "expected base_1 store opens: {recorded:?}"
+        );
+        assert!(
+            !b2_seen.is_empty(),
+            "expected base_2 store opens: {recorded:?}"
+        );
+        assert!(
+            b1_seen.iter().all(|(_, opts)| {
+                opts.get("session_marker").map(String::as_str) == Some("fresh-b1")
+                    && !opts.contains_key("primary_marker")
+            }),
+            "base_1 must refresh to fresh-b1 without leaking primary keys: {b1_seen:?}"
+        );
+        assert!(
+            b2_seen.iter().all(|(_, opts)| {
+                opts.get("session_marker").map(String::as_str) == Some("valid-b2")
+                    && !opts.contains_key("primary_marker")
+            }),
+            "base_2 must remain isolated to valid-b2 without leaking primary keys: {b2_seen:?}"
         );
     }
 }

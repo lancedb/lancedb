@@ -312,6 +312,65 @@ than copying them, so it is fast and cheap regardless of table size. It is the
 practical way to branch an experiment off a known version, or to pin a training
 set to the exact version a model saw.
 
+Reads are **default-deny** for external storage prefixes. If a shallow clone's
+source table lives under the same database root, reopening it works
+automatically via the database root grant. If the source lives outside the
+database root (for example, another bucket or directory), grant that external
+prefix explicitly with independent storage options when reopening — primary
+table credentials are never inherited into external bases:
+
+<CodeGroup>
+```python Python icon="python"
+# Authorize the external source prefix with its own storage options.
+reopened = db.open_table(
+    "docs_snapshot",
+    base_store_params={"s3://source-bucket/db": {"region": "us-west-2"}},
+)
+
+# Legacy read opt-in (trusted tables only, when ungranted bases or
+# unregistered base_id = 0 external blobs must be read). Separate from
+# the write-time allow_external_blob_outside_bases opt-in on create/add.
+legacy = db.open_table("docs_snapshot", allow_external_blob_outside_bases=True)
+```
+
+```typescript TypeScript icon="square-js"
+// Authorize the external source prefix with its own storage options.
+const reopened = await db.openTable("docs_snapshot", undefined, {
+  baseStoreParams: {
+    "s3://source-bucket/db": { region: "us-west-2" },
+  },
+});
+
+// Legacy read opt-in (trusted tables only; separate from the write-time
+// allowExternalBlobOutsideBases opt-in on createTable/add).
+const legacy = await db.openTable("docs_snapshot", undefined, {
+  allowExternalBlobOutsideBases: true,
+});
+```
+
+```rust Rust icon="rust"
+use std::collections::HashMap;
+
+// Authorize the external source prefix with its own storage options.
+let reopened = db
+    .open_table("docs_snapshot")
+    .with_base_storage_options(
+        "s3://source-bucket/db",
+        HashMap::from([("region".to_string(), "us-west-2".to_string())]),
+    )
+    .execute()
+    .await?;
+
+// Legacy read opt-in (trusted tables only; separate from the write-time
+// WriteParams::allow_external_blob_outside_bases opt-in).
+let legacy = db
+    .open_table("docs_snapshot")
+    .allow_external_blob_outside_bases(true)
+    .execute()
+    .await?;
+```
+</CodeGroup>
+
 <Warning>
 A shallow clone depends on the source's files continuing to exist. If the source
 is [compacted](/maintenance/compaction) past the retention window, the version

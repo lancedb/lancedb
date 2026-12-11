@@ -1019,44 +1019,25 @@ pub trait Database:
     async fn namespace_client_config(&self) -> Result<(String, HashMap<String, String>)>;
 }
 
-/// Build explicit per-base read grants for an `ExistOk` retry of a `create_table`
-/// request with `initial_bases`, matching Lance's `assign_initial_base_ids` and
-/// `read_params_for_registered_write_base` semantics:
+/// Build bare exact-path read grants for `initial_bases` on an `ExistOk` retry
+/// without guessing manifest base IDs from request order.
 ///
-/// - Assigns final IDs to auto-ID (`id == 0`) bases before extracting `base_<id>.*`.
-/// - Checks pre-existing `caller_grants` separately from generated entries so
-///   nested `initial_bases` in the same request keep independent per-base options.
-/// - Extracts only static `base_<id>.*` keys; primary credentials never propagate.
-pub(crate) fn base_store_params_for_initial_bases(
+/// - Preserves all pre-existing `caller_grants` intact.
+/// - Checks only pre-existing `caller_grants` (never entries added in this
+///   loop) so nested `initial_bases` in the same request stay independently
+///   authorized.
+/// - Leaves `base_<id>.*` credential resolution to post-load manifest binding,
+///   which resolves strictly by the existing manifest's authoritative `(id, path)`.
+pub(crate) fn authorize_initial_base_paths(
     caller_grants: &HashMap<String, ObjectStoreParams>,
     initial_bases: Option<&[lance_table::format::BasePath]>,
-    effective_options: &HashMap<String, String>,
 ) -> HashMap<String, ObjectStoreParams> {
     let mut grants = caller_grants.clone();
     let Some(initial_bases) = initial_bases else {
         return grants;
     };
 
-    let mut used_ids: std::collections::BTreeSet<u32> = initial_bases
-        .iter()
-        .filter(|base| base.id > 0)
-        .map(|base| base.id)
-        .collect();
-    let mut next_id: u32 = 1;
-
     for base in initial_bases {
-        let assigned_id = if base.id > 0 {
-            base.id
-        } else {
-            while used_ids.contains(&next_id) {
-                next_id = next_id.saturating_add(1);
-            }
-            let id = next_id;
-            used_ids.insert(id);
-            next_id = next_id.saturating_add(1);
-            id
-        };
-
         // Respect pre-existing caller prefix grants, but never let a generated
         // entry for an earlier base in this same request shadow a nested base.
         let already_granted = caller_grants.iter().any(|(prefix, params)| {
@@ -1069,25 +1050,11 @@ pub(crate) fn base_store_params_for_initial_bases(
             .flatten()
             .is_some()
         });
-        if already_granted {
-            continue;
+        if !already_granted {
+            grants
+                .entry(base.path.clone())
+                .or_insert_with(ObjectStoreParams::default);
         }
-        let options: HashMap<String, String> = effective_options
-            .iter()
-            .filter_map(|(key, value)| {
-                let (id, name) = lance_io::object_store::parse_base_scoped_key(key)?;
-                (id == assigned_id).then(|| (name.to_owned(), value.clone()))
-            })
-            .collect();
-        let params = ObjectStoreParams {
-            storage_options_accessor: (!options.is_empty()).then(|| {
-                Arc::new(
-                    lance_io::object_store::StorageOptionsAccessor::with_static_options(options),
-                )
-            }),
-            ..Default::default()
-        };
-        grants.insert(base.path.clone(), params);
     }
 
     grants
@@ -1098,7 +1065,7 @@ mod initial_base_tests {
     use super::*;
 
     #[test]
-    fn base_store_params_for_initial_bases_assigns_auto_ids_and_keeps_nested_independent() {
+    fn authorize_initial_base_paths_keeps_nested_independent_and_preserves_caller_grants() {
         let parent = "file:///tmp/nested-root";
         let child = "file:///tmp/nested-root/child";
         let explicit = "file:///tmp/explicit-base";
@@ -1116,28 +1083,24 @@ mod initial_base_tests {
         )]);
 
         let initial_bases = vec![
-            // Explicit id 2 reserves 2 before auto IDs are assigned.
             lance_table::format::BasePath {
                 id: 2,
                 name: Some("explicit".to_string()),
                 path: explicit.to_string(),
                 is_dataset_root: false,
             },
-            // Auto ID -> 1
             lance_table::format::BasePath {
                 id: 0,
                 name: Some("parent".to_string()),
                 path: parent.to_string(),
                 is_dataset_root: false,
             },
-            // Auto ID -> 3 (skips reserved 2), nested under parent
             lance_table::format::BasePath {
                 id: 0,
                 name: Some("child".to_string()),
                 path: child.to_string(),
                 is_dataset_root: false,
             },
-            // Covered by pre-existing caller prefix grant
             lance_table::format::BasePath {
                 id: 0,
                 name: Some("covered".to_string()),
@@ -1145,61 +1108,28 @@ mod initial_base_tests {
                 is_dataset_root: false,
             },
         ];
-        let effective_options = HashMap::from([
-            (
-                "aws_secret_access_key".to_string(),
-                "primary-secret".to_string(),
-            ),
-            ("base_1.opt".to_string(), "parent-opt".to_string()),
-            ("base_2.opt".to_string(), "explicit-opt".to_string()),
-            ("base_3.opt".to_string(), "child-opt".to_string()),
-            (
-                "base_4.opt".to_string(),
-                "ignored-because-caller-grant".to_string(),
-            ),
-        ]);
 
-        let grants = base_store_params_for_initial_bases(
-            &caller_grants,
-            Some(&initial_bases),
-            &effective_options,
-        );
+        let grants = authorize_initial_base_paths(&caller_grants, Some(&initial_bases));
 
-        assert_eq!(
-            grants
-                .get(parent)
-                .and_then(ObjectStoreParams::storage_options),
-            Some(&HashMap::from([(
-                "opt".to_string(),
-                "parent-opt".to_string()
-            )]))
-        );
-        assert_eq!(
-            grants
-                .get(explicit)
-                .and_then(ObjectStoreParams::storage_options),
-            Some(&HashMap::from([(
-                "opt".to_string(),
-                "explicit-opt".to_string()
-            )]))
-        );
-        assert_eq!(
-            grants
-                .get(child)
-                .and_then(ObjectStoreParams::storage_options),
-            Some(&HashMap::from([(
-                "opt".to_string(),
-                "child-opt".to_string()
-            )]))
-        );
+        for path in [parent, child, explicit] {
+            let params = grants.get(path).expect("bare path grant must exist");
+            assert!(
+                params.storage_options().is_none(),
+                "bare path grant must defer option binding to manifest resolution: {path}"
+            );
+        }
         assert!(
             !grants.contains_key(caller_covered),
             "pre-existing caller prefix grant must not be shadowed"
         );
-        for params in grants.values() {
-            if let Some(opts) = params.storage_options() {
-                assert!(!opts.contains_key("aws_secret_access_key"));
-            }
-        }
+        assert_eq!(
+            grants
+                .get("file:///tmp/caller-root")
+                .and_then(ObjectStoreParams::storage_options),
+            Some(&HashMap::from([(
+                "opt".to_string(),
+                "from-caller".to_string()
+            )]))
+        );
     }
 }

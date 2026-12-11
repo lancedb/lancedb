@@ -299,6 +299,51 @@ describe.each(arrowVersions)(
       expect(await pinned.countRows()).toBe(4); // writable again
     });
 
+    it("should open historical versions and independent branches after main adds an external base", async () => {
+      const dbDir = tmp.dirSync({ unsafeCleanup: true });
+      const mediaDir = tmp.dirSync({ unsafeCleanup: true });
+      try {
+        const db = await connect(dbDir.name);
+        const main = await db.createTable("ext_base_snapshot", [{ id: 1 }]);
+        const mainV1 = await main.version();
+        const exp = await (await main.branches()).create("exp");
+        await exp.add([{ id: 2 }]);
+
+        const mediaUri = pathToFileURL(mediaDir.name).href;
+        await main.addBases(mediaUri);
+
+        // Latest main now references the external base and rejects without a grant.
+        await expect(db.openTable("ext_base_snapshot")).rejects.toThrow(
+          /authorize its prefix with base_store_params/,
+        );
+
+        // Both the independent branch and the earlier main version do not reference
+        // the external base and must open directly without granting main's base.
+        const openedExp = await db.openTable("ext_base_snapshot", undefined, {
+          branch: "exp",
+        });
+        expect(openedExp.currentBranch()).toBe("exp");
+        expect(await openedExp.countRows()).toBe(2);
+
+        const openedV1 = await db.openTable("ext_base_snapshot", undefined, {
+          version: mainV1,
+        });
+        expect(openedV1.currentBranch()).toBeNull();
+        expect(await openedV1.countRows()).toBe(1);
+
+        const openedMainV1 = await db.openTable(
+          "ext_base_snapshot",
+          undefined,
+          { branch: "main", version: mainV1 },
+        );
+        expect(openedMainV1.currentBranch()).toBeNull();
+        expect(await openedMainV1.countRows()).toBe(1);
+      } finally {
+        dbDir.removeCallback();
+        mediaDir.removeCallback();
+      }
+    });
+
     it("rejects invalid branch inputs", async () => {
       const branches = await table.branches();
       await expect(branches.create("")).rejects.toThrow("non-empty");

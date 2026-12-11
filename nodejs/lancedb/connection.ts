@@ -829,6 +829,16 @@ export class LocalConnection extends Connection {
     namespacePath?: string[],
     options?: Partial<OpenTableOptions>,
   ): Promise<Table> {
+    if (options?.version !== undefined && options.version !== null) {
+      validateNonNegativeInteger(options.version, "version");
+    }
+    // "main" is the default branch, so treat it as no branch. Pass branch and
+    // version into the native OpenTableBuilder so the selected snapshot is
+    // resolved on initial load without opening latest main first.
+    const branch =
+      options?.branch != null && options.branch !== "main"
+        ? options.branch
+        : undefined;
     const innerTable = await this.inner.openTable(
       name,
       namespacePath ?? [],
@@ -836,22 +846,11 @@ export class LocalConnection extends Connection {
       options?.indexCacheSize,
       cleanseBaseStoreParams(options?.baseStoreParams),
       options?.allowExternalBlobOutsideBases,
+      branch,
+      options?.version,
     );
 
-    let table: Table = new LocalTable(innerTable);
-    // "main" is the default branch, so treat it as no branch. On a real branch,
-    // scope and pin in one step (yielding "version V of branch B"); otherwise
-    // pin the version, if any, against main.
-    const branch =
-      options?.branch != null && options.branch !== "main"
-        ? options.branch
-        : undefined;
-    if (branch != null) {
-      table = await (await table.branches()).checkout(branch, options?.version);
-    } else if (options?.version != null) {
-      await table.checkout(options.version);
-    }
-    return table;
+    return new LocalTable(innerTable);
   }
 
   async cloneTable(

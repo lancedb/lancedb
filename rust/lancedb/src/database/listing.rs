@@ -902,6 +902,7 @@ impl ListingDatabase {
         mode: CreateTableMode,
         data_schema: &arrow_schema::Schema,
         exist_ok_base_store_params: HashMap<String, ObjectStoreParams>,
+        exist_ok_base_scoped_options: HashMap<String, String>,
     ) -> Result<Arc<dyn BaseTable>> {
         match mode {
             CreateTableMode::Create | CreateTableMode::Overwrite => {
@@ -919,7 +920,31 @@ impl ListingDatabase {
                     namespace_client: None,
                     managed_versioning: None,
                 };
-                let req = (callback)(req);
+                let mut req = (callback)(req);
+                // Forward caller static base_<id>.* options without overwriting
+                // any options or provider supplied by the ExistOk callback so
+                // NativeTable resolves them strictly against the verified
+                // existing manifest's (id, path) pairs.
+                if !exist_ok_base_scoped_options.is_empty() {
+                    let store_options = req
+                        .lance_read_params
+                        .get_or_insert_with(Default::default)
+                        .store_options
+                        .get_or_insert_with(ObjectStoreParams::default);
+                    let mut merged = store_options.storage_options().cloned().unwrap_or_default();
+                    for (k, v) in exist_ok_base_scoped_options {
+                        merged.entry(k).or_insert(v);
+                    }
+                    let provider = store_options
+                        .get_accessor()
+                        .and_then(|a| a.provider().cloned());
+                    store_options.storage_options_accessor = Some(Arc::new(match provider {
+                        Some(provider) => {
+                            StorageOptionsAccessor::with_initial_and_provider(merged, provider)
+                        }
+                        None => StorageOptionsAccessor::with_static_options(merged),
+                    }));
+                }
                 let table = if exist_ok_base_store_params.is_empty() {
                     self.open_table(req).await?
                 } else {
@@ -1245,35 +1270,39 @@ impl Database for ListingDatabase {
             .is_some_and(|grants| grants.contains_key(&self.uri));
         let overrides = take_request_creation_overrides(&mut write_params)?;
         let write_params = self.prepare_write_params(&request, write_params, overrides);
-        let exist_ok_base_store_params = if matches!(request.mode, CreateTableMode::ExistOk(_)) {
-            // Evaluate initial_bases against the effective base_store_params
-            // produced by prepare_write_params (including the implicit DB-root
-            // grant when the table lives under the DB root), so under-root
-            // initial_bases match the DB root just like first create instead of
-            // getting shadowed by a narrower empty binding.
-            let effective_grants = write_params.base_store_params.clone().unwrap_or_default();
-            let effective_options = write_params
-                .store_params
-                .as_ref()
-                .and_then(ObjectStoreParams::storage_options)
-                .cloned()
-                .unwrap_or_default();
-            let mut grants = crate::database::base_store_params_for_initial_bases(
-                &effective_grants,
-                write_params.initial_bases.as_deref(),
-                &effective_options,
-            );
-            // If the DB-root entry was synthesized by prepare_write_params
-            // rather than supplied explicitly by the caller, let
-            // open_table_with_base_grants synthesize it from the reopened
-            // ReadParams so ExistOk callback read params take effect.
-            if !caller_had_db_root_grant {
-                grants.remove(&self.uri);
-            }
-            grants
-        } else {
-            HashMap::new()
-        };
+        let (exist_ok_base_store_params, exist_ok_base_scoped_options) =
+            if matches!(request.mode, CreateTableMode::ExistOk(_)) {
+                // Separate path authorization from credential resolution:
+                // authorize requested initial_bases against effective_grants
+                // (including the implicit DB-root grant when the table lives
+                // under the DB root) as bare exact-path grants, without
+                // guessing manifest IDs from the retry's initial_bases order.
+                // Static base_<id>.* options are forwarded to open_table and
+                // bound strictly by the verified existing manifest's (id, path).
+                let effective_grants = write_params.base_store_params.clone().unwrap_or_default();
+                let mut grants = crate::database::authorize_initial_base_paths(
+                    &effective_grants,
+                    write_params.initial_bases.as_deref(),
+                );
+                // If the DB-root entry was synthesized by prepare_write_params
+                // rather than supplied explicitly by the caller, let
+                // open_table_with_base_grants synthesize it from the reopened
+                // ReadParams so ExistOk callback read params take effect.
+                if !caller_had_db_root_grant {
+                    grants.remove(&self.uri);
+                }
+                let scoped_options = write_params
+                    .store_params
+                    .as_ref()
+                    .and_then(ObjectStoreParams::storage_options)
+                    .map(
+                        crate::connection::BaseScopedOnlyStorageOptionsProvider::filter_base_scoped,
+                    )
+                    .unwrap_or_default();
+                (grants, scoped_options)
+            } else {
+                (HashMap::new(), HashMap::new())
+            };
 
         let data_schema = request.data.arrow_schema();
 
@@ -1323,6 +1352,7 @@ impl Database for ListingDatabase {
                             request.mode,
                             &data_schema,
                             exist_ok_base_store_params,
+                            exist_ok_base_scoped_options,
                         )
                         .await;
                 }
@@ -1383,6 +1413,7 @@ impl Database for ListingDatabase {
                     request.mode,
                     &data_schema,
                     exist_ok_base_store_params,
+                    exist_ok_base_scoped_options,
                 )
                 .await
             }
@@ -4984,5 +5015,339 @@ mod tests {
             "ExistOk callback must run before opening an existing table"
         );
         assert_eq!(reopened_via_callback.count_rows(None).await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn exist_ok_reordered_initial_bases_binds_by_manifest_id_and_preserves_precedence() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct SpyProvider {
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl lance_io::object_store::StorageOptionsProvider for SpyProvider {
+            async fn fetch_storage_options(
+                &self,
+            ) -> lance_core::Result<Option<HashMap<String, String>>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(HashMap::from([(
+                    "region".to_string(),
+                    "from-explicit-provider".to_string(),
+                )])))
+            }
+
+            fn provider_id(&self) -> String {
+                "listing-exist-ok-spy-provider".to_string()
+            }
+        }
+
+        let db_dir = tempdir().unwrap();
+        let ext_root = tempdir().unwrap();
+        let base_a = ext_root.path().join("base_a");
+        let base_b = ext_root.path().join("base_b");
+        std::fs::create_dir_all(&base_a).unwrap();
+        std::fs::create_dir_all(&base_b).unwrap();
+
+        let ext_root_uri = format!("file://{}", ext_root.path().to_str().unwrap());
+        let base_a_uri = format!("file://{}", base_a.to_str().unwrap());
+        let base_b_uri = format!("file://{}", base_b.to_str().unwrap());
+
+        let db = ListingDatabase::connect_with_options(&ConnectRequest {
+            uri: format!("file://{}", db_dir.path().to_str().unwrap()),
+            #[cfg(feature = "remote")]
+            client_config: Default::default(),
+            options: HashMap::new(),
+            namespace_client_properties: Default::default(),
+            manifest_enabled: false,
+            read_consistency_interval: None,
+            session: None,
+        })
+        .await
+        .unwrap();
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1, 2]))]).unwrap();
+
+        let make_base = |path: &str| lance_table::format::BasePath {
+            id: 0,
+            name: None,
+            path: path.to_string(),
+            is_dataset_root: false,
+        };
+        let scoped_store_params = || {
+            Some(ObjectStoreParams {
+                storage_options_accessor: Some(Arc::new(
+                    StorageOptionsAccessor::with_static_options(HashMap::from([
+                        ("primary_marker".to_string(), "primary-only".to_string()),
+                        ("base_1.region".to_string(), "region-a".to_string()),
+                        ("base_2.region".to_string(), "region-b".to_string()),
+                    ])),
+                )),
+                ..Default::default()
+            })
+        };
+
+        // (1) Fresh create with [A, B] assigns manifest IDs 1 -> A, 2 -> B.
+        let created = db
+            .create_table(CreateTableRequest {
+                name: "reordered".to_string(),
+                namespace_path: vec![],
+                data: Box::new(batch.clone()),
+                mode: CreateTableMode::Create,
+                write_options: crate::table::WriteOptions {
+                    lance_write_params: Some(lance::dataset::WriteParams {
+                        initial_bases: Some(vec![make_base(&base_a_uri), make_base(&base_b_uri)]),
+                        store_params: scoped_store_params(),
+                        ..Default::default()
+                    }),
+                },
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap();
+        let created_native = created.as_any().downcast_ref::<NativeTable>().unwrap();
+        let created_manifest: HashMap<u32, String> = created_native
+            .list_bases()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|b| (b.id, b.path))
+            .collect();
+        assert_eq!(
+            created_manifest,
+            HashMap::from([(1, base_a_uri.clone()), (2, base_b_uri.clone())])
+        );
+
+        // (2) ExistOk retry with reversed [B, A] must bind base_1.* -> A and base_2.* -> B
+        // using the verified manifest IDs, never request order, and never leak primary keys.
+        let retried = db
+            .create_table(CreateTableRequest {
+                name: "reordered".to_string(),
+                namespace_path: vec![],
+                data: Box::new(batch.clone()),
+                mode: CreateTableMode::exist_ok(|req| req),
+                write_options: crate::table::WriteOptions {
+                    lance_write_params: Some(lance::dataset::WriteParams {
+                        initial_bases: Some(vec![make_base(&base_b_uri), make_base(&base_a_uri)]),
+                        store_params: scoped_store_params(),
+                        ..Default::default()
+                    }),
+                },
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap();
+        let retried_native = retried.as_any().downcast_ref::<NativeTable>().unwrap();
+        let retried_opts = retried_native.base_storage_options().await.unwrap();
+        assert_eq!(
+            retried_opts
+                .get(&base_a_uri)
+                .and_then(|o| o.get("region"))
+                .map(String::as_str),
+            Some("region-a"),
+            "base 1 (A) must keep base_1.region even when retry reorders [B, A]: {retried_opts:?}"
+        );
+        assert_eq!(
+            retried_opts
+                .get(&base_b_uri)
+                .and_then(|o| o.get("region"))
+                .map(String::as_str),
+            Some("region-b"),
+            "base 2 (B) must keep base_2.region even when retry reorders [B, A]: {retried_opts:?}"
+        );
+        for uri in [&base_a_uri, &base_b_uri] {
+            assert!(
+                !retried_opts[uri].contains_key("primary_marker"),
+                "primary options must never leak into external base {uri}: {retried_opts:?}"
+            );
+        }
+
+        // (3) ExistOk callback options win over request base_<id>.* options.
+        let via_callback = db
+            .create_table(CreateTableRequest {
+                name: "reordered".to_string(),
+                namespace_path: vec![],
+                data: Box::new(batch.clone()),
+                mode: CreateTableMode::exist_ok(|mut req| {
+                    let read_params = req.lance_read_params.get_or_insert_with(Default::default);
+                    read_params.store_options = Some(ObjectStoreParams {
+                        storage_options_accessor: Some(Arc::new(
+                            StorageOptionsAccessor::with_static_options(HashMap::from([(
+                                "base_1.region".to_string(),
+                                "from-callback".to_string(),
+                            )])),
+                        )),
+                        ..Default::default()
+                    });
+                    req
+                }),
+                write_options: crate::table::WriteOptions {
+                    lance_write_params: Some(lance::dataset::WriteParams {
+                        initial_bases: Some(vec![make_base(&base_b_uri), make_base(&base_a_uri)]),
+                        store_params: scoped_store_params(),
+                        ..Default::default()
+                    }),
+                },
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap();
+        let cb_opts = via_callback
+            .as_any()
+            .downcast_ref::<NativeTable>()
+            .unwrap()
+            .base_storage_options()
+            .await
+            .unwrap();
+        assert_eq!(
+            cb_opts
+                .get(&base_a_uri)
+                .and_then(|o| o.get("region"))
+                .map(String::as_str),
+            Some("from-callback")
+        );
+        assert_eq!(
+            cb_opts
+                .get(&base_b_uri)
+                .and_then(|o| o.get("region"))
+                .map(String::as_str),
+            Some("region-b")
+        );
+
+        // (4) Explicit parent prefix grant and explicit provider grant stay authoritative.
+        let via_parent = db
+            .create_table(CreateTableRequest {
+                name: "reordered".to_string(),
+                namespace_path: vec![],
+                data: Box::new(batch.clone()),
+                mode: CreateTableMode::exist_ok(|req| req),
+                write_options: crate::table::WriteOptions {
+                    lance_write_params: Some(lance::dataset::WriteParams {
+                        initial_bases: Some(vec![make_base(&base_b_uri), make_base(&base_a_uri)]),
+                        store_params: scoped_store_params(),
+                        base_store_params: Some(HashMap::from([(
+                            ext_root_uri.clone(),
+                            ObjectStoreParams {
+                                storage_options_accessor: Some(Arc::new(
+                                    StorageOptionsAccessor::with_static_options(HashMap::from([(
+                                        "region".to_string(),
+                                        "from-parent-grant".to_string(),
+                                    )])),
+                                )),
+                                ..Default::default()
+                            },
+                        )])),
+                        ..Default::default()
+                    }),
+                },
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap();
+        let parent_opts = via_parent
+            .as_any()
+            .downcast_ref::<NativeTable>()
+            .unwrap()
+            .base_storage_options()
+            .await
+            .unwrap();
+        assert!(!parent_opts.contains_key(&base_a_uri));
+        assert!(!parent_opts.contains_key(&base_b_uri));
+        assert_eq!(
+            parent_opts
+                .get(&ext_root_uri)
+                .and_then(|o| o.get("region"))
+                .map(String::as_str),
+            Some("from-parent-grant")
+        );
+
+        let provider_calls = Arc::new(AtomicUsize::new(0));
+        let via_provider = db
+            .create_table(CreateTableRequest {
+                name: "reordered".to_string(),
+                namespace_path: vec![],
+                data: Box::new(batch.clone()),
+                mode: CreateTableMode::exist_ok(|req| req),
+                write_options: crate::table::WriteOptions {
+                    lance_write_params: Some(lance::dataset::WriteParams {
+                        initial_bases: Some(vec![make_base(&base_b_uri), make_base(&base_a_uri)]),
+                        store_params: scoped_store_params(),
+                        base_store_params: Some(HashMap::from([(
+                            base_a_uri.clone(),
+                            ObjectStoreParams {
+                                storage_options_accessor: Some(Arc::new(
+                                    StorageOptionsAccessor::with_provider(Arc::new(SpyProvider {
+                                        calls: provider_calls.clone(),
+                                    })),
+                                )),
+                                ..Default::default()
+                            },
+                        )])),
+                        ..Default::default()
+                    }),
+                },
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap();
+        let provider_opts = via_provider
+            .as_any()
+            .downcast_ref::<NativeTable>()
+            .unwrap()
+            .base_storage_options()
+            .await
+            .unwrap();
+        assert!(
+            !provider_opts.contains_key(&base_a_uri)
+                || !provider_opts[&base_a_uri].contains_key("region"),
+            "explicit provider grant must not be overwritten by static base_1.*: {provider_opts:?}"
+        );
+        assert_eq!(
+            provider_opts
+                .get(&base_b_uri)
+                .and_then(|o| o.get("region"))
+                .map(String::as_str),
+            Some("region-b")
+        );
+
+        // (5) Fresh create with [B, A] still assigns IDs in request order (1 -> B, 2 -> A).
+        let fresh = db
+            .create_table(CreateTableRequest {
+                name: "fresh_ba".to_string(),
+                namespace_path: vec![],
+                data: Box::new(batch),
+                mode: CreateTableMode::Create,
+                write_options: crate::table::WriteOptions {
+                    lance_write_params: Some(lance::dataset::WriteParams {
+                        initial_bases: Some(vec![make_base(&base_b_uri), make_base(&base_a_uri)]),
+                        store_params: scoped_store_params(),
+                        ..Default::default()
+                    }),
+                },
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap();
+        let fresh_native = fresh.as_any().downcast_ref::<NativeTable>().unwrap();
+        let fresh_manifest: HashMap<u32, String> = fresh_native
+            .list_bases()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|b| (b.id, b.path))
+            .collect();
+        assert_eq!(
+            fresh_manifest,
+            HashMap::from([(1, base_b_uri), (2, base_a_uri)])
+        );
     }
 }
