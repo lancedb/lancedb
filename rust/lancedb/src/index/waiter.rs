@@ -87,3 +87,77 @@ pub async fn wait_for_index(
         ),
     })
 }
+
+/// Poll the table using `list_indices()` and `index_stats()` until any one of
+/// `candidate_names` has 0 un-indexed rows.
+///
+/// Used for legacy Enterprise `create_index(..., wait_timeout)` calls when no
+/// `job_id` or explicit index name is present, because servers may either
+/// preserve or strip backticks in the generated default index name.
+#[cfg(feature = "remote")]
+pub(crate) async fn wait_for_any_index(
+    table: &dyn BaseTable,
+    candidate_names: &[&str],
+    timeout: Duration,
+) -> Result<()> {
+    if timeout > MAX_WAIT {
+        return Err(Error::InvalidInput {
+            message: format!("timeout must be less than {:?}", MAX_WAIT),
+        });
+    }
+    if candidate_names.is_empty() {
+        return Ok(());
+    }
+    let start = Instant::now();
+
+    while start.elapsed() < timeout {
+        let indices = table.list_indices().await?;
+
+        for &idx in candidate_names {
+            if !indices.iter().any(|i| i.name == idx) {
+                debug!("still waiting for new index '{}'", idx);
+                continue;
+            }
+
+            let stats = table.index_stats(idx).await?;
+            match stats {
+                None => {
+                    debug!("still waiting for new index '{}'", idx);
+                }
+                Some(s) if s.num_unindexed_rows == 0 => {
+                    debug!(
+                        "fully indexed '{}'. indexed rows: {}",
+                        idx, s.num_indexed_rows
+                    );
+                    return Ok(());
+                }
+                Some(s) => {
+                    debug!(
+                        "still waiting for index '{}'. unindexed rows: {}",
+                        idx, s.num_unindexed_rows
+                    );
+                }
+            }
+        }
+
+        sleep(Duration::from_millis(DEFAULT_SLEEP_MS)).await;
+    }
+
+    for &r in candidate_names {
+        let stats = table.index_stats(r).await?;
+        match stats {
+            Some(s) => debug!(
+                "index '{}' not fully indexed after {:?}. stats: {:?}",
+                r, timeout, s
+            ),
+            None => debug!("index '{}' not found after {:?}", r, timeout),
+        }
+    }
+
+    Err(Error::Timeout {
+        message: format!(
+            "timed out waiting for any of indices: {:?} after {:?}",
+            candidate_names, timeout
+        ),
+    })
+}

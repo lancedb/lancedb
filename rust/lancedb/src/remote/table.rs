@@ -32,7 +32,7 @@ use crate::error::{HttpErrorSource, RemoteErrorMetadata};
 use crate::expr::expr_to_sql_string;
 use crate::index::IndexStatistics;
 use crate::index::scalar::{FtsQuery, Operator};
-use crate::index::waiter::{MAX_WAIT, wait_for_index};
+use crate::index::waiter::{MAX_WAIT, wait_for_any_index, wait_for_index};
 use crate::job::{FunctionProfile, FunctionProfileOptions, Job};
 use crate::materialized_view::{MaterializedViewInfo, RefreshMaterializedViewResult};
 use crate::query::wal_fusion::PkFusionMemory; // WAL-PK-FUSION: delete.
@@ -124,6 +124,17 @@ fn encode_index_name(name: &str) -> Result<Cow<'_, str>> {
         });
     }
     Ok(urlencoding::encode(name))
+}
+
+fn default_index_name_candidates(canonical_column: &str) -> Vec<String> {
+    let mut candidates = vec![format!("{canonical_column}_idx")];
+    if let Ok(parts) = lance_core::datatypes::parse_field_path(canonical_column) {
+        let unquoted = format!("{}_idx", parts.join("."));
+        if unquoted != candidates[0] {
+            candidates.push(unquoted);
+        }
+    }
+    candidates
 }
 
 fn valid_query_snapshot_identity(value: &str) -> bool {
@@ -1003,10 +1014,19 @@ impl<S: HttpSend> RemoteTable<S> {
                             job_id, wait_timeout
                         ),
                     })??;
-            } else {
+            } else if let Some(index_name) = index.name {
                 // Older servers do not return a job ID.
-                let index_name = index.name.unwrap_or_else(|| format!("{}_idx", column));
                 self.wait_for_index(&[&index_name], wait_timeout).await?;
+            } else {
+                // Older servers do not return a job ID, and may either preserve or
+                // strip backticks in the generated default index name.
+                let candidates = default_index_name_candidates(&canonical_column);
+                let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+                if candidate_refs.len() == 1 {
+                    self.wait_for_index(&candidate_refs, wait_timeout).await?;
+                } else {
+                    wait_for_any_index(self, &candidate_refs, wait_timeout).await?;
+                }
             }
         }
 
@@ -11139,6 +11159,139 @@ mod tests {
             .unwrap();
         assert_eq!(jobs.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(indices.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_create_index_wait_timeout_legacy_fallback_resolves_default_name() {
+        // 1. Case-insensitive column input ("A" for schema column "a")
+        let (table, jobs, indices) = index_wait_fixture(None, "DONE");
+        table
+            .create_index(&["A"], Index::BTree(Default::default()))
+            .replace(true)
+            .wait_timeout(Duration::from_millis(200))
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(jobs.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(indices.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 2. Quoted special-character column preserves backticks for legacy servers
+        // while still canonicalizing case ("`USER-ID`" -> "`user-id`" -> "`user-id`_idx").
+        let stats_paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let stats_paths_clone = stats_paths.clone();
+        let table = Table::new_with_handler("my_table", move |request| {
+            let body = match request.url().path() {
+                "/v1/table/my_table/describe/" => {
+                    let schema = Schema::new(vec![Field::new("user-id", DataType::Int32, false)]);
+                    return http::Response::builder()
+                        .status(200)
+                        .body(describe_response(&schema))
+                        .unwrap();
+                }
+                "/v1/table/my_table/create_index/" => {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(request.body().unwrap().as_bytes().unwrap())
+                            .unwrap();
+                    assert_eq!(body["column"], json!("`user-id`"));
+                    json!({})
+                }
+                "/v1/table/my_table/index/list/" => json!({
+                    "indexes": [
+                        {
+                            "index_name": "`user-id`_idx",
+                            "index_type": "BTREE",
+                            "columns": ["`user-id`"],
+                            "index_uuid": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
+                            "index_status": "done"
+                        }
+                    ]
+                }),
+                path if path.ends_with("/stats/") => {
+                    stats_paths_clone.lock().unwrap().push(path.to_string());
+                    json!({
+                        "num_indexed_rows": 100,
+                        "num_unindexed_rows": 0,
+                        "index_type": "BTREE"
+                    })
+                }
+                path => panic!("Unexpected path: {path}"),
+            };
+            http::Response::builder()
+                .status(200)
+                .body(body.to_string())
+                .unwrap()
+        });
+
+        table
+            .create_index(&["`USER-ID`"], Index::BTree(Default::default()))
+            .wait_timeout(Duration::from_millis(200))
+            .execute()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *stats_paths.lock().unwrap(),
+            vec!["/v1/table/my_table/index/%60user-id%60_idx/stats/"]
+        );
+
+        // 3. Raw special-character column ("user-id" -> wire "`user-id`") still
+        // matches servers that strip backticks from the default index name ("user-id_idx").
+        let stats_paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let stats_paths_clone = stats_paths.clone();
+        let table = Table::new_with_handler("my_table", move |request| {
+            let body = match request.url().path() {
+                "/v1/table/my_table/describe/" => {
+                    let schema = Schema::new(vec![Field::new("user-id", DataType::Int32, false)]);
+                    return http::Response::builder()
+                        .status(200)
+                        .body(describe_response(&schema))
+                        .unwrap();
+                }
+                "/v1/table/my_table/create_index/" => {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(request.body().unwrap().as_bytes().unwrap())
+                            .unwrap();
+                    assert_eq!(body["column"], json!("`user-id`"));
+                    json!({})
+                }
+                "/v1/table/my_table/index/list/" => json!({
+                    "indexes": [
+                        {
+                            "index_name": "user-id_idx",
+                            "index_type": "BTREE",
+                            "columns": ["user-id"],
+                            "index_uuid": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
+                            "index_status": "done"
+                        }
+                    ]
+                }),
+                path if path.ends_with("/stats/") => {
+                    stats_paths_clone.lock().unwrap().push(path.to_string());
+                    json!({
+                        "num_indexed_rows": 100,
+                        "num_unindexed_rows": 0,
+                        "index_type": "BTREE"
+                    })
+                }
+                path => panic!("Unexpected path: {path}"),
+            };
+            http::Response::builder()
+                .status(200)
+                .body(body.to_string())
+                .unwrap()
+        });
+
+        table
+            .create_index(&["user-id"], Index::BTree(Default::default()))
+            .wait_timeout(Duration::from_millis(200))
+            .execute()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *stats_paths.lock().unwrap(),
+            vec!["/v1/table/my_table/index/user-id_idx/stats/"]
+        );
     }
 
     #[tokio::test]
