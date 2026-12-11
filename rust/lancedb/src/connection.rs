@@ -11,7 +11,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use lance::dataset::ReadParams;
 use lance::dataset::refs::MAIN_BRANCH;
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::object_store::{ObjectStoreParams, StorageOptionsAccessor};
 use lance_namespace::models::{
     CreateNamespaceRequest, CreateNamespaceResponse, DescribeNamespaceRequest,
     DescribeNamespaceResponse, DropNamespaceRequest, DropNamespaceResponse, ListNamespacesRequest,
@@ -309,6 +309,30 @@ impl OpenTableBuilder {
             .base_store_params
             .insert(base_path.into(), store_params);
         self
+    }
+
+    /// Authorize an external storage prefix with independent static storage
+    /// options when opening a shallow clone or multi-base table.
+    ///
+    /// Unlike [`Self::storage_options`], these options apply only to the
+    /// matching external base and never inherit primary table credentials.
+    /// LanceDB Enterprise connections reject this parameter with [`Error::NotSupported`].
+    pub fn with_base_storage_options(
+        self,
+        base_path: impl Into<String>,
+        storage_options: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
+    ) -> Self {
+        let options: HashMap<String, String> = storage_options
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        let store_params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                options,
+            ))),
+            ..Default::default()
+        };
+        self.with_base_store_params(base_path, store_params)
     }
 
     /// Authorize multiple external storage prefixes and their independent store

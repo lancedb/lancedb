@@ -3361,7 +3361,18 @@ describe("when dealing with blob columns", () => {
       await expect(table.countRows()).resolves.toBe(1);
 
       table.close();
-      const reopened = await db.openTable("external_blobs");
+      const defaultReopened = await db.openTable("external_blobs");
+      const defaultRows = await defaultReopened.query().withRowId().toArray();
+      await expect(
+        defaultReopened.fetchBlobs("payload", [
+          defaultRows[0]._rowid as bigint,
+        ]),
+      ).rejects.toThrow("allow_external_blob_outside_bases");
+      defaultReopened.close();
+
+      const reopened = await db.openTable("external_blobs", undefined, {
+        allowExternalBlobOutsideBases: true,
+      });
       const rows = await reopened.query().withRowId().toArray();
       expect(rows).toHaveLength(1);
       expect(rows[0].payload.blob_uri).toBe(uri);
@@ -3373,7 +3384,7 @@ describe("when dealing with blob columns", () => {
   );
 
   it("applies the external blob opt-in to Arrow table input", async () => {
-    const { table, schema, uri, payload } = await openExternalBlobTable();
+    const { db, table, schema, uri, payload } = await openExternalBlobTable();
     const input = makeArrowTable([{ id: 1n, payload: uri }], { schema });
 
     const result = await table.add(input, {
@@ -3383,7 +3394,16 @@ describe("when dealing with blob columns", () => {
     expect(result.version).toBeGreaterThan(0);
     const rows = await table.query().withRowId().toArray();
     expect(rows[0].payload.blob_uri).toBe(uri);
-    const bytes = await table.fetchBlobs("payload", [rows[0]._rowid as bigint]);
+    await expect(
+      table.fetchBlobs("payload", [rows[0]._rowid as bigint]),
+    ).rejects.toThrow("allow_external_blob_outside_bases");
+
+    const readable = await db.openTable("external_blobs", undefined, {
+      allowExternalBlobOutsideBases: true,
+    });
+    const bytes = await readable.fetchBlobs("payload", [
+      rows[0]._rowid as bigint,
+    ]);
     expect(bytes[0]).toEqual(payload);
   });
 
@@ -3406,7 +3426,9 @@ describe("when dealing with blob columns", () => {
       });
       await table.add(rows.slice(1), { allowExternalBlobOutsideBases: true });
       table.close();
-      const reopened = await db.openTable("ranges");
+      const reopened = await db.openTable("ranges", undefined, {
+        allowExternalBlobOutsideBases: true,
+      });
       const results = await reopened.query().withRowId().toArray();
       results.sort((a, b) => Number(a.id - b.id));
       expect(results[1].payload.position).toBe(BigInt(position));
@@ -3434,7 +3456,9 @@ describe("when dealing with blob columns", () => {
         new Schema([new Field("id", new Int64(), true), legacyBlob("payload")]),
       );
       table.close();
-      const reopened = await db.openTable("legacy_blobs");
+      const reopened = await db.openTable("legacy_blobs", undefined, {
+        allowExternalBlobOutsideBases: true,
+      });
       await expect(
         reopened.add(
           [
@@ -3496,7 +3520,7 @@ describe("when dealing with blob columns", () => {
   });
 
   it("supports progress and overwrite with the external blob opt-in", async () => {
-    const { table, uri, payload } = await openExternalBlobTable();
+    const { db, table, uri, payload } = await openExternalBlobTable();
     await table.add([{ id: 1n, payload: Buffer.from("old") }]);
 
     let resolveFinal!: (progress: import("../lancedb").WriteProgress) => void;
@@ -3529,10 +3553,15 @@ describe("when dealing with blob columns", () => {
       clearTimeout(timeout);
     }
 
-    const rows = await table.query().withRowId().toArray();
+    const readable = await db.openTable("external_blobs", undefined, {
+      allowExternalBlobOutsideBases: true,
+    });
+    const rows = await readable.query().withRowId().toArray();
     expect(rows).toHaveLength(1);
     expect(rows[0].id).toBe(2n);
-    const bytes = await table.fetchBlobs("payload", [rows[0]._rowid as bigint]);
+    const bytes = await readable.fetchBlobs("payload", [
+      rows[0]._rowid as bigint,
+    ]);
     expect(bytes[0]).toEqual(payload);
   });
 

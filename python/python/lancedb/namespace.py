@@ -701,6 +701,8 @@ class LanceNamespaceDBConnection(DBConnection):
         namespace_path: Optional[List[str]] = None,
         storage_options: Optional[Dict[str, str]] = None,
         index_cache_size: Optional[int] = None,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        allow_external_blob_outside_bases: bool = False,
         branch: Optional[str] = None,
         version: Optional[int] = None,
     ) -> Table:
@@ -713,6 +715,8 @@ class LanceNamespaceDBConnection(DBConnection):
                     namespace_path=namespace_path,
                     storage_options=storage_options,
                     index_cache_size=index_cache_size,
+                    base_store_params=base_store_params,
+                    allow_external_blob_outside_bases=allow_external_blob_outside_bases,
                 )
             )
         except (RuntimeError, ValueError) as e:
@@ -729,6 +733,8 @@ class LanceNamespaceDBConnection(DBConnection):
             namespace_client=self._namespace_client,
             pushdown_operations=self._namespace_client_pushdown_operations,
             route_pushdown_to_rust=self._route_pushdown_to_rust,
+            base_store_params=base_store_params,
+            allow_external_blob_outside_bases=allow_external_blob_outside_bases,
             _async=async_table,
         )
         if branch is not None:
@@ -1399,6 +1405,8 @@ class AsyncLanceNamespaceDBConnection:
         namespace_path: Optional[List[str]] = None,
         storage_options: Optional[Dict[str, str]] = None,
         index_cache_size: Optional[int] = None,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        allow_external_blob_outside_bases: bool = False,
         branch: Optional[str] = None,
         version: Optional[int] = None,
     ) -> AsyncTable:
@@ -1411,6 +1419,8 @@ class AsyncLanceNamespaceDBConnection:
                 namespace_path=namespace_path,
                 storage_options=storage_options,
                 index_cache_size=index_cache_size,
+                base_store_params=base_store_params,
+                allow_external_blob_outside_bases=allow_external_blob_outside_bases,
             )
         except (RuntimeError, ValueError) as e:
             if "Table not found" in str(e) or "was not found" in str(e):

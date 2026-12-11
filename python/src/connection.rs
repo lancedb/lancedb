@@ -581,7 +581,7 @@ impl Connection {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (name, namespace_path=None, storage_options=None, index_cache_size=None, location=None, namespace_client=None, managed_versioning=None))]
+    #[pyo3(signature = (name, namespace_path=None, storage_options=None, index_cache_size=None, location=None, namespace_client=None, managed_versioning=None, base_store_params=None, allow_external_blob_outside_bases=false))]
     pub fn open_table(
         self_: PyRef<'_, Self>,
         name: String,
@@ -591,6 +591,8 @@ impl Connection {
         location: Option<String>,
         namespace_client: Option<Py<PyAny>>,
         managed_versioning: Option<bool>,
+        base_store_params: Option<HashMap<String, HashMap<String, String>>>,
+        allow_external_blob_outside_bases: bool,
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.get_inner()?.clone();
         let py = self_.py();
@@ -622,6 +624,14 @@ impl Connection {
         // Pass managed_versioning if provided to avoid redundant describe_table call
         if let Some(enabled) = managed_versioning {
             builder = builder.managed_versioning(enabled);
+        }
+        if let Some(base_store_params) = base_store_params {
+            for (base_path, options) in base_store_params {
+                builder = builder.with_base_storage_options(base_path, options);
+            }
+        }
+        if allow_external_blob_outside_bases {
+            builder = builder.allow_external_blob_outside_bases(true);
         }
 
         future_into_py(self_.py(), async move {

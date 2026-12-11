@@ -5430,6 +5430,45 @@ class Table(ABC):
         """Remember a ``_rowid`` refusal, so later hybrid queries skip it."""
 
 
+def _normalize_base_store_params(
+    base_store_params: Optional[Dict[str, Dict[str, str]]],
+) -> Optional[Dict[str, Dict[str, str]]]:
+    if not base_store_params:
+        return None
+    return {prefix: dict(opts) for prefix, opts in base_store_params.items()}
+
+
+def _base_store_params_for_bases(
+    bases: Any,
+    storage_options: Optional[Dict[str, str]] = None,
+) -> Optional[Dict[str, Dict[str, str]]]:
+    if not bases:
+        return None
+    if isinstance(bases, (str, Mapping)) or not isinstance(bases, Sequence):
+        entries = [bases]
+    else:
+        entries = list(bases)
+    result: Dict[str, Dict[str, str]] = {}
+    for entry in entries:
+        if isinstance(entry, str):
+            path = entry
+            base_id = None
+        elif isinstance(entry, Mapping):
+            path = entry["path"]
+            base_id = entry.get("id")
+        else:
+            path = entry.path
+            base_id = getattr(entry, "id", None)
+        opts: Dict[str, str] = {}
+        if base_id is not None and storage_options:
+            key_prefix = f"base_{base_id}."
+            for k, v in storage_options.items():
+                if k.startswith(key_prefix):
+                    opts[k[len(key_prefix) :]] = v
+        result[path] = opts
+    return result or None
+
+
 class LanceTable(Table):
     """
     A table in a LanceDB database.
@@ -5458,6 +5497,8 @@ class LanceTable(Table):
         managed_versioning: Optional[bool] = None,
         pushdown_operations: Optional[set] = None,
         route_pushdown_to_rust: bool = False,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        allow_external_blob_outside_bases: bool = False,
         _async: AsyncTable = None,
     ):
         if namespace_path is None:
@@ -5478,6 +5519,24 @@ class LanceTable(Table):
         # Rust instead of calling the Python ``namespace_client.query_table``
         # directly, or reads silently bypass read-freshness (stale results).
         self._route_pushdown_to_rust = route_pushdown_to_rust
+        self._base_store_params = (
+            _normalize_base_store_params(base_store_params)
+            if base_store_params is not None
+            else (
+                _normalize_base_store_params(_async._base_store_params)
+                if _async is not None
+                else None
+            )
+        )
+        self._allow_external_blob_outside_bases = (
+            allow_external_blob_outside_bases
+            if allow_external_blob_outside_bases
+            else (
+                _async._allow_external_blob_outside_bases
+                if _async is not None
+                else False
+            )
+        )
         if _async is not None:
             self._table = _async
         else:
@@ -5490,6 +5549,8 @@ class LanceTable(Table):
                     location=location,
                     namespace_client=namespace_client,
                     managed_versioning=managed_versioning,
+                    base_store_params=base_store_params,
+                    allow_external_blob_outside_bases=allow_external_blob_outside_bases,
                 )
             )
         # Take queries read the pushdown set from the inner table.
@@ -5571,6 +5632,10 @@ class LanceTable(Table):
         # here would turn it into an explicit table provider.
         namespace_client = state.get("namespace_client")
 
+        base_store_params = state.get("base_store_params")
+        allow_external_blob_outside_bases = state.get(
+            "allow_external_blob_outside_bases", False
+        )
         async_table = LOOP.run(
             async_connection.open_table(
                 state["name"],
@@ -5580,6 +5645,8 @@ class LanceTable(Table):
                 location=state["location"],
                 namespace_client=namespace_client,
                 managed_versioning=state["managed_versioning"],
+                base_store_params=base_store_params,
+                allow_external_blob_outside_bases=allow_external_blob_outside_bases,
             )
         )
         table = cls(
@@ -5593,6 +5660,8 @@ class LanceTable(Table):
             managed_versioning=state["managed_versioning"],
             pushdown_operations=state["pushdown_operations"],
             route_pushdown_to_rust=state["route_pushdown_to_rust"],
+            base_store_params=base_store_params,
+            allow_external_blob_outside_bases=allow_external_blob_outside_bases,
             _async=async_table,
         )
 
@@ -5643,6 +5712,10 @@ class LanceTable(Table):
             "managed_versioning": self._managed_versioning,
             "pushdown_operations": set(self._pushdown_operations),
             "route_pushdown_to_rust": self._route_pushdown_to_rust,
+            "base_store_params": _normalize_base_store_params(self._base_store_params),
+            "allow_external_blob_outside_bases": (
+                self._allow_external_blob_outside_bases
+            ),
             "branch": self._branch,
             "tracking_branch": self._table._inner._tracking_branch(),
             "tracking_branch_identifier": LOOP.run(
@@ -5751,6 +5824,8 @@ class LanceTable(Table):
         namespace_client: Optional[Any] = None,
         managed_versioning: Optional[bool] = None,
         pushdown_operations: Optional[set] = None,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        allow_external_blob_outside_bases: bool = False,
     ):
         if namespace_path is None:
             namespace_path = []
@@ -5764,6 +5839,8 @@ class LanceTable(Table):
             namespace_client=namespace_client,
             managed_versioning=managed_versioning,
             pushdown_operations=pushdown_operations,
+            base_store_params=base_store_params,
+            allow_external_blob_outside_bases=allow_external_blob_outside_bases,
         )
 
         # check the dataset exists
@@ -5812,6 +5889,15 @@ class LanceTable(Table):
             if get_uri_scheme(conn_uri) == "namespace" or self._namespace_path:
                 namespace_client = self._conn.namespace_client()
                 self._namespace_client = namespace_client
+
+        if self._base_store_params and "base_store_params" not in kwargs:
+            kwargs["base_store_params"] = _normalize_base_store_params(
+                self._base_store_params
+            )
+        if self._allow_external_blob_outside_bases:
+            read_params = dict(kwargs.get("read_params") or {})
+            read_params.setdefault("allow_external_blob_outside_bases", True)
+            kwargs["read_params"] = read_params
 
         if namespace_client is not None:
             table_id = self._namespace_path + [self.name]
@@ -5896,7 +5982,10 @@ class LanceTable(Table):
         return LOOP.run(self._table.blob_columns())
 
     def add_bases(self, bases: Any) -> None:
-        return LOOP.run(self._table.add_bases(bases))
+        LOOP.run(self._table.add_bases(bases))
+        self._base_store_params = _normalize_base_store_params(
+            self._table._base_store_params
+        )
 
     def list_bases(self) -> list[BasePath]:
         return LOOP.run(self._table.list_bases())
@@ -6025,6 +6114,8 @@ class LanceTable(Table):
             pushdown_operations=self._pushdown_operations,
             route_pushdown_to_rust=self._route_pushdown_to_rust,
             location=self._location,
+            base_store_params=self._base_store_params,
+            allow_external_blob_outside_bases=self._allow_external_blob_outside_bases,
             _async=async_table,
         )
         # The native handle knows its branch but not whether this wrapper is a
@@ -7195,6 +7286,10 @@ class LanceTable(Table):
                 allow_external_blob_outside_bases=allow_external_blob_outside_bases,
             )
         )
+        self._base_store_params = _normalize_base_store_params(
+            self._table._base_store_params
+        )
+        self._allow_external_blob_outside_bases = False
         self._branch = self._table.current_branch()
         self._checkout_version = None
         return self
@@ -8615,6 +8710,8 @@ class AsyncTable:
         namespace_client: Optional[Any] = None,
         pushdown_operations: Optional[set] = None,
         route_pushdown_to_rust: bool = False,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        allow_external_blob_outside_bases: bool = False,
     ):
         """Create a new AsyncTable object.
 
@@ -8630,6 +8727,8 @@ class AsyncTable:
         # See LanceTable.__init__: defer QueryTable pushdown to Rust (which emits
         # the read-freshness header) for natively-built namespace clients.
         self._route_pushdown_to_rust = route_pushdown_to_rust
+        self._base_store_params = _normalize_base_store_params(base_store_params)
+        self._allow_external_blob_outside_bases = allow_external_blob_outside_bases
 
     def _set_namespace_context(
         self,
@@ -8981,6 +9080,15 @@ class AsyncTable:
         branch = self.current_branch()
         table_version = await self.version()
         version = None if branch is not None else table_version
+        if self._base_store_params and "base_store_params" not in kwargs:
+            kwargs["base_store_params"] = _normalize_base_store_params(
+                self._base_store_params
+            )
+        if self._allow_external_blob_outside_bases:
+            read_params = dict(kwargs.get("read_params") or {})
+            read_params.setdefault("allow_external_blob_outside_bases", True)
+            kwargs["read_params"] = read_params
+
         ds = lance.dataset(
             await self.uri(),
             version=version,
@@ -11440,6 +11548,12 @@ class AsyncTable:
         await self._inner.add_bases(
             [BasePath(path=base) if isinstance(base, str) else base for base in bases]
         )
+        added_params = _base_store_params_for_bases(bases)
+        if added_params:
+            current = dict(self._base_store_params or {})
+            for prefix, opts in added_params.items():
+                current.setdefault(prefix, opts)
+            self._base_store_params = current
 
     async def list_bases(self) -> list[BasePath]:
         """List registered bases and their IDs in the current Embedded checkout.
@@ -11580,7 +11694,11 @@ class AsyncTable:
         Branches are isolated, writable lines of history forked from another
         branch (or version). Writes on a branch do not affect ``main``.
         """
-        return AsyncBranches(self._inner)
+        return AsyncBranches(
+            self._inner,
+            base_store_params=self._base_store_params,
+            allow_external_blob_outside_bases=self._allow_external_blob_outside_bases,
+        )
 
     def current_branch(self) -> Optional[str]:
         """The branch of the visible snapshot, or ``None`` for ``main``.
@@ -12505,8 +12623,16 @@ class AsyncTags:
 class AsyncBranches:
     """Async table branch manager."""
 
-    def __init__(self, table):
+    def __init__(
+        self,
+        table,
+        *,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        allow_external_blob_outside_bases: bool = False,
+    ):
         self._table = table
+        self._base_store_params = _normalize_base_store_params(base_store_params)
+        self._allow_external_blob_outside_bases = allow_external_blob_outside_bases
 
     async def list(self) -> Dict[str, Any]:
         """List all branches, mapping name to branch metadata."""
@@ -12543,7 +12669,11 @@ class AsyncBranches:
         inner = await self._table.branches.create(
             name, from_ref, from_version, from_tag=from_tag
         )
-        return AsyncTable(inner)
+        return AsyncTable(
+            inner,
+            base_store_params=self._base_store_params,
+            allow_external_blob_outside_bases=self._allow_external_blob_outside_bases,
+        )
 
     async def checkout(self, name: str, version: Optional[int] = None) -> "AsyncTable":
         """Check out an existing branch and return a handle scoped to it.
@@ -12557,7 +12687,11 @@ class AsyncBranches:
             handle is a read-only view of that version; when omitted it tracks
             the branch's latest and stays writable.
         """
-        return AsyncTable(await self._table.branches.checkout(name, version))
+        return AsyncTable(
+            await self._table.branches.checkout(name, version),
+            base_store_params=self._base_store_params,
+            allow_external_blob_outside_bases=self._allow_external_blob_outside_bases,
+        )
 
     async def delete(self, name: str) -> None:
         """Delete a branch."""

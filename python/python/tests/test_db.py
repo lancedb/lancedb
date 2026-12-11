@@ -1496,6 +1496,30 @@ def test_clone_table_deep_clone_fails(tmp_path):
         db.clone_table("cloned", source_uri, is_shallow=False)
 
 
+def test_clone_table_external_source_requires_base_store_params_on_reopen(tmp_path):
+    """Cross-store shallow clones fail closed until granted via base_store_params."""
+    source_db = lancedb.connect(tmp_path / "source_db")
+    target_db = lancedb.connect(tmp_path / "target_db")
+    source_db.create_table(
+        "source",
+        data=[
+            {"id": 1, "text": "hello", "vector": [1.0, 2.0]},
+            {"id": 2, "text": "world", "vector": [3.0, 4.0]},
+        ],
+    )
+    source_uri = str(tmp_path / "source_db" / "source.lance")
+
+    cloned = target_db.clone_table("cloned", source_uri)
+    assert cloned.count_rows() == 2
+
+    with pytest.raises(ValueError, match="base_store_params"):
+        target_db.open_table("cloned")
+
+    reopened = target_db.open_table("cloned", base_store_params={source_uri: {}})
+    assert reopened.count_rows() == 2
+    assert set(reopened.to_arrow()["id"].to_pylist()) == {1, 2}
+
+
 def test_namespace_client_native_storage(tmp_path):
     """Test namespace_client() returns DirectoryNamespace for native storage."""
     from lance.namespace import DirectoryNamespace

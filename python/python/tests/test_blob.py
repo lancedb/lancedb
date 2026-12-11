@@ -3123,8 +3123,8 @@ def _external_uri_blob_array(uris):
     return pa.ExtensionArray.from_storage(blob_type, storage)
 
 
-def _external_uri_table_and_rows(name, uris):
-    db = lancedb.connect("memory:///")
+def _external_uri_table_and_rows(name, uris, db_uri="memory:///"):
+    db = lancedb.connect(db_uri)
     schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("image")])
     table = db.create_table(name, schema=schema)
     rows = pa.Table.from_arrays(
@@ -3134,7 +3134,7 @@ def _external_uri_table_and_rows(name, uris):
         ],
         schema=schema,
     )
-    return table, rows
+    return db, table, rows
 
 
 def test_add_external_uri_struct_round_trips_with_flag(tmp_path):
@@ -3142,11 +3142,17 @@ def test_add_external_uri_struct_round_trips_with_flag(tmp_path):
     blob_path = tmp_path / "payload.bin"
     blob_path.write_bytes(payload)
 
-    table, rows = _external_uri_table_and_rows("external_struct", [blob_path.as_uri()])
+    db, table, rows = _external_uri_table_and_rows(
+        "external_struct", [blob_path.as_uri()], db_uri=tmp_path / "db"
+    )
     table.add(rows, allow_external_blob_outside_bases=True)
 
-    hits = table.search().to_arrow()
-    blobs = table.fetch_blobs("image", hits)
+    hits = table.search().with_row_id(True).to_arrow()
+    with pytest.raises(ValueError, match="allow_external_blob_outside_bases"):
+        table.fetch_blobs("image", hits)
+
+    readable = db.open_table("external_struct", allow_external_blob_outside_bases=True)
+    blobs = readable.fetch_blobs("image", hits)
     assert blobs[0].as_py() == payload
 
 
@@ -3154,7 +3160,9 @@ def test_add_external_uri_without_flag_raises(tmp_path):
     blob_path = tmp_path / "payload.bin"
     blob_path.write_bytes(b"unreachable")
 
-    table, rows = _external_uri_table_and_rows("external_no_flag", [blob_path.as_uri()])
+    _, table, rows = _external_uri_table_and_rows(
+        "external_no_flag", [blob_path.as_uri()]
+    )
     with pytest.raises(ValueError, match="allow_external_blob_outside_bases"):
         table.add(rows)
     assert table.count_rows() == 0
@@ -3165,7 +3173,7 @@ def test_add_external_uri_string_round_trips_with_flag(tmp_path):
     blob_path = tmp_path / "payload.bin"
     blob_path.write_bytes(payload)
 
-    db = lancedb.connect("memory:///")
+    db = lancedb.connect(tmp_path / "db")
     schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("image")])
     table = db.create_table("external_string", schema=schema)
     table.add(
@@ -3173,8 +3181,12 @@ def test_add_external_uri_string_round_trips_with_flag(tmp_path):
         allow_external_blob_outside_bases=True,
     )
 
-    hits = table.search().to_arrow()
-    blobs = table.fetch_blobs("image", hits)
+    hits = table.search().with_row_id(True).to_arrow()
+    with pytest.raises(ValueError, match="allow_external_blob_outside_bases"):
+        table.fetch_blobs("image", hits)
+
+    readable = db.open_table("external_string", allow_external_blob_outside_bases=True)
+    blobs = readable.fetch_blobs("image", hits)
     assert blobs[0].as_py() == payload
 
 
@@ -3213,8 +3225,9 @@ def test_add_external_blob_range_matches_storage_schema(
         assert table.count_rows() == 0
     else:
         table.add(data, allow_external_blob_outside_bases=True)
-        by_id = _row_ids_by_id(table)
-        assert table.fetch_blobs("image", [by_id[1], by_id[2]]).to_pylist() == [
+        readable = db.open_table("ranges", allow_external_blob_outside_bases=True)
+        by_id = _row_ids_by_id(readable)
+        assert readable.fetch_blobs("image", [by_id[1], by_id[2]]).to_pylist() == [
             b"inline",
             payload[position : position + 6],
         ]
@@ -3237,7 +3250,8 @@ def test_add_minimal_blob_schema_preserves_whole_file_and_inline_values(
             ),
         ]
     )
-    table = lancedb.connect(tmp_path / "db").create_table("minimal", schema=schema)
+    db = lancedb.connect(tmp_path / "db")
+    table = db.create_table("minimal", schema=schema)
     values = [
         None,
         b"inline",
@@ -3252,8 +3266,9 @@ def test_add_minimal_blob_schema_preserves_whole_file_and_inline_values(
         data = pytest.importorskip("pandas").DataFrame(rows)
     table.add(data, allow_external_blob_outside_bases=True)
 
-    by_id = _row_ids_by_id(table)
-    assert table.fetch_blobs(
+    readable = db.open_table("minimal", allow_external_blob_outside_bases=True)
+    by_id = _row_ids_by_id(readable)
+    assert readable.fetch_blobs(
         "image", [by_id[i] for i in range(len(values))]
     ).to_pylist() == [
         None,
@@ -3283,8 +3298,9 @@ def test_add_bytes_and_uri_in_one_batch_preserves_external_uri(tmp_path, as_pand
         data = pytest.importorskip("pandas").DataFrame(rows)
     table.add(data, allow_external_blob_outside_bases=True)
 
-    by_id = _row_ids_by_id(table)
-    assert table.fetch_blobs("image", [by_id[1], by_id[2]]).to_pylist() == [
+    readable = db.open_table("mixed", allow_external_blob_outside_bases=True)
+    by_id = _row_ids_by_id(readable)
+    assert readable.fetch_blobs("image", [by_id[1], by_id[2]]).to_pylist() == [
         b"inline",
         payload,
     ]
@@ -3315,8 +3331,11 @@ def test_add_mixed_python_blob_values_preserves_external_uris(tmp_path, as_panda
         data = pytest.importorskip("pandas").DataFrame(rows)
     table.add(data, allow_external_blob_outside_bases=True)
 
-    by_id = _row_ids_by_id(table)
-    assert table.fetch_blobs("image", [by_id[i] for i in range(1, 8)]).to_pylist() == [
+    readable = db.open_table("mixed", allow_external_blob_outside_bases=True)
+    by_id = _row_ids_by_id(readable)
+    assert readable.fetch_blobs(
+        "image", [by_id[i] for i in range(1, 8)]
+    ).to_pylist() == [
         b"inline",
         payload,
         b"from-dict",
@@ -3572,7 +3591,11 @@ async def test_create_table_initial_bases_store_relative_blob_ranges(
         table = await db.create_table("videos", data=batch, initial_bases=bases)
         assert await table.version() == 1
         created_schema = await table.schema()
-        reopened = await db.open_table("videos")
+        with pytest.raises(ValueError, match="base_store_params"):
+            await db.open_table("videos")
+        reopened = await db.open_table(
+            "videos", base_store_params={base_dir.as_uri(): {}}
+        )
         hits = await reopened.query().with_row_id().to_arrow()
         row_id = hits["_rowid"][0].as_py()
         assert (await reopened.fetch_blobs("video", hits)).to_pylist() == [payload[:6]]
@@ -3590,7 +3613,9 @@ async def test_create_table_initial_bases_store_relative_blob_ranges(
             registered = table.to_lance().base_paths()[1]
             assert registered.path == base_dir.as_uri()
             assert registered.is_dataset_root is False
-        reopened = db.open_table("videos")
+        with pytest.raises(ValueError, match="base_store_params"):
+            db.open_table("videos")
+        reopened = db.open_table("videos", base_store_params={base_dir.as_uri(): {}})
         hits = reopened.search().with_row_id(True).to_arrow()
         row_id = hits["_rowid"][0].as_py()
         assert reopened.fetch_blobs("video", hits).to_pylist() == [payload[:6]]
@@ -3623,7 +3648,9 @@ def test_create_table_initial_bases_bootstrap_empty_table_with_auto_id(tmp_path)
         [pa.array([1], pa.int64()), videos], schema=schema
     )
     table.add(rows)
-    reopened = db.open_table("videos")
+    with pytest.raises(ValueError, match="base_store_params"):
+        db.open_table("videos")
+    reopened = db.open_table("videos", base_store_params={base_dir.as_uri(): {}})
     by_id = _row_ids_by_id(reopened)
     assert reopened.fetch_blobs("video", [by_id[1]]).to_pylist() == [payload]
 
@@ -3675,7 +3702,12 @@ def test_create_table_allow_external_blob_outside_bases_is_atomic(tmp_path):
         "videos", data=rows, schema=schema, allow_external_blob_outside_bases=True
     )
     assert table.version == 1
-    reopened = db.open_table("videos")
+    default_reopened = db.open_table("videos")
+    hits = default_reopened.search().with_row_id(True).to_arrow()
+    with pytest.raises(ValueError, match="allow_external_blob_outside_bases"):
+        default_reopened.fetch_blobs("video", hits)
+
+    reopened = db.open_table("videos", allow_external_blob_outside_bases=True)
     hits = reopened.search().with_row_id(True).to_arrow()
     assert reopened.fetch_blobs("video", hits).to_pylist() == [payload[:6]]
     row_id = hits["_rowid"][0].as_py()
@@ -3720,7 +3752,17 @@ def test_create_table_initial_bases_keep_scoped_options_on_reopen(tmp_path):
     assert table.version == 1
     assert {base.id for base in table.to_lance().base_paths().values()} == {1, 2}
 
-    reopened = db.open_table("videos", storage_options=storage_options)
+    with pytest.raises(ValueError, match="base_store_params"):
+        db.open_table("videos", storage_options=storage_options)
+
+    reopened = db.open_table(
+        "videos",
+        storage_options={"timeout": "7s"},
+        base_store_params={
+            dir_a.as_uri(): {"region": "base-one"},
+            dir_b.as_uri(): {"region": "base-two"},
+        },
+    )
     by_id = _row_ids_by_id(reopened)
     assert reopened.fetch_blobs("video", [by_id[1], by_id[2]]).to_pylist() == [
         payload,
@@ -3745,7 +3787,9 @@ def test_create_table_initial_bases_through_namespace(tmp_path):
         initial_bases=[lancedb.BasePath(path=base_dir.as_uri(), name="source", id=1)],
     )
     assert table.version == 1
-    reopened = db.open_table("videos")
+    with pytest.raises(ValueError, match="base_store_params"):
+        db.open_table("videos")
+    reopened = db.open_table("videos", base_store_params={base_dir.as_uri(): {}})
     hits = reopened.search().with_row_id(True).to_arrow()
     row_id = hits["_rowid"][0].as_py()
     assert reopened.fetch_blobs("video", hits).to_pylist() == [payload[:6]]
@@ -3816,8 +3860,15 @@ def test_namespace_reopen_applies_scoped_options_per_base(tmp_path):
     )
     assert table.version == 1
 
+    with pytest.raises(ValueError, match="base_store_params"):
+        db.open_table("videos")
+
     reopened = db.open_table(
-        "videos", storage_options={"base_1.scheduler_error_mode": "invalid"}
+        "videos",
+        base_store_params={
+            dir_a.as_uri(): {"scheduler_error_mode": "invalid"},
+            dir_b.as_uri(): {},
+        },
     )
     by_id = _row_ids_by_id(reopened)
     with pytest.raises(ValueError, match="scheduler_error_mode"):
@@ -3843,7 +3894,9 @@ async def test_create_table_initial_bases_through_async_namespace(tmp_path):
         initial_bases=[lancedb.BasePath(path=base_dir.as_uri(), name="source", id=1)],
     )
     assert await table.version() == 1
-    reopened = await db.open_table("videos")
+    with pytest.raises(ValueError, match="base_store_params"):
+        await db.open_table("videos")
+    reopened = await db.open_table("videos", base_store_params={base_dir.as_uri(): {}})
     hits = await reopened.query().with_row_id().to_arrow()
     assert (await reopened.fetch_blobs("video", hits)).to_pylist() == [payload]
 
@@ -3913,7 +3966,9 @@ def test_namespace_refresh_layers_caller_scoped_options(tmp_path):
     assert table.version == 1
 
     reopened = db.open_table(
-        "videos", storage_options={"base_1.caller_scoped": "keep-me"}
+        "videos",
+        storage_options={"base_1.caller_scoped": "keep-me"},
+        base_store_params={base_dir.as_uri(): {}},
     )
     assert reopened.latest_storage_options()["base_1.caller_scoped"] == "keep-me"
     hits = reopened.search().with_row_id(True).to_arrow()

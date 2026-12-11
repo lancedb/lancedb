@@ -31,7 +31,13 @@ def test_add_bases_accepts_named_and_dataset_root(tmp_path):
         )
     )
 
-    reopened = db.open_table("photos")
+    with pytest.raises(ValueError, match="base_store_params"):
+        db.open_table("photos")
+
+    reopened = db.open_table(
+        "photos",
+        base_store_params={media.as_uri(): {}, parent.as_uri(): {}},
+    )
     hits = reopened.search().with_row_id(True).to_arrow()
     assert reopened.fetch_blobs("image", hits).to_pylist() == [payload]
 

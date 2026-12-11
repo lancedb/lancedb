@@ -83,6 +83,7 @@ from .table import (
     AsyncTable,
     LanceTable,
     Table,
+    _base_store_params_for_bases,
     sanitize_create_table,
 )
 from .util import (
@@ -721,6 +722,8 @@ class DBConnection(EnforceOverrides):
         namespace_path: Optional[List[str]] = None,
         storage_options: Optional[Dict[str, str]] = None,
         index_cache_size: Optional[int] = None,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        allow_external_blob_outside_bases: bool = False,
         branch: Optional[str] = None,
         version: Optional[int] = None,
     ) -> Table:
@@ -751,6 +754,17 @@ class DBConnection(EnforceOverrides):
             connection will be inherited by the table, but can be overridden here.
             See available options at
             <https://docs.lancedb.com/storage/>
+        base_store_params: dict of str to dict, optional
+            Explicit external storage prefix grants and independent storage
+            options for shallow clones or multi-base tables. Unlike
+            ``storage_options``, each entry applies only to its matching base
+            prefix and never inherits primary table credentials. Not supported
+            for LanceDB Enterprise connections.
+        allow_external_blob_outside_bases: bool, default False
+            Allow reading unregistered external blob references (``base_id = 0``)
+            and ungranted storage bases from trusted legacy tables. Prefer
+            ``base_store_params`` for tables with registered storage bases.
+            Not supported for LanceDB Enterprise connections.
         branch: str, optional
             If provided, open a handle scoped to this branch instead of the
             default branch. Reads and writes operate in the branch's context.
@@ -2320,6 +2334,8 @@ class LanceDBConnection(DBConnection):
         storage_options: Optional[Dict[str, str]] = None,
         index_cache_size: Optional[int] = None,
         location: Optional[str] = None,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        allow_external_blob_outside_bases: bool = False,
         branch: Optional[str] = None,
         version: Optional[int] = None,
     ) -> LanceTable:
@@ -2336,6 +2352,12 @@ class LanceDBConnection(DBConnection):
             The explicit location (URI) of the table. If provided, the table will be
             opened from this location instead of deriving it from the database URI
             and table name.
+        base_store_params: dict of str to dict, optional
+            Explicit external storage prefix grants and independent storage
+            options for shallow clones or multi-base tables.
+        allow_external_blob_outside_bases: bool, default False
+            Allow reading unregistered external blob references (``base_id = 0``)
+            and ungranted storage bases from trusted legacy tables.
         branch: str, optional
             If provided, open a handle scoped to this branch instead of the
             default branch. Reads and writes operate in the branch's context.
@@ -2370,6 +2392,8 @@ class LanceDBConnection(DBConnection):
                 storage_options=storage_options,
                 index_cache_size=index_cache_size,
                 location=location,
+                base_store_params=base_store_params,
+                allow_external_blob_outside_bases=allow_external_blob_outside_bases,
             )
         except (RuntimeError, ValueError) as e:
             if namespace_path and (
@@ -3740,7 +3764,12 @@ class AsyncConnection(object):
                 allow_external_blob_outside_bases=allow_external_blob_outside_bases,
             )
 
-        return AsyncTable(new_table)
+        return AsyncTable(
+            new_table,
+            base_store_params=_base_store_params_for_bases(
+                initial_bases, storage_options
+            ),
+        )
 
     async def open_table(
         self,
@@ -3752,6 +3781,8 @@ class AsyncConnection(object):
         location: Optional[str] = None,
         namespace_client: Optional[Any] = None,
         managed_versioning: Optional[bool] = None,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        allow_external_blob_outside_bases: bool = False,
         branch: Optional[str] = None,
         version: Optional[int] = None,
     ) -> AsyncTable:
@@ -3789,6 +3820,14 @@ class AsyncConnection(object):
         managed_versioning: bool, optional
             Whether managed versioning is enabled for this table. If provided,
             avoids a redundant describe_table call when namespace_client is set.
+        base_store_params: dict of str to dict, optional
+            Explicit external storage prefix grants and independent storage
+            options for shallow clones or multi-base tables. Not supported for
+            LanceDB Enterprise connections.
+        allow_external_blob_outside_bases: bool, default False
+            Allow reading unregistered external blob references (``base_id = 0``)
+            and ungranted storage bases from trusted legacy tables. Not
+            supported for LanceDB Enterprise connections.
         branch: str, optional
             If provided, open a handle scoped to this branch instead of the
             default branch. Reads and writes operate in the branch's context.
@@ -3812,8 +3851,14 @@ class AsyncConnection(object):
             location=location,
             namespace_client=namespace_client,
             managed_versioning=managed_versioning,
+            base_store_params=base_store_params,
+            allow_external_blob_outside_bases=allow_external_blob_outside_bases,
         )
-        tbl = AsyncTable(table)
+        tbl = AsyncTable(
+            table,
+            base_store_params=base_store_params,
+            allow_external_blob_outside_bases=allow_external_blob_outside_bases,
+        )
         # "main" is the default branch, so treat it as no branch: remote rejects
         # every branch checkout (even "main"), and the version still applies.
         if branch is not None and branch != "main":
