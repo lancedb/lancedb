@@ -2093,8 +2093,9 @@ pub(crate) fn ensure_not_an_input_of(
         };
         for path in paths {
             // Exact target only: the binding travels with the whole column,
-            // not with a nested field the expression still shapes.
-            if declaration.name == *path {
+            // not with a nested field the expression still shapes. Compare by
+            // identity so a quoted spelling of the column still matches.
+            if whole_column(path)?.as_deref() == Some(declaration.name.as_str()) {
                 continue;
             }
             if declaration.name == root(path) {
@@ -2339,7 +2340,7 @@ pub(crate) fn field_root(path: &str) -> Result<String> {
 /// The column a path names when it names the whole column, and `None` when it
 /// addresses a field inside one. Retiring a binding takes the whole output;
 /// a path into one is left to the ordinary guard to refuse.
-fn whole_column(path: &str) -> Result<Option<String>> {
+pub(crate) fn whole_column(path: &str) -> Result<Option<String>> {
     let mut segments = parse_field_path(path)
         .map_err(|e| Error::InvalidInput {
             message: format!("invalid column path '{path}': {e}"),
