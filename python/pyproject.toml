@@ -51,8 +51,8 @@ repository = "https://github.com/lancedb/lancedb"
 
 [project.optional-dependencies]
 pylance = [
-    # Keep the minimum in the bundled Lance major and compatible with tests below.
-    "pylance>=16.0.0b2",
+    # Dense PQ/SQ cosine distances match the bundled Lance scanner from b13.
+    "pylance>=16.0.0b13",
 ]
 # A library only needs the OpenTelemetry API; the application supplies and
 # configures the SDK (the actual exporter/reader). See
@@ -72,7 +72,7 @@ tests = [
     "polars>=0.19, <=1.32.3",
     "pyarrow>=16",
     "pyarrow-stubs>=16.0",
-    "pylance==16.0.0b12",
+    "pylance==16.0.0b13",
     "requests>=2.31.0",
     "datafusion>=55,<56",
     "opentelemetry-sdk>=1.30.0",
