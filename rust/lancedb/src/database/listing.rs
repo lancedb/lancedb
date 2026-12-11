@@ -5366,7 +5366,7 @@ mod tests {
         // (5) Fresh create with [B, A] still assigns IDs in request order (1 -> B, 2 -> A).
         let fresh = db
             .create_table(CreateTableRequest {
-                name: "fresh_ba".to_string(),
+                name: "fresh_reordered_bases".to_string(),
                 namespace_path: vec![],
                 data: Box::new(batch),
                 mode: CreateTableMode::Create,
