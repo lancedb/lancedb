@@ -112,7 +112,8 @@ compatible embedding definitions and backfills only the null rows when a vector 
 supplied, preserving the provided non-null vectors.
 
 Other nullable columns that the appended data leaves out are stored as null. In TypeScript this applies to
-arrays of records and to Arrow tables.
+arrays of records and to Arrow tables. A struct column that is left out is stored there as a struct whose fields
+are null, not as a null struct.
 
 In TypeScript, the built-in `openai` and `huggingface` functions skip rows whose source text is null and store
 a null vector for them, so the vector column must be nullable if the source column can contain nulls. Custom

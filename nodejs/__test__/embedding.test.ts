@@ -413,7 +413,6 @@ describe("embedding functions", () => {
     const types: Record<string, DataType> = {
       utf8: new Utf8(),
       int32: new Int32(),
-      bool: new Bool(),
       binary: new Binary(),
       timestamp: new TimestampMicrosecond(),
       dictionary: new Dictionary(new Utf8(), new Int32()),
