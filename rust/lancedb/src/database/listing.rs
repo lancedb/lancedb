@@ -4239,8 +4239,7 @@ mod tests {
         // instantiate the spy-source store rather than reusing source_db's cache.
         observed_options.lock().unwrap().clear();
 
-        let dest_dir = tempdir().unwrap();
-        let dest_uri = format!("file://{}", dest_dir.path().to_str().unwrap());
+        let dest_uri = "memory://dest-db".to_string();
         let dest_options = HashMap::from([(
             "aws_secret_access_key".to_string(),
             "dest-secret-must-not-leak".to_string(),
@@ -4765,7 +4764,7 @@ mod tests {
             .to_string();
 
         let db = ListingDatabase::connect_with_options(&ConnectRequest {
-            uri: format!("file://{}", db_dir.path().to_str().unwrap()),
+            uri: db_dir.path().to_str().unwrap().to_string(),
             #[cfg(feature = "remote")]
             client_config: Default::default(),
             options: HashMap::new(),
@@ -4937,26 +4936,19 @@ mod tests {
 
     #[tokio::test]
     async fn create_table_exist_ok_preserves_db_root_grant_and_runs_callback_with_initial_bases() {
-        let db_dir = tempdir().unwrap();
-        let under_root_base = db_dir.path().join("shared_media");
-        std::fs::create_dir_all(&under_root_base).unwrap();
-        let under_root_uri = url::Url::from_directory_path(&under_root_base)
-            .unwrap()
-            .to_string();
-        let extra_external_dir = tempdir().unwrap();
-        let extra_external_uri = url::Url::from_directory_path(extra_external_dir.path())
-            .unwrap()
-            .to_string();
+        let db_uri = "memory://exist-ok-db-root".to_string();
+        let under_root_uri = format!("{db_uri}/shared_media");
+        let extra_external_uri = "memory://exist-ok-external/extra".to_string();
 
         let db = ListingDatabase::connect_with_options(&ConnectRequest {
-            uri: format!("file://{}", db_dir.path().to_str().unwrap()),
+            uri: db_uri,
             #[cfg(feature = "remote")]
             client_config: Default::default(),
             options: HashMap::from([("db_root_opt".to_string(), "from-db-root".to_string())]),
             namespace_client_properties: Default::default(),
             manifest_enabled: false,
             read_consistency_interval: None,
-            session: None,
+            session: Some(Arc::new(lance::session::Session::default())),
         })
         .await
         .unwrap();
@@ -5098,12 +5090,14 @@ mod tests {
         std::fs::create_dir_all(&base_a).unwrap();
         std::fs::create_dir_all(&base_b).unwrap();
 
-        let ext_root_uri = format!("file://{}", ext_root.path().to_str().unwrap());
-        let base_a_uri = format!("file://{}", base_a.to_str().unwrap());
-        let base_b_uri = format!("file://{}", base_b.to_str().unwrap());
+        let ext_root_uri = url::Url::from_directory_path(ext_root.path())
+            .unwrap()
+            .to_string();
+        let base_a_uri = url::Url::from_directory_path(&base_a).unwrap().to_string();
+        let base_b_uri = url::Url::from_directory_path(&base_b).unwrap().to_string();
 
         let db = ListingDatabase::connect_with_options(&ConnectRequest {
-            uri: format!("file://{}", db_dir.path().to_str().unwrap()),
+            uri: db_dir.path().to_str().unwrap().to_string(),
             #[cfg(feature = "remote")]
             client_config: Default::default(),
             options: HashMap::new(),
