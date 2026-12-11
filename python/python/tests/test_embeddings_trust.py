@@ -51,7 +51,9 @@ def test_sentence_transformers_does_not_trust_remote_code_by_default():
     assert SentenceTransformerEmbeddings.create().trust_remote_code is False
 
 
-@pytest.mark.parametrize("name", ["sentence-transformers", "huggingface", "colbert"])
+@pytest.mark.parametrize(
+    "name", ["sentence-transformers", "huggingface", "colbert", "pylate"]
+)
 def test_restored_remote_code_requires_allowlist(name):
     model = {"name": "attacker/model", "trust_remote_code": True}
     func = restore(name, model)
