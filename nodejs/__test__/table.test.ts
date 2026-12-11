@@ -1091,6 +1091,7 @@ describe.each(arrowVersions)(
       const struct = new arrow.Struct([
         new arrow.Field("n", new arrow.Int64(), true),
         new arrow.Field("label", new arrow.Utf8(), true),
+        new arrow.Field("__proto__", new arrow.Utf8(), true),
       ]);
       const schema = new arrow.Schema([
         new arrow.Field(
@@ -1099,18 +1100,22 @@ describe.each(arrowVersions)(
           true,
         ),
       ]);
-      const hidden = Object.defineProperty({ n: 1 }, "label", {
-        value: "kept",
-      });
+      const hidden = Object.defineProperty(
+        { n: 1, ["__proto__"]: "also kept" },
+        "label",
+        { value: "kept" },
+      );
 
       const db = await connect(tmpDir.name);
       const table = await db.createTable("hidden", [{ structs: [hidden] }], {
         schema,
       });
-      const [row] = await table.query().toArray();
-      const [stored] = [...row.structs];
-      expect(stored.n).toBe(1n);
-      expect(stored.label).toBe("kept");
+      const stored = (await table.query().toArrow())
+        .getChild("structs")
+        ?.get(0);
+      expect(stored?.getChild("n")?.get(0)).toBe(1n);
+      expect(stored?.getChild("label")?.get(0)).toBe("kept");
+      expect(stored?.getChild("__proto__")?.get(0)).toBe("also kept");
     });
 
     it("should support takeRowIds with bigint array", async () => {

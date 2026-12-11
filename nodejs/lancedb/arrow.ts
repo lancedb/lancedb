@@ -1471,13 +1471,14 @@ function integerConverter(
         return value;
       }
       // Read every field by name, like Arrow's builder.  Copying the object
-      // would lose inherited and non-enumerable properties.
-      const converted: Record<string, unknown> = {};
-      for (const { name, convert } of children) {
-        converted[name] =
-          convert === undefined ? value[name] : convert(value[name]);
-      }
-      return converted;
+      // would lose inherited and non-enumerable properties.  fromEntries also
+      // keeps a field called __proto__, which an assignment would not.
+      return Object.fromEntries(
+        children.map(({ name, convert }) => [
+          name,
+          convert === undefined ? value[name] : convert(value[name]),
+        ]),
+      );
     };
   }
   if (DataType.isMap(type)) {
